@@ -582,6 +582,7 @@ fn build_pending_cold_with_newer_version(
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -726,6 +727,7 @@ fn test_runtime_cold_store_attach_dedups_plain_cold_copy_against_local_lww_versi
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -796,6 +798,7 @@ fn test_runtime_cold_store_attach_dedups_plain_cold_copy_against_unflushed_lww_v
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -945,6 +948,7 @@ fn test_lww_update_after_partial_cold_attach_switches_dedup_on() {
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -1060,6 +1064,7 @@ fn test_partial_cold_attach_with_lww_rows_switches_dedup_on_before_returning_err
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -1143,6 +1148,7 @@ fn test_tiered_store_opened_without_cold_store_and_no_lww_rows_records_reconcile
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();

@@ -45,14 +45,14 @@ spec:
   {{- include "trajectdb.validateMeshTls" . }}
   {{- $full := include "trajectdb.fullname" . }}
   {{- $ns := .Release.Namespace }}
-  {{- $perPod := true }}
-  {{- if and .Values.meshTls (hasKey .Values.meshTls "perPodCerts") (not (kindIs "invalid" .Values.meshTls.perPodCerts)) }}
-  {{- $perPod = .Values.meshTls.perPodCerts }}
-  {{- end }}
+  {{- $perPod := eq (include "trajectdb.meshTlsPerPod" .) "true" }}
+  {{- $meshTls := .Values.meshTls | default dict }}
+  {{- $csi := $meshTls.csi | default dict }}
   {{- $useCsi := false }}
-  {{- if and $perPod .Values.meshTls .Values.meshTls.csi (hasKey .Values.meshTls.csi "enabled") (not (kindIs "invalid" .Values.meshTls.csi.enabled)) }}
-  {{- $useCsi = .Values.meshTls.csi.enabled }}
+  {{- if and $perPod (hasKey $csi "enabled") (not (kindIs "invalid" $csi.enabled)) }}
+  {{- $useCsi = $csi.enabled }}
   {{- end }}
+  {{- $shardStartupProbe := .Values.shards.startupProbe | default dict }}
   {{- $shardCert := ternary "/etc/trajectdb/mesh-tls/$(POD_NAME).crt" "/etc/trajectdb/mesh-tls/tls.crt" (and $perPod (not $useCsi)) }}
   {{- $shardKey := ternary "/etc/trajectdb/mesh-tls/$(POD_NAME).key" "/etc/trajectdb/mesh-tls/tls.key" (and $perPod (not $useCsi)) }}
   {{- $preStopCert := ternary "/etc/trajectdb/mesh-tls/${POD_NAME}.crt" "/etc/trajectdb/mesh-tls/tls.crt" (and $perPod (not $useCsi)) }}
@@ -103,7 +103,7 @@ spec:
           labelSelector:
             matchLabels:
               app: {{ include "trajectdb.fullname" . }}-shard
-      {{- if and .Values.shards.rolesCheck .Values.shards.rolesCheck.enabled }}
+      {{- if dig "enabled" false (.Values.shards.rolesCheck | default dict) }}
       {{- if not .Values.auth.enabled }}
       {{- fail "shards.rolesCheck.enabled requires auth.enabled: the check reads the API key Secret" }}
       {{- end }}
@@ -338,8 +338,8 @@ spec:
             httpGet:
               path: /healthz
               port: 8081
-            periodSeconds: {{ .Values.shards.startupProbe.periodSeconds | default 5 }}
-            failureThreshold: {{ .Values.shards.startupProbe.failureThreshold | default 60 }}
+            periodSeconds: {{ $shardStartupProbe.periodSeconds | default 5 }}
+            failureThreshold: {{ $shardStartupProbe.failureThreshold | default 60 }}
           readinessProbe:
             httpGet:
               path: /readyz

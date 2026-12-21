@@ -1248,6 +1248,7 @@ fn test_multimodal_computer_use_cold_tape_and_enterprise_sql() {
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
+        rules: Vec::new(),
         created_ns: now_unix_nanos(),
     })
     .unwrap();

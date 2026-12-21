@@ -291,6 +291,20 @@ impl FlushingSpanMemTable {
         self.len() == 0
     }
 
+    /// Return `(min_lsn, max_lsn)` across the immutable flushing snapshot (`(u64::MAX, 0)` when empty).
+    #[inline]
+    pub fn lsn_bounds(&self) -> (u64, u64) {
+        let fg = match self.inner.flushing.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if fg.spans.is_empty() {
+            (u64::MAX, 0)
+        } else {
+            (fg.min_lsn, fg.max_lsn)
+        }
+    }
+
     #[inline]
     pub fn iter(&self) -> FlushingSpanIter {
         let spans = match self.inner.flushing.read() {

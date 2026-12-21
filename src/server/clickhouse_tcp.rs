@@ -116,6 +116,8 @@ pub const CH_ERR_SYNTAX_ERROR: i32 = 62;
 pub const CH_ERR_UNKNOWN_DATABASE: i32 = 81;
 pub const CH_ERR_UNEXPECTED_PACKET: i32 = 102;
 pub const CH_ERR_TIMEOUT_EXCEEDED: i32 = 159;
+/// `READONLY`: query or setting modification refused because `readonly` mode is active.
+pub const CH_ERR_READONLY: i32 = 164;
 pub const CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES: i32 = 202;
 pub const CH_ERR_MEMORY_LIMIT_EXCEEDED: i32 = 241;
 /// `NOT_ENOUGH_SPACE`: the volume is full or the disk quota is exhausted.
@@ -277,6 +279,19 @@ pub trait ClickHouseTcpHandler: Send + Sync + 'static {
         _database: &str,
     ) -> crate::error::Result<QueryResult> {
         self.execute_query_in_session(sql, principal, session_id)
+    }
+
+    /// Cooperative cancellation variant of [`Self::execute_query_in_database`] used when watching
+    /// for ClickHouse Native TCP `Client::Cancel` packets during active query execution.
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &AuthenticatedPrincipal,
+        session_id: &str,
+        database: &str,
+        _cancel: Arc<AtomicBool>,
+    ) -> crate::error::Result<QueryResult> {
+        self.execute_query_in_database(sql, principal, session_id, database)
     }
 
     /// Return schema-aware ClickHouse column type hints for 0-row SELECT header blocks.
@@ -449,6 +464,48 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             principal.resolved_role.as_deref(),
             session_id,
             (!database.eq_ignore_ascii_case("default")).then_some(database),
+        )
+    }
+
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &AuthenticatedPrincipal,
+        session_id: &str,
+        database: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> crate::error::Result<QueryResult> {
+        let gov: &crate::server::QueryConcurrencyGovernor = match self.governor.as_deref() {
+            Some(g) => g,
+            None => crate::server::global_query_governor(),
+        };
+        let Some(_permit) =
+            gov.acquire_for_sql_timeout_with_cancel(sql, self.governor_timeout, Some(&cancel))
+        else {
+            if cancel.load(Ordering::Acquire) {
+                return Err(DbError::QueryCancelled("Query was cancelled".into()));
+            }
+            return Err(DbError::ResourceExhausted(
+                "too many simultaneous queries; retry shortly".into(),
+            ));
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(DbError::QueryCancelled("Query was cancelled".into()));
+        }
+        if self.db.is_multi_raft_replica_guard()
+            && !crate::query::executor::is_read_only_sql_allow_parse_err(sql)
+        {
+            return Err(DbError::PermissionDenied(
+                "multi-raft replica rejects direct external writes; route writes through the coordinator / Raft leader".into(),
+            ));
+        }
+        let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        self.db.query_in_clickhouse_database_cancellable(
+            sql,
+            principal.resolved_role.as_deref(),
+            session_id,
+            (!database.eq_ignore_ascii_case("default")).then_some(database),
+            cancel,
         )
     }
 
@@ -815,6 +872,15 @@ impl TcpTransport {
             TcpTransport::Tls(t) => t.get_ref().set_write_timeout(dur),
         }
     }
+
+    #[cfg(unix)]
+    fn raw_fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        match self {
+            TcpTransport::Plain(s) => s.as_raw_fd(),
+            TcpTransport::Tls(t) => t.get_ref().as_raw_fd(),
+        }
+    }
 }
 
 impl Read for TcpTransport {
@@ -869,6 +935,180 @@ impl BufferedTransport {
 
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.set_write_timeout(dur)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelPoll {
+    Pending,
+    Cancelled,
+    Disconnected,
+    OtherBytes,
+    Unsupported,
+}
+
+trait ClickHouseTransport: Read + Write {
+    fn supports_cancel_poll(&self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn cancel_poll_raw_fd(&self) -> Option<i32> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn has_buffered_input(&self) -> bool {
+        false
+    }
+
+    fn poll_client_cancel(&mut self, _timeout: Duration) -> CancelPoll {
+        CancelPoll::Unsupported
+    }
+
+    fn restore_read_timeout(&self, _timeout: Option<Duration>) {}
+}
+
+#[cfg(unix)]
+mod unix_cancel_wake {
+    use std::ffi::c_void;
+
+    use crate::server::http::poll_sys::{POLLERR, POLLHUP, POLLIN, PollFd, poll_fds};
+
+    unsafe extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PollOutcome {
+        Done,
+        SocketReadable,
+        Timeout,
+    }
+
+    pub(super) struct WakePipe {
+        read_fd: i32,
+        write_fd: i32,
+    }
+
+    impl WakePipe {
+        pub(super) fn new() -> Option<Self> {
+            let mut fds = [-1i32; 2];
+            // SAFETY: `fds` is a valid 2-element array for POSIX `pipe(2)`.
+            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                Some(Self {
+                    read_fd: fds[0],
+                    write_fd: fds[1],
+                })
+            } else {
+                None
+            }
+        }
+
+        pub(super) fn write_fd(&self) -> i32 {
+            self.write_fd
+        }
+
+        pub(super) fn wait_ready(&self, sock_fd: i32, timeout_ms: i32) -> PollOutcome {
+            let mut fds = [
+                PollFd {
+                    fd: sock_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: self.read_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let Ok(ready) = poll_fds(&mut fds, timeout_ms) else {
+                return PollOutcome::Timeout;
+            };
+            if ready == 0 {
+                return PollOutcome::Timeout;
+            }
+            if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                return PollOutcome::Done;
+            }
+            if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                return PollOutcome::SocketReadable;
+            }
+            PollOutcome::Timeout
+        }
+    }
+
+    impl Drop for WakePipe {
+        fn drop(&mut self) {
+            // SAFETY: `read_fd` and `write_fd` are owned exclusively by this `WakePipe`, which is
+            // dropped strictly after the scoped query worker thread has joined.
+            unsafe {
+                let _ = close(self.read_fd);
+                let _ = close(self.write_fd);
+            }
+        }
+    }
+
+    pub(super) fn signal_fd(write_fd: i32) {
+        let byte = [1u8];
+        // SAFETY: `write_fd` stays open until `WakePipe::drop` after the worker thread joins.
+        unsafe {
+            let _ = write(write_fd, byte.as_ptr().cast::<c_void>(), 1);
+        }
+    }
+}
+
+impl ClickHouseTransport for BufferedTransport {
+    fn supports_cancel_poll(&self) -> bool {
+        true
+    }
+
+    #[cfg(unix)]
+    fn cancel_poll_raw_fd(&self) -> Option<i32> {
+        Some(self.inner.raw_fd())
+    }
+
+    #[cfg(unix)]
+    fn has_buffered_input(&self) -> bool {
+        self.read_pos < self.read_len
+    }
+
+    fn poll_client_cancel(&mut self, timeout: Duration) -> CancelPoll {
+        if self.read_pos < self.read_len {
+            if self.read_buf[self.read_pos] == CLIENT_CANCEL as u8 {
+                self.read_pos += 1;
+                return CancelPoll::Cancelled;
+            }
+            return CancelPoll::OtherBytes;
+        }
+        let _ = self.inner.set_read_timeout(Some(timeout));
+        match self.inner.read(&mut self.read_buf) {
+            Ok(0) => CancelPoll::Disconnected,
+            Ok(n) => {
+                self.read_pos = 0;
+                self.read_len = n;
+                if self.read_buf[0] == CLIENT_CANCEL as u8 {
+                    self.read_pos = 1;
+                    CancelPoll::Cancelled
+                } else {
+                    CancelPoll::OtherBytes
+                }
+            }
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                CancelPoll::Pending
+            }
+            Err(_) => CancelPoll::Disconnected,
+        }
+    }
+
+    fn restore_read_timeout(&self, timeout: Option<Duration>) {
+        let _ = self.inner.set_read_timeout(timeout);
     }
 }
 
@@ -1846,6 +2086,8 @@ struct SessionState {
     /// Stored per connection ONLY for live re-authorization on every query (never logged!).
     supplied_key: Option<String>,
     principal: AuthenticatedPrincipal,
+    /// Per-connection ClickHouse `readonly` mode latched via `SET readonly = 1|2`.
+    readonly: crate::server::ch_http_format::ClickHouseReadOnlyMode,
 }
 
 struct ChSessionCleanupGuard {
@@ -2052,6 +2294,7 @@ fn handle_connection(
         quota_key,
         supplied_key,
         principal,
+        readonly: crate::server::ch_http_format::ClickHouseReadOnlyMode::Off,
     };
 
     let _ = io.set_write_timeout(Some(cfg.write_timeout));
@@ -2147,7 +2390,13 @@ fn handle_connection(
                 io.flush()?;
                 Ok(false)
             }
-            CLIENT_QUERY => handle_query_packet(&mut io, handler.as_ref(), &mut session, &cfg),
+            CLIENT_QUERY => handle_query_packet_with_shutdown(
+                &mut io,
+                handler.as_ref(),
+                &mut session,
+                &cfg,
+                Some(&shutdown),
+            ),
             other => {
                 write_exception(
                     &mut io,
@@ -2383,11 +2632,23 @@ fn drain_external_tables<R: Read>(
 }
 
 /// Returns `Ok(true)` to keep the connection open, `Ok(false)` to close cleanly (e.g. auth revoked).
-fn handle_query_packet<RW: Read + Write>(
+#[cfg(test)]
+fn handle_query_packet<RW: ClickHouseTransport>(
     io: &mut RW,
     handler: &dyn ClickHouseTcpHandler,
     session: &mut SessionState,
     cfg: &ClickHouseTcpConfig,
+) -> io::Result<bool> {
+    handle_query_packet_with_shutdown(io, handler, session, cfg, None)
+}
+
+/// Returns `Ok(true)` to keep the connection open, `Ok(false)` to close cleanly (e.g. auth revoked).
+fn handle_query_packet_with_shutdown<RW: ClickHouseTransport>(
+    io: &mut RW,
+    handler: &dyn ClickHouseTcpHandler,
+    session: &mut SessionState,
+    cfg: &ClickHouseTcpConfig,
+    shutdown: Option<&AtomicBool>,
 ) -> io::Result<bool> {
     let start = Instant::now();
     let parsed = read_query_packet(io, session.rev, cfg)?;
@@ -2449,9 +2710,72 @@ fn handle_query_packet<RW: Read + Write>(
         return Ok(true);
     }
 
+    // Enforce ClickHouse `readonly=1` / `readonly=2` from connection session state, Query packet
+    // settings, and inline `SETTINGS` clauses.
+    use crate::server::ch_http_format::{
+        apply_inline_settings_readonly, check_clickhouse_readonly_sql,
+        parse_clickhouse_set_statement, ClickHouseReadOnlyMode, ParsedClickHouseSet,
+    };
+    let mut query_ro = ClickHouseReadOnlyMode::Off;
+    let mut explicit_query_ro = false;
+    for (k, v) in &parsed.settings {
+        if k.trim().eq_ignore_ascii_case("readonly") {
+            let parsed_mode = match ClickHouseReadOnlyMode::parse_value(v) {
+                Ok(m) => m,
+                Err(msg) => {
+                    write_exception(io, CH_ERR_BAD_ARGUMENTS, &msg)?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+            };
+            query_ro = query_ro.strictest(parsed_mode);
+            explicit_query_ro = true;
+        }
+    }
+    if session.readonly.is_active() && explicit_query_ro && query_ro != session.readonly {
+        write_exception(
+            io,
+            CH_ERR_READONLY,
+            "Cannot modify 'readonly' setting in read-only mode (READONLY)",
+        )?;
+        io.flush()?;
+        return Ok(true);
+    }
+    let mut effective_ro = session.readonly.strictest(query_ro);
+
+    let (_, _, trailing_settings) =
+        crate::server::routes::strip_trailing_clickhouse_format_and_settings(raw_sql);
+    effective_ro = match apply_inline_settings_readonly(effective_ro, &trailing_settings) {
+        Ok(m) => m,
+        Err((_, code, msg)) => {
+            write_exception(io, code, &msg)?;
+            io.flush()?;
+            return Ok(true);
+        }
+    };
+
     // Check streaming `INSERT INTO <table> [(cols)] VALUES | FORMAT <name>` BEFORE param
     // substitution. The client sends the rows as Native blocks whatever the format name is.
     if let Some(insert_spec) = parse_streaming_insert(raw_sql) {
+        if let Some(inline_ro_raw) = query_inline_readonly_setting(raw_sql) {
+            match ClickHouseReadOnlyMode::parse_value(&inline_ro_raw) {
+                Ok(m) => effective_ro = effective_ro.strictest(m),
+                Err(msg) => {
+                    write_exception(io, CH_ERR_BAD_ARGUMENTS, &msg)?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+            }
+        }
+        if effective_ro.is_active() {
+            write_exception(
+                io,
+                CH_ERR_READONLY,
+                "Cannot execute INSERT query in read-only mode (READONLY)",
+            )?;
+            io.flush()?;
+            return Ok(true);
+        }
         return handle_streaming_insert(
             io,
             handler,
@@ -2466,6 +2790,15 @@ fn handle_query_packet<RW: Read + Write>(
     // Inline text after `FORMAT <name>` is not decoded on this protocol. Say so instead of
     // letting the SQL parser report a misleading "expected VALUES" syntax error.
     if let Some(format) = inline_insert_format(raw_sql) {
+        if effective_ro.is_active() {
+            write_exception(
+                io,
+                CH_ERR_READONLY,
+                "Cannot execute INSERT query in read-only mode (READONLY)",
+            )?;
+            io.flush()?;
+            return Ok(true);
+        }
         write_exception(
             io,
             CH_ERR_BAD_ARGUMENTS,
@@ -2480,8 +2813,12 @@ fn handle_query_packet<RW: Read + Write>(
         return Ok(true);
     }
 
-    // Strip optional trailing `FORMAT <fmt>` and safely substitute ClickHouse query parameters.
-    let stripped_sql = strip_trailing_format(raw_sql);
+    // Strip optional trailing `FORMAT <fmt>` / `SETTINGS ...` and safely substitute ClickHouse query parameters.
+    let stripped_sql = if !trailing_settings.is_empty() {
+        crate::server::routes::strip_trailing_clickhouse_format(raw_sql).0
+    } else {
+        strip_trailing_format(raw_sql)
+    };
     let sql = if !parsed.parameters.is_empty() {
         match substitute_clickhouse_params(&stripped_sql, &parsed.parameters) {
             Ok(s) => s,
@@ -2494,6 +2831,83 @@ fn handle_query_packet<RW: Read + Write>(
     } else {
         stripped_sql
     };
+
+    match parse_clickhouse_set_statement(&sql) {
+        ParsedClickHouseSet::NotSet => {}
+        ParsedClickHouseSet::TrajectDbSet | ParsedClickHouseSet::MalformedOrMulti => {
+            if effective_ro.is_active() {
+                write_exception(
+                    io,
+                    CH_ERR_READONLY,
+                    "Cannot modify settings in read-only mode (READONLY)",
+                )?;
+                io.flush()?;
+                return Ok(true);
+            }
+        }
+        ParsedClickHouseSet::Settings(assignments) => {
+            match effective_ro {
+                ClickHouseReadOnlyMode::Strict => {
+                    write_exception(
+                        io,
+                        CH_ERR_READONLY,
+                        "Cannot modify settings in read-only mode (READONLY)",
+                    )?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+                ClickHouseReadOnlyMode::AllowSettings => {
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        write_exception(
+                            io,
+                            CH_ERR_READONLY,
+                            "Cannot modify 'readonly' setting in read-only mode (READONLY)",
+                        )?;
+                        io.flush()?;
+                        return Ok(true);
+                    }
+                    write_end_of_stream(io)?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+                ClickHouseReadOnlyMode::Off => {
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        for a in &assignments {
+                            if a.key.eq_ignore_ascii_case("readonly") {
+                                match ClickHouseReadOnlyMode::parse_value(&a.value) {
+                                    Ok(m) => {
+                                        session.readonly = session.readonly.strictest(m);
+                                    }
+                                    Err(msg) => {
+                                        write_exception(io, CH_ERR_BAD_ARGUMENTS, &msg)?;
+                                        io.flush()?;
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                        }
+                        write_end_of_stream(io)?;
+                        io.flush()?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    if effective_ro.is_active()
+        && let Err(msg) = check_clickhouse_readonly_sql(&sql)
+    {
+        write_exception(io, CH_ERR_READONLY, msg)?;
+        io.flush()?;
+        return Ok(true);
+    }
 
     // Handle lightweight ClickHouse client handshake/metadata probe queries cleanly.
     if let Some(res) = try_clickhouse_compat_query(&sql, session) {
@@ -2510,16 +2924,184 @@ fn handle_query_packet<RW: Read + Write>(
         return Ok(true);
     }
 
-    // Execute query via backend handler with real RBAC/RLS role enforcement and per-connection session isolation.
-    let res = match handler.execute_query_in_database(
-        &sql, &session.principal, &session.session_id, &session.database,
-    ) {
-        Ok(r) => {
-            crate::server::http::record_query_duration(start.elapsed());
-            r
+    // Execute query via backend handler with real RBAC/RLS role enforcement, per-connection
+    // session isolation, and concurrent Client::Cancel packet monitoring!
+    let mut client_disconnected = false;
+    let exec_res = if io.supports_cancel_poll() {
+        #[cfg(unix)]
+        let wake_pipe = unix_cancel_wake::WakePipe::new();
+        #[cfg(unix)]
+        let wake_write_fd = wake_pipe
+            .as_ref()
+            .map(unix_cancel_wake::WakePipe::write_fd);
+
+        struct NotifyDoneOnDrop {
+            signal: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            #[cfg(unix)]
+            wake_fd: Option<i32>,
         }
+        impl Drop for NotifyDoneOnDrop {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.signal;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                }
+                cv.notify_all();
+                #[cfg(unix)]
+                if let Some(fd) = self.wake_fd {
+                    unix_cancel_wake::signal_fd(fd);
+                }
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_signal = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let cancel_w = Arc::clone(&cancel);
+        let done_w = Arc::clone(&done_signal);
+        let sql_ref = sql.as_str();
+        let principal_ref = &session.principal;
+        let session_id_ref = session.session_id.as_str();
+        let database_ref = session.database.as_str();
+        std::thread::scope(|scope| {
+            let worker = match thread::Builder::new()
+                .name("trajectdb-chtcp-exec".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    let _done_guard = NotifyDoneOnDrop {
+                        signal: done_w,
+                        #[cfg(unix)]
+                        wake_fd: wake_write_fd,
+                    };
+                    crate::server::set_thread_wait_class(crate::server::WaitClass::PerConnection);
+                    handler.execute_query_in_database_cancellable(
+                        sql_ref,
+                        principal_ref,
+                        session_id_ref,
+                        database_ref,
+                        cancel_w,
+                    )
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    return Err(DbError::Io(err));
+                }
+            };
+            let is_done = |wait: Duration| -> bool {
+                let (lock, cv) = &*done_signal;
+                let Ok(guard) = lock.lock() else {
+                    return true;
+                };
+                if *guard {
+                    return true;
+                }
+                if wait.is_zero() {
+                    return false;
+                }
+                let Ok((g, _)) = cv.wait_timeout(guard, wait) else {
+                    return true;
+                };
+                *g
+            };
+            let mut stop_polling = false;
+            let mut touched_timeout = false;
+
+            #[cfg(unix)]
+            let used_event_poll = if let (Some(sock_fd), Some(pipe)) =
+                (io.cancel_poll_raw_fd(), wake_pipe.as_ref())
+            {
+                while !is_done(Duration::ZERO) {
+                    if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
+                        cancel.store(true, Ordering::Release);
+                        let _ = is_done(Duration::from_millis(50));
+                        continue;
+                    }
+                    if stop_polling {
+                        let _ = is_done(Duration::from_millis(50));
+                        continue;
+                    }
+                    if !io.has_buffered_input() {
+                        match pipe.wait_ready(sock_fd, 50) {
+                            unix_cancel_wake::PollOutcome::Done => break,
+                            unix_cancel_wake::PollOutcome::Timeout => continue,
+                            unix_cancel_wake::PollOutcome::SocketReadable => {}
+                        }
+                    }
+                    touched_timeout = true;
+                    match io.poll_client_cancel(Duration::from_millis(2)) {
+                        CancelPoll::Pending => {}
+                        CancelPoll::Cancelled => {
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::Disconnected => {
+                            client_disconnected = true;
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::OtherBytes | CancelPoll::Unsupported => {
+                            stop_polling = true;
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            };
+
+            #[cfg(not(unix))]
+            let used_event_poll = false;
+
+            if !used_event_poll && !is_done(Duration::from_millis(5)) {
+                while !is_done(Duration::ZERO) {
+                    if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
+                        cancel.store(true, Ordering::Release);
+                        let _ = is_done(Duration::from_millis(10));
+                        continue;
+                    }
+                    if stop_polling {
+                        let _ = is_done(Duration::from_millis(10));
+                        continue;
+                    }
+                    touched_timeout = true;
+                    match io.poll_client_cancel(Duration::from_millis(10)) {
+                        CancelPoll::Pending => {}
+                        CancelPoll::Cancelled => {
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::Disconnected => {
+                            client_disconnected = true;
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::OtherBytes | CancelPoll::Unsupported => {
+                            stop_polling = true;
+                        }
+                    }
+                }
+            }
+            if touched_timeout {
+                io.restore_read_timeout(Some(cfg.read_timeout));
+            }
+            match worker.join() {
+                Ok(r) => r,
+                Err(_) => Err(DbError::QueryExec("query worker thread panicked".into())),
+            }
+        })
+    } else {
+        handler.execute_query_in_database(
+            &sql,
+            &session.principal,
+            &session.session_id,
+            &session.database,
+        )
+    };
+    crate::server::http::record_query_duration(start.elapsed());
+    if client_disconnected {
+        return Ok(false);
+    }
+    let res = match exec_res {
+        Ok(r) => r,
         Err(e) => {
-            crate::server::http::record_query_duration(start.elapsed());
             let code = map_db_error_to_clickhouse_code(&e);
             write_exception(io, code, &e.to_string())?;
             io.flush()?;
@@ -2895,6 +3477,35 @@ fn query_sets_lww_scope(settings: &BTreeMap<String, String>, sql: &str) -> bool 
     })
 }
 
+fn query_inline_readonly_setting(sql: &str) -> Option<String> {
+    let toks = scan_top_level_sql_tokens(sql);
+    for (s_idx, t) in toks.iter().enumerate() {
+        if t.is_quoted || !t.text.eq_ignore_ascii_case("SETTINGS") {
+            continue;
+        }
+        let mut idx = s_idx + 1;
+        while let (Some(key), Some(eq), Some(val)) =
+            (toks.get(idx), toks.get(idx + 1), toks.get(idx + 2))
+        {
+            if eq.is_quoted || eq.text != "=" {
+                break;
+            }
+            if key
+                .text
+                .trim_matches(['\'', '"', '`'])
+                .eq_ignore_ascii_case("readonly")
+            {
+                return Some(val.text.trim_matches(['\'', '"']).to_string());
+            }
+            match toks.get(idx + 3) {
+                Some(sep) if !sep.is_quoted && sep.text == "," => idx += 4,
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
 /// Parses `<table> [(col1, col2, ...)] [SETTINGS k = v, ...]`, the INSERT target before
 /// `VALUES` / `FORMAT`. Anything else (for example `t SELECT ...` or `t VALUES (1, 'a')`)
 /// returns `None` so the statement stays on the SQL path.
@@ -3026,10 +3637,24 @@ fn custom_col_type_to_ch_type(ty: &crate::storage::custom_tables::CustomColType)
         CustomColType::Date => ChType::Date,
         CustomColType::Date32 => ChType::Date32,
         CustomColType::DateTime(None) => ChType::DateTime,
-        CustomColType::DateTime(Some(zone)) => ChType::DateTimeTz(zone.clone()),
+        CustomColType::DateTime(Some(zone)) => {
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTimeTz(zone.clone())
+            } else {
+                // Zone names are metadata; calendar operations use UTC. Do not advertise an
+                // unapplied non-UTC zone on the Native wire, or clients shift naive datetimes
+                // away from SQL/HTTP/PGwire.
+                ChType::DateTime
+            }
+        }
         CustomColType::DateTime64(p) => ChType::DateTime64(u32::from(*p).min(9)),
         CustomColType::DateTime64Tz(p, zone) => {
-            ChType::DateTime64Tz(u32::from(*p).min(9), zone.clone())
+            let scale = u32::from(*p).min(9);
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTime64Tz(scale, zone.clone())
+            } else {
+                ChType::DateTime64(scale)
+            }
         }
         CustomColType::IPv4 => ChType::IPv4,
         CustomColType::IPv6 => ChType::IPv6,
@@ -3690,7 +4315,12 @@ fn resolve_local_insert_target(
     if !db.role_can_write(role, &[table]) {
         return Err(DbError::PermissionDenied(format!("missing WRITE on '{table}'")));
     }
-    let desc = db.query_stateless_as_role(&format!("DESCRIBE {table}"), role)?;
+    let quoted_table = table
+        .split('.')
+        .map(|seg| format!("`{}`", seg.replace('`', "``")))
+        .collect::<Vec<_>>()
+        .join(".");
+    let desc = db.query_stateless_as_role(&format!("DESCRIBE {quoted_table}"), role)?;
     if desc.rows.is_empty() {
         return Err(DbError::NotFound(format!("Table {table} does not exist")));
     }
@@ -3914,10 +4544,15 @@ fn execute_local_insert_in_session(
                 }
                 value_tuples.push(format!("({})", vals.join(", ")));
             }
+            let quoted_table = format!("`{}`", table.replace('`', "``"));
+            let quoted_cols: Vec<String> = col_names
+                .iter()
+                .map(|c| format!("`{}`", c.replace('`', "``")))
+                .collect();
             let sql = format!(
                 "INSERT INTO {} ({}) VALUES {}",
-                table,
-                col_names.join(", "),
+                quoted_table,
+                quoted_cols.join(", "),
                 value_tuples.join(", ")
             );
             db.query_in_session(&sql, role, session_id)?;
@@ -4605,7 +5240,7 @@ fn parse_sql_type_to_ch(t: &str) -> ChType {
     match t.trim().to_ascii_uppercase().as_str() {
         "INT" | "INTEGER" | "BIGINT" | "INT64" => ChType::Int64,
         "UINT64" => ChType::UInt64,
-        "FLOAT" | "DOUBLE" | "REAL" | "FLOAT64" => ChType::Float64,
+        "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" | "FLOAT64" => ChType::Float64,
         "BOOL" | "BOOLEAN" => ChType::Bool,
         "TIMESTAMP" => ChType::DateTime64(9),
         _ => ChType::String,
@@ -6392,6 +7027,60 @@ fn ch_civil_from_days(z: i64) -> (i64, u32, u32) {
     (y.clamp(i64::MIN as i128, i64::MAX as i128) as i64, m as u32, d as u32)
 }
 
+/// Format UTC epoch nanoseconds as `YYYY-MM-DD HH:MM:SS` (scale 0) or
+/// `YYYY-MM-DD HH:MM:SS.<frac>` (scale 1..=9), matching SQL text representation.
+pub(crate) fn format_ch_datetime_ns(ns: i64, scale: u32) -> String {
+    let scale = scale.min(9);
+    let secs = ns.div_euclid(1_000_000_000);
+    let subsec_ns = ns.rem_euclid(1_000_000_000) as u64;
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let (y, m, d) = ch_civil_from_days(days);
+    let hh = secs_of_day / 3_600;
+    let mm = (secs_of_day % 3_600) / 60;
+    let ss = secs_of_day % 60;
+    if scale == 0 {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+    } else {
+        let div = 10u64.pow(9 - scale);
+        let frac = subsec_ns / div;
+        let width = scale as usize;
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:0width$}")
+    }
+}
+
+/// ClickHouse HTTP `JSONEachRow` / `JSON` text for an integer cell in a column declared
+/// `DateTime`, `DateTime('tz')`, `DateTime64(P)`, or `DateTime64(P, 'tz')` with `P < 9` (also
+/// inside any number of `Nullable(...)` / `LowCardinality(...)` wrappers): UTC
+/// `YYYY-MM-DD HH:MM:SS[.frac]`, matching SQL string literal inserts without changing the stored
+/// `Int64` nanosecond representation.
+///
+/// Leaves `DateTime64(9)` as integer nanoseconds and leaves non-`Int` cells (strings, nulls,
+/// floats, booleans) untouched.
+pub(crate) fn ch_datetime_json_text_cell(v: &JsonValue, col_type: &str) -> Option<String> {
+    let JsonValue::Int(ns) = *v else {
+        return None;
+    };
+    let mut ty = col_type.trim();
+    while let Some(inner) = strip_ascii_ci_wrapper(ty, "Nullable(")
+        .or_else(|| strip_ascii_ci_wrapper(ty, "LowCardinality("))
+    {
+        ty = inner.trim();
+    }
+    let parsed = crate::storage::custom_tables::CustomColType::parse_ch_type(ty).ok()?;
+    let scale = match parsed {
+        crate::storage::custom_tables::CustomColType::DateTime(_) => 0u32,
+        crate::storage::custom_tables::CustomColType::DateTime64(p)
+        | crate::storage::custom_tables::CustomColType::DateTime64Tz(p, _)
+            if p < 9 =>
+        {
+            u32::from(p)
+        }
+        _ => return None,
+    };
+    Some(format_ch_datetime_ns(ns, scale))
+}
+
 fn ticks_to_nanos(ticks: i64, scale: u32) -> i64 {
     if scale >= 9 {
         ticks
@@ -6716,41 +7405,83 @@ pub fn strip_trailing_format(sql: &str) -> String {
     }
 }
 
-/// Unwrap ClickHouse server-side Field-dump quoting (e.g. `'42'` -> `42`, `'hello'` -> `hello`,
-/// `'\'hello\''` -> `hello`) so `{name:Type}` and `%(name)s` substitution works cleanly for
-/// both raw parameter strings and `clickhouse_driver` `server_side_params=True`.
-fn unwrap_ch_param_raw(raw: &str) -> String {
-    let mut cur = raw.trim().to_string();
-    // ClickHouse server-side params double-quote strings (`'\'foo\''` -> `'foo'` -> `foo`)
-    for _ in 0..2 {
-        if cur.len() >= 2 && cur.starts_with('\'') && cur.ends_with('\'') {
-            let inner = &cur[1..cur.len() - 1];
-            let mut unescaped = String::with_capacity(inner.len());
-            let mut chars = inner.chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    match chars.next() {
-                        Some('\'') => unescaped.push('\''),
-                        Some('\\') => unescaped.push('\\'),
-                        Some('n') => unescaped.push('\n'),
-                        Some('r') => unescaped.push('\r'),
-                        Some('t') => unescaped.push('\t'),
-                        Some(other) => {
-                            unescaped.push('\\');
-                            unescaped.push(other);
-                        }
-                        None => unescaped.push('\\'),
-                    }
-                } else {
-                    unescaped.push(c);
-                }
+/// Decode one level of ClickHouse backslash escaping (`\'`, `\\`, `\n`, `\t`, `\r`, `\0`, `\b`,
+/// `\f`, `\a`, `\v`, `\e`). Unknown sequences keep their backslash.
+fn ch_unescape_once(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('`') => out.push('`'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('b') => out.push('\u{08}'),
+            Some('f') => out.push('\u{0C}'),
+            Some('a') => out.push('\u{07}'),
+            Some('v') => out.push('\u{0B}'),
+            Some('e') => out.push('\u{1B}'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
             }
-            cur = unescaped;
-        } else {
-            break;
+            None => out.push('\\'),
         }
     }
-    cur
+    out
+}
+
+fn ch_strip_single_quotes(s: &str) -> Option<&str> {
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Unwrap a single ClickHouse `Field`-dump quote layer (`'...'` with one backslash unescape
+/// pass). Used for `Nullable` null checks and `Array(...)` containers so inner element quoting
+/// stays intact for the array parser.
+fn unwrap_ch_field_once(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match ch_strip_single_quotes(trimmed) {
+        Some(field_inner) => ch_unescape_once(field_inner),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Unwrap ClickHouse server-side parameter encoding so `{name:Type}` and `%(name)s` substitution
+/// sees the exact value the client bound.
+///
+/// Native TCP parameters travel as custom settings whose value is a quoted `Field` dump of the
+/// parameter's escaped-text form, so a string is escaped twice: `clickhouse_driver` with
+/// `server_side_params=True` sends `it's` as `'it\\\'s'`. ClickHouse decodes the quoted `Field`
+/// level first and then the escaped-text level; both are decoded here, so `it's`, `back\slash`,
+/// a TAB, a newline and `x' OR '1'='1` all arrive byte-for-byte. Legacy nested quoting
+/// (`'\'foo\''` -> `'foo'` -> `foo`) is still accepted, and unquoted raw values pass through
+/// untouched. The result is always re-quoted by `sql_quote_string_literal` (or validated by the
+/// typed binder), so decoding never weakens injection safety.
+fn unwrap_ch_param_raw(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(field_inner) = ch_strip_single_quotes(trimmed) else {
+        return trimmed.to_string();
+    };
+    // Level 1: the quoted `Field` dump.
+    let text = ch_unescape_once(field_inner);
+    // Legacy clients wrap the escaped-text level in its own quotes.
+    if let Some(nested) = ch_strip_single_quotes(&text) {
+        return ch_unescape_once(nested);
+    }
+    // Level 2: the escaped-text form of the value.
+    ch_unescape_once(&text)
 }
 
 fn sql_quote_string_literal(s: &str) -> String {
@@ -6970,22 +7701,20 @@ fn format_clickhouse_param_value_depth(
     }
     let t = ch_type.trim();
     let t_low = t.to_ascii_lowercase();
-    let val = if already_unquoted {
-        raw.to_string()
-    } else {
-        unwrap_ch_param_raw(raw)
-    };
 
     if let Some(inner) = t
         .strip_prefix("Nullable(")
         .or_else(|| t.strip_prefix("nullable("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        if !already_unquoted && (val == "\\N" || val.eq_ignore_ascii_case("null")) {
-            return Ok("NULL".into());
+        if !already_unquoted {
+            let field_text = unwrap_ch_field_once(raw);
+            if field_text == "\\N" || field_text.eq_ignore_ascii_case("null") {
+                return Ok("NULL".into());
+            }
         }
         return format_clickhouse_param_value_depth(
-            &val,
+            raw,
             inner,
             inside_parens,
             already_unquoted,
@@ -6998,7 +7727,7 @@ fn format_clickhouse_param_value_depth(
         .and_then(|s| s.strip_suffix(')'))
     {
         return format_clickhouse_param_value_depth(
-            &val,
+            raw,
             inner,
             inside_parens,
             already_unquoted,
@@ -7010,6 +7739,11 @@ fn format_clickhouse_param_value_depth(
         .or_else(|| t.strip_prefix("array("))
         .and_then(|s| s.strip_suffix(')'))
     {
+        let val = if already_unquoted {
+            raw.to_string()
+        } else {
+            unwrap_ch_field_once(raw)
+        };
         let trimmed = val.trim();
         let elems: Vec<String> = if trimmed.starts_with('[') {
             if !trimmed.ends_with(']') {
@@ -7076,6 +7810,12 @@ fn format_clickhouse_param_value_depth(
         });
     }
 
+    let val = if already_unquoted {
+        raw.to_string()
+    } else {
+        unwrap_ch_param_raw(raw)
+    };
+
     if t_low == "decimal"
         || t_low.starts_with("decimal(")
         || t_low.starts_with("decimal32(")
@@ -7091,20 +7831,33 @@ fn format_clickhouse_param_value_depth(
     }
 
     match t_low.as_str() {
-        "int8" | "int16" | "int32" | "int64" | "int128" | "int256" | "int" | "integer"
-        | "bigint" => {
+        "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {
             let v = val
                 .trim()
                 .parse::<i64>()
                 .map_err(|_| format!("invalid integer parameter '{val}' for {ch_type}"))?;
             Ok(v.to_string())
         }
-        "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" => {
+        "int128" | "int256" => {
+            let v = val
+                .trim()
+                .parse::<i128>()
+                .map_err(|_| format!("invalid integer parameter '{val}' for {ch_type}"))?;
+            Ok(crate::server::routes::wide_int_param_literal(v))
+        }
+        "uint8" | "uint16" | "uint32" | "uint64" => {
             let v = val
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("invalid unsigned integer '{val}' for {ch_type}"))?;
             Ok(v.to_string())
+        }
+        "uint128" | "uint256" => {
+            let v = val
+                .trim()
+                .parse::<u128>()
+                .map_err(|_| format!("invalid unsigned integer '{val}' for {ch_type}"))?;
+            Ok(crate::server::routes::wide_uint_param_literal(v))
         }
         "float32" | "float64" | "float" | "double" => {
             let v = val
@@ -7370,7 +8123,13 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
                 CH_ERR_BAD_ARGUMENTS
             }
         }
+        DbError::Timeout(_)
+            if crate::cluster::multi_raft::ShardLeaderRouter::is_propose_outcome_unknown(err) =>
+        {
+            CH_ERR_UNKNOWN_EXCEPTION
+        }
         DbError::Timeout(_) => CH_ERR_TIMEOUT_EXCEEDED,
+        DbError::QueryCancelled(_) => CH_ERR_QUERY_WAS_CANCELLED,
         DbError::ResourceExhausted(msg) => {
             let low = msg.to_ascii_lowercase();
             if low.contains("simultaneous") || low.contains("concurren") {
@@ -7383,8 +8142,10 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
         DbError::Corruption(_) | DbError::Codec(_) => CH_ERR_CORRUPTED_DATA,
         DbError::StorageFull(_) => CH_ERR_NOT_ENOUGH_SPACE,
         DbError::Io(e) if crate::error::is_storage_full_io(e) => CH_ERR_NOT_ENOUGH_SPACE,
-        // A node fault the client should retry, not a query to fix.
-        DbError::Unavailable { .. } => CH_ERR_UNKNOWN_EXCEPTION,
+        // A node fault or storage error the client should not treat as a syntax error.
+        DbError::Unavailable { .. } | DbError::Storage(_) | DbError::Io(_) => {
+            CH_ERR_UNKNOWN_EXCEPTION
+        }
         _ => CH_ERR_SYNTAX_ERROR,
     }
 }
@@ -8449,6 +9210,8 @@ mod tests {
         }
     }
 
+    impl ClickHouseTransport for Duplex {}
+
     /// Authenticates every caller as a superuser and counts the queries and inserts that reach it,
     /// answering each with an error.
     #[derive(Default)]
@@ -8544,6 +9307,7 @@ mod tests {
                 quota_key: String::new(),
                 supplied_key: None,
                 principal: handler.authenticate(None).unwrap(),
+                readonly: crate::server::ch_http_format::ClickHouseReadOnlyMode::Off,
             };
             let mut conn = Duplex {
                 input: Cursor::new(query_packet_bytes(settings, sql)),
@@ -8583,5 +9347,175 @@ mod tests {
         assert_eq!(reached, 1, "an insert without lww_scope reaches the handler");
         let (_, message) = exception(&output);
         assert!(!message.contains("lww_scope"), "{message}");
+    }
+
+    #[test]
+    fn zoned_datetime_native_wire_and_json_text_parity() {
+        use crate::storage::custom_tables::CustomColType;
+
+        // UTC zone is preserved on the Native wire (zero offset), while non-UTC zones are
+        // stripped to unzoned DateTime / DateTime64(P) so clients encode/decode UTC ticks
+        // matching SQL INSERT, HTTP, and PGwire (including inside nested wrappers).
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("UTC".into()))).to_wire_name(),
+            "DateTime('UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("America/New_York".into())))
+                .to_wire_name(),
+            "DateTime"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(3, "UTC".into()))
+                .to_wire_name(),
+            "DateTime64(3, 'UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(
+                3,
+                "America/New_York".into()
+            ))
+            .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Nullable(Box::new(
+                CustomColType::DateTime64Tz(3, "America/New_York".into())
+            )))
+            .to_wire_name(),
+            "Nullable(DateTime64(3))"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::LowCardinality(Box::new(
+                CustomColType::DateTime(Some("Europe/London".into()))
+            )))
+            .to_wire_name(),
+            "LowCardinality(DateTime)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Array(Box::new(
+                CustomColType::DateTime64Tz(3, "America/New_York".into())
+            )))
+            .to_wire_name(),
+            "Array(DateTime64(3))"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Tuple(vec![CustomColType::DateTime(
+                Some("America/New_York".into())
+            )]))
+            .to_wire_name(),
+            "Tuple(DateTime)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Map(
+                Box::new(CustomColType::String),
+                Box::new(CustomColType::DateTime64Tz(6, "Europe/Paris".into()))
+            ))
+            .to_wire_name(),
+            "Map(String, DateTime64(6))"
+        );
+        assert_eq!(
+            ChType::parse("DateTime64(3, 'America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            ChType::parse("DateTime('America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime"
+        );
+
+        // Read-time HTTP JSON formatter matches SQL wall-clock literals across positive,
+        // near-epoch, and pre-epoch timestamps for P < 9, leaving DateTime64(9) as integer ns.
+        let cases = [
+            (1_797_597_296_789_000_000i64, 3u32, "2026-12-18 12:34:56.789"),
+            (1_797_597_296_000_000_000i64, 0u32, "2026-12-18 12:34:56"),
+            (1_123_456_000i64, 6u32, "1970-01-01 00:00:01.123456"),
+            (-500_000_000i64, 3u32, "1969-12-31 23:59:59.500"),
+            (1_500_000_000i64, 9u32, "1970-01-01 00:00:01.500000000"),
+        ];
+        for (ns, scale, expected) in cases {
+            let formatted = format_ch_datetime_ns(ns, scale);
+            assert_eq!(formatted, expected, "ns={ns} scale={scale}");
+            assert_eq!(parse_iso8601_to_ns(&formatted), Some(ns), "roundtrip {expected}");
+        }
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_000_000),
+                "DateTime64(3, 'America/New_York')"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56.789")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_000_000_000),
+                "Nullable(DateTime('UTC'))"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_123_456),
+                "DateTime64(9)"
+            ),
+            None
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::String("2026-12-18 12:34:56.789".into()),
+                "DateTime64(3)"
+            ),
+            None
+        );
+        assert_eq!(ch_datetime_json_text_cell(&JsonValue::Null, "DateTime"), None);
+
+        // HTTP FORMAT Native block: DateTime/DateTime64 wire columns decode directly to UTC epoch
+        // nanoseconds, while integer-typed wire columns stay stored as supplied without rescaling
+        // or saturation.
+        let mut blk = Vec::new();
+        write_varint(&mut blk, 6).unwrap(); // ncols
+        write_varint(&mut blk, 1).unwrap(); // nrows
+        write_ch_string(&mut blk, "s_u32").unwrap();
+        write_ch_string(&mut blk, "UInt32").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "ms_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+        write_ch_string(&mut blk, "ns_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789_000_000i64.to_le_bytes());
+        write_ch_string(&mut blk, "min_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&i64::MIN.to_le_bytes());
+        write_ch_string(&mut blk, "dt_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime('UTC')").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "dt64_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime64(3, 'America/New_York')").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+
+        let (_, decoded) = decode_http_native_blocks(&blk).unwrap();
+        assert_eq!(decoded[0].get("s_u32"), Some(&JsonValue::Int(1_797_597_296)));
+        assert_eq!(
+            decoded[0].get("ms_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789))
+        );
+        assert_eq!(
+            decoded[0].get("ns_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+        assert_eq!(decoded[0].get("min_i64"), Some(&JsonValue::Int(i64::MIN)));
+        assert_eq!(
+            decoded[0].get("dt_wire"),
+            Some(&JsonValue::Int(1_797_597_296_000_000_000))
+        );
+        assert_eq!(
+            decoded[0].get("dt64_wire"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
     }
 }
