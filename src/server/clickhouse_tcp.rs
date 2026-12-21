@@ -3637,10 +3637,24 @@ fn custom_col_type_to_ch_type(ty: &crate::storage::custom_tables::CustomColType)
         CustomColType::Date => ChType::Date,
         CustomColType::Date32 => ChType::Date32,
         CustomColType::DateTime(None) => ChType::DateTime,
-        CustomColType::DateTime(Some(zone)) => ChType::DateTimeTz(zone.clone()),
+        CustomColType::DateTime(Some(zone)) => {
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTimeTz(zone.clone())
+            } else {
+                // Zone names are metadata; calendar operations use UTC. Do not advertise an
+                // unapplied non-UTC zone on the Native wire, or clients shift naive datetimes
+                // away from SQL/HTTP/PGwire.
+                ChType::DateTime
+            }
+        }
         CustomColType::DateTime64(p) => ChType::DateTime64(u32::from(*p).min(9)),
         CustomColType::DateTime64Tz(p, zone) => {
-            ChType::DateTime64Tz(u32::from(*p).min(9), zone.clone())
+            let scale = u32::from(*p).min(9);
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTime64Tz(scale, zone.clone())
+            } else {
+                ChType::DateTime64(scale)
+            }
         }
         CustomColType::IPv4 => ChType::IPv4,
         CustomColType::IPv6 => ChType::IPv6,
@@ -6979,6 +6993,60 @@ fn ch_civil_from_days(z: i64) -> (i64, u32, u32) {
     (y.clamp(i64::MIN as i128, i64::MAX as i128) as i64, m as u32, d as u32)
 }
 
+/// Format UTC epoch nanoseconds as `YYYY-MM-DD HH:MM:SS` (scale 0) or
+/// `YYYY-MM-DD HH:MM:SS.<frac>` (scale 1..=9), matching SQL text representation.
+pub(crate) fn format_ch_datetime_ns(ns: i64, scale: u32) -> String {
+    let scale = scale.min(9);
+    let secs = ns.div_euclid(1_000_000_000);
+    let subsec_ns = ns.rem_euclid(1_000_000_000) as u64;
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let (y, m, d) = ch_civil_from_days(days);
+    let hh = secs_of_day / 3_600;
+    let mm = (secs_of_day % 3_600) / 60;
+    let ss = secs_of_day % 60;
+    if scale == 0 {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+    } else {
+        let div = 10u64.pow(9 - scale);
+        let frac = subsec_ns / div;
+        let width = scale as usize;
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:0width$}")
+    }
+}
+
+/// ClickHouse HTTP `JSONEachRow` / `JSON` text for an integer cell in a column declared
+/// `DateTime`, `DateTime('tz')`, `DateTime64(P)`, or `DateTime64(P, 'tz')` with `P < 9` (also
+/// inside any number of `Nullable(...)` / `LowCardinality(...)` wrappers): UTC
+/// `YYYY-MM-DD HH:MM:SS[.frac]`, matching SQL string literal inserts without changing the stored
+/// `Int64` nanosecond representation.
+///
+/// Leaves `DateTime64(9)` as integer nanoseconds and leaves non-`Int` cells (strings, nulls,
+/// floats, booleans) untouched.
+pub(crate) fn ch_datetime_json_text_cell(v: &JsonValue, col_type: &str) -> Option<String> {
+    let JsonValue::Int(ns) = *v else {
+        return None;
+    };
+    let mut ty = col_type.trim();
+    while let Some(inner) = strip_ascii_ci_wrapper(ty, "Nullable(")
+        .or_else(|| strip_ascii_ci_wrapper(ty, "LowCardinality("))
+    {
+        ty = inner.trim();
+    }
+    let parsed = crate::storage::custom_tables::CustomColType::parse_ch_type(ty).ok()?;
+    let scale = match parsed {
+        crate::storage::custom_tables::CustomColType::DateTime(_) => 0u32,
+        crate::storage::custom_tables::CustomColType::DateTime64(p)
+        | crate::storage::custom_tables::CustomColType::DateTime64Tz(p, _)
+            if p < 9 =>
+        {
+            u32::from(p)
+        }
+        _ => return None,
+    };
+    Some(format_ch_datetime_ns(ns, scale))
+}
+
 fn ticks_to_nanos(ticks: i64, scale: u32) -> i64 {
     if scale >= 9 {
         ticks
@@ -9245,5 +9313,175 @@ mod tests {
         assert_eq!(reached, 1, "an insert without lww_scope reaches the handler");
         let (_, message) = exception(&output);
         assert!(!message.contains("lww_scope"), "{message}");
+    }
+
+    #[test]
+    fn zoned_datetime_native_wire_and_json_text_parity() {
+        use crate::storage::custom_tables::CustomColType;
+
+        // UTC zone is preserved on the Native wire (zero offset), while non-UTC zones are
+        // stripped to unzoned DateTime / DateTime64(P) so clients encode/decode UTC ticks
+        // matching SQL INSERT, HTTP, and PGwire (including inside nested wrappers).
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("UTC".into()))).to_wire_name(),
+            "DateTime('UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("America/New_York".into())))
+                .to_wire_name(),
+            "DateTime"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(3, "UTC".into()))
+                .to_wire_name(),
+            "DateTime64(3, 'UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(
+                3,
+                "America/New_York".into()
+            ))
+            .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Nullable(Box::new(
+                CustomColType::DateTime64Tz(3, "America/New_York".into())
+            )))
+            .to_wire_name(),
+            "Nullable(DateTime64(3))"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::LowCardinality(Box::new(
+                CustomColType::DateTime(Some("Europe/London".into()))
+            )))
+            .to_wire_name(),
+            "LowCardinality(DateTime)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Array(Box::new(
+                CustomColType::DateTime64Tz(3, "America/New_York".into())
+            )))
+            .to_wire_name(),
+            "Array(DateTime64(3))"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Tuple(vec![CustomColType::DateTime(
+                Some("America/New_York".into())
+            )]))
+            .to_wire_name(),
+            "Tuple(DateTime)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Map(
+                Box::new(CustomColType::String),
+                Box::new(CustomColType::DateTime64Tz(6, "Europe/Paris".into()))
+            ))
+            .to_wire_name(),
+            "Map(String, DateTime64(6))"
+        );
+        assert_eq!(
+            ChType::parse("DateTime64(3, 'America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            ChType::parse("DateTime('America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime"
+        );
+
+        // Read-time HTTP JSON formatter matches SQL wall-clock literals across positive,
+        // near-epoch, and pre-epoch timestamps for P < 9, leaving DateTime64(9) as integer ns.
+        let cases = [
+            (1_797_597_296_789_000_000i64, 3u32, "2026-12-18 12:34:56.789"),
+            (1_797_597_296_000_000_000i64, 0u32, "2026-12-18 12:34:56"),
+            (1_123_456_000i64, 6u32, "1970-01-01 00:00:01.123456"),
+            (-500_000_000i64, 3u32, "1969-12-31 23:59:59.500"),
+            (1_500_000_000i64, 9u32, "1970-01-01 00:00:01.500000000"),
+        ];
+        for (ns, scale, expected) in cases {
+            let formatted = format_ch_datetime_ns(ns, scale);
+            assert_eq!(formatted, expected, "ns={ns} scale={scale}");
+            assert_eq!(parse_iso8601_to_ns(&formatted), Some(ns), "roundtrip {expected}");
+        }
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_000_000),
+                "DateTime64(3, 'America/New_York')"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56.789")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_000_000_000),
+                "Nullable(DateTime('UTC'))"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_123_456),
+                "DateTime64(9)"
+            ),
+            None
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::String("2026-12-18 12:34:56.789".into()),
+                "DateTime64(3)"
+            ),
+            None
+        );
+        assert_eq!(ch_datetime_json_text_cell(&JsonValue::Null, "DateTime"), None);
+
+        // HTTP FORMAT Native block: DateTime/DateTime64 wire columns decode directly to UTC epoch
+        // nanoseconds, while integer-typed wire columns stay stored as supplied without rescaling
+        // or saturation.
+        let mut blk = Vec::new();
+        write_varint(&mut blk, 6).unwrap(); // ncols
+        write_varint(&mut blk, 1).unwrap(); // nrows
+        write_ch_string(&mut blk, "s_u32").unwrap();
+        write_ch_string(&mut blk, "UInt32").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "ms_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+        write_ch_string(&mut blk, "ns_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789_000_000i64.to_le_bytes());
+        write_ch_string(&mut blk, "min_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&i64::MIN.to_le_bytes());
+        write_ch_string(&mut blk, "dt_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime('UTC')").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "dt64_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime64(3, 'America/New_York')").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+
+        let (_, decoded) = decode_http_native_blocks(&blk).unwrap();
+        assert_eq!(decoded[0].get("s_u32"), Some(&JsonValue::Int(1_797_597_296)));
+        assert_eq!(
+            decoded[0].get("ms_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789))
+        );
+        assert_eq!(
+            decoded[0].get("ns_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+        assert_eq!(decoded[0].get("min_i64"), Some(&JsonValue::Int(i64::MIN)));
+        assert_eq!(
+            decoded[0].get("dt_wire"),
+            Some(&JsonValue::Int(1_797_597_296_000_000_000))
+        );
+        assert_eq!(
+            decoded[0].get("dt64_wire"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
     }
 }
