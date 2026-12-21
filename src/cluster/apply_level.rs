@@ -27,8 +27,8 @@
 //!
 //! | Level | Meaning |
 //! |-------|---------|
-//! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers; an MCAP upload entry whose leader stamped it with `mcap_spec_decode` (no known peer lacked `MCAP_SPEC_DECODE_CAPABILITY`) decodes spec `DataEnd` (`0x0F`) and linked-block LZ4 (`B.Indep=0`). A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
-//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), positional `null` preservation and element validation for sensor frames ([`LEVEL_SENSOR_FRAME_NULL_ALIGNMENT`]), spec `DataEnd` (`0x0F`) and linked-block LZ4 decoding for MCAP uploads ([`LEVEL_MCAP_SPEC_DECODE`]), and durable-storage trace-tenant lookup in geo-residency write gates on cache miss ([`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`]). |
+//! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers; an MCAP upload entry whose leader stamped it with `mcap_spec_decode` (every peer advertised `MCAP_SPEC_DECODE_CAPABILITY`) decodes spec `DataEnd` (`0x0F`) and linked-block LZ4 (`B.Indep=0`). A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), positional `null` preservation and element validation for sensor frames ([`LEVEL_SENSOR_FRAME_NULL_ALIGNMENT`]), spec `DataEnd` (`0x0F`) and linked-block LZ4 decoding for MCAP uploads ([`LEVEL_MCAP_SPEC_DECODE`]), durable-storage trace-tenant lookup in geo-residency write gates on cache miss ([`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`]), route-level geo-residency checks on `POST /api/v1/memories` ([`LEVEL_MEMORY_HTTP_GEO_GATE`]), and wildcard/role/scope filtering on `POST /api/v1/rl/signals` tenant scopes ([`LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -121,14 +121,25 @@ pub const LEVEL_SENSOR_FRAME_NULL_ALIGNMENT: u32 = 2;
 /// First level at which Multi-Raft apply unconditionally decodes MCAP spec `DataEnd` (`0x0F`)
 /// records and dependent/linked-block LZ4 chunks (`B.Indep=0`). Below it, apply decodes those
 /// constructs only when the leader stamped the entry with `mcap_spec_decode` (after confirming
-/// no known peer lacks `MCAP_SPEC_DECODE_CAPABILITY`), while unstamped entries keep the earlier
-/// reader behaviour and still read legacy `0x0A` `DataEnd` records.
+/// every peer advertised `MCAP_SPEC_DECODE_CAPABILITY`), while unstamped entries keep the exact
+/// earlier reader behaviour (treating every `0x0A` record immediately as `DataEnd` and skipping
+/// `0x0F`).
 pub const LEVEL_MCAP_SPEC_DECODE: u32 = 2;
 
 /// First level at which Multi-Raft apply falls back to durable storage to resolve a missing
 /// `trace_id` tenant in geo-residency write gates (scores, RL signals, memories, and media).
 /// Below it, apply uses the in-memory trace tenant cache only.
 pub const LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP: u32 = 2;
+
+/// First level at which Multi-Raft apply enforces geo-residency checks inside HTTP
+/// `POST /api/v1/memories` (`store_memory_authorized`). Below it, replicated HTTP memory writes
+/// keep the earlier route behaviour without the geo check.
+pub const LEVEL_MEMORY_HTTP_GEO_GATE: u32 = 2;
+
+/// First level at which Multi-Raft apply filters wildcard, `scope:*`, and `role:*` markers out
+/// of `principal.tenant_scopes` before attributing `POST /api/v1/rl/signals`. Below it, a
+/// single-element `tenant_scopes` entry is passed directly to `put_rl_signal_for_tenant`.
+pub const LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)

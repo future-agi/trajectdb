@@ -1838,11 +1838,12 @@ pub const EDGE_SYNC_OWNER_CAPABILITY: &str = "edge_sync_owner";
 /// [`current_raft_apply_owner_resolved`].
 const RESOLVED_OWNER_ENVELOPE_KEY: &str = "resolved_owner";
 
-/// Capability, advertised like [`ERASURE_HALT_CAPABILITY`], of a build that decodes MCAP
+/// Capability, advertised like [`STRICT_WRITE_VALUES_CAPABILITY`], of a build that decodes MCAP
 /// uploads carrying official spec `DataEnd` (`0x0F`) or linked-block LZ4 (`B.Indep = 0`) when
 /// marked by the leader in the log envelope ([`MCAP_SPEC_DECODE_ENVELOPE_KEY`]). An earlier
-/// build fails those uploads with HTTP 500 and halts apply. While a replica whose capabilities
-/// were recorded lacks it, the leader refuses spec MCAP uploads retryably before the Raft log.
+/// build fails those uploads with HTTP 500 and halts apply. Until every peer has advertised it in
+/// a confirmed reply (`all_peers_advertise_locked`), the leader refuses spec MCAP uploads
+/// retryably before the Raft log.
 pub const MCAP_SPEC_DECODE_CAPABILITY: &str = "mcap_spec_decode";
 
 /// Log envelope key, next to `purge_floor_ns`, with which a shard leader on this release marks an
@@ -8887,7 +8888,7 @@ impl ShardRaftGroup {
         // Image and edge-sync owners are recorded only for entries the leader marked.
         let _owner_resolved = ScopedRaftApplyOwnerResolved::enter(envelope.owner_resolved);
         // Spec MCAP (0x0F DataEnd / linked-block LZ4) at apply level 1 runs only for entries
-        // the leader marked after confirming no known peer lacks MCAP_SPEC_DECODE_CAPABILITY.
+        // the leader marked after confirming every peer advertised MCAP_SPEC_DECODE_CAPABILITY.
         let _mcap_spec_decode = ScopedRaftApplyMcapSpecDecode::enter(envelope.mcap_spec_decode);
         match self.apply_single_entry_inner(
             cmd,
@@ -11376,14 +11377,14 @@ impl ShardRaftGroup {
                 )));
             }
             // An older build cannot decode spec 0x0F DataEnd or linked-block LZ4 (B.Indep=0)
-            // MCAP uploads and halts apply with HTTP 500. Pause such uploads retryably while any
-            // known peer lacks MCAP_SPEC_DECODE_CAPABILITY.
+            // MCAP uploads and halts apply with HTTP 500. Pause such uploads retryably until every
+            // peer has confirmed MCAP_SPEC_DECODE_CAPABILITY (matching strict_write_values so an
+            // unreached or restarted peer on an earlier release cannot receive a stamped entry).
             if mcap_spec_decode
-                && let Err(reason) =
-                    Self::check_no_known_peer_lacks_op_locked(&rt, MCAP_SPEC_DECODE_CAPABILITY)
+                && !Self::all_peers_advertise_locked(&rt, MCAP_SPEC_DECODE_CAPABILITY)
             {
                 return Err(DbError::ResourceExhausted(format!(
-                    "shard {} spec MCAP uploads (0x0F DataEnd or linked-block LZ4) are paused during a rolling upgrade: {reason}; retry after every replica runs this release",
+                    "shard {} spec MCAP uploads (0x0F DataEnd or linked-block LZ4) are paused during a rolling upgrade until every peer advertises '{MCAP_SPEC_DECODE_CAPABILITY}'; retry after every replica runs this release",
                     self.shard_id
                 )));
             }
@@ -30800,6 +30801,111 @@ mod tests {
         let (_, _, strict) =
             MultiRaftCmd::from_log_bytes_strict(&spans.to_log_bytes_marking_owner(true, false))?;
         assert!(!strict, "only SQL entries carry the stamp");
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// A leader proposes and stamps a spec MCAP upload (`0x0F` `DataEnd` or linked-block LZ4)
+    /// only once every peer has confirmed `MCAP_SPEC_DECODE_CAPABILITY`. Unknown, older, or
+    /// unconfirmed peers pause the upload retryably (`ResourceExhausted`) before the Raft log.
+    #[test]
+    fn leader_pauses_spec_mcap_until_every_peer_advertises_capability() -> Result<()> {
+        use crate::ingest::mcap::{
+            McapCompression, McapHeader, McapMessage, McapWriteOptions, McapWriter,
+        };
+        let dir = temp_dir("mcap_spec_decode_gate");
+        let group = purge_test_group(&dir)?;
+        group.trigger_election()?;
+        group.apply_committed()?;
+        let mut w = McapWriter::new(
+            McapHeader::default(),
+            McapWriteOptions {
+                compression: McapCompression::None,
+                use_chunks: false,
+                chunk_target_bytes: 1024,
+            },
+        );
+        let sid = w.add_schema("s", "raw", b"")?;
+        let cid = w.add_channel(sid, "/t", "raw", BTreeMap::new())?;
+        w.write_message(&McapMessage {
+            channel_id: cid,
+            sequence: 0,
+            log_time: 100,
+            publish_time: 100,
+            data: b"ok".to_vec(),
+        })?;
+        let spec_mcap = w.finish()?;
+        let make_cmd = || {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/x-mcap".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(&spec_mcap),
+                headers,
+                auth_token: None,
+                principal: None,
+            }
+        };
+        let assert_mcap_gate_refusal = |res: Result<std::result::Result<(u64, u64, usize), NotLeader>>,
+                                        label: &str| {
+            match res {
+                Err(DbError::ResourceExhausted(msg)) => assert!(
+                    msg.contains(MCAP_SPEC_DECODE_CAPABILITY),
+                    "{label}: expected {MCAP_SPEC_DECODE_CAPABILITY} gate refusal, got: {msg}"
+                ),
+                other => panic!("{label}: expected ResourceExhausted, got: {other:?}"),
+            }
+        };
+
+        group.runtime.lock().unwrap().node.peers = vec![2, 3];
+        // Quorum supports apply_local_http_write (node 1 + peer 2), while peer 3 is unknown.
+        group.record_peer_ops(2, Some(all_ops()));
+        assert_mcap_gate_refusal(
+            group.propose_cmd_local(make_cmd(), None),
+            "peer 3 unknown",
+        );
+        // Peer 3 runs an earlier build that supports apply_local_http_write without mcap_spec_decode.
+        let ops_without_mcap: Vec<String> = all_ops()
+            .into_iter()
+            .filter(|op| op != MCAP_SPEC_DECODE_CAPABILITY)
+            .collect();
+        group.record_peer_ops(3, Some(ops_without_mcap));
+        assert_mcap_gate_refusal(
+            group.propose_cmd_local(make_cmd(), None),
+            "peer 3 lacks mcap_spec_decode",
+        );
+        // Peer 3 advertised mcap_spec_decode, then had a failed RPC leaving caps unconfirmed.
+        group.record_peer_ops(3, Some(all_ops()));
+        group.unconfirm_peer_snapshot_caps(3);
+        assert_mcap_gate_refusal(
+            group.propose_cmd_local(make_cmd(), None),
+            "peer 3 unconfirmed after failed RPC",
+        );
+        // Peer 3 re-confirms -> proposal succeeds and carries the mcap_spec_decode envelope stamp.
+        group.record_peer_ops(3, Some(all_ops()));
+        let (idx, _, _) = group
+            .propose_cmd_local(make_cmd(), None)?
+            .expect("leader must accept once every peer advertises mcap_spec_decode");
+        let raw = group
+            .runtime
+            .lock()
+            .unwrap()
+            .node
+            .log
+            .iter()
+            .find(|e| e.index == idx)
+            .expect("appended log entry")
+            .command
+            .clone();
+        let (_, env) = MultiRaftCmd::decode_log_entry(&raw)?;
+        assert!(
+            env.mcap_spec_decode,
+            "committed spec MCAP entry must carry mcap_spec_decode envelope stamp"
+        );
         drop(group);
         let _ = fs::remove_dir_all(dir);
         Ok(())

@@ -3318,8 +3318,12 @@ fn store_memory_authorized(
             "memories",
         )?;
     }
-    db.enforce_geo_residency_for_memory(&mem)
-        .map_err(|e| (e.http_status(), e.to_string()))?;
+    if !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_MEMORY_HTTP_GEO_GATE,
+    ) {
+        db.enforce_geo_residency_for_memory(&mem)
+            .map_err(|e| (e.http_status(), e.to_string()))?;
+    }
 
     let mut guard = db
         .inner
@@ -3523,17 +3527,23 @@ fn handle_put_rl_signal(
         })
         .or_else(|| {
             if principal.tenant_scopes.len() == 1 {
-                principal
-                    .tenant_scopes
-                    .first()
-                    .filter(|s| {
-                        let s = s.trim();
-                        !s.is_empty()
-                            && s != "*"
-                            && !s.starts_with("scope:")
-                            && !s.starts_with("role:")
-                    })
-                    .cloned()
+                if crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER,
+                ) {
+                    principal.tenant_scopes.first().cloned()
+                } else {
+                    principal
+                        .tenant_scopes
+                        .first()
+                        .filter(|s| {
+                            let s = s.trim();
+                            !s.is_empty()
+                                && s != "*"
+                                && !s.starts_with("scope:")
+                                && !s.starts_with("role:")
+                        })
+                        .cloned()
+                }
             } else {
                 None
             }

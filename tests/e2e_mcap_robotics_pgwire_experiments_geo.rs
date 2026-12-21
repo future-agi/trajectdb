@@ -15,14 +15,17 @@ use std::time::Duration;
 
 use trajectdb::cluster::apply_level::{
     ApplyLevelScope, LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP, LEVEL_MCAP_SPEC_DECODE,
+    LEVEL_MEMORY_HTTP_GEO_GATE, LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER,
     LEVEL_SENSOR_FRAME_NULL_ALIGNMENT,
 };
 use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
 use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::engine::AuthenticatedPrincipal;
 use trajectdb::ingest::mcap::{
     McapCompression, McapHeader, McapMessage, McapWriteOptions, McapWriter, crc32_ieee, read_mcap,
     read_mcap_strict,
 };
+use trajectdb::memory::MemoryRecord;
 use trajectdb::model::eval::{EvalScore, Experiment, ScoreSource};
 use trajectdb::model::ids::{SpanId, TraceId, now_unix_nanos};
 use trajectdb::model::rl::RlSignal;
@@ -30,7 +33,7 @@ use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::robotics::SensorFrame;
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::pgwire::spawn_pgwire_server;
-use trajectdb::server::routes::handle_request;
+use trajectdb::server::routes::{handle_request, handle_request_with_principal};
 use trajectdb::{DbConfig, TrajectDb};
 
 struct TempDir(PathBuf);
@@ -1498,6 +1501,93 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
             },
         );
         assert_eq!(resp_legacy.status, 201);
+
+        // Unstamped level-1 apply must match dev's immediate 0x0A DataEnd checks even when
+        // Footer.summary_start == 0 (CRC mismatch, duplicate 0x0A, wrong length, and
+        // Message-after-DataEnd).
+        let build_summaryless = |after_msg: &[(u8, Vec<u8>)]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(SPEC_MCAP_MAGIC);
+            let mut hdr = Vec::new();
+            push_mcap_str(&mut hdr, "ros2");
+            push_mcap_str(&mut hdr, "lvl1-0x0a-parity");
+            push_mcap_rec(&mut b, SPEC_OP_HEADER, &hdr);
+            let sb = build_spec_schema_body(1, "s", "raw", b"");
+            let cb = build_spec_channel_body(1, 1, "/t", "raw");
+            let mb = build_spec_message_body(1, 0, 100, 100, b"ok");
+            push_mcap_rec(&mut b, SPEC_OP_SCHEMA, &sb);
+            push_mcap_rec(&mut b, SPEC_OP_CHANNEL, &cb);
+            push_mcap_rec(&mut b, SPEC_OP_MESSAGE, &mb);
+            for (op, body) in after_msg {
+                push_mcap_rec(&mut b, *op, body);
+            }
+            // Footer with summary_start=0, summary_offset_start=0, summary_crc=0
+            let mut ftr = Vec::with_capacity(20);
+            ftr.extend_from_slice(&0u64.to_le_bytes());
+            ftr.extend_from_slice(&0u64.to_le_bytes());
+            ftr.extend_from_slice(&0u32.to_le_bytes());
+            push_mcap_rec(&mut b, SPEC_OP_FOOTER, &ftr);
+            b.extend_from_slice(SPEC_MCAP_MAGIC);
+            b
+        };
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(SPEC_MCAP_MAGIC);
+        let mut hdr = Vec::new();
+        push_mcap_str(&mut hdr, "ros2");
+        push_mcap_str(&mut hdr, "lvl1-0x0a-parity");
+        push_mcap_rec(&mut prefix, SPEC_OP_HEADER, &hdr);
+        let sb = build_spec_schema_body(1, "s", "raw", b"");
+        let cb = build_spec_channel_body(1, 1, "/t", "raw");
+        let mb = build_spec_message_body(1, 0, 100, 100, b"ok");
+        push_mcap_rec(&mut prefix, SPEC_OP_SCHEMA, &sb);
+        push_mcap_rec(&mut prefix, SPEC_OP_CHANNEL, &cb);
+        push_mcap_rec(&mut prefix, SPEC_OP_MESSAGE, &mb);
+        let valid_crc = crc32_ieee(&prefix);
+        let wrong_crc = valid_crc ^ 0xDEAD_BEEF;
+
+        let lvl1_bad_cases = [
+            (
+                "0x0A wrong CRC with summary_start=0",
+                build_summaryless(&[(SPEC_OP_ATTACHMENT_INDEX, wrong_crc.to_le_bytes().to_vec())]),
+            ),
+            (
+                "duplicate 0x0A with summary_start=0",
+                build_summaryless(&[
+                    (SPEC_OP_ATTACHMENT_INDEX, valid_crc.to_le_bytes().to_vec()),
+                    (SPEC_OP_ATTACHMENT_INDEX, valid_crc.to_le_bytes().to_vec()),
+                ]),
+            ),
+            (
+                "0x0A body len != 4 with summary_start=0",
+                build_summaryless(&[(SPEC_OP_ATTACHMENT_INDEX, vec![1, 2, 3, 4, 5, 6, 7, 8])]),
+            ),
+            (
+                "Message after 0x0A with summary_start=0",
+                build_summaryless(&[
+                    (SPEC_OP_ATTACHMENT_INDEX, valid_crc.to_le_bytes().to_vec()),
+                    (SPEC_OP_MESSAGE, mb.clone()),
+                ]),
+            ),
+        ];
+        for (label, bytes) in lvl1_bad_cases {
+            let r = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/robotics/mcap".into(),
+                    query: String::new(),
+                    headers: headers.clone(),
+                    body: bytes,
+                },
+            );
+            assert_eq!(
+                r.status,
+                500,
+                "unstamped level-1 MCAP apply must reject {label} like v1.12.0, got {}: {}",
+                r.status,
+                String::from_utf8_lossy(&r.body)
+            );
+        }
     }
     {
         let _lvl2 = ApplyLevelScope::enter(LEVEL_MCAP_SPEC_DECODE);
@@ -1853,7 +1943,7 @@ fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
     }
 
     let db = open_geo_db(dir.0.as_path());
-    let cases = [
+    let cache_only_http_cases = [
         (
             "/api/v1/scores",
             format!(
@@ -1869,13 +1959,6 @@ fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
             ),
         ),
         (
-            "/api/v1/memories",
-            format!(
-                r#"{{"memory_id":"mem_lvl","content":"hi","source_trace_id":"{}"}}"#,
-                eu_traces[2].to_hex()
-            ),
-        ),
-        (
             "/api/v1/media/image",
             format!(
                 r#"{{"width":1,"height":1,"pixel_format":"gray8","pixels_b64":"AA==","trace_id":"{}"}}"#,
@@ -1883,11 +1966,21 @@ fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
             ),
         ),
     ];
+    let mem_eu_body = format!(
+        r#"{{"memory_id":"mem_lvl_eu","content":"hi","source_trace_id":"{}"}}"#,
+        eu_traces[2].to_hex()
+    );
+    let mem_unreg_body =
+        r#"{"memory_id":"mem_lvl_unreg","content":"hi","attributes":{"tenant_id":"us-other"}}"#;
 
-    // Level 1: cache-only lookup -> 403 geo_residency_violation on all four endpoints
+    // Level 1:
+    // - scores, rl_signals, media/image (and engine db.put_memory) use cache-only lookup -> 403/Err
+    //   on cache miss (matching v1.12.0).
+    // - HTTP POST /api/v1/memories skips the route-level geo check at level 1 -> 201 even for an
+    //   unregistered tenant (matching v1.12.0 where store_memory_authorized had no geo gate).
     {
         let _lvl1 = ApplyLevelScope::enter(LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP - 1);
-        for (path, body) in &cases {
+        for (path, body) in &cache_only_http_cases {
             let resp = handle_request(
                 &db,
                 &HttpRequest {
@@ -1905,12 +1998,36 @@ fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
                 String::from_utf8_lossy(&resp.body)
             );
         }
+
+        let direct_mem = MemoryRecord::from_json(&json::parse(&mem_eu_body).unwrap()).unwrap();
+        assert!(
+            db.put_memory(direct_mem).is_err(),
+            "level-1 db.put_memory must deny on cache miss like v1.12.0"
+        );
+
+        let resp_mem_unreg = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/memories".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: mem_unreg_body.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            resp_mem_unreg.status,
+            201,
+            "level-1 HTTP POST /api/v1/memories must match v1.12.0 (no route geo gate): {}",
+            String::from_utf8_lossy(&resp_mem_unreg.body)
+        );
     }
 
-    // Level 2: storage fallback enabled -> 201 on all four endpoints
+    // Level 2: storage fallback enabled on all four paths AND route-level geo gate active on
+    // POST /api/v1/memories (EU-pinned trace succeeds with 201; unregistered tenant gets 403).
     {
-        let _lvl2 = ApplyLevelScope::enter(LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP);
-        for (path, body) in &cases {
+        let _lvl2 = ApplyLevelScope::enter(LEVEL_MEMORY_HTTP_GEO_GATE);
+        for (path, body) in &cache_only_http_cases {
             let resp = handle_request(
                 &db,
                 &HttpRequest {
@@ -1928,5 +2045,332 @@ fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
                 String::from_utf8_lossy(&resp.body)
             );
         }
+
+        let resp_mem_eu = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/memories".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: mem_eu_body.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            resp_mem_eu.status,
+            201,
+            "level-2 POST /api/v1/memories must resolve EU trace tenant from storage: {}",
+            String::from_utf8_lossy(&resp_mem_eu.body)
+        );
+
+        let resp_mem_unreg = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/memories".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: mem_unreg_body.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            resp_mem_unreg.status,
+            403,
+            "level-2 POST /api/v1/memories must reject unregistered tenant: {}",
+            String::from_utf8_lossy(&resp_mem_unreg.body)
+        );
+    }
+
+    // Direct HTTP write (outside Multi-Raft apply): route geo gate + storage lookup both active.
+    let direct_unreg = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: mem_unreg_body.as_bytes().to_vec(),
+        },
+    );
+    assert_eq!(direct_unreg.status, 403);
+    let direct_eu = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: mem_eu_body.as_bytes().to_vec(),
+        },
+    );
+    assert_eq!(direct_eu.status, 201);
+}
+
+// ============================================================================
+// Test 10: Official Foxglove python-mcap fixture (0x0F DataEnd, 0x0A AttachmentIndex,
+//          real linked-block LZ4 B.Indep=0 with cross-block back-references)
+// ============================================================================
+
+const OFFICIAL_MCAP_LZ4_LINKED_FIXTURE: &[u8] =
+    include_bytes!("fixtures/official_mcap_v0_lz4_linked.mcap");
+
+#[test]
+fn official_writer_mcap_fixture_lz4_linked_and_spec_opcodes() {
+    // 1. Verify the committed official python-mcap fixture contains spec 0x0F DataEnd,
+    //    spec 0x0A AttachmentIndex, and a Chunk with LZ4 linked blocks (B.Indep == 0).
+    assert_eq!(&OFFICIAL_MCAP_LZ4_LINKED_FIXTURE[..8], SPEC_MCAP_MAGIC);
+    assert_eq!(
+        &OFFICIAL_MCAP_LZ4_LINKED_FIXTURE[OFFICIAL_MCAP_LZ4_LINKED_FIXTURE.len() - 8..],
+        SPEC_MCAP_MAGIC
+    );
+    let mut saw_0f = false;
+    let mut saw_0a = false;
+    let mut saw_linked_lz4 = false;
+    let mut pos = 8usize;
+    let body_end = OFFICIAL_MCAP_LZ4_LINKED_FIXTURE.len() - 8;
+    while pos < body_end {
+        let op = OFFICIAL_MCAP_LZ4_LINKED_FIXTURE[pos];
+        pos += 1;
+        let len = u64::from_le_bytes(
+            OFFICIAL_MCAP_LZ4_LINKED_FIXTURE[pos..pos + 8]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        pos += 8;
+        let body = &OFFICIAL_MCAP_LZ4_LINKED_FIXTURE[pos..pos + len];
+        pos += len;
+        if op == SPEC_OP_DATA_END {
+            saw_0f = true;
+        } else if op == SPEC_OP_ATTACHMENT_INDEX {
+            saw_0a = true;
+        } else if op == SPEC_OP_CHUNK {
+            let comp_len = u32::from_le_bytes(body[28..32].try_into().unwrap()) as usize;
+            let comp_name = std::str::from_utf8(&body[32..32 + comp_len]).unwrap();
+            let rec_off = 32 + comp_len + 8;
+            if comp_name == "lz4" && (body[rec_off + 4] & 0x20) == 0 {
+                saw_linked_lz4 = true;
+            }
+        }
+    }
+    assert!(saw_0f, "official fixture must contain 0x0F DataEnd");
+    assert!(saw_0a, "official fixture must contain 0x0A AttachmentIndex");
+    assert!(
+        saw_linked_lz4,
+        "official fixture must contain LZ4 chunk with B.Indep == 0"
+    );
+
+    // 2. read_mcap and read_mcap_strict decode the official fixture cleanly.
+    let ep_strict = read_mcap_strict(OFFICIAL_MCAP_LZ4_LINKED_FIXTURE)
+        .expect("read_mcap_strict must decode official python-mcap linked-LZ4 fixture");
+    let ep = read_mcap(OFFICIAL_MCAP_LZ4_LINKED_FIXTURE)
+        .expect("read_mcap must decode official python-mcap linked-LZ4 fixture");
+    assert!(
+        ep_strict.header.library.starts_with("python-mcap"),
+        "unexpected fixture library: {}",
+        ep_strict.header.library
+    );
+    assert_eq!(ep_strict.messages.len(), 160);
+    assert_eq!(ep.messages.len(), 160);
+    assert_eq!(ep_strict.schemas.len(), 1);
+    assert_eq!(ep_strict.channels.len(), 1);
+    assert_eq!(ep_strict.chunks_read, 1);
+    let stats = ep_strict.statistics.as_ref().expect("statistics present");
+    assert_eq!(stats.message_count, 160);
+    assert_eq!(stats.attachment_count, 1);
+    let first_msg: JsonValue =
+        json::parse(std::str::from_utf8(&ep_strict.messages[0].data).unwrap()).unwrap();
+    let last_msg: JsonValue =
+        json::parse(std::str::from_utf8(&ep_strict.messages[159].data).unwrap()).unwrap();
+    assert_eq!(first_msg.get("step_index").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(last_msg.get("step_index").and_then(JsonValue::as_u64), Some(159));
+
+    // 3. HTTP direct write, level-1 unstamped (500), level-2 (201), and real Multi-Raft shard (201).
+    let dir = TempDir::new("official_mcap_fixture");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/x-mcap".into());
+
+    let direct_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/mcap".into(),
+            query: String::new(),
+            headers: headers.clone(),
+            body: OFFICIAL_MCAP_LZ4_LINKED_FIXTURE.to_vec(),
+        },
+    );
+    assert_eq!(
+        direct_resp.status,
+        201,
+        "direct HTTP ingest of official MCAP fixture must succeed: {}",
+        String::from_utf8_lossy(&direct_resp.body)
+    );
+
+    {
+        let _lvl1 = ApplyLevelScope::enter(LEVEL_MCAP_SPEC_DECODE - 1);
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                headers: headers.clone(),
+                body: OFFICIAL_MCAP_LZ4_LINKED_FIXTURE.to_vec(),
+            },
+        );
+        assert_eq!(
+            resp.status, 500,
+            "unstamped level-1 apply must reject official linked-LZ4/0x0F fixture like v1.12.0"
+        );
+    }
+
+    {
+        let _lvl2 = ApplyLevelScope::enter(LEVEL_MCAP_SPEC_DECODE);
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                headers: headers.clone(),
+                body: OFFICIAL_MCAP_LZ4_LINKED_FIXTURE.to_vec(),
+            },
+        );
+        assert_eq!(resp.status, 201);
+    }
+
+    {
+        use std::sync::Arc;
+        use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+        let mr_dir = TempDir::new("official_mcap_multiraft");
+        let mr_db = Arc::new(TrajectDb::open(DbConfig::new(mr_dir.0.join("db"))).unwrap());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            mr_dir.0.join("raft"),
+            Arc::clone(&mr_db),
+        ))
+        .expect("open ShardRaftGroup");
+        group.trigger_election().expect("elect leader");
+        group.apply_committed().expect("apply noop");
+        let mut req_headers = BTreeMap::new();
+        req_headers.insert("content-type".into(), "application/x-mcap".into());
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/robotics/mcap".into(),
+            query: String::new(),
+            body_b64: trajectdb::codec::base64::base64_encode(OFFICIAL_MCAP_LZ4_LINKED_FIXTURE),
+            headers: req_headers,
+            auth_token: None,
+            principal: None,
+        };
+        let (idx, term, span_count) = group
+            .propose_cmd_local(cmd, None)
+            .expect("propose official fixture")
+            .expect("leader accepts proposal");
+        group.apply_committed().expect("apply committed");
+        let receipt = group
+            .wait_for_commit(idx, term, span_count, Duration::from_secs(5))
+            .expect("wait_for_commit");
+        assert_eq!(receipt.http_status, Some(201));
+    }
+}
+
+// ============================================================================
+// Test 11: RL-signal tenant_scopes filter apply-level gate (level 1 vs level 2)
+// ============================================================================
+
+#[test]
+fn rl_signal_tenant_scope_filter_respects_apply_level() {
+    let dir = TempDir::new("rl_signal_scope_apply_level");
+    let mut cfg = DbConfig::new(&dir.0).with_geo_default_deny_unregistered(true);
+    cfg.region_id = Some("eu-west-1".into());
+    let db = TrajectDb::open(cfg).expect("open geo db");
+    let eu = RegionId::new("eu-west-1").unwrap();
+    db.set_geo_residency_policy(
+        GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+    )
+    .unwrap();
+
+    // Ingest an EU-pinned span so trace_id is present in the in-memory trace tenant cache.
+    let tid = TraceId::new_random();
+    let mut attrs = BTreeMap::new();
+    attrs.insert("org_id".into(), JsonValue::String("eu-corp".into()));
+    db.ingest_spans(vec![Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        name: "eu_rl_root".into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: now_unix_nanos(),
+        end_ns: now_unix_nanos() + 1_000,
+        attributes: attrs,
+        ..Span::default()
+    }])
+    .unwrap();
+
+    let make_principal = |scope: &str| AuthenticatedPrincipal {
+        actor: "svc".into(),
+        resolved_role: None,
+        is_admin: true,
+        is_superuser: true,
+        can_write: true,
+        tenant_scopes: vec![scope.to_string()],
+        unscoped_single_tenant: false,
+        auth_method: "test",
+        forwarding_credential: None,
+    };
+
+    for (idx, marker) in ["*", "role:admin", "scope:write"].iter().enumerate() {
+        let body = format!(
+            r#"{{"signal_id":"sig_marker_{idx}","trace_id":"{}","outcome_reward":1.0}}"#,
+            tid.to_hex()
+        );
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/rl/signals".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: body.into_bytes(),
+        };
+
+        // Level 1: preserves v1.12.0 behaviour — passes wildcard/role/scope marker directly to
+        // put_rl_signal_for_tenant(marker), which fails geo-residency (403) because marker is
+        // not a registered EU tenant.
+        {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER - 1);
+            let resp = handle_request_with_principal(&db, &req, make_principal(marker));
+            assert_eq!(
+                resp.status,
+                403,
+                "level-1 RL signal with tenant_scopes=['{marker}'] must pass marker to put_rl_signal_for_tenant like v1.12.0: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+
+        // Level 2: filters wildcard/role/scope marker and falls back to trace tenant (eu-corp) -> 201.
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER);
+            let resp = handle_request_with_principal(&db, &req, make_principal(marker));
+            assert_eq!(
+                resp.status,
+                201,
+                "level-2 RL signal with tenant_scopes=['{marker}'] must resolve trace tenant: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+
+        // Direct HTTP write (outside Multi-Raft apply): filters marker -> 201.
+        let direct_resp = handle_request_with_principal(&db, &req, make_principal(marker));
+        assert_eq!(
+            direct_resp.status,
+            201,
+            "direct RL signal with tenant_scopes=['{marker}'] must resolve trace tenant: {}",
+            String::from_utf8_lossy(&direct_resp.body)
+        );
     }
 }

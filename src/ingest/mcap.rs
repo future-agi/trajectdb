@@ -1587,11 +1587,41 @@ fn read_mcap_inner(data: &[u8], strict_crc: bool) -> Result<McapEpisode> {
                 break;
             }
             OP_ATTACHMENT_INDEX => {
-                // Legacy writers emitted DataEnd as opcode 0x0A with a 4-byte CRC-32 body
-                // immediately before summary_start. Spec AttachmentIndex records belong in the
-                // summary and are larger than 4 bytes, so defer an unambiguous pre-summary
-                // candidate until Footer instead of skipping legacy files.
-                if !in_summary && body.len() == 4 && legacy_data_end.is_none() {
+                if !spec_mcap_decode {
+                    // Unstamped level-1 Multi-Raft apply: keep exact earlier-release semantics
+                    // where every 0x0A record is processed immediately as DataEnd (enforcing
+                    // duplicate, length, CRC, and no-message/chunk-after-DataEnd checks even
+                    // when Footer.summary_start == 0).
+                    if in_summary {
+                        return Err(DbError::Corruption(
+                            "MCAP duplicate DataEnd record".into(),
+                        ));
+                    }
+                    if body.len() != 4 {
+                        return Err(DbError::Codec("MCAP DataEnd body must be 4 bytes".into()));
+                    }
+                    let stored_crc = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    if stored_crc == 0 {
+                        if strict_crc {
+                            return Err(DbError::Corruption(
+                                "MCAP strict mode rejects DataEnd with zero/disabled CRC32".into(),
+                            ));
+                        }
+                    } else {
+                        let actual_crc = crc32_ieee(&data[..rec_start]);
+                        if actual_crc != stored_crc {
+                            return Err(DbError::Corruption(format!(
+                                "MCAP DataEnd CRC32 mismatch: expected {stored_crc:#010x}, got {actual_crc:#010x}"
+                            )));
+                        }
+                    }
+                    in_summary = true;
+                    actual_summary_start = Some(pos as u64);
+                } else if !in_summary && body.len() == 4 && legacy_data_end.is_none() {
+                    // Legacy writers emitted DataEnd as opcode 0x0A with a 4-byte CRC-32 body
+                    // immediately before summary_start. Spec AttachmentIndex records belong in the
+                    // summary and are larger than 4 bytes, so defer an unambiguous pre-summary
+                    // candidate until Footer instead of skipping legacy files.
                     let stored_crc = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
                     legacy_data_end = Some((rec_start, pos as u64, stored_crc));
                 }
