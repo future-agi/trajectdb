@@ -5230,6 +5230,11 @@ struct ShardRaftRuntime {
     /// Exact set of `TraceId`s owned by THIS shard group (persisted in `owned_traces.state`),
     /// preventing cross-shard snapshot leakage or purging when multiple shard groups share one `TrajectDb`!
     owned_traces: HashSet<TraceId>,
+    /// Superset of `owned_traces` retaining traces that have ever belonged to this shard
+    /// (including traces later removed from `owned_traces` by `DeleteByFilter`/trace purge),
+    /// persisted in `tombstone_traces.state` so level-2 snapshots transfer and reconcile
+    /// durable LWW tombstones for purged traces without leaking across shards.
+    tombstone_traces: HashSet<TraceId>,
     peer_last_ack: HashMap<u64, Instant>,
     vote_sent_term: HashMap<u64, u64>,
     /// Raft §9.6 Pre-Vote state: prevents lagging/rejoining or partitioned nodes from bumping
@@ -6447,6 +6452,14 @@ impl ShardRaftGroup {
             }
         }
 
+        let mut tombstone_traces = load_owned_traces(
+            &persist_dir.join("tombstone_traces.state"),
+            cfg.shard_id,
+            cfg.key_ring.as_ref(),
+        )?
+        .unwrap_or_default();
+        tombstone_traces.extend(owned_traces.iter().copied());
+
         let now = Instant::now();
         let seed = cfg
             .node_id
@@ -6492,6 +6505,7 @@ impl ShardRaftGroup {
             snapshot_send_blocked: BTreeMap::new(),
             stale_snapshot_refresh_at: None,
             owned_traces,
+            tombstone_traces,
             peer_last_ack: HashMap::new(),
             vote_sent_term: HashMap::new(),
             pre_vote_active: false,
@@ -8050,9 +8064,12 @@ impl ShardRaftGroup {
                 // 3. Reconcile ONLY this shard's owned traces in local TrajectDb atomically under
                 // both locks BEFORE committing Raft snapshot metadata (if DB install fails, Raft
                 // state remains untouched; other shard groups sharing `self.db` are NEVER touched!).
+                let mut prev_tomb_traces = rt.owned_traces.clone();
+                prev_tomb_traces.extend(rt.tombstone_traces.iter().copied());
                 let next_owned = self.install_snapshot_into_db_at_level(
                     &parsed,
                     &rt.owned_traces,
+                    &prev_tomb_traces,
                     snap_apply_level,
                 )?;
                 let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
@@ -8068,6 +8085,7 @@ impl ShardRaftGroup {
                         .insert(req.last_included_index, req.last_included_term);
                     rt.apply_results.restart_at(req.last_included_index);
                     rt.owned_traces = next_owned.clone();
+                    rt.tombstone_traces = next_owned.clone();
                     rt.last_apply_error = None;
                     rt.snapshot_install_blocked_reason = None;
                     rt.snapshot_install_blocked_index = None;
@@ -8087,10 +8105,17 @@ impl ShardRaftGroup {
                 self.db.set_multi_raft_apply_level(level)?;
             }
             set_db_shard_apply_halted(&self.db, self.shard_id, false);
-            // Crash-safe ordering: persist `owned_traces.state` BEFORE `applied_index.state`!
+            // Crash-safe ordering: persist `owned_traces.state` and `tombstone_traces.state`
+            // BEFORE `applied_index.state`!
             if let Some(ref owned) = next_owned_opt {
                 persist_owned_traces(
                     &self.persist_dir.join("owned_traces.state"),
+                    self.shard_id,
+                    owned,
+                    self.key_ring.as_ref(),
+                )?;
+                persist_owned_traces(
+                    &self.persist_dir.join("tombstone_traces.state"),
                     self.shard_id,
                     owned,
                     self.key_ring.as_ref(),
@@ -8435,6 +8460,7 @@ impl ShardRaftGroup {
                     }
                 }
                 let mut tomb_traces: HashSet<TraceId> = rt.owned_traces.clone();
+                tomb_traces.extend(rt.tombstone_traces.iter().copied());
                 tomb_traces.extend(session.seen_traces.iter().copied());
                 self.db.replace_shard_lww_tombstones_from_snapshot(
                     &tomb_traces,
@@ -8505,6 +8531,7 @@ impl ShardRaftGroup {
                     .insert(req.last_included_index, req.last_included_term);
                 rt.apply_results.restart_at(req.last_included_index);
                 rt.owned_traces = session.seen_traces.clone();
+                rt.tombstone_traces = session.seen_traces.clone();
                 rt.last_apply_error = None;
                 rt.snapshot_install_blocked_reason = None;
                 rt.snapshot_install_blocked_index = None;
@@ -8541,6 +8568,12 @@ impl ShardRaftGroup {
             set_db_shard_apply_halted(&self.db, self.shard_id, false);
             persist_owned_traces(
                 &self.persist_dir.join("owned_traces.state"),
+                self.shard_id,
+                &next_owned,
+                self.key_ring.as_ref(),
+            )?;
+            persist_owned_traces(
+                &self.persist_dir.join("tombstone_traces.state"),
                 self.shard_id,
                 &next_owned,
                 self.key_ring.as_ref(),
@@ -8694,6 +8727,7 @@ impl ShardRaftGroup {
         self.install_snapshot_into_db_at_level(
             snap,
             owned_traces,
+            owned_traces,
             crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
         )
     }
@@ -8702,6 +8736,7 @@ impl ShardRaftGroup {
         &self,
         snap: &ShardSnapshotPayload,
         owned_traces: &HashSet<TraceId>,
+        prev_tombstone_traces: &HashSet<TraceId>,
         snap_apply_level: u32,
     ) -> Result<HashSet<TraceId>> {
         // Reconcile STRICTLY within this shard's trace ownership (`owned_traces ∪ snap_all_traces`)
@@ -8795,6 +8830,7 @@ impl ShardRaftGroup {
                     .or_insert(*v);
             }
             let mut tomb_traces: HashSet<TraceId> = owned_traces.clone();
+            tomb_traces.extend(prev_tombstone_traces.iter().copied());
             tomb_traces.extend(snap_all_traces.iter().copied());
             self.db.replace_shard_lww_tombstones_from_snapshot(
                 &tomb_traces,
@@ -9052,18 +9088,26 @@ impl ShardRaftGroup {
 
         if last_idx > 0 {
             let active_enc = self.key_ring.as_ref().is_some_and(|k| k.has_master_key());
-            let (delta_added, delta_removed, full_owned_for_enc) = if !added_traces.is_empty()
-                || !removed_traces.is_empty()
-            {
+            let (
+                delta_added,
+                delta_removed,
+                full_owned_for_enc,
+                tomb_delta_added,
+                full_tomb_for_enc,
+            ) = if !added_traces.is_empty() || !removed_traces.is_empty() {
                 let mut rt = self
                     .runtime
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 let mut new_adds = Vec::new();
                 let mut new_removes = Vec::new();
+                let mut new_tomb_adds = Vec::new();
                 for tid in &added_traces {
                     if rt.owned_traces.insert(*tid) {
                         new_adds.push(*tid);
+                    }
+                    if rt.tombstone_traces.insert(*tid) {
+                        new_tomb_adds.push(*tid);
                     }
                 }
                 for tid in &removed_traces {
@@ -9076,13 +9120,19 @@ impl ShardRaftGroup {
                 } else {
                     None
                 };
-                (new_adds, new_removes, snap)
+                let tomb_snap = if active_enc && !new_tomb_adds.is_empty() {
+                    Some(rt.tombstone_traces.clone())
+                } else {
+                    None
+                };
+                (new_adds, new_removes, snap, new_tomb_adds, tomb_snap)
             } else {
-                (Vec::new(), Vec::new(), None)
+                (Vec::new(), Vec::new(), None, Vec::new(), None)
             };
             // Crash-safe persistence BEFORE persisting `applied_index.state`!
-            // When KMS at-rest encryption is active, rewrite `owned_traces.state` atomically as a
-            // single authenticated AEAD envelope so ZERO plaintext trace IDs ever touch disk.
+            // When KMS at-rest encryption is active, rewrite `owned_traces.state` and
+            // `tombstone_traces.state` atomically as authenticated AEAD envelopes so ZERO
+            // plaintext trace IDs ever touch disk.
             if let Some(ref full_owned) = full_owned_for_enc {
                 persist_owned_traces(
                     &self.persist_dir.join("owned_traces.state"),
@@ -9095,6 +9145,20 @@ impl ShardRaftGroup {
                     &self.persist_dir.join("owned_traces.state"),
                     &delta_added,
                     &delta_removed,
+                )?;
+            }
+            if let Some(ref full_tomb) = full_tomb_for_enc {
+                persist_owned_traces(
+                    &self.persist_dir.join("tombstone_traces.state"),
+                    self.shard_id,
+                    full_tomb,
+                    self.key_ring.as_ref(),
+                )?;
+            } else if !tomb_delta_added.is_empty() {
+                append_owned_traces_delta(
+                    &self.persist_dir.join("tombstone_traces.state"),
+                    &tomb_delta_added,
+                    &[],
                 )?;
             }
             // A committed fence must be durable in `raft_meta.state` before its applied
@@ -19711,6 +19775,7 @@ fn compact_snapshot_io(
         cur_term,
         leader_id,
         owned_traces,
+        tombstone_traces,
         snapshot_apply_level,
         active_features,
     ) = {
@@ -19725,12 +19790,15 @@ fn compact_snapshot_io(
             .filter(|(_, index)| **index <= target_idx)
             .map(|(name, index)| (name.clone(), *index))
             .collect();
+        let mut tomb_traces = rt.owned_traces.clone();
+        tomb_traces.extend(rt.tombstone_traces.iter().copied());
         (
             target_idx,
             rt.node.snapshot_index,
             rt.node.current_term,
             rt.node.leader_id.unwrap_or(node_id),
             rt.owned_traces.clone(),
+            tomb_traces,
             rt.active_apply_level,
             active_features,
         )
@@ -19738,6 +19806,14 @@ fn compact_snapshot_io(
     if target_idx <= snap_idx {
         return Ok(snap_idx);
     }
+    // Capture a lock-free durable tombstone snapshot right alongside `target_idx` so it pins
+    // durable tombstones (including traces later purged from `owned_traces`) at snapshot start.
+    let durable_tombstone_snapshot =
+        if snapshot_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+            db.snapshot_durable_lww_tombstones()?
+        } else {
+            None
+        };
     // Refuse before exporting any spans: a custom table held unavailable (corrupt catalog
     // entry) cannot be put in the authoritative reset header, and followers would delete it
     // (`TRA-40`). `stream_snapshot_chunks` re-checks this for any other caller.
@@ -20026,12 +20102,15 @@ fn compact_snapshot_io(
         Ok(())
     })?;
 
-    // Stream durable LWW span tombstones for this shard in bounded ~1 MiB chunks on level-2+
-    // snapshots so followers catching up via snapshot converge on the exact durable store.
-    if snapshot_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+    // Stream durable LWW span tombstones for this shard (including purged traces in
+    // `tombstone_traces`) in bounded ~1 MiB chunks on level-2+ snapshots so followers catching
+    // up via snapshot converge on the exact durable store.
+    if let Some((ref tomb_snap, ref tomb_kr)) = durable_tombstone_snapshot {
         const SNAPSHOT_STREAM_TOMBSTONE_CHUNK_RAW_BYTES: usize = 1024 * 1024;
-        db.stream_durable_lww_tombstones_chunks(
-            &owned_traces,
+        TrajectDb::stream_lww_tombstones_snapshot_chunks(
+            tomb_snap,
+            tomb_kr.as_ref(),
+            &tombstone_traces,
             SNAPSHOT_STREAM_TOMBSTONE_CHUNK_RAW_BYTES,
             |batch| {
                 write_chunk_file_with_catalog(

@@ -3188,3 +3188,343 @@ fn multi_raft_level2_adoption_converges_restarted_and_running_replicas() {
     drop(group_a);
     drop(group_b);
 }
+
+#[test]
+fn multi_raft_post_floor_level1_delete_does_not_leak_into_durable_store_on_restart() {
+    use trajectdb::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_DURABLE_LWW_TOMBSTONES};
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
+
+    let tmp = TempDirGuard::new("mr_post_floor_lvl1_del");
+    let open_db = |db_dir: &Path| {
+        let mut cfg = DbConfig::new(db_dir);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        Arc::new(TrajectDb::open(cfg).unwrap())
+    };
+    let open_group = |raft_dir: &Path, db: Arc<TrajectDb>| {
+        ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::from([(2, "127.0.0.1:1".into())]),
+            raft_dir,
+            db,
+        ))
+        .unwrap()
+    };
+
+    let tid = TraceId::new_random();
+    let sid_lvl2 = SpanId::new_random();
+    let sid_lvl2_hex = sid_lvl2.to_hex();
+    let sid_late_l1 = SpanId::new_random();
+    let sid_late_l1_hex = sid_late_l1.to_hex();
+
+    let lvl2_del = mk_span(tid, sid_lvl2, "u1", "lvl2_del", None, 1_000, Some(2), Some(1));
+    let late_l1_del = mk_span(tid, sid_late_l1, "u1", "late_l1_del", None, 2_000, Some(2), Some(1));
+    let stale_l1_v1 = mk_span(tid, sid_late_l1, "u1", "stale_l1_v1", None, 3_000, Some(1), None);
+    let stale_l2_v1 = mk_span(tid, sid_lvl2, "u1", "stale_l2_v1", None, 4_000, Some(1), None);
+
+    let db_a_dir = tmp.path().join("replica_a/db");
+    let raft_a_dir = tmp.path().join("replica_a/raft");
+    let db_b_dir = tmp.path().join("replica_b/db");
+    let raft_b_dir = tmp.path().join("replica_b/raft");
+
+    let mut db_a = open_db(&db_a_dir);
+    let mut group_a = open_group(&raft_a_dir, Arc::clone(&db_a));
+    let db_b = open_db(&db_b_dir);
+    let group_b = open_group(&raft_b_dir, Arc::clone(&db_b));
+
+    // 1. Both replicas adopt level 2 (floor LSN checkpointed).
+    let ae1 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        leader_commit: 1,
+        entries: vec![RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::AdoptApplyLevel {
+                    level: LEVEL_DURABLE_LWW_TOMBSTONES,
+                },
+                LEVEL_DURABLE_LWW_TOMBSTONES,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae1).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae1).unwrap().success);
+
+    // 2. Apply a level-2 delete for `sid_lvl2` WITHOUT flushing (lives in hot memory + WAL).
+    let ae2 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 1,
+        prev_log_term: 1,
+        leader_commit: 2,
+        entries: vec![RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::from_spans(1, std::slice::from_ref(&lvl2_del)),
+                LEVEL_DURABLE_LWW_TOMBSTONES,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae2).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae2).unwrap().success);
+
+    // 3. Apply a level-1-stamped delete for `sid_late_l1` AFTER adoption (writes a WAL frame
+    //    above the adoption floor while durable mode is already active, without flushing!).
+    let ae3 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 2,
+        prev_log_term: 1,
+        leader_commit: 3,
+        entries: vec![RaftLogEntry {
+            index: 3,
+            term: 1,
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::from_spans(1, std::slice::from_ref(&late_l1_del)),
+                APPLY_LEVEL_MIN,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae3).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae3).unwrap().success);
+
+    // 4. Restart replica A BEFORE any flush (WAL still holds entry 3's level-1 delete frame!),
+    //    while replica B stays running.
+    drop(group_a);
+    drop(db_a);
+    db_a = open_db(&db_a_dir);
+    group_a = open_group(&raft_a_dir, Arc::clone(&db_a));
+
+    // 5. Apply level-2 stale v1 writes for BOTH `sid_late_l1` and `sid_lvl2` on A and B.
+    let ae4 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 3,
+        prev_log_term: 1,
+        leader_commit: 4,
+        entries: vec![RaftLogEntry {
+            index: 4,
+            term: 1,
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::from_spans(1, &[stale_l1_v1, stale_l2_v1]),
+                LEVEL_DURABLE_LWW_TOMBSTONES,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae4).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae4).unwrap().success);
+
+    // Both replicas must converge identically: `sid_late_l1` accepted (level-1 WAL frame did NOT
+    // leak into durable storage on restart), and `sid_lvl2` rejected (unflushed level-2 delete was
+    // checkpointed cleanly when floor advanced!).
+    for (label, db) in [("restarted A", &db_a), ("running B", &db_b)] {
+        let rows_l1 = db
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_late_l1_hex}'"))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows_l1.len(),
+            1,
+            "{label} must accept level-2 stale v1 for post-floor level-1 key: {rows_l1:?}"
+        );
+        let rows_l2 = db
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_lvl2_hex}'"))
+            .unwrap()
+            .rows;
+        assert!(
+            rows_l2.is_empty(),
+            "{label} must retain durable level-2 delete for {sid_lvl2_hex}: {rows_l2:?}"
+        );
+    }
+
+    drop(group_a);
+    drop(group_b);
+}
+
+#[test]
+fn multi_raft_level2_snapshot_transfers_purged_trace_durable_tombstones() {
+    use std::net::TcpListener;
+    use trajectdb::cluster::apply_level::{APPLY_LEVEL_MAX, LEVEL_DURABLE_LWW_TOMBSTONES};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardRaftConfig,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let tmp = TempDirGuard::new("mr_lvl2_snap_purged_trace");
+    let free_addr = || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+    let peers_for = |self_id: u64| -> HashMap<u64, String> {
+        addrs
+            .iter()
+            .filter(|&&(id, _)| id != self_id)
+            .map(|(id, a)| (*id, a.clone()))
+            .collect()
+    };
+    let spawn_node = |id: u64, addr: &str| {
+        let node_dir = tmp.path().join(format!("node_{id}"));
+        let db_dir = tmp.path().join(format!("db_{id}"));
+        let mut ncfg = MultiRaftNodeConfig::new(id, addr, &node_dir);
+        ncfg.heartbeat_ms = 35;
+        ncfg.election_timeout_ms = 260;
+        let node = MultiRaftClusterNode::spawn(ncfg).unwrap();
+        let mut dcfg = DbConfig::new(&db_dir);
+        dcfg.vector_dim = 4;
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(dcfg).unwrap());
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            id,
+            node.addr().to_string(),
+            peers_for(id),
+            node_dir,
+            Arc::clone(&db),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        node.add_shard_with_config(scfg).unwrap();
+        (node, db)
+    };
+
+    let (mut n1, mut db1) = spawn_node(1, &addrs[0].1);
+    let (n2, db2) = spawn_node(2, &addrs[1].1);
+    let (n3_init, db3_init) = spawn_node(3, &addrs[2].1);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while [&n1, &n2, &n3_init].iter().any(|n| {
+        n.shard_status(0)
+            .map(|s| s.apply_level)
+            .unwrap_or(0)
+            < APPLY_LEVEL_MAX
+    }) {
+        assert!(Instant::now() < deadline, "timed out waiting for level-2 adoption");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Take node 3 offline and wipe it so it later catches up strictly via snapshot.
+    n3_init.stop();
+    drop(db3_init);
+    fs::remove_dir_all(tmp.path().join("node_3")).expect("remove node_3");
+    fs::remove_dir_all(tmp.path().join("db_3")).expect("remove db_3");
+
+    let commit_cmd = |nodes: &[&Arc<MultiRaftClusterNode>], cmd_fn: &dyn Fn(u64) -> MultiRaftCmd| -> u64 {
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            for n in nodes {
+                if let Ok(st) = n.shard_status(0)
+                    && st.role == RaftRole::Leader
+                    && let Some(g) = n.shard_group(0)
+                    && let Ok(Ok((idx, term, notify))) =
+                        g.propose_cmd_local(cmd_fn(st.current_term), None)
+                    && g.wait_for_commit(idx, term, notify, Duration::from_secs(5)).is_ok()
+                {
+                    return idx;
+                }
+            }
+            assert!(Instant::now() < dl, "failed to commit MultiRaftCmd on quorum");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let wait_applied = |nodes: &[&Arc<MultiRaftClusterNode>], target: u64| {
+        let dl = Instant::now() + Duration::from_secs(10);
+        while nodes.iter().any(|n| {
+            n.shard_status(0)
+                .map(|s| s.last_applied)
+                .unwrap_or(0)
+                < target
+        }) {
+            assert!(Instant::now() < dl, "timed out waiting for apply {target}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let tid_purged = TraceId::new_random();
+    let sid_purged = SpanId::new_random();
+    let sid_purged_hex = sid_purged.to_hex();
+    let tid_live = TraceId::new_random();
+    let sid_live = SpanId::new_random();
+
+    // 1. Live v1 + flush -> level-2 LWW delete v2 + flush -> DeleteByFilter trace purge!
+    let sp_v1 = mk_span(tid_purged, sid_purged, "u1", "p_v1", None, 1_000, Some(1), None);
+    let i1 = commit_cmd(&[&n1, &n2], &|t| MultiRaftCmd::from_spans(t, std::slice::from_ref(&sp_v1)));
+    wait_applied(&[&n1, &n2], i1);
+    db1.flush().unwrap();
+    db2.flush().unwrap();
+
+    let sp_del = mk_span(tid_purged, sid_purged, "u1", "p_del", None, 1_500, Some(2), Some(1));
+    let i2 = commit_cmd(&[&n1, &n2], &|t| MultiRaftCmd::from_spans(t, std::slice::from_ref(&sp_del)));
+    wait_applied(&[&n1, &n2], i2);
+    db1.flush().unwrap();
+    db2.flush().unwrap();
+
+    let i_purge = commit_cmd(&[&n1, &n2], &|t| MultiRaftCmd::DeleteByFilter {
+        fencing_term: t,
+        trace_id: Some(tid_purged.to_hex()),
+        user_id: None,
+    });
+    wait_applied(&[&n1, &n2], i_purge);
+
+    let sp_live = mk_span(tid_live, sid_live, "u1", "live_v1", None, 2_000, Some(1), None);
+    let i3 = commit_cmd(&[&n1, &n2], &|t| MultiRaftCmd::from_spans(t, std::slice::from_ref(&sp_live)));
+    wait_applied(&[&n1, &n2], i3);
+
+    // 2. Restart node 1 to verify `tombstone_traces.state` persists the purged trace across restart,
+    //    then compact snapshots on both surviving nodes.
+    n1.stop();
+    drop(db1);
+    let (n1_reopened, db1_reopened) = spawn_node(1, &addrs[0].1);
+    n1 = n1_reopened;
+    db1 = db1_reopened;
+    wait_applied(&[&n1, &n2], i3);
+
+    let s1 = n1.force_compact_snapshot(0).expect("compact n1");
+    let s2 = n2.force_compact_snapshot(0).expect("compact n2");
+    assert!(s1 >= i3 && s2 >= i3, "snapshots must cover purge and live span: s1={s1}, s2={s2}, i3={i3}");
+
+    // 3. Rejoin wiped node 3: it catches up strictly via level-2 snapshot.
+    let (n3, db3) = spawn_node(3, &addrs[2].1);
+    let dl2 = Instant::now() + Duration::from_secs(15);
+    while n3
+        .shard_status(0)
+        .map(|s| s.apply_level < LEVEL_DURABLE_LWW_TOMBSTONES || s.last_applied < i3)
+        .unwrap_or(true)
+    {
+        assert!(Instant::now() < dl2, "node 3 did not catch up via snapshot: {:?}", n3.shard_status(0));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 4. Commit a stale v1 for the purged trace's span: ALL 3 replicas (including snapshot-installed
+    //    node 3) must reject it identically!
+    let sp_stale = mk_span(tid_purged, sid_purged, "u1", "stale_after_purge", None, 3_000, Some(1), None);
+    let i_stale = commit_cmd(&[&n1, &n2, &n3], &|t| {
+        MultiRaftCmd::from_spans(t, std::slice::from_ref(&sp_stale))
+    });
+    wait_applied(&[&n1, &n2, &n3], i_stale);
+
+    for (idx, db) in [&db1, &db2, &db3].iter().enumerate() {
+        let rows = db
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_purged_hex}'"))
+            .unwrap()
+            .rows;
+        assert!(
+            rows.is_empty(),
+            "node {} must reject stale v1 for purged trace's durable tombstone: {rows:?}",
+            idx + 1
+        );
+    }
+
+    n3.stop();
+    n2.stop();
+    n1.stop();
+}

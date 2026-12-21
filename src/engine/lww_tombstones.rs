@@ -345,6 +345,89 @@ impl LwwTombstoneStore {
         Ok(())
     }
 
+    /// Apply a batch of live-supersede clears and winning tombstones sharing `batch_lsn`.
+    /// Every key in the batch is inserted into hot memory BEFORE `last_mutation_lsn` is raised
+    /// to `batch_lsn` and BEFORE any spill checkpoint runs, so a crash mid-batch can never
+    /// persist a floor LSN covering keys still only in memory. Returns the keys cleared by
+    /// `clears`.
+    pub fn apply_batch<'a>(
+        &mut self,
+        clears: impl IntoIterator<Item = (&'a SpanLwwKey, u64)>,
+        tombstones: impl IntoIterator<Item = (&'a SpanLwwKey, u64)>,
+        batch_lsn: u64,
+        kr: Option<&KeyRing>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.apply_batch_with_spill_threshold(
+            clears,
+            tombstones,
+            batch_lsn,
+            kr,
+            LWW_TOMBSTONE_SPILL_THRESHOLD,
+        )
+    }
+
+    fn apply_batch_with_spill_threshold<'a>(
+        &mut self,
+        clears: impl IntoIterator<Item = (&'a SpanLwwKey, u64)>,
+        tombstones: impl IntoIterator<Item = (&'a SpanLwwKey, u64)>,
+        batch_lsn: u64,
+        kr: Option<&KeyRing>,
+        spill_threshold: usize,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        let mut cleared_pairs = Vec::new();
+        let mut mutated = false;
+        if !self.store.is_empty() {
+            for (key, live_ver) in clears {
+                let kb = encode_lww_key(key);
+                let Some(t_ver) = self.get_encoded(&kb, kr)? else {
+                    continue;
+                };
+                if live_ver <= t_ver {
+                    continue;
+                }
+                if !self.store.has_runs() {
+                    self.store.remove_hot(&kb);
+                } else {
+                    self.store.insert(
+                        kb,
+                        LwwTombstoneRecord {
+                            version: live_ver,
+                            active: false,
+                        },
+                    );
+                }
+                cleared_pairs.push((key.trace_id, key.span_id));
+                mutated = true;
+            }
+        }
+        for (key, ver) in tombstones {
+            let kb = encode_lww_key(key);
+            let cur = self.get_encoded(&kb, kr)?;
+            let next_ver = cur.map_or(ver, |c| c.max(ver));
+            if cur != Some(next_ver) {
+                self.store.insert(
+                    kb,
+                    LwwTombstoneRecord {
+                        version: next_ver,
+                        active: true,
+                    },
+                );
+                mutated = true;
+            }
+        }
+        if mutated {
+            self.dirty = true;
+        }
+        if batch_lsn > self.last_mutation_lsn {
+            self.last_mutation_lsn = batch_lsn;
+            self.dirty = true;
+        }
+        if self.writable && self.dir.is_some() && self.store.hot_len() >= spill_threshold {
+            self.checkpoint(kr, false)?;
+        }
+        Ok(cleared_pairs)
+    }
+
     /// Clear a tombstone when a strictly higher live version (`live_ver > t_ver`) commits.
     /// Returns `true` if an active tombstone was cleared.
     pub fn clear_superseded(
@@ -681,5 +764,59 @@ impl LwwTombstoneSnapshot {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_batch_defers_floor_and_spill_until_all_keys_inserted() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_lww_tomb_batch_spill_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = LwwTombstoneStore::open(Some(dir.clone()), None, true).unwrap();
+        let tid = TraceId::new_random();
+        let keys: Vec<(SpanLwwKey, u64)> = (1..=12u64)
+            .map(|i| {
+                (
+                    SpanLwwKey {
+                        tenant_scope: "t1".into(),
+                        trace_id: tid,
+                        span_id: SpanId(i.to_le_bytes()),
+                        raw_span_id: None,
+                    },
+                    10 + i,
+                )
+            })
+            .collect();
+        // Use a small spill threshold (4) with a 12-key batch sharing LSN 77: ALL 12 keys must
+        // be spilled together alongside `last_mutation_lsn = 77` so none are dropped on reopen.
+        store
+            .apply_batch_with_spill_threshold(
+                std::iter::empty(),
+                keys.iter().map(|(k, v)| (k, *v)),
+                77,
+                None,
+                4,
+            )
+            .unwrap();
+        assert_eq!(store.last_mutation_lsn(), 77);
+        assert_eq!(store.hot_len(), 0, "all 12 keys must be spilled together");
+        drop(store);
+
+        let reopened = LwwTombstoneStore::open(Some(dir.clone()), None, true).unwrap();
+        assert_eq!(reopened.last_mutation_lsn(), 77);
+        for (k, v) in &keys {
+            assert_eq!(
+                reopened.get(k, None).unwrap(),
+                Some(*v),
+                "reopened store must retain every key from spilled batch"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
