@@ -752,6 +752,36 @@ impl ScriptedNatsServer {
                                     } else if body == b"+TERM" {
                                         st.lock().unwrap().terminated.push(seq);
                                     }
+                                } else if subj.starts_with("$JS.API.STREAM.INFO.")
+                                    && let Some(inbox) = reply
+                                    && let Some(sid) = subs.get(inbox).cloned()
+                                {
+                                    let last_seq = {
+                                        let state = st.lock().unwrap();
+                                        state
+                                            .delivered
+                                            .keys()
+                                            .copied()
+                                            .chain(state.redeliver.iter().map(|(s, _)| *s))
+                                            .chain(
+                                                state
+                                                    .pull_batches
+                                                    .iter()
+                                                    .flatten()
+                                                    .map(|(s, _)| *s),
+                                            )
+                                            .max()
+                                            .unwrap_or(0)
+                                    };
+                                    let info = format!(
+                                        r#"{{"type":"io.nats.jetstream.api.v1.stream_info_response","created":"2026-04-12T10:00:00Z","state":{{"first_seq":1,"last_seq":{last_seq}}}}}"#
+                                    );
+                                    let _ = write!(
+                                        writer,
+                                        "MSG {inbox} {sid} {}\r\n{info}\r\n",
+                                        info.len()
+                                    );
+                                    let _ = writer.flush();
                                 } else if subj.starts_with("$JS.API.CONSUMER.MSG.NEXT.")
                                     && let Some(inbox) = reply
                                     && let Some(sid) = subs.get(inbox).cloned()

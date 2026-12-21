@@ -352,6 +352,7 @@ pub(crate) fn reason_phrase(code: u16) -> &'static str {
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        414 => "URI Too Long",
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -5020,6 +5021,7 @@ fn serve_single_http_request(
         Err((status, msg)) => {
             let err_resp = HttpResponse::error_json(status, &msg);
             let _ = write_http_response(conn.reader.get_mut(), err_resp, false, None);
+            close_http_error_conn(conn.reader.get_mut());
             return false;
         }
     };
@@ -5784,13 +5786,41 @@ pub(crate) fn read_http_request_from_reader(
     Ok(Some(parsed))
 }
 
+pub(crate) const MAX_HTTP_REQUEST_LINE_BYTES: usize = 8192;
+
+/// After sending a `Connection: close` HTTP parse error (such as `414 URI Too Long` or `400 Bad
+/// Request`) before the entire request was read, half-close the write side and drain a bounded
+/// amount of any unread request bytes so closing the socket does not emit a TCP RST that could
+/// race ahead of the error response.
+pub(crate) fn close_http_error_conn(stream: &mut MaybeTlsStream) {
+    if let MaybeTlsStream::Plain(s) = stream {
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let mut scratch = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < 64 * 1024 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = s.set_read_timeout(Some(remaining.min(Duration::from_millis(20))));
+            match s.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    }
+}
+
 pub(crate) fn read_http_request_from_reader_raw(
     reader: &mut BufReader<MaybeTlsStream>,
     first_line_timeout: Duration,
     is_keepalive_idle: bool,
 ) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
     let first_deadline = Instant::now() + first_line_timeout;
-    let request_line = match read_bounded_line(reader, 8192, first_deadline) {
+    let request_line = match read_bounded_line(reader, MAX_HTTP_REQUEST_LINE_BYTES, first_deadline) {
         Ok(line) => line,
         Err(ref e)
             if is_keepalive_idle
@@ -5804,6 +5834,17 @@ pub(crate) fn read_http_request_from_reader_raw(
         Err(e) => {
             if e.kind() == std::io::ErrorKind::TimedOut {
                 return Err((408, "request header timeout".into()));
+            }
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                if e.to_string().contains("too long") {
+                    return Err((
+                        414,
+                        format!(
+                            "request URI exceeds {MAX_HTTP_REQUEST_LINE_BYTES}-byte (8 KiB) request-line limit; send large SQL queries in a POST body"
+                        ),
+                    ));
+                }
+                return Err((400, format!("malformed HTTP request line: {e}")));
             }
             return Ok(None);
         }

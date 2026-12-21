@@ -142,7 +142,20 @@ ORDER BY request_id;
 
 A custom `Date` or `Date32` stores the supplied integer without automatic rescaling. Use epoch days for compatibility with the Native wire type. `toDate(ts)` returns UTC midnight in **epoch nanoseconds**. Storing that result directly in `Date` keeps the nanoseconds. Use `toRelativeDayNum` for epoch days or store midnight in `DateTime64(9)`.
 
-A zone name in a type declaration is metadata. Calendar operations use UTC. Some functions ignore an extra zone argument and the week functions reject it. `toStartOfWeek` starts on Sunday by default, with mode `1` for Monday. `date_trunc('week', ts)` uses Monday.
+A zone name in a `DateTime('tz')` or `DateTime64(P, 'tz')` declaration is metadata (preserved by `DESCRIBE` and `toTypeName`). Calendar operations and timestamp storage use UTC. Some functions ignore an extra zone argument and the week functions reject it. `toStartOfWeek` starts on Sunday by default, with mode `1` for Monday. `date_trunc('week', ts)` uses Monday.
+
+**ClickHouse Native Wire & Zone Semantics:**
+
+- Over ClickHouse Native TCP (`:9000`) and HTTP `FORMAT Native`, explicit `'UTC'` is preserved on the wire (`DateTime('UTC')`, `DateTime64(P, 'UTC')`). Non-UTC zone names are omitted from the wire type (`DateTime`, `DateTime64(P)`), so clients encode and decode naive wall-clock ticks as UTC—matching SQL `INSERT`, HTTP, and PGwire without a timezone offset shift. This also applies inside `Nullable`, `LowCardinality`, `Array`, `Map`, and `Tuple` wrappers.
+- Native-ingested `DateTime` and `DateTime64` values remain stored internally as `Int64` UTC epoch nanoseconds (preserving `ORDER BY`, `GROUP BY`, `ReplacingMergeTree` keys, and integer fast paths across upgrades).
+- Wire columns typed as `DateTime` or `DateTime64(P)` are decoded from their wire unit directly to UTC epoch nanoseconds. For custom tables and dictionaries, integer-typed wire columns (`UInt8..=UInt64`, `Int8..=Int64`, including `Nullable`/`LowCardinality`) targeting `DateTime` or `DateTime64(P)` remain stored as supplied without automatic rescaling across SQL `INSERT`, ClickHouse Native TCP (single-node and coordinator), and HTTP `FORMAT Native` (core span timestamp columns such as `spans.start_time`/`end_time` auto-scale Unix epoch s/ms/µs by magnitude).
+- On HTTP `JSONEachRow` and `JSON`, integer `DateTime` and `DateTime64(P)` cells with `P < 9` render as UTC `YYYY-MM-DD HH:MM:SS[.frac]` text matching SQL string literal inserts; `DateTime64(9)` cells stay integer nanoseconds.
+
+**Migration Note (Existing Zoned Rows & JSON Output):**
+
+- Rows inserted into a non-UTC zoned `DateTime('tz')` or `DateTime64(P, 'tz')` column via ClickHouse Native TCP on `v1.12.0` or earlier were encoded using the advertised non-UTC zone offset (for example, `+5h` for `America/New_York` in EST). Because Native `SELECT` now omits non-UTC wire zones and returns stored UTC epoch nanoseconds as naive UTC timestamps, those older Native rows will read shifted relative to SQL-inserted rows that used the same wall-clock literal.
+- Internal storage (`Int64` nanoseconds) is unchanged, so `ReplacingMergeTree` keys for UTC and unzoned columns stay identical across upgrades. For existing non-UTC zoned tables populated by Native clients, rewrite or backfill affected rows to match the intended UTC instant (adjusting by the original zone offset), or declare explicit `'UTC'` in column definitions.
+- **Upgrade note (HTTP `JSONEachRow` / `JSON` output change):** On HTTP `JSONEachRow` and `JSON`, integer `DateTime` and `DateTime64(P)` cells with `P < 9` now render as UTC `YYYY-MM-DD HH:MM:SS[.frac]` text instead of raw integers. Existing rows that stored a non-nanosecond raw integer (for example, raw milliseconds `1797597296789` in a `DateTime64(3)` column) now render as nanoseconds truncated to `P` digits (`"1970-01-01 00:29:57.597"`), while `TabSeparated` (`TSV`) still prints the stored integer. Exporting such rows via `JSONEachRow`/`JSON` and re-importing them will therefore change the stored value.
 
 <!-- test -->
 ```sql
