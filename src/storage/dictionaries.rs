@@ -2568,7 +2568,7 @@ impl DictionaryStore {
                     caller_role.map(str::to_string),
                     tenant_filter.map(str::to_string),
                     rls_filters.to_vec(),
-                    is_admin && rls_filters.is_empty(),
+                    is_admin && rls_filters.is_empty() && tenant_filter.is_none(),
                 );
             }
 
@@ -4681,7 +4681,7 @@ mod dictionary_semantics_tests {
             ]]
         );
 
-        // Same non-aborting behavior at level 2.
+        // Same non-aborting behavior at level 2 for non-table (FILE) errors.
         fs::write(&healthy_file, r#"[{"id":"h1","v":"v3"}]"#).unwrap();
         db.query_as_role("INSERT INTO z_src VALUES ('t3', 'tv3')", None)
             .unwrap();
@@ -4703,11 +4703,294 @@ mod dictionary_semantics_tests {
             ]]
         );
 
+        // Node-local Table reload failures (Conflict, Io) must be skipped on the direct path,
+        // but MUST propagate inside level-2 replicated apply so a faulting replica halts instead
+        // of silently keeping stale rows and diverging from peers.
+        let dicts_tbl_arc = Arc::clone(db.dictionaries());
+        db.dictionaries()
+            .set_reload_before_install_hook(Some(Arc::new(move |name: &str| {
+                if name == "z_healthy_tbl" {
+                    let mut row = BTreeMap::new();
+                    row.insert("id".to_string(), DictValue::String("t1".into()));
+                    row.insert("v".to_string(), DictValue::String("bumped".into()));
+                    let _ = dicts_tbl_arc.upsert_rows("z_healthy_tbl", vec![row]);
+                }
+            })));
+        // Direct path skips the per-dictionary Conflict and succeeds.
+        db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+            .unwrap();
+        // Level-2 replicated apply propagates Conflict so Raft apply halts.
+        let l2_conflict_err = with_raft_apply_entry_for_test(0, 24, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(l2_conflict_err, DbError::Conflict(_)),
+            "expected Conflict to propagate in level-2 replicated apply, got {l2_conflict_err:?}"
+        );
+
         db.dictionaries().set_reload_before_install_hook(None);
+
+        // On non-root Unix, making the dictionaries directory read-only causes persist_dict_file
+        // to fail with DbError::Io on z_healthy_tbl: direct path skips it, while level-2
+        // replicated apply propagates DbError::Io.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dicts_dir = dir.join("dictionaries");
+            let probe_path = dicts_dir.join(".ro_probe");
+            fs::set_permissions(&dicts_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let dir_is_read_only = fs::write(&probe_path, b"x").is_err();
+            let _ = fs::remove_file(&probe_path);
+            if dir_is_read_only {
+                db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+                    .unwrap();
+                let l2_io_err = with_raft_apply_entry_for_test(0, 25, || {
+                    let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+                    db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+                })
+                .unwrap_err();
+                assert!(
+                    matches!(l2_io_err, DbError::Io(_)),
+                    "expected Io to propagate in level-2 replicated apply, got {l2_io_err:?}"
+                );
+            }
+            let _ = fs::set_permissions(&dicts_dir, fs::Permissions::from_mode(0o755));
+        }
+
         #[cfg(unix)]
         if made_unreadable {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o644));
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tenant_scoped_admin_dictionary_preserves_tenant_on_refresh_and_legacy_stamp() {
+        let dir = temp_dir("tenant_scoped_admin_dict");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.create_role(role("adm_t1", false, true, true)).unwrap();
+            db.create_role(role("super_adm", true, true, true)).unwrap();
+            // Policy on `spans` only: sets adm_t1's tenant_scope = Some("t1") while
+            // check_table_and_rls on custom table `src_t` returns empty table_rls_pairs.
+            db.create_policy(policy(
+                "p_adm_t1_spans",
+                "spans",
+                "adm_t1",
+                "project_id",
+                "t1",
+            ))
+            .unwrap();
+
+            db.query_as_role(
+                "CREATE TABLE src_t (id String, v String, project_id String) ENGINE = MergeTree() ORDER BY id",
+                Some("super_adm"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO src_t VALUES ('k_t1_1', 'a1', 't1'), ('k_t2_1', 'b1', 't2')",
+                Some("super_adm"),
+            )
+            .unwrap();
+
+            // Part A: CREATE DICTIONARY by tenant-scoped can_admin role.
+            db.query_as_role(
+                "CREATE DICTIONARY d_t1 (id String, v String DEFAULT '', project_id String DEFAULT '') \
+                 PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src_t')) LAYOUT(HASHED()) LIFETIME(1)",
+                Some("adm_t1"),
+            )
+            .unwrap();
+            let def = db
+                .dictionaries()
+                .get_dictionary("d_t1")
+                .unwrap()
+                .unwrap();
+            assert_eq!(def.refresh_is_admin, Some(false));
+            assert_eq!(def.refresh_tenant.as_deref(), Some("t1"));
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_t1', 'k_t1_1'), dictHas('d_t1', 'k_t2_1')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+
+            // LIFETIME auto-refresh triggered by super_adm must keep only t1 rows.
+            db.query_as_role(
+                "INSERT INTO src_t VALUES ('k_t1_2', 'a2', 't1'), ('k_t2_2', 'b2', 't2')",
+                Some("super_adm"),
+            )
+            .unwrap();
+            backdate_dict(db.dictionaries(), "d_t1", 10);
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_t1', 'k_t1_2'), dictHas('d_t1', 'k_t2_1'), dictHas('d_t1', 'k_t2_2')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0), JsonValue::Int(0)]]
+            );
+
+            // SYSTEM RELOAD DICTIONARIES (direct as super_adm, direct as adm_t1, and level 2)
+            // must keep only t1 rows and never widen to t2.
+            db.query_as_role(
+                "INSERT INTO src_t VALUES ('k_t1_3', 'a3', 't1'), ('k_t2_3', 'b3', 't2')",
+                Some("super_adm"),
+            )
+            .unwrap();
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("super_adm"))
+                .unwrap();
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_t1', 'k_t1_3'), dictHas('d_t1', 'k_t2_3')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("adm_t1"))
+                .unwrap();
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_t1', 'k_t1_3'), dictHas('d_t1', 'k_t2_3')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+            with_raft_apply_entry_for_test(0, 26, || {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+                db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("super_adm"))
+                    .unwrap();
+            });
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_t1', 'k_t1_3'), dictHas('d_t1', 'k_t2_3')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+        }
+
+        // Part B: legacy v1.12.0 dictionary (no refresh_* metadata) + defense-in-depth fixture
+        // with refresh_is_admin=true alongside refresh_tenant="t1".
+        let legacy_t1_json = r#"{"version":1,"def":{"name":"d_legacy_t1","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"v","type":"String","default":""},{"name":"project_id","type":"String","default":""}],"source":{"kind":"Table","table":"src_t"},"lifetime_secs":1,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"k_t1_1","v":"a1","project_id":"t1"}]}"#;
+        let pre_fix_t1_json = r#"{"version":1,"def":{"name":"d_pre_fix_t1","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"v","type":"String","default":""},{"name":"project_id","type":"String","default":""}],"source":{"kind":"Table","table":"src_t"},"lifetime_secs":1,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1,"refresh_role":"adm_t1","refresh_tenant":"t1","refresh_rls_filters":[],"refresh_is_admin":true},"rows":[{"id":"k_t1_1","v":"a1","project_id":"t1"}]}"#;
+        fs::write(
+            dir.join("dictionaries").join("d_legacy_t1.json"),
+            legacy_t1_json,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("dictionaries").join("d_pre_fix_t1.json"),
+            pre_fix_t1_json,
+        )
+        .unwrap();
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            // Bulk reload must not widen d_legacy_t1 and must enforce refresh_tenant on d_pre_fix_t1.
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("super_adm"))
+                .unwrap();
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_legacy_t1', 'k_t2_1'), dictHas('d_pre_fix_t1', 'k_t1_3'), dictHas('d_pre_fix_t1', 'k_t2_3')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(0), JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+
+            // Explicit RELOAD DICTIONARY by adm_t1 stamps refresh_tenant="t1" with refresh_is_admin=false.
+            db.query_as_role("RELOAD DICTIONARY d_legacy_t1", Some("adm_t1"))
+                .unwrap();
+            let stamped = db
+                .dictionaries()
+                .get_dictionary("d_legacy_t1")
+                .unwrap()
+                .unwrap();
+            assert_eq!(stamped.refresh_is_admin, Some(false));
+            assert_eq!(stamped.refresh_tenant.as_deref(), Some("t1"));
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_legacy_t1', 'k_t1_3'), dictHas('d_legacy_t1', 'k_t2_3')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+
+            // Subsequent SYSTEM RELOAD DICTIONARIES and LIFETIME auto-refresh stay strictly within t1.
+            db.query_as_role(
+                "INSERT INTO src_t VALUES ('k_t1_4', 'a4', 't1'), ('k_t2_4', 'b4', 't2')",
+                Some("super_adm"),
+            )
+            .unwrap();
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("super_adm"))
+                .unwrap();
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_legacy_t1', 'k_t1_4'), dictHas('d_legacy_t1', 'k_t2_4'), \
+                     dictHas('d_pre_fix_t1', 'k_t1_4'), dictHas('d_pre_fix_t1', 'k_t2_4')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![
+                    JsonValue::Int(1),
+                    JsonValue::Int(0),
+                    JsonValue::Int(1),
+                    JsonValue::Int(0),
+                ]]
+            );
+
+            db.query_as_role(
+                "INSERT INTO src_t VALUES ('k_t1_5', 'a5', 't1'), ('k_t2_5', 'b5', 't2')",
+                Some("super_adm"),
+            )
+            .unwrap();
+            backdate_dict(db.dictionaries(), "d_legacy_t1", 10);
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_legacy_t1', 'k_t1_5'), dictHas('d_legacy_t1', 'k_t2_5')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+        }
+
+        // Verify persisted tenant-scoped state survives restart.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_t1', 'k_t1_4'), dictHas('d_t1', 'k_t2_4'), \
+                     dictHas('d_legacy_t1', 'k_t1_5'), dictHas('d_legacy_t1', 'k_t2_5')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![
+                    JsonValue::Int(1),
+                    JsonValue::Int(0),
+                    JsonValue::Int(1),
+                    JsonValue::Int(0),
+                ]]
+            );
         }
         let _ = fs::remove_dir_all(dir);
     }

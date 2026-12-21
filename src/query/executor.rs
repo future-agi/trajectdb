@@ -8925,7 +8925,7 @@ pub(crate) fn execute_statement_inner(
                 caller.role_name.clone(),
                 caller.tenant_scope.clone(),
                 table_rls_pairs.clone(),
-                caller.is_admin && table_rls_pairs.is_empty(),
+                caller.is_admin && table_rls_pairs.is_empty() && caller.tenant_scope.is_none(),
             );
             if !caller.is_admin {
                 def = def
@@ -9686,6 +9686,7 @@ pub(crate) fn execute_statement_inner(
                     let legacy_apply = crate::cluster::apply_level::dict_replicated_apply_below(
                         crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
                     );
+                    let in_replicated = crate::cluster::apply_level::dict_in_replicated_apply();
                     let mut reloaded = 0i64;
                     for d in dicts {
                         match &d.source {
@@ -9707,42 +9708,59 @@ pub(crate) fn execute_statement_inner(
                                     reloaded += 1;
                                 } else {
                                     let res = if !d.can_auto_refresh_table() {
-                                        let caller_rls = check_table_and_rls(
+                                        match check_table_and_rls(
                                             db,
                                             active_role,
                                             &target_tbl,
                                             false,
-                                        );
-                                        match caller_rls {
+                                        ) {
                                             Ok(rls)
                                                 if rls.is_empty()
-                                                    && caller.tenant_scope.is_none()
-                                                    && !legacy_admin_dict_has_ambiguous_rls(
-                                                        db,
-                                                        &target_tbl,
-                                                    )
-                                                    .unwrap_or(true) =>
+                                                    && caller.tenant_scope.is_none() =>
                                             {
-                                                db.dictionaries()
-                                                    .reload_dictionary_from_table_with_rls(
-                                                        &d.name,
-                                                        db.custom_tables(),
-                                                        None,
-                                                        None,
-                                                        &[],
-                                                        true,
-                                                    )
+                                                match legacy_admin_dict_has_ambiguous_rls(
+                                                    db,
+                                                    &target_tbl,
+                                                ) {
+                                                    Ok(false) => db
+                                                        .dictionaries()
+                                                        .reload_dictionary_from_table_with_rls(
+                                                            &d.name,
+                                                            db.custom_tables(),
+                                                            None,
+                                                            None,
+                                                            &[],
+                                                            true,
+                                                        ),
+                                                    Ok(true) => Err(DbError::PermissionDenied(
+                                                        format!(
+                                                            "dictionary '{}' has no recorded creator refresh scope; run explicit RELOAD DICTIONARY or CREATE OR REPLACE DICTIONARY",
+                                                            d.name
+                                                        ),
+                                                    )),
+                                                    Err(e) => Err(e),
+                                                }
                                             }
-                                            _ => Err(DbError::PermissionDenied(format!(
+                                            Ok(_) => Err(DbError::PermissionDenied(format!(
                                                 "dictionary '{}' has no recorded creator refresh scope; run explicit RELOAD DICTIONARY or CREATE OR REPLACE DICTIONARY",
                                                 d.name
                                             ))),
+                                            Err(e) => Err(e),
                                         }
                                     } else {
                                         reload_table_dict_with_def_scope(db, &d, &target_tbl, true)
                                     };
-                                    if res.is_ok() {
-                                        reloaded += 1;
+                                    match res {
+                                        Ok(_) => reloaded += 1,
+                                        Err(
+                                            DbError::PermissionDenied(_)
+                                            | DbError::NotFound(_)
+                                            | DbError::InvalidArgument(_)
+                                            | DbError::PayloadTooLarge(_)
+                                            | DbError::Json(_),
+                                        ) => continue,
+                                        Err(e) if in_replicated => return Err(e),
+                                        Err(_) => continue,
                                     }
                                 }
                             }
@@ -44296,7 +44314,11 @@ fn reload_table_dict_with_def_scope(
     target_tbl: &str,
     explicit_reload: bool,
 ) -> Result<usize> {
-    if def.refresh_is_admin == Some(true) {
+    let reload_tenant = def.tenant_scope.as_deref().or(def.refresh_tenant.as_deref());
+    if def.refresh_is_admin == Some(true)
+        && reload_tenant.is_none()
+        && def.refresh_rls_filters.is_empty()
+    {
         return if explicit_reload {
             db.dictionaries().reload_dictionary_from_table_with_rls(
                 &def.name,
@@ -44324,7 +44346,6 @@ fn reload_table_dict_with_def_scope(
         )));
     }
     let reload_role = def.owner_role.as_deref().or(def.refresh_role.as_deref());
-    let reload_tenant = def.tenant_scope.as_deref().or(def.refresh_tenant.as_deref());
     let rls_pairs = if let Some(role) = reload_role {
         let mut pairs: Vec<(String, String)> =
             check_table_and_rls(db, Some(role), target_tbl, false)?

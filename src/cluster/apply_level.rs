@@ -157,8 +157,9 @@ pub const LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS: u32 = 2;
 /// - `RELOAD DICTIONARY` returning `NotFound` when a table source is missing and stamping
 ///   verified creator refresh scope onto legacy definitions that lacked one;
 /// - `SYSTEM RELOAD DICTIONARIES` reloading each dictionary under its own stored scope (or admin
-///   scope for unambiguous legacy admin dictionaries without RLS policies on the source table) and
-///   skipping any dictionary whose reload fails;
+///   scope for unambiguous legacy admin dictionaries without RLS policies on the source table),
+///   skipping deterministic per-dictionary errors inside apply while propagating node-local table
+///   reload failures (`Io`, `LockPoisoned`, `Conflict`) so replicas halt rather than diverge;
 /// - `DEFAULT` expression error propagation and type coercion on dictionary creation;
 /// - updated `Int64` and `DateTime64` row value coercion and precision-aware `dictGetDateTime`;
 /// - skipping automatic `JsonFile` dictionary refresh inside apply so replicas stay deterministic.
