@@ -23,7 +23,7 @@ use crate::error::Result;
 use crate::storage::compactor::RaftCheckpoint;
 
 #[cfg(unix)]
-mod poll_sys {
+pub(crate) mod poll_sys {
     use std::os::raw::{c_int, c_short};
 
     pub const POLLIN: c_short = 0x0001;
@@ -299,6 +299,7 @@ impl HttpResponse {
             408 | 504 => 4, // DEADLINE_EXCEEDED
             409 => 10, // ABORTED
             413 | 429 => 8, // RESOURCE_EXHAUSTED
+            499 => 1, // CANCELLED
             502 | 503 => 14, // UNAVAILABLE
             _ => 13, // INTERNAL
         };
@@ -354,6 +355,7 @@ pub(crate) fn reason_phrase(code: u16) -> &'static str {
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        499 => "Client Closed Request",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",

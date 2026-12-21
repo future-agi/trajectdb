@@ -3760,7 +3760,7 @@ pub fn pg_sqlstate(error: &DbError, cancelled: bool) -> &'static str {
             _ => pg_missing_object_state(msg),
         },
         DbError::PermissionDenied(msg) => pg_permission_state(msg),
-        DbError::Timeout(_) => "57014",
+        DbError::Timeout(_) | DbError::QueryCancelled(_) => "57014",
         DbError::Conflict(_) => "40001",
         DbError::ResourceExhausted(_) => "53200",
         // statement_completion_unknown: the write may or may not have been applied.

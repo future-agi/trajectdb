@@ -6587,27 +6587,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("POST", "/api/v1/admin/retention/policy")
         | ("POST", "/api/v1/security/kms/rotate") => broadcast_write_all_shards(state, req, &fwd_hdrs),
         ("POST", "/api/v1/security/oidc") => broadcast_oidc_settings(state, req, &fwd_hdrs),
-        ("POST", "/api/v1/datasets/promote") => {
-            // Route dataset promotion by the target dataset name so `GET /api/v1/datasets/<name>`
-            // always finds promoted versions. The key is derived exactly as the shard handler
-            // (`handle_promote_dataset`) picks the dataset: the string `name` field as sent, else
-            // "golden". It reads no other field (`dataset_name` is ignored there), so routing by
-            // any other field would send the promotion to a shard other than the one that
-            // stores the dataset it writes (`TRA-334`).
-            let target_name = std::str::from_utf8(&req.body)
-                .ok()
-                .and_then(|s| json::parse(s).ok())
-                .and_then(|v| v.get("name").and_then(|x| x.as_str()).map(str::to_string))
-                .unwrap_or_else(|| "golden".to_string());
-            forward_to_key_shard(
-                state,
-                &target_name,
-                "POST",
-                &full_target_path(req),
-                &req.body,
-                &fwd_hdrs,
-            )
-        }
+        ("POST", "/api/v1/datasets/promote") => coordinator_promote_dataset(state, req, &fwd_hdrs),
         ("POST", "/api/v1/vectors/build")
         | ("POST", "/api/v1/rl/mine/dpo")
         | ("POST", "/api/v1/rl/mine/grpo") => forward_write_to_first_shard(state, req, &fwd_hdrs),
@@ -9173,6 +9153,260 @@ fn lookup_cached_media_track_shard(track_id: &str) -> Option<u32> {
         .lock()
         .ok()
         .and_then(|mut cache| cache.get(track_id))
+}
+
+fn percent_encode_path_segment(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn coordinator_promote_dataset(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    use crate::model::ids::{ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID};
+
+    let Ok(s) = std::str::from_utf8(&req.body) else {
+        return HttpResponse::error_json(400, "invalid utf8");
+    };
+    let val = match json::parse(s) {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+    };
+    // Route dataset promotion by the target dataset name so `GET /api/v1/datasets/<name>`
+    // always finds promoted versions. The key is derived exactly as `handle_promote_dataset`
+    // picks the dataset: the string `name` field as sent, else "golden" (`dataset_name` is
+    // ignored there).
+    let target_name = val
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("golden");
+    if let Err(e) = crate::DatasetSnapshot::validate_name(target_name) {
+        return HttpResponse::error_json(e.http_status(), &e.to_string());
+    }
+    let desc = val
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let raw_trace_ids: Vec<&str> = val
+        .get("trace_ids")
+        .and_then(JsonValue::as_array)
+        .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
+        .unwrap_or_default();
+
+    let read_hdrs: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+        .cloned()
+        .collect();
+    let get_ds_path = format!(
+        "/api/v1/datasets/{}",
+        percent_encode_path_segment(target_name)
+    );
+
+    let fetch_existing_dataset =
+        || -> std::result::Result<Option<crate::DatasetSnapshot>, HttpResponse> {
+            let resp = forward_to_key_shard(
+                state,
+                target_name,
+                "GET",
+                &get_ds_path,
+                &[],
+                &read_hdrs,
+            );
+            match resp.status {
+                200..=299 => match crate::DatasetSnapshot::decode_bin(&resp.body) {
+                    Ok(ds) => Ok(Some(ds)),
+                    Err(e) => Err(HttpResponse::error_json(
+                        502,
+                        &format!("invalid dataset snapshot from shard: {e}"),
+                    )),
+                },
+                404 => Ok(None),
+                _ => Err(resp),
+            }
+        };
+
+    let initial_prev = match fetch_existing_dataset() {
+        Ok(ds) => ds,
+        Err(resp) => return resp,
+    };
+
+    // Resolve every newly promoted trace on its owning shard before writing the dataset so
+    // cross-shard promotions include complete span metadata and fail closed if any trace lacks
+    // span data.
+    let mut seen_tids: HashSet<TraceId> = initial_prev
+        .as_ref()
+        .map(|p| p.items.iter().filter_map(|i| i.source_trace_id).collect())
+        .unwrap_or_default();
+    let mut resolved_traces: Vec<(TraceId, SpanId, BTreeMap<String, JsonValue>)> = Vec::new();
+    for raw_tid in raw_trace_ids {
+        let (tid, raw_tid_opt) = TraceId::parse_lossless(raw_tid);
+        if tid.is_zero() {
+            return HttpResponse::error_json(400, "invalid trace_id");
+        }
+        if !seen_tids.insert(tid) {
+            continue;
+        }
+        let shard_key = canonical_shard_key(raw_tid);
+        let endpoints = {
+            let Ok(ring) = state.ring.read() else {
+                return HttpResponse::error_json(500, "shard ring lock poisoned");
+            };
+            match ring.route(&shard_key) {
+                Some(sg) => sg.endpoints.clone(),
+                None => {
+                    return HttpResponse::error_json(503, "coordinator has no shards configured");
+                }
+            }
+        };
+        let trace_path = format!("/api/v1/traces/{}", percent_encode_path_segment(raw_tid));
+        let (status, body) = match send_with_safe_failover(
+            state,
+            &endpoints,
+            "GET",
+            &trace_path,
+            &[],
+            &read_hdrs,
+            true,
+            state.max_fanin_bytes,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("413") { 413 } else { 502 };
+                return HttpResponse::error_json(code, &msg);
+            }
+        };
+        if status != 200 {
+            return HttpResponse::bytes(status, "application/json; charset=utf-8", body);
+        }
+        let Ok(text) = std::str::from_utf8(&body) else {
+            return HttpResponse::error_json(502, "invalid utf8 in trace lookup response");
+        };
+        let doc = match json::parse(text) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::error_json(
+                    502,
+                    &format!("invalid json in trace lookup response: {e}"),
+                );
+            }
+        };
+        let Some(spans) = doc.get("spans").and_then(JsonValue::as_array) else {
+            return HttpResponse::error_json(502, "trace lookup response missing spans array");
+        };
+        let Some(first) = spans.first() else {
+            return HttpResponse::error_json(
+                404,
+                &format!("trace '{raw_tid}' has no spans; cannot promote without span data"),
+            );
+        };
+        let Some(raw_span_id_str) = first
+            .get("span_id")
+            .and_then(JsonValue::as_str)
+            .filter(|x| !x.is_empty())
+        else {
+            return HttpResponse::error_json(
+                502,
+                &format!("trace '{raw_tid}' first span missing span_id"),
+            );
+        };
+        let (sid, raw_sid_opt) = SpanId::parse_lossless(raw_span_id_str);
+        let mut meta = BTreeMap::new();
+        let resolved_raw_tid = raw_tid_opt.or_else(|| {
+            spans.iter().find_map(|sp| {
+                sp.get("trace_id")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|t| TraceId::parse_lossless(t).1)
+            })
+        });
+        if let Some(raw) = resolved_raw_tid {
+            meta.insert(ATTR_RAW_TRACE_ID.into(), JsonValue::String(raw));
+        }
+        if let Some(raw) = raw_sid_opt {
+            meta.insert(ATTR_RAW_SPAN_ID.into(), JsonValue::String(raw));
+        }
+        if let Some(agent) = first
+            .get("agent_name")
+            .and_then(JsonValue::as_str)
+            .filter(|x| !x.is_empty())
+        {
+            meta.insert("agent_name".into(), JsonValue::String(agent.to_owned()));
+        }
+        if let Some(model) = first
+            .get("model")
+            .and_then(JsonValue::as_str)
+            .filter(|x| !x.is_empty())
+        {
+            meta.insert("model".into(), JsonValue::String(model.to_owned()));
+        }
+        resolved_traces.push((tid, sid, meta));
+    }
+
+    const MAX_CONFLICT_RETRIES: usize = 8;
+    let mut prev = initial_prev;
+    for attempt in 0..MAX_CONFLICT_RETRIES {
+        let parent_version = prev.as_ref().map(|p| p.version);
+        let Some(version) = parent_version.unwrap_or(0).checked_add(1) else {
+            return HttpResponse::error_json(409, "dataset version limit reached");
+        };
+        let mut items = prev.map(|p| p.items).unwrap_or_default();
+        let mut existing_traces: HashSet<TraceId> =
+            items.iter().filter_map(|i| i.source_trace_id).collect();
+        let mut existing_item_ids: HashSet<String> =
+            items.iter().map(|i| i.item_id.clone()).collect();
+        for (tid, sid, meta) in &resolved_traces {
+            if !existing_traces.insert(*tid) {
+                continue;
+            }
+            let item_id = crate::engine::promoted_trace_item_id(tid, &mut existing_item_ids);
+            items.push(crate::DatasetItem {
+                item_id,
+                input: None,
+                expected: None,
+                source_trace_id: Some(*tid),
+                source_span_id: Some(*sid),
+                metadata: meta.clone(),
+                tags: vec!["promoted_from_prod".into()],
+            });
+        }
+        let snap = crate::DatasetSnapshot {
+            name: target_name.to_string(),
+            version,
+            parent_version,
+            description: desc.to_string(),
+            created_ns: now_unix_nanos(),
+            items,
+        };
+        let payload = snap.to_json().to_canonical_string();
+        let resp = forward_to_key_shard(
+            state,
+            target_name,
+            "POST",
+            "/api/v1/datasets",
+            payload.as_bytes(),
+            fwd_hdrs,
+        );
+        if resp.status == 409 && attempt + 1 < MAX_CONFLICT_RETRIES {
+            prev = match fetch_existing_dataset() {
+                Ok(ds) => ds,
+                Err(err_resp) => return err_resp,
+            };
+            continue;
+        }
+        return resp;
+    }
+    HttpResponse::error_json(409, "dataset promote conflicted with concurrent updates")
 }
 
 fn fanout_merge_datasets_list(
@@ -12362,7 +12596,7 @@ impl CoordinatorClickHouseHandler {
         database: &str,
     ) -> Result<crate::query::executor::QueryResult> {
         if cancelled.load(Ordering::Acquire) {
-            return Err(DbError::QueryExec("Query was cancelled".into()));
+            return Err(DbError::QueryCancelled("Query was cancelled".into()));
         }
         let _operation = self.state.admit_operation()?;
         let (synthetic_req, fwd_hdrs) =
@@ -12435,7 +12669,7 @@ impl CoordinatorClickHouseHandler {
             Err((status, msg)) => Err(match status {
                 401 | 403 => DbError::PermissionDenied(msg),
                 404 => DbError::NotFound(msg),
-                499 => DbError::QueryExec(msg),
+                499 => DbError::QueryCancelled(msg),
                 _ => DbError::InvalidArgument(msg),
             }),
         }
@@ -12757,6 +12991,20 @@ impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHou
         database: &str,
     ) -> Result<crate::query::executor::QueryResult> {
         self.execute_in_database(sql, principal, self.cancel_flag.as_ref(), database)
+    }
+
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &crate::engine::AuthenticatedPrincipal,
+        _session_id: &str,
+        database: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<crate::query::executor::QueryResult> {
+        if self.cancel_flag.load(Ordering::Acquire) {
+            cancel.store(true, Ordering::Release);
+        }
+        self.execute_in_database(sql, principal, cancel.as_ref(), database)
     }
 
     fn describe_insert_target(

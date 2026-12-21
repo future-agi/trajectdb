@@ -772,6 +772,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--help` | switch | — | Off |
 | `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
 | `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
+| `--sql-stdin` | switch | — | Off |
 | `--timeout-secs` | value | — | 60 s |
 | `--url` | value | `TRAJECTDB_URL` | Unset |
 | `-f` | value | — | Unset |

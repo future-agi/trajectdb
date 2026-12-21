@@ -16,6 +16,8 @@ mod custom_table_delete_rows_and_cleanup;
 mod custom_table_recovery_fail_closed;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
 mod e2e_backup_tape_and_query_regressions;
+#[path = "e2e_embedded_memory_symlink_and_cli_jsonl.rs"]
+mod e2e_embedded_memory_symlink_and_cli_jsonl;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
 #[path = "e2e_optimize_spans_under_lww_updates.rs"]

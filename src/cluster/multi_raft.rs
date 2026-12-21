@@ -4959,6 +4959,13 @@ impl AppliedEntryError {
             DbError::InvalidArgument(m) => Some(Self::InvalidArgument(m.clone())),
             DbError::QueryParse(m) => Some(Self::QueryParse(m.clone())),
             DbError::QueryExec(m) => Some(Self::QueryExec(m.clone())),
+            DbError::QueryCancelled(m)
+                if !crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+                ) =>
+            {
+                Some(Self::QueryExec(m.clone()))
+            }
             DbError::NotFound(m) => Some(Self::NotFound(m.clone())),
             DbError::PermissionDenied(m) => Some(Self::PermissionDenied(m.clone())),
             DbError::PayloadTooLarge(m) => Some(Self::PayloadTooLarge(m.clone())),
@@ -5801,6 +5808,16 @@ fn classify_local_http_write_response(
             body_str.as_deref().unwrap_or("")
         )));
     }
+    if resp.status == 499
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+        )
+    {
+        return Err(DbError::Storage(format!(
+            "Multi-Raft LocalHttpWrite {method} {path} was cancelled locally (HTTP 499): {}",
+            body_str.as_deref().unwrap_or("")
+        )));
+    }
     if let Some(ref cls) = err_class {
         match cls.as_str() {
             "deterministic_client" => {
@@ -5822,6 +5839,17 @@ fn classify_local_http_write_response(
             // `storage_io` is the migration routes' class for `Storage` and `Io` errors.
             "storage" | "storage_full" | "io" | "storage_io" | "corruption" | "lock_poisoned"
             | "upstream_http" | "internal" | "node_local" | "timeout" => {
+                return Err(DbError::Storage(format!(
+                    "Multi-Raft LocalHttpWrite {method} {path} failed with node-local error class '{cls}' (HTTP {}): {}",
+                    resp.status,
+                    body_str.as_deref().unwrap_or("")
+                )));
+            }
+            "cancelled"
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+                ) =>
+            {
                 return Err(DbError::Storage(format!(
                     "Multi-Raft LocalHttpWrite {method} {path} failed with node-local error class '{cls}' (HTTP {}): {}",
                     resp.status,
@@ -33922,6 +33950,60 @@ mod tests {
                 classify_local_http_write_response("POST", "/api/v1/query", &r, (true, true, true), false)
                     .is_err(),
                 "X-TrajectDB-Error-Class: {cls} must halt follower apply"
+            );
+        }
+        // Both direct apply and HTTP 499 / `cancelled` error class gate halting behind
+        // LEVEL_QUERY_CANCELLED_HALTS_APPLY so level-1 replicated entries keep legacy advancing semantics.
+        let r499 = HttpResponse::error_json(499, "Query cancelled: query cancelled by client request")
+            .with_header("X-TrajectDB-Error-Class", "cancelled");
+        let r_cls_cancelled = HttpResponse::error_json(400, "local cancel")
+            .with_header("X-TrajectDB-Error-Class", "cancelled");
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r499, (true, true, true), false)
+                    .is_ok(),
+                "level-1 HTTP 499 cancelled preserves legacy advancing semantics"
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r_cls_cancelled, (true, true, true), false)
+                    .is_ok(),
+                "level-1 X-TrajectDB-Error-Class: cancelled preserves legacy advancing semantics"
+            );
+            assert!(
+                matches!(
+                    AppliedEntryError::from_apply_error(
+                        &DbError::QueryCancelled("client cancel".into()),
+                        false
+                    ),
+                    Some(AppliedEntryError::QueryExec(_))
+                ),
+                "level-1 direct apply preserves legacy QueryExec recording"
+            );
+        }
+        {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r499, (true, true, true), false)
+                    .is_err(),
+                "level-2 HTTP 499 cancelled must halt apply instead of advancing"
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r_cls_cancelled, (true, true, true), false)
+                    .is_err(),
+                "level-2 X-TrajectDB-Error-Class: cancelled must halt apply"
+            );
+            assert!(
+                AppliedEntryError::from_apply_error(
+                    &DbError::QueryCancelled("client cancel".into()),
+                    false
+                )
+                .is_none(),
+                "level-2 direct apply halts on QueryCancelled"
             );
         }
         let r_det_400 = HttpResponse::error_json(400, "Query parse error: syntax")

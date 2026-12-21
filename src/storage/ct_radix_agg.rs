@@ -55,25 +55,49 @@ pub(super) fn radix_part_of(h: u64, shift: u32) -> usize {
 /// chunk immediately after scanning it for bounded peak RSS.
 pub(super) struct RadixPartChunks<T> {
     parts: Vec<Mutex<Vec<Vec<T>>>>,
+    mem: CtAtomicMemGuard,
 }
 
 impl<T> RadixPartChunks<T> {
     #[inline]
     pub(super) fn new(num_parts: usize) -> Self {
         let parts = (0..num_parts).map(|_| Mutex::new(Vec::new())).collect();
-        Self { parts }
+        Self {
+            parts,
+            mem: CtAtomicMemGuard::current(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_failed(&self) -> bool {
+        self.mem.is_failed()
+    }
+
+    #[inline]
+    pub(super) fn check(&self) -> Result<()> {
+        self.mem.check()
     }
 
     #[inline(always)]
     pub(super) fn push_chunk(&self, p: usize, chunk: Vec<T>) {
         if !chunk.is_empty() {
+            let bytes = chunk.capacity().saturating_mul(std::mem::size_of::<T>());
+            if !self.mem.reserve_ok(bytes) {
+                return;
+            }
             self.parts[p].lock().unwrap().push(chunk);
         }
     }
 
     #[inline]
     pub(super) fn take_part(&self, p: usize) -> Vec<Vec<T>> {
-        std::mem::take(&mut *self.parts[p].lock().unwrap())
+        let chunks = std::mem::take(&mut *self.parts[p].lock().unwrap());
+        let bytes: usize = chunks
+            .iter()
+            .map(|c| c.capacity().saturating_mul(std::mem::size_of::<T>()))
+            .sum();
+        self.mem.release(bytes);
+        chunks
     }
 }
 
@@ -98,6 +122,9 @@ impl<T> RadixScatterBufs<T> {
 
     #[inline(always)]
     pub(super) fn push(&mut self, hash: u64, item: T, dst: &RadixPartChunks<T>) {
+        if dst.is_failed() {
+            return;
+        }
         let p = radix_part_of(hash, self.shift);
         let b = &mut self.bufs[p];
         if b.is_empty() {
@@ -113,6 +140,9 @@ impl<T> RadixScatterBufs<T> {
     /// Flush all partial staging buffers at worker exit, staggering by `wid` to avoid lock convoy
     /// and trimming excess capacity on partial chunks for tight peak RSS.
     pub(super) fn flush_all(&mut self, dst: &RadixPartChunks<T>, wid: usize) {
+        if dst.is_failed() {
+            return;
+        }
         let n = self.bufs.len();
         let mask = n - 1;
         let off = wid.wrapping_mul(7) & mask;
@@ -147,25 +177,51 @@ impl<H> StrPayloadChunk<H> {
 
 pub(super) struct RadixStrChunks<H> {
     parts: Vec<Mutex<Vec<StrPayloadChunk<H>>>>,
+    mem: CtAtomicMemGuard,
 }
 
 impl<H> RadixStrChunks<H> {
     #[inline]
     pub(super) fn new(num_parts: usize) -> Self {
         let parts = (0..num_parts).map(|_| Mutex::new(Vec::new())).collect();
-        Self { parts }
+        Self {
+            parts,
+            mem: CtAtomicMemGuard::current(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_failed(&self) -> bool {
+        self.mem.is_failed()
     }
 
     #[inline(always)]
     pub(super) fn push_chunk(&self, p: usize, chunk: StrPayloadChunk<H>) {
         if !chunk.items.is_empty() {
+            let bytes = chunk
+                .bytes
+                .capacity()
+                .saturating_add(chunk.items.capacity().saturating_mul(std::mem::size_of::<H>()));
+            if !self.mem.reserve_ok(bytes) {
+                return;
+            }
             self.parts[p].lock().unwrap().push(chunk);
         }
     }
 
     #[inline]
     pub(super) fn take_part(&self, p: usize) -> Vec<StrPayloadChunk<H>> {
-        std::mem::take(&mut *self.parts[p].lock().unwrap())
+        let chunks = std::mem::take(&mut *self.parts[p].lock().unwrap());
+        let bytes: usize = chunks
+            .iter()
+            .map(|c| {
+                c.bytes
+                    .capacity()
+                    .saturating_add(c.items.capacity().saturating_mul(std::mem::size_of::<H>()))
+            })
+            .sum();
+        self.mem.release(bytes);
+        chunks
     }
 }
 
@@ -203,6 +259,9 @@ impl<H> RadixStrScatterBufs<H> {
     where
         F: FnOnce(u32, u32) -> H,
     {
+        if dst.is_failed() {
+            return true;
+        }
         if s.len() >= u32::MAX as usize {
             return false;
         }
@@ -243,6 +302,9 @@ impl<H> RadixStrScatterBufs<H> {
     }
 
     pub(super) fn flush_all(&mut self, dst: &RadixStrChunks<H>, wid: usize) {
+        if dst.is_failed() {
+            return;
+        }
         let n = self.bufs.len();
         let mask = n - 1;
         let off = wid.wrapping_mul(7) & mask;
