@@ -17,7 +17,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
@@ -1479,6 +1479,184 @@ fn pending_purge_key(namespace: &str, name: &str) -> String {
     format!("{namespace}.{name}")
 }
 
+fn allocate_pending_purge_key(
+    pending_purges: &BTreeMap<String, CatalogTableEntry>,
+    in_flight: &HashMap<String, Arc<InFlightPurge>>,
+    namespace: &str,
+    name: &str,
+) -> String {
+    let base = pending_purge_key(namespace, name);
+    if !pending_purges.contains_key(&base) && !in_flight.contains_key(&base) {
+        return base;
+    }
+    let mut seq = 1u64;
+    loop {
+        let candidate = format!("{base}#{seq}");
+        if !pending_purges.contains_key(&candidate) && !in_flight.contains_key(&candidate) {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
+    }
+}
+
+fn pending_purge_key_matches(key: &str, namespace: &str, name: &str) -> bool {
+    let base = pending_purge_key(namespace, name);
+    key == base || key.strip_prefix(&base).is_some_and(|rest| rest.starts_with('#'))
+}
+
+fn split_pending_purge_key(key: &str) -> Option<(&str, &str)> {
+    let base = key.split('#').next().unwrap_or(key);
+    base.split_once('.')
+}
+
+fn catalog_entry_matches_purge(a: &CatalogTableEntry, b: &CatalogTableEntry) -> bool {
+    a.table_location == b.table_location && a.metadata_location == b.metadata_location
+}
+
+struct InFlightPurge {
+    done: Mutex<Option<std::result::Result<(), String>>>,
+    cv: Condvar,
+}
+
+impl InFlightPurge {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, outcome: std::result::Result<(), String>) {
+        if let Ok(mut g) = self.done.lock() {
+            if g.is_none() {
+                *g = Some(outcome);
+            }
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self) -> std::result::Result<(), String> {
+        let mut g = match self.done.lock() {
+            Ok(g) => g,
+            Err(_) => return Err("in-flight purge lock poisoned".into()),
+        };
+        while g.is_none() {
+            g = match self.cv.wait(g) {
+                Ok(g) => g,
+                Err(_) => return Err("in-flight purge lock poisoned".into()),
+            };
+        }
+        g.clone().unwrap_or(Ok(()))
+    }
+}
+
+struct InFlightPurgeGuard<'a> {
+    catalog: &'a IcebergRestCatalog,
+    key: String,
+    inflight: Arc<InFlightPurge>,
+    finished: bool,
+}
+
+impl<'a> InFlightPurgeGuard<'a> {
+    fn new(catalog: &'a IcebergRestCatalog, key: String, inflight: Arc<InFlightPurge>) -> Self {
+        Self {
+            catalog,
+            key,
+            inflight,
+            finished: false,
+        }
+    }
+
+    /// Release the in-flight slot and wake all concurrent waiters.
+    /// Lock order is strictly `state` (optional) -> `in_flight_purges` -> `inflight.done`.
+    fn finish(mut self, outcome: std::result::Result<(), String>) {
+        self.finished = true;
+        if let Ok(mut map) = self.catalog.in_flight_purges.lock()
+            && map
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.inflight))
+        {
+            map.remove(&self.key);
+        }
+        self.inflight.complete(outcome);
+    }
+}
+
+impl Drop for InFlightPurgeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Ok(mut map) = self.catalog.in_flight_purges.lock()
+                && map
+                    .get(&self.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.inflight))
+            {
+                map.remove(&self.key);
+            }
+            self.inflight
+                .complete(Err("in-flight table purge aborted unexpectedly".into()));
+        }
+    }
+}
+
+struct ProtectedPathTracker<'a> {
+    catalog: &'a IcebergRestCatalog,
+    cached_gen: u64,
+    protected_files: HashSet<PathBuf>,
+    protected_dirs: Vec<PathBuf>,
+}
+
+impl<'a> ProtectedPathTracker<'a> {
+    fn new(catalog: &'a IcebergRestCatalog, state: &CatalogState, snapshot_gen: u64) -> Self {
+        let (protected_files, protected_dirs) = catalog.collect_protected_paths(state);
+        Self {
+            catalog,
+            cached_gen: snapshot_gen,
+            protected_files,
+            protected_dirs,
+        }
+    }
+
+    fn refresh_if_stale(&mut self, errors: &mut Vec<String>) -> bool {
+        let cur_gen = self.catalog.state_generation.load(Ordering::Acquire);
+        if cur_gen == self.cached_gen {
+            return true;
+        }
+        let guard = match self.catalog.state.read() {
+            Ok(g) => g,
+            Err(_) => {
+                errors.push("catalog lock poisoned during purge protection refresh".into());
+                return false;
+            }
+        };
+        let live_gen = self.catalog.state_generation.load(Ordering::Acquire);
+        let (files, dirs) = self.catalog.collect_protected_paths(&guard);
+        self.protected_files = files;
+        self.protected_dirs = dirs;
+        self.cached_gen = live_gen;
+        true
+    }
+
+    fn dir_overlaps_protected(&mut self, dir_canon: &Path, errors: &mut Vec<String>) -> bool {
+        if !self.refresh_if_stale(errors) {
+            return true;
+        }
+        self.protected_dirs
+            .iter()
+            .any(|pd| pd.starts_with(dir_canon) || dir_canon.starts_with(pd))
+    }
+
+    fn file_is_protected(&mut self, file_canon: &Path, errors: &mut Vec<String>) -> bool {
+        if !self.refresh_if_stale(errors) {
+            return true;
+        }
+        self.protected_files.contains(file_canon)
+            || self
+                .protected_dirs
+                .iter()
+                .any(|pd| file_canon.starts_with(pd))
+    }
+}
+
 fn iceberg_error(code: u16, err_type: &str, message: impl Into<String>) -> (u16, JsonValue) {
     let mut inner = BTreeMap::new();
     inner.insert("message".into(), JsonValue::String(message.into()));
@@ -1573,8 +1751,12 @@ pub struct IcebergRestCatalog {
     state_path: PathBuf,
     warehouse_uri: String,
     state: RwLock<CatalogState>,
+    state_generation: AtomicU64,
+    in_flight_purges: Mutex<HashMap<String, Arc<InFlightPurge>>>,
     #[cfg(test)]
-    after_persist_before_purge_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    after_persist_before_purge_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    on_wait_inflight_purge_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl IcebergRestCatalog {
@@ -1601,14 +1783,25 @@ impl IcebergRestCatalog {
             state_path,
             warehouse_uri,
             state: RwLock::new(loaded),
+            state_generation: AtomicU64::new(0),
+            in_flight_purges: Mutex::new(HashMap::new()),
             #[cfg(test)]
-            after_persist_before_purge_hook: std::sync::Mutex::new(None),
+            after_persist_before_purge_hook: Mutex::new(None),
+            #[cfg(test)]
+            on_wait_inflight_purge_hook: Mutex::new(None),
         })
     }
 
     #[cfg(test)]
     fn set_after_persist_before_purge_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut g) = self.after_persist_before_purge_hook.lock() {
+            *g = hook;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_on_wait_inflight_purge_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut g) = self.on_wait_inflight_purge_hook.lock() {
             *g = hook;
         }
     }
@@ -1682,7 +1875,9 @@ impl IcebergRestCatalog {
 
     fn persist_state(&self, state: &CatalogState) -> Result<()> {
         let serialized = state.to_json().to_canonical_string();
-        atomic_write_file(&self.state_path, serialized.as_bytes())
+        atomic_write_file(&self.state_path, serialized.as_bytes())?;
+        self.state_generation.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     fn table_metadata_dir(&self, namespace: &str, name: &str) -> PathBuf {
@@ -2075,6 +2270,18 @@ impl IcebergRestCatalog {
         } else {
             self.table_metadata_dir(namespace, name)
         };
+        if v2_semantics
+            && let Some(conflict) = table_overlaps_any(&guard, None, &meta_dir.to_string_lossy())
+        {
+            return iceberg_error(
+                409,
+                "AlreadyExistsException",
+                format!(
+                    "Table metadata directory '{}' overlaps existing table {conflict}",
+                    meta_dir.display()
+                ),
+            );
+        }
         let table_uuid = if !v2_semantics {
             crate::storage::iceberg::build_uuid_v4_deterministic(
                 format!("{namespace}.{name}:{table_location}").as_bytes(),
@@ -4429,51 +4636,134 @@ impl IcebergRestCatalog {
     /// drop a table from the catalog and, when `purge_requested` is true, delete underlying
     /// local data files, manifests, manifest lists, metadata JSON files, and `version-hint.text`.
     /// Retry all pending table purges durably recorded in `catalog_state.json`.
+    /// Serializes per pending-purge key via `in_flight_purges` so concurrent callers never
+    /// run overlapping filesystem walks against the same entry.
     /// Returns `(completed_count, errors)`.
     pub fn retry_pending_purges(&self) -> (usize, Vec<String>) {
-        let (pending, state_snapshot) = {
+        enum PendingAction<'a> {
+            Run {
+                ns: String,
+                name: String,
+                entry: CatalogTableEntry,
+                guard: InFlightPurgeGuard<'a>,
+            },
+            Wait(Arc<InFlightPurge>),
+        }
+
+        let mut all_errors = Vec::new();
+        let (actions, state_snapshot, snapshot_gen) = {
             let guard = match self.state.read() {
                 Ok(g) => g,
                 Err(_) => return (0, vec!["catalog lock poisoned".into()]),
             };
-            let list: Vec<(String, CatalogTableEntry)> = guard
-                .pending_purges
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            (list, guard.clone())
-        };
-        let mut completed = 0usize;
-        let mut all_errors = Vec::new();
-        for (key, entry) in pending {
-            let Some((ns, name)) = key.split_once('.') else {
-                all_errors.push(format!("invalid pending purge key '{key}'"));
-                continue;
+            let mut in_flight = match self.in_flight_purges.lock() {
+                Ok(m) => m,
+                Err(_) => return (0, vec!["in-flight purge lock poisoned".into()]),
             };
-            let errs = self.purge_local_table_files(ns, name, &entry, &state_snapshot);
-            if errs.is_empty() {
-                let mut guard = match self.state.write() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        all_errors.push("catalog lock poisoned".into());
-                        break;
-                    }
+            let mut actions = Vec::new();
+            for (key, entry) in &guard.pending_purges {
+                let Some((ns, name)) = split_pending_purge_key(key) else {
+                    all_errors.push(format!("invalid pending purge key '{key}'"));
+                    continue;
                 };
-                if guard.pending_purges.contains_key(&key) {
-                    let mut next = guard.clone();
-                    next.pending_purges.remove(&key);
-                    if let Err(e) = self.persist_state(&next) {
-                        all_errors.push(format!("persist after purge '{key}': {e}"));
-                    } else {
-                        *guard = next;
-                        completed += 1;
+                if let Some(existing) = in_flight.get(key) {
+                    actions.push(PendingAction::Wait(Arc::clone(existing)));
+                } else {
+                    let inflight = Arc::new(InFlightPurge::new());
+                    in_flight.insert(key.clone(), Arc::clone(&inflight));
+                    actions.push(PendingAction::Run {
+                        ns: ns.to_string(),
+                        name: name.to_string(),
+                        entry: entry.clone(),
+                        guard: InFlightPurgeGuard::new(self, key.clone(), inflight),
+                    });
+                }
+            }
+            let snap_gen = self.state_generation.load(Ordering::Acquire);
+            (actions, guard.clone(), snap_gen)
+        };
+
+        let mut completed = 0usize;
+        for action in actions {
+            match action {
+                PendingAction::Run {
+                    ns,
+                    name,
+                    entry,
+                    guard,
+                } => {
+                    match self.execute_claimed_purge(
+                        &ns,
+                        &name,
+                        &entry,
+                        &state_snapshot,
+                        snapshot_gen,
+                        guard,
+                    ) {
+                        Ok(()) => completed += 1,
+                        Err(msg) => all_errors.push(msg),
                     }
                 }
-            } else {
-                all_errors.extend(errs);
+                PendingAction::Wait(inflight) => match inflight.wait() {
+                    Ok(()) => completed += 1,
+                    Err(msg) => all_errors.push(msg),
+                },
             }
         }
         (completed, all_errors)
+    }
+
+    fn execute_claimed_purge(
+        &self,
+        namespace: &str,
+        name: &str,
+        entry_to_purge: &CatalogTableEntry,
+        state_snapshot: &CatalogState,
+        snapshot_gen: u64,
+        purge_guard: InFlightPurgeGuard<'_>,
+    ) -> std::result::Result<(), String> {
+        let errs = self.purge_local_table_files(
+            namespace,
+            name,
+            entry_to_purge,
+            state_snapshot,
+            snapshot_gen,
+        );
+        if !errs.is_empty() {
+            let msg = format!(
+                "incomplete purge for {namespace}.{name}: {}",
+                errs.join("; ")
+            );
+            purge_guard.finish(Err(msg.clone()));
+            return Err(msg);
+        }
+
+        let mut guard = match self.state.write() {
+            Ok(g) => g,
+            Err(_) => {
+                let msg = "catalog lock poisoned".to_string();
+                purge_guard.finish(Err(msg.clone()));
+                return Err(msg);
+            }
+        };
+        if guard
+            .pending_purges
+            .get(&purge_guard.key)
+            .is_some_and(|cur| catalog_entry_matches_purge(cur, entry_to_purge))
+        {
+            let mut cleared = guard.clone();
+            cleared.pending_purges.remove(&purge_guard.key);
+            if let Err(e) = self.persist_state(&cleared) {
+                let msg = e.to_string();
+                purge_guard.finish(Err(msg.clone()));
+                return Err(msg);
+            }
+            *guard = cleared;
+        }
+        // Release the in-flight slot atomically while still holding `state.write()` so no
+        // concurrent caller can observe a cleared pending entry while this purge is still running.
+        purge_guard.finish(Ok(()));
+        Ok(())
     }
 
     pub fn drop_table_with_purge(
@@ -4488,8 +4778,16 @@ impl IcebergRestCatalog {
         if let Err(e) = validate_iceberg_ident(name) {
             return iceberg_error(400, "BadRequestException", e.to_string());
         }
-        let pp_key = pending_purge_key(namespace, name);
-        let (entry_to_purge, state_snapshot) = {
+
+        enum DropPurgeWork<'a> {
+            Run {
+                entry: CatalogTableEntry,
+                guard: InFlightPurgeGuard<'a>,
+            },
+            Wait(Arc<InFlightPurge>),
+        }
+
+        let (work_items, state_snapshot, snapshot_gen) = {
             let mut guard = match self.state.write() {
                 Ok(g) => g,
                 Err(_) => {
@@ -4503,20 +4801,54 @@ impl IcebergRestCatalog {
                 .cloned();
             match existing_entry {
                 None => {
-                    if purge_requested
-                        && let Some(pending_entry) = guard.pending_purges.get(&pp_key).cloned()
-                    {
-                        if table_has_remote_uri(&pending_entry) {
-                            return iceberg_error(
-                                501,
-                                "UnsupportedOperationException",
-                                format!(
-                                    "purgeRequested=true is not supported for remote object-store location '{}'",
-                                    pending_entry.table_location
-                                ),
-                            );
+                    let matching_pending: Vec<(String, CatalogTableEntry)> = if purge_requested {
+                        guard
+                            .pending_purges
+                            .iter()
+                            .filter(|(k, _)| pending_purge_key_matches(k, namespace, name))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !matching_pending.is_empty() {
+                        for (_, pending_entry) in &matching_pending {
+                            if table_has_remote_uri(pending_entry) {
+                                return iceberg_error(
+                                    501,
+                                    "UnsupportedOperationException",
+                                    format!(
+                                        "purgeRequested=true is not supported for remote object-store location '{}'",
+                                        pending_entry.table_location
+                                    ),
+                                );
+                            }
                         }
-                        (pending_entry, guard.clone())
+                        let mut in_flight = match self.in_flight_purges.lock() {
+                            Ok(m) => m,
+                            Err(_) => {
+                                return iceberg_error(
+                                    500,
+                                    "InternalServerError",
+                                    "in-flight purge lock poisoned",
+                                );
+                            }
+                        };
+                        let mut items = Vec::with_capacity(matching_pending.len());
+                        for (pp_key, pending_entry) in matching_pending {
+                            if let Some(existing_inflight) = in_flight.get(&pp_key) {
+                                items.push(DropPurgeWork::Wait(Arc::clone(existing_inflight)));
+                            } else {
+                                let inflight = Arc::new(InFlightPurge::new());
+                                in_flight.insert(pp_key.clone(), Arc::clone(&inflight));
+                                items.push(DropPurgeWork::Run {
+                                    entry: pending_entry,
+                                    guard: InFlightPurgeGuard::new(self, pp_key, inflight),
+                                });
+                            }
+                        }
+                        let snap_gen = self.state_generation.load(Ordering::Acquire);
+                        (items, guard.clone(), snap_gen)
                     } else if !guard.namespaces.contains_key(namespace) {
                         return iceberg_error(
                             404,
@@ -4543,18 +4875,49 @@ impl IcebergRestCatalog {
                         );
                     }
 
+                    let mut in_flight = if purge_requested {
+                        match self.in_flight_purges.lock() {
+                            Ok(m) => Some(m),
+                            Err(_) => {
+                                return iceberg_error(
+                                    500,
+                                    "InternalServerError",
+                                    "in-flight purge lock poisoned",
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     let mut next = guard.clone();
                     if let Some(ns_mut) = next.namespaces.get_mut(namespace) {
                         ns_mut.tables.remove(name);
                     }
-                    if purge_requested {
-                        // Persist durable purge intent before releasing the lock or deleting any file so:
-                        // (a) concurrent create/set-location at overlapping paths is refused with 409 by
-                        //     `table_overlaps_any`, without blocking unrelated catalog reads/writes, and
-                        // (b) a crash mid-purge is retryable via `DELETE ...?purgeRequested=true`.
+                    let claimed = if purge_requested {
+                        let empty_map = HashMap::new();
+                        let map_ref = in_flight.as_deref().unwrap_or(&empty_map);
+                        let pp_key = allocate_pending_purge_key(
+                            &next.pending_purges,
+                            map_ref,
+                            namespace,
+                            name,
+                        );
+                        // Persist durable purge intent before releasing the lock or deleting any
+                        // file so:
+                        // (a) concurrent create/set-location at overlapping paths is refused with
+                        //     409 by `table_overlaps_any`, without blocking unrelated catalog
+                        //     reads/writes,
+                        // (b) a crash mid-purge is retryable via `DELETE ...?purgeRequested=true`,
+                        //     and
+                        // (c) unique keys prevent concurrent purges of the same table name at
+                        //     non-overlapping locations from overwriting or clearing each other.
                         next.pending_purges
                             .insert(pp_key.clone(), removed_entry.clone());
-                    }
+                        Some(pp_key)
+                    } else {
+                        None
+                    };
                     if let Err(e) = self.persist_state(&next) {
                         return iceberg_error(500, "InternalServerError", e.to_string());
                     }
@@ -4563,47 +4926,75 @@ impl IcebergRestCatalog {
                     if !purge_requested {
                         return (204, JsonValue::Null);
                     }
-                    (removed_entry, guard.clone())
+                    let pp_key = claimed.expect("purge_requested allocates a pending purge key");
+                    let inflight = Arc::new(InFlightPurge::new());
+                    in_flight
+                        .as_mut()
+                        .expect("purge_requested locks in_flight_purges")
+                        .insert(pp_key.clone(), Arc::clone(&inflight));
+                    let snap_gen = self.state_generation.load(Ordering::Acquire);
+                    (
+                        vec![DropPurgeWork::Run {
+                            entry: removed_entry,
+                            guard: InFlightPurgeGuard::new(self, pp_key, inflight),
+                        }],
+                        guard.clone(),
+                        snap_gen,
+                    )
                 }
             }
         };
 
-        #[cfg(test)]
-        {
-            let hook = self
-                .after_persist_before_purge_hook
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
-            if let Some(cb) = hook {
-                cb();
+        let mut errors = Vec::new();
+        for item in work_items {
+            match item {
+                DropPurgeWork::Run { entry, guard } => {
+                    #[cfg(test)]
+                    {
+                        let hook = self
+                            .after_persist_before_purge_hook
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        if let Some(cb) = hook {
+                            cb();
+                        }
+                    }
+                    // Run filesystem I/O outside the catalog write lock; `pending_purges` and
+                    // `in_flight_purges` guarantee single-flight execution and block overlapping
+                    // creates/moves until the purge finishes and is cleared.
+                    if let Err(msg) = self.execute_claimed_purge(
+                        namespace,
+                        name,
+                        &entry,
+                        &state_snapshot,
+                        snapshot_gen,
+                        guard,
+                    ) {
+                        errors.push(msg);
+                    }
+                }
+                DropPurgeWork::Wait(inflight) => {
+                    #[cfg(test)]
+                    {
+                        let hook = self
+                            .on_wait_inflight_purge_hook
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        if let Some(cb) = hook {
+                            cb();
+                        }
+                    }
+                    if let Err(msg) = inflight.wait() {
+                        errors.push(msg);
+                    }
+                }
             }
         }
 
-        // Run filesystem I/O outside the catalog write lock; `pending_purges` protects this
-        // location from overlapping creates/moves until the purge finishes and is cleared.
-        let errs = self.purge_local_table_files(namespace, name, &entry_to_purge, &state_snapshot);
-        if !errs.is_empty() {
-            return iceberg_error(
-                500,
-                "InternalServerError",
-                format!("incomplete purge for {namespace}.{name}: {}", errs.join("; ")),
-            );
-        }
-
-        let mut guard = match self.state.write() {
-            Ok(g) => g,
-            Err(_) => {
-                return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
-            }
-        };
-        if guard.pending_purges.contains_key(&pp_key) {
-            let mut cleared = guard.clone();
-            cleared.pending_purges.remove(&pp_key);
-            if let Err(e) = self.persist_state(&cleared) {
-                return iceberg_error(500, "InternalServerError", e.to_string());
-            }
-            *guard = cleared;
+        if !errors.is_empty() {
+            return iceberg_error(500, "InternalServerError", errors.join("; "));
         }
         (204, JsonValue::Null)
     }
@@ -4713,18 +5104,10 @@ impl IcebergRestCatalog {
         name: &str,
         entry: &CatalogTableEntry,
         state: &CatalogState,
+        snapshot_gen: u64,
     ) -> Vec<String> {
         let mut errors = Vec::new();
-        let (protected_files, protected_dirs) = self.collect_protected_paths(state);
-        let dir_overlaps_protected = |dir_canon: &Path| -> bool {
-            protected_dirs
-                .iter()
-                .any(|pd| pd.starts_with(dir_canon) || dir_canon.starts_with(pd))
-        };
-        let file_is_protected = |file_canon: &Path| -> bool {
-            protected_files.contains(file_canon)
-                || protected_dirs.iter().any(|pd| file_canon.starts_with(pd))
-        };
+        let mut protected = ProtectedPathTracker::new(self, state, snapshot_gen);
 
         let canon_cat = fs::canonicalize(&self.catalog_dir).ok();
         let canon_wh = fs::canonicalize(self.catalog_dir.join("warehouse")).ok();
@@ -4744,8 +5127,27 @@ impl IcebergRestCatalog {
         };
 
         let table_dir_opt = local_path_from_uri(&entry.table_location);
-        let meta_dir = self.effective_local_metadata_dir(namespace, name, &entry.metadata_location);
+        let explicit_meta_dir_opt = local_path_from_uri(&entry.metadata_location).and_then(|p| {
+            p.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
         let default_meta_dir = self.table_metadata_dir(namespace, name);
+        let meta_dir = explicit_meta_dir_opt
+            .clone()
+            .unwrap_or_else(|| default_meta_dir.clone());
+        let should_purge_default_meta = match (&explicit_meta_dir_opt, &table_dir_opt) {
+            (None, _) => true,
+            (Some(md), _)
+                if canonicalize_best_effort(md) == canonicalize_best_effort(&default_meta_dir) =>
+            {
+                true
+            }
+            (_, Some(td)) => default_meta_dir
+                .parent()
+                .is_some_and(|p| locations_overlap(&td.to_string_lossy(), &p.to_string_lossy())),
+            _ => false,
+        };
 
         let mut allowed_roots: Vec<PathBuf> = Vec::new();
         if let Some(ref td) = table_dir_opt
@@ -4761,13 +5163,15 @@ impl IcebergRestCatalog {
         {
             allowed_roots.push(c);
         }
-        if let Some(c) = is_safe_root(&default_meta_dir) {
-            allowed_roots.push(c);
-        }
-        if let Some(parent) = default_meta_dir.parent()
-            && let Some(c) = is_safe_root(parent)
-        {
-            allowed_roots.push(c);
+        if should_purge_default_meta {
+            if let Some(c) = is_safe_root(&default_meta_dir) {
+                allowed_roots.push(c);
+            }
+            if let Some(parent) = default_meta_dir.parent()
+                && let Some(c) = is_safe_root(parent)
+            {
+                allowed_roots.push(c);
+            }
         }
 
         if allowed_roots.is_empty() {
@@ -4799,7 +5203,7 @@ impl IcebergRestCatalog {
                 Some(fname) => canon_parent.join(fname),
                 None => return,
             };
-            if file_is_protected(&canon_file) {
+            if protected.file_is_protected(&canon_file, &mut errors) {
                 return;
             }
             if let Err(e) = fs::remove_file(path)
@@ -4880,21 +5284,19 @@ impl IcebergRestCatalog {
             purge_dir_no_follow(
                 &td.join("data"),
                 &allowed_roots,
-                &protected_files,
-                &protected_dirs,
+                &mut protected,
                 0,
                 &mut errors,
             );
             purge_dir_no_follow(
                 &td.join("metadata"),
                 &allowed_roots,
-                &protected_files,
-                &protected_dirs,
+                &mut protected,
                 0,
                 &mut errors,
             );
             if let Some(c) = is_safe_root(td)
-                && !dir_overlaps_protected(&c)
+                && !protected.dir_overlaps_protected(&c, &mut errors)
                 && let Err(e) = fs::remove_dir(td)
                 && !matches!(
                     e.kind(),
@@ -4907,29 +5309,29 @@ impl IcebergRestCatalog {
         purge_dir_no_follow(
             &meta_dir,
             &allowed_roots,
-            &protected_files,
-            &protected_dirs,
+            &mut protected,
             0,
             &mut errors,
         );
-        purge_dir_no_follow(
-            &default_meta_dir,
-            &allowed_roots,
-            &protected_files,
-            &protected_dirs,
-            0,
-            &mut errors,
-        );
-        if let Some(parent) = default_meta_dir.parent()
-            && let Some(c) = is_safe_root(parent)
-            && !dir_overlaps_protected(&c)
-            && let Err(e) = fs::remove_dir(parent)
-            && !matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-            )
-        {
-            errors.push(format!("remove dir '{}': {e}", parent.display()));
+        if should_purge_default_meta {
+            purge_dir_no_follow(
+                &default_meta_dir,
+                &allowed_roots,
+                &mut protected,
+                0,
+                &mut errors,
+            );
+            if let Some(parent) = default_meta_dir.parent()
+                && let Some(c) = is_safe_root(parent)
+                && !protected.dir_overlaps_protected(&c, &mut errors)
+                && let Err(e) = fs::remove_dir(parent)
+                && !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                )
+            {
+                errors.push(format!("remove dir '{}': {e}", parent.display()));
+            }
         }
 
         errors
@@ -4939,8 +5341,7 @@ impl IcebergRestCatalog {
 fn purge_dir_no_follow(
     dir: &Path,
     allowed_roots: &[PathBuf],
-    protected_files: &HashSet<PathBuf>,
-    protected_dirs: &[PathBuf],
+    protected: &mut ProtectedPathTracker<'_>,
     depth: usize,
     errors: &mut Vec<String>,
 ) {
@@ -4964,10 +5365,7 @@ fn purge_dir_no_follow(
     if !allowed_roots.iter().any(|r| canon_dir.starts_with(r)) {
         return;
     }
-    if protected_dirs
-        .iter()
-        .any(|pd| pd.starts_with(&canon_dir) || canon_dir.starts_with(pd))
-    {
+    if protected.dir_overlaps_protected(&canon_dir, errors) {
         return;
     }
     let rd = match fs::read_dir(&canon_dir) {
@@ -4999,9 +5397,9 @@ fn purge_dir_no_follow(
             continue;
         }
         if emd.is_dir() {
-            purge_dir_no_follow(&p, allowed_roots, protected_files, protected_dirs, depth + 1, errors);
+            purge_dir_no_follow(&p, allowed_roots, protected, depth + 1, errors);
         } else if emd.is_file() {
-            if protected_files.contains(&canonicalize_best_effort(&p)) {
+            if protected.file_is_protected(&canonicalize_best_effort(&p), errors) {
                 continue;
             }
             if let Err(e) = fs::remove_file(&p)
@@ -5011,7 +5409,8 @@ fn purge_dir_no_follow(
             }
         }
     }
-    if let Err(e) = fs::remove_dir(&canon_dir)
+    if !protected.dir_overlaps_protected(&canon_dir, errors)
+        && let Err(e) = fs::remove_dir(&canon_dir)
         && !matches!(
             e.kind(),
             std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
@@ -9227,6 +9626,223 @@ mod tests {
         assert!(errs.is_empty(), "unexpected retry errors: {errs:?}");
         assert!(!data_file.exists(), "retry_pending_purges must remove data file");
         assert!(!meta_file.exists(), "retry_pending_purges must remove metadata file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_concurrent_drop_purge_and_recreate_never_deletes_recreated_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_concurrent_purge_recreate_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cat = Arc::new(
+            IcebergRestCatalog::open(&dir, local_file_uri(&dir)).expect("open catalog"),
+        );
+        assert_eq!(cat.create_namespace("acme", BTreeMap::new()).0, 200);
+        let fields = vec![IcebergFieldDef::new(1, "id", "long", true)];
+        let (st_c1, body_c1) =
+            cat.create_table("acme", "target", fields.clone(), BTreeMap::new(), None);
+        assert_eq!(st_c1, 200, "{body_c1:?}");
+        let old_meta_loc = body_c1
+            .get("metadata-location")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let tbl_dir = dir.join("acme").join("target");
+        fs::create_dir_all(tbl_dir.join("data")).unwrap();
+        let old_data = tbl_dir.join("data/old-part.parquet");
+        fs::write(&old_data, b"old-data").unwrap();
+
+        let (t1_entered_tx, t1_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (t1_release_tx, t1_release_rx) = std::sync::mpsc::channel::<()>();
+        let t1_release_rx = Arc::new(Mutex::new(t1_release_rx));
+        cat.set_after_persist_before_purge_hook(Some(Arc::new(move || {
+            let _ = t1_entered_tx.send(());
+            let _ = t1_release_rx.lock().unwrap().recv();
+        })));
+
+        let (t2_wait_tx, t2_wait_rx) = std::sync::mpsc::channel::<()>();
+        cat.set_on_wait_inflight_purge_hook(Some(Arc::new(move || {
+            let _ = t2_wait_tx.send(());
+        })));
+
+        // T1 begins DROP ?purgeRequested=true and pauses before filesystem walk.
+        let cat_t1 = Arc::clone(&cat);
+        let t1 = std::thread::spawn(move || cat_t1.drop_table_with_purge("acme", "target", true));
+        t1_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("T1 must reach pause hook after persisting pending_purges");
+
+        // T2 concurrently retries DROP ?purgeRequested=true on the same table:
+        // it must wait on T1's single-flight purge instead of starting a second walk.
+        let cat_t2 = Arc::clone(&cat);
+        let t2 = std::thread::spawn(move || cat_t2.drop_table_with_purge("acme", "target", true));
+        t2_wait_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("T2 must attach to T1's in-flight purge");
+
+        // While T1 is still running and T2 is waiting, re-creating at the same default location
+        // must be refused with 409.
+        assert_eq!(
+            cat.create_table("acme", "target", fields.clone(), BTreeMap::new(), None)
+                .0,
+            409
+        );
+
+        // Release T1 and immediately re-create `acme.target` at the exact same default location
+        // as soon as T1 returns 204 (even concurrently with T2 waking up).
+        let _ = t1_release_tx.send(());
+        let (st_t1, body_t1) = t1.join().unwrap();
+        assert_eq!(st_t1, 204, "{body_t1:?}");
+        assert!(!old_data.exists(), "T1 must remove old data file");
+        assert!(!Path::new(&old_meta_loc).exists(), "T1 must remove old metadata file");
+
+        cat.set_after_persist_before_purge_hook(None);
+        cat.set_on_wait_inflight_purge_hook(None);
+
+        let (st_re, body_re) = cat.create_table("acme", "target", fields, BTreeMap::new(), None);
+        assert_eq!(st_re, 200, "re-create after T1 completes must succeed: {body_re:?}");
+        let new_meta_loc = body_re
+            .get("metadata-location")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let new_meta_dir = Path::new(&new_meta_loc).parent().unwrap().to_path_buf();
+        let new_hint = new_meta_dir.join("version-hint.text");
+        fs::create_dir_all(tbl_dir.join("data")).unwrap();
+        let new_data = tbl_dir.join("data/new-part.parquet");
+        fs::write(&new_data, b"new-data").unwrap();
+
+        // T2 must finish cleanly with 204 without unlinking any file of the re-created table.
+        let (st_t2, body_t2) = t2.join().unwrap();
+        assert_eq!(st_t2, 204, "{body_t2:?}");
+        assert_eq!(cat.load_table("acme", "target").0, 200);
+        assert!(
+            Path::new(&new_meta_loc).exists(),
+            "re-created metadata JSON must survive concurrent purge completion"
+        );
+        assert!(
+            new_hint.exists(),
+            "re-created version-hint.text must survive concurrent purge completion"
+        );
+        assert_eq!(
+            fs::read(&new_data).expect("re-created data file must survive"),
+            b"new-data"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pending_purge_non_overlapping_recreate_does_not_overwrite_or_clear_other_purge() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_non_overlap_pending_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cat = Arc::new(
+            IcebergRestCatalog::open(&dir, local_file_uri(&dir)).expect("open catalog"),
+        );
+        assert_eq!(cat.create_namespace("acme", BTreeMap::new()).0, 200);
+        let fields = vec![IcebergFieldDef::new(1, "id", "long", true)];
+        let loc1 = dir.join("loc1");
+        let loc2 = dir.join("loc2");
+        let uri1 = local_file_uri(&loc1);
+        let uri2 = local_file_uri(&loc2);
+
+        assert_eq!(
+            cat.create_table("acme", "t", fields.clone(), BTreeMap::new(), Some(uri1.clone()))
+                .0,
+            200
+        );
+        fs::create_dir_all(loc1.join("data")).unwrap();
+        let f1 = loc1.join("data/part-1.parquet");
+        fs::write(&f1, b"loc1").unwrap();
+
+        // Pause T1's purge of loc1 after persisting pending_purges.
+        let (t1_entered_tx, t1_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (t1_release_tx, t1_release_rx) = std::sync::mpsc::channel::<()>();
+        let t1_release_rx = Arc::new(Mutex::new(t1_release_rx));
+        let hook_calls = Arc::new(AtomicU64::new(0));
+        let hook_calls_cb = Arc::clone(&hook_calls);
+        cat.set_after_persist_before_purge_hook(Some(Arc::new(move || {
+            if hook_calls_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = t1_entered_tx.send(());
+                let _ = t1_release_rx.lock().unwrap().recv();
+            }
+        })));
+
+        let cat_t1 = Arc::clone(&cat);
+        let t1 = std::thread::spawn(move || cat_t1.drop_table_with_purge("acme", "t", true));
+        t1_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("T1 must pause after persisting loc1 pending purge");
+
+        // While loc1 purge is paused, re-create `acme.t` at non-overlapping loc2.
+        assert_eq!(
+            cat.create_table("acme", "t", fields.clone(), BTreeMap::new(), Some(uri2.clone()))
+                .0,
+            200
+        );
+        fs::create_dir_all(loc2.join("data")).unwrap();
+        let f2 = loc2.join("data/part-2.parquet");
+        fs::write(&f2, b"loc2").unwrap();
+
+        // Start T2's purge of loc2 (it gets a distinct pending_purges key and must not clobber loc1).
+        let (t2_entered_tx, t2_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (t2_release_tx, t2_release_rx) = std::sync::mpsc::channel::<()>();
+        let t2_release_rx = Arc::new(Mutex::new(t2_release_rx));
+        cat.set_after_persist_before_purge_hook(Some(Arc::new(move || {
+            let _ = t2_entered_tx.send(());
+            let _ = t2_release_rx.lock().unwrap().recv();
+        })));
+
+        let cat_t2 = Arc::clone(&cat);
+        let t2 = std::thread::spawn(move || cat_t2.drop_table_with_purge("acme", "t", true));
+        t2_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("T2 must pause after persisting loc2 pending purge");
+
+        // Both loc1 and loc2 must simultaneously be protected by pending_purges.
+        assert_eq!(
+            cat.create_table("acme", "t", fields.clone(), BTreeMap::new(), Some(uri1.clone()))
+                .0,
+            409
+        );
+        assert_eq!(
+            cat.create_table("acme", "t", fields.clone(), BTreeMap::new(), Some(uri2.clone()))
+                .0,
+            409
+        );
+
+        // Release T1 (loc1). Finishing loc1 must clear ONLY loc1's entry, leaving loc2 protected.
+        let _ = t1_release_tx.send(());
+        assert_eq!(t1.join().unwrap().0, 204);
+        assert!(!f1.exists(), "loc1 data file must be purged");
+        assert!(f2.exists(), "loc2 data file must remain until T2 runs");
+        assert_eq!(
+            cat.create_table("acme", "t", fields.clone(), BTreeMap::new(), Some(uri2.clone()))
+                .0,
+            409,
+            "loc2 must remain protected after loc1 completes"
+        );
+
+        // Now release T2 (loc2).
+        let _ = t2_release_tx.send(());
+        assert_eq!(t2.join().unwrap().0, 204);
+        assert!(!f2.exists(), "loc2 data file must be purged");
+        cat.set_after_persist_before_purge_hook(None);
+
+        // Once both purges complete, loc2 can be re-created cleanly.
+        assert_eq!(
+            cat.create_table("acme", "t", fields, BTreeMap::new(), Some(uri2))
+                .0,
+            200
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
