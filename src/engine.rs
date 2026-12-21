@@ -41161,23 +41161,62 @@ impl TrajectDb {
         }
         let oidc_col = self.configured_oidc_tenant_col();
         let mut tenants: Vec<String> = Vec::with_capacity(spans.len());
-        for (idx, sp) in spans.iter().enumerate() {
-            let before = tenants.len();
-            extract_geo_tenants_from_map(&sp.attributes, oidc_col.as_deref(), &mut tenants);
-            if tenants.len() == before
-                && oidc_col.as_deref() == Some("user_id")
-                && !sp.user_id.trim().is_empty()
-            {
-                tenants.push(sp.user_id.trim().to_ascii_lowercase());
-            }
-            if let Some(wt) = wan_tenants.and_then(|arr| arr.get(idx)) {
-                let canon = wt.trim().to_ascii_lowercase();
-                if !canon.is_empty() {
-                    tenants.push(canon);
+        if let Some(wan_tenants) = wan_tenants {
+            let local_region = self.local_region.as_ref();
+            let reg = self
+                .geo_residency
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for (idx, sp) in spans.iter().enumerate() {
+                let before = tenants.len();
+                extract_geo_tenants_from_map(&sp.attributes, None, &mut tenants);
+                if let Some(wt) = wan_tenants.get(idx) {
+                    let canon = wt.trim().to_ascii_lowercase();
+                    if !canon.is_empty() {
+                        tenants.push(canon);
+                    }
+                }
+                if let Some(region) = local_region
+                    && let Some(col) = oidc_col.as_deref()
+                {
+                    let mut aux = Vec::new();
+                    if col.eq_ignore_ascii_case("user_id") {
+                        let u = sp.user_id.trim();
+                        if !u.is_empty() {
+                            aux.push(u.to_ascii_lowercase());
+                        }
+                    } else if !matches!(
+                        col,
+                        "org_id" | "tenant_id" | "project_id" | "workspace_id"
+                    ) {
+                        extract_geo_tenants_for_single_col(&sp.attributes, col, &mut aux);
+                    }
+                    for cand in aux {
+                        if reg.check_explicit_write_denial(&cand, region) {
+                            tenants.push(cand);
+                        }
+                    }
+                }
+                if tenants.len() == before {
+                    tenants.push(String::new());
                 }
             }
-            if tenants.len() == before {
-                tenants.push(String::new());
+            drop(reg);
+        } else {
+            for sp in spans {
+                let before = tenants.len();
+                extract_geo_tenants_from_map(&sp.attributes, oidc_col.as_deref(), &mut tenants);
+                if tenants.len() == before
+                    && oidc_col
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("user_id"))
+                    && !sp.user_id.trim().is_empty()
+                {
+                    tenants.push(sp.user_id.trim().to_ascii_lowercase());
+                }
+                if tenants.len() == before {
+                    tenants.push(String::new());
+                }
             }
         }
         self.enforce_geo_residency_for_tenants(&tenants)
@@ -41819,6 +41858,30 @@ fn extract_geo_tenants_from_map(
             "org_id" | "tenant_id" | "project_id" | "workspace_id"
         ) || oidc_col.is_some_and(|c| k_low == c);
         if !is_tenant_key {
+            continue;
+        }
+        match v {
+            JsonValue::String(s) => {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push(t.to_ascii_lowercase());
+                }
+            }
+            JsonValue::Int(i) => {
+                out.push(i.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_geo_tenants_for_single_col(
+    map: &BTreeMap<String, JsonValue>,
+    col: &str,
+    out: &mut Vec<String>,
+) {
+    for (k, v) in map {
+        if !k.trim().eq_ignore_ascii_case(col) {
             continue;
         }
         match v {

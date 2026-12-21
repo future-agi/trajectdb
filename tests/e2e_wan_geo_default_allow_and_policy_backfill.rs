@@ -2571,3 +2571,290 @@ fn wan_geo_full_held_store_does_not_overflow_twnc01_or_block_inbound_and_other_p
     let reopened = WanCheckpointStore::open_with_max_bytes(&ckpt, None, ckpt_cap).unwrap();
     assert!(reopened.outbound_cursor(&ap).is_some());
 }
+
+#[test]
+fn wan_geo_mismatched_oidc_column_unregistered_and_non_tenant_values_deliver_under_default_deny() {
+    let dir = TempDirGuard::new("b1_mismatched_oidc_default_deny");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let make_oidc = |col: &str| OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: col.into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    };
+
+    // Part 1: Sender has `customer_org`, receiver has `org_unit`, BOTH enforce `default_deny = true`.
+    // Allowed spans with unregistered or non-tenant values in the receiver's `org_unit` column must
+    // deliver without NACK-wedging or silent quarantine, while STRICT policies in `org_unit` (even
+    // across duplicate case-variant keys) remain blocked fail-closed.
+    {
+        let mut cfg_a = DbConfig::new(dir.0.join("us_db_1")).with_region_id("us-east-1");
+        cfg_a.oidc_config = Some(make_oidc("customer_org"));
+        let mut cfg_b = DbConfig::new(dir.0.join("eu_db_1")).with_region_id("eu-west-1");
+        cfg_b.oidc_config = Some(make_oidc("org_unit"));
+        let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+        let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+
+        let aa =
+            GeoResidencyPolicy::active_active("acme-eu", us.clone(), vec![eu.clone()]).unwrap();
+        let strict =
+            GeoResidencyPolicy::strict_pinned("eu-secret", us.clone(), vec![us.clone()]).unwrap();
+        for db in [&db_a, &db_b] {
+            db.set_geo_residency_policy(aa.clone()).unwrap();
+            db.set_geo_residency_policy(strict.clone()).unwrap();
+            db.set_geo_default_deny_unregistered(true).unwrap();
+        }
+
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        let mut bg_a = mesh_a
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+
+        let mut custom_unreg = make_span(None, "custom_with_unreg_rx_col", 1);
+        custom_unreg
+            .attributes
+            .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+        custom_unreg
+            .attributes
+            .insert("org_unit".into(), JsonValue::String("harmless-tag".into()));
+
+        let mut custom_freeform = make_span(None, "custom_with_freeform_rx_col", 2);
+        custom_freeform
+            .attributes
+            .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+        custom_freeform
+            .attributes
+            .insert("org_unit".into(), JsonValue::String("Sales / EMEA".into()));
+
+        let mut custom_bool = make_span(None, "custom_with_bool_rx_col", 3);
+        custom_bool
+            .attributes
+            .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+        custom_bool
+            .attributes
+            .insert("org_unit".into(), JsonValue::Bool(true));
+
+        let mut custom_strict = make_span(None, "custom_with_strict_rx_col", 4);
+        custom_strict
+            .attributes
+            .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+        custom_strict
+            .attributes
+            .insert("org_unit".into(), JsonValue::String("eu-secret".into()));
+
+        let mut custom_dup_strict = make_span(None, "custom_with_dup_case_strict_rx_col", 5);
+        custom_dup_strict
+            .attributes
+            .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+        custom_dup_strict
+            .attributes
+            .insert("org_unit".into(), JsonValue::String("harmless-tag".into()));
+        custom_dup_strict
+            .attributes
+            .insert("ORG_UNIT".into(), JsonValue::String("eu-secret".into()));
+
+        let mut std_unreg = make_span(Some("acme-eu"), "std_with_unreg_rx_col", 6);
+        std_unreg
+            .attributes
+            .insert("org_unit".into(), JsonValue::String("harmless-tag".into()));
+
+        db_a.ingest_spans(vec![
+            custom_unreg,
+            custom_freeform,
+            custom_bool,
+            custom_strict,
+            custom_dup_strict,
+            std_unreg,
+        ])
+        .unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "all 4 allowed spans arrive on mismatched-OIDC receiver under default_deny=true",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(4)
+            },
+        );
+        let arrived: Vec<String> = db_b
+            .query("SELECT name FROM spans ORDER BY name")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            arrived,
+            vec![
+                "custom_with_bool_rx_col",
+                "custom_with_freeform_rx_col",
+                "custom_with_unreg_rx_col",
+                "std_with_unreg_rx_col",
+            ]
+        );
+        assert_eq!(
+            mesh_b.stream().inbound_records_quarantined(),
+            0,
+            "non-tenant values in receiver's node-local OIDC column must not be quarantined"
+        );
+
+        bg_a.stop();
+        mesh_a.shutdown();
+        mesh_b.shutdown();
+    }
+
+    // Part 2: Non-OIDC sender vs default-OIDC (`user_id`) receiver under `default_deny = true`:
+    // email `user_id` values on standard-tenant spans must deliver in BOTH directions without
+    // silent quarantine or enqueue drops, and `user_id`-only spans deliver to a non-OIDC receiver.
+    {
+        let db_us = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.0.join("us_db_2")).with_region_id("us-east-1"))
+                .unwrap(),
+        );
+        let mut cfg_eu = DbConfig::new(dir.0.join("eu_db_2")).with_region_id("eu-west-1");
+        cfg_eu.oidc_config = Some(make_oidc("user_id"));
+        let db_eu = Arc::new(TrajectDb::open(cfg_eu).unwrap());
+
+        let policy =
+            GeoResidencyPolicy::active_active("acme", us.clone(), vec![eu.clone()]).unwrap();
+        for db in [&db_us, &db_eu] {
+            db.set_geo_residency_policy(policy.clone()).unwrap();
+            db.set_geo_default_deny_unregistered(true).unwrap();
+        }
+
+        let mesh_us = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_us),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_eu = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_eu),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_us
+            .add_peer(
+                eu.clone(),
+                mesh_eu.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        mesh_eu
+            .add_peer(
+                us,
+                mesh_us.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_us.attach_wan_mesh(Arc::clone(&mesh_us)).unwrap();
+        db_eu.attach_wan_mesh(Arc::clone(&mesh_eu)).unwrap();
+
+        let mut bg_us = mesh_us
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+        let mut bg_eu = mesh_eu
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+
+        let mut email_from_non_oidc = make_span(Some("acme"), "email_uid_from_non_oidc", 1);
+        email_from_non_oidc.user_id = "alice@example.com".into();
+        db_us.ingest_spans(vec![email_from_non_oidc]).unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "email user_id span from non-OIDC sender arrives on default-OIDC receiver",
+            || {
+                db_eu
+                    .query("SELECT COUNT(*) FROM spans WHERE name = 'email_uid_from_non_oidc'")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1)
+            },
+        );
+        assert_eq!(mesh_eu.stream().inbound_records_quarantined(), 0);
+
+        let mut email_from_oidc = make_span(Some("acme"), "email_uid_from_oidc", 2);
+        email_from_oidc.user_id = "bob@example.com".into();
+        let mut uid_only = make_span(None, "uid_only_from_oidc", 3);
+        uid_only.user_id = "acme".into();
+        db_eu
+            .ingest_spans(vec![email_from_oidc, uid_only])
+            .unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "email user_id and user_id-only spans arrive on non-OIDC receiver under default_deny=true",
+            || {
+                let a = db_us
+                    .query("SELECT COUNT(*) FROM spans WHERE name = 'email_uid_from_oidc'")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1);
+                let b = db_us
+                    .query("SELECT COUNT(*) FROM spans WHERE name = 'uid_only_from_oidc'")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1);
+                a && b
+            },
+        );
+        assert_eq!(mesh_us.stream().inbound_records_quarantined(), 0);
+
+        bg_us.stop();
+        bg_eu.stop();
+        mesh_us.shutdown();
+        mesh_eu.shutdown();
+    }
+}

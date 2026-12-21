@@ -588,6 +588,52 @@ fn extract_aux_oidc_tenant(
     Ok(custom_found.into_iter().next())
 }
 
+/// Collect all valid canonical tenant identifiers present in the node-local auxiliary OIDC column
+/// (`user_id` or a custom attribute matched case-insensitively).
+///
+/// Unlike [`extract_aux_oidc_tenant`], this helper never returns `Err` for free-form or non-scalar
+/// attribute values (such as email `user_id`s or human-readable department names) that cannot match
+/// any registered [`GeoResidencyPolicy`], and returns every distinct valid value when duplicate
+/// case-variant keys exist so callers can check all of them for explicit residency denials.
+fn collect_aux_oidc_candidates(span: &Span, oidc_tenant_col: Option<&str>) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let Some(col) = oidc_tenant_col.map(str::trim).filter(|s| !s.is_empty()) else {
+        return found;
+    };
+    if is_tenant_attr_key(col) {
+        return found;
+    }
+    if col.eq_ignore_ascii_case("user_id") {
+        if !span.user_id.trim().is_empty()
+            && let Ok(canon) = validate_tenant_id(&span.user_id)
+        {
+            found.insert(canon);
+        }
+        return found;
+    }
+    for (k, val) in &span.attributes {
+        if !k.trim().eq_ignore_ascii_case(col) {
+            continue;
+        }
+        match val {
+            JsonValue::String(s) => {
+                if !s.trim().is_empty()
+                    && let Ok(canon) = validate_tenant_id(s)
+                {
+                    found.insert(canon);
+                }
+            }
+            JsonValue::Int(i) => {
+                if let Ok(canon) = validate_tenant_id(&i.to_string()) {
+                    found.insert(canon);
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// Returns the trimmed custom OIDC tenant column name when `oidc_tenant_col` is a custom
 /// attribute (non-empty, not one of the four built-in tenant keys, not `"user_id"`, and not an
 /// internal `_`-prefixed attribute).
@@ -1798,7 +1844,7 @@ impl GeoResidencyRegistry {
 
     /// Side-effect-free check returning `true` only when an explicit registered policy for
     /// `tenant` forbids writes in `target_region`. Returns `false` when `tenant` has no policy.
-    fn check_explicit_write_denial(&self, tenant: &str, target_region: &RegionId) -> bool {
+    pub(crate) fn check_explicit_write_denial(&self, tenant: &str, target_region: &RegionId) -> bool {
         let clean = tenant.trim().to_ascii_lowercase();
         if clean.is_empty() {
             return false;
@@ -5213,31 +5259,36 @@ impl WanReplicationStream {
                     continue;
                 }
             };
-            let aux_opt = match extract_aux_oidc_tenant(raw_span, oidc_col.as_deref()) {
-                Ok(opt) => opt,
-                Err(e) => {
-                    self.enqueue_dropped_records
-                        .fetch_add(1, AtomicOrdering::Relaxed);
-                    self.registry.record_violation(
-                        GeoOperation::Write,
-                        &raw_span.tenant_scope().trim().to_ascii_lowercase(),
-                        None,
-                        &self.local_region,
-                        "InvalidTenant",
-                        &e.to_string(),
-                    );
-                    continue;
-                }
-            };
-            let tenant_id = match std_opt.as_ref().or(aux_opt.as_ref()) {
-                Some(t) => t.clone(),
+            let (tenant_id, is_custom_oidc_only) = match std_opt {
+                Some(std_t) => (std_t, false),
                 None => {
-                    if allow_unscoped {
-                        DEFAULT_UNSCOPED_WAN_TENANT.to_string()
-                    } else {
-                        self.enqueue_dropped_records
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                        continue;
+                    let aux_opt = match extract_aux_oidc_tenant(raw_span, oidc_col.as_deref()) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            self.enqueue_dropped_records
+                                .fetch_add(1, AtomicOrdering::Relaxed);
+                            self.registry.record_violation(
+                                GeoOperation::Write,
+                                &raw_span.tenant_scope().trim().to_ascii_lowercase(),
+                                None,
+                                &self.local_region,
+                                "InvalidTenant",
+                                &e.to_string(),
+                            );
+                            continue;
+                        }
+                    };
+                    match aux_opt {
+                        Some(t) => (t, true),
+                        None => {
+                            if allow_unscoped {
+                                (DEFAULT_UNSCOPED_WAN_TENANT.to_string(), false)
+                            } else {
+                                self.enqueue_dropped_records
+                                    .fetch_add(1, AtomicOrdering::Relaxed);
+                                continue;
+                            }
+                        }
                     }
                 }
             };
@@ -5250,11 +5301,14 @@ impl WanReplicationStream {
                     .fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
             }
-            if let Some(ref aux_t) = aux_opt
-                && aux_t != &tenant_id
-                && self
-                    .registry
-                    .check_explicit_write_denial(aux_t, &self.local_region)
+            if collect_aux_oidc_candidates(raw_span, oidc_col.as_deref())
+                .into_iter()
+                .any(|aux_t| {
+                    aux_t != tenant_id
+                        && self
+                            .registry
+                            .check_explicit_write_denial(&aux_t, &self.local_region)
+                })
             {
                 self.enqueue_dropped_records
                     .fetch_add(1, AtomicOrdering::Relaxed);
@@ -5262,8 +5316,7 @@ impl WanReplicationStream {
             }
             let mut span = raw_span.clone();
             span.attributes.remove(ATTR_GEO_TENANT_COL);
-            if std_opt.is_none()
-                && aux_opt.is_some()
+            if is_custom_oidc_only
                 && let Some(custom_col) = custom_oidc_tenant_col_name(oidc_col.as_deref())
             {
                 span.attributes.insert(
@@ -5597,21 +5650,15 @@ impl WanReplicationStream {
                     if std_tenant != rec.tenant_id {
                         return ReplicationDecision::DeniedByPolicy;
                     }
-                    match extract_aux_oidc_tenant(span, oidc_col.as_deref()) {
-                        Ok(Some(aux_tenant)) => {
-                            if aux_tenant != std_tenant
-                                && self.registry.check_explicit_policy_denial(
-                                    &aux_tenant,
-                                    &self.local_region,
-                                    peer,
-                                    transport_is_tls,
-                                )
-                            {
-                                return ReplicationDecision::DeniedByPolicy;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(_) => {
+                    for aux_tenant in collect_aux_oidc_candidates(span, oidc_col.as_deref()) {
+                        if aux_tenant != std_tenant
+                            && self.registry.check_explicit_policy_denial(
+                                &aux_tenant,
+                                &self.local_region,
+                                peer,
+                                transport_is_tls,
+                            )
+                        {
                             return ReplicationDecision::DeniedByPolicy;
                         }
                     }
@@ -5627,19 +5674,15 @@ impl WanReplicationStream {
                         if !self.unscoped_spans_allowed() {
                             return ReplicationDecision::DeniedByPolicy;
                         }
-                        match extract_aux_oidc_tenant(span, oidc_col.as_deref()) {
-                            Ok(Some(aux_tenant))
-                                if self.registry.check_explicit_policy_denial(
-                                    &aux_tenant,
-                                    &self.local_region,
-                                    peer,
-                                    transport_is_tls,
-                                ) =>
-                            {
+                        for aux_tenant in collect_aux_oidc_candidates(span, oidc_col.as_deref()) {
+                            if self.registry.check_explicit_policy_denial(
+                                &aux_tenant,
+                                &self.local_region,
+                                peer,
+                                transport_is_tls,
+                            ) {
                                 return ReplicationDecision::DeniedByPolicy;
                             }
-                            Err(_) => return ReplicationDecision::DeniedByPolicy,
-                            _ => {}
                         }
                         return self.registry.check_replicate_decision(
                             &rec.tenant_id,
@@ -5649,25 +5692,22 @@ impl WanReplicationStream {
                         );
                     }
                     // Extended-tenant record (`user_id`-fallback or custom OIDC column only).
-                    let mut aux_matches = false;
-                    match extract_aux_oidc_tenant(span, oidc_col.as_deref()) {
-                        Ok(Some(aux_tenant)) => {
-                            if aux_tenant == rec.tenant_id {
-                                aux_matches = true;
-                            } else if self.registry.check_explicit_policy_denial(
+                    for aux_tenant in collect_aux_oidc_candidates(span, oidc_col.as_deref()) {
+                        if aux_tenant != rec.tenant_id
+                            && self.registry.check_explicit_policy_denial(
                                 &aux_tenant,
                                 &self.local_region,
                                 peer,
                                 transport_is_tls,
-                            ) {
-                                return ReplicationDecision::DeniedByPolicy;
-                            }
-                        }
-                        Err(_) => {
+                            )
+                        {
                             return ReplicationDecision::DeniedByPolicy;
                         }
-                        Ok(None) => {}
                     }
+                    let aux_matches = matches!(
+                        extract_aux_oidc_tenant(span, oidc_col.as_deref()),
+                        Ok(Some(ref aux_tenant)) if aux_tenant == &rec.tenant_id
+                    );
                     let user_id_matches = !span.user_id.trim().is_empty()
                         && validate_tenant_id(&span.user_id).ok().as_deref()
                             == Some(rec.tenant_id.as_str());
@@ -5973,52 +6013,58 @@ impl WanReplicationStream {
                 return Err(e);
             }
         };
-        let aux_opt = match extract_aux_oidc_tenant(&span, oidc_col.as_deref()) {
-            Ok(opt) => opt,
-            Err(e) => {
-                self.registry.record_violation(
-                    GeoOperation::Write,
-                    &span.tenant_scope().trim().to_ascii_lowercase(),
-                    None,
-                    &self.local_region,
-                    "InvalidTenant",
-                    &e.to_string(),
-                );
-                return Err(e);
-            }
-        };
-        let tenant_id = match std_opt.as_ref().or(aux_opt.as_ref()) {
-            Some(t) => t.clone(),
+        let (tenant_id, is_custom_oidc_only) = match std_opt {
+            Some(std_t) => (std_t, false),
             None => {
-                let e = DbError::PermissionDenied(
-                    "geo_residency_violation: span missing required tenant scope attribute".into(),
-                );
-                self.registry.record_violation(
-                    GeoOperation::Write,
-                    "",
-                    None,
-                    &self.local_region,
-                    "InvalidTenant",
-                    &e.to_string(),
-                );
-                return Err(e);
+                let aux_opt = match extract_aux_oidc_tenant(&span, oidc_col.as_deref()) {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        self.registry.record_violation(
+                            GeoOperation::Write,
+                            &span.tenant_scope().trim().to_ascii_lowercase(),
+                            None,
+                            &self.local_region,
+                            "InvalidTenant",
+                            &e.to_string(),
+                        );
+                        return Err(e);
+                    }
+                };
+                match aux_opt {
+                    Some(t) => (t, true),
+                    None => {
+                        let e = DbError::PermissionDenied(
+                            "geo_residency_violation: span missing required tenant scope attribute"
+                                .into(),
+                        );
+                        self.registry.record_violation(
+                            GeoOperation::Write,
+                            "",
+                            None,
+                            &self.local_region,
+                            "InvalidTenant",
+                            &e.to_string(),
+                        );
+                        return Err(e);
+                    }
+                }
             }
         };
         self.registry
             .authorize_write(&tenant_id, &self.local_region)?;
-        if let Some(ref aux_t) = aux_opt
-            && aux_t != &tenant_id
-            && self
-                .registry
-                .check_explicit_write_denial(aux_t, &self.local_region)
-        {
-            self.registry
-                .authorize_write(aux_t, &self.local_region)?;
+        for aux_t in collect_aux_oidc_candidates(&span, oidc_col.as_deref()) {
+            if aux_t != tenant_id
+                && self
+                    .registry
+                    .check_explicit_write_denial(&aux_t, &self.local_region)
+            {
+                self.registry
+                    .authorize_write(&aux_t, &self.local_region)?;
+            }
         }
 
         span.attributes.remove(ATTR_GEO_TENANT_COL);
-        if std_opt.is_none()
-            && aux_opt.is_some()
+        if is_custom_oidc_only
             && let Some(custom_col) = custom_oidc_tenant_col_name(oidc_col.as_deref())
         {
             span.attributes.insert(
@@ -7169,65 +7215,44 @@ impl WanReplicationStream {
         let now_ns = now_unix_nanos();
 
         let loop_res: Result<()> = (|| {
-            for rec in &records {
+            'records: for rec in &records {
                 let rec_tenant = validate_tenant_id(&rec.tenant_id)?;
 
                 // Verify SpanUpsert carries a single unambiguous standard tenant matching
                 // `rec.tenant_id` (matching v1.12.0). Custom OIDC tenant columns are additionally
                 // checked for explicit policy denials so neither direction can bypass a sovereign
-                // pin, while an unregistered custom column never silently drops an allowed
-                // standard-tenant record from a v1.12.0 or differently configured sender.
+                // pin, while an unregistered or non-tenant value in the receiver's node-local
+                // OIDC column never silently drops an allowed record from a v1.12.0 or
+                // differently configured sender.
                 if let WanRecordOp::SpanUpsert { span } = &rec.op {
                     let oidc_col = self.db.configured_oidc_tenant_col();
                     match extract_optional_std_span_tenant(span) {
                         Ok(Some(ref std_tenant)) if std_tenant == &rec_tenant => {
-                            match extract_aux_oidc_tenant(span, oidc_col.as_deref()) {
-                                Ok(Some(ref aux_tenant)) if aux_tenant != std_tenant => {
-                                    if self.registry.check_explicit_policy_denial(
-                                        aux_tenant,
+                            for aux_tenant in collect_aux_oidc_candidates(span, oidc_col.as_deref())
+                            {
+                                if aux_tenant != *std_tenant
+                                    && (self.registry.check_explicit_policy_denial(
+                                        &aux_tenant,
                                         &header.source_region,
                                         &self.local_region,
                                         transport_is_tls,
                                     ) || self
                                         .registry
-                                        .check_explicit_write_denial(aux_tenant, &self.local_region)
-                                    {
-                                        self.registry.record_violation_inner(
-                                            GeoOperation::Replicate,
-                                            aux_tenant,
-                                            Some(header.source_region.clone()),
-                                            &self.local_region,
-                                            "inbound_oidc_tenant_denied",
-                                            "inbound SpanUpsert auxiliary OIDC tenant denied by residency policy",
-                                            false,
-                                        );
-                                        violations_blocked += 1;
-                                        any_violation_audit = true;
-                                        continue;
-                                    }
-                                }
-                                Err(e) => {
-                                    let reason = format!("geo_residency_violation: {e}");
+                                        .check_explicit_write_denial(&aux_tenant, &self.local_region))
+                                {
                                     self.registry.record_violation_inner(
                                         GeoOperation::Replicate,
-                                        &rec_tenant,
+                                        &aux_tenant,
                                         Some(header.source_region.clone()),
                                         &self.local_region,
-                                        "inbound_span_tenant_ambiguous",
-                                        &format!(
-                                            "inbound SpanUpsert invalid OIDC tenant attribute: {e}"
-                                        ),
+                                        "inbound_oidc_tenant_denied",
+                                        "inbound SpanUpsert auxiliary OIDC tenant denied by residency policy",
                                         false,
                                     );
                                     violations_blocked += 1;
-                                    quarantined_in_batch += 1;
-                                    if first_quarantine_reason.is_none() {
-                                        first_quarantine_reason = Some(reason);
-                                    }
                                     any_violation_audit = true;
-                                    continue;
+                                    continue 'records;
                                 }
-                                Ok(Some(_)) | Ok(None) => {}
                             }
                         }
                         Ok(None) if rec_tenant == DEFAULT_UNSCOPED_WAN_TENANT => {
@@ -7244,83 +7269,57 @@ impl WanReplicationStream {
                                 violations_blocked += 1;
                                 quarantined_in_batch += 1;
                                 any_violation_audit = true;
-                                continue;
+                                continue 'records;
                             }
-                            match extract_aux_oidc_tenant(span, oidc_col.as_deref()) {
-                                Ok(Some(ref aux_tenant))
-                                    if self.registry.check_explicit_policy_denial(
-                                        aux_tenant,
-                                        &header.source_region,
-                                        &self.local_region,
-                                        transport_is_tls,
-                                    ) || self
-                                        .registry
-                                        .check_explicit_write_denial(aux_tenant, &self.local_region) =>
-                                {
-                                    violations_blocked += 1;
-                                    any_violation_audit = true;
-                                    continue;
-                                }
-                                Err(_) => {
-                                    violations_blocked += 1;
-                                    quarantined_in_batch += 1;
-                                    any_violation_audit = true;
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-                        Ok(None) => {
-                            // Extended-tenant record (custom OIDC column only or `user_id` fallback).
-                            let rx_aux = match extract_aux_oidc_tenant(span, oidc_col.as_deref()) {
-                                Ok(opt) => opt,
-                                Err(e) => {
-                                    let reason = format!("geo_residency_violation: {e}");
-                                    self.registry.record_violation_inner(
-                                        GeoOperation::Replicate,
-                                        &rec_tenant,
-                                        Some(header.source_region.clone()),
-                                        &self.local_region,
-                                        "inbound_span_tenant_ambiguous",
-                                        &format!(
-                                            "inbound SpanUpsert invalid OIDC tenant attribute: {e}"
-                                        ),
-                                        false,
-                                    );
-                                    violations_blocked += 1;
-                                    quarantined_in_batch += 1;
-                                    if first_quarantine_reason.is_none() {
-                                        first_quarantine_reason = Some(reason);
-                                    }
-                                    any_violation_audit = true;
-                                    continue;
-                                }
-                            };
-                            if let Some(ref at) = rx_aux
-                                && at != &rec_tenant
-                                && (self.registry.check_explicit_policy_denial(
-                                    at,
+                            for aux_tenant in collect_aux_oidc_candidates(span, oidc_col.as_deref())
+                            {
+                                if self.registry.check_explicit_policy_denial(
+                                    &aux_tenant,
                                     &header.source_region,
                                     &self.local_region,
                                     transport_is_tls,
                                 ) || self
                                     .registry
-                                    .check_explicit_write_denial(at, &self.local_region))
-                            {
-                                self.registry.record_violation_inner(
-                                    GeoOperation::Replicate,
-                                    at,
-                                    Some(header.source_region.clone()),
-                                    &self.local_region,
-                                    "inbound_oidc_tenant_denied",
-                                    "inbound SpanUpsert auxiliary OIDC tenant denied by residency policy",
-                                    false,
-                                );
-                                violations_blocked += 1;
-                                any_violation_audit = true;
-                                continue;
+                                    .check_explicit_write_denial(&aux_tenant, &self.local_region)
+                                {
+                                    violations_blocked += 1;
+                                    any_violation_audit = true;
+                                    continue 'records;
+                                }
                             }
-                            let rx_col_match = rx_aux.as_deref() == Some(rec_tenant.as_str());
+                        }
+                        Ok(None) => {
+                            // Extended-tenant record (custom OIDC column only or `user_id` fallback).
+                            for aux_tenant in collect_aux_oidc_candidates(span, oidc_col.as_deref())
+                            {
+                                if aux_tenant != rec_tenant
+                                    && (self.registry.check_explicit_policy_denial(
+                                        &aux_tenant,
+                                        &header.source_region,
+                                        &self.local_region,
+                                        transport_is_tls,
+                                    ) || self
+                                        .registry
+                                        .check_explicit_write_denial(&aux_tenant, &self.local_region))
+                                {
+                                    self.registry.record_violation_inner(
+                                        GeoOperation::Replicate,
+                                        &aux_tenant,
+                                        Some(header.source_region.clone()),
+                                        &self.local_region,
+                                        "inbound_oidc_tenant_denied",
+                                        "inbound SpanUpsert auxiliary OIDC tenant denied by residency policy",
+                                        false,
+                                    );
+                                    violations_blocked += 1;
+                                    any_violation_audit = true;
+                                    continue 'records;
+                                }
+                            }
+                            let rx_col_match = matches!(
+                                extract_aux_oidc_tenant(span, oidc_col.as_deref()),
+                                Ok(Some(ref at)) if at == &rec_tenant
+                            );
                             let user_id_match = !span.user_id.trim().is_empty()
                                 && validate_tenant_id(&span.user_id).ok().as_deref()
                                     == Some(rec_tenant.as_str());
@@ -7351,7 +7350,7 @@ impl WanReplicationStream {
                                     first_quarantine_reason = Some(reason);
                                 }
                                 any_violation_audit = true;
-                                continue;
+                                continue 'records;
                             }
                         }
                         Ok(Some(span_tenant)) => {
