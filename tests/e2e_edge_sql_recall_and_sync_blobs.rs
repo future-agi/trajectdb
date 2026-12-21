@@ -1268,12 +1268,18 @@ fn edge_sync_rejects_amplified_prefix_and_empty_turn_chains_bounded() {
         spans.join(","),
     );
     let (st_node_amp, r_node_amp) = http_post_json(&http.addr, "/api/v1/edge/sync", &byte_amp_body);
-    assert_eq!(st_node_amp, 413, "byte amplification must 413 on node: {r_node_amp}");
+    assert_eq!(
+        st_node_amp, 200,
+        "O(unique nodes) direct interning must handle 7x4MiB shared prefix across 10k spans on node without OOM/413: {r_node_amp}"
+    );
     let (st_coord_amp, r_coord_amp) =
         http_post_json(&coord.addr, "/api/v1/edge/sync", &byte_amp_body);
-    assert_eq!(st_coord_amp, 413, "byte amplification must 413 on coord: {r_coord_amp}");
+    assert_eq!(
+        st_coord_amp, 200,
+        "O(unique nodes) direct interning must handle 7x4MiB shared prefix across 10k spans on coord without OOM/413: {r_coord_amp}"
+    );
 
-    // 2. 40,000 empty-turn Merkle nodes + 10,000 spans pointing at tip -> 413 on both targets.
+    // 2. 40,000 empty-turn Merkle nodes + 10,000 spans pointing at tip -> handled in O(unique nodes).
     let empty_hash = trajectdb::crypto::blake3::hash(b"");
     let empty_hex = trajectdb::model::ids::Hash256(empty_hash).to_hex();
     let mut empty_nodes = Vec::with_capacity(40_000);
@@ -1305,10 +1311,16 @@ fn edge_sync_rejects_amplified_prefix_and_empty_turn_chains_bounded() {
     );
     let (st_node_empty, r_node_empty) =
         http_post_json(&http.addr, "/api/v1/edge/sync", &empty_amp_body);
-    assert_eq!(st_node_empty, 413, "empty-turn amp must 413 on node: {r_node_empty}");
+    assert_eq!(
+        st_node_empty, 200,
+        "O(unique nodes) direct interning must handle 40k empty-turn chain across 10k spans on node: {r_node_empty}"
+    );
     let (st_coord_empty, r_coord_empty) =
         http_post_json(&coord.addr, "/api/v1/edge/sync", &empty_amp_body);
-    assert_eq!(st_coord_empty, 413, "empty-turn amp must 413 on coord: {r_coord_empty}");
+    assert_eq!(
+        st_coord_empty, 200,
+        "O(unique nodes) direct interning must handle 40k empty-turn chain across 10k spans on coord: {r_coord_empty}"
+    );
 
     // 3. Control: 1-turn empty-content span must still succeed with 200.
     let one_hash = make_merkle_node_hash(None, "user", b"");
@@ -1334,7 +1346,8 @@ fn edge_sync_multiraft_level1_coordinator_rejects_memory_blob_page_atomically() 
     use std::sync::Arc;
     use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
     use trajectdb::cluster::multi_raft::{
-        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardRaftConfig,
+        ShardReplicaEndpoint,
     };
     use trajectdb::cluster::raft::RaftRole;
 
@@ -1346,7 +1359,8 @@ fn edge_sync_multiraft_level1_coordinator_rejects_memory_blob_page_atomically() 
     let mut http_handles = Vec::new();
     for sid in 0..2u32 {
         let nid = (sid + 1) as u64;
-        let mut cfg = MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("mr_{sid}")));
+        let raft_dir = dir.join(format!("mr_{sid}"));
+        let mut cfg = MultiRaftNodeConfig::new(nid, "127.0.0.1:0", raft_dir.clone());
         cfg.heartbeat_ms = 25;
         cfg.election_timeout_ms = 140;
         let n = MultiRaftClusterNode::spawn(cfg).expect("spawn raft node");
@@ -1354,8 +1368,20 @@ fn edge_sync_multiraft_level1_coordinator_rejects_memory_blob_page_atomically() 
             TrajectDb::open(DbConfig::new(dir.join(format!("db_{sid}")))).expect("open db"),
         );
         let h = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn http");
-        n.add_shard(sid, HashMap::new(), db.clone(), None)
-            .expect("add shard");
+        let mut scfg = ShardRaftConfig::new(
+            sid,
+            nid,
+            n.addr().to_string(),
+            HashMap::new(),
+            raft_dir,
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 25;
+        scfg.election_timeout_ms = 140;
+        scfg.apply_level_max_override = Some(1);
+        n.manager()
+            .open_and_add_shard(scfg)
+            .expect("add level-1 shard");
         topo.insert(
             sid,
             vec![ShardReplicaEndpoint {
@@ -1371,10 +1397,10 @@ fn edge_sync_multiraft_level1_coordinator_rejects_memory_blob_page_atomically() 
         nodes.push(n);
     }
     for sid in 0..2u32 {
-        wait_until(Duration::from_secs(10), "shard leader elected", || {
+        wait_until(Duration::from_secs(10), "level-1 shard leader elected", || {
             nodes[sid as usize]
                 .shard_status(sid)
-                .is_ok_and(|s| s.role == RaftRole::Leader)
+                .is_ok_and(|s| s.role == RaftRole::Leader && s.apply_level == 1)
         });
     }
     let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
@@ -1514,11 +1540,17 @@ fn edge_sync_rejects_client_derived_chunks_squatting() {
     let delta = edge.build_sync_delta(&HashSet::new(), 0);
     let node_hex = delta.merkle_nodes[0].hash.clone();
     let node_bytes = trajectdb::model::ids::Hash256::from_hex(&node_hex).unwrap().0;
-    let mut node_key_buf = [0u8; 14 + 32];
-    node_key_buf[..14].copy_from_slice(b"TEDG-NODE-KEY\0");
-    node_key_buf[14..].copy_from_slice(&node_bytes);
-    let node_key_hex =
-        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&node_key_buf)).to_hex();
+    let node_key_hex = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hmac_sha256(
+        b"TEDG-NODE-KEY\0",
+        &node_bytes,
+    ))
+    .to_hex();
+    let mut legacy_node_preimage = [0u8; 14 + 32];
+    legacy_node_preimage[..14].copy_from_slice(b"TEDG-NODE-KEY\0");
+    legacy_node_preimage[14..].copy_from_slice(&node_bytes);
+    let legacy_node_key_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&legacy_node_preimage))
+            .to_hex();
 
     // Well-formed forged TEDG-META payload (matches decode_edge_merkle_node_meta exactly:
     // magic + node_hash + has_parent(1) + forged parent + forged content_blob + role_len + role).
@@ -1542,11 +1574,17 @@ fn edge_sync_rejects_client_derived_chunks_squatting() {
     let blob_bytes = trajectdb::model::ids::Hash256::from_hex(&multi_blob.hash)
         .unwrap()
         .0;
-    let mut blob_key_buf = [0u8; 14 + 32];
-    blob_key_buf[..14].copy_from_slice(b"TEDG-BLOB-KEY\0");
-    blob_key_buf[14..].copy_from_slice(&blob_bytes);
-    let blob_key_hex =
-        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&blob_key_buf)).to_hex();
+    let blob_key_hex = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hmac_sha256(
+        b"TEDG-BLOB-KEY\0",
+        &blob_bytes,
+    ))
+    .to_hex();
+    let mut legacy_blob_preimage = [0u8; 14 + 32];
+    legacy_blob_preimage[..14].copy_from_slice(b"TEDG-BLOB-KEY\0");
+    legacy_blob_preimage[14..].copy_from_slice(&blob_bytes);
+    let legacy_blob_key_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&legacy_blob_preimage))
+            .to_hex();
     let mut forged_recipe_bytes = Vec::new();
     forged_recipe_bytes.extend_from_slice(b"TEDG-BLOB\0");
     forged_recipe_bytes.extend_from_slice(&blob_bytes);
@@ -1583,6 +1621,32 @@ fn edge_sync_rejects_client_derived_chunks_squatting() {
             "coord must specifically reject client derived_chunks for {label}: {r_coord}"
         );
     }
+
+    // Ordinary-chunk squatting attempt:
+    // (a) Pushing the 46-byte `prefix || hash` preimage as an ordinary BLAKE3 chunk succeeds as
+    //     an unrelated content chunk (does not collide with the HMAC-SHA256 derived metadata key).
+    let preimage_node_b64 = trajectdb::codec::base64::base64_encode(&legacy_node_preimage);
+    let preimage_blob_b64 = trajectdb::codec::base64::base64_encode(&legacy_blob_preimage);
+    let ordinary_preimage_push = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{legacy_node_key_hex}","data_b64":"{preimage_node_b64}"}},{{"hash":"{legacy_blob_key_hex}","data_b64":"{preimage_blob_b64}"}}],"spans":[],"memories":[]}}"#
+    );
+    let (st_ord_node, r_ord_node) =
+        http_post_json(&h0.addr, "/api/v1/edge/sync", &ordinary_preimage_push);
+    assert_eq!(st_ord_node, 200, "ordinary content chunk push on node: {r_ord_node}");
+    let (st_ord_coord, r_ord_coord) =
+        http_post_json(&coord.addr, "/api/v1/edge/sync", &ordinary_preimage_push);
+    assert_eq!(st_ord_coord, 200, "ordinary content chunk push on coord: {r_ord_coord}");
+
+    // (b) Pushing an ordinary chunk under the actual HMAC-SHA256 derived key must fail BLAKE3
+    //     verification with 400 on both node and coordinator.
+    let squat_hmac_push = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{node_key_hex}","data_b64":"{preimage_node_b64}"}}],"spans":[],"memories":[]}}"#
+    );
+    let (st_sq_node, r_sq_node) = http_post_json(&h0.addr, "/api/v1/edge/sync", &squat_hmac_push);
+    assert_eq!(st_sq_node, 400, "ordinary chunk at HMAC derived key must fail on node: {r_sq_node}");
+    let (st_sq_coord, r_sq_coord) =
+        http_post_json(&coord.addr, "/api/v1/edge/sync", &squat_hmac_push);
+    assert_eq!(st_sq_coord, 400, "ordinary chunk at HMAC derived key must fail on coord: {r_sq_coord}");
 
     // Confirm neither forged derived key was persisted on either shard.
     for key_hex in [&node_key_hex, &blob_key_hex] {
@@ -2438,7 +2502,8 @@ fn edge_sync_coordinator_splits_large_memories_and_guards_oversized_single_span(
     assert_eq!(got31.len(), 1);
     assert_eq!(got31[0].output_text.len(), 31 * 1024 * 1024);
 
-    // 3. Single 6 MiB control-char span escaping to ~36 MiB JSON -> 413 with 0 spans stored for it.
+    // 3. Single 6 MiB control-char span (which would escape to ~36 MiB JSON if inlined) succeeds
+    //    with 200 because the coordinator preserves compact blob references across shards.
     let ctrl_raw = vec![0x01u8; 6 * 1024 * 1024];
     let chash = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&ctrl_raw)).to_hex();
     let c0 = &ctrl_raw[..4 * 1024 * 1024];
@@ -2456,15 +2521,19 @@ fn edge_sync_coordinator_splits_large_memories_and_guards_oversized_single_span(
         let (st, r) = http_post_json(&coord.addr, "/api/v1/edge/sync", &body);
         assert_eq!(st, 200, "ctrl chunk upload: {r}");
     }
-    let bad_tid = "99001122334455667788aabbccddeeff";
-    let bad_span = format!(
-        r#"{{"mode":"push","chunks":[],"blobs":[{{"hash":"{chash}","chunk_hashes":["{h_c0}","{h_c1}"]}}],"merkle_nodes":[],"spans":[{{"trace_id":"{bad_tid}","span_id":"9000000000000001","name":"esc","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{chash}"}}],"memories":[]}}"#
+    let ctrl_tid = "99001122334455667788aabbccddeeff";
+    let ctrl_span = format!(
+        r#"{{"mode":"push","chunks":[],"blobs":[{{"hash":"{chash}","chunk_hashes":["{h_c0}","{h_c1}"]}}],"merkle_nodes":[],"spans":[{{"trace_id":"{ctrl_tid}","span_id":"9000000000000001","name":"esc","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{chash}"}}],"memories":[]}}"#
     );
-    let (sb, rb) = http_post_json(&coord.addr, "/api/v1/edge/sync", &bad_span);
-    assert_eq!(sb, 413, "escaped >32 MiB span must 413 atomically: {rb}");
-    let bad_tid_id = TraceId::parse_flexible(bad_tid).unwrap();
-    assert!(s0.db.get_trace_spans_hydrated(&bad_tid_id).unwrap_or_default().is_empty());
-    assert!(s1.db.get_trace_spans_hydrated(&bad_tid_id).unwrap_or_default().is_empty());
+    let (sb, rb) = http_post_json(&coord.addr, "/api/v1/edge/sync", &ctrl_span);
+    assert_eq!(sb, 200, "reference-preserving coordinator must accept 6 MiB control-char span: {rb}");
+    let ctrl_tid_id = TraceId::parse_flexible(ctrl_tid).unwrap();
+    let mut got_ctrl = s0.db.get_trace_spans_hydrated(&ctrl_tid_id).unwrap_or_default();
+    if got_ctrl.is_empty() {
+        got_ctrl = s1.db.get_trace_spans_hydrated(&ctrl_tid_id).unwrap_or_default();
+    }
+    assert_eq!(got_ctrl.len(), 1);
+    assert_eq!(got_ctrl[0].output_text.len(), 6 * 1024 * 1024);
 
     coord.stop();
     h0.stop();
@@ -2665,4 +2734,482 @@ fn edge_sync_order_a_rolling_upgrade_v112_raft_coordinator_with_upgraded_shards(
     coord.stop();
     h0.stop();
     h1.stop();
+}
+
+/// Regression for A6(a) and A6(b):
+/// - A single 600-turn span (~65.7 MiB resolved, > 64 MiB) succeeds with 200 on both a single
+///   node and a 2-shard coordinator.
+/// - A v1.12.0-style spans page of 10,000 spans referencing distinct compressible 60 KiB outputs
+///   (~586 MiB resolved, > 512 MiB) succeeds with 200 on both a single node and a 2-shard
+///   coordinator.
+#[test]
+fn edge_sync_a6_oversized_66mib_single_span_and_10k_60kib_v112_page_succeed() {
+    let single = TempDb::open("a6_single");
+    let h_single = spawn_server(single.db.clone(), "127.0.0.1:0", 2).expect("spawn single");
+    let s0 = TempDb::open("a6_s0");
+    let s1 = TempDb::open("a6_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coord");
+
+    // (a) 600-turn agent history averaging ~112 KiB/turn (~65.7 MiB resolved for one span).
+    let turn_len = 112 * 1024;
+    let mut chunk_entries = Vec::with_capacity(600);
+    let mut node_entries = Vec::with_capacity(600);
+    let mut prev: Option<[u8; 32]> = None;
+    for i in 0..600usize {
+        let mut raw = vec![b'a' + (i % 26) as u8; turn_len];
+        let tag = format!("turn-{i:04}:");
+        raw[..tag.len()].copy_from_slice(tag.as_bytes());
+        let chash = trajectdb::crypto::blake3::hash(&raw);
+        let chex = trajectdb::model::ids::Hash256(chash).to_hex();
+        let comp = trajectdb::codec::lz4::compress(&raw);
+        let lz4_b64 = trajectdb::codec::base64::base64_encode(&comp);
+        chunk_entries.push(format!(
+            r#"{{"hash":"{chex}","encoding":"lz4","lz4_b64":"{lz4_b64}","raw_len":{turn_len}}}"#
+        ));
+        let nhash = make_merkle_node_hash(prev, "user", &raw);
+        let nhex = trajectdb::model::ids::Hash256(nhash).to_hex();
+        let pjson = prev
+            .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+            .unwrap_or_default();
+        node_entries.push(format!(
+            r#"{{"hash":"{nhex}","role":"user","content_blob":"{chex}"{pjson}}}"#
+        ));
+        prev = Some(nhash);
+    }
+    let tip600_hex = trajectdb::model::ids::Hash256(prev.unwrap()).to_hex();
+    // Upload chunks in 250-chunk pages (each ~28 MiB raw <= 32 MiB chunk batch cap).
+    for target in [&h_single.addr, &coord.addr] {
+        for batch in chunk_entries.chunks(250) {
+            let body = format!(
+                r#"{{"mode":"push","chunks":[{}],"spans":[],"memories":[]}}"#,
+                batch.join(",")
+            );
+            let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &body);
+            assert_eq!(st, 200, "600-turn chunk batch failed on {target}: {resp}");
+        }
+        let tid600 = "a6000000000000000000000000000600";
+        let span_body = format!(
+            r#"{{"mode":"push","chunks":[],"blobs":[],"merkle_nodes":[{}],"spans":[{{"trace_id":"{tid600}","span_id":"a600000000000600","name":"long600","kind":"llm","status":"ok","start_ns":1765000000000000000,"prompt_head_hash":"{tip600_hex}","output_text":"done"}}],"memories":[]}}"#,
+            node_entries.join(",")
+        );
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &span_body);
+        assert_eq!(st, 200, "65.7 MiB single span must 200 on {target}: {resp}");
+    }
+    let tid600_id = TraceId::parse_flexible("a6000000000000000000000000000600").unwrap();
+    let got_single = single.db.get_trace_spans_hydrated(&tid600_id).unwrap();
+    assert_eq!(got_single.len(), 1);
+    assert_eq!(got_single[0].input_messages.len(), 600);
+    assert!(got_single[0].input_messages[599].content.starts_with("turn-0599:"));
+    let mut got_coord = s0.db.get_trace_spans_hydrated(&tid600_id).unwrap_or_default();
+    if got_coord.is_empty() {
+        got_coord = s1.db.get_trace_spans_hydrated(&tid600_id).unwrap_or_default();
+    }
+    assert_eq!(got_coord.len(), 1);
+    assert_eq!(got_coord[0].input_messages.len(), 600);
+
+    // (b) v1.12.0-style spans page: 10,000 spans with distinct 60 KiB outputs (~586 MiB resolved).
+    let out_len = 60 * 1024;
+    let mut out_hashes = Vec::with_capacity(10_000);
+    let mut cur_chunks = Vec::with_capacity(500);
+    for i in 0..10_000usize {
+        let mut raw = vec![b'x'; out_len];
+        let tag = format!("distinct-out-{i:05}:");
+        raw[..tag.len()].copy_from_slice(tag.as_bytes());
+        let h = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&raw)).to_hex();
+        let comp = trajectdb::codec::lz4::compress(&raw);
+        let lz4_b64 = trajectdb::codec::base64::base64_encode(&comp);
+        cur_chunks.push(format!(
+            r#"{{"hash":"{h}","encoding":"lz4","lz4_b64":"{lz4_b64}","raw_len":{out_len}}}"#
+        ));
+        out_hashes.push(h);
+        if cur_chunks.len() == 500 {
+            let body = format!(
+                r#"{{"mode":"push","chunks":[{}],"spans":[],"memories":[]}}"#,
+                cur_chunks.join(",")
+            );
+            for target in [&h_single.addr, &coord.addr] {
+                let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &body);
+                assert_eq!(st, 200, "60 KiB chunk batch failed on {target}: {resp}");
+            }
+            cur_chunks.clear();
+        }
+    }
+    let tid10k = "a6000000000000000000000000010000";
+    let spans10k: Vec<String> = out_hashes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            format!(
+                r#"{{"trace_id":"{tid10k}","span_id":"{:016x}","name":"o{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{h}"}}"#,
+                0xa600_0000_0001_0000u64 + i as u64
+            )
+        })
+        .collect();
+    let spans_page = format!(
+        r#"{{"mode":"push","chunks":[],"spans":[{}],"memories":[]}}"#,
+        spans10k.join(",")
+    );
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &spans_page);
+        assert_eq!(st, 200, "10k x 60 KiB (~586 MiB) v1.12.0 spans page must 200 on {target}: {resp}");
+    }
+    let c_single = single
+        .db
+        .query(&format!("SELECT count() FROM spans WHERE trace_id = '{tid10k}'"))
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(c_single, 10_000);
+    let c0 = s0
+        .db
+        .query(&format!("SELECT count() FROM spans WHERE trace_id = '{tid10k}'"))
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let c1 = s1
+        .db
+        .query(&format!("SELECT count() FROM spans WHERE trace_id = '{tid10k}'"))
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(c0 + c1, 10_000);
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+    h_single.stop();
+}
+
+/// Regression for N1:
+/// - 1 trace of 1,000 full-history LLM spans with 1 KiB turns (500,500 turns, ~575 MB naive)
+///   succeeds with 200 on both a single node and a 2-shard coordinator.
+/// - 20 traces x 500 steps (10,000 spans, 2,505,000 turns) succeeds with 200 on both a single
+///   node and a 2-shard coordinator.
+#[test]
+fn edge_sync_n1_1000_turn_trace_and_20_traces_x_500_turns_succeed() {
+    let single = TempDb::open("n1_single");
+    let h_single = spawn_server(single.db.clone(), "127.0.0.1:0", 2).expect("spawn single");
+    let s0 = TempDb::open("n1_s0");
+    let s1 = TempDb::open("n1_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coord");
+
+    // (a) 1 trace x 1,000 full-history turns (1 KiB each) = 500,500 turns, ~575 MB naive.
+    let tid_1k = "b1000000000000000000000000001000";
+    let mut chunks_1k = Vec::with_capacity(1_000);
+    let mut nodes_1k = Vec::with_capacity(1_000);
+    let mut spans_1k = Vec::with_capacity(1_000);
+    let mut prev: Option<[u8; 32]> = None;
+    for i in 0..1_000usize {
+        let mut raw = vec![b'm'; 1024];
+        let tag = format!("t1k-{i:04}:");
+        raw[..tag.len()].copy_from_slice(tag.as_bytes());
+        let ch = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&raw)).to_hex();
+        let b64 = trajectdb::codec::base64::base64_encode(&raw);
+        chunks_1k.push(format!(r#"{{"hash":"{ch}","data_b64":"{b64}"}}"#));
+        let nh = make_merkle_node_hash(prev, "user", &raw);
+        let nhex = trajectdb::model::ids::Hash256(nh).to_hex();
+        let pjson = prev
+            .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+            .unwrap_or_default();
+        nodes_1k.push(format!(
+            r#"{{"hash":"{nhex}","role":"user","content_blob":"{ch}"{pjson}}}"#
+        ));
+        spans_1k.push(format!(
+            r#"{{"trace_id":"{tid_1k}","span_id":"{:016x}","name":"s{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"prompt_head_hash":"{nhex}","output_text":"ok"}}"#,
+            0xb100_0000_0000_0000u64 + i as u64
+        ));
+        prev = Some(nh);
+    }
+    let body_1k = format!(
+        r#"{{"mode":"push","chunks":[{}],"blobs":[],"merkle_nodes":[{}],"spans":[{}],"memories":[]}}"#,
+        chunks_1k.join(","),
+        nodes_1k.join(","),
+        spans_1k.join(",")
+    );
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &body_1k);
+        assert_eq!(st, 200, "1,000-turn full-history trace (500,500 turns) must 200 on {target}: {resp}");
+    }
+
+    // (b) 20 traces x 500 steps = 10,000 spans, 2,505,000 turns.
+    let shared_turn = vec![b'q'; 256];
+    let shared_ch =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&shared_turn)).to_hex();
+    let shared_b64 = trajectdb::codec::base64::base64_encode(&shared_turn);
+    let mut nodes_20x500 = Vec::with_capacity(10_000);
+    let mut spans_20x500 = Vec::with_capacity(10_000);
+    for t in 0..20usize {
+        let tid = format!("b20000000000000000000000000000{t:02x}");
+        let mut p: Option<[u8; 32]> = None;
+        for step in 0..500usize {
+            let role = format!("r{t}");
+            let nh = make_merkle_node_hash(p, &role, &shared_turn);
+            let nhex = trajectdb::model::ids::Hash256(nh).to_hex();
+            let pjson = p
+                .map(|ph| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(ph).to_hex()))
+                .unwrap_or_default();
+            nodes_20x500.push(format!(
+                r#"{{"hash":"{nhex}","role":"{role}","content_blob":"{shared_ch}"{pjson}}}"#
+            ));
+            spans_20x500.push(format!(
+                r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"t{t}_s{step}","kind":"llm","status":"ok","start_ns":1765000000000000000,"prompt_head_hash":"{nhex}","output_text":"ok"}}"#,
+                0xb200_0000_0000_0000u64 + (t * 500 + step) as u64
+            ));
+            p = Some(nh);
+        }
+    }
+    let body_20x500 = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{shared_ch}","data_b64":"{shared_b64}"}}],"blobs":[],"merkle_nodes":[{}],"spans":[{}],"memories":[]}}"#,
+        nodes_20x500.join(","),
+        spans_20x500.join(",")
+    );
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &body_20x500);
+        assert_eq!(st, 200, "20 traces x 500 steps (2.5M turns) must 200 on {target}: {resp}");
+    }
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+    h_single.stop();
+}
+
+/// Regression for A7 / Multi-Raft Order A boundary:
+/// - While Multi-Raft shard groups remain at apply level 1 (e.g. `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1`),
+///   a v1.12.0 coordinator without a Raft control plane (no `x-trajectdb-topology-epoch` and no
+///   `X-TrajectDB-Edge-Sync-Resolution` header) succeeds with 200 across both shard groups.
+/// - Once a Multi-Raft group adopts apply level 2 without a Raft control plane, a v1.12.0 split
+///   push without the epoch or resolution header returns 400 on the spans shard (confirming that
+///   deployments without a Raft control plane must upgrade the coordinator before level 2), while
+///   either a Raft control plane (`x-trajectdb-topology-epoch: 1`) or an upgraded coordinator
+///   succeeds with 200.
+#[test]
+fn edge_sync_order_a_multiraft_level1_and_level2_boundary() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::apply_level::{
+        APPLY_LEVEL_STATE_FILE, LEVEL_EDGE_SYNC_BLOB_RESOLUTION, encode_apply_level_state,
+    };
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardLeaderRouter,
+        ShardRaftConfig, ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+    use trajectdb::cluster::route_classes::split_edge_sync_push;
+
+    let spawn_two_shard_mr = |tag: &str, level: u32| {
+        let root = make_temp_dir(tag);
+        let raft_dir = root.join("mr");
+        for sid in [0u32, 1u32] {
+            let pdir = raft_dir.join("multi_raft").join(format!("shard_{sid}"));
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(
+                pdir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+        }
+        let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", raft_dir.clone());
+        ncfg.heartbeat_ms = 25;
+        ncfg.election_timeout_ms = 140;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn mr node");
+        let db0 = Arc::new(TrajectDb::open(DbConfig::new(root.join("db0"))).unwrap());
+        let db1 = Arc::new(TrajectDb::open(DbConfig::new(root.join("db1"))).unwrap());
+        let h0 = spawn_server((*db0).clone(), "127.0.0.1:0", 2).unwrap();
+        let h1 = spawn_server((*db1).clone(), "127.0.0.1:0", 2).unwrap();
+        for (sid, db) in [(0u32, db0.clone()), (1u32, db1.clone())] {
+            let mut scfg = ShardRaftConfig::new(
+                sid,
+                1,
+                node.addr().to_string(),
+                HashMap::new(),
+                raft_dir.clone(),
+                db,
+            );
+            scfg.heartbeat_ms = 25;
+            scfg.election_timeout_ms = 140;
+            scfg.apply_level_max_override = Some(level);
+            node.manager().open_and_add_shard(scfg).unwrap();
+        }
+        for sid in [0u32, 1u32] {
+            wait_until(Duration::from_secs(10), "mr shard leader", || {
+                node.shard_status(sid)
+                    .is_ok_and(|s| s.role == RaftRole::Leader && s.apply_level == level)
+            });
+        }
+        let mut ring = ConsistentHashRing::new(128);
+        ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+        ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+        let mut topo = HashMap::new();
+        topo.insert(
+            0,
+            vec![ShardReplicaEndpoint {
+                node_id: 1,
+                shard_id: 0,
+                raft_addr: node.addr().to_string(),
+                http_addr: format!("http://{}", h0.addr),
+            }],
+        );
+        topo.insert(
+            1,
+            vec![ShardReplicaEndpoint {
+                node_id: 1,
+                shard_id: 1,
+                raft_addr: node.addr().to_string(),
+                http_addr: format!("http://{}", h1.addr),
+            }],
+        );
+        (root, node, db0, db1, h0, h1, ring, topo)
+    };
+
+    let (edge, trace_id, big_output) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let full = delta_to_push_json(&delta);
+    let mut page1 = full.clone();
+    if let JsonValue::Object(ref mut m) = page1 {
+        m.insert("spans".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+    let mut page2_spans = full.clone();
+    if let JsonValue::Object(ref mut m) = page2_spans {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+    let span_key = |sp: &JsonValue| {
+        sp.get("trace_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let propose_http = |node: &Arc<MultiRaftClusterNode>, sid: u32, cmd: MultiRaftCmd| {
+        let g = node.shard_group(sid).expect("shard group");
+        let (idx, term, applied) = g.propose_cmd_local(cmd, None).unwrap().unwrap();
+        g.wait_for_commit(idx, term, applied, Duration::from_secs(10))
+            .unwrap()
+    };
+
+    // 1. Multi-Raft at apply level 1 (no Raft control plane header): v1.12.0 split succeeds (200).
+    let (r1, n1, _db10, _db11, h10, h11, ring1, _topo1) = spawn_two_shard_mr("order_a_mr_l1", 1);
+    let route1 = |k: &str| ring1.route(k).map(|sg| sg.shard_id);
+    for page_val in [&page1, &page2_spans] {
+        let parts = split_edge_sync_push(page_val, span_key, route1).unwrap();
+        for (sid, part) in parts {
+            let mut headers = std::collections::BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                method: "POST".into(),
+                path: "/api/v1/edge/sync".into(),
+                query: String::new(),
+                headers,
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    part.to_canonical_string().as_bytes(),
+                ),
+                fencing_term: 0,
+                auth_token: None,
+                principal: None,
+            };
+            let receipt = propose_http(&n1, sid, cmd);
+            assert_eq!(receipt.http_status, Some(200));
+        }
+    }
+    h10.stop();
+    h11.stop();
+    n1.stop();
+    let _ = std::fs::remove_dir_all(&r1);
+
+    // 2. Multi-Raft at apply level 2:
+    //    (a) v1.12.0 split WITHOUT `x-trajectdb-topology-epoch` fails with 400 on the spans shard
+    //        (documenting why coordinator must upgrade before level 2 unless Raft control plane).
+    //    (b) v1.12.0 split WITH Raft control plane `x-trajectdb-topology-epoch: 1` returns 200.
+    //    (c) Upgraded coordinator returns 200 and hydrates full payloads.
+    let (r2, n2, db20, db21, h20, h21, ring2, topo2) =
+        spawn_two_shard_mr("order_a_mr_l2", LEVEL_EDGE_SYNC_BLOB_RESOLUTION);
+    let route2 = |k: &str| ring2.route(k).map(|sg| sg.shard_id);
+    let p2_parts = split_edge_sync_push(&page2_spans, span_key, route2).unwrap();
+    for (sid, part) in &p2_parts {
+        let mut h_no_epoch = std::collections::BTreeMap::new();
+        h_no_epoch.insert("content-type".into(), "application/json".into());
+        let cmd_no_epoch = MultiRaftCmd::ApplyLocalHttpWrite {
+            method: "POST".into(),
+            path: "/api/v1/edge/sync".into(),
+            query: String::new(),
+            headers: h_no_epoch,
+            body_b64: trajectdb::codec::base64::base64_encode(
+                part.to_canonical_string().as_bytes(),
+            ),
+            fencing_term: 0,
+            auth_token: None,
+            principal: None,
+        };
+        let rec_no_epoch = propose_http(&n2, *sid, cmd_no_epoch);
+        assert_eq!(
+            rec_no_epoch.http_status,
+            Some(400),
+            "level-2 group without epoch header must reject unresolved split push with 400"
+        );
+
+        let mut h_with_epoch = std::collections::BTreeMap::new();
+        h_with_epoch.insert("content-type".into(), "application/json".into());
+        h_with_epoch.insert("x-trajectdb-topology-epoch".into(), "1".into());
+        let cmd_with_epoch = MultiRaftCmd::ApplyLocalHttpWrite {
+            method: "POST".into(),
+            path: "/api/v1/edge/sync".into(),
+            query: String::new(),
+            headers: h_with_epoch,
+            body_b64: trajectdb::codec::base64::base64_encode(
+                part.to_canonical_string().as_bytes(),
+            ),
+            fencing_term: 0,
+            auth_token: None,
+            principal: None,
+        };
+        let rec_with_epoch = propose_http(&n2, *sid, cmd_with_epoch);
+        assert_eq!(
+            rec_with_epoch.http_status,
+            Some(200),
+            "level-2 group with Raft-control-plane epoch header must accept Order A compat push"
+        );
+    }
+
+    let router2 = Arc::new(ShardLeaderRouter::with_replicas(topo2, None, "localhost"));
+    let coord2 = spawn_coordinator_with_config(
+        ring2,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router2),
+    )
+    .expect("spawn upgraded mr coord");
+    let (st_up, r_up) =
+        http_post_json(&coord2.addr, "/api/v1/edge/sync", &full.to_canonical_string());
+    assert_eq!(st_up, 200, "upgraded Multi-Raft coordinator must 200 and repair: {r_up}");
+    let tid = TraceId::parse_flexible(&trace_id).unwrap();
+    let mut got = db20.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    if got.is_empty() {
+        got = db21.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    }
+    got.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].input_messages.len(), 2);
+    assert_eq!(got[2].output_text, big_output);
+
+    coord2.stop();
+    h20.stop();
+    h21.stop();
+    n2.stop();
+    let _ = std::fs::remove_dir_all(&r2);
 }
