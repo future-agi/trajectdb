@@ -2434,6 +2434,11 @@ impl CustomTableStore {
         } else {
             state.clean_deduped && state.memtable.is_empty()
         };
+        let new_clean_deduped_l2 = if state.schema.engine.has_final_merge_semantics() {
+            false
+        } else {
+            state.clean_deduped_level2 && state.memtable.is_empty()
+        };
         let new_flushed_through_seq = if state.memtable.is_empty() {
             state.flushed_through_seq.max(end_seq)
         } else {
@@ -2447,6 +2452,7 @@ impl CustomTableStore {
             next_seg_id: state.next_seg_id,
             flushed_through_seq: new_flushed_through_seq,
             clean_deduped: new_clean_deduped,
+            clean_deduped_level2: new_clean_deduped_l2,
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
@@ -2461,6 +2467,7 @@ impl CustomTableStore {
         state.segments.sort_by_key(|s| s.seg_id);
         state.flushed_through_seq = new_flushed_through_seq;
         state.clean_deduped = new_clean_deduped;
+        state.clean_deduped_level2 = new_clean_deduped_l2;
         Ok(seg_id)
     }
 

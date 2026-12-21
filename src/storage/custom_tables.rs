@@ -6148,6 +6148,40 @@ fn contains_ieee_float_col(ty: &CustomColType) -> bool {
     }
 }
 
+#[inline]
+fn order_by_col_may_coerce_ieee_float(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Nullable(inner)
+        | CustomColType::LowCardinality(inner)
+        | CustomColType::Array(inner) => order_by_col_may_coerce_ieee_float(inner),
+        CustomColType::Map(kty, vty) => {
+            order_by_col_may_coerce_ieee_float(kty) || order_by_col_may_coerce_ieee_float(vty)
+        }
+        CustomColType::Tuple(elems) | CustomColType::Variant(elems) => {
+            elems.iter().any(order_by_col_may_coerce_ieee_float)
+        }
+        CustomColType::Float32 | CustomColType::Float64 => true,
+        _ => false,
+    }
+}
+
+fn sanitize_non_finite_floats_to_null(val: &mut JsonValue) {
+    match val {
+        JsonValue::Float(f) if !f.is_finite() => *val = JsonValue::Null,
+        JsonValue::Array(items) => {
+            for item in items {
+                sanitize_non_finite_floats_to_null(item);
+            }
+        }
+        JsonValue::Object(map) => {
+            for item in map.values_mut() {
+                sanitize_non_finite_floats_to_null(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn val_has_string_in_ieee_float_leaf(ty: &CustomColType, val: &JsonValue) -> bool {
     match (ty, val) {
         (_, JsonValue::Null) => false,
@@ -10749,6 +10783,10 @@ struct TableManifest {
     next_seg_id: u64,
     flushed_through_seq: u64,
     clean_deduped: bool,
+    /// `true` when `clean_deduped` was established under apply-level-2+ relational coercion
+    /// (or on an empty table). Omitted from JSON when `false` so level-1 / earlier-release
+    /// manifests stay byte-identical and load conservatively as `false`.
+    clean_deduped_level2: bool,
     /// Highest Multi-Raft log index durably applied per `shard_id` to this table (`TRA-63`).
     applied_raft_indices: BTreeMap<u32, u64>,
     /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this table (`TRA-396`).
@@ -10779,6 +10817,9 @@ impl TableManifest {
             JsonValue::Int(self.flushed_through_seq as i64),
         );
         m.insert("clean_deduped".into(), JsonValue::Bool(self.clean_deduped));
+        if self.clean_deduped && self.clean_deduped_level2 {
+            m.insert("clean_deduped_l2".into(), JsonValue::Bool(true));
+        }
         if !self.applied_raft_indices.is_empty() {
             let mut rm = BTreeMap::new();
             for (&sid, &idx) in &self.applied_raft_indices {
@@ -10855,6 +10896,10 @@ impl TableManifest {
             .get("clean_deduped")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let clean_deduped_level2 = clean_deduped
+            && v.get("clean_deduped_l2")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
         let mut applied_raft_indices = BTreeMap::new();
         let mut applied_raft_steps = BTreeMap::new();
         if let Some(obj) = v.get("applied_raft_steps").and_then(|x| x.as_object()) {
@@ -10905,6 +10950,7 @@ impl TableManifest {
             next_seg_id: next_seg_id.max(1),
             flushed_through_seq: flushed_through_seq.max(1),
             clean_deduped,
+            clean_deduped_level2,
             applied_raft_indices,
             applied_raft_steps,
             applied_op_ids,
@@ -10939,6 +10985,7 @@ struct TableState {
     /// flush, so it is set `true` only once such a record is durable.
     catalog_records_flush: bool,
     clean_deduped: bool,
+    clean_deduped_level2: bool,
     applied_raft_indices: BTreeMap<u32, u64>,
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
     applied_op_ids: HashMap<String, usize>,
@@ -10983,6 +11030,7 @@ impl TableState {
             .iter()
             .map(|c| (c.name.clone(), c.col_type.clone()))
             .collect();
+        let segments_empty = segments.is_empty();
         let effective_clean = if !schema.engine.has_final_merge_semantics()
             && schema.order_by.is_empty()
         {
@@ -10990,7 +11038,7 @@ impl TableState {
         } else if !memtable.is_empty() {
             false
         } else {
-            clean_deduped || segments.is_empty()
+            clean_deduped || segments_empty
         };
         Self {
             retired_files: Vec::new(),
@@ -11008,6 +11056,7 @@ impl TableState {
             flushed_through_seq: flushed_through_seq.max(1),
             catalog_records_flush: false,
             clean_deduped: effective_clean,
+            clean_deduped_level2: effective_clean && segments_empty,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: HashMap::new(),
@@ -11086,6 +11135,38 @@ impl TableState {
             .or_insert(raft_index);
     }
 
+    fn order_by_has_ieee_float(&self) -> bool {
+        self.schema.order_by.iter().any(|col| {
+            self.col_types
+                .get(col)
+                .is_some_and(order_by_col_may_coerce_ieee_float)
+        })
+    }
+
+    /// `true` when `clean_deduped` is valid under the current thread's apply level.
+    ///
+    /// A table compacted at apply level 1 (or by an earlier release) may retain distinct legacy
+    /// non-finite float string spellings (e.g. `"NaN"` vs `"nan"`, `" Infinity "` vs `"+inf"`) in
+    /// an `ORDER BY` float/container column while setting `clean_deduped = true`. Once apply
+    /// level 2 is active, read-time coercion maps those spellings to the same canonical key, so
+    /// readers must continue running `FINAL` (and must not assume level-2 primary sort order)
+    /// until the table is compacted under level-2 coercion.
+    fn clean_deduped_for_current_level(&self) -> bool {
+        if !self.clean_deduped {
+            return false;
+        }
+        if self.segments.is_empty() {
+            return true;
+        }
+        if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && !self.clean_deduped_level2
+            && self.order_by_has_ieee_float()
+        {
+            return false;
+        }
+        true
+    }
+
     fn manifest_with_raft_step(&self, raft_step: Option<(u32, u64, u32)>) -> TableManifest {
         let mut applied_raft_indices = self.applied_raft_indices.clone();
         let mut applied_raft_steps = self.applied_raft_steps.clone();
@@ -11108,6 +11189,7 @@ impl TableState {
             next_seg_id: self.next_seg_id,
             flushed_through_seq: self.flushed_through_seq,
             clean_deduped: self.clean_deduped,
+            clean_deduped_level2: self.clean_deduped && self.clean_deduped_level2,
             applied_raft_indices,
             applied_raft_steps,
             applied_op_ids: self.applied_op_ids_vec(),
@@ -12130,6 +12212,7 @@ impl CustomTableStore {
                 mut next_seg_id,
                 manifest_flushed_seq,
                 mut manifest_clean_deduped,
+                mut manifest_clean_deduped_level2,
                 corrupt_segments,
                 mut applied_raft_indices,
                 mut applied_raft_steps,
@@ -12167,11 +12250,13 @@ impl CustomTableStore {
                     segments.push(meta);
                 }
                 manifest_clean_deduped = false;
+                manifest_clean_deduped_level2 = false;
                 let manifest = TableManifest {
                     active_seg_ids: segments.iter().map(|s| s.seg_id).collect(),
                     next_seg_id,
                     flushed_through_seq,
                     clean_deduped: false,
+                    clean_deduped_level2: false,
                     applied_raft_indices: applied_raft_indices.clone(),
                     applied_raft_steps: applied_raft_steps.clone(),
                     applied_op_ids: applied_op_ids_list.clone(),
@@ -12246,6 +12331,8 @@ impl CustomTableStore {
                 wal_frames,
                 wal_bytes,
             );
+            st.clean_deduped_level2 =
+                st.clean_deduped && (st.segments.is_empty() || manifest_clean_deduped_level2);
             st.applied_raft_indices = applied_raft_indices;
             st.applied_raft_steps = applied_raft_steps;
             // Only the catalog value counts: a table flushed by an older binary has a manifest
@@ -13303,14 +13390,20 @@ impl CustomTableStore {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let old_kr = self.key_ring_clone();
-        let legacy_coercion = self.node_local_legacy_relational_coercion();
-        let mut snapshots: Vec<(String, Vec<StoredRow>, bool)> = Vec::with_capacity(guard.len());
+        let mut snapshots: Vec<(String, Vec<StoredRow>, bool, bool)> =
+            Vec::with_capacity(guard.len());
         for (tname, state_ref) in guard.iter() {
+            let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state_ref);
             let rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
                 || read_all_rows_evolved_locked(state_ref, true, old_kr.as_ref()),
             )?;
-            snapshots.push((tname.clone(), rows, state_ref.clean_deduped));
+            snapshots.push((
+                tname.clone(),
+                rows,
+                state_ref.clean_deduped,
+                state_ref.clean_deduped_level2,
+            ));
         }
         #[cfg(test)]
         if let Some(hook) = TDE_UPGRADE_TABLES_READ.with(|slot| slot.borrow_mut().take()) {
@@ -13321,9 +13414,15 @@ impl CustomTableStore {
         if let Ok(mut kr_guard) = self.key_ring.write() {
             *kr_guard = Some(ring.clone());
         }
-        for (tname, rows, was_clean) in snapshots {
+        for (tname, rows, was_clean, was_clean_l2) in snapshots {
             if let Some(state) = guard.get_mut(&tname) {
-                self.replace_all_data_locked(&tname, state, &rows, was_clean)?;
+                self.replace_all_data_locked_with_l2(
+                    &tname,
+                    state,
+                    &rows,
+                    was_clean,
+                    was_clean_l2,
+                )?;
             }
         }
         if !guard.is_empty() || self.root_dir.join("catalog.json").exists() {
@@ -14045,7 +14144,14 @@ impl CustomTableStore {
         }
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
-        let coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
+        let mut coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
+        if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+            for row in &mut coerced_rows {
+                for v in row.values_mut() {
+                    sanitize_non_finite_floats_to_null(v);
+                }
+            }
+        }
         let mut next_seq = state.next_seq;
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
@@ -14092,6 +14198,7 @@ impl CustomTableStore {
                 }
                 if state.schema.engine.has_final_merge_semantics() || !state.schema.order_by.is_empty() {
                     state.clean_deduped = false;
+                    state.clean_deduped_level2 = false;
                 }
                 state.wal_frames += 1;
                 state.wal_bytes = state.wal_bytes.saturating_add(written_bytes);
@@ -14125,7 +14232,14 @@ impl CustomTableStore {
         let kr = self.key_ring_clone();
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
-        let coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
+        let mut coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
+        if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+            for row in &mut coerced_rows {
+                for v in row.values_mut() {
+                    sanitize_non_finite_floats_to_null(v);
+                }
+            }
+        }
         let mut next_seq = state.next_seq;
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
@@ -14148,6 +14262,7 @@ impl CustomTableStore {
         }
         if state.schema.engine.has_final_merge_semantics() || !state.schema.order_by.is_empty() {
             state.clean_deduped = false;
+            state.clean_deduped_level2 = false;
         }
         let memtable_max = self.memtable_max_rows.load(AtomicOrdering::Relaxed).max(1);
         if state.memtable.len() >= memtable_max {
@@ -14857,6 +14972,11 @@ impl CustomTableStore {
             // MergeTree segment is strictly sorted by `schema.order_by`: preserve `clean_deduped`!
             state.clean_deduped && state.memtable.is_empty()
         };
+        let new_clean_deduped_l2 = if state.schema.engine.has_final_merge_semantics() {
+            false
+        } else {
+            state.clean_deduped_level2 && state.memtable.is_empty()
+        };
         let new_flushed_through_seq = if state.memtable.is_empty() {
             state.flushed_through_seq.max(end_seq)
         } else {
@@ -14870,6 +14990,7 @@ impl CustomTableStore {
             next_seg_id: state.next_seg_id,
             flushed_through_seq: new_flushed_through_seq,
             clean_deduped: new_clean_deduped,
+            clean_deduped_level2: new_clean_deduped_l2,
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
@@ -14884,6 +15005,7 @@ impl CustomTableStore {
         state.segments.sort_by_key(|s| s.seg_id);
         state.flushed_through_seq = new_flushed_through_seq;
         state.clean_deduped = new_clean_deduped;
+        state.clean_deduped_level2 = new_clean_deduped_l2;
         self.record_flushed_rows_in_catalog(state);
         Ok(seg_id)
     }
@@ -15216,11 +15338,13 @@ impl CustomTableStore {
                 state.segments.iter().map(|s| s.seg_id).collect();
             active_seg_ids.push(seg_id);
             let columnar_clean = state.clean_deduped && state.schema.order_by.is_empty();
+            let columnar_clean_l2 = state.clean_deduped_level2 && state.schema.order_by.is_empty();
             let mut new_manifest = state.manifest_with_raft_step(raft_step);
             new_manifest.active_seg_ids = active_seg_ids;
             new_manifest.next_seg_id = next_seg_id;
             new_manifest.flushed_through_seq = end_seq;
             new_manifest.clean_deduped = columnar_clean;
+            new_manifest.clean_deduped_level2 = columnar_clean_l2;
             if let Err(err) =
                 write_table_manifest(&table_dir, &state.schema.name, &new_manifest, write_kr.as_ref())
             {
@@ -15236,6 +15360,7 @@ impl CustomTableStore {
             state.next_seq = end_seq;
             state.flushed_through_seq = end_seq;
             state.clean_deduped = columnar_clean;
+            state.clean_deduped_level2 = columnar_clean_l2;
             self.record_flushed_rows_in_catalog(state);
             return Ok(Some(count));
         }
@@ -15435,7 +15560,7 @@ impl CustomTableStore {
 
         let is_final_merge = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         let order_by_set: HashSet<&str> =
             state.schema.order_by.iter().map(|s| s.as_str()).collect();
 
@@ -15695,7 +15820,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
 
         let total_segs = state.segments.len() as u64;
         let mut pruned_segs = 0u64;
@@ -16264,7 +16389,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
 
         let order_col_idx = find_schema_col_index(&state.schema, order_col);
         let order_is_temporal = order_col_idx
@@ -16533,7 +16658,7 @@ impl CustomTableStore {
         // - Case 1: `order_col == schema.order_by[0]` (case-insensitive)
         // - Case 2: `order_col == schema.order_by[1]` AND `preds` pins `schema.order_by[0]`
         //   with an exact `EqStr` / non-NaN `EqNum` (e.g., `ServiceName = 'cart'` in Q73/Q68/Q72).
-        let sorted_tail_pin_col_idx: Option<Option<usize>> = if state.clean_deduped
+        let sorted_tail_pin_col_idx: Option<Option<usize>> = if state.clean_deduped_for_current_level()
             && !state.schema.order_by.is_empty()
         {
             if state.schema.order_by[0].eq_ignore_ascii_case(&ord_def.name) {
@@ -18086,7 +18211,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
 
         let mut ord_col_indices: Vec<Option<usize>> = Vec::with_capacity(order_by.len());
         let mut ord_is_temporal: Vec<bool> = Vec::with_capacity(order_by.len());
@@ -18339,7 +18464,7 @@ impl CustomTableStore {
         type SavedOrdColBlocks = Vec<(u32, Arc<Vec<u8>>)>;
         let mut saved_ord_blocks: HashMap<usize, SavedOrdColBlocks> = HashMap::new();
         let total_cand_segs = candidate_segs.len();
-        let ord0_is_primary_sorted = state.clean_deduped
+        let ord0_is_primary_sorted = state.clean_deduped_for_current_level()
             && !state.schema.order_by.is_empty()
             && state.schema.order_by[0].eq_ignore_ascii_case(&ord0_def.name);
 
@@ -19414,7 +19539,7 @@ impl CustomTableStore {
         check_state_healthy(state)?;
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -19573,7 +19698,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -21393,7 +21518,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -22582,7 +22707,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -22673,7 +22798,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -22794,7 +22919,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -22985,7 +23110,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -23292,7 +23417,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -23944,7 +24069,7 @@ impl CustomTableStore {
         if !state.memtable.is_empty() {
             return Ok(None);
         }
-        if state.schema.engine.has_final_merge_semantics() && !state.clean_deduped {
+        if state.schema.engine.has_final_merge_semantics() && !state.clean_deduped_for_current_level() {
             return Ok(None);
         }
         let Some(col_idx) = find_schema_col_index(&state.schema, col_name) else {
@@ -24031,7 +24156,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -24500,7 +24625,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(false);
         }
@@ -27177,7 +27302,7 @@ impl CustomTableStore {
                         next_seg_id = next_seg_id.saturating_add(1);
                         let new_path = ctseg_path_in(&table_dir, new_id);
                         let meta = match crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
-                            self.node_local_legacy_relational_coercion(),
+                            self.node_local_legacy_relational_coercion_for_table(state),
                             || {
                                 write_ctseg_file_with_profile(
                                     &new_path,
@@ -27217,6 +27342,7 @@ impl CustomTableStore {
                 new_manifest.next_seg_id = next_seg_id;
                 new_manifest.flushed_through_seq = next_seq;
                 new_manifest.clean_deduped = upd_clean;
+                new_manifest.clean_deduped_level2 = upd_clean;
                 if let Err(err) =
                     write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
                 {
@@ -27234,6 +27360,7 @@ impl CustomTableStore {
                 state.next_seq = next_seq;
                 state.flushed_through_seq = next_seq;
                 state.clean_deduped = upd_clean;
+                state.clean_deduped_level2 = upd_clean;
                 self.block_cache.invalidate_table(table);
                 state.retired_files.extend(old_paths_to_remove);
                 updated_count
@@ -27365,11 +27492,13 @@ impl CustomTableStore {
         };
 
         let keep_clean = state.clean_deduped || surviving.is_empty();
-        self.replace_all_data_locked_with_raft_step(
+        let keep_clean_l2 = state.clean_deduped_level2 || surviving.is_empty();
+        self.replace_all_data_locked_with_raft_step_and_l2(
             table,
             state,
             &surviving,
             keep_clean,
+            keep_clean_l2,
             raft_step,
         )?;
         if surviving.is_empty() {
@@ -27591,6 +27720,7 @@ impl CustomTableStore {
                 schema, Vec::new(), Vec::new(), 1, state.next_seq,
                 state.flushed_through_seq, state.clean_deduped, 0, WAL_HEADER_LEN as u64,
             );
+            st.clean_deduped_level2 = state.clean_deduped_level2;
             st.applied_raft_indices = state.applied_raft_indices.clone();
             st.applied_raft_steps = state.applied_raft_steps.clone();
             let rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
@@ -27602,6 +27732,7 @@ impl CustomTableStore {
                     &mut st,
                     &rows,
                     state.clean_deduped,
+                    state.clean_deduped_level2,
                     None,
                 )
                 .and_then(|()| sync_dir_entries(&self.root_dir))
@@ -27825,6 +27956,7 @@ impl CustomTableStore {
         state.segments.clear();
         state.flushed_through_seq = state.next_seq;
         state.clean_deduped = true;
+        state.clean_deduped_level2 = true;
         state.wal_frames = 0;
         state.wal_bytes = WAL_HEADER_LEN as u64;
 
@@ -27887,11 +28019,35 @@ impl CustomTableStore {
         }
     }
 
-    /// Returns `true` when a node-local maintenance rewrite (`compact_snapshot`,
-    /// `upgrade_to_tde_key_ring`) must coerce evolved columns under level-1 legacy rules so a
-    /// replica on a level-1 Multi-Raft shard (live or offline) never persists level-2 coercion
-    /// ahead of its peers or earlier releases.
-    fn node_local_legacy_relational_coercion(&self) -> bool {
+    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+        if let Ok(levels) = self.shard_apply_levels.read()
+            && let Some(&lvl) = levels.get(&shard_id)
+        {
+            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+        }
+        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+            return false;
+        }
+        if let Some(state_path) = multi_raft_dir.map(|p| {
+            p.join(format!("shard_{shard_id}"))
+                .join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE)
+        }) && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
+        {
+            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+        }
+        true
+    }
+
+    /// Returns `true` when a node-local maintenance rewrite (`flush_state_locked`,
+    /// `compact_table_inner`, `replace_all_data_in_dir_locked`, `upgrade_to_tde_key_ring`) on
+    /// `state` must use level-1 legacy coercion and encodings.
+    ///
+    /// When `state` records owning Multi-Raft shard(s) in `applied_raft_indices` /
+    /// `applied_raft_steps`, checks ONLY those shard(s) so a level-1 sibling shard hosted on the
+    /// same store never downgrades a level-2 shard's flush, compaction, or TDE rewrite.
+    fn node_local_legacy_relational_coercion_for_table(&self, state: &TableState) -> bool {
         if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
             return true;
         }
@@ -27900,6 +28056,24 @@ impl CustomTableStore {
         {
             return false;
         }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| self.shard_apply_level_is_legacy(sid));
+        }
+        if state
+            .memtable
+            .iter()
+            .any(|r| r.data.values().any(json_value_has_non_finite_float))
+        {
+            return false;
+        }
+        self.node_local_legacy_relational_coercion_store_wide()
+    }
+
+    fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && !levels.is_empty()
         {
@@ -28126,6 +28300,8 @@ impl CustomTableStore {
                         && state.schema.dropped_col_ids.is_empty())
                 {
                     state.clean_deduped = true;
+                    state.clean_deduped_level2 = state.segments.is_empty()
+                        || !self.node_local_legacy_relational_coercion_for_table(state);
                     return Ok(CustomTableCompactionReport {
                         ttl_skipped,
                         ..CustomTableCompactionReport::unchanged(table_name, rows_before)
@@ -28142,6 +28318,8 @@ impl CustomTableStore {
                     && state.schema.dropped_col_ids.is_empty()
                 {
                     state.clean_deduped = true;
+                    state.clean_deduped_level2 = state.segments.is_empty()
+                        || !self.node_local_legacy_relational_coercion_for_table(state);
                     return Ok(CustomTableCompactionReport {
                         ttl_skipped,
                         ..CustomTableCompactionReport::unchanged(table_name, rows_before)
@@ -28153,7 +28331,7 @@ impl CustomTableStore {
         let kr = self.key_ring_clone();
         validate_table_read_access(state, None, kr.as_ref())?;
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
-        let legacy_coercion = self.node_local_legacy_relational_coercion();
+        let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
         let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
             || read_all_rows_evolved_locked(state, true, kr.as_ref()),
@@ -28216,11 +28394,14 @@ impl CustomTableStore {
 
         // Kept delete rows must still be resolved by `FINAL` reads, so the output is marked
         // deduplicated only when it holds none (`clean_deduped` lets readers skip resolution).
-        self.replace_all_data_locked_with_raft_step(
+        let mark_clean = delete_rows_kept == 0;
+        let mark_clean_l2 = mark_clean && !legacy_coercion;
+        self.replace_all_data_locked_with_raft_step_and_l2(
             table,
             state,
             &compacted,
-            delete_rows_kept == 0,
+            mark_clean,
+            mark_clean_l2,
             raft_step,
         )?;
         if compacted.is_empty() {
@@ -28696,6 +28877,8 @@ impl CustomTableStore {
                         && !needs_seg_id_or_idx
                     {
                         state.clean_deduped = true;
+                        state.clean_deduped_level2 =
+                            !self.node_local_legacy_relational_coercion_for_table(state);
                         return Ok(true);
                     }
                 } else {
@@ -29424,7 +29607,7 @@ impl CustomTableStore {
             Ok(Some((entry, comp, col_pgm)))
         };
 
-        let legacy_coercion = self.node_local_legacy_relational_coercion();
+        let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
         let merged_cols: Option<Vec<MergedColOut>> =
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
@@ -29499,11 +29682,13 @@ impl CustomTableStore {
             kr_ref,
         )?;
 
+        let clean_l2 = all_order_keys_sorted && !legacy_coercion;
         let new_manifest = TableManifest {
             active_seg_ids: vec![seg_id],
             next_seg_id,
             flushed_through_seq: next_write_seq,
             clean_deduped: all_order_keys_sorted,
+            clean_deduped_level2: clean_l2,
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
@@ -29520,6 +29705,7 @@ impl CustomTableStore {
         state.next_seq = next_write_seq;
         state.flushed_through_seq = next_write_seq;
         state.clean_deduped = all_order_keys_sorted;
+        state.clean_deduped_level2 = clean_l2;
         if state.defer_wal_reset {
             state.wal_reset_pending = true;
         } else {
@@ -30844,6 +31030,7 @@ impl CustomTableStore {
                 next_seg_id,
                 flushed_through_seq: next_seq,
                 clean_deduped: clean_snap,
+                clean_deduped_level2: clean_snap,
                 applied_raft_indices: state.applied_raft_indices.clone(),
                 applied_raft_steps: state.applied_raft_steps.clone(),
                 applied_op_ids: state.applied_op_ids_vec(),
@@ -30859,6 +31046,7 @@ impl CustomTableStore {
             state.next_seq = next_seq;
             state.flushed_through_seq = next_seq;
             state.clean_deduped = clean_snap;
+            state.clean_deduped_level2 = clean_snap;
             self.block_cache.clear();
         }
         Ok(())
@@ -30919,7 +31107,7 @@ impl CustomTableStore {
         let mut new_metas = Vec::new();
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
-        let legacy_coercion = self.node_local_legacy_relational_coercion();
+        let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
         crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
@@ -31047,6 +31235,7 @@ impl CustomTableStore {
             next_seg_id,
             flushed_through_seq: state.next_seq,
             clean_deduped: flush_clean,
+            clean_deduped_level2: flush_clean,
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
@@ -31064,6 +31253,7 @@ impl CustomTableStore {
         state.next_seg_id = next_seg_id;
         state.flushed_through_seq = state.next_seq;
         state.clean_deduped = flush_clean;
+        state.clean_deduped_level2 = flush_clean;
         state.memtable.clear();
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
@@ -31151,14 +31341,22 @@ impl CustomTableStore {
     /// Atomically replace all segments + memtable of `table` with `rows` in a
     /// single new `.ctseg` (or 0 segments if `rows` is empty), update manifest,
     /// remove old `.ctseg` files, and reset `.wal`.
-    fn replace_all_data_locked(
+    fn replace_all_data_locked_with_l2(
         &self,
         table: &str,
         state: &mut TableState,
         rows: &[StoredRow],
         mark_clean_deduped: bool,
+        mark_clean_deduped_level2: bool,
     ) -> Result<()> {
-        self.replace_all_data_locked_with_raft_step(table, state, rows, mark_clean_deduped, None)
+        self.replace_all_data_locked_with_raft_step_and_l2(
+            table,
+            state,
+            rows,
+            mark_clean_deduped,
+            mark_clean_deduped_level2,
+            None,
+        )
     }
 
     fn replace_all_data_locked_with_raft_step(
@@ -31169,6 +31367,25 @@ impl CustomTableStore {
         mark_clean_deduped: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
+        self.replace_all_data_locked_with_raft_step_and_l2(
+            table,
+            state,
+            rows,
+            mark_clean_deduped,
+            false,
+            raft_step,
+        )
+    }
+
+    fn replace_all_data_locked_with_raft_step_and_l2(
+        &self,
+        table: &str,
+        state: &mut TableState,
+        rows: &[StoredRow],
+        mark_clean_deduped: bool,
+        mark_clean_deduped_level2: bool,
+        raft_step: Option<(u32, u64, u32)>,
+    ) -> Result<()> {
         let table_dir = self.table_dir(table);
         self.replace_all_data_in_dir_locked(
             table,
@@ -31177,6 +31394,7 @@ impl CustomTableStore {
             state,
             rows,
             mark_clean_deduped,
+            mark_clean_deduped_level2,
             raft_step,
         )
     }
@@ -31194,6 +31412,7 @@ impl CustomTableStore {
         state: &mut TableState,
         rows: &[StoredRow],
         mark_clean_deduped: bool,
+        mark_clean_deduped_level2: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
         let kr = self.key_ring_clone();
@@ -31208,7 +31427,17 @@ impl CustomTableStore {
         let mut next_seg_id = state.next_seg_id;
         let mut written_paths: Vec<PathBuf> = Vec::new();
         if !rows.is_empty() {
-            let legacy_coercion = self.node_local_legacy_relational_coercion();
+            let legacy_coercion = if state.applied_raft_indices.is_empty()
+                && state.applied_raft_steps.is_empty()
+                && rows
+                    .iter()
+                    .any(|r| r.data.values().any(json_value_has_non_finite_float))
+                && !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            {
+                false
+            } else {
+                self.node_local_legacy_relational_coercion_for_table(state)
+            };
             let chunk_raw_budget = if mark_clean_deduped {
                 COMPACT_CTSEG_MAX_RAW_BYTES
             } else {
@@ -31306,11 +31535,16 @@ impl CustomTableStore {
             (!state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty())
                 || mark_clean_deduped
                 || new_segments.is_empty();
+        let effective_clean_l2 =
+            (!state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty())
+                || (effective_clean && mark_clean_deduped_level2)
+                || new_segments.is_empty();
         let mut new_manifest = state.manifest_with_raft_step(raft_step);
         new_manifest.active_seg_ids = new_segments.iter().map(|s| s.seg_id).collect();
         new_manifest.next_seg_id = next_seg_id;
         new_manifest.flushed_through_seq = state.next_seq;
         new_manifest.clean_deduped = effective_clean;
+        new_manifest.clean_deduped_level2 = effective_clean_l2;
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
         {
@@ -31331,6 +31565,7 @@ impl CustomTableStore {
         state.shredded_memtable_col_ids.clear();
         state.flushed_through_seq = state.next_seq;
         state.clean_deduped = effective_clean;
+        state.clean_deduped_level2 = effective_clean_l2;
 
         state.retired_files.extend(old_paths);
         if reset_wal_and_snap {
@@ -33116,6 +33351,7 @@ fn load_table_segments(
     u64,
     u64,
     bool,
+    bool,
     Vec<String>,
     BTreeMap<u32, u64>,
     BTreeMap<u32, (u64, u32)>,
@@ -33127,6 +33363,7 @@ fn load_table_segments(
             Vec::new(),
             1,
             1,
+            true,
             true,
             Vec::new(),
             BTreeMap::new(),
@@ -33160,6 +33397,7 @@ fn load_table_segments(
     let mut max_seg_id = 0u64;
     let mut flushed_seq = 1u64;
     let mut clean_deduped = false;
+    let mut clean_deduped_level2 = false;
     let mut applied_raft_indices = BTreeMap::new();
     let mut applied_raft_steps = BTreeMap::new();
     let mut applied_op_ids = Vec::new();
@@ -33168,6 +33406,7 @@ fn load_table_segments(
         flushed_seq = m.flushed_through_seq;
         max_seg_id = m.next_seg_id.saturating_sub(1);
         clean_deduped = m.clean_deduped;
+        clean_deduped_level2 = m.clean_deduped_level2;
         applied_raft_indices = m.applied_raft_indices;
         applied_raft_steps = m.applied_raft_steps;
         applied_op_ids = m.applied_op_ids;
@@ -33254,6 +33493,7 @@ fn load_table_segments(
         max_seg_id.saturating_add(1).max(1),
         flushed_seq,
         clean_deduped,
+        clean_deduped_level2,
         corrupt_segments,
         applied_raft_indices,
         applied_raft_steps,
@@ -33871,6 +34111,7 @@ mod local_segment_open_tests {
             next_seg_id: ids.iter().copied().max().unwrap_or(0) + 1,
             flushed_through_seq: 1,
             clean_deduped: false,
+            clean_deduped_level2: false,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: Vec::new(),
@@ -101085,7 +101326,7 @@ impl PinnedCustomTable {
 
         let is_final_merge = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         let mut combined = read_all_rows_evolved_locked(state, is_final_merge, kr)?;
         if is_final_merge {
             combined = resolve_engine_final(&combined, &state.schema, &state.col_types).0;
@@ -119893,5 +120134,486 @@ mod scan_perf_tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_clean_deduped_from_level1_compaction_matches_uncompacted_final_parity() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_lvl2_clean_deduped_parity_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_rows(1024);
+
+        let make_rmt = |name: &str| {
+            CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("x", CustomColType::Float64),
+                    CustomColDef::new("ver", CustomColType::Int64),
+                    CustomColDef::new("tag", CustomColType::String),
+                ],
+                CustomTableEngine::ReplacingMergeTree {
+                    version_col: Some("ver".into()),
+                    is_deleted_col: None,
+                },
+                vec!["x".into()],
+            )
+        };
+        let make_sum = |name: &str| {
+            CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("x", CustomColType::Float64),
+                    CustomColDef::new("v", CustomColType::Int64),
+                ],
+                CustomTableEngine::SummingMergeTree {
+                    cols: vec!["v".into()],
+                },
+                vec!["x".into()],
+            )
+        };
+
+        for tbl in ["rmt_compacted_l1", "rmt_uncompacted_l1"] {
+            store.create_table(make_rmt(tbl), false).unwrap();
+        }
+        for tbl in ["sum_compacted_l1", "sum_uncompacted_l1"] {
+            store.create_table(make_sum(tbl), false).unwrap();
+        }
+
+        let rmt_row = |x: &str, ver: i64, tag: &str| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), JsonValue::String(x.into()));
+            r.insert("ver".into(), JsonValue::Int(ver));
+            r.insert("tag".into(), JsonValue::String(tag.into()));
+            r
+        };
+        let sum_row = |x: &str, v: i64| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), JsonValue::String(x.into()));
+            r.insert("v".into(), JsonValue::Int(v));
+            r
+        };
+
+        // At apply level 1, insert distinct raw spellings for NaN / +Inf / -Inf, plus verify
+        // level-1 memtable normalizes raw Float(NaN) to Null (matching WAL replay).
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION - 1);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 601, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            for tbl in ["rmt_compacted_l1", "rmt_uncompacted_l1"] {
+                store
+                    .insert_rows(
+                        tbl,
+                        vec![
+                            rmt_row("NaN", 1, "nan_v1"),
+                            rmt_row("nan", 2, "nan_v2"),
+                            rmt_row(" NaN ", 3, "nan_v3"),
+                            rmt_row(" Infinity ", 1, "pinf_v1"),
+                            rmt_row("+inf", 2, "pinf_v2"),
+                            rmt_row("-Infinity", 1, "ninf_v1"),
+                            rmt_row("-inf", 2, "ninf_v2"),
+                        ],
+                    )
+                    .unwrap();
+                store.flush_table(tbl).unwrap();
+            }
+            for tbl in ["sum_compacted_l1", "sum_uncompacted_l1"] {
+                store
+                    .insert_rows(
+                        tbl,
+                        vec![
+                            sum_row("NaN", 10),
+                            sum_row("nan", 5),
+                            sum_row(" Infinity ", 20),
+                            sum_row("+inf", 7),
+                        ],
+                    )
+                    .unwrap();
+                store.flush_table(tbl).unwrap();
+            }
+        });
+
+        // Node-local compaction while shard 0 is still at level 1: keeps legacy raw-string keys
+        // apart, sets `clean_deduped = true`, and MUST NOT set `clean_deduped_level2`.
+        store.compact_table("rmt_compacted_l1").unwrap();
+        store.compact_table("sum_compacted_l1").unwrap();
+        {
+            let g = store.tables.get("rmt_compacted_l1").unwrap();
+            assert!(g.clean_deduped);
+            assert!(!g.clean_deduped_level2);
+        }
+        let manifest_text = fs::read_to_string(
+            dir.join("custom_tables")
+                .join("rmt_compacted_l1")
+                .join("manifest.json"),
+        )
+        .unwrap();
+        assert!(
+            !manifest_text.contains("clean_deduped_l2"),
+            "level-1 compaction must not write clean_deduped_l2: {manifest_text}"
+        );
+
+        // Under level 1, both compacted and uncompacted replicas keep all 7 distinct raw strings.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 602, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            assert_eq!(store.scan_rows("rmt_compacted_l1", true).unwrap().len(), 7);
+            assert_eq!(store.scan_rows("rmt_uncompacted_l1", true).unwrap().len(), 7);
+        });
+
+        // Reopen from disk to prove `clean_deduped = true, clean_deduped_level2 = false` survives
+        // restart before level-2 adoption.
+        drop(store);
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION);
+
+        let classify = |v: Option<&JsonValue>| -> &'static str {
+            match v {
+                Some(JsonValue::Float(f)) if f.is_nan() => "nan",
+                Some(JsonValue::Float(f)) if *f == f64::INFINITY => "+inf",
+                Some(JsonValue::Float(f)) if *f == f64::NEG_INFINITY => "-inf",
+                other => panic!("unexpected key value at level 2: {other:?}"),
+            }
+        };
+
+        let assert_rmt_parity = |store: &CustomTableStore, phase: &str| {
+            let exp: BTreeMap<&str, &str> = [
+                ("nan", "nan_v3"),
+                ("+inf", "pinf_v2"),
+                ("-inf", "ninf_v2"),
+            ]
+            .into_iter()
+            .collect();
+            for tbl in ["rmt_compacted_l1", "rmt_uncompacted_l1"] {
+                let rows_scan = store.scan_rows(tbl, true).unwrap();
+                let actual_scan: BTreeMap<&str, &str> = rows_scan
+                    .iter()
+                    .map(|r| {
+                        (
+                            classify(r.get("x")),
+                            r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual_scan, exp, "{tbl} scan_rows ({phase})");
+
+                let rows_filt = store.read_rows_filtered(tbl, &[], None, None).unwrap();
+                let actual_filt: BTreeMap<&str, &str> = rows_filt
+                    .iter()
+                    .map(|r| {
+                        (
+                            classify(r.get("x")),
+                            r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual_filt, exp, "{tbl} read_rows_filtered ({phase})");
+
+                let pinned = store.pin_table(tbl).unwrap();
+                let rows_pin = pinned.scan_rows(true).unwrap();
+                let actual_pin: BTreeMap<&str, &str> = rows_pin
+                    .iter()
+                    .map(|r| {
+                        (
+                            classify(r.get("x")),
+                            r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual_pin, exp, "{tbl} pinned ({phase})");
+            }
+        };
+
+        let assert_sum_parity = |store: &CustomTableStore, phase: &str| {
+            let exp: BTreeMap<&str, i64> = [("nan", 15), ("+inf", 27)].into_iter().collect();
+            for tbl in ["sum_compacted_l1", "sum_uncompacted_l1"] {
+                let rows = store.scan_rows(tbl, true).unwrap();
+                let actual: BTreeMap<&str, i64> = rows
+                    .iter()
+                    .map(|r| {
+                        (
+                            classify(r.get("x")),
+                            r.get("v").and_then(JsonValue::as_i64).unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual, exp, "{tbl} ({phase})");
+            }
+        };
+
+        // At level 2, the level-1-compacted replica MUST match the uncompacted replica across
+        // scan_rows, read_rows_filtered, and PinnedCustomTable (both RMT and SummingMergeTree).
+        assert_rmt_parity(&store, "after level-2 adoption before level-2 compact");
+        assert_sum_parity(&store, "after level-2 adoption before level-2 compact");
+
+        // After a level-2 compaction, `clean_deduped_level2` becomes `true`, persists across
+        // reopen, and results remain identical.
+        store.compact_table("rmt_compacted_l1").unwrap();
+        store.compact_table("sum_compacted_l1").unwrap();
+        {
+            let g = store.tables.get("rmt_compacted_l1").unwrap();
+            assert!(g.clean_deduped);
+            assert!(g.clean_deduped_level2);
+        }
+        drop(store);
+        let reopened = CustomTableStore::open(&dir).unwrap();
+        reopened.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION);
+        {
+            let g = reopened.tables.get("rmt_compacted_l1").unwrap();
+            assert!(g.clean_deduped);
+            assert!(g.clean_deduped_level2);
+        }
+        assert_rmt_parity(&reopened, "after level-2 compact + reopen");
+        assert_sum_parity(&reopened, "after level-2 compact + reopen");
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_shard_node_local_compaction_and_flush_isolated_from_level1_sibling_shard() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_STATE_FILE, ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION,
+            encode_apply_level_state,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "tdb_lvl2_multi_shard_iso_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let mr_dir = root.join("multi_raft");
+        fs::create_dir_all(mr_dir.join("shard_0")).unwrap();
+        fs::create_dir_all(mr_dir.join("shard_1")).unwrap();
+        fs::write(
+            mr_dir.join("shard_0").join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_RELATIONAL_TYPE_COERCION),
+        )
+        .unwrap();
+        fs::write(
+            mr_dir.join("shard_1").join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_RELATIONAL_TYPE_COERCION - 1),
+        )
+        .unwrap();
+
+        let store = CustomTableStore::open(&root).unwrap();
+        store.set_memtable_max_rows(1024);
+        // Host BOTH shard 0 (level 2) and shard 1 (still level 1) on the same store!
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION);
+        store.set_shard_apply_level(1, LEVEL_RELATIONAL_TYPE_COERCION - 1);
+
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "shard0_rmt",
+                    vec![
+                        CustomColDef::new(
+                            "x",
+                            CustomColType::Nullable(Box::new(CustomColType::Float64)),
+                        ),
+                        CustomColDef::new("ver", CustomColType::Int64),
+                        CustomColDef::new("tag", CustomColType::String),
+                        CustomColDef::new(
+                            "arr",
+                            CustomColType::Array(Box::new(CustomColType::Float64)),
+                        ),
+                    ],
+                    CustomTableEngine::ReplacingMergeTree {
+                        version_col: Some("ver".into()),
+                        is_deleted_col: None,
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "shard1_rmt",
+                    vec![
+                        CustomColDef::new("x", CustomColType::Float64),
+                        CustomColDef::new("ver", CustomColType::Int64),
+                        CustomColDef::new("tag", CustomColType::String),
+                        CustomColDef::new(
+                            "arr",
+                            CustomColType::Array(Box::new(CustomColType::Float64)),
+                        ),
+                    ],
+                    CustomTableEngine::ReplacingMergeTree {
+                        version_col: Some("ver".into()),
+                        is_deleted_col: None,
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+
+        let row0 = |x: JsonValue, ver: i64, tag: &str| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), x);
+            r.insert("ver".into(), JsonValue::Int(ver));
+            r.insert("tag".into(), JsonValue::String(tag.into()));
+            r.insert(
+                "arr".into(),
+                JsonValue::Array(vec![
+                    JsonValue::Float(f64::NAN),
+                    JsonValue::Float(f64::NEG_INFINITY),
+                ]),
+            );
+            r
+        };
+        let row1 = |x: &str, ver: i64, tag: &str| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), JsonValue::String(x.into()));
+            r.insert("ver".into(), JsonValue::Int(ver));
+            r.insert("tag".into(), JsonValue::String(tag.into()));
+            r.insert(
+                "arr".into(),
+                JsonValue::Array(vec![JsonValue::String("NaN".into())]),
+            );
+            r
+        };
+
+        // Write `shard0_rmt` under shard 0's level-2 Raft apply.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 701, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            store
+                .insert_rows(
+                    "shard0_rmt",
+                    vec![
+                        row0(JsonValue::Float(f64::NAN), 1, "nan_v1"),
+                        row0(JsonValue::Float(f64::INFINITY), 1, "pinf_v1"),
+                        row0(JsonValue::Float(f64::NEG_INFINITY), 1, "ninf_v1"),
+                        row0(JsonValue::Null, 1, "null_v1"),
+                        row0(JsonValue::Float(-f64::NAN), 2, "nan_v2"),
+                    ],
+                )
+                .unwrap();
+        });
+
+        // Write `shard1_rmt` under shard 1's level-1 Raft apply.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(1, 701, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            store
+                .insert_rows(
+                    "shard1_rmt",
+                    vec![row1("NaN", 1, "s1_v1"), row1("nan", 2, "s1_v2")],
+                )
+                .unwrap();
+        });
+
+        // Node-local flush AND node-local compaction outside any Raft apply!
+        store.flush_table("shard0_rmt").unwrap();
+        store.flush_table("shard1_rmt").unwrap();
+        store.compact_table("shard0_rmt").unwrap();
+        store.compact_table("shard1_rmt").unwrap();
+
+        let classify = |v: Option<&JsonValue>| -> &'static str {
+            match v {
+                None | Some(JsonValue::Null) => "null",
+                Some(JsonValue::Float(f)) if f.is_nan() => "nan",
+                Some(JsonValue::Float(f)) if *f == f64::INFINITY => "+inf",
+                Some(JsonValue::Float(f)) if *f == f64::NEG_INFINITY => "-inf",
+                other => panic!("unexpected key value: {other:?}"),
+            }
+        };
+
+        let assert_shard0 = |st: &CustomTableStore, phase: &str| {
+            let rows = st.scan_rows("shard0_rmt", true).unwrap();
+            let actual: BTreeMap<&str, &str> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        classify(r.get("x")),
+                        r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                    )
+                })
+                .collect();
+            let exp: BTreeMap<&str, &str> = [
+                ("nan", "nan_v2"),
+                ("+inf", "pinf_v1"),
+                ("-inf", "ninf_v1"),
+                ("null", "null_v1"),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(actual, exp, "shard0_rmt ({phase}) rows={rows:?}");
+            for row in &rows {
+                match row.get("arr") {
+                    Some(JsonValue::Array(a)) => {
+                        assert!(
+                            matches!(a[0], JsonValue::Float(f) if f.is_nan()),
+                            "shard0_rmt ({phase}) arr[0]={:?}",
+                            a[0]
+                        );
+                        assert!(
+                            matches!(a[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_negative()),
+                            "shard0_rmt ({phase}) arr[1]={:?}",
+                            a[1]
+                        );
+                    }
+                    other => panic!("shard0_rmt ({phase}) arr={other:?}"),
+                }
+            }
+        };
+
+        // Shard 0 must keep all 4 keys distinct AND preserve tag-16 container floats!
+        assert_shard0(&store, "live node-local flush+compact");
+        {
+            let g = store.tables.get("shard0_rmt").unwrap();
+            assert!(g.clean_deduped && g.clean_deduped_level2);
+            let g1 = store.tables.get("shard1_rmt").unwrap();
+            assert!(g1.clean_deduped && !g1.clean_deduped_level2);
+            let kr = store.key_ring_clone();
+            for seg in &g1.segments {
+                let bytes = fs::read(&seg.path).unwrap();
+                for ent in seg.cols_by_id.values() {
+                    let raw = decompress_ctseg_slice_verified(
+                        seg,
+                        ent,
+                        &bytes,
+                        &g1.schema,
+                        kr.as_ref(),
+                    )
+                    .unwrap();
+                    assert_ne!(
+                        raw[0], COL_ENC_JSON_LINES_NF,
+                        "level-1 shard1_rmt must never emit tag 16"
+                    );
+                }
+            }
+        }
+        // Shard 1 must preserve legacy level-1 grouping ("NaN" and "nan" stay separate at level 1).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(1, 702, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            let rows1 = store.scan_rows("shard1_rmt", true).unwrap();
+            assert_eq!(rows1.len(), 2, "shard1_rmt must keep level-1 raw spellings");
+        });
+
+        // Reopen offline (empty in-memory `shard_apply_levels`, reading on-disk
+        // `multi_raft/shard_<id>/apply_level.state`), run another compaction + TDE upgrade,
+        // and verify shard 0 stays completely isolated from level-1 shard 1!
+        drop(store);
+        let offline = CustomTableStore::open(&root).unwrap();
+        offline.compact_table("shard0_rmt").unwrap();
+        offline.compact_table("shard1_rmt").unwrap();
+        assert_shard0(&offline, "offline compact");
+        let kr = KeyRing::new(
+            1,
+            crate::crypto::aead::derive_key_from_secret("multi-shard-tde-iso"),
+        );
+        offline.upgrade_to_tde_key_ring(|| Ok(kr.clone())).unwrap();
+        assert_shard0(&offline, "after TDE upgrade");
+        {
+            let g0 = offline.tables.get("shard0_rmt").unwrap();
+            assert!(g0.clean_deduped && g0.clean_deduped_level2);
+            let g1 = offline.tables.get("shard1_rmt").unwrap();
+            assert!(g1.clean_deduped && !g1.clean_deduped_level2);
+        }
+
+        drop(offline);
+        let _ = fs::remove_dir_all(&root);
     }
 }
