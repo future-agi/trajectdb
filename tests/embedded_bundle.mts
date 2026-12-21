@@ -261,4 +261,82 @@ os._exit(0)
     db.close();
     check(open(), "native", "node");
   });
+
+  test("symlink aliases share one lock and save preserves the symlink", (t) => {
+    const { dir, open } = fixture(t);
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const realFile = path.join(runsDir, "agent.tdb");
+    const linkFile = path.join(dir, "current.tdb");
+    fs.symlinkSync(realFile, linkFile);
+
+    const realHandle = open(realFile);
+    assert.throws(
+      () => open(linkFile),
+      (err: unknown) => {
+        const msg = String(err);
+        assert.match(msg, /already locked/);
+        assert.ok(msg.includes(linkFile), `expected given path '${linkFile}' in: ${msg}`);
+        assert.ok(!msg.includes("\\\\?\\"), `unexpected verbatim prefix in: ${msg}`);
+        return true;
+      },
+    );
+    assert.throws(
+      () => openShipped(linkFile, { binaryPath }),
+      (err: unknown) => {
+        const msg = String(err);
+        assert.match(msg, /already locked/);
+        assert.ok(msg.includes(linkFile), `expected given path '${linkFile}' in: ${msg}`);
+        assert.ok(!msg.includes("\\\\?\\"), `unexpected verbatim prefix in: ${msg}`);
+        return true;
+      },
+    );
+    add(realHandle, "via_real");
+    realHandle.close();
+
+    const linkHandle = open(linkFile);
+    assert.throws(
+      () => open(realFile),
+      (err: unknown) => {
+        const msg = String(err);
+        assert.match(msg, /already locked/);
+        assert.ok(msg.includes(realFile), `expected given path '${realFile}' in: ${msg}`);
+        assert.ok(!msg.includes("\\\\?\\"), `unexpected verbatim prefix in: ${msg}`);
+        return true;
+      },
+    );
+    add(linkHandle, "via_symlink");
+    linkHandle.save();
+    linkHandle.close();
+
+    assert.ok(fs.lstatSync(linkFile).isSymbolicLink(), "save/close must preserve symlink");
+    check(open(realFile), "via_real", "via_symlink");
+  });
 }
+
+test("embedded ingest handles resourceSpans in JSONL and query handles leading comments and large SQL", (t) => {
+  const { open } = fixture(t);
+  const db = open(":memory:");
+  db.ingestSpans([
+    {
+      trace_id: newTraceId(),
+      name: "jsonl_with_otlp_word",
+      kind: "TOOL",
+      output_text: 'payload mentioning {"resourceSpans":[]}',
+    },
+    {
+      trace_id: newTraceId(),
+      name: "second_span",
+      kind: "TOOL",
+      output_text: "plain",
+    },
+  ]);
+
+  const commented = db.query("-- leading comment\n-- second comment\nSELECT count() AS n FROM spans");
+  assert.deepEqual(commented.rows, [[2]]);
+
+  const largeSql = `-- ${"x".repeat(185 * 1024)}\nSELECT count() AS n FROM spans`;
+  const largeRes = db.query(largeSql);
+  assert.deepEqual(largeRes.rows, [[2]]);
+  db.close();
+});

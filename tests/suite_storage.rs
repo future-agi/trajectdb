@@ -16,6 +16,8 @@ mod custom_table_delete_rows_and_cleanup;
 mod custom_table_recovery_fail_closed;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
 mod e2e_backup_tape_and_query_regressions;
+#[path = "e2e_embedded_memory_symlink_and_cli_jsonl.rs"]
+mod e2e_embedded_memory_symlink_and_cli_jsonl;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
 #[path = "e2e_optimize_spans_under_lww_updates.rs"]
@@ -208,5 +210,7 @@ mod tra326;
 mod tra359_media_slice_cap_and_lock;
 #[path = "tra53_replay.rs"]
 mod tra53_replay;
+#[path = "e2e_object_store_primary_manifest_refresh.rs"]
+mod e2e_object_store_primary_manifest_refresh;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;

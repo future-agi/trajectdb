@@ -1028,6 +1028,61 @@ export class TrajectClient {
 }
 export const TrajectDbClient = TrajectClient;
 export const TrajectDB = TrajectClient;
+function canonicalizeBundleTarget(targetPath) {
+    const MAX_SYMLINK_DEPTH = 40;
+    let cur = path.resolve(targetPath);
+    for (let depth = 0; depth < MAX_SYMLINK_DEPTH; depth++) {
+        try {
+            return fs.realpathSync(cur);
+        }
+        catch (err) {
+            if (err.code !== "ENOENT") {
+                throw err;
+            }
+        }
+        const tail = [];
+        let probe = cur;
+        let followedSymlink = false;
+        while (true) {
+            try {
+                const canon = fs.realpathSync(probe);
+                return tail.length === 0 ? canon : path.join(canon, ...tail.reverse());
+            }
+            catch (err) {
+                if (err.code !== "ENOENT") {
+                    throw err;
+                }
+            }
+            try {
+                const st = fs.lstatSync(probe);
+                if (st.isSymbolicLink()) {
+                    const linkTarget = fs.readlinkSync(probe);
+                    const resolvedLink = path.isAbsolute(linkTarget)
+                        ? linkTarget
+                        : path.resolve(path.dirname(probe), linkTarget);
+                    cur = tail.length === 0 ? resolvedLink : path.join(resolvedLink, ...tail.reverse());
+                    followedSymlink = true;
+                    break;
+                }
+            }
+            catch (err) {
+                if (err.code !== "ENOENT") {
+                    throw err;
+                }
+            }
+            const parent = path.dirname(probe);
+            if (parent === probe) {
+                return cur;
+            }
+            tail.push(path.basename(probe));
+            probe = parent;
+        }
+        if (!followedSymlink) {
+            return cur;
+        }
+    }
+    throw new Error(`too many levels of symbolic links resolving bundle path '${targetPath}'`);
+}
 /**
  * Zero-server embedded TrajectDB wrapper for Node.js/TypeScript ("SQLite for AI Agents").
  * Supports `":memory:"`, native directories, and single-file portable `.tdb` containers.
@@ -1056,7 +1111,11 @@ export class EmbeddedTrajectDb {
             this.workDir = fs.mkdtempSync(path.join(os.tmpdir(), "trajectdb-tdb-"));
             if (this.isSingleFile) {
                 try {
-                    const dir = path.dirname(this.targetPath);
+                    // Canonicalize only for lock identity / directory creation so user-facing errors and
+                    // recovery hints preserve the path the caller supplied (important on Windows where
+                    // realpath/canonicalize can expand 8.3 short names).
+                    const lockTarget = canonicalizeBundleTarget(this.targetPath);
+                    const dir = path.dirname(lockTarget);
                     fs.mkdirSync(dir, { recursive: true });
                     if (process.platform === "win32") {
                         this.sessionControlDir = fs.mkdtempSync(path.join(os.tmpdir(), "trajectdb-sess-"));
@@ -1074,8 +1133,11 @@ export class EmbeddedTrajectDb {
                         this.sessionReady = true;
                     }
                     else {
-                        const stem = path.basename(this.targetPath).slice(0, -4);
-                        const lockPath = path.join(dir, `.${stem}.tdb.lock`);
+                        const base = path.basename(lockTarget);
+                        const sidecar = base.toLowerCase().endsWith(".tdb")
+                            ? `.${base.slice(0, -4)}.tdb.lock`
+                            : `.${base}.lock`;
+                        const lockPath = path.join(dir, sidecar);
                         this.lockFd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
                         this.runCli(["embedded-open", this.targetPath, this.workDir], this.lockFd);
                     }
@@ -1144,10 +1206,11 @@ export class EmbeddedTrajectDb {
             throw new Error("EmbeddedTrajectDb handle is closed");
         }
     }
-    runCli(args, lockFd) {
+    runCli(args, lockFd, input) {
         const res = childProcess.spawnSync(this.bin, args, {
             encoding: "utf8",
             stdio: lockFd === undefined ? "pipe" : [lockFd, "pipe", "pipe"],
+            input: lockFd === undefined ? input : undefined,
             maxBuffer: 64 * 1024 * 1024,
         });
         if (res.error) {
@@ -1174,7 +1237,7 @@ export class EmbeddedTrajectDb {
     query(sql) {
         this.assertOpen();
         this.dirty = true;
-        const out = this.runCli(["query", "--data", this.workDir, "--format", "json", sql]);
+        const out = this.runCli(["query", "--data", this.workDir, "--format", "json", "--sql-stdin"], undefined, sql);
         return JSON.parse(out);
     }
     stats() {

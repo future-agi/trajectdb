@@ -65,7 +65,7 @@ The [generator](https://github.com/future-agi/trajectdb/blob/main/scripts/genera
 
 ## Limits
 
-Check [JSON-RPC errors](error-codes.md#mcp) and `result.isError` even on HTTP success. Retries with the same `Idempotency-Key` are limited to [one process and a bounded time window](../interfaces/http-rest-api.md#replay-limits). Inspect the result of a write before retrying after a timeout.
+Check [JSON-RPC errors](error-codes.md#mcp) and `result.isError` even on HTTP success. Retries with the same `Idempotency-Key` are limited to [one process and a bounded time window](../interfaces/http-rest-api.md#replay-limits). Inspect the result of a write before retrying after a timeout. Alert `seq_id` values used by `manage_continuous_alert` (`action="history"`, `since_seq`) are backed by a durable high-water mark (`alerts/.alert_seq_hwm`) and continue strictly above pre-restart IDs after clean or unclean restarts.
 
 ## Not supported
 

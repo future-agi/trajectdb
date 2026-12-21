@@ -806,11 +806,66 @@ fn test_p0_10_redact_from_secret_and_backtick_lexer_desync() {
         );
     }
 
-    // Part B: End-to-end execution + `recent_queries()` (`query_log`) inspection
+    // Part B: End-to-end execution + `recent_queries()` (`query_log`) & audit log inspection
     let tmp = TempDirGuard::new("p0_10_query_log");
     let mut cfg = DbConfig::new(tmp.path().join("db"));
     cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("rt3-p0-10-master")));
     let db = TrajectDb::open(cfg).expect("open db");
+
+    // Backtick-quoted keywords (e.g. ``FROM `SECRET` ``) are lexed as `Token::QuotedIdent`,
+    // so the parser rejects them cleanly instead of treating a quoted identifier as keyword
+    // `SECRET`. Both `redact_sql_for_audit` and the engine's error/audit paths must still
+    // keep the secret out of error messages, `query_log`, and SIEM audit logs.
+    let rejected_backtick_kw_sql =
+        "CREATE ENCRYPTION KEY log_k3 FROM `SECRET` 'PASS_CANARY_GAMMA_3'";
+    let rejected_redacted = redact_sql_for_audit(rejected_backtick_kw_sql);
+    assert!(
+        !rejected_redacted.contains("PASS_CANARY_GAMMA_3"),
+        "redact_sql_for_audit unexpectedly retained secret from rejected query: {rejected_redacted}"
+    );
+    assert!(
+        rejected_redacted.contains("***REDACTED***"),
+        "expected ***REDACTED*** marker for rejected query: {rejected_redacted}"
+    );
+    let parse_err = db
+        .query(rejected_backtick_kw_sql)
+        .expect_err("backtick-quoted `SECRET` keyword must be rejected at parse time");
+    match &parse_err {
+        DbError::QueryParse(msg) => {
+            assert!(
+                !msg.contains("PASS_CANARY_GAMMA_3"),
+                "parse error unexpectedly exposed secret: {msg}"
+            );
+        }
+        other => panic!("expected DbError::QueryParse for backtick-quoted `SECRET`, got {other:?}"),
+    }
+    let pre_entries = db
+        .recent_queries(64)
+        .expect("recent_queries after parse error");
+    for entry in &pre_entries {
+        assert!(
+            !entry.sql.contains("PASS_CANARY_GAMMA_3"),
+            "query_log unexpectedly contained secret from rejected query: {}",
+            entry.sql
+        );
+    }
+    let pre_audit = db
+        .audit_logger()
+        .query_logs(64, Some("sql.query"))
+        .expect("audit query_logs after parse error");
+    assert!(
+        pre_audit
+            .iter()
+            .any(|ev| ev.outcome == "error" && ev.resource == "[UNPARSEABLE SQL REDACTED]"),
+        "expected redacted unparseable-SQL audit entry, got: {pre_audit:?}"
+    );
+    for ev in &pre_audit {
+        assert!(
+            !ev.resource.contains("PASS_CANARY_GAMMA_3"),
+            "audit log unexpectedly contained secret from rejected query: {}",
+            ev.resource
+        );
+    }
 
     let live_queries = [
         (
@@ -822,7 +877,7 @@ fn test_p0_10_redact_from_secret_and_backtick_lexer_desync() {
             "PASS_CANARY_BETA_2",
         ),
         (
-            "CREATE ENCRYPTION KEY log_k3 FROM `SECRET` 'PASS_CANARY_GAMMA_3'",
+            "CREATE ENCRYPTION KEY log_k3 FROM SECRET 'PASS_CANARY_GAMMA_3'",
             "PASS_CANARY_GAMMA_3",
         ),
         (
@@ -859,6 +914,20 @@ fn test_p0_10_redact_from_secret_and_backtick_lexer_desync() {
         "expected >= 5 AST-redacted FROM SECRET entries in query_log, found {redacted_count}: {:?}",
         entries.iter().map(|e| &e.sql).collect::<Vec<_>>()
     );
+
+    let audit_events = db
+        .audit_logger()
+        .query_logs(64, None)
+        .expect("audit query_logs");
+    for ev in &audit_events {
+        for (_, needle) in &live_queries {
+            assert!(
+                !ev.resource.contains(needle),
+                "audit log unexpectedly contained secret '{needle}' in entry: {}",
+                ev.resource
+            );
+        }
+    }
 }
 
 // ── 8. [P1-8] Concurrent KMS DDL Serialization & Unique Temp Filename ────────────────────────
