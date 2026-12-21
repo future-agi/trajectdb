@@ -10092,7 +10092,13 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::DiffTrajectories { trace_a, trace_b } => {
-            let diff = db.diff_trajectories_merkle_with_role(&trace_a, &trace_b, true, active_role)?;
+            let diff = db.diff_trajectories_merkle_with_ctx(
+                &trace_a,
+                &trace_b,
+                true,
+                active_role,
+                Some(qctx),
+            )?;
             let (cols, row) = diff.to_sql_row();
             let summary = format!(
                 "MerkleBranchDiff({} vs {}): lca={} depth={} div_step={} shared_tokens={} share_ratio={:.3} chunk_reads={}",
@@ -98597,6 +98603,13 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
     if a.is_empty() || b.is_empty() {
         return JsonValue::Null;
     }
+    let qctx = ctx.extras.as_deref().and_then(|e| e.qctx.as_ref());
+    if let Some(qc) = qctx
+        && let Err(e) = qc.check()
+    {
+        ctx.record_eval_error(e);
+        return JsonValue::Null;
+    }
     // 1. Direct 64-hex Merkle node hashes (zero trace scan!) when both are 32-byte BLAKE3 hashes.
     if a.len() == 64
         && b.len() == 64
@@ -98625,11 +98638,19 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
                 1 => JsonValue::Int(0),
                 _ => JsonValue::Float(0.0),
             },
+            Err(
+                e @ (DbError::ResourceExhausted(_)
+                | DbError::Timeout(_)
+                | DbError::PermissionDenied(_)),
+            ) => {
+                ctx.record_eval_error(e);
+                JsonValue::Null
+            }
             Err(_) => JsonValue::Null,
         };
     }
     // 2. Trace IDs resolved strictly through caller's RBAC & tenant RLS!
-    match db.diff_trajectories_merkle_with_role(a, b, false, ctx.active_role.as_deref()) {
+    match db.diff_trajectories_merkle_with_ctx(a, b, false, ctx.active_role.as_deref(), qctx) {
         Ok(diff) => match mode {
             0 => diff
                 .lca_hash
@@ -98638,6 +98659,14 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
             1 => JsonValue::Int(diff.divergence_step_index as i64),
             _ => JsonValue::Float(diff.prefix_share_ratio),
         },
+        Err(
+            e @ (DbError::ResourceExhausted(_)
+            | DbError::Timeout(_)
+            | DbError::PermissionDenied(_)),
+        ) => {
+            ctx.record_eval_error(e);
+            JsonValue::Null
+        }
         Err(_) => JsonValue::Null,
     }
 }
