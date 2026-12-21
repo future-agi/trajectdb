@@ -32,14 +32,14 @@ pub const ATTR_WRITE_EPOCH: &str = "__trajectdb_write_epoch";
 /// on client ingest and hidden from public JSON `attributes` output.
 #[inline]
 pub fn is_internal_raw_id_attr(key: &str) -> bool {
-    matches!(
-        key,
+    match key {
         ATTR_RAW_SPAN_ID
-            | ATTR_RAW_TRACE_ID
-            | ATTR_RAW_PARENT_SPAN_ID
-            | ATTR_RLS_TENANT_SCOPE
-            | ATTR_WRITE_EPOCH
-    )
+        | ATTR_RAW_TRACE_ID
+        | ATTR_RAW_PARENT_SPAN_ID
+        | ATTR_RLS_TENANT_SCOPE => true,
+        ATTR_WRITE_EPOCH => !crate::cluster::apply_level::legacy_spans_clear_epoch_active(),
+        _ => false,
+    }
 }
 
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);

@@ -91681,7 +91681,22 @@ fn compact_span_row_for_join_cols(
                 None => JsonValue::Null,
             },
             other => {
-                if let Some(ext) = exts.iter().find(|e| e.name.eq_ignore_ascii_case(other)) {
+                if crate::cluster::apply_level::legacy_spans_clear_epoch_active() {
+                    if let Some(v) = sp.attributes.get(other) {
+                        v.clone()
+                    } else if let Some(ext) =
+                        exts.iter().find(|e| e.name.eq_ignore_ascii_case(other))
+                    {
+                        resolve_builtin_ext_value(
+                            ext,
+                            None,
+                            sp.start_ns.max(sp.end_ns) as i64,
+                            sp.write_epoch(),
+                        )
+                    } else {
+                        JsonValue::Null
+                    }
+                } else if let Some(ext) = exts.iter().find(|e| e.name.eq_ignore_ascii_case(other)) {
                     let raw = sp
                         .attributes
                         .get(&ext.attr_key)

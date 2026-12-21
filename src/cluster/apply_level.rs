@@ -149,9 +149,11 @@ pub const LEVEL_REPLICATED_NODE_LOCAL_HALT: u32 = 2;
 pub const LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS: u32 = 2;
 
 /// First level at which Multi-Raft apply masks `ALTER TABLE spans CLEAR COLUMN` by monotonic
-/// commit write epoch (`cleared_at_epoch`) and stamps newly committed spans with the hidden
-/// `__trajectdb_write_epoch` attribute. Below it, apply records only `cleared_before_ns` and
-/// omits `__trajectdb_write_epoch`, matching level-1 replicas during rolling upgrades.
+/// commit write epoch (`cleared_at_epoch`), stamps newly committed spans with and strips
+/// client-supplied `__trajectdb_write_epoch`, and resolves built-in extension columns on compact
+/// span-join projections (`compact_span_row_for_join_cols`). Below it, apply records only
+/// `cleared_before_ns`, neither stamps nor strips `__trajectdb_write_epoch`, and preserves the
+/// level-1 raw attribute lookup in compact span joins so rolling upgrades stay identical.
 pub const LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH: u32 = 2;
 
 /// First level at which Multi-Raft apply evaluates `TRAJECTORY` patterns over every sibling span
@@ -191,6 +193,7 @@ std::thread_local! {
     static WORKER_LEGACY_ORDER_BY_WINDOW: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_TUPLE_IN: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_SPANS_CLEAR_EPOCH: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -208,6 +211,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_order_by_window: bool,
     legacy_tuple_in: bool,
     legacy_double_precision_json_coerce: bool,
+    legacy_spans_clear_epoch: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -216,6 +220,7 @@ impl ApplyContextSnapshot {
         self.legacy_order_by_window
             || self.legacy_tuple_in
             || self.legacy_double_precision_json_coerce
+            || self.legacy_spans_clear_epoch
     }
 }
 
@@ -242,6 +247,15 @@ pub(crate) fn legacy_double_precision_json_coerce_active() -> bool {
         || WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE.with(Cell::get)
 }
 
+/// Returns `true` when `ALTER TABLE spans CLEAR COLUMN` epoch masking, `__trajectdb_write_epoch`
+/// stamping/stripping, and compact span-join extension resolution must use level-1 legacy rules
+/// on this thread or on a scoped worker executing on its behalf.
+#[inline]
+pub(crate) fn legacy_spans_clear_epoch_active() -> bool {
+    replicated_apply_below(LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH)
+        || WORKER_LEGACY_SPANS_CLEAR_EPOCH.with(Cell::get)
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]
@@ -250,6 +264,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_order_by_window: legacy_order_by_window_active(),
         legacy_tuple_in: legacy_tuple_in_active(),
         legacy_double_precision_json_coerce: legacy_double_precision_json_coerce_active(),
+        legacy_spans_clear_epoch: legacy_spans_clear_epoch_active(),
     }
 }
 
@@ -260,12 +275,14 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_window: bool,
         prev_tuple_in: bool,
         prev_dp_json: bool,
+        prev_spans_clear_epoch: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
             WORKER_LEGACY_ORDER_BY_WINDOW.with(|c| c.set(self.prev_window));
             WORKER_LEGACY_TUPLE_IN.with(|c| c.set(self.prev_tuple_in));
             WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE.with(|c| c.set(self.prev_dp_json));
+            WORKER_LEGACY_SPANS_CLEAR_EPOCH.with(|c| c.set(self.prev_spans_clear_epoch));
         }
     }
     let _restore = Restore {
@@ -273,6 +290,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_tuple_in: WORKER_LEGACY_TUPLE_IN.with(|c| c.replace(ctx.legacy_tuple_in)),
         prev_dp_json: WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE
             .with(|c| c.replace(ctx.legacy_double_precision_json_coerce)),
+        prev_spans_clear_epoch: WORKER_LEGACY_SPANS_CLEAR_EPOCH
+            .with(|c| c.replace(ctx.legacy_spans_clear_epoch)),
     };
     f()
 }

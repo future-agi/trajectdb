@@ -1795,3 +1795,184 @@ fn test_replicated_apply_level_1_vs_level_2_gates() {
     drop(g_l1);
     drop(g_l2);
 }
+
+#[test]
+fn test_replicated_level1_vs_level2_join_extension_and_write_epoch_attr() {
+    let dir = TempDirGuard::new("apply_level_join_and_ch_http_epoch");
+
+    let run_scenario = |level: u32| -> (i64, u64, i64) {
+        let sub = dir.0.join(format!("l{level}"));
+        let db = Arc::new(TrajectDb::open(DbConfig::new(sub.join("db"))).unwrap());
+        let rdir = sub.join("raft");
+        if level >= 2 {
+            let shard_dir = rdir.join("multi_raft").join("shard_0");
+            std::fs::create_dir_all(&shard_dir).unwrap();
+            std::fs::write(
+                shard_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+        }
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &rdir,
+            db.clone(),
+        );
+        if level == 1 {
+            cfg.apply_level_max_override = Some(1);
+        }
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        assert!(group.trigger_election().unwrap().is_none());
+
+        let propose = |cmd: MultiRaftCmd| {
+            let (idx, term, n) = group
+                .propose_cmd_local(cmd, None)
+                .unwrap()
+                .expect("leader must accept proposal");
+            group
+                .wait_for_commit(idx, term, n, Duration::from_secs(10))
+                .unwrap();
+        };
+
+        let admin_p = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "local_open".into(),
+        };
+
+        // 1. Setup parent + child spans where child carries extension column `cc = 101`,
+        //    then CLEAR COLUMN cc, then run a replicated spans self-join DELETE ... WHERE v IN (SELECT ...)
+        //    that exercises `compact_span_row_for_join_cols` on the left alias (`a.parent_span_id`).
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "CREATE TABLE join_out (v Int64)".into(),
+            None,
+        ));
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO join_out VALUES (101), (7)".into(),
+            None,
+        ));
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "ALTER TABLE spans ADD COLUMN cc Int64 DEFAULT 7".into(),
+            None,
+        ));
+
+        let tid = TraceId::new_random();
+        let parent_sid = SpanId::new_random();
+        let child_sid = SpanId::new_random();
+        let t0 = now_unix_nanos().saturating_sub(10_000_000_000);
+        let mut parent = mk_span(tid, 0, t0, SpanKind::Agent);
+        parent.span_id = parent_sid;
+        parent.end_ns = t0 + 1_000;
+        let mut child = mk_span(tid, 1, t0 + 2_000, SpanKind::Llm);
+        child.span_id = child_sid;
+        child.parent_span_id = Some(parent_sid);
+        child.end_ns = t0 + 3_000;
+        child.attributes.insert("cc".into(), JsonValue::Int(101));
+        propose(MultiRaftCmd::from_spans(0, &[parent, child]));
+        db.flush().unwrap();
+
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "ALTER TABLE spans CLEAR COLUMN cc".into(),
+            None,
+        ));
+
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "DELETE FROM join_out WHERE v IN (SELECT a.cc FROM spans a INNER JOIN spans b ON a.parent_span_id = b.span_id WHERE a.kind = 'LLM')".into(),
+            None,
+        ));
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM join_out"),
+            1,
+            "replicated spans self-join DELETE must delete exactly one of the two rows"
+        );
+        let remaining_join_val = query_count(&db, "SELECT v FROM join_out LIMIT 1");
+
+        // 2. ClickHouse HTTP JSONEachRow inserts carrying `__trajectdb_write_epoch = 999`
+        //    for both `spans` and a custom table inside Multi-Raft apply.
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "CREATE TABLE ep_custom (id String, __trajectdb_write_epoch Int64 DEFAULT 0)".into(),
+            None,
+        ));
+        let ch_tid = TraceId::new_random();
+        let ch_span_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"ch-epoch-span","start_ns":{},"end_ns":{},"attributes":{{"__trajectdb_write_epoch":999,"k":"v"}}}}"#,
+            ch_tid.to_hex(),
+            SpanId::new_random().to_hex(),
+            t0 + 5_000,
+            t0 + 6_000
+        );
+        propose(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+            body_b64: base64_encode(ch_span_body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_p.clone()),
+        });
+
+        let ch_custom_body = r#"{"id":"r1","__trajectdb_write_epoch":999}"#;
+        propose(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20ep_custom%20FORMAT%20JSONEachRow".into(),
+            body_b64: base64_encode(ch_custom_body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_p),
+        });
+
+        let stored_ch = db.get_trace_spans_hydrated(&ch_tid).unwrap();
+        assert_eq!(stored_ch.len(), 1);
+        let span_epoch_attr = stored_ch[0].write_epoch();
+        let custom_epoch_col =
+            query_count(&db, "SELECT __trajectdb_write_epoch FROM ep_custom WHERE id = 'r1'");
+
+        drop(group);
+        (remaining_join_val, span_epoch_attr, custom_epoch_col)
+    };
+
+    let (l1_remaining, l1_span_epoch, l1_custom_epoch) = run_scenario(1);
+    assert_eq!(
+        l1_remaining, 7,
+        "level-1 compact span-join must preserve raw attribute value 101 (deleting 101, leaving 7)"
+    );
+    assert_eq!(
+        l1_span_epoch, 999,
+        "level-1 ClickHouse HTTP span insert must not strip or overwrite __trajectdb_write_epoch"
+    );
+    assert_eq!(
+        l1_custom_epoch, 999,
+        "level-1 ClickHouse HTTP custom-table insert must not strip __trajectdb_write_epoch"
+    );
+
+    let (l2_remaining, l2_span_epoch, l2_custom_epoch) = run_scenario(2);
+    assert_eq!(
+        l2_remaining, 101,
+        "level-2 compact span-join must mask cleared extension column to DEFAULT 7 (deleting 7, leaving 101)"
+    );
+    assert_eq!(
+        l2_span_epoch, 1,
+        "level-2 ClickHouse HTTP span insert must strip client value and stamp server write epoch"
+    );
+    assert_eq!(
+        l2_custom_epoch, 0,
+        "level-2 ClickHouse HTTP custom-table insert must strip reserved __trajectdb_write_epoch"
+    );
+}

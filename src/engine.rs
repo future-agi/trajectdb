@@ -12602,9 +12602,12 @@ impl TrajectDb {
     /// - If the tenant field/attribute is omitted/empty/null -> auto-stamps the caller's policy value!
     pub fn validate_span_write_scope(&self, spans: &mut [Span], role: Option<&str>) -> Result<()> {
         // Always strip any client-supplied reserved internal markers before stamping.
+        let strip_write_epoch = !crate::cluster::apply_level::legacy_spans_clear_epoch_active();
         for sp in spans.iter_mut() {
             sp.attributes.remove(crate::model::ids::ATTR_RLS_TENANT_SCOPE);
-            sp.attributes.remove(crate::model::ids::ATTR_WRITE_EPOCH);
+            if strip_write_epoch {
+                sp.attributes.remove(crate::model::ids::ATTR_WRITE_EPOCH);
+            }
         }
         let Some(role_name) = role else {
             return Ok(());
@@ -30033,9 +30036,12 @@ pub(crate) fn stamp_span_lww_scope(spans: &mut [Span], policies: &[RlsPolicy]) -
     }
     let refs: Vec<&RlsPolicy> = policies.iter().collect();
     let canonical = canonical_rls_scope_key(&refs);
+    let strip_write_epoch = !crate::cluster::apply_level::legacy_spans_clear_epoch_active();
     for sp in spans.iter_mut() {
         sp.attributes.remove(crate::model::ids::ATTR_RLS_TENANT_SCOPE);
-        sp.attributes.remove(crate::model::ids::ATTR_WRITE_EPOCH);
+        if strip_write_epoch {
+            sp.attributes.remove(crate::model::ids::ATTR_WRITE_EPOCH);
+        }
         for pol in policies {
             let col = pol.filter_column.as_str();
             stamp_span_write_scope_value(sp, col, col, &pol.filter_value)?;
