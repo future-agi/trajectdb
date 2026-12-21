@@ -10905,6 +10905,7 @@ impl TrajectDb {
         let flags = self.ingest_flags;
         let skip_ft = self.indexer.fulltext_full.load(Ordering::Relaxed);
         let skip_vec_sketch = self.indexer.vector_full.load(Ordering::Relaxed);
+        let clear_epoch = self.span_clear_epoch.load(Ordering::Acquire);
         let now_ns_batch = now_unix_nanos();
 
         const MAX_BATCH_JSON_PATHS: usize = 16_384;
@@ -11015,10 +11016,16 @@ impl TrajectDb {
                     }
                     let mut json_paths = Vec::new();
                     if !skip_ft {
+                        let skip_attr = |k: &str, v: &JsonValue| -> bool {
+                            k == crate::model::span::ATTR_RLS_TENANT_SCOPE
+                                || (clear_epoch > 0
+                                    && k == crate::model::ids::ATTR_WRITE_EPOCH
+                                    && v.as_u64().is_some_and(|e| e > 0 && e <= clear_epoch))
+                        };
                         let visible_attr_count = sp
                             .attributes
-                            .keys()
-                            .filter(|k| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+                            .iter()
+                            .filter(|(k, v)| !skip_attr(k.as_str(), v))
                             .count();
                         if visible_attr_count > MAX_SPAN_JSON_PATHS
                             || (jp_budget == 0 && visible_attr_count > 0)
@@ -11030,9 +11037,7 @@ impl TrajectDb {
                             for (k, v) in sp
                                 .attributes
                                 .iter()
-                                .filter(|(k, _)| {
-                                    k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE
-                                })
+                                .filter(|(k, v)| !skip_attr(k.as_str(), v))
                                 .take(MAX_SPAN_JSON_PATHS)
                             {
                                 if span_jp_bytes >= MAX_SECONDARY_TEXT_BYTES_PER_SPAN
@@ -48074,5 +48079,93 @@ mod tests {
 
         drop(db2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_import_stored_spans_skips_stamped_write_epoch_in_fulltext_and_bm25() {
+        let base = std::env::temp_dir().join(format!(
+            "tdb_stored_row_ft_bm25_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_live = base.join("live");
+        let dir_snap = base.join("snap");
+
+        let db_live = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
+        let db_snap = TrajectDb::open(DbConfig::new(&dir_snap)).unwrap();
+        for db in [&db_live, &db_snap] {
+            let mut ext = BuiltinColumnExtension::new("cc", CustomColType::Int64);
+            ext.default_value = Some(JsonValue::Int(7));
+            db.alter_builtin_add_column("spans", ext, false, None)
+                .unwrap();
+            db.alter_builtin_clear_column("spans", "cc", false, None)
+                .unwrap();
+        }
+        assert_eq!(db_live.span_clear_epoch.load(Ordering::Acquire), 1);
+        assert_eq!(db_snap.span_clear_epoch.load(Ordering::Acquire), 1);
+
+        let tid = TraceId::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let sid = SpanId::from_hex("bbbbbbbbbbbbbbbb").unwrap();
+        let t0 = now_unix_nanos().saturating_sub(5_000_000_000);
+        let mut sp = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "alpha".into(),
+            kind: SpanKind::Agent,
+            start_ns: t0,
+            end_ns: t0 + 2_000,
+            step_index: 0,
+            output_text: "hello world".into(),
+            ..Default::default()
+        };
+        sp.attributes
+            .insert("tag".into(), JsonValue::String("beta".into()));
+
+        // Normal ingest stamps `__trajectdb_write_epoch = 1` after `prep_one`.
+        db_live.ingest_spans(vec![sp]).unwrap();
+        let stored = db_live.get_trace_spans_hydrated(&tid).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].write_epoch(), 1);
+
+        // Simulate snapshot install / rebalance backfill via `to_internal_json` ->
+        // `from_internal_json` -> `import_stored_spans` (`SpanWriteSource::StoredRow`).
+        let wire = stored[0].to_internal_json();
+        let imported = Span::from_internal_json(&wire).unwrap();
+        assert_eq!(imported.write_epoch(), 1);
+        db_snap.import_stored_spans(vec![imported]).unwrap();
+
+        // 1. Neither replica indexes the stamped epoch `'1'`.
+        assert_eq!(db_live.search_fulltext("1", 10).unwrap().len(), 0);
+        assert_eq!(
+            db_snap.search_fulltext("1", 10).unwrap().len(),
+            0,
+            "import_stored_spans must not index stamped __trajectdb_write_epoch into fulltext"
+        );
+        let snap_matches_1 = db_snap
+            .query("SELECT count() FROM spans WHERE name = 'alpha' AND MATCHES '1'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            snap_matches_1, 0,
+            "MATCHES '1' after import_stored_spans must return 0 rows"
+        );
+
+        // 2. BM25 score and document length on a real query must match the log-applied replica.
+        let live_hits = db_live.search_fulltext("hello", 10).unwrap();
+        let snap_hits = db_snap.search_fulltext("hello", 10).unwrap();
+        assert_eq!(live_hits.len(), 1);
+        assert_eq!(snap_hits.len(), 1);
+        assert!(
+            (live_hits[0].score - snap_hits[0].score).abs() < 1e-12,
+            "BM25 score after import_stored_spans ({}) must match log-applied replica ({})",
+            snap_hits[0].score,
+            live_hits[0].score
+        );
+
+        drop(db_live);
+        drop(db_snap);
+        let _ = fs::remove_dir_all(&base);
     }
 }

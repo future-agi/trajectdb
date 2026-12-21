@@ -46,8 +46,9 @@ pub fn is_internal_raw_id_attr(key: &str) -> bool {
 /// [`ATTR_WRITE_EPOCH`] whenever apply level 2+ write-epoch semantics are active).
 ///
 /// Kept separate from [`is_internal_raw_id_attr`] so custom tables with a user column named
-/// `__trajectdb_write_epoch`, background `.tidx`/fulltext indexers, and PII redaction keep exact
-/// `v1.12.0` behavior without depending on apply-thread state.
+/// `__trajectdb_write_epoch`, background `.tidx` FST indexers, PII redaction, and fulltext
+/// indexers while `span_clear_epoch == 0` (level 1) keep exact `v1.12.0` behavior without
+/// depending on apply-thread state.
 #[inline]
 pub fn is_hidden_span_attr(key: &str) -> bool {
     is_internal_raw_id_attr(key)
