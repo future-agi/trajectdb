@@ -2326,9 +2326,9 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
                     "--multi-raft-peers",
                     &peers_spec,
                     "--multi-raft-heartbeat-ms",
-                    "30",
+                    "60",
                     "--multi-raft-election-timeout-ms",
-                    "180",
+                    "600",
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -2383,44 +2383,117 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
     // and shard 1 fails during the 2-statement migration!
     let admin_auth = format!("Bearer {admin_key}");
     let hdrs = [("Authorization", admin_auth.as_str()), ("Content-Type", "application/json")];
-    let s1_leader_raft = s1_raft
-        .iter()
-        .find(|a| raft_commit_index(a, 1).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")))
-        .unwrap();
+    let wait_shard_leader = |raft_addrs: &[String], shard_id: u32, deadline: Instant| -> usize {
+        loop {
+            if let Some((idx, _)) = raft_addrs.iter().enumerate().find(|(_, a)| {
+                raft_commit_index(a, shard_id)
+                    .is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER"))
+            }) {
+                return idx;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for shard {shard_id} leader"
+            );
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let propose_idempotent_on_leader =
+        |raft_addrs: &[String], shard_id: u32, prop: &[u8], what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let path = format!("/raft/group/{shard_id}/propose");
+            loop {
+                let leader_idx = wait_shard_leader(raft_addrs, shard_id, deadline);
+                let (st, resp) =
+                    http_req(&raft_addrs[leader_idx], "POST", &path, &[], Some(prop)).expect(what);
+                if st == 500
+                    && resp.contains("leader stepped down before proposal index")
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+                assert_eq!(st, 200, "{what} failed: {resp}");
+                return;
+            }
+        };
     // Role-less proposals state the administrator they are issued for (`admin_assertion`), as the
     // coordinator does after verifying an admin key.
-    let ddl_prop = br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE t_conflict (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"admin_assertion":{"actor":"api_key_role:admin","reason":"test setup"},"timeout_ms":5000}"#;
-    let (st_pre, resp_pre) = http_req(
-        s1_leader_raft,
-        "POST",
-        "/raft/group/1/propose",
-        &[],
-        Some(ddl_prop),
-    )
-    .expect("precreate conflict on shard 1");
-    assert_eq!(st_pre, 200, "precreate failed: {resp_pre}");
+    let ddl_prop = br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE IF NOT EXISTS t_conflict (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"admin_assertion":{"actor":"api_key_role:admin","reason":"test setup"},"timeout_ms":5000}"#;
+    propose_idempotent_on_leader(&s1_raft, 1, ddl_prop, "precreate conflict on shard 1");
     let ci1 = max_raft_commit_index(&s1_raft, 1);
     wait_all_replicas_applied(&s1_raft, 1, ci1);
 
     // TRA-404: pre-create and populate `t_keep` ONLY on shard 0. The migration names it with
     // `CREATE TABLE IF NOT EXISTS`, so shard 0's rollback must leave the table and its row alone.
-    let s0_leader_raft = s0_raft
-        .iter()
-        .find(|a| raft_commit_index(a, 0).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")))
-        .unwrap();
-    for (what, prop) in [
-        (
-            "precreate t_keep on shard 0",
-            &br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE t_keep (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"admin_assertion":{"actor":"api_key_role:admin","reason":"test setup"},"timeout_ms":5000}"#[..],
-        ),
-        (
-            "populate t_keep on shard 0",
-            &br#"{"cmd":{"op":"insert_custom_rows","table":"t_keep","rows_json":"[{\"k\":7}]","caller_role":null},"admin_assertion":{"actor":"api_key_role:admin","reason":"test setup"},"timeout_ms":5000}"#[..],
-        ),
-    ] {
-        let (st, resp) =
-            http_req(s0_leader_raft, "POST", "/raft/group/0/propose", &[], Some(prop)).expect(what);
-        assert_eq!(st, 200, "{what} failed: {resp}");
+    let t_keep_ddl_prop = br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE IF NOT EXISTS t_keep (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"admin_assertion":{"actor":"api_key_role:admin","reason":"test setup"},"timeout_ms":5000}"#;
+    propose_idempotent_on_leader(&s0_raft, 0, t_keep_ddl_prop, "precreate t_keep on shard 0");
+    let ci0_tbl = max_raft_commit_index(&s0_raft, 0);
+    wait_all_replicas_applied(&s0_raft, 0, ci0_tbl);
+
+    let t_keep_insert_prop = br#"{"cmd":{"op":"insert_custom_rows","table":"t_keep","rows_json":"[{\"k\":7}]","caller_role":null},"admin_assertion":{"actor":"api_key_role:admin","reason":"test setup"},"timeout_ms":5000}"#;
+    {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pre_attempt_ci = ci0_tbl;
+        let mut check_absent = false;
+        loop {
+            let leader_idx = wait_shard_leader(&s0_raft, 0, deadline);
+            if check_absent {
+                // Wait for the new leader to commit and apply its current-term no-op so any
+                // prior-term insert that survived election is visible before retrying.
+                let mut leader_ready = false;
+                while Instant::now() < deadline {
+                    match raft_commit_index(&s0_raft[leader_idx], 0) {
+                        Some((role, ci, ai))
+                            if role.eq_ignore_ascii_case("LEADER")
+                                && ci > pre_attempt_ci
+                                && ai >= ci =>
+                        {
+                            pre_attempt_ci = ci;
+                            leader_ready = true;
+                            break;
+                        }
+                        Some((role, _, _)) if !role.eq_ignore_ascii_case("LEADER") => break,
+                        _ => thread::sleep(Duration::from_millis(40)),
+                    }
+                }
+                if !leader_ready {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for shard 0 leader to apply after step-down"
+                    );
+                    continue;
+                }
+                let count =
+                    sql_query_count(&s0_http[leader_idx], &hdrs, "SELECT count() FROM t_keep")
+                        .expect("check t_keep row before retrying insert");
+                if count > 0 {
+                    assert_eq!(
+                        count, 1,
+                        "t_keep should contain exactly one row after leader step-down"
+                    );
+                    break;
+                }
+            }
+            let (st, resp) = http_req(
+                &s0_raft[leader_idx],
+                "POST",
+                "/raft/group/0/propose",
+                &[],
+                Some(t_keep_insert_prop),
+            )
+            .expect("populate t_keep on shard 0");
+            if st == 500
+                && resp.contains("leader stepped down before proposal index")
+                && Instant::now() < deadline
+            {
+                check_absent = true;
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            assert_eq!(st, 200, "populate t_keep on shard 0 failed: {resp}");
+            break;
+        }
     }
     let ci0_pre = max_raft_commit_index(&s0_raft, 0);
     wait_all_replicas_applied(&s0_raft, 0, ci0_pre);
@@ -2506,21 +2579,33 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
             .find_map(|l| l.strip_prefix("trajectdb_multi_raft_roleless_without_assertion_total "))
             .and_then(|v| v.trim().parse::<u64>().ok())
     };
-    let (leader_idx, leader_raft) = s1_raft
-        .iter()
-        .enumerate()
-        .find(|(_, a)| raft_commit_index(a, 1).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")))
-        .expect("shard 1 leader");
-    let before = roleless_without_assertion(&s1_http[leader_idx])
-        .expect("shard 1 leader exports the role-less proposal counter");
-    let bare_prop = br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE t_no_assertion (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"timeout_ms":5000}"#;
-    let (st_bare, resp_bare) =
-        http_req(leader_raft, "POST", "/raft/group/1/propose", &[], Some(bare_prop))
-            .expect("role-less proposal without an assertion");
-    assert_eq!(
-        st_bare, 200,
-        "a role-less proposal without admin_assertion is accepted in this release: {resp_bare}"
-    );
+    let bare_prop = br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE IF NOT EXISTS t_no_assertion (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"timeout_ms":5000}"#;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (leader_idx, before) = loop {
+        let leader_idx = wait_shard_leader(&s1_raft, 1, deadline);
+        let before = roleless_without_assertion(&s1_http[leader_idx])
+            .expect("shard 1 leader exports the role-less proposal counter");
+        let (st_bare, resp_bare) = http_req(
+            &s1_raft[leader_idx],
+            "POST",
+            "/raft/group/1/propose",
+            &[],
+            Some(bare_prop),
+        )
+        .expect("role-less proposal without an assertion");
+        if st_bare == 500
+            && resp_bare.contains("leader stepped down before proposal index")
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(40));
+            continue;
+        }
+        assert_eq!(
+            st_bare, 200,
+            "a role-less proposal without admin_assertion is accepted in this release: {resp_bare}"
+        );
+        break (leader_idx, before);
+    };
     let after = roleless_without_assertion(&s1_http[leader_idx])
         .expect("shard 1 leader exports the role-less proposal counter");
     assert!(

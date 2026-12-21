@@ -1370,7 +1370,7 @@ impl SpillAcc {
                         None => *a = Some(bv),
                         Some(av) => {
                             if matches!(av, JsonValue::Null)
-                                || cmp_json_total(&bv, av) == Ordering::Greater
+                                || cmp_json_total(&bv, av) != Ordering::Less
                             {
                                 *av = bv;
                             }
