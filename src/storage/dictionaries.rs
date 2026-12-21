@@ -208,23 +208,47 @@ impl DictionaryAttrType {
         }
     }
 
-    /// Decode an already-persisted or snapshot-imported JSON value verbatim without re-coercing
-    /// stored rows or defaults under level-2 rules.
-    pub(crate) fn decode_persisted_value(&self, v: &JsonValue) -> DictValue {
+    /// Coerce a persisted or snapshot-imported JSON value using `dev`'s open/import coercion
+    /// rules without applying level-2 coercions (`Float(1.5) -> Int64(1)`, trimming `" 42 "`, or
+    /// unwrapping legacy quoted `DateTime64` strings) and without re-quoting already-stored
+    /// `String` values on `Int64`/`DateTime64` attributes across restarts.
+    pub(crate) fn coerce_persisted(&self, v: &JsonValue) -> DictValue {
         if matches!(v, JsonValue::Null) {
             return DictValue::Null;
         }
         match self {
-            DictionaryAttrType::Nullable(inner) => inner.decode_persisted_value(v),
-            DictionaryAttrType::UInt64 => match v {
-                JsonValue::Int(i) if *i >= 0 => DictValue::UInt64(*i as u64),
-                JsonValue::String(s) => s
-                    .parse::<u64>()
-                    .map(DictValue::UInt64)
-                    .unwrap_or_else(|_| DictValue::String(s.clone())),
-                other => DictValue::from_json(other),
+            DictionaryAttrType::Nullable(inner) => inner.coerce_persisted(v),
+            DictionaryAttrType::String | DictionaryAttrType::Uuid => match v {
+                JsonValue::String(s) => DictValue::String(s.clone()),
+                other => DictValue::String(other.to_canonical_string()),
             },
-            _ => DictValue::from_json(v),
+            DictionaryAttrType::Int64 | DictionaryAttrType::DateTime64 => match v {
+                JsonValue::String(s) => s
+                    .parse::<i64>()
+                    .map(DictValue::Int64)
+                    .unwrap_or_else(|_| DictValue::String(s.clone())),
+                other => other
+                    .as_i64()
+                    .map(DictValue::Int64)
+                    .unwrap_or_else(|| DictValue::String(other.to_canonical_string())),
+            },
+            DictionaryAttrType::UInt64 => v
+                .as_u64()
+                .map(DictValue::UInt64)
+                .unwrap_or(DictValue::UInt64(0)),
+            DictionaryAttrType::Float64 => v
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .map(DictValue::Float64)
+                .unwrap_or(DictValue::Float64(0.0)),
+            DictionaryAttrType::Bool => match v {
+                JsonValue::Bool(b) => DictValue::Bool(*b),
+                JsonValue::Int(i) => DictValue::Bool(*i != 0),
+                JsonValue::String(s) => {
+                    DictValue::Bool(s == "1" || s.eq_ignore_ascii_case("true"))
+                }
+                _ => DictValue::Bool(false),
+            },
         }
     }
 }
@@ -299,6 +323,95 @@ pub(crate) fn parse_datetime_precision(raw: &str) -> Option<u8> {
         return Some(0);
     }
     None
+}
+
+/// Precision specification for a dictionary `DateTime` / `DateTime64(p)` attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttrDatetimePrecision {
+    /// Explicitly declared precision (`0..=9`) from the attribute definition.
+    Explicit(u8),
+    /// Legacy `v1.12.0` definition persisted as `"DateTime64(6)"` without `"datetime_precision"`.
+    /// Precision is derived deterministically from each read value itself (never from other rows
+    /// or load history).
+    LegacyFromValue,
+}
+
+/// Infer fractional second precision (`0..=9`) from an unwrapped timestamp string such as
+/// `"2026-04-19 12:34:56.789"`, `"2026-04-19T12:34:56Z"`, or `"2026-04-19 12:34:56"`.
+fn parse_datetime_frac_digits(raw: &str) -> Option<u8> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 19
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || bytes[4] != b'-'
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || bytes[7] != b'-'
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        || !matches!(bytes[10], b' ' | b'T' | b't')
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || bytes[13] != b':'
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+        || bytes[16] != b':'
+        || !bytes[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        Some((frac_len.min(9)) as u8)
+    } else {
+        Some(0)
+    }
+}
+
+/// Infer epoch precision (`0`, `3`, `6`, `9`) from a stored integer timestamp magnitude.
+fn infer_epoch_int_precision(val: i64) -> Option<u8> {
+    let abs = val.unsigned_abs();
+    if abs == 0 {
+        None
+    } else if abs < 100_000_000_000 {
+        Some(0)
+    } else if abs < 100_000_000_000_000 {
+        Some(3)
+    } else if abs < 100_000_000_000_000_000 {
+        Some(6)
+    } else {
+        Some(9)
+    }
+}
+
+/// Deterministically resolve the `DateTime64` precision for a single read value.
+/// For explicitly typed attributes (`Explicit(p)`), always returns `p`.
+/// For legacy `v1.12.0` definitions (`LegacyFromValue`), derives precision solely from `raw`
+/// itself so every replica computes the exact same result regardless of other rows or load order.
+pub(crate) fn resolve_datetime_precision_for_value(
+    spec: AttrDatetimePrecision,
+    raw: &JsonValue,
+) -> u8 {
+    match spec {
+        AttrDatetimePrecision::Explicit(p) => p.min(9),
+        AttrDatetimePrecision::LegacyFromValue => match raw {
+            JsonValue::String(s) => {
+                let clean = unwrap_legacy_quoted_str(s);
+                if let Some(p) = parse_datetime_frac_digits(&clean) {
+                    p
+                } else if let Ok(i) = clean.trim().parse::<i64>() {
+                    infer_epoch_int_precision(i).unwrap_or(6)
+                } else {
+                    6
+                }
+            }
+            JsonValue::Int(i) => infer_epoch_int_precision(*i).unwrap_or(6),
+            JsonValue::Float(f) if f.is_finite() => {
+                infer_epoch_int_precision(*f as i64).unwrap_or(6)
+            }
+            _ => 6,
+        },
+    }
 }
 
 /// Typed value stored in or returned from a ClickHouse dictionary.
@@ -429,8 +542,9 @@ pub struct DictionaryAttrDef {
     pub name: String,
     pub attr_type: DictionaryAttrType,
     pub default_value: DictValue,
-    /// Declared fractional precision (`0..=9`) for `DateTime` (`0`) / `DateTime64(p)` attributes,
-    /// derived strictly from the attribute definition (never from loaded rows).
+    /// Explicitly declared fractional precision (`0..=9`) for `DateTime` (`0`) / `DateTime64(p)`
+    /// attributes. `None` for non-datetime attributes and for legacy `v1.12.0` definitions
+    /// persisted as `"DateTime64(6)"` without `"datetime_precision"`.
     pub(crate) datetime_precision: Option<u8>,
 }
 
@@ -472,18 +586,26 @@ impl DictionaryAttrDef {
         }
     }
 
-    pub(crate) fn effective_datetime_precision(&self) -> u8 {
-        self.datetime_precision.unwrap_or(6).min(9)
+    pub(crate) fn datetime_precision_spec(&self) -> Option<AttrDatetimePrecision> {
+        if !self.attr_type.is_datetime() {
+            return None;
+        }
+        Some(match self.datetime_precision {
+            Some(p) => AttrDatetimePrecision::Explicit(p.min(9)),
+            None => AttrDatetimePrecision::LegacyFromValue,
+        })
     }
 
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("name".into(), JsonValue::String(self.name.clone()));
         m.insert("type".into(), JsonValue::String(self.ch_type_str()));
-        if self.attr_type.is_datetime() {
+        if self.attr_type.is_datetime()
+            && let Some(prec) = self.datetime_precision
+        {
             m.insert(
                 "datetime_precision".into(),
-                JsonValue::Int(i64::from(self.effective_datetime_precision())),
+                JsonValue::Int(i64::from(prec.min(9))),
             );
         }
         m.insert("default".into(), self.default_value.to_json());
@@ -505,14 +627,20 @@ impl DictionaryAttrDef {
             if let Some(p) = v.get("datetime_precision").and_then(|x| x.as_u64()) {
                 Some((p.min(9)) as u8)
             } else {
-                parse_datetime_precision(type_str).or(Some(6))
+                match parse_datetime_precision(type_str) {
+                    // `v1.12.0` persisted `"DateTime64(6)"` for every `DateTime`/`DateTime64(p)`
+                    // column without a `"datetime_precision"` key; keep `None` so read-time
+                    // precision is derived deterministically from each stored value itself.
+                    Some(6) | None => None,
+                    Some(p) => Some(p),
+                }
             }
         } else {
             None
         };
         let default_value = v
             .get("default")
-            .map(|dv| attr_type.decode_persisted_value(dv))
+            .map(|dv| attr_type.coerce_persisted(dv))
             .unwrap_or(DictValue::Null);
         Ok(Self {
             name,
@@ -1189,8 +1317,8 @@ impl LoadedDictionary {
         JsonValue::Object(root)
     }
 
-    /// Insert an already-persisted or snapshot-imported row verbatim without re-coercing
-    /// stored attribute values under level-2 rules.
+    /// Insert an already-persisted or snapshot-imported row using `dev`'s open/import coercion
+    /// rules without applying level-2 re-coercions.
     fn insert_persisted_row(&mut self, map: &BTreeMap<String, JsonValue>) -> Result<()> {
         let mut pk_vals = Vec::with_capacity(self.def.primary_keys.len());
         for pk in &self.def.primary_keys {
@@ -1219,7 +1347,7 @@ impl LoadedDictionary {
                         attr.default_value.clone()
                     }
                 }
-                Some(v) => attr.attr_type.decode_persisted_value(v),
+                Some(v) => attr.attr_type.coerce_persisted(v),
                 None => attr.default_value.clone(),
             };
             attrs.insert(attr.name.clone(), val);
@@ -1672,14 +1800,15 @@ impl DictionaryStore {
     }
 
     /// Look up the declared `DateTime` / `DateTime64` fractional precision (0..=9) for `attr_name`.
-    pub(crate) fn attr_datetime_precision(&self, dict_name: &str, attr_name: &str) -> Option<u8> {
+    pub(crate) fn attr_datetime_precision_spec(
+        &self,
+        dict_name: &str,
+        attr_name: &str,
+    ) -> Option<AttrDatetimePrecision> {
         let guard = self.dicts.read().ok()?;
         let loaded = guard.get(dict_name)?;
         let idx = *loaded.attr_index.get(attr_name)?;
-        let attr = &loaded.def.attributes[idx];
-        attr.attr_type
-            .is_datetime()
-            .then(|| attr.effective_datetime_precision())
+        loaded.def.attributes[idx].datetime_precision_spec()
     }
 
     /// Enable or disable read-only replica mode on this dictionary store.
@@ -1875,18 +2004,20 @@ impl DictionaryStore {
                 loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
             }
             DictionarySource::Table(ref table_name) => {
-                if let Some(ct) = custom_tables
-                    && let Some(resolved_table) = ct.sql_table_name(table_name)
-                {
-                    populate_loaded_dict_from_table(
-                        &mut loaded,
-                        &resolved_table,
-                        ct,
-                        caller_role,
-                        caller_tenant,
-                        table_rls_pairs,
-                        reload_is_admin,
-                    )?;
+                if let Some(ct) = custom_tables {
+                    if let Some(resolved_table) = ct.sql_table_name(table_name) {
+                        populate_loaded_dict_from_table(
+                            &mut loaded,
+                            &resolved_table,
+                            ct,
+                            caller_role,
+                            caller_tenant,
+                            table_rls_pairs,
+                            reload_is_admin,
+                        )?;
+                    } else {
+                        ct.ensure_not_unavailable(table_name, "CREATE DICTIONARY")?;
+                    }
                 }
             }
             DictionarySource::Inline => {}
@@ -3988,35 +4119,73 @@ mod dictionary_semantics_tests {
         let dir = temp_dir("legacy_dt");
         let dict_dir = dir.join("dictionaries");
         fs::create_dir_all(&dict_dir).unwrap();
-        // Exact legacy format written by older builds: no "datetime_precision" field and nested
-        // JSON-quoted string timestamps. Precision must come strictly and deterministically from
-        // the declared attribute definition, never by inspecting loaded rows.
-        let legacy_json = r#"{"version":1,"def":{"name":"ts_dict","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts6_legacy","type":"DateTime64(6)","default":0},{"name":"ts3","type":"DateTime64(3)","default":0},{"name":"ts0","type":"DateTime","default":0},{"name":"epoch_i","type":"Int64","default":0},{"name":"epoch_s","type":"String","default":""}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"e1","ts6_legacy":"\"2026-04-19 12:34:56.789\"","ts3":"\"2026-04-19 12:34:56.789\"","ts0":"\"2026-04-19 12:34:56\"","epoch_i":1776602096,"epoch_s":"1776602096"}]}"#;
+        // Exact legacy v1.12.0 persisted format: "type":"DateTime64(6)" with NO
+        // "datetime_precision" field and nested JSON-quoted string timestamps.
+        // Read-time precision for legacy definitions is derived deterministically from each
+        // stored value itself (never from other rows or load history), while explicitly typed
+        // attributes always use their declared precision.
+        let legacy_json = r#"{"version":1,"def":{"name":"ts_dict","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts_legacy","type":"DateTime64(6)","default":"\"2026-04-19 00:00:00.000\""},{"name":"ts3","type":"DateTime64(3)","default":0},{"name":"ts0","type":"DateTime","default":0},{"name":"epoch_i","type":"Int64","default":0},{"name":"epoch_s","type":"String","default":""}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"e_ms","ts_legacy":"\"2026-04-19 12:34:56.789\"","ts3":"\"2026-04-19 12:34:56.789\"","ts0":"\"2026-04-19 12:34:56\"","epoch_i":1776602096,"epoch_s":"1776602096"},{"id":"e_sec","ts_legacy":"\"2026-04-19 12:34:56\"","ts3":"\"2026-04-19 12:34:56.789\"","ts0":"\"2026-04-19 12:34:56\"","epoch_i":1776602096,"epoch_s":"1776602096"},{"id":"e_us","ts_legacy":"\"2026-04-19 12:34:56.789000\"","ts3":"\"2026-04-19 12:34:56.789\"","ts0":"\"2026-04-19 12:34:56\"","epoch_i":1776602096,"epoch_s":"1776602096"},{"id":"e_ns","ts_legacy":"\"2026-04-19 12:34:56.789123456\"","ts3":"\"2026-04-19 12:34:56.789\"","ts0":"\"2026-04-19 12:34:56\"","epoch_i":1776602096,"epoch_s":"1776602096"}]}"#;
         fs::write(dict_dir.join("ts_dict.json"), legacy_json).unwrap();
 
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
-        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "ts6_legacy"), Some(6));
-        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "ts3"), Some(3));
-        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "ts0"), Some(0));
-        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "epoch_i"), None);
-        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "epoch_s"), None);
+        assert_eq!(
+            db.dictionaries()
+                .attr_datetime_precision_spec("ts_dict", "ts_legacy"),
+            Some(AttrDatetimePrecision::LegacyFromValue)
+        );
+        assert_eq!(
+            db.dictionaries()
+                .attr_datetime_precision_spec("ts_dict", "ts3"),
+            Some(AttrDatetimePrecision::Explicit(3))
+        );
+        assert_eq!(
+            db.dictionaries()
+                .attr_datetime_precision_spec("ts_dict", "ts0"),
+            Some(AttrDatetimePrecision::Explicit(0))
+        );
+        assert_eq!(
+            db.dictionaries()
+                .attr_datetime_precision_spec("ts_dict", "epoch_i"),
+            None
+        );
+        assert_eq!(
+            db.dictionaries()
+                .attr_datetime_precision_spec("ts_dict", "epoch_s"),
+            None
+        );
 
         let r = db
             .query_as_role(
-                "SELECT dictGetDateTime('ts_dict', 'ts6_legacy', 'e1'), \
-                 dictGetDateTime('ts_dict', 'ts3', 'e1'), \
-                 toYear(dictGetDateTime('ts_dict', 'ts3', 'e1')), \
-                 dictGetDateTime('ts_dict', 'ts0', 'e1'), \
-                 dictGetDateTime('ts_dict', 'epoch_i', 'e1'), \
-                 toYear(dictGetDateTime('ts_dict', 'epoch_i', 'e1')), \
-                 dictGetDateTime('ts_dict', 'epoch_s', 'e1')",
+                "SELECT dictGetDateTime('ts_dict', 'ts_legacy', 'e_ms'), \
+                 toYear(dictGetDateTime('ts_dict', 'ts_legacy', 'e_ms')), \
+                 dictGetDateTime('ts_dict', 'ts_legacy', 'e_sec'), \
+                 toYear(dictGetDateTime('ts_dict', 'ts_legacy', 'e_sec')), \
+                 dictGetDateTime('ts_dict', 'ts_legacy', 'e_us'), \
+                 toYear(dictGetDateTime('ts_dict', 'ts_legacy', 'e_us')), \
+                 dictGetDateTime('ts_dict', 'ts_legacy', 'e_ns'), \
+                 toYear(dictGetDateTime('ts_dict', 'ts_legacy', 'e_ns')), \
+                 dictGetDateTime('ts_dict', 'ts_legacy', 'missing_key'), \
+                 dictGetDateTime('ts_dict', 'ts3', 'e_ms'), \
+                 toYear(dictGetDateTime('ts_dict', 'ts3', 'e_ms')), \
+                 dictGetDateTime('ts_dict', 'ts0', 'e_ms'), \
+                 dictGetDateTime('ts_dict', 'epoch_i', 'e_ms'), \
+                 toYear(dictGetDateTime('ts_dict', 'epoch_i', 'e_ms')), \
+                 dictGetDateTime('ts_dict', 'epoch_s', 'e_ms')",
                 None,
             )
             .unwrap();
         assert_eq!(
             r.rows,
             vec![vec![
+                JsonValue::Int(1_776_602_096_789),
+                JsonValue::Int(2026),
+                JsonValue::Int(1_776_602_096),
+                JsonValue::Int(2026),
                 JsonValue::Int(1_776_602_096_789_000),
+                JsonValue::Int(2026),
+                JsonValue::Int(1_776_602_096_789_123_456),
+                JsonValue::Int(2026),
+                JsonValue::Int(1_776_556_800_000),
                 JsonValue::Int(1_776_602_096_789),
                 JsonValue::Int(2026),
                 JsonValue::Int(1_776_602_096),
@@ -4027,11 +4196,14 @@ mod dictionary_semantics_tests {
         );
         drop(db);
 
-        // Two replicas opening the same legacy DateTime64(6) definition at different log points
-        // (Replica A with 0 rows at load time and row added later; Replica B with a .789 row
-        // already persisted) must agree on precision 6 and return identical dictGetDateTime values.
+        // Two replicas opening the same legacy v1.12.0 definition with completely different row
+        // histories (Replica A opens with 0 rows and later inserts e1 + an extra us-precision row
+        // e2; Replica B opens with e1 already persisted and no e2; Replica C installs a snapshot
+        // exported from Replica B) must return identical dictGetDateTime values on every key and
+        // on missing keys.
         let rep_a_dir = temp_dir("legacy_dt_rep_a");
         let rep_b_dir = temp_dir("legacy_dt_rep_b");
+        let rep_c_dir = temp_dir("legacy_dt_rep_c");
         fs::create_dir_all(rep_a_dir.join("dictionaries")).unwrap();
         fs::create_dir_all(rep_b_dir.join("dictionaries")).unwrap();
         let def_only_json = r#"{"version":1,"def":{"name":"dt_det","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts","type":"DateTime64(6)","default":0}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[]}"#;
@@ -4043,26 +4215,50 @@ mod dictionary_semantics_tests {
             db_a.dictionaries()
                 .upsert_rows(
                     "dt_det",
-                    vec![BTreeMap::from([
-                        ("id".into(), DictValue::String("e1".into())),
-                        ("ts".into(), DictValue::String("2026-04-19 12:34:56.789".into())),
-                    ])],
+                    vec![
+                        BTreeMap::from([
+                            ("id".into(), DictValue::String("e1".into())),
+                            ("ts".into(), DictValue::String("2026-04-19 12:34:56.789".into())),
+                        ]),
+                        BTreeMap::from([
+                            ("id".into(), DictValue::String("e2".into())),
+                            ("ts".into(), DictValue::String("2026-04-19 12:34:56.123456".into())),
+                        ]),
+                    ],
                 )
                 .unwrap();
             let db_b = TrajectDb::open(DbConfig::new(&rep_b_dir)).unwrap();
-            assert_eq!(db_a.dictionaries().attr_datetime_precision("dt_det", "ts"), Some(6));
-            assert_eq!(db_b.dictionaries().attr_datetime_precision("dt_det", "ts"), Some(6));
-            let ra = db_a
-                .query_as_role("SELECT dictGetDateTime('dt_det', 'ts', 'e1')", None)
-                .unwrap();
-            let rb = db_b
-                .query_as_role("SELECT dictGetDateTime('dt_det', 'ts', 'e1')", None)
-                .unwrap();
-            assert_eq!(ra.rows, vec![vec![JsonValue::Int(1_776_602_096_789_000)]]);
-            assert_eq!(ra.rows, rb.rows);
+            let snap_bytes = db_b.dictionaries().export_state_bytes().unwrap();
+            let db_c = TrajectDb::open(DbConfig::new(&rep_c_dir)).unwrap();
+            db_c.dictionaries().import_state_bytes(&snap_bytes).unwrap();
+
+            for (label, d) in [("rep_a", &db_a), ("rep_b", &db_b), ("rep_c_snap", &db_c)] {
+                assert_eq!(
+                    d.dictionaries().attr_datetime_precision_spec("dt_det", "ts"),
+                    Some(AttrDatetimePrecision::LegacyFromValue),
+                    "{label}: legacy definition must keep LegacyFromValue across open/snapshot"
+                );
+                let r = d
+                    .query_as_role(
+                        "SELECT dictGetDateTime('dt_det', 'ts', 'e1'), \
+                         toYear(dictGetDateTime('dt_det', 'ts', 'e1')), \
+                         dictGetDateTime('dt_det', 'ts', 'missing')",
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    r.rows,
+                    vec![vec![
+                        JsonValue::Int(1_776_602_096_789),
+                        JsonValue::Int(2026),
+                        JsonValue::Int(0),
+                    ]],
+                    "{label}: deterministic legacy DateTime64(3) read"
+                );
+            }
         }
 
-        // Explicit DateTime64(6) keeps precision 6 across reopen even if rows have .789.
+        // Explicit DateTime64(6) keeps Explicit(6) across reopen even if rows have .789.
         let dir2 = temp_dir("explicit_dt6");
         {
             let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
@@ -4084,7 +4280,10 @@ mod dictionary_semantics_tests {
         }
         {
             let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
-            assert_eq!(db2.dictionaries().attr_datetime_precision("dt6", "ts"), Some(6));
+            assert_eq!(
+                db2.dictionaries().attr_datetime_precision_spec("dt6", "ts"),
+                Some(AttrDatetimePrecision::Explicit(6))
+            );
             let r = db2
                 .query_as_role("SELECT dictGetDateTime('dt6', 'ts', 'e1')", None)
                 .unwrap();
@@ -4093,6 +4292,7 @@ mod dictionary_semantics_tests {
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(rep_a_dir);
         let _ = fs::remove_dir_all(rep_b_dir);
+        let _ = fs::remove_dir_all(rep_c_dir);
         let _ = fs::remove_dir_all(dir2);
     }
 
@@ -5297,19 +5497,34 @@ mod dictionary_semantics_tests {
         let dir_parts = temp_dir("l1_parts_preserve");
         fs::create_dir_all(dir_open.join("dictionaries")).unwrap();
 
-        // Persisted dictionary holding level-1 / legacy stored values that level-2 `coerce` would
-        // rewrite: nested JSON-quoted DateTime64 row & default, string Int64 row ("42"), and
-        // float Int64 default (1.5).
-        let persisted_dict = r#"{"version":1,"def":{"name":"l1_dict","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts","type":"DateTime64(3)","datetime_precision":3,"default":"\"2026-04-19 00:00:00.000\""},{"name":"n","type":"Int64","default":1.5}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"k1","ts":"\"2026-04-19 12:34:56.789\"","n":"42"}]}"#;
-        fs::write(dir_open.join("dictionaries").join("l1_dict.json"), persisted_dict).unwrap();
+        // Exact persisted bytes written by baseline `dev`:
+        // - `CREATE DICTIONARY` stores raw `DEFAULT` values (Bool DEFAULT 1, Float64 DEFAULT 0,
+        //   String DEFAULT 1, Int64 DEFAULT '42', Int64 DEFAULT 1.5).
+        // - A row inserted without attributes stores those raw defaults (`k_omitted`), while a
+        //   DateTime64 row stores baseline `dev`'s JSON-quoted timestamp string.
+        let dev_persisted_dict = r#"{"version":1,"def":{"name":"l1_dict","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"flag","type":"Bool","default":1},{"name":"x","type":"Float64","default":0},{"name":"s","type":"String","default":1},{"name":"n","type":"Int64","default":"42"},{"name":"f_int","type":"Int64","default":1.5},{"name":"ts","type":"DateTime64(6)","default":0}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"k_omitted","flag":1,"x":0,"s":1,"n":"42","f_int":1.5,"ts":"\"2026-04-19 12:34:56.789\""}]}"#;
+        fs::write(
+            dir_open.join("dictionaries").join("l1_dict.json"),
+            dev_persisted_dict,
+        )
+        .unwrap();
 
-        // 1. Store open (no ApplyLevelScope) must preserve stored values verbatim.
+        // Also include an already-coerced level-2 dictionary covering every DictionaryAttrType
+        // variant to verify open/snapshot coercion is an exact no-op on valid level-2 values.
+        let l2_persisted_dict = r#"{"version":1,"def":{"name":"l2_dict","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"b","type":"Bool","default":true},{"name":"i","type":"Int64","default":42},{"name":"u","type":"UInt64","default":"18446744073709551615"},{"name":"f","type":"Float64","default":1.5},{"name":"s","type":"String","default":"x"},{"name":"ts","type":"DateTime64(3)","datetime_precision":3,"default":"2026-04-19 00:00:00.000"},{"name":"opt","type":"Nullable(Int64)","default":null}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"r1","b":true,"i":42,"u":"18446744073709551615","f":1.5,"s":"x","ts":"2026-04-19 12:34:56.789","opt":null}]}"#;
+        fs::write(
+            dir_open.join("dictionaries").join("l2_dict.json"),
+            l2_persisted_dict,
+        )
+        .unwrap();
+
+        // 1. Store open (no ApplyLevelScope).
         let store_open = DictionaryStore::open(&dir_open).unwrap();
-        // 2. Single-document snapshot import (no ApplyLevelScope) must preserve stored values.
+        // 2. Single-document snapshot import (no ApplyLevelScope).
         let export_bytes = store_open.export_state_bytes().unwrap();
         let store_snap = DictionaryStore::open(&dir_snap).unwrap();
         store_snap.import_state_bytes(&export_bytes).unwrap();
-        // 3. Streaming snapshot parts import (no ApplyLevelScope) must preserve stored values.
+        // 3. Streaming snapshot parts import (no ApplyLevelScope).
         let mut defs_doc = None;
         let mut row_parts = Vec::new();
         store_open
@@ -5336,53 +5551,351 @@ mod dictionary_semantics_tests {
             let def = store.get_dictionary("l1_dict").unwrap().unwrap();
             assert_eq!(
                 def.attributes[0].default_value,
-                DictValue::String("\"2026-04-19 00:00:00.000\"".into()),
-                "{label}: DateTime64 default must not be rewritten on load"
+                DictValue::Bool(true),
+                "{label}: Bool DEFAULT 1 coerces to Bool(true)"
             );
             assert_eq!(
                 def.attributes[1].default_value,
-                DictValue::Float64(1.5),
-                "{label}: Int64 float default must not be coerced on load"
+                DictValue::Float64(0.0),
+                "{label}: Float64 DEFAULT 0 coerces to Float64(0.0)"
+            );
+            assert_eq!(
+                def.attributes[2].default_value,
+                DictValue::String("1".into()),
+                "{label}: String DEFAULT 1 coerces to String(\"1\")"
+            );
+            assert_eq!(
+                def.attributes[3].default_value,
+                DictValue::Int64(42),
+                "{label}: Int64 DEFAULT '42' coerces to Int64(42)"
+            );
+            assert_eq!(
+                def.attributes[4].default_value,
+                DictValue::String("1.5".into()),
+                "{label}: Int64 DEFAULT 1.5 keeps baseline String(\"1.5\") instead of level-2 Int64(1)"
             );
 
-            // Under level-1 replicated apply, stored values are returned verbatim (dev parity).
+            // Row stored with raw defaults on baseline dev coerces identically on open/import.
             with_raft_apply_entry_for_test(0, 41, || {
                 let _l1 = ApplyLevelScope::enter(1);
                 assert_eq!(
-                    store.dict_get("l1_dict", "ts", &DictKey::single("k1")).unwrap(),
-                    Some(DictValue::String("\"2026-04-19 12:34:56.789\"".into())),
-                    "{label}: level-1 read must see raw stored DateTime64 string"
+                    store
+                        .dict_get("l1_dict", "flag", &DictKey::single("k_omitted"))
+                        .unwrap(),
+                    Some(DictValue::Bool(true)),
+                    "{label}: level-1 row flag"
                 );
                 assert_eq!(
-                    store.dict_get("l1_dict", "n", &DictKey::single("k1")).unwrap(),
-                    Some(DictValue::String("42".into())),
-                    "{label}: level-1 read must see raw stored Int64 string"
+                    store
+                        .dict_get("l1_dict", "x", &DictKey::single("k_omitted"))
+                        .unwrap(),
+                    Some(DictValue::Float64(0.0)),
+                    "{label}: level-1 row x"
+                );
+                assert_eq!(
+                    store
+                        .dict_get("l1_dict", "s", &DictKey::single("k_omitted"))
+                        .unwrap(),
+                    Some(DictValue::String("1".into())),
+                    "{label}: level-1 row s"
+                );
+                assert_eq!(
+                    store
+                        .dict_get("l1_dict", "n", &DictKey::single("k_omitted"))
+                        .unwrap(),
+                    Some(DictValue::Int64(42)),
+                    "{label}: level-1 row n"
+                );
+                assert_eq!(
+                    store
+                        .dict_get("l1_dict", "f_int", &DictKey::single("k_omitted"))
+                        .unwrap(),
+                    Some(DictValue::String("1.5".into())),
+                    "{label}: level-1 row f_int keeps String(\"1.5\")"
+                );
+                assert_eq!(
+                    store
+                        .dict_get("l1_dict", "ts", &DictKey::single("k_omitted"))
+                        .unwrap(),
+                    Some(DictValue::String("\"2026-04-19 12:34:56.789\"".into())),
+                    "{label}: level-1 read sees stored quoted DateTime64 string without extra quoting"
                 );
             });
 
-            // Re-exporting still preserves the exact stored values verbatim.
-            let reexported = String::from_utf8(store.export_state_bytes().unwrap()).unwrap();
-            assert!(
-                reexported.contains(r#""n":"42""#),
-                "{label}: re-export must preserve stored string '42': {reexported}"
-            );
-            assert!(
-                reexported.contains(r#""ts":"\"2026-04-19 12:34:56.789\"""#),
-                "{label}: re-export must preserve stored DateTime64 string: {reexported}"
-            );
-
-            // Level-2 / direct read unwraps legacy nested DateTime64 quotes on the fly without
-            // mutating the persisted state.
+            // Direct/level-2 read unwraps legacy nested DateTime64 quotes on the fly.
             assert_eq!(
-                store.dict_get("l1_dict", "ts", &DictKey::single("k1")).unwrap(),
+                store
+                    .dict_get("l1_dict", "ts", &DictKey::single("k_omitted"))
+                    .unwrap(),
                 Some(DictValue::String("2026-04-19 12:34:56.789".into())),
                 "{label}: direct read unwraps legacy DateTime64 quotes"
+            );
+
+            // Already-valid level-2 values round-trip as an exact no-op.
+            let l2_def = store.get_dictionary("l2_dict").unwrap().unwrap();
+            assert_eq!(l2_def.attributes[0].default_value, DictValue::Bool(true));
+            assert_eq!(l2_def.attributes[1].default_value, DictValue::Int64(42));
+            assert_eq!(
+                l2_def.attributes[2].default_value,
+                DictValue::UInt64(u64::MAX)
+            );
+            assert_eq!(l2_def.attributes[3].default_value, DictValue::Float64(1.5));
+            assert_eq!(
+                l2_def.attributes[4].default_value,
+                DictValue::String("x".into())
+            );
+            assert_eq!(
+                l2_def.attributes[5].default_value,
+                DictValue::String("2026-04-19 00:00:00.000".into())
+            );
+            assert_eq!(l2_def.attributes[6].default_value, DictValue::Null);
+            assert_eq!(
+                store.dict_get("l2_dict", "u", &DictKey::single("r1")).unwrap(),
+                Some(DictValue::UInt64(u64::MAX))
+            );
+            assert_eq!(
+                store.dict_get("l2_dict", "ts", &DictKey::single("r1")).unwrap(),
+                Some(DictValue::String("2026-04-19 12:34:56.789".into()))
+            );
+            assert_eq!(
+                store.dict_get("l2_dict", "opt", &DictKey::single("r1")).unwrap(),
+                Some(DictValue::Null)
             );
         }
 
         let _ = fs::remove_dir_all(dir_open);
         let _ = fs::remove_dir_all(dir_snap);
         let _ = fs::remove_dir_all(dir_parts);
+    }
+
+    #[test]
+    fn replicated_apply_show_and_system_dictionaries_never_refresh_expired_file_dict() {
+        let dir = temp_dir("rep_show_sys_dict_no_refresh");
+        let file_path = dir.join("items.json");
+        fs::write(&file_path, r#"[{"id":"k1","v":"v1"}]"#).unwrap();
+
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.dictionaries()
+            .create_dictionary(
+                DictionaryDef::new(
+                    "f_sys",
+                    DictionaryLayout::Hashed,
+                    vec!["id".into()],
+                    vec![DictionaryAttrDef::new(
+                        "v",
+                        DictionaryAttrType::String,
+                        DictValue::String(String::new()),
+                    )],
+                    DictionarySource::JsonFile(file_path.clone()),
+                    1,
+                ),
+                false,
+            )
+            .unwrap();
+
+        // Update file to 2 rows and expire LIFETIME.
+        fs::write(&file_path, r#"[{"id":"k1","v":"v2"},{"id":"k2","v":"v2"}]"#).unwrap();
+        backdate_dict(db.dictionaries(), "f_sys", 10);
+
+        // 1. Level-1 replicated apply: system.dictionaries and SHOW DICTIONARIES must NOT
+        //    refresh the expired FILE dictionary.
+        with_raft_apply_entry_for_test(0, 71, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            let sys = db
+                .query_as_role(
+                    "SELECT name, element_count FROM system.dictionaries WHERE name = 'f_sys'",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                sys.rows,
+                vec![vec![JsonValue::String("f_sys".into()), JsonValue::Int(1)]]
+            );
+            let show = db.query_as_role("SHOW DICTIONARIES", None).unwrap();
+            assert_eq!(show.rows[0][3], JsonValue::Int(1));
+        });
+        assert_eq!(db.dictionaries().entry_count("f_sys").unwrap(), 1);
+
+        // 2. Level-less ReplicatedApplyGuard: also must NOT refresh.
+        {
+            let _guard = crate::engine::ReplicatedApplyGuard::enter(0);
+            let sys = db
+                .query_as_role(
+                    "SELECT name, element_count FROM system.dictionaries WHERE name = 'f_sys'",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                sys.rows,
+                vec![vec![JsonValue::String("f_sys".into()), JsonValue::Int(1)]]
+            );
+            let show = db.query_as_role("SHOW DICTIONARIES", None).unwrap();
+            assert_eq!(show.rows[0][3], JsonValue::Int(1));
+        }
+        assert_eq!(db.dictionaries().entry_count("f_sys").unwrap(), 1);
+
+        // 3. Level-2 replicated apply: also must NOT refresh.
+        with_raft_apply_entry_for_test(0, 72, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            let sys = db
+                .query_as_role(
+                    "SELECT name, element_count FROM system.dictionaries WHERE name = 'f_sys'",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                sys.rows,
+                vec![vec![JsonValue::String("f_sys".into()), JsonValue::Int(1)]]
+            );
+            let show = db.query_as_role("SHOW DICTIONARIES", None).unwrap();
+            assert_eq!(show.rows[0][3], JsonValue::Int(1));
+        });
+        assert_eq!(db.dictionaries().entry_count("f_sys").unwrap(), 1);
+
+        // 4. Direct standalone query outside replicated apply still refreshes.
+        let show_direct = db.query_as_role("SHOW DICTIONARIES", None).unwrap();
+        assert_eq!(show_direct.rows[0][3], JsonValue::Int(2));
+        assert_eq!(db.dictionaries().entry_count("f_sys").unwrap(), 2);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn level2_replicated_dict_lookup_missing_dict_or_attr_returns_deterministic_invalid_argument() {
+        let dir = temp_dir("l2_lookup_missing_det");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query_as_role(
+            "CREATE TABLE out_vals (v String) ENGINE = MergeTree() ORDER BY v",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY existing_d (id String, known String DEFAULT '') PRIMARY KEY id \
+             LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+
+        let queries = [
+            "SELECT dictGet('missing_d', 'a', 'k')",
+            "SELECT dictGetOrDefault('missing_d', 'a', 'k', 'fb')",
+            "SELECT dictGetOrNull('missing_d', 'a', 'k')",
+            "SELECT dictHas('missing_d', 'k')",
+            "INSERT INTO out_vals VALUES (dictGet('missing_d', 'a', 'k'))",
+            "CREATE DICTIONARY d_bad_default (id String, v String DEFAULT dictGet('missing_d', 'a', 'k')) PRIMARY KEY id LAYOUT(HASHED()) LIFETIME(0)",
+            "SELECT dictGet('existing_d', 'missing_attr', 'k')",
+            "SELECT dictGetOrDefault('existing_d', 'missing_attr', 'k', 'fb')",
+            "SELECT dictGetOrNull('existing_d', 'missing_attr', 'k')",
+            "INSERT INTO out_vals VALUES (dictGet('existing_d', 'missing_attr', 'k'))",
+        ];
+
+        // Direct calls preserve NotFound.
+        for q in &queries {
+            let err = db.query_as_role(q, None).unwrap_err();
+            assert!(
+                matches!(err, DbError::NotFound(_)),
+                "direct query `{q}` must return NotFound, got {err:?}"
+            );
+        }
+
+        // Level-2 replicated apply maps missing dictionary/attribute errors to deterministic
+        // InvalidArgument so non-proposing replicas record the outcome instead of halting.
+        with_raft_apply_entry_for_test(0, 81, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            for q in &queries {
+                let err = db.query_as_role(q, None).unwrap_err();
+                assert!(
+                    matches!(err, DbError::InvalidArgument(_)),
+                    "level-2 replicated `{q}` must return InvalidArgument, got {err:?}"
+                );
+                assert!(
+                    crate::cluster::multi_raft::is_recordable_apply_error_for_test(&err, false),
+                    "level-2 replicated `{q}` error must be recordable on followers: {err:?}"
+                );
+            }
+        });
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn level2_replicated_reload_halts_on_locally_unavailable_source_table() {
+        let dir = temp_dir("l2_reload_unavail_tbl");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query_as_role(
+                "CREATE TABLE src_held (id String, v String) ENGINE = MergeTree() ORDER BY id",
+                None,
+            )
+            .unwrap();
+            db.query_as_role("INSERT INTO src_held VALUES ('k1', 'v1')", None)
+                .unwrap();
+            db.query_as_role(
+                "CREATE DICTIONARY d_held (id String, v String DEFAULT '') PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE(TABLE 'src_held')) LAYOUT(HASHED()) LIFETIME(0)",
+                None,
+            )
+            .unwrap();
+        }
+
+        // Replace src_held's catalog entry with a corrupt schema entry so reopen holds src_held
+        // unavailable locally (removing any pending .ddl delta files so replay uses catalog.json).
+        let ct_dir = dir.join("custom_tables");
+        for entry in fs::read_dir(&ct_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("ddl") {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        fs::write(
+            ct_dir.join("catalog.json"),
+            r#"{"version":1,"tables":[{"name":"src_held","columns":[{"name":"id","type":"NoSuchType999"}],"engine":{"kind":"InvalidEngine999"}}]}"#,
+        )
+        .unwrap();
+
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert!(
+            db.custom_tables().sql_table_name("src_held").is_none(),
+            "held unavailable table must not be in active tables"
+        );
+        assert!(
+            matches!(
+                db.custom_tables().ensure_not_unavailable("src_held", "test"),
+                Err(DbError::Corruption(_))
+            ),
+            "src_held must be held unavailable"
+        );
+
+        // Both level-2 replicated RELOAD DICTIONARY and SYSTEM RELOAD DICTIONARIES must return
+        // Corruption (not recordable -> replica halts instead of diverging from healthy replicas).
+        with_raft_apply_entry_for_test(0, 91, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            let reload_err = db
+                .query_as_role("RELOAD DICTIONARY d_held", None)
+                .unwrap_err();
+            assert!(
+                matches!(reload_err, DbError::Corruption(_)),
+                "level-2 RELOAD DICTIONARY on unavailable table must return Corruption, got {reload_err:?}"
+            );
+            assert!(
+                !crate::cluster::multi_raft::is_recordable_apply_error_for_test(&reload_err, false),
+                "Corruption error must halt follower apply: {reload_err:?}"
+            );
+
+            let sys_err = db
+                .query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+                .unwrap_err();
+            assert!(
+                matches!(sys_err, DbError::Corruption(_)),
+                "level-2 SYSTEM RELOAD DICTIONARIES on unavailable table must return Corruption, got {sys_err:?}"
+            );
+            assert!(
+                !crate::cluster::multi_raft::is_recordable_apply_error_for_test(&sys_err, false),
+                "Corruption error must halt follower apply: {sys_err:?}"
+            );
+        });
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

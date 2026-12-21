@@ -755,6 +755,17 @@ pub(crate) fn with_raft_apply_entry_for_test<R>(
     f()
 }
 
+/// Test helper exposing `AppliedEntryError::from_apply_error(...).is_some()` for unit tests
+/// outside `multi_raft` to verify whether a replicated apply error is recorded deterministically
+/// (`true`) or halts apply (`false`).
+#[cfg(test)]
+pub(crate) fn is_recordable_apply_error_for_test(
+    err: &DbError,
+    is_locally_proposed: bool,
+) -> bool {
+    AppliedEntryError::from_apply_error(err, is_locally_proposed).is_some()
+}
+
 /// Run `f` on this thread as if Raft log entry `(shard_id, raft_index)` were being applied with
 /// the leader's log timestamp `floor_ns`. `stamped` selects an `execute_ddl_at` entry (cutoff and
 /// delete-row rule from the entry) instead of a legacy `execute_ddl` entry.

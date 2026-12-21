@@ -7857,14 +7857,16 @@ pub(crate) fn execute_statement_inner(
                     }
                 })
                 .map(|d| {
-                    match &d.source {
-                        DictionarySource::JsonFile(_) => {
-                            db.dictionaries().maybe_auto_refresh_file(&d.name);
+                    if !crate::cluster::apply_level::dict_in_replicated_apply() {
+                        match &d.source {
+                            DictionarySource::JsonFile(_) => {
+                                db.dictionaries().maybe_auto_refresh_file(&d.name);
+                            }
+                            DictionarySource::Table(_) => {
+                                maybe_auto_refresh_table_dict_in_db(db, &d.name);
+                            }
+                            DictionarySource::Inline => {}
                         }
-                        DictionarySource::Table(_) => {
-                            maybe_auto_refresh_table_dict_in_db(db, &d.name);
-                        }
-                        DictionarySource::Inline => {}
                     }
                     let cnt = db.dictionaries().entry_count(&d.name).unwrap_or(0);
                     vec![
@@ -9225,7 +9227,12 @@ pub(crate) fn execute_statement_inner(
                                 start,
                             ));
                         }
-                        ensure_custom_table_available_for_sql(db, tbl, "RELOAD DICTIONARY")?;
+                        // Check local corrupt-unavailable hold before returning deterministic
+                        // `InvalidArgument` in level-2 replicated apply (or `NotFound` directly)
+                        // so a replica with a locally held-unavailable source table halts apply
+                        // with `Corruption` instead of diverging from healthy replicas.
+                        db.custom_tables()
+                            .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
                         if crate::cluster::apply_level::dict_in_replicated_apply() {
                             return Err(DbError::InvalidArgument(format!(
                                 "source table '{tbl}' for dictionary '{name}' not found"
@@ -9908,6 +9915,11 @@ pub(crate) fn execute_statement_inner(
                                     if legacy_apply {
                                         let _ = db.dictionaries().reload_dictionary(&d.name);
                                         reloaded += 1;
+                                    } else if in_replicated {
+                                        db.custom_tables().ensure_not_unavailable(
+                                            tbl,
+                                            "SYSTEM RELOAD DICTIONARIES",
+                                        )?;
                                     }
                                     continue;
                                 };
@@ -42614,7 +42626,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     }
                 };
                 let dt_prec = if name == "DICTGETDATETIME" {
-                    store.attr_datetime_precision(&dict_name, &attr_name)
+                    store
+                        .attr_datetime_precision_spec(&dict_name, &attr_name)
+                        .map(|spec| {
+                            crate::storage::dictionaries::resolve_datetime_precision_for_value(
+                                spec, &raw,
+                            )
+                        })
                 } else {
                     None
                 };
@@ -42656,7 +42674,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         if crate::cluster::apply_level::dict_apply_semantics_at_least(
                             crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
                         ) {
-                            ctx.record_eval_error(err);
+                            ctx.record_eval_error(normalize_dict_lookup_error_for_apply(err));
                             JsonValue::Null
                         } else {
                             eval_expr(def_arg, row, ctx)
@@ -45529,6 +45547,21 @@ fn format_dict_key_part(v: &JsonValue) -> String {
 }
 
 #[inline]
+fn normalize_dict_lookup_error_for_apply(err: DbError) -> DbError {
+    match err {
+        DbError::NotFound(msg)
+            if crate::cluster::apply_level::dict_in_replicated_apply()
+                && !crate::cluster::apply_level::dict_replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                ) =>
+        {
+            DbError::InvalidArgument(msg)
+        }
+        other => other,
+    }
+}
+
+#[inline]
 fn record_dict_lookup_error(ctx: &EvalContext, err: DbError) {
     match err {
         DbError::PermissionDenied(_) => ctx.record_eval_error(err),
@@ -45536,7 +45569,7 @@ fn record_dict_lookup_error(ctx: &EvalContext, err: DbError) {
             if crate::cluster::apply_level::dict_apply_semantics_at_least(
                 crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
             ) {
-                ctx.record_eval_error(other);
+                ctx.record_eval_error(normalize_dict_lookup_error_for_apply(other));
             }
         }
     }
@@ -47983,7 +48016,9 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
     {
         let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
         let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
-        if let Some(prec) = store.attr_datetime_precision(&dict_name, &attr_name) {
+        if let Some(spec) = store.attr_datetime_precision_spec(&dict_name, &attr_name) {
+            let prec =
+                crate::storage::dictionaries::resolve_datetime_precision_for_value(spec, &v);
             let mult = 10_i64.pow((9 - prec.min(9)) as u32);
             return Some(i.saturating_mul(mult));
         }
@@ -101725,14 +101760,16 @@ fn materialize_system_table(
                 {
                     continue;
                 }
-                match &d.source {
-                    DictionarySource::JsonFile(_) => {
-                        db.dictionaries().maybe_auto_refresh_file(&d.name);
+                if !crate::cluster::apply_level::dict_in_replicated_apply() {
+                    match &d.source {
+                        DictionarySource::JsonFile(_) => {
+                            db.dictionaries().maybe_auto_refresh_file(&d.name);
+                        }
+                        DictionarySource::Table(_) => {
+                            maybe_auto_refresh_table_dict_in_db(db, &d.name);
+                        }
+                        DictionarySource::Inline => {}
                     }
-                    DictionarySource::Table(_) => {
-                        maybe_auto_refresh_table_dict_in_db(db, &d.name);
-                    }
-                    DictionarySource::Inline => {}
                 }
                 let cnt = db.dictionaries().entry_count(&d.name).unwrap_or(0);
                 let src = match &d.source {
