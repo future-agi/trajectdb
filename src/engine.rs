@@ -2368,9 +2368,13 @@ pub struct BuiltinColumnExtension {
     pub default_value: Option<JsonValue>,
     /// Optional SQL default expression (e.g. `now()`, `'v1'`).
     pub default_expr: Option<String>,
-    /// Optional nanosecond timestamp watermark set by `CLEAR COLUMN`: rows with timestamp
-    /// `< cleared_before_ns` return the default value / `NULL` instead of historical attributes.
+    /// Optional nanosecond timestamp watermark set by `CLEAR COLUMN` (legacy / non-span tables):
+    /// rows with timestamp `< cleared_before_ns` return the default value / `NULL`.
     pub cleared_before_ns: Option<i64>,
+    /// Monotonic write-order clear epoch set by `ALTER TABLE spans CLEAR COLUMN`: spans committed
+    /// before this epoch (`write_epoch < cleared_at_epoch`) return the default value / `NULL`,
+    /// regardless of their own `start_ns`/`end_ns` timestamps. `0` means never cleared by epoch.
+    pub cleared_at_epoch: u64,
     /// Highest `(raft_index, step_ordinal)` per shard that applied `CLEAR COLUMN` (`TRA-396`).
     #[doc(hidden)]
     pub cleared_raft_steps: BTreeMap<u32, (u64, u32)>,
@@ -2389,9 +2393,16 @@ impl BuiltinColumnExtension {
             default_value: None,
             default_expr: None,
             cleared_before_ns: None,
+            cleared_at_epoch: 0,
             cleared_raft_steps: BTreeMap::new(),
             nullable,
         }
+    }
+
+    /// Returns `true` when `CLEAR COLUMN` has ever masked historical rows for this extension.
+    #[inline]
+    pub fn is_cleared(&self) -> bool {
+        self.cleared_at_epoch > 0 || self.cleared_before_ns.is_some()
     }
 
     pub fn to_json(&self) -> JsonValue {
@@ -2410,6 +2421,12 @@ impl BuiltinColumnExtension {
         }
         if let Some(ts) = self.cleared_before_ns {
             m.insert("cleared_before_ns".into(), JsonValue::Int(ts));
+        }
+        if self.cleared_at_epoch > 0 {
+            m.insert(
+                "cleared_at_epoch".into(),
+                JsonValue::Int(self.cleared_at_epoch as i64),
+            );
         }
         if !self.cleared_raft_steps.is_empty() {
             let mut sm = BTreeMap::new();
@@ -2457,6 +2474,10 @@ impl BuiltinColumnExtension {
             .and_then(|x| x.as_str())
             .map(|s| s.to_string());
         let cleared_before_ns = v.get("cleared_before_ns").and_then(|x| x.as_i64());
+        let cleared_at_epoch = v
+            .get("cleared_at_epoch")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
         let mut cleared_raft_steps = BTreeMap::new();
         if let Some(obj) = v.get("cleared_raft_steps").and_then(|x| x.as_object()) {
             for (k, val) in obj {
@@ -2482,10 +2503,17 @@ impl BuiltinColumnExtension {
             default_value,
             default_expr,
             cleared_before_ns,
+            cleared_at_epoch,
             cleared_raft_steps,
             nullable,
         })
     }
+}
+
+#[derive(Debug, Default, Clone)]
+struct BuiltinExtensionsState {
+    tables: BTreeMap<String, Vec<BuiltinColumnExtension>>,
+    clear_epochs: BTreeMap<String, u64>,
 }
 
 const BUILTIN_SCHEMA_EXTENSIONS_FILE: &str = "builtin_schema_extensions.json";
@@ -2604,11 +2632,9 @@ fn is_core_builtin_column(table: &str, col_name: &str) -> bool {
     }
 }
 
-fn serialize_builtin_schema_extensions(
-    map: &BTreeMap<String, Vec<BuiltinColumnExtension>>,
-) -> Vec<u8> {
+fn serialize_builtin_schema_extensions(state: &BuiltinExtensionsState) -> Vec<u8> {
     let mut tables_obj = BTreeMap::new();
-    for (tbl, cols) in map {
+    for (tbl, cols) in &state.tables {
         tables_obj.insert(
             tbl.clone(),
             JsonValue::Array(cols.iter().map(BuiltinColumnExtension::to_json).collect()),
@@ -2620,24 +2646,33 @@ fn serialize_builtin_schema_extensions(
         JsonValue::String("trajectdb_builtin_schema_extensions_v1".into()),
     );
     root.insert("tables".into(), JsonValue::Object(tables_obj));
+    if !state.clear_epochs.is_empty() {
+        let mut ep_obj = BTreeMap::new();
+        for (tbl, &ep) in &state.clear_epochs {
+            if ep > 0 {
+                ep_obj.insert(tbl.clone(), JsonValue::Int(ep as i64));
+            }
+        }
+        if !ep_obj.is_empty() {
+            root.insert("table_clear_epochs".into(), JsonValue::Object(ep_obj));
+        }
+    }
     JsonValue::Object(root)
         .to_canonical_string()
         .into_bytes()
 }
 
-fn load_builtin_schema_extensions(
-    storage_root: &Path,
-) -> Result<BTreeMap<String, Vec<BuiltinColumnExtension>>> {
+fn load_builtin_schema_extensions(storage_root: &Path) -> Result<BuiltinExtensionsState> {
     let path = storage_root.join(BUILTIN_SCHEMA_EXTENSIONS_FILE);
     if !path.exists() {
-        return Ok(BTreeMap::new());
+        return Ok(BuiltinExtensionsState::default());
     }
     let txt = fs::read_to_string(&path)?;
     if txt.trim().is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(BuiltinExtensionsState::default());
     }
     let parsed = crate::codec::json::parse(&txt)?;
-    let mut out = BTreeMap::new();
+    let mut out = BuiltinExtensionsState::default();
     if let Some(tables) = parsed.get("tables").and_then(|v| v.as_object()) {
         for (tbl, arr_val) in tables {
             let Some(canonical) = normalize_builtin_ext_table(tbl) else {
@@ -2647,10 +2682,35 @@ fn load_builtin_schema_extensions(
                 continue;
             };
             let mut cols = Vec::with_capacity(arr.len());
+            let mut max_col_epoch = 0u64;
             for item in arr {
-                cols.push(BuiltinColumnExtension::from_json(item)?);
+                let col = BuiltinColumnExtension::from_json(item)?;
+                max_col_epoch = max_col_epoch.max(col.cleared_at_epoch);
+                cols.push(col);
             }
-            out.insert(canonical.to_string(), cols);
+            if max_col_epoch > 0 {
+                out.clear_epochs
+                    .entry(canonical.to_string())
+                    .and_modify(|e| *e = (*e).max(max_col_epoch))
+                    .or_insert(max_col_epoch);
+            }
+            out.tables.insert(canonical.to_string(), cols);
+        }
+    }
+    if let Some(epochs) = parsed
+        .get("table_clear_epochs")
+        .and_then(|v| v.as_object())
+    {
+        for (tbl, ep_val) in epochs {
+            if let Some(canonical) = normalize_builtin_ext_table(tbl)
+                && let Some(ep) = ep_val.as_u64()
+                && ep > 0
+            {
+                out.clear_epochs
+                    .entry(canonical.to_string())
+                    .and_modify(|e| *e = (*e).max(ep))
+                    .or_insert(ep);
+            }
         }
     }
     Ok(out)
@@ -2658,10 +2718,10 @@ fn load_builtin_schema_extensions(
 
 fn persist_builtin_schema_extensions(
     storage_root: &Path,
-    map: &BTreeMap<String, Vec<BuiltinColumnExtension>>,
+    state: &BuiltinExtensionsState,
 ) -> Result<Vec<u8>> {
     use std::io::Write;
-    let bytes = serialize_builtin_schema_extensions(map);
+    let bytes = serialize_builtin_schema_extensions(state);
     let path = storage_root.join(BUILTIN_SCHEMA_EXTENSIONS_FILE);
     let tmp = storage_root.join(format!("{BUILTIN_SCHEMA_EXTENSIONS_FILE}.tmp"));
     {
@@ -3193,7 +3253,10 @@ pub struct TrajectDb {
     external_lake_catalog: Arc<RwLock<Arc<ExternalTableCatalog>>>,
     migrations: Arc<MigrationStore>,
     migration_exec_lock: Arc<Mutex<()>>,
-    builtin_extensions: Arc<RwLock<BTreeMap<String, Vec<BuiltinColumnExtension>>>>,
+    builtin_extensions: Arc<RwLock<BuiltinExtensionsState>>,
+    /// Lock-free mirror of `builtin_extensions.clear_epochs["spans"]` stamped onto newly
+    /// committed spans so `ALTER TABLE spans CLEAR COLUMN` masks strictly by write order.
+    span_clear_epoch: Arc<AtomicU64>,
     databases: Arc<RwLock<BTreeSet<String>>>,
     merges_paused: Arc<AtomicBool>,
     active_queries: Arc<Mutex<BTreeMap<String, ActiveQueryEntry>>>,
@@ -3663,8 +3726,14 @@ impl TrajectDb {
         )));
 
         let migrations = Arc::new(MigrationStore::open(&storage_root)?);
-        let builtin_extensions =
-            Arc::new(RwLock::new(load_builtin_schema_extensions(&storage_root)?));
+        let initial_builtin_exts = load_builtin_schema_extensions(&storage_root)?;
+        let initial_span_clear_epoch = initial_builtin_exts
+            .clear_epochs
+            .get("spans")
+            .copied()
+            .unwrap_or(0);
+        let builtin_extensions = Arc::new(RwLock::new(initial_builtin_exts));
+        let span_clear_epoch = Arc::new(AtomicU64::new(initial_span_clear_epoch));
         let databases = Arc::new(RwLock::new(load_databases_file(&storage_root)?));
         let merges_paused = Arc::new(AtomicBool::new(false));
         let active_queries = Arc::new(Mutex::new(BTreeMap::new()));
@@ -5855,6 +5924,7 @@ impl TrajectDb {
             migrations,
             migration_exec_lock: Arc::new(Mutex::new(())),
             builtin_extensions,
+            span_clear_epoch,
             databases,
             merges_paused,
             active_queries,
@@ -6964,7 +7034,7 @@ impl TrajectDb {
         self.builtin_extensions
             .read()
             .ok()
-            .and_then(|g| g.get(canonical).cloned())
+            .and_then(|g| g.tables.get(canonical).cloned())
             .unwrap_or_default()
     }
 
@@ -7034,7 +7104,7 @@ impl TrajectDb {
                 .builtin_extensions
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let cols = guard.entry(canonical.to_string()).or_default();
+            let cols = guard.tables.entry(canonical.to_string()).or_default();
             if cols
                 .iter()
                 .any(|existing| existing.name.eq_ignore_ascii_case(&col.name))
@@ -7101,7 +7171,7 @@ impl TrajectDb {
                 .builtin_extensions
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let cols = guard.entry(canonical.to_string()).or_default();
+            let cols = guard.tables.entry(canonical.to_string()).or_default();
             let Some(pos) = cols
                 .iter()
                 .position(|existing| existing.name.eq_ignore_ascii_case(target))
@@ -7151,7 +7221,7 @@ impl TrajectDb {
                 .builtin_extensions
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let cols = guard.entry(canonical.to_string()).or_default();
+            let cols = guard.tables.entry(canonical.to_string()).or_default();
             let Some(ext) = cols
                 .iter_mut()
                 .find(|existing| existing.name.eq_ignore_ascii_case(target))
@@ -7215,7 +7285,7 @@ impl TrajectDb {
                 .builtin_extensions
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let cols = guard.entry(canonical.to_string()).or_default();
+            let cols = guard.tables.entry(canonical.to_string()).or_default();
             let Some(pos) = cols
                 .iter()
                 .position(|existing| existing.name.eq_ignore_ascii_case(old_trimmed))
@@ -7269,8 +7339,9 @@ impl TrajectDb {
                 .builtin_extensions
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let cols = guard.entry(canonical.to_string()).or_default();
             let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+            let prev_table_epoch = guard.clear_epochs.get(canonical).copied().unwrap_or(0);
+            let cols = guard.tables.entry(canonical.to_string()).or_default();
             let Some(ext) = cols
                 .iter_mut()
                 .find(|existing| existing.name.eq_ignore_ascii_case(target))
@@ -7291,8 +7362,17 @@ impl TrajectDb {
                 return Ok(());
             }
             let prev_cleared_ns = ext.cleared_before_ns;
+            let prev_cleared_epoch = ext.cleared_at_epoch;
             let prev_steps = ext.cleared_raft_steps.clone();
-            ext.cleared_before_ns = Some(now_unix_nanos() as i64);
+            let next_epoch = if canonical == "spans" {
+                let next = prev_table_epoch.saturating_add(1);
+                ext.cleared_at_epoch = next;
+                ext.cleared_before_ns = None;
+                Some(next)
+            } else {
+                ext.cleared_before_ns = Some(now_unix_nanos() as i64);
+                None
+            };
             if let Some((sid, ridx, step)) = raft_step {
                 ext.cleared_raft_steps
                     .entry(sid)
@@ -7303,14 +7383,33 @@ impl TrajectDb {
                     })
                     .or_insert((ridx, step));
             }
+            if let Some(ep) = next_epoch {
+                guard.clear_epochs.insert(canonical.to_string(), ep);
+            }
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
-                Ok(bytes) => bytes,
+                Ok(bytes) => {
+                    if canonical == "spans"
+                        && let Some(ep) = next_epoch
+                    {
+                        self.span_clear_epoch.store(ep, Ordering::Release);
+                    }
+                    bytes
+                }
                 Err(err) => {
+                    if prev_table_epoch == 0 {
+                        guard.clear_epochs.remove(canonical);
+                    } else {
+                        guard
+                            .clear_epochs
+                            .insert(canonical.to_string(), prev_table_epoch);
+                    }
                     if let Some(ext) = guard
+                        .tables
                         .get_mut(canonical)
                         .and_then(|c| c.iter_mut().find(|e| e.name.eq_ignore_ascii_case(target)))
                     {
                         ext.cleared_before_ns = prev_cleared_ns;
+                        ext.cleared_at_epoch = prev_cleared_epoch;
                         ext.cleared_raft_steps = prev_steps;
                     }
                     return Err(err);
@@ -7351,7 +7450,7 @@ impl TrajectDb {
                 "unexpected builtin schema extensions format '{fmt}'"
             )));
         }
-        let mut next_map: BTreeMap<String, Vec<BuiltinColumnExtension>> = BTreeMap::new();
+        let mut next_state = BuiltinExtensionsState::default();
         if let Some(tables) = parsed.get("tables").and_then(|v| v.as_object()) {
             for (tbl, arr_val) in tables {
                 let Some(canonical) = normalize_builtin_ext_table(tbl) else {
@@ -7363,19 +7462,50 @@ impl TrajectDb {
                     ))
                 })?;
                 let mut cols = Vec::with_capacity(arr.len());
+                let mut max_col_epoch = 0u64;
                 for item in arr {
-                    cols.push(BuiltinColumnExtension::from_json(item)?);
+                    let col = BuiltinColumnExtension::from_json(item)?;
+                    max_col_epoch = max_col_epoch.max(col.cleared_at_epoch);
+                    cols.push(col);
                 }
-                next_map.insert(canonical.to_string(), cols);
+                if max_col_epoch > 0 {
+                    next_state
+                        .clear_epochs
+                        .entry(canonical.to_string())
+                        .and_modify(|e| *e = (*e).max(max_col_epoch))
+                        .or_insert(max_col_epoch);
+                }
+                next_state.tables.insert(canonical.to_string(), cols);
             }
         }
+        if let Some(epochs) = parsed
+            .get("table_clear_epochs")
+            .and_then(|v| v.as_object())
+        {
+            for (tbl, ep_val) in epochs {
+                if let Some(canonical) = normalize_builtin_ext_table(tbl)
+                    && let Some(ep) = ep_val.as_u64()
+                    && ep > 0
+                {
+                    next_state
+                        .clear_epochs
+                        .entry(canonical.to_string())
+                        .and_modify(|e| *e = (*e).max(ep))
+                        .or_insert(ep);
+                }
+            }
+        }
+        let next_span_epoch = next_state.clear_epochs.get("spans").copied().unwrap_or(0);
         let persisted_bytes = {
             let mut guard = self
                 .builtin_extensions
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            *guard = next_map;
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            *guard = next_state;
+            let bytes = persist_builtin_schema_extensions(&self.storage_root, &guard)?;
+            self.span_clear_epoch
+                .store(next_span_epoch, Ordering::Release);
+            bytes
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.bump_data_generation();
@@ -10109,6 +10239,28 @@ impl TrajectDb {
         )
     }
 
+    /// Scan RLS-filtered spans together with a Merkle read handle for SQL analysis statements
+    /// (`ANALYZE KV_CACHE`, `DETECT AGENT_LOOPS`) so the executor can evaluate arbitrary SQL
+    /// `WHERE` predicates over the spans.
+    pub(crate) fn scan_spans_for_analysis_with_ctx(
+        &self,
+        active_role: Option<&str>,
+        qctx: Option<&QueryExecutionContext>,
+    ) -> Result<(Vec<Span>, crate::storage::merkle_dag::MerkleReadHandle)> {
+        let (span_pols, merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
+        let scan_filter = SpanScanFilter {
+            rls_policies: if span_pols.is_empty() {
+                None
+            } else {
+                Some(span_pols.as_slice())
+            },
+            qctx,
+            ..Default::default()
+        };
+        let spans = self.scan_spans_bounded(&scan_filter)?;
+        Ok((spans, merkle_handle))
+    }
+
     /// Real-time LLM Prompt KV-Cache Cliff analysis with strict RBAC & RLS.
     pub fn analyze_kv_cache_with_role(
         &self,
@@ -10485,7 +10637,7 @@ impl TrajectDb {
                         let visible_attr_count = sp
                             .attributes
                             .keys()
-                            .filter(|k| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+                            .filter(|k| !crate::model::ids::is_internal_raw_id_attr(k.as_str()))
                             .count();
                         if visible_attr_count > MAX_SPAN_JSON_PATHS
                             || (jp_budget == 0 && visible_attr_count > 0)
@@ -10498,7 +10650,7 @@ impl TrajectDb {
                                 .attributes
                                 .iter()
                                 .filter(|(k, _)| {
-                                    k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE
+                                    !crate::model::ids::is_internal_raw_id_attr(k.as_str())
                                 })
                                 .take(MAX_SPAN_JSON_PATHS)
                             {
@@ -10651,6 +10803,16 @@ impl TrajectDb {
                 prepared_spans.append(&mut cr.spans);
                 out.append(&mut cr.ids);
                 work_items.append(&mut cr.work_items);
+            }
+        }
+
+        // Stamp the current table clear epoch on every newly committed span (preserving stored
+        // epochs during snapshot/rebalance `StoredRow` imports) so `ALTER TABLE spans CLEAR COLUMN`
+        // masks strictly by write order rather than span `start_ns`/`end_ns`.
+        if source != SpanWriteSource::StoredRow {
+            let clear_epoch = self.span_clear_epoch.load(Ordering::Acquire);
+            for sp in &mut prepared_spans {
+                sp.stamp_write_epoch(clear_epoch);
             }
         }
 
@@ -12183,9 +12345,10 @@ impl TrajectDb {
     ///   atomically rejects the entire batch with `DbError::PermissionDenied("cross-tenant span write rejected: ...")`!
     /// - If the tenant field/attribute is omitted/empty/null -> auto-stamps the caller's policy value!
     pub fn validate_span_write_scope(&self, spans: &mut [Span], role: Option<&str>) -> Result<()> {
-        // Always strip any client-supplied reserved RLS scope marker before stamping (`TRA-13`).
+        // Always strip any client-supplied reserved internal markers before stamping.
         for sp in spans.iter_mut() {
             sp.attributes.remove(crate::model::ids::ATTR_RLS_TENANT_SCOPE);
+            sp.attributes.remove(crate::model::ids::ATTR_WRITE_EPOCH);
         }
         let Some(role_name) = role else {
             return Ok(());
@@ -26529,7 +26692,11 @@ impl TrajectDb {
             // covered segments: it saves and publishes the snapshot after its guards drop.
             let mut late_publish = false;
             if !spans_to_commit.is_empty() {
+                let clear_epoch = self.span_clear_epoch.load(Ordering::Acquire);
                 for sp in &mut spans_to_commit {
+                    if source != SpanWriteSource::StoredRow {
+                        sp.stamp_write_epoch(clear_epoch);
+                    }
                     // This path bypasses ordinary ingest preparation. Price the
                     // selected rows before publishing or feeding views and alerts.
                     source.estimate_missing_cost(self.ingest_flags, sp);
@@ -28642,6 +28809,7 @@ pub(crate) fn stamp_span_lww_scope(spans: &mut [Span], policies: &[RlsPolicy]) -
     let canonical = canonical_rls_scope_key(&refs);
     for sp in spans.iter_mut() {
         sp.attributes.remove(crate::model::ids::ATTR_RLS_TENANT_SCOPE);
+        sp.attributes.remove(crate::model::ids::ATTR_WRITE_EPOCH);
         for pol in policies {
             let col = pol.filter_column.as_str();
             stamp_span_write_scope_value(sp, col, col, &pol.filter_value)?;
@@ -32932,8 +33100,17 @@ impl TrajectDb {
                                     .zonemap
                                     .may_match_attr_value("environment", &pol.filter_value),
                                 "user_id" => seg.zonemap.may_match_user(&pol.filter_value),
-                                "conversation_id" | "session_id" => {
+                                "conversation_id" => {
                                     seg.zonemap.may_match_conversation(&pol.filter_value)
+                                }
+                                "session_id" => {
+                                    if pol.filter_value.len() >= 3
+                                        && seg.zonemap.unicode_folded_blooms
+                                    {
+                                        seg.zonemap.may_match_core_trigrams(&pol.filter_value)
+                                    } else {
+                                        true
+                                    }
                                 }
                                 "experiment_id" => {
                                     seg.zonemap.may_match_experiment(&pol.filter_value)
@@ -38816,7 +38993,7 @@ fn index_span_with_handle(
         let visible_attr_count = sp
             .attributes
             .keys()
-            .filter(|k| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+            .filter(|k| !crate::model::ids::is_internal_raw_id_attr(k.as_str()))
             .count();
         if visible_attr_count > 64 {
             ft_complete = false;
@@ -38825,7 +39002,7 @@ fn index_span_with_handle(
         for (k, v) in sp
             .attributes
             .iter()
-            .filter(|(k, _)| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+            .filter(|(k, _)| !crate::model::ids::is_internal_raw_id_attr(k.as_str()))
             .take(64)
         {
             if jp_bytes >= MAX_SECONDARY_TEXT_BYTES_PER_SPAN {

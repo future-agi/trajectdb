@@ -23,10 +23,13 @@ pub const ATTR_RAW_PARENT_SPAN_ID: &str = "__trajectdb_raw_parent_span_id";
 /// (canonical `col=val[;col2=val2]` sorted by column name, `TRA-13`). Clients can NEVER set or
 /// spoof this key; it is stripped/rejected on every ingest entrypoint and hidden from public JSON.
 pub const ATTR_RLS_TENANT_SCOPE: &str = "__trajectdb_rls_scope";
+/// Server-stamped internal attribute key recording the monotonic table clear epoch active when
+/// this span was committed. Omitted when no extension column has been cleared (epoch 0).
+pub const ATTR_WRITE_EPOCH: &str = "__trajectdb_write_epoch";
 
-/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs or
-/// server-stamped RLS tenant scope) that must be stripped/rejected on client ingest and hidden
-/// from public JSON `attributes` output.
+/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs,
+/// server-stamped RLS tenant scope, or server-stamped write epoch) that must be stripped/rejected
+/// on client ingest and hidden from public JSON `attributes` output.
 #[inline]
 pub fn is_internal_raw_id_attr(key: &str) -> bool {
     matches!(
@@ -35,6 +38,7 @@ pub fn is_internal_raw_id_attr(key: &str) -> bool {
             | ATTR_RAW_TRACE_ID
             | ATTR_RAW_PARENT_SPAN_ID
             | ATTR_RLS_TENANT_SCOPE
+            | ATTR_WRITE_EPOCH
     )
 }
 

@@ -2411,9 +2411,10 @@ impl CoordinatorState {
         req: &HttpRequest,
         spans: &mut [Span],
     ) -> std::result::Result<(), (u16, String)> {
-        // Always strip any client-supplied reserved RLS scope marker before stamping (`TRA-13`).
+        // Always strip any client-supplied reserved internal markers before stamping.
         for sp in spans.iter_mut() {
             sp.attributes.remove(crate::model::ids::ATTR_RLS_TENANT_SCOPE);
+            sp.attributes.remove(crate::model::ids::ATTR_WRITE_EPOCH);
         }
         let Some(policy) = self.resolve_caller_policy(req)? else {
             return Ok(());

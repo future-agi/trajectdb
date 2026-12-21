@@ -1,0 +1,1445 @@
+//! Integration tests for SQL `session_id` filtering across flush/compaction, whole-trace
+//! `TRAJECTORY` evaluation across segments/filters/zero-repeat/wide-name-sets, write-order
+//! `ALTER TABLE spans CLEAR COLUMN`, and full `WHERE` scoping on `ANALYZE KV_CACHE` /
+//! `DETECT AGENT_LOOPS`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use trajectdb::cluster::multi_raft::{
+    MultiRaftCmd, ReplicatedPrincipal, ShardRaftConfig, ShardRaftGroup,
+};
+use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
+use trajectdb::codec::base64::base64_encode;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::model::ids::{now_unix_nanos, ATTR_WRITE_EPOCH};
+use trajectdb::server::clickhouse_tcp::{write_ch_string, write_varint};
+use trajectdb::{ChatMessage, DbConfig, Span, SpanId, SpanKind, SpanStatus, TraceId, TrajectDb};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_sql_traj_{prefix}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn query_count(db: &TrajectDb, sql: &str) -> i64 {
+    let res = db
+        .query(sql)
+        .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e}"));
+    res.rows[0][0]
+        .as_i64()
+        .unwrap_or_else(|| panic!("expected integer count for {sql}, got {:?}", res.rows))
+}
+
+fn query_sorted_strings(db: &TrajectDb, sql: &str) -> Vec<String> {
+    let res = db
+        .query(sql)
+        .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e}"));
+    let mut vals: Vec<String> = res
+        .rows
+        .iter()
+        .map(|r| r[0].as_str().unwrap_or("").to_string())
+        .collect();
+    vals.sort();
+    vals
+}
+
+fn mk_span(trace_id: TraceId, step: u32, start_ns: u64, kind: SpanKind) -> Span {
+    Span {
+        trace_id,
+        span_id: SpanId::new_random(),
+        step_index: step,
+        start_ns,
+        end_ns: start_ns + 1_000,
+        kind,
+        status: SpanStatus::Ok,
+        ..Span::default()
+    }
+}
+
+fn send_http(
+    addr: &str,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(body);
+    s.write_all(&req).unwrap();
+    s.flush().unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, resp_body.to_string())
+}
+
+fn wait_for_http_ready(addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(mut s) = TcpStream::connect(addr) {
+            let _ = s.write_all(
+                b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf)
+                && n > 0
+                && String::from_utf8_lossy(&buf[..n]).contains("200")
+            {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("server at {addr} did not become ready in time");
+}
+
+fn write_varuint(buf: &mut Vec<u8>, v: u64) {
+    write_varint(buf, v).unwrap();
+}
+
+fn write_str(buf: &mut Vec<u8>, s: &str) {
+    write_ch_string(buf, s).unwrap();
+}
+
+fn send_clickhouse_native_span_insert(
+    tcp_addr: &str,
+    trace_hex: &str,
+    span_hex: &str,
+    name: &str,
+    start_ns: i64,
+    end_ns: i64,
+    cc_val: i64,
+) {
+    let mut stream = TcpStream::connect(tcp_addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    // Client Hello (packet 0)
+    let mut hello = Vec::new();
+    write_varuint(&mut hello, 0);
+    write_str(&mut hello, "test-client");
+    write_varuint(&mut hello, 24);
+    write_varuint(&mut hello, 8);
+    write_varuint(&mut hello, 54460);
+    write_str(&mut hello, "default");
+    write_str(&mut hello, "default");
+    write_str(&mut hello, "");
+    stream.write_all(&hello).unwrap();
+    stream.flush().unwrap();
+
+    let read_uvar = |s: &mut TcpStream| -> u64 {
+        let mut res = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).unwrap();
+            res |= u64::from(b[0] & 0x7f) << shift;
+            if (b[0] & 0x80) == 0 {
+                return res;
+            }
+            shift += 7;
+        }
+    };
+    let read_str = |s: &mut TcpStream| -> String {
+        let len = read_uvar(s) as usize;
+        let mut buf = vec![0u8; len];
+        s.read_exact(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+    let skip_block_info = |s: &mut TcpStream| loop {
+        match read_uvar(s) {
+            0 => break,
+            1 => {
+                let mut b = [0u8; 1];
+                s.read_exact(&mut b).unwrap();
+            }
+            2 => {
+                let mut b = [0u8; 4];
+                s.read_exact(&mut b).unwrap();
+            }
+            other => panic!("unexpected BlockInfo field {other}"),
+        }
+    };
+
+    let srv_pkt = read_uvar(&mut stream);
+    assert_eq!(srv_pkt, 0, "expected ClickHouse Server Hello");
+    let _srv_name = read_str(&mut stream);
+    let _maj = read_uvar(&mut stream);
+    let _min = read_uvar(&mut stream);
+    let rev = read_uvar(&mut stream);
+    if rev >= 54058 {
+        let _tz = read_str(&mut stream);
+    }
+    if rev >= 54372 {
+        let _disp = read_str(&mut stream);
+    }
+    if rev >= 54401 {
+        let _patch = read_uvar(&mut stream);
+    }
+    if rev >= 54458 {
+        let mut add = Vec::new();
+        write_str(&mut add, "");
+        stream.write_all(&add).unwrap();
+        stream.flush().unwrap();
+    }
+
+    let push_empty_block = |buf: &mut Vec<u8>| {
+        write_varuint(buf, 1);
+        buf.push(0);
+        write_varuint(buf, 2);
+        buf.extend_from_slice(&(-1i32).to_le_bytes());
+        write_varuint(buf, 0);
+        write_varuint(buf, 0);
+        write_varuint(buf, 0);
+    };
+
+    // Client Query (packet 1) + empty ExternalTables Data block (packet 2)
+    let sql = "INSERT INTO spans (trace_id, span_id, name, start_ns, end_ns, cc) VALUES";
+    let mut q = Vec::new();
+    write_varuint(&mut q, 1);
+    write_str(&mut q, "q-clear-col");
+    q.push(0); // ClientInfo = NoQuery
+    write_str(&mut q, ""); // settings terminator
+    if rev >= 54441 {
+        write_str(&mut q, ""); // interserver secret
+    }
+    write_varuint(&mut q, 2); // Stage = Complete
+    write_varuint(&mut q, 0); // Compression = Disable
+    write_str(&mut q, sql);
+    if rev >= 54459 {
+        write_str(&mut q, ""); // query parameters terminator
+    }
+    write_varuint(&mut q, 2);
+    write_str(&mut q, "");
+    push_empty_block(&mut q);
+    stream.write_all(&q).unwrap();
+    stream.flush().unwrap();
+
+    // Sample Server::Data header block
+    let pt = read_uvar(&mut stream);
+    assert_eq!(pt, 1, "expected sample Server::Data block");
+    let _tbl = read_str(&mut stream);
+    skip_block_info(&mut stream);
+    let sncols = read_uvar(&mut stream);
+    let _snrows = read_uvar(&mut stream);
+    for _ in 0..sncols {
+        let _cn = read_str(&mut stream);
+        let _ct = read_str(&mut stream);
+        if rev >= 54454 {
+            let mut cs = [0u8; 1];
+            stream.read_exact(&mut cs).unwrap();
+        }
+    }
+
+    // Send 1-row Data block + empty terminating Data block
+    let mut dpkt = Vec::new();
+    write_varuint(&mut dpkt, 2);
+    write_str(&mut dpkt, "");
+    write_varuint(&mut dpkt, 1);
+    dpkt.push(0);
+    write_varuint(&mut dpkt, 2);
+    dpkt.extend_from_slice(&(-1i32).to_le_bytes());
+    write_varuint(&mut dpkt, 0);
+    write_varuint(&mut dpkt, 6);
+    write_varuint(&mut dpkt, 1);
+
+    let push_col_hdr = |buf: &mut Vec<u8>, cname: &str, ctype: &str| {
+        write_str(buf, cname);
+        write_str(buf, ctype);
+        if rev >= 54454 {
+            buf.push(0);
+        }
+    };
+    push_col_hdr(&mut dpkt, "trace_id", "String");
+    write_str(&mut dpkt, trace_hex);
+    push_col_hdr(&mut dpkt, "span_id", "String");
+    write_str(&mut dpkt, span_hex);
+    push_col_hdr(&mut dpkt, "name", "String");
+    write_str(&mut dpkt, name);
+    push_col_hdr(&mut dpkt, "start_ns", "Int64");
+    dpkt.extend_from_slice(&start_ns.to_le_bytes());
+    push_col_hdr(&mut dpkt, "end_ns", "Int64");
+    dpkt.extend_from_slice(&end_ns.to_le_bytes());
+    push_col_hdr(&mut dpkt, "cc", "Int64");
+    dpkt.extend_from_slice(&cc_val.to_le_bytes());
+
+    write_varuint(&mut dpkt, 2);
+    write_str(&mut dpkt, "");
+    push_empty_block(&mut dpkt);
+    stream.write_all(&dpkt).unwrap();
+    stream.flush().unwrap();
+
+    loop {
+        let pkt = read_uvar(&mut stream);
+        match pkt {
+            5 => break, // EndOfStream
+            2 => {
+                let code = {
+                    let mut b = [0u8; 4];
+                    stream.read_exact(&mut b).unwrap();
+                    i32::from_le_bytes(b)
+                };
+                let ename = read_str(&mut stream);
+                let msg = read_str(&mut stream);
+                panic!("ClickHouse Native INSERT returned exception {code} ({ename}): {msg}");
+            }
+            3 => {
+                for _ in 0..3 {
+                    let _ = read_uvar(&mut stream);
+                }
+                if rev >= 54420 {
+                    let _ = read_uvar(&mut stream);
+                    let _ = read_uvar(&mut stream);
+                }
+                if rev >= 54459 {
+                    let _ = read_uvar(&mut stream);
+                }
+            }
+            14 => {
+                let _tbl = read_str(&mut stream);
+                skip_block_info(&mut stream);
+                let ncols = read_uvar(&mut stream);
+                let _nrows = read_uvar(&mut stream);
+                for _ in 0..ncols {
+                    let _cn = read_str(&mut stream);
+                    let _ct = read_str(&mut stream);
+                    if rev >= 54454 {
+                        let mut cs = [0u8; 1];
+                        stream.read_exact(&mut cs).unwrap();
+                    }
+                }
+            }
+            other => panic!("unexpected ClickHouse server packet type {other}"),
+        }
+    }
+}
+
+#[test]
+fn test_session_id_filter_consistent_across_flush_and_optimize() {
+    let dir = TempDirGuard::new("session_id_flush");
+    let db = TrajectDb::open_path(&dir.0).unwrap();
+
+    let tx = TraceId::new_random();
+    let ty = TraceId::new_random();
+    let tz = TraceId::new_random();
+
+    // Trace X: root AGENT with session_id=s1, user_id=u1, conversation_id=c1 + two children without them.
+    let mut x0 = mk_span(tx, 0, 1_000, SpanKind::Agent);
+    x0.session_id = "s1".into();
+    x0.user_id = "u1".into();
+    x0.conversation_id = "c1".into();
+    let x1 = mk_span(tx, 1, 2_000, SpanKind::Llm);
+    let x2 = mk_span(tx, 2, 3_000, SpanKind::Tool);
+
+    // Trace Y: two spans both with session_id=s2, user_id=u2, conversation_id=c2.
+    let mut y0 = mk_span(ty, 0, 4_000, SpanKind::Agent);
+    y0.session_id = "s2".into();
+    y0.user_id = "u2".into();
+    y0.conversation_id = "c2".into();
+    let mut y1 = mk_span(ty, 1, 5_000, SpanKind::Llm);
+    y1.session_id = "s2".into();
+    y1.user_id = "u2".into();
+    y1.conversation_id = "c2".into();
+
+    // Trace Z (control): two spans with only session_id='sonly'.
+    let mut z0 = mk_span(tz, 0, 6_000, SpanKind::Agent);
+    z0.session_id = "sonly".into();
+    let mut z1 = mk_span(tz, 1, 7_000, SpanKind::Llm);
+    z1.session_id = "sonly".into();
+
+    db.ingest_spans(vec![x0, x1, x2, y0, y1, z0, z1]).unwrap();
+
+    let assert_all = |stage: &str| {
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM spans WHERE session_id = 's2'"),
+            2,
+            "stage={stage}: session_id='s2' count"
+        );
+        assert_eq!(
+            query_count(
+                &db,
+                "SELECT count() FROM spans WHERE trace_session_id = 's2'"
+            ),
+            2,
+            "stage={stage}: trace_session_id='s2' count"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT DISTINCT trace_id FROM spans WHERE session_id = 's2'"
+            ),
+            vec![ty.to_hex()],
+            "stage={stage}: DISTINCT trace_id WHERE session_id='s2'"
+        );
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM spans WHERE session_id = 's1'"),
+            1,
+            "stage={stage}: session_id='s1' count"
+        );
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM spans WHERE session_id = 'sonly'"),
+            2,
+            "stage={stage}: control session_id='sonly' count"
+        );
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM spans WHERE user_id = 'u1'"),
+            1,
+            "stage={stage}: user_id='u1'"
+        );
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM spans WHERE user_id = 'u2'"),
+            2,
+            "stage={stage}: user_id='u2'"
+        );
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM spans WHERE conversation_id = 'c1'"),
+            1,
+            "stage={stage}: conversation_id='c1'"
+        );
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM spans WHERE conversation_id = 'c2'"),
+            2,
+            "stage={stage}: conversation_id='c2'"
+        );
+    };
+
+    assert_all("memtable");
+    db.flush().unwrap();
+    assert_all("after_flush");
+    db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+    assert_all("after_optimize");
+
+    // Verify RLS policy on `session_id` also returns rows after flush.
+    db.query("CREATE ROLE sess_reader").unwrap();
+    db.query("GRANT SELECT ON spans TO sess_reader").unwrap();
+    db.query("CREATE POLICY p_sess ON spans FOR sess_reader USING (session_id = 's2')")
+        .unwrap();
+    let rls_res = db
+        .query_as_role("SELECT count() FROM spans", Some("sess_reader"))
+        .unwrap();
+    assert_eq!(rls_res.rows[0][0].as_i64(), Some(2));
+}
+
+#[test]
+fn test_trajectory_preserves_full_trace_with_root_identity_and_long_time_windows() {
+    let dir = TempDirGuard::new("traj_root_and_window");
+    let db = TrajectDb::open_path(&dir.0).unwrap();
+
+    let tu = TraceId::new_random();
+    let tn = TraceId::new_random();
+    let tfr = TraceId::new_random();
+    let base_ns: u64 = 1_750_000_000_000_000_000;
+
+    // Trace U: root AGENT carries user_id/session_id/conversation_id; children do not.
+    let mut u0 = mk_span(tu, 0, base_ns, SpanKind::Agent);
+    u0.user_id = "u1".into();
+    u0.session_id = "s1".into();
+    u0.conversation_id = "c1".into();
+    let u1 = mk_span(tu, 1, base_ns + 10_000, SpanKind::Llm);
+    let mut u2 = mk_span(tu, 2, base_ns + 20_000, SpanKind::Tool);
+    u2.tool_name = "bash".into();
+
+    // Trace N: AGENT at t, LLM at t + 10 min.
+    let n0 = mk_span(tn, 0, base_ns, SpanKind::Agent);
+    let n1 = mk_span(tn, 1, base_ns + 600_000_000_000, SpanKind::Llm);
+
+    // Trace Fr: AGENT at t, LLM at t + 2 hours.
+    let fr_llm_start = base_ns + 7_200_000_000_000;
+    let fr0 = mk_span(tfr, 0, base_ns, SpanKind::Agent);
+    let fr1 = mk_span(tfr, 1, fr_llm_start, SpanKind::Llm);
+
+    db.ingest_spans(vec![u0, u1, u2, n0, n1, fr0, fr1]).unwrap();
+
+    let cutoff = fr_llm_start - 60_000_000_000;
+    let assert_all = |stage: &str| {
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT DISTINCT trace_id FROM spans WHERE user_id = 'u1' AND TRAJECTORY 'AGENT >> TOOL(bash)'"
+            ),
+            vec![tu.to_hex()],
+            "stage={stage}: spans user_id + TRAJECTORY"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT trace_id FROM traces WHERE user_id = 'u1' AND TRAJECTORY 'AGENT >> TOOL(bash)'"
+            ),
+            vec![tu.to_hex()],
+            "stage={stage}: traces user_id + TRAJECTORY"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT DISTINCT trace_id FROM spans WHERE conversation_id = 'c1' AND TRAJECTORY 'AGENT >> TOOL(bash)'"
+            ),
+            vec![tu.to_hex()],
+            "stage={stage}: spans conversation_id + TRAJECTORY"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT trace_id FROM traces WHERE conversation_id = 'c1' AND TRAJECTORY 'AGENT >> TOOL(bash)'"
+            ),
+            vec![tu.to_hex()],
+            "stage={stage}: traces conversation_id + TRAJECTORY"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT DISTINCT trace_id FROM spans WHERE session_id = 's1' AND TRAJECTORY 'AGENT >> TOOL(bash)'"
+            ),
+            vec![tu.to_hex()],
+            "stage={stage}: spans session_id + TRAJECTORY"
+        );
+        let q_ns = format!(
+            "SELECT DISTINCT trace_id FROM spans WHERE start_ns >= {cutoff} AND TRAJECTORY 'AGENT >> LLM' AND trace_id = '{}'",
+            tfr.to_hex()
+        );
+        let q_ts = format!(
+            "SELECT DISTINCT trace_id FROM spans WHERE start_time >= fromUnixTimestamp64Nano({cutoff}) AND TRAJECTORY 'AGENT >> LLM' AND trace_id = '{}'",
+            tfr.to_hex()
+        );
+        assert_eq!(
+            query_sorted_strings(&db, &q_ns),
+            vec![tfr.to_hex()],
+            "stage={stage}: start_ns >= cutoff + TRAJECTORY on 2h trace"
+        );
+        assert_eq!(
+            query_sorted_strings(&db, &q_ts),
+            vec![tfr.to_hex()],
+            "stage={stage}: start_time >= fromUnixTimestamp64Nano(cutoff) + TRAJECTORY on 2h trace"
+        );
+    };
+
+    assert_all("memtable");
+    db.flush().unwrap();
+    assert_all("after_flush");
+
+    // Also verify when root span (carrying user_id) and child TOOL span sit in DIFFERENT segments!
+    let dir2 = TempDirGuard::new("traj_root_split_segs");
+    let db2 = TrajectDb::open_path(&dir2.0).unwrap();
+    let ts = TraceId::new_random();
+    let mut s0 = mk_span(ts, 0, base_ns, SpanKind::Agent);
+    s0.user_id = "u-split".into();
+    s0.conversation_id = "c-split".into();
+    db2.ingest_spans(vec![s0]).unwrap();
+    db2.flush().unwrap();
+    let mut s1 = mk_span(ts, 1, base_ns + 5_000, SpanKind::Tool);
+    s1.tool_name = "bash".into();
+    db2.ingest_spans(vec![s1]).unwrap();
+    db2.flush().unwrap();
+    assert_eq!(
+        query_sorted_strings(
+            &db2,
+            "SELECT DISTINCT trace_id FROM spans WHERE user_id = 'u-split' AND TRAJECTORY 'AGENT >> TOOL(bash)'"
+        ),
+        vec![ts.to_hex()]
+    );
+    assert_eq!(
+        query_sorted_strings(
+            &db2,
+            "SELECT trace_id FROM traces WHERE user_id = 'u-split' AND TRAJECTORY 'AGENT >> TOOL(bash)'"
+        ),
+        vec![ts.to_hex()]
+    );
+}
+
+#[test]
+fn test_trajectory_with_selective_filters_across_segments_and_memtable() {
+    let dir = TempDirGuard::new("traj_cross_seg");
+    let db = TrajectDb::open_path(&dir.0).unwrap();
+
+    let tf = TraceId::new_random();
+    let th = TraceId::new_random();
+    let tm = TraceId::new_random();
+    let t0: u64 = 1_750_000_100_000_000_000;
+
+    // Trace F: AGENT in segment 1, LLM (model='m-needle', output_text='needlexyz found') in segment 2.
+    let mut f0 = mk_span(tf, 0, t0, SpanKind::Agent);
+    f0.name = "plain".into();
+    f0.output_text = "nothing here".into();
+    // Trace H (hybrid): AGENT flushed in segment 1, LLM left in memtable.
+    let mut h0 = mk_span(th, 0, t0 + 100, SpanKind::Agent);
+    h0.name = "plain".into();
+    h0.output_text = "nothing here".into();
+    db.ingest_spans(vec![f0, h0]).unwrap();
+    db.flush().unwrap();
+
+    let mut f1 = mk_span(tf, 1, t0 + 5_000, SpanKind::Llm);
+    f1.model = "m-needle".into();
+    f1.output_text = "needlexyz found".into();
+    f1.status = SpanStatus::Error;
+    db.ingest_spans(vec![f1]).unwrap();
+    db.flush().unwrap();
+
+    // Trace M (memtable) + Trace H's LLM span (memtable).
+    let mut m0 = mk_span(tm, 0, t0 + 200, SpanKind::Agent);
+    m0.name = "plain".into();
+    m0.output_text = "nothing here".into();
+    let mut m1 = mk_span(tm, 1, t0 + 5_200, SpanKind::Llm);
+    m1.model = "m-needle".into();
+    m1.output_text = "needlexyz found".into();
+    m1.status = SpanStatus::Error;
+
+    let mut h1 = mk_span(th, 1, t0 + 5_100, SpanKind::Llm);
+    h1.model = "m-needle".into();
+    h1.output_text = "needlexyz found".into();
+    h1.status = SpanStatus::Error;
+
+    db.ingest_spans(vec![m0, m1, h1]).unwrap();
+
+    let mut expected = vec![tf.to_hex(), th.to_hex(), tm.to_hex()];
+    expected.sort();
+
+    let assert_all = |stage: &str| {
+        for op in [">>", "->"] {
+            for filter in [
+                "kind = 'LLM'",
+                "model = 'm-needle'",
+                "output_text ILIKE '%needlexyz%'",
+                "SEARCH_TEXT('needlexyz')",
+            ] {
+                let sql = format!(
+                    "SELECT DISTINCT trace_id FROM spans WHERE TRAJECTORY 'AGENT {op} LLM' AND {filter}"
+                );
+                assert_eq!(
+                    query_sorted_strings(&db, &sql),
+                    expected,
+                    "stage={stage}: {sql}"
+                );
+            }
+        }
+    };
+
+    assert_all("split_segments_and_memtable");
+    db.flush().unwrap();
+    assert_all("all_flushed_multi_segment");
+    db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+    assert_all("after_optimize");
+}
+
+#[test]
+fn test_trajectory_zero_repeat_quantifiers() {
+    let dir = TempDirGuard::new("traj_zero_repeat");
+    let db = TrajectDb::open_path(&dir.0).unwrap();
+
+    let tz = TraceId::new_random(); // AGENT, LLM
+    let to = TraceId::new_random(); // AGENT, TOOL(bash)
+    let tt = TraceId::new_random(); // AGENT, TOOL(bash), TOOL(bash)
+    let tc = TraceId::new_random(); // AGENT, CUSTOM
+    let t0: u64 = 1_750_000_200_000_000_000;
+
+    let mut o1 = mk_span(to, 1, t0 + 1_000, SpanKind::Tool);
+    o1.tool_name = "bash".into();
+    let mut t1 = mk_span(tt, 1, t0 + 1_000, SpanKind::Tool);
+    t1.tool_name = "bash".into();
+    let mut t2 = mk_span(tt, 2, t0 + 2_000, SpanKind::Tool);
+    t2.tool_name = "bash".into();
+
+    db.ingest_spans(vec![
+        mk_span(tz, 0, t0, SpanKind::Agent),
+        mk_span(tz, 1, t0 + 1_000, SpanKind::Llm),
+        mk_span(to, 0, t0, SpanKind::Agent),
+        o1,
+        mk_span(tt, 0, t0, SpanKind::Agent),
+        t1,
+        t2,
+        mk_span(tc, 0, t0, SpanKind::Agent),
+        mk_span(tc, 1, t0 + 1_000, SpanKind::Custom),
+    ])
+    .unwrap();
+
+    let mut zero_expected = vec![tz.to_hex(), tc.to_hex()];
+    zero_expected.sort();
+    let mut all_expected = vec![tz.to_hex(), to.to_hex(), tt.to_hex(), tc.to_hex()];
+    all_expected.sort();
+    let mut ge1_expected = vec![to.to_hex(), tt.to_hex()];
+    ge1_expected.sort();
+
+    let assert_all = |stage: &str| {
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT DISTINCT trace_id FROM spans WHERE TRAJECTORY 'TOOL{==0}'"
+            ),
+            zero_expected,
+            "stage={stage}: spans TOOL{{==0}}"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT trace_id FROM traces WHERE TRAJECTORY 'AGENT -> TOOL{==0}'"
+            ),
+            zero_expected,
+            "stage={stage}: traces AGENT -> TOOL{{==0}}"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT trace_id FROM traces WHERE TRAJECTORY 'AGENT >> TOOL{==0}'"
+            ),
+            zero_expected,
+            "stage={stage}: traces AGENT >> TOOL{{==0}}"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT DISTINCT trace_id FROM spans WHERE TRAJECTORY 'TOOL{>=0}'"
+            ),
+            all_expected,
+            "stage={stage}: spans TOOL{{>=0}}"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT DISTINCT trace_id FROM spans WHERE TRAJECTORY 'TOOL{==1}'"
+            ),
+            vec![to.to_hex()],
+            "stage={stage}: TOOL{{==1}}"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT DISTINCT trace_id FROM spans WHERE TRAJECTORY 'TOOL{==2}'"
+            ),
+            vec![tt.to_hex()],
+            "stage={stage}: TOOL{{==2}}"
+        );
+        assert_eq!(
+            query_sorted_strings(
+                &db,
+                "SELECT DISTINCT trace_id FROM spans WHERE TRAJECTORY 'TOOL{>=1}'"
+            ),
+            ge1_expected,
+            "stage={stage}: TOOL{{>=1}}"
+        );
+    };
+
+    assert_all("memtable");
+    db.flush().unwrap();
+    assert_all("after_flush");
+}
+
+#[test]
+fn test_trajectory_more_than_64_distinct_pattern_names() {
+    let dir = TempDirGuard::new("traj_wide_names");
+    let db = TrajectDb::open_path(&dir.0).unwrap();
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let t0: u64 = 1_750_000_300_000_000_000;
+
+    let mut t1_tool = mk_span(t1, 2, t0 + 2_000, SpanKind::Tool);
+    t1_tool.tool_name = "bash".into();
+    let mut t2_tool = mk_span(t2, 1, t0 + 1_000, SpanKind::Tool);
+    t2_tool.tool_name = "bash".into();
+
+    db.ingest_spans(vec![
+        mk_span(t1, 0, t0, SpanKind::Agent),
+        mk_span(t1, 1, t0 + 1_000, SpanKind::Llm),
+        t1_tool,
+        mk_span(t2, 0, t0, SpanKind::Agent),
+        t2_tool,
+    ])
+    .unwrap();
+
+    let mut both = vec![t1.to_hex(), t2.to_hex()];
+    both.sort();
+
+    let make_or_clause = |total_names: usize| -> String {
+        let mut parts = Vec::with_capacity(total_names);
+        parts.push("TRAJECTORY 'TOOL(bash)'".to_string());
+        for i in 0..(total_names - 1) {
+            parts.push(format!("TRAJECTORY 'TOOL(unused{i:03})'"));
+        }
+        parts.join(" OR ")
+    };
+    let make_and_not_clause = |not_count: usize| -> String {
+        let mut parts = Vec::with_capacity(not_count + 1);
+        parts.push("TRAJECTORY 'TOOL(bash)'".to_string());
+        for i in 0..not_count {
+            parts.push(format!("NOT TRAJECTORY 'TOOL(unused{i:03})'"));
+        }
+        parts.join(" AND ")
+    };
+
+    let assert_all = |stage: &str| {
+        for n in [64usize, 65, 100] {
+            let clause = make_or_clause(n);
+            assert_eq!(
+                query_sorted_strings(
+                    &db,
+                    &format!("SELECT DISTINCT trace_id FROM spans WHERE {clause}")
+                ),
+                both,
+                "stage={stage}: spans OR with {n} names"
+            );
+            assert_eq!(
+                query_sorted_strings(&db, &format!("SELECT trace_id FROM traces WHERE {clause}")),
+                both,
+                "stage={stage}: traces OR with {n} names"
+            );
+            assert_eq!(
+                query_count(&db, &format!("SELECT count() FROM spans WHERE {clause}")),
+                5,
+                "stage={stage}: count() OR with {n} names"
+            );
+        }
+        let not_clause = make_and_not_clause(64);
+        assert_eq!(
+            query_count(&db, &format!("SELECT count() FROM spans WHERE {not_clause}")),
+            5,
+            "stage={stage}: count() AND 64x NOT"
+        );
+    };
+
+    assert_all("memtable");
+    db.flush().unwrap();
+    assert_all("after_flush");
+}
+
+#[test]
+fn test_spans_clear_column_masks_by_write_order_across_flush_restart_protocols_and_raft() {
+    // 1. Direct engine + FLUSH + restart + second CLEAR + hidden internal attribute check.
+    let dir = TempDirGuard::new("clear_col_write_order");
+    let now = now_unix_nanos();
+    {
+        let db = TrajectDb::open_path(&dir.0).unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN cc Int64 DEFAULT 7")
+            .unwrap();
+
+        let mk_cc = |name: &str, start_ns: u64, end_ns: u64, cc: i64| {
+            let mut sp = mk_span(TraceId::new_random(), 0, start_ns, SpanKind::Agent);
+            sp.name = name.into();
+            sp.end_ns = end_ns;
+            sp.attributes.insert("cc".into(), JsonValue::Int(cc));
+            sp
+        };
+
+        // Written BEFORE CLEAR (including an in-flight span ending 1 hour in the future).
+        db.ingest_spans(vec![
+            mk_cc("before-ended", now - 2_000_000_000, now - 1_000_000_000, 101),
+            mk_cc(
+                "before-inflight",
+                now,
+                now + 3_600_000_000_000,
+                109,
+            ),
+        ])
+        .unwrap();
+
+        db.query("ALTER TABLE spans CLEAR COLUMN cc").unwrap();
+        let after_clear = now_unix_nanos();
+
+        // Written AFTER CLEAR (including late-arriving and 1h-old backfilled spans).
+        db.ingest_spans(vec![
+            mk_cc(
+                "after-late",
+                after_clear - 7_000_000_000,
+                after_clear - 5_000_000_000,
+                103,
+            ),
+            mk_cc(
+                "after-backfill",
+                after_clear - 3_600_000_000_000,
+                after_clear - 3_599_000_000_000,
+                105,
+            ),
+            mk_cc(
+                "after-new",
+                after_clear + 1_000_000,
+                after_clear + 2_000_000,
+                107,
+            ),
+        ])
+        .unwrap();
+
+        let assert_cc = |d: &TrajectDb, stage: &str| {
+            let res = d
+                .query("SELECT name, cc, attributes FROM spans ORDER BY name")
+                .unwrap();
+            let got: Vec<(String, i64)> = res
+                .rows
+                .iter()
+                .map(|r| {
+                    let attr_str = r[2].to_canonical_string();
+                    assert!(
+                        !attr_str.contains(ATTR_WRITE_EPOCH),
+                        "stage={stage}: internal write epoch must not appear in attributes: {attr_str}"
+                    );
+                    (
+                        r[0].as_str().unwrap().to_string(),
+                        r[1].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    ("after-backfill".into(), 105),
+                    ("after-late".into(), 103),
+                    ("after-new".into(), 107),
+                    ("before-ended".into(), 7),
+                    ("before-inflight".into(), 7),
+                ],
+                "stage={stage}: unexpected cc column values"
+            );
+            assert_eq!(
+                query_count(d, "SELECT count() FROM spans WHERE cc = 103"),
+                1,
+                "stage={stage}: WHERE cc = 103"
+            );
+            assert_eq!(
+                query_count(d, "SELECT count() FROM spans WHERE cc = 7"),
+                2,
+                "stage={stage}: WHERE cc = 7"
+            );
+        };
+
+        assert_cc(&db, "memtable");
+        db.flush().unwrap();
+        assert_cc(&db, "after_flush");
+    }
+
+    // Reopen (restart) and verify persisted epoch + second CLEAR COLUMN.
+    {
+        let db = TrajectDb::open_path(&dir.0).unwrap();
+        let res = db
+            .query("SELECT name, cc FROM spans ORDER BY name")
+            .unwrap();
+        let got: Vec<(String, i64)> = res
+            .rows
+            .iter()
+            .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("after-backfill".into(), 105),
+                ("after-late".into(), 103),
+                ("after-new".into(), 107),
+                ("before-ended".into(), 7),
+                ("before-inflight".into(), 7),
+            ],
+            "after restart"
+        );
+
+        // Second CLEAR COLUMN must mask epoch-1 rows too while newer backfills keep their value.
+        db.query("ALTER TABLE spans CLEAR COLUMN cc").unwrap();
+        let mut after2 = mk_span(
+            TraceId::new_random(),
+            0,
+            now - 7_200_000_000_000,
+            SpanKind::Agent,
+        );
+        after2.name = "after-second-clear".into();
+        after2.end_ns = now - 7_199_000_000_000;
+        after2.attributes.insert("cc".into(), JsonValue::Int(202));
+        db.ingest_span(after2).unwrap();
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM spans WHERE cc = 7"),
+            5
+        );
+        assert_eq!(
+            query_count(&db, "SELECT count() FROM spans WHERE cc = 202"),
+            1
+        );
+    }
+
+    // 2. End-to-end HTTP protocols: POST /api/v1/spans, OTLP /v1/traces, ClickHouse HTTP, ClickHouse Native TCP.
+    let srv_dir = TempDirGuard::new("clear_col_protocols");
+    let http_port = free_port();
+    let ch_tcp_port = free_port();
+    let http_addr = format!("127.0.0.1:{http_port}");
+    let ch_tcp_port_str = ch_tcp_port.to_string();
+    let ch_tcp_addr = format!("127.0.0.1:{ch_tcp_port}");
+    let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .args([
+            "serve",
+            "--data",
+            srv_dir.0.to_str().unwrap(),
+            "--bind",
+            &http_addr,
+            "--clickhouse-tcp-port",
+            &ch_tcp_port_str,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn trajectdb serve");
+    let _child_guard = ChildGuard(child);
+    wait_for_http_ready(&http_addr);
+
+    let run_sql = |sql: &str| -> JsonValue {
+        let body = format!(r#"{{"sql":{}}}"#, JsonValue::String(sql.into()).to_canonical_string());
+        let (st, resp) = send_http(
+            &http_addr,
+            "POST",
+            "/api/v1/query",
+            "application/json",
+            body.as_bytes(),
+        );
+        assert_eq!(st, 200, "SQL `{sql}` failed with status {st}: {resp}");
+        json::parse(&resp).unwrap()
+    };
+
+    run_sql("ALTER TABLE spans ADD COLUMN cc Int64 DEFAULT 7");
+    let t0 = now_unix_nanos();
+
+    // Pre-clear in-flight span via POST /api/v1/spans (ends +1h).
+    let pre_body = format!(
+        r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"pre-http-inflight","start_ns":{},"end_ns":{},"attributes":{{"cc":109}}}}"#,
+        1u128,
+        1u64,
+        t0,
+        t0 + 3_600_000_000_000
+    );
+    let (st, resp) = send_http(
+        &http_addr,
+        "POST",
+        "/api/v1/spans",
+        "application/json",
+        pre_body.as_bytes(),
+    );
+    assert!(
+        (200..300).contains(&st),
+        "pre-clear POST /api/v1/spans failed: {st} {resp}"
+    );
+
+    run_sql("ALTER TABLE spans CLEAR COLUMN cc");
+    let t_clear = now_unix_nanos();
+    let old_start = t_clear - 3_600_000_000_000;
+    let old_end = t_clear - 3_599_000_000_000;
+
+    // Post-clear backfilled span via POST /api/v1/spans.
+    let post_http = format!(
+        r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"post-http-backfill","start_ns":{old_start},"end_ns":{old_end},"attributes":{{"cc":201}}}}"#,
+        2u128, 2u64
+    );
+    let (st, resp) = send_http(
+        &http_addr,
+        "POST",
+        "/api/v1/spans",
+        "application/json",
+        post_http.as_bytes(),
+    );
+    assert!((200..300).contains(&st), "post-http failed: {st} {resp}");
+
+    // Post-clear backfilled span via OTLP HTTP /v1/traces.
+    let otlp_body = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{:032x}","spanId":"{:016x}","name":"post-otlp-backfill","startTimeUnixNano":"{old_start}","endTimeUnixNano":"{old_end}","attributes":[{{"key":"cc","value":{{"intValue":"202"}}}}]}}]}}]}}]}}"#,
+        3u128, 3u64
+    );
+    let (st, resp) = send_http(
+        &http_addr,
+        "POST",
+        "/v1/traces",
+        "application/json",
+        otlp_body.as_bytes(),
+    );
+    assert!((200..300).contains(&st), "post-otlp failed: {st} {resp}");
+
+    // Post-clear backfilled span via ClickHouse HTTP INSERT.
+    let ch_http_body = format!(
+        r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"post-ch-http-backfill","start_ns":{old_start},"end_ns":{old_end},"cc":203}}"#,
+        4u128, 4u64
+    );
+    let (st, resp) = send_http(
+        &http_addr,
+        "POST",
+        "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+        "application/json",
+        ch_http_body.as_bytes(),
+    );
+    assert!((200..300).contains(&st), "post-ch-http failed: {st} {resp}");
+
+    // Post-clear backfilled span via ClickHouse Native TCP INSERT.
+    send_clickhouse_native_span_insert(
+        &ch_tcp_addr,
+        &format!("{:032x}", 5u128),
+        &format!("{:016x}", 5u64),
+        "post-ch-native-backfill",
+        old_start as i64,
+        old_end as i64,
+        204,
+    );
+
+    let check_http_rows = |label: &str| {
+        let j = run_sql("SELECT name, cc FROM spans ORDER BY name");
+        let rows = j.get("rows").and_then(JsonValue::as_array).unwrap();
+        let pairs: Vec<(String, i64)> = rows
+            .iter()
+            .map(|r| {
+                if let Some(arr) = r.as_array() {
+                    (
+                        arr[0].as_str().unwrap().to_string(),
+                        arr[1].as_i64().unwrap(),
+                    )
+                } else {
+                    (
+                        r.get("name").and_then(JsonValue::as_str).unwrap().to_string(),
+                        r.get("cc").and_then(JsonValue::as_i64).unwrap(),
+                    )
+                }
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("post-ch-http-backfill".into(), 203),
+                ("post-ch-native-backfill".into(), 204),
+                ("post-http-backfill".into(), 201),
+                ("post-otlp-backfill".into(), 202),
+                ("pre-http-inflight".into(), 7),
+            ],
+            "label={label}"
+        );
+    };
+    check_http_rows("http_before_flush");
+    let (st, resp) = send_http(&http_addr, "POST", "/api/v1/admin/flush", "application/json", b"{}");
+    assert_eq!(st, 200, "flush failed: {st} {resp}");
+    check_http_rows("http_after_flush");
+
+    // 3. Multi-Raft leader + follower replication of CLEAR COLUMN and pre/post-clear spans.
+    let raft_dir = TempDirGuard::new("clear_col_raft");
+    let leader_db = Arc::new(TrajectDb::open(DbConfig::new(raft_dir.0.join("db_leader"))).unwrap());
+    let follower_db =
+        Arc::new(TrajectDb::open(DbConfig::new(raft_dir.0.join("db_follower"))).unwrap());
+    let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        raft_dir.0.join("raft_leader"),
+        leader_db.clone(),
+    ))
+    .unwrap();
+    assert!(leader.trigger_election().unwrap().is_none());
+    let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        2,
+        "127.0.0.1:0",
+        HashMap::from([(1u64, "127.0.0.1:1".into())]),
+        raft_dir.0.join("raft_follower"),
+        follower_db.clone(),
+    ))
+    .unwrap();
+
+    let admin_p = ReplicatedPrincipal {
+        actor: "admin".into(),
+        resolved_role: None,
+        is_admin: true,
+        is_superuser: true,
+        can_write: true,
+        tenant_scopes: Vec::new(),
+        unscoped_single_tenant: true,
+        auth_method: "local_open".into(),
+    };
+    let span_write = |name: &str, start_ns: u64, end_ns: u64, cc: i64| {
+        let body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"{name}","start_ns":{start_ns},"end_ns":{end_ns},"attributes":{{"cc":{cc}}}}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex()
+        );
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_p.clone()),
+        }
+    };
+
+    let rt0 = now_unix_nanos();
+    let rt_clear = rt0 + 1_000_000;
+    let cmds = vec![
+        MultiRaftCmd::execute_ddl(
+            0,
+            "ALTER TABLE spans ADD COLUMN cc Int64 DEFAULT 7".into(),
+            None,
+        ),
+        span_write("raft-before-inflight", rt0, rt0 + 3_600_000_000_000, 301),
+        MultiRaftCmd::execute_ddl(0, "ALTER TABLE spans CLEAR COLUMN cc".into(), None),
+        span_write(
+            "raft-after-backfill",
+            rt_clear - 3_600_000_000_000,
+            rt_clear - 3_599_000_000_000,
+            302,
+        ),
+    ];
+
+    let mut log_entries = Vec::with_capacity(cmds.len());
+    let mut commit_term = 1u64;
+    for (seq, cmd) in cmds.into_iter().enumerate() {
+        let cmd_bytes = cmd.to_bytes();
+        let (idx, term, n) = leader
+            .propose_cmd_local(cmd, None)
+            .unwrap()
+            .expect("leader must accept proposal");
+        leader
+            .wait_for_commit(idx, term, n, Duration::from_secs(10))
+            .unwrap();
+        commit_term = term;
+        log_entries.push(RaftLogEntry {
+            index: (seq + 1) as u64,
+            term,
+            command: cmd_bytes,
+        });
+    }
+    let final_idx = log_entries.len() as u64;
+    let append_resp = follower
+        .handle_append_entries(&AppendEntriesReq {
+            term: commit_term,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: log_entries,
+            leader_commit: final_idx,
+        })
+        .unwrap();
+    assert!(append_resp.success, "follower AppendEntries must succeed");
+    assert_eq!(follower.last_applied_index(), final_idx);
+
+    for (label, target_db) in [("raft_leader", &leader_db), ("raft_follower", &follower_db)] {
+        let check = |stage: &str| {
+            let res = target_db
+                .query("SELECT name, cc FROM spans ORDER BY name")
+                .unwrap();
+            let pairs: Vec<(String, i64)> = res
+                .rows
+                .iter()
+                .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_i64().unwrap()))
+                .collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    ("raft-after-backfill".into(), 302),
+                    ("raft-before-inflight".into(), 7),
+                ],
+                "label={label} stage={stage}"
+            );
+        };
+        check("memtable");
+        target_db.flush().unwrap();
+        check("after_flush");
+    }
+
+    drop(leader);
+    drop(follower);
+}
+
+#[test]
+fn test_analyze_kv_cache_and_detect_agent_loops_enforce_where_predicates() {
+    let dir = TempDirGuard::new("atql_where_scoping");
+    let db = TrajectDb::open_path(&dir.0).unwrap();
+
+    let t_p = TraceId::new_random();
+    let t_q = TraceId::new_random();
+    let base_ns: u64 = 1_750_000_400_000_000_000;
+
+    let build_loop_trace = |tid: TraceId, project: &str| -> Vec<Span> {
+        let root_id = SpanId::new_random();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".into(), JsonValue::String(project.into()));
+
+        let mut spans = Vec::new();
+        let mut root = mk_span(tid, 0, base_ns, SpanKind::Agent);
+        root.span_id = root_id;
+        root.name = "agent-root".into();
+        root.attributes = attrs.clone();
+        spans.push(root);
+
+        let mut llm = mk_span(tid, 1, base_ns + 1_000, SpanKind::Llm);
+        llm.parent_span_id = Some(root_id);
+        llm.model = "claude-sonnet".into();
+        llm.input_tokens = 2_000;
+        llm.output_tokens = 200;
+        llm.cost_usd = 0.02;
+        llm.input_messages = vec![
+            ChatMessage::new("system", "You are a helpful coding assistant."),
+            ChatMessage::new("user", "Run tests and fix failures."),
+        ];
+        llm.attributes = attrs.clone();
+        spans.push(llm);
+
+        for i in 0..6u32 {
+            let mut tool = mk_span(tid, 2 + i, base_ns + 2_000 + u64::from(i) * 1_000, SpanKind::Tool);
+            tool.parent_span_id = Some(root_id);
+            tool.tool_name = "bash".into();
+            tool.tool_args = r#"{"cmd":"pytest -x"}"#.into();
+            tool.status = SpanStatus::Error;
+            tool.attributes = attrs.clone();
+            spans.push(tool);
+        }
+        spans
+    };
+
+    db.ingest_spans(build_loop_trace(t_p, "p")).unwrap();
+    db.ingest_spans(build_loop_trace(t_q, "q")).unwrap();
+
+    let loop_traces = |sql: &str| -> (i64, Vec<String>) {
+        let res = db.query(sql).unwrap_or_else(|e| panic!("SQL `{sql}` failed: {e}"));
+        let extra = res.extra_json.as_ref().expect("extra_json present");
+        let scanned = extra
+            .get("traces_scanned")
+            .and_then(JsonValue::as_i64)
+            .unwrap();
+        let mut tids: Vec<String> = res
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        tids.sort();
+        tids.dedup();
+        (scanned, tids)
+    };
+
+    let kv_counts = |sql: &str| -> (i64, i64) {
+        let res = db.query(sql).unwrap_or_else(|e| panic!("SQL `{sql}` failed: {e}"));
+        let extra = res.extra_json.as_ref().expect("extra_json present");
+        let traces = extra
+            .get("traces_analyzed")
+            .and_then(JsonValue::as_i64)
+            .unwrap();
+        let spans = extra
+            .get("spans_analyzed")
+            .and_then(JsonValue::as_i64)
+            .unwrap();
+        (traces, spans)
+    };
+
+    let tp_hex = t_p.to_hex();
+    let tq_hex = t_q.to_hex();
+
+    // Controls: single project_id literals
+    assert_eq!(
+        loop_traces("DETECT AGENT_LOOPS WHERE project_id = 'p'"),
+        (1, vec![tp_hex.clone()])
+    );
+    assert_eq!(
+        loop_traces("DETECT AGENT_LOOPS WHERE project_id = 'q'"),
+        (1, vec![tq_hex.clone()])
+    );
+
+    // Non-trivial WHERE predicates must scope identically to SELECT ... WHERE
+    assert_eq!(loop_traces("DETECT AGENT_LOOPS WHERE 1 = 0"), (0, vec![]));
+    assert_eq!(
+        loop_traces(&format!("DETECT AGENT_LOOPS WHERE trace_id = '{tq_hex}'")),
+        (1, vec![tq_hex.clone()])
+    );
+    assert_eq!(
+        loop_traces("DETECT AGENT_LOOPS WHERE project_id IN ('q')"),
+        (1, vec![tq_hex.clone()])
+    );
+    assert_eq!(
+        loop_traces("DETECT AGENT_LOOPS WHERE project_id != 'p'"),
+        (1, vec![tq_hex.clone()])
+    );
+    assert_eq!(
+        loop_traces("DETECT AGENT_LOOPS WHERE project_id = 'p' OR project_id = 'zzz'"),
+        (1, vec![tp_hex.clone()])
+    );
+    assert_eq!(
+        loop_traces(&format!(
+            "DETECT AGENT_LOOPS WHERE project_id = 'p' AND trace_id = '{tq_hex}'"
+        )),
+        (0, vec![])
+    );
+
+    // Same predicates on ANALYZE KV_CACHE
+    assert_eq!(kv_counts("ANALYZE KV_CACHE WHERE 1 = 0"), (0, 0));
+    assert_eq!(kv_counts("ANALYZE KV_CACHE WHERE project_id = 'p'"), (1, 8));
+    assert_eq!(
+        kv_counts(&format!("ANALYZE KV_CACHE WHERE trace_id = '{tq_hex}'")),
+        (1, 8)
+    );
+    assert_eq!(
+        kv_counts("ANALYZE KV_CACHE WHERE project_id IN ('q')"),
+        (1, 8)
+    );
+    assert_eq!(
+        kv_counts("ANALYZE KV_CACHE WHERE project_id != 'p'"),
+        (1, 8)
+    );
+    assert_eq!(
+        kv_counts("ANALYZE KV_CACHE WHERE project_id = 'p' OR project_id = 'zzz'"),
+        (1, 8)
+    );
+    assert_eq!(
+        kv_counts(&format!(
+            "ANALYZE KV_CACHE WHERE project_id = 'p' AND trace_id = '{tq_hex}'"
+        )),
+        (0, 0)
+    );
+
+    // Unsupported subquery predicates must fail explicitly rather than silently widening scope.
+    assert!(
+        db.query("DETECT AGENT_LOOPS WHERE EXISTS (SELECT 1 FROM spans)")
+            .is_err()
+    );
+    assert!(
+        db.query("ANALYZE KV_CACHE WHERE EXISTS (SELECT 1 FROM spans)")
+            .is_err()
+    );
+}

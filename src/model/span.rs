@@ -10,7 +10,7 @@ use crate::codec::varint;
 use crate::error::{DbError, Result};
 pub use crate::model::ids::{
     is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
-    ATTR_RLS_TENANT_SCOPE,
+    ATTR_RLS_TENANT_SCOPE, ATTR_WRITE_EPOCH,
 };
 use crate::model::ids::{Hash256, SpanId, TraceId};
 
@@ -883,6 +883,26 @@ impl Span {
             .filter(|s| !s.is_empty())
     }
 
+    /// Stamp the monotonic table clear epoch active when this span was committed.
+    #[inline]
+    pub fn stamp_write_epoch(&mut self, epoch: u64) {
+        if epoch == 0 {
+            self.attributes.remove(ATTR_WRITE_EPOCH);
+        } else {
+            self.attributes
+                .insert(ATTR_WRITE_EPOCH.to_string(), JsonValue::Int(epoch as i64));
+        }
+    }
+
+    /// Return the server-stamped write epoch recorded at commit time (0 if absent).
+    #[inline]
+    pub fn write_epoch(&self) -> u64 {
+        self.attributes
+            .get(ATTR_WRITE_EPOCH)
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+    }
+
     /// Bare metadata used by legacy rows and project-facing APIs. An integer
     /// identifier is formatted in decimal without passing through a float.
     pub fn tenant_scope(&self) -> String {
@@ -1464,35 +1484,38 @@ impl Span {
     }
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
-    /// export/import, geo-replication), preserving the server-stamped [`ATTR_RLS_TENANT_SCOPE`]
-    /// that [`Self::to_json`] intentionally hides from public API responses (`TRA-13`).
+    /// export/import, geo-replication), preserving server-stamped internal attributes
+    /// (`ATTR_RLS_TENANT_SCOPE`, `ATTR_WRITE_EPOCH`) that [`Self::to_json`] intentionally hides
+    /// from public API responses.
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
-        if let Some(rls_scope) = self.rls_tenant_scope()
+        let rls_scope = self.rls_tenant_scope();
+        let write_epoch = self.write_epoch();
+        if (rls_scope.is_some() || write_epoch > 0)
             && let JsonValue::Object(ref mut m) = val
         {
-            match m.get_mut("attributes") {
+            let mut insert_attr = |k: &str, v: JsonValue| match m.get_mut("attributes") {
                 Some(JsonValue::Object(attrs)) => {
-                    attrs.insert(
-                        ATTR_RLS_TENANT_SCOPE.into(),
-                        JsonValue::String(rls_scope.to_string()),
-                    );
+                    attrs.insert(k.into(), v);
                 }
                 _ => {
                     let mut attrs = BTreeMap::new();
-                    attrs.insert(
-                        ATTR_RLS_TENANT_SCOPE.into(),
-                        JsonValue::String(rls_scope.to_string()),
-                    );
+                    attrs.insert(k.into(), v);
                     m.insert("attributes".into(), JsonValue::Object(attrs));
                 }
+            };
+            if let Some(scope) = rls_scope {
+                insert_attr(ATTR_RLS_TENANT_SCOPE, JsonValue::String(scope.to_string()));
+            }
+            if write_epoch > 0 {
+                insert_attr(ATTR_WRITE_EPOCH, JsonValue::Int(write_epoch as i64));
             }
         }
         val
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] while public [`Self::from_json`] continues to strip it (`TRA-13`).
+    /// internal attributes while public [`Self::from_json`] continues to strip them.
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1501,9 +1524,17 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let write_epoch = v
+            .get("attributes")
+            .and_then(|a| a.get(ATTR_WRITE_EPOCH))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
+        }
+        if write_epoch > 0 {
+            sp.stamp_write_epoch(write_epoch);
         }
         Ok(sp)
     }

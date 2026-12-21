@@ -755,9 +755,6 @@ impl TrajectoryPattern {
         if self.steps.is_empty() {
             return true;
         }
-        if spans.is_empty() {
-            return false;
-        }
         let mut ordered: Vec<&Span> = spans.iter().collect();
         ordered.sort_by(|a, b| {
             a.start_ns
@@ -799,9 +796,6 @@ impl TrajectoryPattern {
             return true;
         }
         let n = items.len();
-        if n == 0 {
-            return false;
-        }
 
         scratch.next_ok.clear();
         scratch.next_ok.resize(n + 1, true);
@@ -811,8 +805,8 @@ impl TrajectoryPattern {
         for step_idx in (0..self.steps.len()).rev() {
             let step = &self.steps[step_idx];
             let (min_rep, exact) = match step.repeat {
-                RepeatSpec::AtLeast(k) => (k.max(1), false),
-                RepeatSpec::Exact(k) => (k.max(1), true),
+                RepeatSpec::AtLeast(k) => (k, false),
+                RepeatSpec::Exact(k) => (k, true),
             };
             let next_ok = &scratch.next_ok;
             let cur_ok = &mut scratch.cur_ok;
@@ -823,24 +817,57 @@ impl TrajectoryPattern {
             match step.link {
                 PatternLink::Start | PatternLink::Eventually => {
                     if exact {
-                        // Total matching items in `pos..n` must equal `min_rep`, and the
-                        // remaining pattern must match starting at `last_match_pos + 1`.
-                        let mut suffix_count = 0usize;
-                        let mut last_match_pos: Option<usize> = None;
-                        for pos in (0..n).rev() {
-                            if step_matches(step_idx, step, &items[pos]) {
-                                suffix_count += 1;
-                                if last_match_pos.is_none() {
-                                    last_match_pos = Some(pos);
-                                }
-                                if suffix_count > min_rep {
+                        if min_rep == 0 {
+                            // Zero matching items in `pos..n`, and the remaining pattern
+                            // matches starting at `pos`.
+                            cur_ok[n] = next_ok[n];
+                            any_true |= cur_ok[n];
+                            for pos in (0..n).rev() {
+                                if step_matches(step_idx, step, &items[pos]) {
                                     break;
                                 }
+                                if next_ok[pos] {
+                                    cur_ok[pos] = true;
+                                    any_true = true;
+                                }
                             }
-                            if suffix_count == min_rep
-                                && let Some(lp) = last_match_pos
-                                && next_ok[lp + 1]
-                            {
+                        } else {
+                            // Total matching items in `pos..n` must equal `min_rep`, and the
+                            // remaining pattern must match starting at `last_match_pos + 1`.
+                            let mut suffix_count = 0usize;
+                            let mut last_match_pos: Option<usize> = None;
+                            for pos in (0..n).rev() {
+                                if step_matches(step_idx, step, &items[pos]) {
+                                    suffix_count += 1;
+                                    if last_match_pos.is_none() {
+                                        last_match_pos = Some(pos);
+                                    }
+                                    if suffix_count > min_rep {
+                                        break;
+                                    }
+                                }
+                                if suffix_count == min_rep
+                                    && let Some(lp) = last_match_pos
+                                    && next_ok[lp + 1]
+                                {
+                                    cur_ok[pos] = true;
+                                    any_true = true;
+                                }
+                            }
+                        }
+                    } else if min_rep == 0 {
+                        // Zero occurrences (stay at `pos`) OR >=1 occurrence ending at `i <= i_max`.
+                        cur_ok[n] = next_ok[n];
+                        any_true |= cur_ok[n];
+                        let mut i_max: Option<usize> = None;
+                        for i in (0..n).rev() {
+                            if next_ok[i + 1] && step_matches(step_idx, step, &items[i]) {
+                                i_max = Some(i);
+                                break;
+                            }
+                        }
+                        for pos in 0..n {
+                            if next_ok[pos] || i_max.is_some_and(|im| pos <= im) {
                                 cur_ok[pos] = true;
                                 any_true = true;
                             }
@@ -878,28 +905,56 @@ impl TrajectoryPattern {
                     }
                 }
                 PatternLink::Direct => {
-                    let mut run = 0usize;
-                    let mut any_ok_in_run = false;
-                    for pos in (0..n).rev() {
-                        if step_matches(step_idx, step, &items[pos]) {
-                            run += 1;
-                            if exact {
-                                if run == min_rep && next_ok[pos + run] {
-                                    cur_ok[pos] = true;
-                                    any_true = true;
-                                }
-                            } else if run >= min_rep {
-                                if next_ok[pos + min_rep] {
-                                    any_ok_in_run = true;
-                                }
-                                if any_ok_in_run {
+                    if min_rep == 0 {
+                        cur_ok[n] = next_ok[n];
+                        any_true |= cur_ok[n];
+                        if exact {
+                            // Immediate run of matching items starting at `pos` must be 0
+                            // (i.e. `items[pos]` does not match), and remaining pattern matches at `pos`.
+                            for pos in (0..n).rev() {
+                                if !step_matches(step_idx, step, &items[pos]) && next_ok[pos] {
                                     cur_ok[pos] = true;
                                     any_true = true;
                                 }
                             }
                         } else {
-                            run = 0;
-                            any_ok_in_run = false;
+                            // Consume 0..=run consecutive matching items starting at `pos`.
+                            for pos in (0..n).rev() {
+                                let ok = if step_matches(step_idx, step, &items[pos]) {
+                                    next_ok[pos] || cur_ok[pos + 1]
+                                } else {
+                                    next_ok[pos]
+                                };
+                                if ok {
+                                    cur_ok[pos] = true;
+                                    any_true = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let mut run = 0usize;
+                        let mut any_ok_in_run = false;
+                        for pos in (0..n).rev() {
+                            if step_matches(step_idx, step, &items[pos]) {
+                                run += 1;
+                                if exact {
+                                    if run == min_rep && next_ok[pos + run] {
+                                        cur_ok[pos] = true;
+                                        any_true = true;
+                                    }
+                                } else if run >= min_rep {
+                                    if next_ok[pos + min_rep] {
+                                        any_ok_in_run = true;
+                                    }
+                                    if any_ok_in_run {
+                                        cur_ok[pos] = true;
+                                        any_true = true;
+                                    }
+                                }
+                            } else {
+                                run = 0;
+                                any_ok_in_run = false;
+                            }
                         }
                     }
                 }
@@ -1115,8 +1170,8 @@ mod tests {
         let lower_nf = step.name_filter.as_ref().map(|nf| nf.to_ascii_lowercase());
         let matches_s = |sp: &Span| step.matches_span_with_lower_needle(sp, lower_nf.as_deref());
         let (min_rep, exact) = match step.repeat {
-            RepeatSpec::AtLeast(k) => (k.max(1), false),
-            RepeatSpec::Exact(k) => (k.max(1), true),
+            RepeatSpec::AtLeast(k) => (k, false),
+            RepeatSpec::Exact(k) => (k, true),
         };
         match step.link {
             PatternLink::Start | PatternLink::Eventually => {
@@ -1128,12 +1183,24 @@ mod tests {
                         }
                     }
                     if matched.len() == min_rep {
-                        return reference_match_from(
-                            pat,
-                            spans,
-                            step_idx + 1,
-                            matched[min_rep - 1] + 1,
-                        );
+                        let next_start = if min_rep == 0 {
+                            span_start
+                        } else {
+                            matched[min_rep - 1] + 1
+                        };
+                        return reference_match_from(pat, spans, step_idx + 1, next_start);
+                    }
+                    false
+                } else if min_rep == 0 {
+                    if reference_match_from(pat, spans, step_idx + 1, span_start) {
+                        return true;
+                    }
+                    for i in span_start..spans.len() {
+                        if matches_s(spans[i])
+                            && reference_match_from(pat, spans, step_idx + 1, i + 1)
+                        {
+                            return true;
+                        }
                     }
                     false
                 } else if min_rep == 1 {
@@ -1206,6 +1273,15 @@ mod tests {
             "AGENT >> ANY{==3} -> GUARDRAIL",
             "TOOL{>=1} -> TOOL{>=1} -> TOOL{>=1}",
             "TOOL{==2} -> LLM{==2}",
+            "TOOL{==0}",
+            "TOOL{>=0}",
+            "AGENT -> TOOL{==0}",
+            "AGENT >> TOOL{==0}",
+            "AGENT -> TOOL{==0} -> LLM",
+            "AGENT -> TOOL{>=0} -> LLM",
+            "TOOL{==0} >> LLM",
+            "TOOL{==0} -> LLM",
+            "AGENT >> TOOL{>=0} -> LLM",
         ];
         let parsed: Vec<TrajectoryPattern> = patterns
             .iter()

@@ -4188,7 +4188,7 @@ fn skip_native_span_extension(
     ext: &crate::engine::BuiltinColumnExtension,
     name_low: &str,
 ) -> bool {
-    ext.cleared_before_ns.is_none()
+    !ext.is_cleared()
         && ext.attr_key.eq_ignore_ascii_case(&ext.name)
         && is_native_span_field_or_alias(name_low)
         && !is_lossy_native_span_field(name_low)
@@ -8981,8 +8981,7 @@ fn handle_clickhouse_http(
                     ClickHouseHttpInsertTarget::Spans => {
                         let span_exts = db.builtin_table_extensions("spans");
                         let can_move_native = span_exts.iter().all(|e| {
-                            e.cleared_before_ns.is_none()
-                                && e.attr_key.eq_ignore_ascii_case(&e.name)
+                            !e.is_cleared() && e.attr_key.eq_ignore_ascii_case(&e.name)
                         });
                         let has_attrs_extra_ext = span_exts
                             .iter()
@@ -9247,8 +9246,7 @@ fn handle_clickhouse_http(
                     ClickHouseHttpInsertTarget::Spans => {
                         let span_exts = db.builtin_table_extensions("spans");
                         let can_move_native = span_exts.iter().all(|e| {
-                            e.cleared_before_ns.is_none()
-                                && e.attr_key.eq_ignore_ascii_case(&e.name)
+                            !e.is_cleared() && e.attr_key.eq_ignore_ascii_case(&e.name)
                         });
                         let has_attrs_extra_ext = span_exts
                             .iter()
