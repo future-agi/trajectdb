@@ -29,7 +29,7 @@ use crate::streaming::{
 };
 
 pub(crate) const LWW_TOMBSTONE_DIR: &str = "lww_tombstones";
-const LWW_TOMBSTONE_MANIFEST: &str = "manifest.tlwt";
+pub(crate) const LWW_TOMBSTONE_MANIFEST: &str = "manifest.tlwt";
 const LWW_TOMBSTONE_MAGIC: &[u8; 6] = b"TLWT01";
 const LWW_TOMBSTONE_AAD: &[u8] = b"trajectdb.spans.lww_tombstones.v1";
 const LWW_TOMBSTONE_RUN_NAME: &str = "tomb";
@@ -474,6 +474,23 @@ impl LwwTombstoneStore {
             self.dirty = true;
         }
         if self.dirty {
+            self.checkpoint(kr, false)?;
+        }
+        Ok(())
+    }
+
+    /// Persist an initial manifest if none exists on disk yet (e.g., when a fresh Multi-Raft
+    /// shard adopts apply level 2 while the database WAL is still at LSN 0), so a later reopen
+    /// distinguishes this store from a pre-durable-tombstone upgrade.
+    pub fn ensure_manifest(&mut self, kr: Option<&KeyRing>) -> Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
+        let Some(dir) = self.dir.clone() else {
+            return Ok(());
+        };
+        if !dir.join(LWW_TOMBSTONE_MANIFEST).exists() {
+            self.dirty = true;
             self.checkpoint(kr, false)?;
         }
         Ok(())

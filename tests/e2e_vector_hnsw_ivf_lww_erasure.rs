@@ -3916,3 +3916,244 @@ fn upgrade_from_level2_multiraft_without_tombstone_manifest_does_not_seed_from_w
     assert_eq!(rows_b.len(), 1, "replica B must accept v2: {rows_b:?}");
     assert_eq!(rows_a, rows_b);
 }
+
+/// Regression: Co-located Multi-Raft data dir (`<dir>/multi_raft/shard_0`) adopting apply level 2
+/// on an empty WAL (`wal.last_lsn() == 0`) must immediately persist `lww_tombstones/manifest.tlwt`,
+/// and any subsequent reopen with uncheckpointed level-2 tombstones in the WAL must replay them
+/// into the durable store rather than mistaking the store for a pre-durable-tombstone upgrade.
+#[test]
+fn multiraft_level2_reopen_replays_uncheckpointed_tombstones_and_empty_wal_adoption() {
+    use trajectdb::cluster::apply_level::{APPLY_LEVEL_MAX, LEVEL_DURABLE_LWW_TOMBSTONES};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardRaftConfig,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let tmp = TempDirGuard::new("mr_l2_reopen_replay");
+    let data_dir = tmp.path().join("colocated");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let pick_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
+        l.local_addr().unwrap().port()
+    };
+    let addr = format!("127.0.0.1:{}", pick_port());
+
+    let spawn_single = |bind_addr: &str| {
+        let mut dcfg = DbConfig::new(&data_dir);
+        dcfg.async_secondary_indexing = false;
+        dcfg.auto_sketch_embeddings = false;
+        let db = Arc::new(TrajectDb::open(dcfg).expect("open colocated db"));
+        let mut ncfg = MultiRaftNodeConfig::new(1, bind_addr, data_dir.clone());
+        ncfg.heartbeat_ms = 25;
+        ncfg.election_timeout_ms = 140;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn node");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            1,
+            node.addr().to_string(),
+            HashMap::new(),
+            data_dir.clone(),
+            Arc::clone(&db),
+        );
+        scfg.heartbeat_ms = 25;
+        scfg.election_timeout_ms = 140;
+        scfg.snapshot_threshold = 10_000;
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        (node, db)
+    };
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let sid_hex = sid.to_hex();
+
+    {
+        let (node, db) = spawn_single(&addr);
+        // 1. Wait for level-2 adoption while DB WAL is completely empty (`last_lsn == 0`).
+        let dl = Instant::now() + Duration::from_secs(10);
+        while node
+            .shard_status(0)
+            .map(|s| s.role != RaftRole::Leader || s.apply_level < APPLY_LEVEL_MAX)
+            .unwrap_or(true)
+        {
+            assert!(Instant::now() < dl, "timed out waiting for empty-WAL level-2 adoption");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            data_dir
+                .join("lww_tombstones")
+                .join("manifest.tlwt")
+                .exists(),
+            "empty-WAL level-2 adoption must persist lww_tombstones/manifest.tlwt immediately"
+        );
+
+        let commit = |cmd: MultiRaftCmd| {
+            let g = node.shard_group(0).unwrap();
+            let (idx, term, applied) = g.propose_cmd_local(cmd, None).unwrap().unwrap();
+            g.wait_for_commit(idx, term, applied, Duration::from_secs(5))
+                .unwrap();
+        };
+
+        // 2. Write live v1 + flush & compact, then commit level-2 delete v2 WITHOUT flushing or
+        //    checkpointing `lww_tombstones` (tombstone exists only in WAL + hot memory).
+        let sp_v1 = mk_span(tid, sid, "u1", "v1", None, 1_000, Some(1), None);
+        let term = node.shard_status(0).unwrap().current_term;
+        commit(MultiRaftCmd::from_spans(term, std::slice::from_ref(&sp_v1)));
+        db.flush().unwrap();
+        let _ = db.compact().unwrap();
+
+        let sp_del = mk_span(tid, sid, "u1", "v2_del", None, 1_500, Some(2), Some(1));
+        commit(MultiRaftCmd::from_spans(term, std::slice::from_ref(&sp_del)));
+        // Drop WITHOUT flushing so the v2 delete is uncheckpointed in WAL.
+        node.stop();
+        drop(db);
+    }
+
+    // 3. Reopen the co-located Multi-Raft data dir: open MUST see `manifest.tlwt`, replay the
+    //    uncheckpointed level-2 delete from WAL into the durable store, and reject stale v1 even
+    //    after flushing & compacting away the tombstone row!
+    let (node2, db2) = spawn_single(&addr);
+    let dl2 = Instant::now() + Duration::from_secs(10);
+    while node2
+        .shard_status(0)
+        .map(|s| s.role != RaftRole::Leader || s.apply_level < LEVEL_DURABLE_LWW_TOMBSTONES)
+        .unwrap_or(true)
+    {
+        assert!(Instant::now() < dl2, "reopened node failed to become level-2 leader");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    db2.flush().unwrap();
+    let _ = db2.compact().unwrap();
+
+    let sp_stale = mk_span(tid, sid, "u1", "stale_v1", None, 2_000, Some(1), None);
+    let term2 = node2.shard_status(0).unwrap().current_term;
+    let g2 = node2.shard_group(0).unwrap();
+    let (idx, t, app) = g2
+        .propose_cmd_local(
+            MultiRaftCmd::from_spans(term2, std::slice::from_ref(&sp_stale)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    g2.wait_for_commit(idx, t, app, Duration::from_secs(5))
+        .unwrap();
+
+    let rows = db2
+        .query(&format!("SELECT name FROM spans WHERE span_id = '{sid_hex}'"))
+        .unwrap()
+        .rows;
+    assert!(
+        rows.is_empty(),
+        "reopened co-located Multi-Raft store must replay uncheckpointed level-2 tombstone and reject stale v1: {rows:?}"
+    );
+    node2.stop();
+}
+
+/// Regression: `/api/v1/internal/shard/import` (`import_stored_spans`) must (a) consult existing
+/// durable LWW tombstones so a stale imported row cannot resurrect a deleted key after compaction,
+/// and (b) persist imported delete tombstones into the durable store so they survive compaction
+/// and restart on both standalone and level-2 Multi-Raft stores.
+#[test]
+fn shard_import_honors_and_persists_durable_lww_tombstones() {
+    let tmp = TempDirGuard::new("shard_import_durable_lww");
+    let db_dir = tmp.path().join("db");
+    let open_db = || {
+        let mut cfg = DbConfig::new(&db_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_sketch_embeddings = false;
+        TrajectDb::open(cfg).expect("open db")
+    };
+
+    let post_import = |db: &TrajectDb, spans: &[Span]| {
+        let mut root = BTreeMap::new();
+        root.insert(
+            "spans".into(),
+            JsonValue::Array(spans.iter().map(Span::to_internal_json).collect()),
+        );
+        let body = JsonValue::Object(root).to_canonical_string().into_bytes();
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/internal/shard/import".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body,
+        };
+        let resp = handle_request(db, &req);
+        assert_eq!(
+            resp.status,
+            200,
+            "shard/import must succeed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    };
+
+    let tid_a = TraceId::new_random();
+    let sid_a = SpanId::new_random();
+    let sid_a_hex = sid_a.to_hex();
+    let tid_b = TraceId::new_random();
+    let sid_b = SpanId::new_random();
+    let sid_b_hex = sid_b.to_hex();
+
+    {
+        let db = open_db();
+        // (a) Delete key A at v2 via normal LWW ingest, flush & compact away the tombstone row,
+        //     then import a stale v1 live row via `/api/v1/internal/shard/import` -> MUST NOT resurrect!
+        db.ingest_spans_lww(vec![mk_span(tid_a, sid_a, "u1", "a_v1", None, 1_000, Some(1), None)])
+            .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans_lww(vec![mk_span(
+            tid_a,
+            sid_a,
+            "u1",
+            "a_del",
+            None,
+            1_500,
+            Some(2),
+            Some(1),
+        )])
+        .unwrap();
+        db.flush().unwrap();
+        let _ = db.compact().unwrap();
+
+        let stale_import_a = mk_span(tid_a, sid_a, "u1", "a_resurrect", None, 2_000, Some(1), None);
+        post_import(&db, &[stale_import_a]);
+        let rows_a = db
+            .query(&format!("SELECT name FROM spans WHERE span_id = '{sid_a_hex}'"))
+            .unwrap()
+            .rows;
+        assert!(
+            rows_a.is_empty(),
+            "shard/import with stale v1 must not resurrect key deleted in durable store: {rows_a:?}"
+        );
+
+        // (b) Import a v3 delete for key B via `/api/v1/internal/shard/import`, flush & compact
+        //     away the tombstone row, then drop & reopen -> durable fence must survive!
+        let del_import_b = mk_span(
+            tid_b,
+            sid_b,
+            "u1",
+            "b_del",
+            None,
+            2_500,
+            Some(3),
+            Some(1),
+        );
+        post_import(&db, &[del_import_b]);
+        db.flush().unwrap();
+        let _ = db.compact().unwrap();
+        drop(db);
+    }
+
+    let db2 = open_db();
+    let stale_b = mk_span(tid_b, sid_b, "u1", "b_stale_v2", None, 3_000, Some(2), None);
+    db2.ingest_spans_lww(vec![stale_b.clone()]).unwrap();
+    post_import(&db2, &[stale_b]);
+    let rows_b = db2
+        .query(&format!("SELECT name FROM spans WHERE span_id = '{sid_b_hex}'"))
+        .unwrap()
+        .rows;
+    assert!(
+        rows_b.is_empty(),
+        "imported delete must persist in durable tombstone store across compaction and restart: {rows_b:?}"
+    );
+}

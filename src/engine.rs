@@ -4690,18 +4690,23 @@ impl TrajectDb {
             .then(|| storage_root.join(LWW_TOMBSTONE_DIR));
         let had_tomb_manifest = tomb_dir
             .as_ref()
-            .is_some_and(|d| d.join("MANIFEST").exists());
+            .is_some_and(|d| d.join(LWW_TOMBSTONE_MANIFEST).exists());
         let mut lww_tombstones = LwwTombstoneStore::open(tomb_dir, active_master_kr, !read_only)?;
         let mut legacy_lww_tombstones: HashMap<SpanLwwKey, u64> = HashMap::new();
         // If upgrading an existing Multi-Raft store already recorded at apply level >= 2 from a
-        // pre-durable-tombstone build (no `lww_tombstones/MANIFEST` yet), do not seed durable
-        // tombstones from node-local pre-upgrade WAL retention: start at `wal.last_lsn()`.
+        // pre-durable-tombstone build (no `lww_tombstones/manifest.tlwt` yet), do not seed durable
+        // tombstones from node-local pre-upgrade WAL retention: start at `wal.last_lsn()` and
+        // persist the initial upgrade floor manifest immediately.
         let upgrading_existing_mr_l2 = use_durable_lww_at_open
             && !had_tomb_manifest
             && storage_root.join("multi_raft").is_dir()
             && wal.last_lsn() > 0;
         let tomb_persisted_lsn = if upgrading_existing_mr_l2 {
-            wal.last_lsn()
+            let floor = wal.last_lsn();
+            if !read_only {
+                lww_tombstones.advance_floor_lsn(floor, active_master_kr)?;
+            }
+            floor
         } else {
             lww_tombstones.last_mutation_lsn()
         };
@@ -10328,6 +10333,7 @@ impl TrajectDb {
             let adopt_lsn = db.wal.last_lsn();
             db.lww_tombstones
                 .advance_floor_lsn(adopt_lsn, tomb_kr.as_ref())?;
+            db.lww_tombstones.ensure_manifest(tomb_kr.as_ref())?;
             if !self.read_only && db.config.stateless_s3.is_none() && marker.exists() {
                 fs::remove_file(&marker)?;
                 if let Some(parent) = marker.parent() {
@@ -28951,9 +28957,6 @@ impl TrajectDb {
     /// store on receivers already at level 2 while advancing the durable floor LSN before WAL
     /// append.
     pub(crate) fn import_stored_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
-        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
-            crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
-        );
         let (live_ids, _) = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow)?;
         Ok(live_ids)
     }
@@ -34235,7 +34238,9 @@ mod secondary_rebuild;
 mod maintenance;
 mod ivf_delta;
 
-pub(crate) use lww_tombstones::{LWW_TOMBSTONE_DIR, LwwTombstoneSnapshot, LwwTombstoneStore};
+pub(crate) use lww_tombstones::{
+    LWW_TOMBSTONE_DIR, LWW_TOMBSTONE_MANIFEST, LwwTombstoneSnapshot, LwwTombstoneStore,
+};
 
 /// O(k) targeted erasure of deleted spans/traces from in-memory HNSW & BM25 secondary indexes
 /// without rebuilding the entire HNSW graph under the engine write lock. Re-indexes any rare

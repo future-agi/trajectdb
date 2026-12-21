@@ -8508,6 +8508,12 @@ impl ShardRaftGroup {
             for &seq in &session.data_chunks {
                 let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                 if !part.spans.is_empty() {
+                    // Snapshot span import runs below `LEVEL_DURABLE_LWW_TOMBSTONES` so
+                    // pre-adoption level-1 tombstone rows in `part.spans` never seed the durable
+                    // store (durable tombstones arrive via dedicated snapshot tombstone chunks).
+                    let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                        crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
+                    );
                     self.db.import_stored_spans(part.spans)?;
                 }
                 if !part.scores.is_empty() {
@@ -8889,6 +8895,12 @@ impl ShardRaftGroup {
             .cloned()
             .collect();
         if !to_insert.is_empty() {
+            // Snapshot span import runs below `LEVEL_DURABLE_LWW_TOMBSTONES` so pre-adoption
+            // level-1 tombstone rows in `snap.spans` never seed the durable store (durable
+            // tombstones are reconciled via `snap.lww_tombstones` above).
+            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
+            );
             self.db.import_stored_spans(to_insert)?;
         }
         // Restore shard-local eval scores (idempotent upsert by `EvalScore::lsm_key`)!
@@ -42797,7 +42809,6 @@ mod routed_replication_tests {
         fs::create_dir_all(&dir)?;
 
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
-        db.set_multi_raft_apply_level(LEVEL_DURABLE_LWW_TOMBSTONES)?;
         let group = ShardRaftGroup::open(ShardRaftConfig::new(
             0,
             1,
@@ -42806,6 +42817,10 @@ mod routed_replication_tests {
             dir.join("raft"),
             db.clone(),
         ))?;
+        // Simulate a receiver ALREADY at apply level 2 before installing the snapshot so the
+        // pre-adoption tombstone-row isolation assertion genuinely discriminates.
+        db.set_multi_raft_apply_level(LEVEL_DURABLE_LWW_TOMBSTONES)?;
+        assert!(db.use_durable_lww_tombstones_for_test());
 
         let tid_purged = TraceId::new_random();
         let sid_purged = SpanId::new_random();
