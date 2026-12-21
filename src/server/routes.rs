@@ -9152,19 +9152,23 @@ fn extract_branch_ops_from_http(
     db: &TrajectDb,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
-) -> Vec<crate::storage::branching::BranchPreviewOp> {
+) -> crate::error::Result<Vec<crate::storage::branching::BranchPreviewOp>> {
     use crate::query::lexer::SqlDialect;
     use crate::storage::branching::BranchPreviewOp;
 
     let mut out = Vec::new();
     if !req.method.eq_ignore_ascii_case("POST") {
-        return out;
+        return Ok(out);
     }
-    let role = if principal.is_superuser {
+    // `/api/v1/query` and ClickHouse `POST /` map superusers to `None` inside
+    // `execute_sql_with_database_role_dialect_filter_ro_and_branch`, whereas `handle_mcp_rpc`
+    // and migration handlers pass `principal.resolved_role.as_deref()` directly.
+    let query_role = if principal.is_superuser {
         None
     } else {
         principal.resolved_role.as_deref()
     };
+    let raw_role = principal.resolved_role.as_deref();
     let mut sim_prepared: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
     match req.path.trim_end_matches('/') {
@@ -9221,7 +9225,7 @@ fn extract_branch_ops_from_http(
                     }
                     Some("trajectdb_query_sql") => {
                         // `handle_mcp_rpc` always executes `trajectdb_query_sql` in
-                        // `SqlDialect::Standard` (never reading `x-trajectdb-sql-dialect`).
+                        // `SqlDialect::Standard` with `principal.resolved_role.as_deref()`.
                         if let Some(sql) = args
                             .get("query")
                             .or_else(|| args.get("sql"))
@@ -9233,11 +9237,11 @@ fn extract_branch_ops_from_http(
                         {
                             db.extract_branch_ops_from_statement(
                                 &stmt,
-                                role,
+                                raw_role,
                                 &mut sim_prepared,
                                 &mut out,
                                 0,
-                            );
+                            )?;
                         }
                     }
                     _ => {}
@@ -9285,11 +9289,11 @@ fn extract_branch_ops_from_http(
                     {
                         db.extract_branch_ops_from_statement(
                             &stmt,
-                            role,
+                            query_role,
                             &mut sim_prepared,
                             &mut out,
                             0,
-                        );
+                        )?;
                     }
                 }
             }
@@ -9333,11 +9337,11 @@ fn extract_branch_ops_from_http(
                     for stmt in &parsed {
                         db.extract_branch_ops_from_statement(
                             stmt,
-                            role,
+                            raw_role,
                             &mut sim_prepared,
                             &mut out,
                             0,
-                        );
+                        )?;
                     }
                 }
             }
@@ -9378,11 +9382,11 @@ fn extract_branch_ops_from_http(
                     for stmt in &parsed {
                         db.extract_branch_ops_from_statement(
                             stmt,
-                            role,
+                            raw_role,
                             &mut sim_prepared,
                             &mut out,
                             0,
-                        );
+                        )?;
                     }
                 }
             }
@@ -9392,12 +9396,18 @@ fn extract_branch_ops_from_http(
                 && let Ok(stmt) =
                     crate::query::parser::parse_query_with_dialect(&effective, SqlDialect::ClickHouse)
             {
-                db.extract_branch_ops_from_statement(&stmt, role, &mut sim_prepared, &mut out, 0);
+                db.extract_branch_ops_from_statement(
+                    &stmt,
+                    query_role,
+                    &mut sim_prepared,
+                    &mut out,
+                    0,
+                )?;
             }
         }
         _ => {}
     }
-    out
+    Ok(out)
 }
 
 /// Extract the set of `TraceId`s whose owning tenant may be needed by geo-residency write gates
@@ -9418,8 +9428,9 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
     if !req.method.eq_ignore_ascii_case("POST") {
         return (tids, overlay_spans);
     }
-    let branch_ops = extract_branch_ops_from_http(db, req, principal);
-    if !branch_ops.is_empty() {
+    if let Ok(branch_ops) = extract_branch_ops_from_http(db, req, principal)
+        && !branch_ops.is_empty()
+    {
         let (btids, bspans) = db.extract_branch_ops_geo_trace_ids(&branch_ops);
         tids.extend(btids);
         overlay_spans.extend(bspans);
@@ -9600,7 +9611,7 @@ pub(crate) fn precheck_replicated_http_geo_residency(
     if !db.geo_residency_enforcement_active() || !req.method.eq_ignore_ascii_case("POST") {
         return Ok(());
     }
-    let branch_ops = extract_branch_ops_from_http(db, req, principal);
+    let branch_ops = extract_branch_ops_from_http(db, req, principal)?;
     if !branch_ops.is_empty() {
         db.precheck_branch_ops_geo_with_stamped(&branch_ops, stamped)?;
     }

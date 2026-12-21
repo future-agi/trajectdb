@@ -4744,4 +4744,338 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
         vec!["sc_db_ok".to_string(), "sc_prep_ok".to_string()],
         "allowed database() and EXECUTE branch merges must store stamped evals: {score_ids:?}"
     );
+
+    // 9-deep nested `PREPARE`/`EXECUTE` chain (`d8 -> d7 -> ... -> d0 -> MERGE BRANCH exp_denied`)
+    // MUST fail closed BEFORE entering the Raft log across every SQL carrier!
+    let mut depth_prepares = vec![
+        "PREPARE d0 AS MERGE BRANCH exp_denied INTO main TENANT 'eu-corp'".to_string(),
+    ];
+    for hop in 1..=8 {
+        depth_prepares.push(format!("PREPARE d{hop} AS EXECUTE d{}", hop - 1));
+    }
+    for prep_sql in &depth_prepares {
+        let (idx, term, spans) = group
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: trajectdb::codec::base64::base64_encode(
+                        format!(r#"{{"query":"{prep_sql}"}}"#).as_bytes(),
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: None,
+                },
+                None,
+            )
+            .expect("propose depth PREPARE")
+            .expect("leader accepted");
+        let rec = group
+            .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+            .expect("commit depth PREPARE");
+        assert_eq!(rec.http_status, Some(200), "{rec:?}");
+    }
+    let log_len_before_depth = group.status().unwrap().log_len;
+    for (label, cmd) in [
+        (
+            "POST /api/v1/query 9-deep EXECUTE d8",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(br#"{"query":"EXECUTE d8"}"#),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "ClickHouse POST / 9-deep EXECUTE d8",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/".into(),
+                query: "query=EXECUTE%20d8".into(),
+                body_b64: String::new(),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "MCP trajectdb_query_sql 9-deep EXECUTE d8",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    br#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"EXECUTE d8"}}}"#,
+                ),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "migrations/record 9-deep EXECUTE d8",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    br#"{"version":"v_depth9","statements":["EXECUTE d8"]}"#,
+                ),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "ExecuteDdl 9-deep EXECUTE d8",
+            MultiRaftCmd::execute_ddl(0, "EXECUTE d8".into(), None),
+        ),
+    ] {
+        let res = group.propose_cmd_local(cmd, None);
+        assert!(
+            matches!(res, Err(trajectdb::DbError::InvalidArgument(ref m)) if m.contains("nesting depth limit")),
+            "{label} must fail closed before Raft log on EXECUTE depth limit: {res:?}"
+        );
+    }
+    assert_eq!(
+        group.status().unwrap().log_len,
+        log_len_before_depth,
+        "9-deep EXECUTE chains must not append to the Raft log"
+    );
+
+    // Superuser-role (`is_superuser: true`, `resolved_role: Some("super_ops")`) `PREPARE` +
+    // `EXECUTE` via MCP `trajectdb_query_sql` and `/api/v1/admin/migrations/record` uses
+    // `prepared_stmt_key(Some("super_ops"), ...)` (NOT `None`!). Verify pre-log refusal for
+    // denied merge and stamped HTTP 200 success for allowed merges under `super_ops`.
+    {
+        use std::collections::HashSet;
+        use trajectdb::security::RoleDef;
+
+        let su_dir = TempDir::new("multiraft_l2_superuser_role_mcp_mig_execute");
+        let su_db_dir = su_dir.0.join("db");
+        let open_su_db = |path: &std::path::Path| {
+            let mut cfg = DbConfig::new(path).with_geo_default_deny_unregistered(true);
+            cfg.region_id = Some("eu-west-1".into());
+            cfg.api_keys = vec!["admin-secret-key".into()];
+            TrajectDb::open(cfg).expect("open superuser-role geo db")
+        };
+        let su_mcp_tid = TraceId::new_random();
+        let su_mig_tid = TraceId::new_random();
+        let su_denied_tid = TraceId::new_random();
+        {
+            let sdb = open_su_db(&su_db_dir);
+            let eu_reg = RegionId::new("eu-west-1").unwrap();
+            sdb.set_geo_residency_policy(
+                GeoResidencyPolicy::strict_pinned("eu-corp", eu_reg.clone(), vec![eu_reg]).unwrap(),
+            )
+            .unwrap();
+            sdb.create_role(RoleDef {
+                role_name: "super_ops".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: Some("key-super-ops".into()),
+                created_ns: now_unix_nanos(),
+            })
+            .unwrap();
+            for name in ["exp_su_denied", "exp_su_mcp_ok", "exp_su_mig_ok"] {
+                sdb.create_branch(name, Some(MAIN_BRANCH), "eu-corp", name)
+                    .unwrap();
+            }
+            sdb.flush().unwrap();
+        }
+        {
+            let cat = BranchCatalog::open(&su_db_dir, None).expect("open su branch catalog");
+            cat.write_eval_to_branch(
+                "exp_su_denied",
+                "eu-corp",
+                mk_unscoped_eval("sc_su_denied", su_denied_tid),
+            )
+            .unwrap();
+            cat.write_span_to_branch(
+                "exp_su_mcp_ok",
+                "eu-corp",
+                mk_eu_span(su_mcp_tid, "sp_su_mcp_ok"),
+            )
+            .unwrap();
+            cat.write_eval_to_branch(
+                "exp_su_mcp_ok",
+                "eu-corp",
+                mk_unscoped_eval("sc_su_mcp_ok", su_mcp_tid),
+            )
+            .unwrap();
+            cat.write_span_to_branch(
+                "exp_su_mig_ok",
+                "eu-corp",
+                mk_eu_span(su_mig_tid, "sp_su_mig_ok"),
+            )
+            .unwrap();
+            cat.write_eval_to_branch(
+                "exp_su_mig_ok",
+                "eu-corp",
+                mk_unscoped_eval("sc_su_mig_ok", su_mig_tid),
+            )
+            .unwrap();
+        }
+
+        let sdb = Arc::new(open_su_db(&su_db_dir));
+        let sgroup = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            su_dir.0.join("raft"),
+            Arc::clone(&sdb),
+        ))
+        .expect("open superuser ShardRaftGroup");
+        sgroup.trigger_election().expect("elect leader");
+        sgroup.apply_committed().expect("apply election noop");
+        assert!(sgroup.maybe_propose_apply_level_adoption().expect("adopt l2"));
+        sgroup.apply_committed().expect("apply adopt l2");
+        assert_eq!(sgroup.status().unwrap().apply_level, 2);
+
+        // Prepare `su_denied` and `su_ok` under superuser role `super_ops` via MCP!
+        for prep_sql in [
+            "PREPARE su_denied AS MERGE BRANCH exp_su_denied INTO main TENANT 'eu-corp'",
+            "PREPARE su_ok AS MERGE BRANCH $1 INTO main TENANT $2",
+        ] {
+            let (idx, term, spans) = sgroup
+                .propose_cmd_local(
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/mcp".into(),
+                        query: String::new(),
+                        body_b64: trajectdb::codec::base64::base64_encode(
+                            format!(
+                                r#"{{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{prep_sql}"}}}}}}"#
+                            )
+                            .as_bytes(),
+                        ),
+                        headers: BTreeMap::new(),
+                        auth_token: Some("key-super-ops".into()),
+                        principal: None,
+                    },
+                    None,
+                )
+                .expect("propose super_ops PREPARE via MCP")
+                .expect("leader accepted");
+            let rec = sgroup
+                .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                .expect("commit super_ops PREPARE");
+            assert_eq!(rec.http_status, Some(200), "{rec:?}");
+        }
+
+        // Denied `EXECUTE su_denied` under `super_ops` MUST be refused before Raft log on BOTH
+        // MCP `trajectdb_query_sql` and `/api/v1/admin/migrations/record`!
+        let su_log_before = sgroup.status().unwrap().log_len;
+        for (label, cmd) in [
+            (
+                "MCP superuser-role EXECUTE su_denied",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: String::new(),
+                    body_b64: trajectdb::codec::base64::base64_encode(
+                        br#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"EXECUTE su_denied"}}}"#,
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: Some("key-super-ops".into()),
+                    principal: None,
+                },
+            ),
+            (
+                "migrations/record superuser-role EXECUTE su_denied",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: trajectdb::codec::base64::base64_encode(
+                        br#"{"version":"v_su_denied","statements":["EXECUTE su_denied"]}"#,
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: Some("key-super-ops".into()),
+                    principal: None,
+                },
+            ),
+        ] {
+            let res = sgroup.propose_cmd_local(cmd, None);
+            assert!(
+                matches!(res, Err(trajectdb::DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+                "{label} must be refused before Raft log: {res:?}"
+            );
+        }
+        assert_eq!(
+            sgroup.status().unwrap().log_len,
+            su_log_before,
+            "denied superuser-role MCP/migration EXECUTEs must not append to Raft log"
+        );
+
+        // Allowed superuser-role MCP + migration EXECUTEs MUST stamp and store their evals!
+        for (label, cmd) in [
+            (
+                "MCP superuser-role EXECUTE su_ok('exp_su_mcp_ok', 'eu-corp')",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: String::new(),
+                    body_b64: trajectdb::codec::base64::base64_encode(
+                        br#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"EXECUTE su_ok('exp_su_mcp_ok', 'eu-corp')"}}}"#,
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: Some("key-super-ops".into()),
+                    principal: None,
+                },
+            ),
+            (
+                "migrations/record superuser-role EXECUTE su_ok('exp_su_mig_ok', 'eu-corp')",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: trajectdb::codec::base64::base64_encode(
+                        br#"{"version":"v_su_ok","statements":["EXECUTE su_ok('exp_su_mig_ok', 'eu-corp')"]}"#,
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: Some("key-super-ops".into()),
+                    principal: None,
+                },
+            ),
+        ] {
+            let (idx, term, spans) = sgroup
+                .propose_cmd_local(cmd, None)
+                .unwrap_or_else(|e| panic!("{label} propose failed: {e}"))
+                .expect("leader accepted");
+            let rec = sgroup
+                .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{label} commit failed: {e}"));
+            assert_eq!(rec.http_status, Some(200), "{label} failed: {rec:?}");
+        }
+        assert!(sgroup.status().unwrap().last_apply_error.is_none());
+        let su_scores = sdb.query("SELECT score_id FROM scores ORDER BY score_id").unwrap();
+        let su_ids: Vec<String> = su_scores
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            su_ids,
+            vec!["sc_su_mcp_ok".to_string(), "sc_su_mig_ok".to_string()],
+            "superuser-role MCP and migration EXECUTEs must stamp and store evals: {su_ids:?}"
+        );
+    }
 }

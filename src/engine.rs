@@ -36750,10 +36750,18 @@ impl TrajectDb {
         tenants.is_empty()
     }
 
+    /// Maximum nested `EXECUTE <prepared>` indirection depth allowed during leader branch-merge
+    /// preview at apply level >= 2 (`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`). Chains deeper than
+    /// this cap are refused fail-closed before appending to the Raft log.
+    pub(crate) const MAX_PREPARED_EXECUTE_PREVIEW_DEPTH: usize = 8;
+
     /// Extract ordered [`BranchPreviewOp`] items from a parsed SQL statement, resolving
     /// `EXECUTE <prepared>` against both intra-request `PREPARE`/`DEALLOCATE` statements and
     /// persisted role-scoped prepared statements (`db.prepared_stmts`, always parsed in
     /// `SqlDialect::Standard` to match `execute_prepared_in_database`).
+    ///
+    /// Fails closed with [`DbError::InvalidArgument`] if nested `EXECUTE` depth exceeds
+    /// [`Self::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH`].
     pub(crate) fn extract_branch_ops_from_statement(
         &self,
         stmt: &crate::query::ast::Statement,
@@ -36761,7 +36769,7 @@ impl TrajectDb {
         sim_prepared: &mut HashMap<String, Option<String>>,
         out: &mut Vec<crate::storage::branching::BranchPreviewOp>,
         depth: usize,
-    ) {
+    ) -> Result<()> {
         use crate::query::ast::Statement;
         use crate::query::lexer::SqlDialect;
         use crate::storage::branching::BranchPreviewOp;
@@ -36832,7 +36840,13 @@ impl TrajectDb {
                 let key = Self::prepared_stmt_key(role, name);
                 sim_prepared.insert(key, None);
             }
-            Statement::ExecutePrepared { name, params } if depth < 8 => {
+            Statement::ExecutePrepared { name, params } => {
+                if depth >= Self::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH {
+                    return Err(DbError::InvalidArgument(format!(
+                        "prepared EXECUTE nesting depth limit ({}) exceeded",
+                        Self::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH
+                    )));
+                }
                 let key = Self::prepared_stmt_key(role, name);
                 let template_opt = match sim_prepared.get(&key) {
                     Some(opt) => opt.clone(),
@@ -36855,11 +36869,12 @@ impl TrajectDb {
                         sim_prepared,
                         out,
                         depth + 1,
-                    );
+                    )?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// Collect trace IDs (and pending in-branch overlay spans) for eval scores that a sequence of

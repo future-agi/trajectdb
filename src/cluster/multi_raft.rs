@@ -11237,6 +11237,7 @@ impl ShardRaftGroup {
             None;
         let mut geo_precheck_branch_ops: Vec<crate::storage::branching::BranchPreviewOp> =
             Vec::new();
+        let mut geo_precheck_branch_err: Option<DbError> = None;
         // A computed value for a `Vector(N)` column that only an apply-time check could verify.
         // The statement is refused below, under the runtime lock, when the entry will not be
         // stamped for strict value checks.
@@ -11331,14 +11332,15 @@ impl ShardRaftGroup {
                 )?;
                 let mut ddl_branch_ops = Vec::new();
                 let mut ddl_sim_prepared = HashMap::new();
-                self.db.extract_branch_ops_from_statement(
+                if let Err(e) = self.db.extract_branch_ops_from_statement(
                     &stmt,
                     caller_role.as_deref(),
                     &mut ddl_sim_prepared,
                     &mut ddl_branch_ops,
                     0,
-                );
-                if !ddl_branch_ops.is_empty() {
+                ) {
+                    geo_precheck_branch_err = Some(e);
+                } else if !ddl_branch_ops.is_empty() {
                     let (btids, bspans) = self.db.extract_branch_ops_geo_trace_ids(&ddl_branch_ops);
                     geo_trace_ids.extend(btids);
                     geo_overlay_spans.extend(bspans);
@@ -11837,6 +11839,9 @@ impl ShardRaftGroup {
                         self.db
                             .enforce_geo_residency_for_scores_with_stamped(scores, stamped.as_ref())?;
                     }
+                    if let Some(err) = geo_precheck_branch_err.take() {
+                        return Err(err);
+                    }
                     if !geo_precheck_branch_ops.is_empty() {
                         self.db.precheck_branch_ops_geo_with_stamped(
                             &geo_precheck_branch_ops,
@@ -12072,7 +12077,8 @@ impl ShardRaftGroup {
                     || (!ran_level2_geo_precheck
                         && (geo_precheck_scores.is_some()
                             || geo_precheck_http.is_some()
-                            || !geo_precheck_branch_ops.is_empty())))
+                            || !geo_precheck_branch_ops.is_empty()
+                            || geo_precheck_branch_err.is_some())))
             {
                 return Err(DbError::ResourceExhausted(format!(
                     "shard {} advanced to apply level {stamp_level} while resolving geo trace tenants; retry proposal",
