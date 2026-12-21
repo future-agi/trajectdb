@@ -905,8 +905,9 @@ fn pgwire_analytics_and_cluster_send_rows_simple_and_extended() {
     assert!(ro_cl.iter().any(|(t, _)| *t == b'D'));
     let _ = pg_simple_query_msgs(&mut stream, "COMMIT");
 
-    // 5. Out-of-scope keywords and parenthesized SELECT must keep NoData on Describe('S')
-    //    so clients like asyncpg never hit 0A000 column-count mismatch (e.g., REPLAY).
+    // 5. Extended REPLAY now returns static 5-column RowDescription on Describe('S') matching
+    //    its DataRow, while out-of-scope keywords and parenthesized SELECT keep NoData so
+    //    clients like asyncpg never hit 0A000 column-count mismatch.
     let replay_tid = db
         .query("SELECT trace_id FROM spans LIMIT 1")
         .unwrap()
@@ -921,12 +922,12 @@ fn pgwire_analytics_and_cluster_send_rows_simple_and_extended() {
         "Extended REPLAY via Describe('S') must not error: {replay_msgs:?}"
     );
     assert!(
-        replay_msgs.iter().any(|(t, _)| *t == b'n'),
-        "Extended REPLAY via Describe('S') must send NoData: {replay_msgs:?}"
+        replay_msgs.iter().any(|(t, _)| *t == b'T'),
+        "Extended REPLAY via Describe('S') must send RowDescription: {replay_msgs:?}"
     );
     assert!(
-        !replay_msgs.iter().any(|(t, _)| *t == b'T'),
-        "Extended REPLAY via Describe('S') must not send RowDescription: {replay_msgs:?}"
+        replay_msgs.iter().any(|(t, _)| *t == b'D'),
+        "Extended REPLAY via Describe('S') must send DataRow: {replay_msgs:?}"
     );
 
     let parse_describe_stmt = |stream: &mut TcpStream, sql: &str| -> Vec<(u8, Vec<u8>)> {
@@ -941,8 +942,12 @@ fn pgwire_analytics_and_cluster_send_rows_simple_and_extended() {
         stream.flush().unwrap();
         pg_read_until_ready(stream)
     };
+    let desc_msgs = parse_describe_stmt(&mut stream, "DESC spans");
+    assert!(
+        desc_msgs.iter().any(|(t, _)| *t == b'T'),
+        "Describe('S') must send RowDescription for `DESC spans`: {desc_msgs:?}"
+    );
     for sql in [
-        "DESC spans",
         "SCAN spans",
         "SEARCH 'timeout'",
         "HYBRID 'timeout' LIMIT 5",
