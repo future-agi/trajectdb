@@ -861,3 +861,770 @@ fn local_scrub_keeps_one_merkle_generation_until_rechecks_finish() {
     drop(db);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn hot_merge_carries_forward_concurrent_lww_updates_and_tombstones() {
+    let dir = std::env::temp_dir().join(format!(
+        "hot-merge-lww-delta-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+
+    let make_span = |id: u64, version: i64, name: &str, org: &str, deleted: bool| {
+        let mut sp = span(id, version, name);
+        sp.attributes
+            .insert("project_id".into(), JsonValue::String("proj-a".into()));
+        sp.attributes
+            .insert("org_id".into(), JsonValue::String(org.into()));
+        if deleted {
+            sp.attributes
+                .insert("is_deleted".into(), JsonValue::Bool(true));
+        }
+        sp
+    };
+
+    // 3 segments with distinct org_id ordering to exercise write-time row reordering.
+    db.ingest_spans_lww(vec![
+        make_span(1, 1, "s1-v1", "org-z", false),
+        make_span(2, 1, "s2-v1", "org-a", false),
+        make_span(3, 1, "s3-v1", "org-m", false),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    db.ingest_spans_lww(vec![
+        make_span(4, 1, "s4-v1", "org-b", false),
+        make_span(5, 1, "s5-v1", "org-y", false),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    db.ingest_spans_lww(vec![
+        make_span(6, 1, "s6-v1", "org-c", false),
+        make_span(7, 1, "s7-v1", "org-x", false),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 3);
+    let expected_first_id = db.inner.read().unwrap().columnar.next_segment_id();
+
+    // Pause AFTER staged output segment is built, BEFORE commit lock.
+    let (entered, release) = hook(&db, "merge_built");
+    let worker_db = db.clone();
+    let worker = std::thread::spawn(move || worker_db.query("OPTIMIZE TABLE spans"));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    // Concurrent LWW live updates across segments 1 & 2 and an LWW tombstone in segment 3.
+    db.ingest_spans_lww(vec![
+        make_span(1, 2, "s1-v2", "org-z", false),
+        make_span(4, 2, "s4-v2", "org-b", false),
+        make_span(6, 2, "s6-deleted", "org-c", true),
+    ])
+    .unwrap();
+
+    release.send(()).unwrap();
+    let res = worker
+        .join()
+        .unwrap()
+        .expect("OPTIMIZE TABLE spans must succeed by carrying forward LWW .tdv deltas");
+    assert_eq!(res.rows[0][2].as_i64(), Some(3));
+    {
+        let inner = db.inner.read().unwrap();
+        assert_eq!(
+            inner.columnar.segments.len(),
+            1,
+            "all 3 input segments must merge into 1 compacted segment"
+        );
+        assert_eq!(
+            inner.columnar.segments[0].zonemap.segment_id, expected_first_id,
+            "merge must commit on attempt 0 via LWW .tdv delta carry-forward without retrying"
+        );
+        assert_eq!(
+            inner.columnar.segments[0].deleted_row_count(),
+            3,
+            "published compacted segment must carry forward all 3 concurrent LWW delta deletes"
+        );
+    }
+
+    let check_state = |store: &TrajectDb| {
+        let rows = store
+            .query("SELECT span_id, name FROM spans ORDER BY span_id")
+            .unwrap()
+            .rows;
+        let got: Vec<(String, String)> = rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap().to_owned(),
+                    r[1].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("0000000000000001".to_owned(), "s1-v2".to_owned()),
+                ("0000000000000002".to_owned(), "s2-v1".to_owned()),
+                ("0000000000000003".to_owned(), "s3-v1".to_owned()),
+                ("0000000000000004".to_owned(), "s4-v2".to_owned()),
+                ("0000000000000005".to_owned(), "s5-v1".to_owned()),
+                ("0000000000000007".to_owned(), "s7-v1".to_owned()),
+            ]
+        );
+    };
+
+    check_state(&db);
+    drop(db);
+
+    // Reopen BEFORE flushing memtable updates: carried-forward .tdv must persist across restart.
+    let reopened = TrajectDb::open(cfg.clone()).unwrap();
+    check_state(&reopened);
+    reopened.flush().unwrap();
+    check_state(&reopened);
+    drop(reopened);
+
+    // Reopen again after flushing updates.
+    let reopened2 = TrajectDb::open(cfg).unwrap();
+    check_state(&reopened2);
+    drop(reopened2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hot_merge_reclaim_carries_forward_concurrent_lww_updates() {
+    let dir = std::env::temp_dir().join(format!(
+        "hot-merge-reclaim-lww-delta-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+
+    db.ingest_spans_lww(vec![
+        span(1, 1, "s1-v1"),
+        span(2, 1, "s2-v1"),
+        span(3, 1, "s3-v1"),
+        span(4, 1, "s4-v1"),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    // Create one `.tdv` deletion in the single segment so `plan_hot_merge` selects it for reclaim.
+    db.ingest_spans_lww(vec![span(1, 2, "s1-v2")]).unwrap();
+    // Keep memtable unflushed? No, `merge_hot_segments()` directly triggers single-segment reclaim.
+    assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 1);
+    assert_eq!(
+        db.inner.read().unwrap().columnar.segments[0].deleted_row_count(),
+        1
+    );
+    let expected_first_id = db.inner.read().unwrap().columnar.next_segment_id();
+
+    let (entered, release) = hook(&db, "merge_built");
+    let worker_db = db.clone();
+    let worker = std::thread::spawn(move || worker_db.merge_hot_segments());
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    // Concurrent LWW update to another row in the reclaimed segment while staged output is paused.
+    db.ingest_spans_lww(vec![span(3, 2, "s3-v2")]).unwrap();
+
+    release.send(()).unwrap();
+    let compacted = worker
+        .join()
+        .unwrap()
+        .expect("single-segment reclaim must carry forward concurrent LWW .tdv deltas");
+    assert_eq!(compacted, 1);
+    {
+        let inner = db.inner.read().unwrap();
+        assert_eq!(inner.columnar.segments.len(), 1);
+        assert_eq!(
+            inner.columnar.segments[0].zonemap.segment_id, expected_first_id,
+            "reclaim must commit on attempt 0 via LWW .tdv delta carry-forward without retrying"
+        );
+        assert_eq!(
+            inner.columnar.segments[0].deleted_row_count(),
+            1,
+            "carried-forward delta must mark only the concurrently superseded row"
+        );
+    }
+
+    let rows = db
+        .query("SELECT span_id, name FROM spans ORDER BY span_id")
+        .unwrap()
+        .rows;
+    let got: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap().to_owned(),
+                r[1].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("0000000000000001".to_owned(), "s1-v2".to_owned()),
+            ("0000000000000002".to_owned(), "s2-v1".to_owned()),
+            ("0000000000000003".to_owned(), "s3-v2".to_owned()),
+            ("0000000000000004".to_owned(), "s4-v1".to_owned()),
+        ]
+    );
+    drop(db);
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert_eq!(count(&reopened), 4);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+const HOT_MERGE_TDV_CRASH_DIR_ENV: &str = "TRAJECTDB_HOT_MERGE_TDV_CRASH_DIR";
+
+#[test]
+fn hot_merge_tdv_crash_child() {
+    let Some(dir) = std::env::var_os(HOT_MERGE_TDV_CRASH_DIR_ENV) else {
+        return;
+    };
+    let mut cfg = DbConfig::new(PathBuf::from(dir));
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Always;
+    let db = TrajectDb::open(cfg).expect("open crash child db");
+    let (entered, release) = hook(&db, "merge_built");
+    let worker_db = db.clone();
+    let worker = std::thread::spawn(move || worker_db.query("OPTIMIZE TABLE spans"));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    db.ingest_spans_lww(vec![span(1, 2, "s1-v2"), span(4, 2, "s4-v2")])
+        .expect("concurrent LWW updates");
+    release.send(()).unwrap();
+    let _ = worker.join();
+    panic!("armed hot_merge crash point was not reached");
+}
+
+fn run_hot_merge_tdv_crash_child(dir: &std::path::Path, point: &str) {
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::hot_merge_tdv_crash_child"),
+        None => "hot_merge_tdv_crash_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(HOT_MERGE_TDV_CRASH_DIR_ENV, dir)
+        .env(crate::fault_hooks::ABORT_AT_ENV, point)
+        .output()
+        .expect("spawn hot_merge crash child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+        "child must abort at '{point}'; status={:?}, stderr={stderr}",
+        out.status
+    );
+}
+
+#[test]
+fn hot_merge_crash_before_manifest_never_hides_reused_segment_rows() {
+    let dir = std::env::temp_dir().join(format!(
+        "hot-merge-tdv-crash-pre-manifest-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Always;
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans_lww(vec![span(1, 1, "s1-v1"), span(2, 1, "s2-v1")])
+            .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans_lww(vec![span(3, 1, "s3-v1"), span(4, 1, "s4-v1")])
+            .unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.inner.read().unwrap().columnar.next_segment_id(), 3);
+    }
+
+    run_hot_merge_tdv_crash_child(&dir, "hot_merge_after_tdv_before_manifest");
+
+    let segs_dir = dir.join("segments");
+    let seg3_tdv = segs_dir.join("seg_00000003.tseg.tdv");
+    let seg3_staged_tdv = segs_dir.join("seg_00000003.tseg.tdv.staged");
+    assert!(
+        !seg3_tdv.exists(),
+        "pre-MANIFEST crash must never leave an active .tdv for unpublished seg 3"
+    );
+    assert!(
+        seg3_staged_tdv.exists(),
+        "pre-MANIFEST crash must have written staged .tdv.staged for seg 3"
+    );
+
+    // Reopen must sweep orphan .tdv.staged so reusing segment ID 3 never hides live rows.
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(
+        !seg3_staged_tdv.exists(),
+        "open must delete orphan .tdv.staged not referenced by MANIFEST"
+    );
+    assert_eq!(db.inner.read().unwrap().columnar.next_segment_id(), 3);
+    db.ingest_spans_lww(vec![
+        span(10, 1, "reused-a"),
+        span(11, 1, "reused-b"),
+        span(12, 1, "reused-c"),
+        span(13, 1, "reused-d"),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    assert!(
+        db.inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .any(|s| s.zonemap.segment_id == 3),
+        "flush after restart must reuse segment ID 3"
+    );
+    drop(db);
+
+    // Plant a legacy unreferenced orphan `.tdv` for next ID 4 and verify open sweeps it too.
+    let mut orphan_dv = crate::storage::deletion_vec::DeletionVector::new(4);
+    orphan_dv.bitmap.insert(0);
+    orphan_dv.bitmap.insert(1);
+    let seg4_tdv = segs_dir.join("seg_00000004.tseg.tdv");
+    orphan_dv.save_atomic(&seg4_tdv).unwrap();
+    assert!(seg4_tdv.exists());
+
+    let reopened = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(
+        !seg4_tdv.exists(),
+        "open must delete unreferenced orphan .tdv for seg 4"
+    );
+    reopened
+        .ingest_spans_lww(vec![span(14, 1, "reused-e"), span(15, 1, "reused-f")])
+        .unwrap();
+    reopened.flush().unwrap();
+    drop(reopened);
+
+    let final_db = TrajectDb::open(cfg).unwrap();
+    let rows = final_db
+        .query("SELECT span_id, name FROM spans ORDER BY span_id")
+        .unwrap()
+        .rows;
+    let got: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap().to_owned(),
+                r[1].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("0000000000000001".to_owned(), "s1-v2".to_owned()),
+            ("0000000000000002".to_owned(), "s2-v1".to_owned()),
+            ("0000000000000003".to_owned(), "s3-v1".to_owned()),
+            ("0000000000000004".to_owned(), "s4-v2".to_owned()),
+            ("000000000000000a".to_owned(), "reused-a".to_owned()),
+            ("000000000000000b".to_owned(), "reused-b".to_owned()),
+            ("000000000000000c".to_owned(), "reused-c".to_owned()),
+            ("000000000000000d".to_owned(), "reused-d".to_owned()),
+            ("000000000000000e".to_owned(), "reused-e".to_owned()),
+            ("000000000000000f".to_owned(), "reused-f".to_owned()),
+        ]
+    );
+    drop(final_db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hot_merge_crash_after_manifest_promotes_staged_tdv() {
+    let dir = std::env::temp_dir().join(format!(
+        "hot-merge-tdv-crash-post-manifest-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Always;
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans_lww(vec![span(1, 1, "s1-v1"), span(2, 1, "s2-v1")])
+            .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans_lww(vec![span(3, 1, "s3-v1"), span(4, 1, "s4-v1")])
+            .unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.inner.read().unwrap().columnar.next_segment_id(), 3);
+    }
+
+    run_hot_merge_tdv_crash_child(&dir, "hot_merge_after_manifest_before_tdv_activate");
+
+    let segs_dir = dir.join("segments");
+    let seg3_tdv = segs_dir.join("seg_00000003.tseg.tdv");
+    let seg3_staged_tdv = segs_dir.join("seg_00000003.tseg.tdv.staged");
+    assert!(
+        seg3_staged_tdv.exists() && !seg3_tdv.exists(),
+        "post-MANIFEST pre-activate crash must leave .tdv.staged pending activation"
+    );
+
+    let read_rows = |db: &TrajectDb| -> Vec<(String, String)> {
+        db.query("SELECT span_id, name FROM spans ORDER BY span_id")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap().to_owned(),
+                    r[1].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    // Read-only open skips WAL replay (where unflushed `s1-v2`/`s4-v2` live), so it reads
+    // only flushed seg 3 and must still honour `.tdv.staged` (never resurrecting `s1-v1`/`s4-v1`).
+    let mut ro_cfg = cfg.clone();
+    ro_cfg.read_only = true;
+    let ro_db = TrajectDb::open(ro_cfg).unwrap();
+    assert_eq!(
+        read_rows(&ro_db),
+        vec![
+            ("0000000000000002".to_owned(), "s2-v1".to_owned()),
+            ("0000000000000003".to_owned(), "s3-v1".to_owned()),
+        ]
+    );
+    drop(ro_db);
+
+    // Writable open promotes `.tdv.staged` -> `.tdv` atomically before opening seg 3 and
+    // replays the WAL (`s1-v2`, `s4-v2`).
+    let rw_db = TrajectDb::open(cfg).unwrap();
+    assert!(
+        seg3_tdv.exists() && !seg3_staged_tdv.exists(),
+        "writable open must promote .tdv.staged to .tdv for MANIFEST-referenced seg 3"
+    );
+    assert_eq!(
+        read_rows(&rw_db),
+        vec![
+            ("0000000000000001".to_owned(), "s1-v2".to_owned()),
+            ("0000000000000002".to_owned(), "s2-v1".to_owned()),
+            ("0000000000000003".to_owned(), "s3-v1".to_owned()),
+            ("0000000000000004".to_owned(), "s4-v2".to_owned()),
+        ]
+    );
+    drop(rw_db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+const HOT_MERGE_TDV_ACTIVATE_FAIL_DIR_ENV: &str = "TRAJECTDB_HOT_MERGE_TDV_ACTIVATE_FAIL_DIR";
+
+#[test]
+fn hot_merge_tdv_activate_fail_child() {
+    let Some(dir) = std::env::var_os(HOT_MERGE_TDV_ACTIVATE_FAIL_DIR_ENV) else {
+        return;
+    };
+    let mut cfg = DbConfig::new(PathBuf::from(dir));
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Always;
+    let db = TrajectDb::open(cfg).expect("open activate-fail child db");
+
+    let (entered, release) = hook(&db, "merge_built");
+    let worker_db = db.clone();
+    let worker = std::thread::spawn(move || worker_db.query("OPTIMIZE TABLE spans"));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let mut del_span2 = span(2, 2, "s2-deleted");
+    del_span2
+        .attributes
+        .insert("is_deleted".into(), JsonValue::Bool(true));
+    db.ingest_spans_lww(vec![span(1, 2, "s1-v2"), del_span2])
+        .expect("concurrent LWW update + tombstone");
+    release.send(()).unwrap();
+    worker
+        .join()
+        .unwrap()
+        .expect("OPTIMIZE must finish even when post-MANIFEST .tdv activation rename fails");
+
+    // Subsequent SQL DELETE writes a newer superset `.tdv` on the compacted segment while the
+    // injected fail point leaves the older `.tdv.staged` alongside it on disk.
+    db.query("DELETE FROM spans WHERE span_id = '0000000000000004'")
+        .expect("DELETE span 4 after merge");
+    // Flush memtable so `s1-v2` is persisted in a segment (seg 4) while seg 3 keeps its `.tdv`
+    // and stale `.tdv.staged`.
+    db.flush().expect("flush after delete");
+}
+
+#[test]
+fn hot_merge_tdv_activation_rename_failure_never_resurrects_later_deletes() {
+    let dir = std::env::temp_dir().join(format!(
+        "hot-merge-tdv-activate-fail-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Always;
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans_lww(vec![
+            span(1, 1, "s1-v1"),
+            span(2, 1, "s2-v1"),
+            span(3, 1, "s3-v1"),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans_lww(vec![
+            span(4, 1, "s4-v1"),
+            span(5, 1, "s5-v1"),
+            span(6, 1, "s6-v1"),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.inner.read().unwrap().columnar.next_segment_id(), 3);
+    }
+
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::hot_merge_tdv_activate_fail_child"),
+        None => "hot_merge_tdv_activate_fail_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(HOT_MERGE_TDV_ACTIVATE_FAIL_DIR_ENV, &dir)
+        .env(
+            crate::fault_hooks::FAIL_ONCE_AT_ENV,
+            "hot_merge_tdv_activate_rename,hot_merge_tdv_remove_staged",
+        )
+        .output()
+        .expect("spawn activate-fail child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "activate-fail child must succeed; status={:?}, stderr={stderr}",
+        out.status
+    );
+    assert!(
+        stderr.contains("fail point 'hot_merge_tdv_activate_rename' reached"),
+        "expected injected activation rename failure in stderr: {stderr}"
+    );
+
+    let segs_dir = dir.join("segments");
+    let seg3_tdv = segs_dir.join("seg_00000003.tseg.tdv");
+    let seg3_staged_tdv = segs_dir.join("seg_00000003.tseg.tdv.staged");
+    assert!(
+        seg3_tdv.exists() && seg3_staged_tdv.exists(),
+        "both newer .tdv and stale .tdv.staged must coexist on disk before reopen"
+    );
+
+    let read_rows = |db: &TrajectDb| -> Vec<(String, String)> {
+        db.query("SELECT span_id, name FROM spans ORDER BY span_id")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap().to_owned(),
+                    r[1].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    let expected_after_delete = vec![
+        ("0000000000000001".to_owned(), "s1-v2".to_owned()),
+        ("0000000000000003".to_owned(), "s3-v1".to_owned()),
+        ("0000000000000005".to_owned(), "s5-v1".to_owned()),
+        ("0000000000000006".to_owned(), "s6-v1".to_owned()),
+    ];
+
+    // 1. Read-only open must union `.tdv` and `.tdv.staged` (zero resurrections).
+    let mut ro_cfg = cfg.clone();
+    ro_cfg.read_only = true;
+    let ro_db = TrajectDb::open(ro_cfg.clone()).unwrap();
+    assert_eq!(read_rows(&ro_db), expected_after_delete);
+    drop(ro_db);
+
+    // 2. Writable open must union `.tdv` and `.tdv.staged` (NEVER overwrite `.tdv` with stale
+    //    `.tdv.staged`!), remove `.tdv.staged`, and agree 100% with read-only open.
+    let rw_db = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(
+        seg3_tdv.exists() && !seg3_staged_tdv.exists(),
+        "writable open must union .tdv + .tdv.staged and remove .tdv.staged"
+    );
+    assert_eq!(read_rows(&rw_db), expected_after_delete);
+
+    // 3. Disjoint-mask check: locate span 5's physical row in seg 3, stage a `.tdv.staged`
+    //    masking ONLY span 5 alongside `.tdv` masking spans 1, 2, 4, and verify BOTH read-only
+    //    and writable opens union both masks identically.
+    let span5_row = {
+        let inner = rw_db.inner.read().unwrap();
+        let seg3 = inner
+            .columnar
+            .segments
+            .iter()
+            .find(|s| s.zonemap.segment_id == 3)
+            .expect("seg 3 live");
+        let mut found = None;
+        seg3.visit_live_span_bytes(|row_idx, bytes| {
+            let sp = Span::decode_bin(bytes)?;
+            if sp.span_id == SpanId(5u64.to_be_bytes()) {
+                found = Some(row_idx as u32);
+            }
+            Ok(())
+        })
+        .unwrap();
+        found.expect("span 5 row in seg 3")
+    };
+    drop(rw_db);
+
+    let seg3_path = segs_dir.join("seg_00000003.tseg");
+    let (seg3_len, seg3_fp) =
+        crate::storage::columnar_seg::segment_incarnation_fingerprint(&seg3_path)
+            .unwrap()
+            .expect("seg 3 incarnation fingerprint");
+    let mut extra_staged = crate::storage::deletion_vec::DeletionVector::new(3);
+    extra_staged.bitmap.insert(span5_row);
+    extra_staged
+        .save_staged_atomic(&seg3_staged_tdv, seg3_len, seg3_fp)
+        .unwrap();
+    assert!(seg3_tdv.exists() && seg3_staged_tdv.exists());
+
+    let expected_unioned = vec![
+        ("0000000000000001".to_owned(), "s1-v2".to_owned()),
+        ("0000000000000003".to_owned(), "s3-v1".to_owned()),
+        ("0000000000000006".to_owned(), "s6-v1".to_owned()),
+    ];
+
+    let ro_db2 = TrajectDb::open(ro_cfg).unwrap();
+    assert_eq!(
+        read_rows(&ro_db2),
+        expected_unioned,
+        "read-only open must union bits from both .tdv and .tdv.staged"
+    );
+    drop(ro_db2);
+
+    let rw_db2 = TrajectDb::open(cfg).unwrap();
+    assert!(seg3_tdv.exists() && !seg3_staged_tdv.exists());
+    assert_eq!(
+        read_rows(&rw_db2),
+        expected_unioned,
+        "writable open must union bits from both .tdv and .tdv.staged and agree with read-only"
+    );
+    drop(rw_db2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hot_merge_orphan_staged_tdv_from_prior_incarnation_is_ignored_and_cleaned() {
+    let dir = std::env::temp_dir().join(format!(
+        "hot-merge-tdv-incarnation-mismatch-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Always;
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans_lww(vec![span(1, 1, "s1-v1"), span(2, 1, "s2-v1")])
+            .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans_lww(vec![span(3, 1, "s3-v1"), span(4, 1, "s4-v1")])
+            .unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.inner.read().unwrap().columnar.next_segment_id(), 3);
+    }
+
+    // 1. Crash BEFORE MANIFEST commits seg 3 (incarnation A), leaving a valid `.tdv.staged`
+    //    bound to incarnation A on disk.
+    run_hot_merge_tdv_crash_child(&dir, "hot_merge_after_tdv_before_manifest");
+    let segs_dir = dir.join("segments");
+    let seg3_tdv = segs_dir.join("seg_00000003.tseg.tdv");
+    let seg3_staged_tdv = segs_dir.join("seg_00000003.tseg.tdv.staged");
+    let prior_incarnation_staged_bytes = fs::read(&seg3_staged_tdv).unwrap();
+
+    // 2. Reopen and flush a brand-new segment reusing ID 3 (incarnation B, simulating a node
+    //    that rolled back to an older version that ignored `.tdv.staged` and reused ID 3).
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        assert!(!seg3_staged_tdv.exists());
+        assert_eq!(db.inner.read().unwrap().columnar.next_segment_id(), 3);
+        db.ingest_spans_lww(vec![
+            span(10, 1, "inc-b-0"),
+            span(11, 1, "inc-b-1"),
+            span(12, 1, "inc-b-2"),
+            span(13, 1, "inc-b-3"),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == 3),
+            "flush must reuse segment ID 3 for incarnation B"
+        );
+    }
+
+    // 3. Re-plant incarnation A's `.tdv.staged` beside live incarnation B's `seg_00000003.tseg`.
+    fs::write(&seg3_staged_tdv, &prior_incarnation_staged_bytes).unwrap();
+    assert!(seg3_staged_tdv.exists() && !seg3_tdv.exists());
+
+    let read_rows = |db: &TrajectDb| -> Vec<(String, String)> {
+        db.query("SELECT span_id, name FROM spans ORDER BY span_id")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap().to_owned(),
+                    r[1].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    let expected = vec![
+        ("0000000000000001".to_owned(), "s1-v2".to_owned()),
+        ("0000000000000002".to_owned(), "s2-v1".to_owned()),
+        ("0000000000000003".to_owned(), "s3-v1".to_owned()),
+        ("0000000000000004".to_owned(), "s4-v2".to_owned()),
+        ("000000000000000a".to_owned(), "inc-b-0".to_owned()),
+        ("000000000000000b".to_owned(), "inc-b-1".to_owned()),
+        ("000000000000000c".to_owned(), "inc-b-2".to_owned()),
+        ("000000000000000d".to_owned(), "inc-b-3".to_owned()),
+    ];
+
+    // Read-only open must ignore the incarnation-mismatched `.tdv.staged` (zero live rows hidden).
+    let mut ro_cfg = cfg.clone();
+    ro_cfg.read_only = true;
+    let ro_db = TrajectDb::open(ro_cfg).unwrap();
+    assert_eq!(
+        read_rows(&ro_db),
+        expected,
+        "read-only open must ignore orphan .tdv.staged from a prior incarnation of seg 3"
+    );
+    assert!(
+        seg3_staged_tdv.exists(),
+        "read-only open must not mutate files on disk"
+    );
+    drop(ro_db);
+
+    // Writable open must unlink the mismatched `.tdv.staged` without creating `.tdv` or hiding rows.
+    let rw_db = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(
+        !seg3_staged_tdv.exists() && !seg3_tdv.exists(),
+        "writable open must discard incarnation-mismatched .tdv.staged without creating .tdv"
+    );
+    assert_eq!(
+        read_rows(&rw_db),
+        expected,
+        "writable open must hide zero live rows of incarnation B"
+    );
+    drop(rw_db);
+
+    // Reopen again to confirm persistence.
+    let rw_db2 = TrajectDb::open(cfg).unwrap();
+    assert_eq!(read_rows(&rw_db2), expected);
+    drop(rw_db2);
+    fs::remove_dir_all(dir).unwrap();
+}

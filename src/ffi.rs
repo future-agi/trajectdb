@@ -7,12 +7,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::codec::json::{self, JsonValue};
 use crate::engine::{DbConfig, TrajectDb};
@@ -23,8 +22,53 @@ use crate::storage::bundle::{LockedBundle, pack_dir_to_tdb, unpack_tdb_to_dir};
 use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
 use crate::storage::vector::DistanceMetric;
 
-static EMBEDDED_WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+/// Create an exclusive, private (`0700` on Unix) temporary directory for an embedded `:memory:`
+/// handle using 128-bit OS CSPRNG randomness. Never uses `create_dir_all` and never adopts an
+/// existing or pre-created directory or symlink.
+fn create_exclusive_memory_dir(base_dir: &Path) -> Result<PathBuf> {
+    const MAX_ATTEMPTS: usize = 64;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    for _ in 0..MAX_ATTEMPTS {
+        let mut rnd = [0u8; 16];
+        getrandom::getrandom(&mut rnd).map_err(|e| {
+            DbError::Storage(format!(
+                "OS CSPRNG getrandom failed for :memory: temp dir: {e}"
+            ))
+        })?;
+        let mut hex = String::with_capacity(32);
+        for b in rnd {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let candidate = base_dir.join(format!("trajectdb_mem_{hex}"));
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&candidate)?;
+                if !meta.file_type().is_dir() {
+                    return Err(DbError::Storage(format!(
+                        ":memory: work dir '{}' is not a real directory",
+                        candidate.display()
+                    )));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(DbError::Storage(format!(
+        "failed to create exclusive :memory: work dir under '{}' after {MAX_ATTEMPTS} attempts",
+        base_dir.display()
+    )))
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -93,15 +137,17 @@ impl TrajectDbHandle {
         if trimmed.is_empty() {
             return Err(DbError::InvalidArgument("path must not be empty".into()));
         }
-        let seq = EMBEDDED_WORK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-
         if trimmed == ":memory:" {
-            let work_dir = std::env::temp_dir().join(format!("trajectdb_mem_{pid}_{seq}"));
-            fs::create_dir_all(&work_dir)?;
+            let work_dir = create_exclusive_memory_dir(&std::env::temp_dir())?;
             let mut cfg = DbConfig::new(&work_dir);
             cfg.wal_sync_mode = crate::storage::wal::SyncMode::Buffered;
-            let db = TrajectDb::open(cfg)?;
+            let db = match TrajectDb::open(cfg) {
+                Ok(db) => db,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    return Err(e);
+                }
+            };
             return Ok(Self {
                 db: Some(db),
                 mode: HandleMode::Memory { work_dir },

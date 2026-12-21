@@ -2468,3 +2468,596 @@ fn multi_raft_level1_restart_does_not_diverge_from_running_replica() {
     drop(group_a);
     drop(group_b);
 }
+
+fn stamp_cmd_apply_level(
+    cmd: &trajectdb::cluster::multi_raft::MultiRaftCmd,
+    level: u32,
+) -> Vec<u8> {
+    let mut v = cmd.to_json();
+    if let JsonValue::Object(ref mut m) = v {
+        m.insert(
+            trajectdb::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(),
+            JsonValue::Int(i64::from(level)),
+        );
+    }
+    v.to_canonical_string().into_bytes()
+}
+
+#[test]
+fn lww_durable_tombstone_excludes_deleted_rows_in_aggregates_after_compaction() {
+    let tmp = TempDirGuard::new("lww_tombstone_agg_parity");
+    let open_db = || {
+        let mut cfg = DbConfig::new(tmp.path());
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let tid_del = TraceId::new_random();
+    let sid_del = SpanId::new_random();
+    let sid_del_hex = sid_del.to_hex();
+    let tid_keep = TraceId::new_random();
+    let sid_keep = SpanId::new_random();
+    let sid_keep_hex = sid_keep.to_hex();
+
+    let mut sp_del = mk_span(tid_del, sid_del, "u1", "del_v1", None, 1_000, Some(1), None);
+    sp_del.model = "gpt-4".into();
+    sp_del.input_tokens = 100;
+    let mut sp_keep = mk_span(tid_keep, sid_keep, "u1", "keep_v1", None, 2_000, Some(1), None);
+    sp_keep.model = "gpt-4".into();
+    sp_keep.input_tokens = 25;
+
+    {
+        let db = open_db();
+        db.ingest_spans_lww(vec![sp_del.clone(), sp_keep]).unwrap();
+        db.flush().unwrap();
+
+        let sp_tomb = mk_span(tid_del, sid_del, "u1", "del_v2", None, 3_000, Some(2), Some(1));
+        db.ingest_spans_lww(vec![sp_tomb]).unwrap();
+        db.flush().unwrap();
+        // Compact away any delete marker row so only the durable tombstone remains.
+        let _ = db.query("OPTIMIZE TABLE spans FINAL");
+    }
+
+    // Reopen and insert a stale v1 row via plain ingest + flush so a live segment row for
+    // `sid_del` exists with no delete-marker row anywhere in memtable or segments — only the
+    // durable LWW tombstone store holds the v2 watermark.
+    {
+        let db = open_db();
+        db.ingest_spans(vec![sp_del]).unwrap();
+        db.flush().unwrap();
+    }
+
+    // Clean reopen from disk: verify SELECT and aggregate queries agree and hide `sid_del`.
+    {
+        let db = open_db();
+        let sel = db.query("SELECT span_id FROM spans").unwrap();
+        assert_eq!(sel.rows.len(), 1, "SELECT must return only surviving span: {:?}", sel.rows);
+        assert_eq!(sel.rows[0][0].as_str(), Some(sid_keep_hex.as_str()));
+        assert_ne!(sel.rows[0][0].as_str(), Some(sid_del_hex.as_str()));
+
+        let agg = db
+            .query("SELECT count(*), sum(input_tokens), avg(input_tokens), min(input_tokens), max(input_tokens) FROM spans")
+            .unwrap();
+        assert_eq!(agg.rows.len(), 1, "aggregate must return 1 row: {:?}", agg.rows);
+        assert_eq!(agg.rows[0][0].as_i64(), Some(1), "COUNT(*) must exclude tombstoned row: {:?}", agg.rows);
+        assert_eq!(agg.rows[0][1].as_i64(), Some(25), "SUM(input_tokens) must exclude tombstoned row: {:?}", agg.rows);
+        assert_eq!(agg.rows[0][2].as_f64(), Some(25.0), "AVG(input_tokens) must exclude tombstoned row: {:?}", agg.rows);
+        assert_eq!(agg.rows[0][3].as_i64(), Some(25), "MIN(input_tokens) must exclude tombstoned row: {:?}", agg.rows);
+        assert_eq!(agg.rows[0][4].as_i64(), Some(25), "MAX(input_tokens) must exclude tombstoned row: {:?}", agg.rows);
+
+        let grouped = db
+            .query("SELECT model, count(*), sum(input_tokens) FROM spans GROUP BY model")
+            .unwrap();
+        assert_eq!(grouped.rows.len(), 1, "GROUP BY must return 1 group: {:?}", grouped.rows);
+        assert_eq!(grouped.rows[0][0].as_str(), Some("gpt-4"));
+        assert_eq!(grouped.rows[0][1].as_i64(), Some(1));
+        assert_eq!(grouped.rows[0][2].as_i64(), Some(25));
+    }
+}
+
+#[test]
+fn multi_raft_live_level2_adoption_enables_durable_tombstones_without_restart() {
+    use trajectdb::cluster::apply_level::{
+        ApplyLevelScope, APPLY_LEVEL_MIN, LEVEL_DURABLE_LWW_TOMBSTONES,
+    };
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
+
+    let tmp = TempDirGuard::new("mr_live_lvl2_adoption");
+    let db_dir = tmp.path().join("db");
+    let raft_dir = tmp.path().join("raft");
+
+    let open_db = || {
+        let mut cfg = DbConfig::new(&db_dir);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        Arc::new(TrajectDb::open(cfg).unwrap())
+    };
+
+    let tid = TraceId::new_random();
+    let sid_legacy = SpanId::new_random();
+    let sid_legacy_hex = sid_legacy.to_hex();
+    let sid_lvl2 = SpanId::new_random();
+    let sid_lvl2_hex = sid_lvl2.to_hex();
+
+    let v2_legacy_del = mk_span(tid, sid_legacy, "u1", "legacy_del", None, 1_000, Some(2), Some(1));
+    let v2_lvl2_del = mk_span(tid, sid_lvl2, "u1", "lvl2_del", None, 2_000, Some(2), Some(1));
+
+    {
+        let db = open_db();
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::from([(2, "127.0.0.1:1".into())]),
+            &raft_dir,
+            Arc::clone(&db),
+        ))
+        .unwrap();
+        assert_eq!(group.apply_level(), APPLY_LEVEL_MIN);
+        {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DURABLE_LWW_TOMBSTONES);
+            assert!(
+                !db.use_durable_lww_tombstones_for_test(),
+                "store must start in legacy tombstone mode before level-2 adoption"
+            );
+        }
+
+        // Entry 1 (level 1): LWW tombstone recorded in legacy in-memory map.
+        let ae1 = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            leader_commit: 1,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: stamp_cmd_apply_level(
+                    &MultiRaftCmd::from_spans(1, &[v2_legacy_del]),
+                    APPLY_LEVEL_MIN,
+                ),
+            }],
+        };
+        assert!(group.handle_append_entries(&ae1).unwrap().success);
+        assert_eq!(group.last_applied_index(), 1);
+        assert!(
+            !db_dir.join("lww_tombstones").exists(),
+            "level-1 entry must not create durable tombstone directory yet"
+        );
+
+        // Entry 2: live adoption of level 2 WITHOUT restarting the replica.
+        let ae2 = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            leader_commit: 2,
+            entries: vec![RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: stamp_cmd_apply_level(
+                    &MultiRaftCmd::AdoptApplyLevel {
+                        level: LEVEL_DURABLE_LWW_TOMBSTONES,
+                    },
+                    LEVEL_DURABLE_LWW_TOMBSTONES,
+                ),
+            }],
+        };
+        assert!(group.handle_append_entries(&ae2).unwrap().success);
+        assert_eq!(group.apply_level(), LEVEL_DURABLE_LWW_TOMBSTONES);
+
+        // Immediately without restart, durable tombstones must be active for level-2 entries.
+        {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DURABLE_LWW_TOMBSTONES);
+            assert!(
+                db.use_durable_lww_tombstones_for_test(),
+                "durable LWW tombstones must activate immediately on live level-2 adoption"
+            );
+        }
+
+        // Entry 3 (level 2): another LWW tombstone applied directly in durable mode.
+        let ae3 = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 2,
+            prev_log_term: 1,
+            leader_commit: 3,
+            entries: vec![RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: stamp_cmd_apply_level(
+                    &MultiRaftCmd::from_spans(1, &[v2_lvl2_del]),
+                    LEVEL_DURABLE_LWW_TOMBSTONES,
+                ),
+            }],
+        };
+        assert!(group.handle_append_entries(&ae3).unwrap().success);
+        assert_eq!(group.last_applied_index(), 3);
+
+        db.flush().unwrap();
+        assert!(
+            db_dir.join("lww_tombstones").exists(),
+            "durable lww_tombstones directory must be persisted after live level-2 adoption"
+        );
+        drop(group);
+    }
+
+    // Reopen and verify BOTH the migrated level-1 tombstone and the new level-2 tombstone
+    // survive restart and reject stale v1 spans.
+    {
+        let db = open_db();
+        let stale_legacy = mk_span(
+            tid,
+            sid_legacy,
+            "u1",
+            "stale_legacy_v1",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            3_000,
+            Some(1),
+            None,
+        );
+        let stale_lvl2 = mk_span(
+            tid,
+            sid_lvl2,
+            "u1",
+            "stale_lvl2_v1",
+            Some(vec![0.0, 1.0, 0.0, 0.0]),
+            4_000,
+            Some(1),
+            None,
+        );
+        assert_eq!(db.ingest_spans_lww(vec![stale_legacy, stale_lvl2]).unwrap(), 0);
+        let sql = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE span_id IN ('{sid_legacy_hex}', '{sid_lvl2_hex}')"
+            ))
+            .unwrap();
+        assert!(
+            sql.rows.is_empty(),
+            "migrated legacy and level-2 tombstones must hide stale v1 after restart: {:?}",
+            sql.rows
+        );
+    }
+}
+
+#[test]
+fn multi_raft_level2_snapshot_install_enables_durable_tombstones_without_restart() {
+    use std::net::TcpListener;
+    use trajectdb::cluster::apply_level::{
+        ApplyLevelScope, APPLY_LEVEL_MAX, LEVEL_DURABLE_LWW_TOMBSTONES,
+    };
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardRaftConfig,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let tmp = TempDirGuard::new("mr_lvl2_snap_install");
+    let free_addr = || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+    let peers_for = |self_id: u64| -> HashMap<u64, String> {
+        addrs
+            .iter()
+            .filter(|&&(id, _)| id != self_id)
+            .map(|(id, a)| (*id, a.clone()))
+            .collect()
+    };
+    let spawn_node = |id: u64, addr: &str| {
+        let node_dir = tmp.path().join(format!("node_{id}"));
+        let db_dir = tmp.path().join(format!("db_{id}"));
+        let mut ncfg = MultiRaftNodeConfig::new(id, addr, &node_dir);
+        ncfg.heartbeat_ms = 35;
+        ncfg.election_timeout_ms = 260;
+        let node = MultiRaftClusterNode::spawn(ncfg).unwrap();
+        let mut dcfg = DbConfig::new(&db_dir);
+        dcfg.vector_dim = 4;
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(dcfg).unwrap());
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            id,
+            node.addr().to_string(),
+            peers_for(id),
+            node_dir,
+            Arc::clone(&db),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        node.add_shard_with_config(scfg).unwrap();
+        (node, db, db_dir)
+    };
+
+    // Start all 3 nodes so the cluster adopts level 2, then take node 3 down, compact a
+    // level-2 snapshot on the leader, and rejoin a fresh node 3 at level 1 so it catches up
+    // strictly via a level-2 snapshot install.
+    let (n1, _db1, _) = spawn_node(1, &addrs[0].1);
+    let (n2, _db2, _) = spawn_node(2, &addrs[1].1);
+    let (n3_init, _db3_init, _) = spawn_node(3, &addrs[2].1);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while [&n1, &n2, &n3_init].iter().any(|n| {
+        n.shard_status(0)
+            .map(|s| s.apply_level)
+            .unwrap_or(0)
+            < APPLY_LEVEL_MAX
+    }) {
+        assert!(Instant::now() < deadline, "timed out waiting for cluster to adopt level 2");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Take node 3 offline and wipe its state so it rejoins fresh at level 1.
+    n3_init.stop();
+    drop(_db3_init);
+    let _ = fs::remove_dir_all(tmp.path().join("node_3"));
+    let _ = fs::remove_dir_all(tmp.path().join("db_3"));
+
+    // Commit a span batch on the remaining 2-node quorum and force snapshot compaction on
+    // both surviving nodes so whichever leads must stream a level-2 snapshot to node 3.
+    let tid = TraceId::new_random();
+    let sid1 = SpanId::new_random();
+    let sid2 = SpanId::new_random();
+    let sid2_hex = sid2.to_hex();
+    let commit_span = |sp: &Span| -> u64 {
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            for n in [&n1, &n2] {
+                if let Ok(st) = n.shard_status(0)
+                    && st.role == RaftRole::Leader
+                    && let Some(g) = n.shard_group(0)
+                    && let Ok(Ok((idx, term, notify))) =
+                        g.propose_cmd_local(MultiRaftCmd::from_spans(st.current_term, std::slice::from_ref(sp)), None)
+                    && g.wait_for_commit(idx, term, notify, Duration::from_secs(5)).is_ok()
+                {
+                    return idx;
+                }
+            }
+            assert!(Instant::now() < dl, "failed to commit span on 2-node quorum");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+
+    let idx1 = commit_span(&mk_span(tid, sid1, "u1", "before_snap", None, 1_000, Some(1), None));
+    let dl = Instant::now() + Duration::from_secs(10);
+    while [&n1, &n2].iter().any(|n| {
+        n.shard_status(0)
+            .map(|s| s.last_applied)
+            .unwrap_or(0)
+            < idx1
+    }) {
+        assert!(Instant::now() < dl, "timed out waiting for quorum apply");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = n1.force_compact_snapshot(0);
+    let _ = n2.force_compact_snapshot(0);
+
+    // Rejoin fresh node 3 (starts at level 1 -> catches up via level-2 snapshot without restart).
+    let (n3, db3, db3_dir) = spawn_node(3, &addrs[2].1);
+    let dl2 = Instant::now() + Duration::from_secs(15);
+    while n3
+        .shard_status(0)
+        .map(|s| s.apply_level < LEVEL_DURABLE_LWW_TOMBSTONES || s.last_applied < idx1)
+        .unwrap_or(true)
+    {
+        assert!(
+            Instant::now() < dl2,
+            "fresh follower did not catch up via level-2 snapshot: {:?}",
+            n3.shard_status(0)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Without any restart, follower 3 must now have durable LWW tombstones active!
+    {
+        let _l2 = ApplyLevelScope::enter(LEVEL_DURABLE_LWW_TOMBSTONES);
+        assert!(
+            db3.use_durable_lww_tombstones_for_test(),
+            "follower caught up via level-2 snapshot must enable durable LWW tombstones without restart"
+        );
+    }
+
+    // Commit a level-2 LWW tombstone after snapshot catch-up and verify follower 3 persists it
+    // to durable `lww_tombstones` without restarting.
+    let idx_del = commit_span(&mk_span(tid, sid2, "u1", "after_snap_del", None, 2_000, Some(2), Some(1)));
+    let dl3 = Instant::now() + Duration::from_secs(10);
+    while n3
+        .shard_status(0)
+        .map(|s| s.last_applied < idx_del)
+        .unwrap_or(true)
+    {
+        assert!(Instant::now() < dl3, "follower 3 did not apply post-snapshot tombstone");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    db3.flush().unwrap();
+    assert!(
+        db3_dir.join("lww_tombstones").exists(),
+        "follower 3 must persist durable lww_tombstones after level-2 snapshot catch-up"
+    );
+    assert_eq!(
+        db3.ingest_spans_lww(vec![mk_span(tid, sid2, "u1", "stale_v1", None, 3_000, Some(1), None)])
+            .unwrap(),
+        0,
+        "stale v1 for {sid2_hex} must be rejected by follower 3's durable tombstone store"
+    );
+
+    n3.stop();
+    n2.stop();
+    n1.stop();
+}
+
+#[test]
+fn multi_raft_reopened_level2_replica_drains_late_level1_tombstones_on_level2_entry() {
+    use trajectdb::cluster::apply_level::{
+        encode_apply_level_state, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
+        LEVEL_DURABLE_LWW_TOMBSTONES,
+    };
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
+
+    let tmp = TempDirGuard::new("mr_reopen_lvl2_late_lvl1");
+    let open_db = |db_dir: &Path| {
+        let mut cfg = DbConfig::new(db_dir);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        Arc::new(TrajectDb::open(cfg).unwrap())
+    };
+    let open_group = |raft_dir: &Path, db: Arc<TrajectDb>| {
+        ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::from([(2, "127.0.0.1:1".into())]),
+            raft_dir,
+            db,
+        ))
+        .unwrap()
+    };
+
+    let tid = TraceId::new_random();
+    let sid_late = SpanId::new_random();
+    let sid_late_hex = sid_late.to_hex();
+    let sid_other = SpanId::new_random();
+
+    let v2_late_del = mk_span(tid, sid_late, "u1", "late_l1_del", None, 1_000, Some(2), Some(1));
+    let v1_other = mk_span(tid, sid_other, "u1", "l2_live", None, 2_000, Some(1), None);
+
+    // Replica A: pre-record `apply_level.state = active_level=2` and reopen so `durable_lww_tombstones`
+    // is already `true` at open before it applies a queued level-1 entry, followed by a level-2 entry.
+    let db_a_dir = tmp.path().join("replica_a/db");
+    let raft_a_dir = tmp.path().join("replica_a/raft");
+    let shard_a_dir = raft_a_dir.join("multi_raft").join("shard_0");
+    fs::create_dir_all(&shard_a_dir).unwrap();
+    fs::write(
+        shard_a_dir.join(APPLY_LEVEL_STATE_FILE),
+        encode_apply_level_state(LEVEL_DURABLE_LWW_TOMBSTONES),
+    )
+    .unwrap();
+
+    // Replica B: starts at level 1 (never restarted), applies the same level-1 entry, then
+    // adopts level 2 and applies the same level-2 entry.
+    let db_b_dir = tmp.path().join("replica_b/db");
+    let raft_b_dir = tmp.path().join("replica_b/raft");
+
+    {
+        let db_a = open_db(&db_a_dir);
+        let group_a = open_group(&raft_a_dir, Arc::clone(&db_a));
+        assert_eq!(group_a.apply_level(), LEVEL_DURABLE_LWW_TOMBSTONES);
+
+        let db_b = open_db(&db_b_dir);
+        let group_b = open_group(&raft_b_dir, Arc::clone(&db_b));
+        assert_eq!(group_b.apply_level(), APPLY_LEVEL_MIN);
+
+        // Entry 1 (level 1): both replicas write the tombstone into `legacy_lww_tombstones`.
+        let ae1 = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            leader_commit: 1,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: stamp_cmd_apply_level(
+                    &MultiRaftCmd::from_spans(1, &[v2_late_del]),
+                    APPLY_LEVEL_MIN,
+                ),
+            }],
+        };
+        assert!(group_a.handle_append_entries(&ae1).unwrap().success);
+        assert!(group_b.handle_append_entries(&ae1).unwrap().success);
+
+        // Entry 2 on replica B: AdoptApplyLevel(2); Entry 2 on replica A: directly apply a
+        // level-2 entry (no AdoptApplyLevel needed) to verify BOTH the AdoptApplyLevel hook
+        // and the first-level-2-entry drain hook migrate `legacy_lww_tombstones` into durable storage.
+        let ae2_adopt = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            leader_commit: 2,
+            entries: vec![RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: stamp_cmd_apply_level(
+                    &MultiRaftCmd::AdoptApplyLevel {
+                        level: LEVEL_DURABLE_LWW_TOMBSTONES,
+                    },
+                    LEVEL_DURABLE_LWW_TOMBSTONES,
+                ),
+            }],
+        };
+        assert!(group_b.handle_append_entries(&ae2_adopt).unwrap().success);
+
+        let ae_l2_a = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            leader_commit: 2,
+            entries: vec![RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: stamp_cmd_apply_level(
+                    &MultiRaftCmd::from_spans(1, std::slice::from_ref(&v1_other)),
+                    LEVEL_DURABLE_LWW_TOMBSTONES,
+                ),
+            }],
+        };
+        let ae_l2_b = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 2,
+            prev_log_term: 1,
+            leader_commit: 3,
+            entries: vec![RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: stamp_cmd_apply_level(
+                    &MultiRaftCmd::from_spans(1, &[v1_other]),
+                    LEVEL_DURABLE_LWW_TOMBSTONES,
+                ),
+            }],
+        };
+        assert!(group_a.handle_append_entries(&ae_l2_a).unwrap().success);
+        assert!(group_b.handle_append_entries(&ae_l2_b).unwrap().success);
+
+        db_a.flush().unwrap();
+        db_b.flush().unwrap();
+        drop(group_a);
+        drop(group_b);
+    }
+
+    // Restart both replicas and verify they hold identical durable tombstone state for `sid_late`.
+    {
+        let db_a = open_db(&db_a_dir);
+        let db_b = open_db(&db_b_dir);
+        let stale_v1 = mk_span(
+            tid,
+            sid_late,
+            "u1",
+            "stale_v1",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            3_000,
+            Some(1),
+            None,
+        );
+        assert_eq!(db_a.ingest_spans_lww(vec![stale_v1.clone()]).unwrap(), 0);
+        assert_eq!(db_b.ingest_spans_lww(vec![stale_v1]).unwrap(), 0);
+
+        let sql_a = db_a
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_late_hex}'"))
+            .unwrap();
+        let sql_b = db_b
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_late_hex}'"))
+            .unwrap();
+        assert!(sql_a.rows.is_empty(), "replica A must preserve migrated tombstone across restart");
+        assert!(sql_b.rows.is_empty(), "replica B must preserve migrated tombstone across restart");
+    }
+}
