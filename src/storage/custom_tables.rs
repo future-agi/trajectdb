@@ -6097,7 +6097,7 @@ fn coerce_enum_i16(val: &JsonValue, entries: &[(String, i16)]) -> JsonValue {
     }
 }
 
-fn strip_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     if s.len() < prefix.len() + 2 {
         return None;
     }

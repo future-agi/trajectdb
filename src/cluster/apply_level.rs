@@ -150,8 +150,9 @@ pub const LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS: u32 = 2;
 
 /// First level at which Multi-Raft apply uses exact-integer epoch scaling for temporal
 /// comparisons across `push_ct_cmp_pred`, `CompiledPredOp` string arms, `compare_number_text`,
-/// `compare_predicate_values_with_declared` (declared temporal columns including integer/float-stored
-/// cells), `ASOF JOIN` on declared temporal columns (`compare_json_with_ts_declared`),
+/// `compare_predicate_values_with_scales` (declared temporal columns including integer/float-stored
+/// cells, without rescaling `AlreadyUnixNs` outputs such as `CAST(... AS DateTime/DateTime64)`),
+/// `ASOF JOIN` on declared temporal columns (`compare_json_with_ts_scales`),
 /// `in_subquery_matches`, and vectorized `AttrNumCmp`/`AttrStrCmp`/`AttrStrIn`. Below it (and on
 /// worker threads running under the forwarded flag), `push_ct_cmp_pred` keeps the earlier numeric
 /// pushdown (scaled in storage via `epoch_f64_to_ns`), `CompiledPredOp` keeps its earlier
