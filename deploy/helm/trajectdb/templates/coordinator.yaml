@@ -1,4 +1,5 @@
 {{- include "trajectdb.validateMeshTls" . -}}
+{{- $coordStateDir := .Values.coordinator.stateDir | default dict -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,7 +9,7 @@ metadata:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.coordinator.replicas }}
-  {{- if and (not .Values.raft.enabled) .Values.coordinator.stateDir.existingClaim }}
+  {{- if and (not .Values.raft.enabled) $coordStateDir.existingClaim }}
   # A ReadWriteOnce state-dir claim cannot attach to a surge pod during a rolling update.
   strategy:
     type: Recreate
@@ -156,7 +157,7 @@ spec:
             {{- if .Values.raft.enabled }}
             - --raft-endpoints
             - {{ include "trajectdb.raftHttpEndpoints" . | quote }}
-            {{- else if .Values.coordinator.stateDir.existingClaim }}
+            {{- else if $coordStateDir.existingClaim }}
             - --state-dir
             - /var/lib/trajectdb/coordinator-state
             {{- end }}
@@ -230,7 +231,7 @@ spec:
             {{- end }}
             - name: tmp
               mountPath: /tmp
-            {{- if and (not .Values.raft.enabled) .Values.coordinator.stateDir.existingClaim }}
+            {{- if and (not .Values.raft.enabled) $coordStateDir.existingClaim }}
             - name: coordinator-state
               mountPath: /var/lib/trajectdb/coordinator-state
             {{- end }}
@@ -265,10 +266,10 @@ spec:
         {{- end }}
         - name: tmp
           emptyDir: {}
-        {{- if and (not .Values.raft.enabled) .Values.coordinator.stateDir.existingClaim }}
+        {{- if and (not .Values.raft.enabled) $coordStateDir.existingClaim }}
         - name: coordinator-state
           persistentVolumeClaim:
-            claimName: {{ .Values.coordinator.stateDir.existingClaim | quote }}
+            claimName: {{ $coordStateDir.existingClaim | quote }}
         {{- end }}
 ---
 apiVersion: v1

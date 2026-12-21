@@ -570,6 +570,13 @@ impl DictionaryAttrDef {
         self
     }
 
+    /// Clear `datetime_precision` so persisted JSON matches `v1.12.0` (`"type": "DateTime64(6)"`
+    /// without a `"datetime_precision"` key) during level-1 / level-less replicated apply.
+    pub(crate) fn with_legacy_datetime_precision(mut self) -> Self {
+        self.datetime_precision = None;
+        self
+    }
+
     pub(crate) fn ch_type_str(&self) -> String {
         if self.attr_type.is_datetime() {
             let inner = match self.datetime_precision.unwrap_or(6) {
@@ -1998,7 +2005,11 @@ impl DictionaryStore {
                 }
                 let canon = validate_dict_file_path(path, &allowed, true)?;
                 load_json_file_bounded(&canon, &mut loaded)?;
-                loaded.def.require_file_allowlist = true;
+                if !crate::cluster::apply_level::dict_replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                ) {
+                    loaded.def.require_file_allowlist = true;
+                }
                 let now = now_unix_nanos();
                 loaded.def.last_reloaded_ns = now;
                 loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
@@ -6017,5 +6028,245 @@ mod dictionary_semantics_tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A level-1 (or level-less `ReplicatedApplyGuard`) `CREATE DICTIONARY` on this build must
+    /// persist the exact `v1.12.0` definition shape (no `datetime_precision`, `primary_key_types`,
+    /// `refresh_*`, or `require_file_allowlist` keys) so that after a rolling upgrade adopts level
+    /// 2, `dictGetDateTime` and `SYSTEM RELOAD DICTIONARIES` produce identical outcomes on
+    /// replicas that applied the level-1 `CREATE DICTIONARY` on this build and replicas that
+    /// applied it on `v1.12.0`.
+    #[test]
+    fn level1_create_dictionary_matches_v112_metadata_and_level2_outcomes() {
+        let dir_a = temp_dir("l1_to_l2_rolling_replica_a");
+        let dir_b = temp_dir("l1_to_l2_rolling_replica_b");
+        let dir_ll = temp_dir("l1_to_l2_rolling_levelless");
+
+        // 1. Replica A (this build) applies CREATE DICTIONARY at level 1, plus a level-less
+        //    ReplicatedApplyGuard check.
+        {
+            let db_a = TrajectDb::open(DbConfig::new(&dir_a)).unwrap();
+            db_a.query_as_role(
+                "CREATE TABLE src_roll (id String, v String, tenant String) ENGINE = MergeTree() ORDER BY id",
+                None,
+            )
+            .unwrap();
+            db_a.query_as_role("INSERT INTO src_roll VALUES ('k1', 'v1', 'acme')", None)
+                .unwrap();
+
+            with_raft_apply_entry_for_test(0, 70, || {
+                let _l1 = ApplyLevelScope::enter(1);
+                db_a.query_as_role(
+                    "CREATE DICTIONARY di (k String, dt6 DateTime64(6), dt3 DateTime64(3), dt0 DateTime) \
+                     PRIMARY KEY k LAYOUT(HASHED()) LIFETIME(0)",
+                    None,
+                )?;
+                db_a.query_as_role(
+                    "CREATE DICTIONARY dtbl (id String, v String DEFAULT '') PRIMARY KEY id \
+                     SOURCE(CLICKHOUSE(TABLE 'src_roll')) LAYOUT(HASHED()) LIFETIME(0)",
+                    None,
+                )
+            })
+            .unwrap();
+
+            // Verify persisted JSON for both level-1 dictionaries omits all post-v1.12.0 def keys.
+            for dname in ["di", "dtbl"] {
+                let raw = fs::read_to_string(
+                    dir_a.join("dictionaries").join(format!("{dname}.json")),
+                )
+                .unwrap();
+                let parsed = crate::codec::json::parse(&raw).unwrap();
+                let def = parsed.get("def").unwrap();
+                for forbidden in [
+                    "primary_key_types",
+                    "refresh_role",
+                    "refresh_tenant",
+                    "refresh_rls_filters",
+                    "refresh_is_admin",
+                    "require_file_allowlist",
+                ] {
+                    assert!(
+                        def.get(forbidden).is_none(),
+                        "level-1 CREATE DICTIONARY '{dname}' must not persist '{forbidden}': {raw}"
+                    );
+                }
+                for attr in def.get("attributes").unwrap().as_array().unwrap() {
+                    assert!(
+                        attr.get("datetime_precision").is_none(),
+                        "level-1 CREATE DICTIONARY '{dname}' must not persist datetime_precision: {raw}"
+                    );
+                    if dname == "di" {
+                        assert_eq!(
+                            attr.get("type").and_then(|v| v.as_str()),
+                            Some("DateTime64(6)"),
+                            "level-1 DateTime/DateTime64 attr type must match v1.12.0 DateTime64(6)"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify level-less ReplicatedApplyGuard also produces v1.12.0 metadata shape.
+        {
+            let db_ll = TrajectDb::open(DbConfig::new(&dir_ll)).unwrap();
+            {
+                let _guard = crate::engine::ReplicatedApplyGuard::enter(0);
+                db_ll
+                    .query_as_role(
+                        "CREATE DICTIONARY di_ll (k String, dt6 DateTime64(6)) \
+                         PRIMARY KEY k LAYOUT(HASHED()) LIFETIME(0)",
+                        None,
+                    )
+                    .unwrap();
+            }
+            let raw = fs::read_to_string(dir_ll.join("dictionaries").join("di_ll.json"))
+                .unwrap();
+            let parsed = crate::codec::json::parse(&raw).unwrap();
+            let def = parsed.get("def").unwrap();
+            assert!(def.get("primary_key_types").is_none());
+            assert!(def.get("refresh_is_admin").is_none());
+            assert!(
+                def.get("attributes").unwrap().as_array().unwrap()[0]
+                    .get("datetime_precision")
+                    .is_none()
+            );
+        }
+
+        // 2. Replica B has the exact v1.12.0 persisted JSON bytes for the same two dictionaries.
+        {
+            let db_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+            db_b.query_as_role(
+                "CREATE TABLE src_roll (id String, v String, tenant String) ENGINE = MergeTree() ORDER BY id",
+                None,
+            )
+            .unwrap();
+            db_b.query_as_role("INSERT INTO src_roll VALUES ('k1', 'v1', 'acme')", None)
+                .unwrap();
+        }
+        fs::create_dir_all(dir_b.join("dictionaries")).unwrap();
+        fs::write(
+            dir_b.join("dictionaries").join("di.json"),
+            r#"{"version":1,"def":{"name":"di","layout":"HASHED","primary_keys":["k"],"attributes":[{"name":"dt6","type":"DateTime64(6)","default":0},{"name":"dt3","type":"DateTime64(6)","default":0},{"name":"dt0","type":"DateTime64(6)","default":0}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir_b.join("dictionaries").join("dtbl.json"),
+            r#"{"version":1,"def":{"name":"dtbl","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"v","type":"String","default":""}],"source":{"kind":"Table","table":"src_roll"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"k1","v":"v1"}]}"#,
+        )
+        .unwrap();
+
+        // 3. Both Replica A and Replica B reopen and adopt level 2.
+        let db_a = TrajectDb::open(DbConfig::new(&dir_a)).unwrap();
+        let db_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+
+        // Configure an RLS policy on `src_roll` so a dictionary with explicit `refresh_is_admin`
+        // would reload under level-2 `SYSTEM RELOAD DICTIONARIES` while a legacy v1.12.0
+        // dictionary without refresh scope is skipped as ambiguous.
+        for db in [&db_a, &db_b] {
+            db.create_role(role("adm_roll", false, true, true))
+                .unwrap();
+            db.create_policy(policy("p_roll", "src_roll", "adm_roll", "tenant", "acme"))
+                .unwrap();
+            db.query_as_role("INSERT INTO src_roll VALUES ('k2', 'v2', 'other')", None)
+                .unwrap();
+            db.query_as_role(
+                "CREATE TABLE out_dt (id Int64, r6 Int64, r3 Int64, r0 Int64) ENGINE = MergeTree() ORDER BY id",
+                None,
+            )
+            .unwrap();
+        }
+
+        let run_l2 = |db: &TrajectDb| {
+            with_raft_apply_entry_for_test(0, 71, || {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+                db.query_as_role(
+                    "INSERT INTO di VALUES ('a', '2024-01-02 03:04:05.678', '2024-01-02 03:04:05.678', '2024-01-02 03:04:05.678')",
+                    None,
+                )?;
+                db.query_as_role(
+                    "INSERT INTO out_dt VALUES (1, \
+                     dictGetDateTime('di', 'dt6', 'a'), \
+                     dictGetDateTime('di', 'dt3', 'a'), \
+                     dictGetDateTime('di', 'dt0', 'a'))",
+                    None,
+                )?;
+                db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+            })
+            .unwrap();
+            let dt_rows = db
+                .query_as_role("SELECT r6, r3, r0 FROM out_dt ORDER BY id", None)
+                .unwrap()
+                .rows;
+            let tbl_k2 = db
+                .query_as_role("SELECT dictGetString('dtbl', 'v', 'k2')", None)
+                .unwrap()
+                .rows;
+            (dt_rows, tbl_k2)
+        };
+
+        let (dt_a, tbl_a) = run_l2(&db_a);
+        let (dt_b, tbl_b) = run_l2(&db_b);
+        assert_eq!(
+            dt_a, dt_b,
+            "level-2 dictGetDateTime must match identically between level-1 created and v1.12.0 replicas"
+        );
+        assert_eq!(
+            dt_a,
+            vec![vec![
+                JsonValue::Int(1_704_164_645_678),
+                JsonValue::Int(1_704_164_645_678),
+                JsonValue::Int(1_704_164_645_678),
+            ]],
+            "both replicas must use LegacyFromValue (ms for .678)"
+        );
+        assert_eq!(
+            tbl_a, tbl_b,
+            "level-2 SYSTEM RELOAD DICTIONARIES must match identically between level-1 created and v1.12.0 replicas"
+        );
+        assert_eq!(
+            tbl_a,
+            vec![vec![JsonValue::String(String::new())]],
+            "both replicas must skip ambiguous legacy table dictionary when RLS is present"
+        );
+
+        // Non-vacuous check: a level-2 CREATE DICTIONARY DOES persist datetime_precision,
+        // primary_key_types, and refresh_is_admin and returns Explicit(6) microseconds.
+        with_raft_apply_entry_for_test(0, 72, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db_a.query_as_role(
+                "CREATE DICTIONARY di_l2 (k String, dt6 DateTime64(6)) \
+                 PRIMARY KEY k LAYOUT(HASHED()) LIFETIME(0)",
+                None,
+            )?;
+            db_a.query_as_role(
+                "INSERT INTO di_l2 VALUES ('a', '2024-01-02 03:04:05.678')",
+                None,
+            )
+        })
+        .unwrap();
+        let raw_l2 =
+            fs::read_to_string(dir_a.join("dictionaries").join("di_l2.json")).unwrap();
+        let parsed_l2 = crate::codec::json::parse(&raw_l2).unwrap();
+        let def_l2 = parsed_l2.get("def").unwrap();
+        assert!(def_l2.get("primary_key_types").is_some());
+        assert_eq!(
+            def_l2.get("refresh_is_admin").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            def_l2.get("attributes").unwrap().as_array().unwrap()[0]
+                .get("datetime_precision")
+                .and_then(|v| v.as_u64()),
+            Some(6)
+        );
+        let l2_val = db_a
+            .query_as_role("SELECT dictGetDateTime('di_l2', 'dt6', 'a')", None)
+            .unwrap()
+            .rows;
+        assert_eq!(l2_val, vec![vec![JsonValue::Int(1_704_164_645_678_000)]]);
+
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
+        let _ = fs::remove_dir_all(dir_ll);
     }
 }

@@ -9038,6 +9038,9 @@ struct EnvelopeManagerState {
     active_kid: u32,
     envelopes: BTreeMap<u32, WrappedDekEnvelope>,
     keyring: Option<KeyRing>,
+    /// True when `keyring` was supplied externally (for example a static key ring) rather than
+    /// bootstrapped from this manager's envelope manifest.
+    external_keyring: bool,
 }
 
 /// Manages KMS envelope DEK wrapping, durable atomic envelope persistence, bounded zeroized
@@ -9120,6 +9123,7 @@ impl KmsEnvelopeManager {
                 active_kid,
                 envelopes,
                 keyring: None,
+                external_keyring: false,
             }),
         };
         if active_kid == 0 {
@@ -9152,13 +9156,38 @@ impl KmsEnvelopeManager {
             .active_kid)
     }
 
+    /// Attach a `KeyRing` synchronized with this manager's envelope manifest
+    /// (for example a KMS-bootstrapped ring re-attached via `set_kms_provider`).
     pub fn attach_keyring(&self, kr: KeyRing) -> Result<()> {
         let mut g = self
             .state
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         g.keyring = Some(kr);
+        g.external_keyring = false;
         Ok(())
+    }
+
+    /// Attach an externally supplied (for example static) `KeyRing`.
+    /// Envelope rotation refuses to mutate `envelopes.json` or an externally supplied `KeyRing`.
+    pub fn attach_external_keyring(&self, kr: KeyRing) -> Result<()> {
+        let mut g = self
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        g.keyring = Some(kr);
+        g.external_keyring = true;
+        Ok(())
+    }
+
+    /// Returns `true` when the attached `KeyRing` was supplied externally rather than
+    /// bootstrapped from this manager's wrapped envelope manifest.
+    pub fn has_external_keyring(&self) -> Result<bool> {
+        Ok(self
+            .state
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .external_keyring)
     }
 
     /// Unwrap all persisted DEK envelopes via the configured KMS provider and construct a live `KeyRing`,
@@ -9341,6 +9370,11 @@ impl KmsEnvelopeManager {
                 "KMS envelope manager is locked and zeroized".into(),
             ));
         }
+        if self.has_external_keyring()? {
+            return Err(DbError::InvalidArgument(
+                "KMS key rotation is not supported when a static or externally supplied key ring is attached; use two-stage static ring rotation instead".into(),
+            ));
+        }
         let (mut pt, wrapped) = self.provider.generate_data_key(&self.key_id)?;
         if pt.len() != 32 {
             let len = pt.len();
@@ -9365,6 +9399,12 @@ impl KmsEnvelopeManager {
             zeroize_bytes(&mut dek);
             return Err(DbError::PermissionDenied(
                 "KMS envelope manager was locked concurrently during rotation".into(),
+            ));
+        }
+        if g.external_keyring {
+            zeroize_bytes(&mut dek);
+            return Err(DbError::InvalidArgument(
+                "KMS key rotation is not supported when a static or externally supplied key ring is attached; use two-stage static ring rotation instead".into(),
             ));
         }
         let old_kid = g.active_kid;

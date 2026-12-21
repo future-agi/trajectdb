@@ -138,27 +138,43 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
         path: ca.crt
 {{- end -}}
 
+{{- /*
+Resolve whether shards use per-pod mesh leaf certificates (`<pod-name>.crt`/`.key`) or the
+v1.12.0 shared leaf (`tls.crt`/`tls.key`). Explicit `meshTls.perPodCerts` always wins; when
+unset (such as `helm upgrade --reuse-values` from v1.12.0, which defined only
+`meshTls.existingSecret`), fresh installs default to `true` and upgrades default to `false`
+so existing shared-leaf Secrets continue to mount until the operator migrates.
+*/ -}}
+{{- define "trajectdb.meshTlsPerPod" -}}
+{{- if and .Values.meshTls (hasKey .Values.meshTls "perPodCerts") (not (kindIs "invalid" .Values.meshTls.perPodCerts)) -}}
+{{- .Values.meshTls.perPodCerts -}}
+{{- else if .Release.IsUpgrade -}}
+false
+{{- else -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "trajectdb.validateMeshTls" -}}
 {{- if .Values.tls.enabled -}}
-{{- $perPod := true -}}
-{{- if and .Values.meshTls (hasKey .Values.meshTls "perPodCerts") (not (kindIs "invalid" .Values.meshTls.perPodCerts)) -}}
-{{- $perPod = .Values.meshTls.perPodCerts -}}
-{{- end -}}
+{{- $perPod := eq (include "trajectdb.meshTlsPerPod" .) "true" -}}
+{{- $meshTls := .Values.meshTls | default dict -}}
+{{- $csi := $meshTls.csi | default dict -}}
 {{- $useCsi := false -}}
-{{- if and $perPod .Values.meshTls .Values.meshTls.csi (hasKey .Values.meshTls.csi "enabled") (not (kindIs "invalid" .Values.meshTls.csi.enabled)) -}}
-{{- $useCsi = .Values.meshTls.csi.enabled -}}
+{{- if and $perPod (hasKey $csi "enabled") (not (kindIs "invalid" $csi.enabled)) -}}
+{{- $useCsi = $csi.enabled -}}
 {{- end -}}
-{{- $shardSecret := trim (default "" (and .Values.meshTls .Values.meshTls.existingSecret)) -}}
+{{- $shardSecret := trim (default "" $meshTls.existingSecret) -}}
+{{- $coordSecret := trim (default "" $meshTls.coordinatorSecret) -}}
+{{- $readersSecret := trim (default "" $meshTls.readersSecret) -}}
+{{- $backupSecret := trim (default "" $meshTls.backupVerifySecret) -}}
 {{- if and (not $useCsi) (empty $shardSecret) -}}
 {{- fail "tls.enabled=true without meshTls.csi.enabled=true requires a non-empty meshTls.existingSecret" -}}
 {{- end -}}
 {{- if .Values.multiRaft.enabled -}}
 {{- if not $perPod -}}
-{{- fail "tls.enabled=true with multiRaft.enabled=true requires meshTls.perPodCerts=true so shard pods present individual per-pod peer certificates instead of a shared leaf" -}}
+{{- fail "tls.enabled=true with multiRaft.enabled=true requires meshTls.perPodCerts=true so shard pods present individual per-pod peer certificates instead of a shared leaf (upgrading from v1.12.0? see docs/operations/upgrades.md#mesh-tls)" -}}
 {{- end -}}
-{{- $coordSecret := trim (default "" (and .Values.meshTls .Values.meshTls.coordinatorSecret)) -}}
-{{- $readersSecret := trim (default "" (and .Values.meshTls .Values.meshTls.readersSecret)) -}}
-{{- $backupSecret := trim (default "" (and .Values.meshTls .Values.meshTls.backupVerifySecret)) -}}
 {{- if or (empty $coordSecret) (and (not (empty $shardSecret)) (eq $coordSecret $shardSecret)) -}}
 {{- fail "tls.enabled=true with multiRaft.enabled=true requires a dedicated non-empty meshTls.coordinatorSecret distinct from meshTls.existingSecret so coordinator pods never authenticate as shard Raft peers" -}}
 {{- end -}}
@@ -167,6 +183,43 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- if or (empty $backupSecret) (and (not (empty $shardSecret)) (eq $backupSecret $shardSecret)) -}}
 {{- fail "tls.enabled=true with multiRaft.enabled=true requires a dedicated non-empty meshTls.backupVerifySecret distinct from meshTls.existingSecret so backup-verify pods never authenticate as shard Raft peers" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Release.IsUpgrade (not $useCsi) (not (empty $shardSecret)) -}}
+{{- $full := include "trajectdb.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $shardSecretObj := lookup "v1" "Secret" $ns $shardSecret -}}
+{{- if and $shardSecretObj (hasKey $shardSecretObj "data") $shardSecretObj.data -}}
+{{- $remediation := "issue per-pod shard certificates and dedicated role Secrets before upgrading, or keep the v1.12.0 shared Secret by passing --set meshTls.perPodCerts=false --set meshTls.coordinatorSecret= --set meshTls.readersSecret= --set meshTls.backupVerifySecret=" -}}
+{{- if .Values.multiRaft.enabled -}}
+{{- $remediation = "with multiRaft.enabled=true, issue per-pod shard certificates and dedicated role Secrets distinct from meshTls.existingSecret before upgrading" -}}
+{{- end -}}
+{{- if and $perPod (gt (int .Values.shards.replicas) 0) -}}
+{{- $pod0Cert := printf "%s-shard-0.crt" $full -}}
+{{- $pod0Key := printf "%s-shard-0.key" $full -}}
+{{- if and (or (not (hasKey $shardSecretObj.data $pod0Cert)) (not (hasKey $shardSecretObj.data $pod0Key))) (hasKey $shardSecretObj.data "tls.crt") (hasKey $shardSecretObj.data "tls.key") -}}
+{{- fail (printf "meshTls.perPodCerts=true expects per-pod leaf keys (%s, %s) in Secret %q, but it contains v1.12.0 shared-leaf keys (tls.crt, tls.key); %s (see docs/operations/upgrades.md#mesh-tls)" $pod0Cert $pod0Key $shardSecret $remediation) -}}
+{{- end -}}
+{{- end -}}
+{{- $missingRole := list -}}
+{{- if and (not (empty $coordSecret)) (ne $coordSecret $shardSecret) -}}
+{{- if not (lookup "v1" "Secret" $ns $coordSecret) -}}
+{{- $missingRole = append $missingRole (printf "meshTls.coordinatorSecret=%s" $coordSecret) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (dig "enabled" false (.Values.readers | default dict)) (not (empty $readersSecret)) (ne $readersSecret $shardSecret) -}}
+{{- if not (lookup "v1" "Secret" $ns $readersSecret) -}}
+{{- $missingRole = append $missingRole (printf "meshTls.readersSecret=%s" $readersSecret) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (dig "enabled" false (.Values.backupVerify | default dict)) (not (empty $backupSecret)) (ne $backupSecret $shardSecret) -}}
+{{- if not (lookup "v1" "Secret" $ns $backupSecret) -}}
+{{- $missingRole = append $missingRole (printf "meshTls.backupVerifySecret=%s" $backupSecret) -}}
+{{- end -}}
+{{- end -}}
+{{- if $missingRole -}}
+{{- fail (printf "dedicated mesh TLS role Secret(s) not found in namespace %q: %s; %s (see docs/operations/upgrades.md#mesh-tls)" $ns (join ", " $missingRole) $remediation) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

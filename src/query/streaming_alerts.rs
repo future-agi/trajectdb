@@ -3213,7 +3213,7 @@ impl RuleSlot {
         &self,
         event: &StreamingEvent,
         event_ts_ns: u64,
-        seq_counter: &AtomicU64,
+        seq_allocator: &AlertSeqAllocator,
         suppressed_counter: &AtomicU64,
     ) -> Option<AlertEvent> {
         if !self.is_relevant(event) {
@@ -3447,7 +3447,7 @@ impl RuleSlot {
         rt.last_fired_ns = Some(event_ts_ns);
         drop(rt);
 
-        let seq_id = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq_id = seq_allocator.allocate();
         Some(self.materialize_alert(seq_id, event, event_ts_ns, triggered))
     }
 
@@ -4248,6 +4248,8 @@ pub struct StreamingAlertEngineConfig {
     pub webhook_queue_capacity: usize,
     /// Bounded per-subscriber channel depth for live SSE `/api/v1/alerts/stream`.
     pub sse_subscriber_capacity: usize,
+    /// When `true`, never writes catalog, dedup, or sequence high-water mark files to disk.
+    pub read_only: bool,
 }
 
 impl Default for StreamingAlertEngineConfig {
@@ -4259,7 +4261,131 @@ impl Default for StreamingAlertEngineConfig {
             history_capacity: MAX_ALERT_HISTORY,
             webhook_queue_capacity: DEFAULT_WEBHOOK_QUEUE_CAPACITY,
             sse_subscriber_capacity: DEFAULT_SSE_SUBSCRIBER_CAPACITY,
+            read_only: false,
         }
+    }
+}
+
+/// Stride of sequence IDs reserved in `alerts/.alert_seq_hwm` before issuing an ID above
+/// the persisted ceiling. Clean shutdown writes `clean:<head_seq>`; an unclean stop resumes
+/// above `open:<ceiling>` so resumed `since_seq` / `Last-Event-ID` consumers never miss
+/// post-restart alerts due to reused sequence IDs.
+const ALERT_SEQ_HWM_STRIDE: u64 = 1024;
+const ALERT_SEQ_HWM_FILE: &str = ".alert_seq_hwm";
+
+struct AlertSeqState {
+    head_seq: u64,
+    persisted_ceiling: u64,
+    ceiling_write_failing: bool,
+}
+
+struct AlertSeqAllocator {
+    state: Mutex<AlertSeqState>,
+    hwm_path: Option<PathBuf>,
+}
+
+impl AlertSeqAllocator {
+    fn open(hwm_path: Option<PathBuf>, read_only: bool) -> Self {
+        let initial_seq = hwm_path
+            .as_deref()
+            .map(Self::load_persisted_hwm)
+            .unwrap_or(0);
+        let writable_path = if read_only { None } else { hwm_path };
+        Self {
+            state: Mutex::new(AlertSeqState {
+                head_seq: initial_seq,
+                persisted_ceiling: initial_seq,
+                ceiling_write_failing: false,
+            }),
+            hwm_path: writable_path,
+        }
+    }
+
+    fn parse_persisted_hwm(raw: &str) -> Option<u64> {
+        let trimmed = raw.trim();
+        let num = trimmed
+            .strip_prefix("clean:")
+            .or_else(|| trimmed.strip_prefix("open:"))
+            .unwrap_or(trimmed)
+            .trim();
+        num.parse::<u64>().ok().filter(|&v| v <= (1u64 << 62))
+    }
+
+    fn load_persisted_hwm(path: &Path) -> u64 {
+        match fs::read_to_string(path) {
+            Ok(raw) => match Self::parse_persisted_hwm(&raw) {
+                Some(v) => v,
+                None => {
+                    eprintln!(
+                        "trajectdb: malformed alert sequence high-water mark '{}'; starting alert ids at current Unix microseconds",
+                        path.display()
+                    );
+                    (now_unix_nanos() / 1_000).max(1)
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => {
+                eprintln!(
+                    "trajectdb: unreadable alert sequence high-water mark '{}': {e}; starting alert ids at current Unix microseconds",
+                    path.display()
+                );
+                (now_unix_nanos() / 1_000).max(1)
+            }
+        }
+    }
+
+    fn write_hwm_file(path: &Path, content: &str) -> Result<()> {
+        static HWM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .ok_or_else(|| DbError::InvalidArgument("alert hwm path has no parent".into()))?;
+        fs::create_dir_all(parent)?;
+        let seq = HWM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp = parent.join(format!(".tmp.alert_seq_hwm.{pid}.{seq}"));
+        atomic_write_and_sync(&tmp, path, parent, content.as_bytes())
+    }
+
+    fn allocate(&self) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next_seq = guard.head_seq.saturating_add(1);
+        if let Some(ref path) = self.hwm_path
+            && next_seq > guard.persisted_ceiling
+        {
+            let new_ceiling = next_seq.saturating_add(ALERT_SEQ_HWM_STRIDE - 1);
+            match Self::write_hwm_file(path, &format!("open:{new_ceiling}\n")) {
+                Ok(()) => {
+                    guard.persisted_ceiling = new_ceiling;
+                    guard.ceiling_write_failing = false;
+                }
+                Err(e) => {
+                    if !guard.ceiling_write_failing {
+                        guard.ceiling_write_failing = true;
+                        eprintln!(
+                            "trajectdb: cannot persist alert sequence ceiling '{}': {e}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        guard.head_seq = next_seq;
+        next_seq
+    }
+
+    fn persist_clean_hwm(&self) {
+        let Some(ref path) = self.hwm_path else {
+            return;
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.head_seq > 0 {
+            let _ = Self::write_hwm_file(path, &format!("clean:{}\n", guard.head_seq));
+            guard.persisted_ceiling = guard.head_seq;
+        }
+    }
+
+    fn head_seq(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).head_seq
     }
 }
 
@@ -4563,6 +4689,7 @@ struct LwwDedupStore {
     shards: Vec<Mutex<DedupShard>>,
     /// Runs and manifest directory, `None` for an in-memory engine.
     dir: Option<PathBuf>,
+    read_only: bool,
     checkpoint_lock: Mutex<()>,
     checkpoint_running: AtomicBool,
     reclaim_before_ns: AtomicU64,
@@ -4571,12 +4698,13 @@ struct LwwDedupStore {
 }
 
 impl LwwDedupStore {
-    fn empty(dir: Option<PathBuf>) -> Self {
+    fn empty(dir: Option<PathBuf>, read_only: bool) -> Self {
         Self {
             shards: (0..LWW_DEDUP_SHARDS)
                 .map(|_| Mutex::new(DedupShard::new()))
                 .collect(),
             dir,
+            read_only,
             checkpoint_lock: Mutex::new(()),
             checkpoint_running: AtomicBool::new(false),
             reclaim_before_ns: AtomicU64::new(0),
@@ -4586,8 +4714,8 @@ impl LwwDedupStore {
 
     /// Open the records listed by the manifest in `dir`. Any read failure fails open: the
     /// affected shards start empty, so at worst an unchanged update alerts again.
-    fn open(dir: Option<PathBuf>, kr: Option<&KeyRing>) -> Self {
-        let store = Self::empty(dir);
+    fn open(dir: Option<PathBuf>, kr: Option<&KeyRing>, read_only: bool) -> Self {
+        let store = Self::empty(dir, read_only);
         let Some(dir) = store.dir.clone() else {
             return store;
         };
@@ -4841,6 +4969,9 @@ impl LwwDedupStore {
     /// applies. A checkpoint taken during replicated apply gets a `window_ns` of 0, so it
     /// reads no clock.
     fn checkpoint(&self, kr: Option<&KeyRing>, window_ns: u64) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         let Some(dir) = self.dir.as_deref() else {
             return Ok(());
         };
@@ -4919,7 +5050,7 @@ pub struct StreamingAlertEngine {
     events_evaluated: AtomicU64,
     alerts_fired: AtomicU64,
     alerts_suppressed_cooldown: AtomicU64,
-    alert_seq: AtomicU64,
+    alert_seq: AlertSeqAllocator,
     /// Bounded alert history ring (`<= MAX_ALERT_HISTORY`).
     history_capacity: usize,
     history: Mutex<VecDeque<AlertEvent>>,
@@ -4950,12 +5081,33 @@ impl StreamingAlertEngine {
     /// Open a persistent [`StreamingAlertEngine`] backed by `data_dir/alerts/rules.json` or
     /// KMS-encrypted `data_dir/alerts/rules.tae2` when `key_ring` has a master key.
     pub fn open(data_dir: impl AsRef<Path>, key_ring: Option<KeyRing>) -> Result<Self> {
+        Self::open_with_mode(data_dir, key_ring, false)
+    }
+
+    /// Open a persistent [`StreamingAlertEngine`] with explicit read-only mode control.
+    pub fn open_with_mode(
+        data_dir: impl AsRef<Path>,
+        key_ring: Option<KeyRing>,
+        read_only: bool,
+    ) -> Result<Self> {
         let cfg = StreamingAlertEngineConfig {
             data_dir: Some(data_dir.as_ref().to_path_buf()),
             key_ring,
+            read_only,
             ..StreamingAlertEngineConfig::default()
         };
         Self::with_config(cfg)
+    }
+
+    /// Persist the exact clean-shutdown alert sequence high-water mark (`clean:<head_seq>`)
+    /// so subsequent restarts continue strictly above all previously issued `seq_id` values.
+    pub fn persist_clean_hwm(&self) {
+        self.alert_seq.persist_clean_hwm();
+    }
+
+    /// Highest alert `seq_id` allocated so far (or restored from `alerts/.alert_seq_hwm`).
+    pub fn head_seq(&self) -> u64 {
+        self.alert_seq.head_seq()
     }
 
     /// Create or open a [`StreamingAlertEngine`] from explicit configuration.
@@ -4979,7 +5131,13 @@ impl StreamingAlertEngine {
                 .as_ref()
                 .map(|d| d.join("alerts").join(LWW_DEDUP_DIR)),
             initial_key_ring.as_ref().filter(|kr| kr.has_master_key()),
+            config.read_only,
         ));
+        let alert_seq_hwm_path = config
+            .data_dir
+            .as_ref()
+            .map(|d| d.join("alerts").join(ALERT_SEQ_HWM_FILE));
+        let alert_seq = AlertSeqAllocator::open(alert_seq_hwm_path, config.read_only);
         let engine = Self {
             config,
             key_ring: RwLock::new(initial_key_ring),
@@ -4989,7 +5147,7 @@ impl StreamingAlertEngine {
             events_evaluated: AtomicU64::new(0),
             alerts_fired: AtomicU64::new(0),
             alerts_suppressed_cooldown: AtomicU64::new(0),
-            alert_seq: AtomicU64::new(0),
+            alert_seq,
             history_capacity,
             history: Mutex::new(VecDeque::with_capacity(history_capacity.min(1024))),
             mcp_queue: Mutex::new(VecDeque::with_capacity(256)),
@@ -5556,6 +5714,9 @@ impl StreamingAlertEngine {
     /// encrypting. While encryption is required and the key ring is locked, it refuses to
     /// write plaintext records and the records stay in memory.
     pub fn checkpoint_lww_dedup(&self) -> Result<()> {
+        if self.config.read_only {
+            return Ok(());
+        }
         let kr = self.lww_dedup_key_ring();
         if self.lww_dedup.dir.is_none() || !self.lww_dedup.needs_checkpoint(kr.as_ref()) {
             return Ok(());
@@ -5808,6 +5969,11 @@ impl StreamingAlertEngine {
 
     fn persist_catalog_locked(&self, rules: &[AlertRule]) -> Result<()> {
         static CATALOG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        if self.config.read_only {
+            return Err(DbError::PermissionDenied(
+                "cannot persist alert catalog on a read-only alert engine".into(),
+            ));
+        }
         let Some(alerts_dir) = self.alerts_dir() else {
             return Ok(());
         };
@@ -5930,6 +6096,12 @@ impl StreamingAlertEngine {
 impl Default for StreamingAlertEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for StreamingAlertEngine {
+    fn drop(&mut self) {
+        self.persist_clean_hwm();
     }
 }
 

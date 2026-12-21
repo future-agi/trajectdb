@@ -4896,6 +4896,7 @@ fn insert_span_lww_filtered(
 }
 
 mod linked_rls;
+mod lww_count;
 
 #[inline]
 fn trace_id_to_hex_stack(bytes: &[u8; 16]) -> [u8; 32] {
@@ -9077,22 +9078,25 @@ pub(crate) fn execute_statement_inner(
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
+            let legacy_l1_apply = crate::cluster::apply_level::dict_replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+            );
             let mut attrs = Vec::new();
             let mut primary_key_types = BTreeMap::new();
             for col in columns {
                 if pk_set.contains(&col.name.to_ascii_lowercase()) {
-                    let ch_ty = CustomColType::parse_ch_type(&col.ch_type)
-                        .map(|t| t.to_ch_type_str())
-                        .unwrap_or_else(|_| col.ch_type.clone());
-                    primary_key_types.insert(col.name, ch_ty);
+                    if !legacy_l1_apply {
+                        let ch_ty = CustomColType::parse_ch_type(&col.ch_type)
+                            .map(|t| t.to_ch_type_str())
+                            .unwrap_or_else(|_| col.ch_type.clone());
+                        primary_key_types.insert(col.name, ch_ty);
+                    }
                     continue;
                 }
                 let attr_type = DictionaryAttrType::parse(&col.ch_type)?;
                 let default_value = if let Some(ref dexpr) = col.default_expr {
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
-                    if crate::cluster::apply_level::dict_replicated_apply_below(
-                        crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
-                    ) {
+                    if legacy_l1_apply {
                         let _ = empty_ctx.take_eval_error();
                         DictValue::from_json(&jv)
                     } else {
@@ -9104,10 +9108,13 @@ pub(crate) fn execute_statement_inner(
                 } else {
                     default_dict_value_for_type(&attr_type)
                 };
-                attrs.push(
-                    DictionaryAttrDef::new(col.name, attr_type, default_value)
-                        .with_ch_type_str(&col.ch_type),
-                );
+                let attr_def = DictionaryAttrDef::new(col.name, attr_type, default_value);
+                let attr_def = if legacy_l1_apply {
+                    attr_def.with_legacy_datetime_precision()
+                } else {
+                    attr_def.with_ch_type_str(&col.ch_type)
+                };
+                attrs.push(attr_def);
             }
             let table_src = match &dict_source {
                 DictionarySource::Table(t) => Some(t.clone()),
@@ -9129,22 +9136,23 @@ pub(crate) fn execute_statement_inner(
                 attrs,
                 dict_source,
                 lifetime_secs,
-            )
-            .with_primary_key_types(primary_key_types)
-            .with_refresh_scope(
-                caller.role_name.clone(),
-                caller.tenant_scope.clone(),
-                table_rls_pairs.clone(),
-                caller.is_admin && table_rls_pairs.is_empty() && caller.tenant_scope.is_none(),
             );
+            if !legacy_l1_apply {
+                def = def
+                    .with_primary_key_types(primary_key_types)
+                    .with_refresh_scope(
+                        caller.role_name.clone(),
+                        caller.tenant_scope.clone(),
+                        table_rls_pairs.clone(),
+                        caller.is_admin && table_rls_pairs.is_empty() && caller.tenant_scope.is_none(),
+                    );
+            }
             if !caller.is_admin {
                 def = def
                     .with_owner_role(caller.role_name.clone())
                     .with_tenant_scope(caller.tenant_scope.clone());
             }
-            if crate::cluster::apply_level::dict_replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
-            ) {
+            if legacy_l1_apply {
                 // Level-1 apply keeps the earlier two-step behavior: install the definition
                 // first, then load the backing table (leaving the empty definition on load error).
                 let installed = db.dictionaries().create_dictionary_with_status(
@@ -10312,7 +10320,13 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::DiffTrajectories { trace_a, trace_b } => {
-            let diff = db.diff_trajectories_merkle_with_role(&trace_a, &trace_b, true, active_role)?;
+            let diff = db.diff_trajectories_merkle_with_ctx(
+                &trace_a,
+                &trace_b,
+                true,
+                active_role,
+                Some(qctx),
+            )?;
             let (cols, row) = diff.to_sql_row();
             let summary = format!(
                 "MerkleBranchDiff({} vs {}): lca={} depth={} div_step={} shared_tokens={} share_ratio={:.3} chunk_reads={}",
@@ -19225,6 +19239,58 @@ fn extract_core_span_pre_where(
         kept.push(normalized);
     }
     combine_predicates(BinOp::And, kept)
+}
+
+/// Extract a guaranteed top-level `span_id = '<16-lowercase-hex>'` (or `id = ...`) conjunct from
+/// an alias-stripped `pre_where_core` expression. Sound when no raw non-canonical IDs exist and
+/// neither `span_id` nor `id` is an unsafe extension column, because `Span::lww_key()` includes
+/// `span_id`, so rows with a different `span_id` can never collide on LWW dedup.
+fn extract_positive_span_id_eq(
+    where_clause: Option<&Expr>,
+    no_prefilter_ext_cols: &HashSet<String>,
+) -> Option<SpanId> {
+    if no_prefilter_ext_cols.contains("span_id") || no_prefilter_ext_cols.contains("id") {
+        return None;
+    }
+    fn is_span_id_col(e: &Expr) -> bool {
+        matches!(e, Expr::Column(c) if {
+            let low = c.to_ascii_lowercase();
+            low == "span_id" || low == "id"
+        })
+    }
+    fn parse_canon_span_id(e: &Expr) -> Option<SpanId> {
+        let Expr::Literal(Literal::Str(s)) = e else {
+            return None;
+        };
+        if s.len() != 16 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        SpanId::from_hex(s).ok()
+    }
+    fn walk(e: &Expr) -> Option<SpanId> {
+        match e {
+            Expr::Binary {
+                left,
+                op: BinOp::And,
+                right,
+            } => walk(left).or_else(|| walk(right)),
+            Expr::Binary {
+                left,
+                op: BinOp::Eq,
+                right,
+            } => {
+                if is_span_id_col(left) {
+                    parse_canon_span_id(right)
+                } else if is_span_id_col(right) {
+                    parse_canon_span_id(left)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+    walk(where_clause?)
 }
 
 fn execute_select(
@@ -30768,6 +30834,30 @@ fn execute_select_leaf_inner(
                 .group_by_exprs
                 .iter()
                 .any(expr_needs_payload_hydration);
+        let lww_fast_agg_allowed = !(crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
+        if is_lww_now
+            && lww_fast_agg_allowed
+            && ranking.is_none()
+            && !stmt_uses_bm25
+            && all_hints.trajectory_patterns.is_empty()
+            && all_hints.fulltext_queries.is_empty()
+            && all_hints.vector_queries.is_empty()
+            && let Some(agg_res) = lww_count::try_lww_fast_agg(
+                &stmt,
+                &lww_candidate_segs,
+                &memtable_snap,
+                &span_extensions,
+                &no_prefilter_ext_cols,
+                raw_id_bloom_hit,
+                &ctx,
+                &plan,
+                start,
+                qctx,
+            )?
+        {
+            return Ok(agg_res);
+        }
         if is_lww_now || is_raw_id_now || ranking.is_some() {
             // Read-time LWW active OR lossless non-canonical raw IDs (`__trajectdb_raw_*`) present:
             // route into full span path so LWW dedup + exact display_span_id()/display_trace_id()
@@ -33035,6 +33125,15 @@ fn execute_select_leaf_inner(
                 None
             };
             let lww_filtered = lww_active && pre_where_core.is_some();
+            // When the WHERE clause constrains `span_id` (or `id`) to an exact canonical 16-hex
+            // literal and no raw non-canonical IDs exist, scan only rows with that `span_id`:
+            // `Span::lww_key()` includes `span_id`, so no row with a different `span_id` can ever
+            // shadow or be shadowed by a matching row.
+            let lww_span_id_eq = if lww_filtered && !raw_id_bloom_hit {
+                extract_positive_span_id_eq(pre_where_core.as_ref(), &no_prefilter_ext_cols)
+            } else {
+                None
+            };
             let passes_pre_where = |sp: &Span| {
                 pre_where_core.as_ref().is_none_or(|w| {
                     eval_bool(w, &span_to_row_with_exts(sp, &span_extensions), &ctx)
@@ -33064,6 +33163,55 @@ fn execute_select_leaf_inner(
                         }
                         qctx.reserve_memory(512 + sp.output_text.len())?;
                         insert_span_lww(&mut dedup, seg_order, sp);
+                    }
+                } else if let Some(target_sid) = lww_span_id_eq
+                    && !seg.is_cold_remote()
+                {
+                    let mut sid_mask = crate::storage::columnar_seg::ColMask::default();
+                    sid_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+                    let proj = seg.read_projected_columns(sid_mask)?;
+                    if let Some(sids) = proj.span_ids.as_deref() {
+                        let has_del = seg.deleted_row_count() > 0;
+                        let n = (seg.zonemap.row_count as usize).min(sids.len());
+                        let mut matched_rows: Vec<u32> = Vec::new();
+                        for (ri, &sid) in sids.iter().enumerate().take(n) {
+                            if sid == target_sid && !(has_del && seg.is_row_deleted(ri)) {
+                                matched_rows.push(ri as u32);
+                            }
+                        }
+                        for chunk in matched_rows.chunks(256) {
+                            qctx.check()?;
+                            for sp in seg.read_spans_at_rows(chunk)? {
+                                qctx.check()?;
+                                let keep = passes_pre_where(&sp);
+                                qctx.reserve_memory(insert_span_lww_filtered(
+                                    &mut filtered_dedup,
+                                    seg_order,
+                                    std::borrow::Cow::Owned(sp),
+                                    keep,
+                                ))?;
+                            }
+                        }
+                    } else {
+                        seg.for_each_row_group_filtered(
+                            |_| true,
+                            |batch| {
+                                qctx.check()?;
+                                for sp in batch {
+                                    if sp.span_id != target_sid {
+                                        continue;
+                                    }
+                                    let keep = passes_pre_where(&sp);
+                                    qctx.reserve_memory(insert_span_lww_filtered(
+                                        &mut filtered_dedup,
+                                        seg_order,
+                                        std::borrow::Cow::Owned(sp),
+                                        keep,
+                                    ))?;
+                                }
+                                Ok(true)
+                            },
+                        )?;
                     }
                 } else if is_span_table
                     && !stmt_uses_bm25
@@ -33131,6 +33279,11 @@ fn execute_select_leaf_inner(
                 if !stmt_uses_bm25
                     && let Some(tid) = &plan.hints.trace_id
                     && sp.trace_id != *tid
+                {
+                    continue;
+                }
+                if let Some(target_sid) = lww_span_id_eq
+                    && sp.span_id != target_sid
                 {
                     continue;
                 }
@@ -79390,6 +79543,8 @@ enum VecAggAcc {
     Max(f64),
     MinInt(Option<i64>),
     MaxInt(Option<i64>),
+    MinJson(Option<Box<JsonValue>>),
+    MaxJson(Option<Box<JsonValue>>),
     Hll(Box<crate::cluster::hll::HllSketch>),
     ExactSet(Box<HashSet<TypedGroupKey>>),
     Quantile(Box<HybridQuantile>),
@@ -79410,6 +79565,8 @@ impl VecAggAcc {
             Self::Max(_) => "Max",
             Self::MinInt(_) => "MinInt",
             Self::MaxInt(_) => "MaxInt",
+            Self::MinJson(_) => "MinJson",
+            Self::MaxJson(_) => "MaxJson",
             Self::Hll(_) => "Hll",
             Self::ExactSet(_) => "ExactSet",
             Self::Quantile(_) => "Quantile",
@@ -79418,6 +79575,235 @@ impl VecAggAcc {
             Self::AnyVal(_) => "AnyVal",
             Self::AnyPayload(_) => "AnyPayload",
         }
+    }
+}
+
+#[inline]
+fn json_value_heap_bytes(v: &JsonValue) -> usize {
+    match v {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 0,
+        JsonValue::String(s) => s.len(),
+        JsonValue::Array(arr) => arr
+            .len()
+            .saturating_mul(std::mem::size_of::<JsonValue>())
+            .saturating_add(arr.iter().map(json_value_heap_bytes).sum::<usize>()),
+        JsonValue::Object(map) => map
+            .iter()
+            .map(|(k, val)| {
+                k.len()
+                    .saturating_add(std::mem::size_of::<JsonValue>())
+                    .saturating_add(json_value_heap_bytes(val))
+            })
+            .sum(),
+    }
+}
+
+#[inline]
+fn accs_json_extremum_bytes(accs: &[VecAggAcc]) -> usize {
+    accs.iter()
+        .map(|a| match a {
+            VecAggAcc::MinJson(v) | VecAggAcc::MaxJson(v) => {
+                v.as_deref().map_or(0, json_value_heap_bytes)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+#[inline]
+fn adjust_json_extremum_mem(
+    old_bytes: usize,
+    new_bytes: usize,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    match new_bytes.cmp(&old_bytes) {
+        Ordering::Greater => qctx.reserve_memory(new_bytes - old_bytes)?,
+        Ordering::Less => qctx.release_memory(old_bytes - new_bytes),
+        Ordering::Equal => {}
+    }
+    Ok(())
+}
+
+#[inline]
+fn update_json_extremum(
+    slot: &mut Option<Box<JsonValue>>,
+    mut cand: JsonValue,
+    is_max: bool,
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    if matches!(cand, JsonValue::Null) {
+        return Ok(());
+    }
+    if matches!(
+        &cand,
+        JsonValue::String(s)
+            if s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+    ) {
+        let _ = crate::engine::hydrate_attr_value(&mut cand, merkle)?;
+        if matches!(cand, JsonValue::Null) {
+            return Ok(());
+        }
+    }
+    if let Some(cur) = slot.as_deref_mut() {
+        let ord = crate::query::spill::cmp_json_total(&cand, cur);
+        let replace = if is_max {
+            ord != Ordering::Less
+        } else {
+            ord == Ordering::Less
+        };
+        if replace {
+            let old_bytes = json_value_heap_bytes(cur);
+            let new_bytes = json_value_heap_bytes(&cand);
+            adjust_json_extremum_mem(old_bytes, new_bytes, qctx)?;
+            *cur = cand;
+        }
+    } else {
+        let new_bytes = json_value_heap_bytes(&cand);
+        adjust_json_extremum_mem(0, new_bytes, qctx)?;
+        *slot = Some(Box::new(cand));
+    }
+    Ok(())
+}
+
+#[inline]
+fn update_i64_extremum(
+    slot: &mut Option<Box<JsonValue>>,
+    cand: i64,
+    is_max: bool,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    if let Some(cur) = slot.as_deref_mut() {
+        if let JsonValue::Int(cur_i) = cur {
+            if if is_max { cand > *cur_i } else { cand < *cur_i } {
+                *cur_i = cand;
+            }
+        } else {
+            let ord = crate::query::spill::cmp_json_total(&JsonValue::Int(cand), cur);
+            let replace = if is_max {
+                ord != Ordering::Less
+            } else {
+                ord == Ordering::Less
+            };
+            if replace {
+                let old_bytes = json_value_heap_bytes(cur);
+                adjust_json_extremum_mem(old_bytes, 0, qctx)?;
+                *cur = JsonValue::Int(cand);
+            }
+        }
+    } else {
+        *slot = Some(Box::new(JsonValue::Int(cand)));
+    }
+    Ok(())
+}
+
+#[inline]
+fn update_f64_extremum(
+    slot: &mut Option<Box<JsonValue>>,
+    cand: f64,
+    is_max: bool,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    if let Some(cur) = slot.as_deref_mut() {
+        if let JsonValue::Float(cur_f) = cur {
+            let cur_val = *cur_f;
+            let ord = match (cand.is_nan(), cur_val.is_nan()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => cand.partial_cmp(&cur_val).unwrap_or(Ordering::Equal),
+            };
+            let replace = if is_max {
+                ord != Ordering::Less
+            } else {
+                ord == Ordering::Less
+            };
+            if replace {
+                *cur_f = cand;
+            }
+        } else {
+            let ord = crate::query::spill::cmp_json_total(&JsonValue::Float(cand), cur);
+            let replace = if is_max {
+                ord != Ordering::Less
+            } else {
+                ord == Ordering::Less
+            };
+            if replace {
+                let old_bytes = json_value_heap_bytes(cur);
+                adjust_json_extremum_mem(old_bytes, 0, qctx)?;
+                *cur = JsonValue::Float(cand);
+            }
+        }
+    } else {
+        *slot = Some(Box::new(JsonValue::Float(cand)));
+    }
+    Ok(())
+}
+
+#[inline]
+fn merge_json_extremum(dst: &mut Option<Box<JsonValue>>, src: Box<JsonValue>, is_max: bool) {
+    if matches!(*src, JsonValue::Null) {
+        return;
+    }
+    if let Some(cur) = dst.as_deref() {
+        let ord = crate::query::spill::cmp_json_total(&src, cur);
+        let replace = if is_max {
+            ord != Ordering::Less
+        } else {
+            ord == Ordering::Less
+        };
+        if replace {
+            *dst = Some(src);
+        }
+    } else {
+        *dst = Some(src);
+    }
+}
+
+#[inline(always)]
+fn lookup_attr_cursor(
+    row_ids: &[u32],
+    cursor: &std::cell::Cell<usize>,
+    i: usize,
+) -> Option<usize> {
+    let target = i as u32;
+    let mut c = cursor.get();
+    let len = row_ids.len();
+    if c < len {
+        if row_ids[c] > target {
+            if c > 0 && row_ids[c - 1] >= target {
+                match row_ids.binary_search(&target) {
+                    Ok(pos) => {
+                        cursor.set(pos);
+                        Some(pos)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            while c < len && row_ids[c] < target {
+                c += 1;
+            }
+            cursor.set(c);
+            if c < len && row_ids[c] == target {
+                Some(c)
+            } else {
+                None
+            }
+        }
+    } else if len > 0 && target <= row_ids[len - 1] {
+        match row_ids.binary_search(&target) {
+            Ok(pos) => {
+                cursor.set(pos);
+                Some(pos)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -79467,6 +79853,12 @@ fn merge_vec_agg_accs<L>(
                     *dm = Some(sm);
                 }
             }
+            (Acc::MinJson(dm), Acc::MinJson(Some(sm))) => {
+                merge_json_extremum(dm, sm, false);
+            }
+            (Acc::MaxJson(dm), Acc::MaxJson(Some(sm))) => {
+                merge_json_extremum(dm, sm, true);
+            }
             (Acc::Hll(dh), Acc::Hll(sh)) => dh.merge(&sh),
             (Acc::ExactSet(ds), Acc::ExactSet(ss)) => {
                 ds.extend(*ss);
@@ -79487,6 +79879,8 @@ fn merge_vec_agg_accs<L>(
             }
             (Acc::MinInt(_), Acc::MinInt(None))
             | (Acc::MaxInt(_), Acc::MaxInt(None))
+            | (Acc::MinJson(_), Acc::MinJson(None))
+            | (Acc::MaxJson(_), Acc::MaxJson(None))
             | (Acc::SharedQuantile(_), Acc::SharedQuantile(_))
             | (Acc::AnyVal(_), Acc::AnyVal(None))
             | (Acc::AnyVal(_), Acc::AnyVal(Some(_)))
@@ -80264,16 +80658,29 @@ fn try_vectorized_span_aggregation(
                 }
                 "MIN" => {
                     let ns = parse_num_src(args.first()?, needed_attrs, col_mask)?;
-                    // Attributes may hold exact Int64 (> 2^53), strings, or mixed types;
-                    // route them to the type-preserving row path so MIN matches input type.
-                    if matches!(ns, NumSrc::Attr(_) | NumSrc::AttrSq(_)) {
+                    // Commit f4b4ab0930617a25e61a51be71f32d0b10d50c93 (integrated onto dev in
+                    // 4da7aedb6bcafb678702bbc0153f22d13ef30656) previously returned None for
+                    // NumSrc::Attr(_) to preserve exact Int64/string/mixed types on the row path.
+                    // Because expr_needs_payload_hydration returns true for attributes.*, returning
+                    // None tripped needs_payload_fallback -> full-span row decoding reserving
+                    // `512 + output_text.len()` B/span (524,289 * 512 = 268,435,968 > 256 MiB).
+                    // Relative time-window queries (`now() - INTERVAL` / `toStartOfInterval` /
+                    // `toStartOfTenMinutes` / `toStartOfMonth` / `toMonday`) hit the same
+                    // downstream per-span/row reservation cliff via different upstream triggers
+                    // (heavy-list marking, unfolded relative bounds, and unsupported time-bucket
+                    // group keys), which were fixed separately in
+                    // c0e4091b200dac303bf552c85f017f761ab28fbc and
+                    // fc846823103bb0a26ef39b08f30b58f9758844da.
+                    // Keeping plain attributes on vectorized MinJson/MaxJson accumulators preserves
+                    // exact types while bounding memory by group count instead of span count.
+                    if matches!(ns, NumSrc::AttrSq(_)) {
                         return None;
                     }
                     Some(LeafAggSpec::Min(ns))
                 }
                 "MAX" => {
                     let ns = parse_num_src(args.first()?, needed_attrs, col_mask)?;
-                    if matches!(ns, NumSrc::Attr(_) | NumSrc::AttrSq(_)) {
+                    if matches!(ns, NumSrc::AttrSq(_)) {
                         return None;
                     }
                     Some(LeafAggSpec::Max(ns))
@@ -80851,6 +81258,8 @@ fn try_vectorized_span_aggregation(
                     LeafAggSpec::Max(NumSrc::Core(c)) if is_vec_core_int_col(c) => {
                         Acc::MaxInt(None)
                     }
+                    LeafAggSpec::Min(NumSrc::Attr(_)) => Acc::MinJson(None),
+                    LeafAggSpec::Max(NumSrc::Attr(_)) => Acc::MaxJson(None),
                     LeafAggSpec::Min(_) => Acc::Min(f64::INFINITY),
                     LeafAggSpec::Max(_) => Acc::Max(f64::NEG_INFINITY),
                     LeafAggSpec::Quantile(_, _, false, _) | LeafAggSpec::Quantiles(_, _, false, _) => {
@@ -80891,8 +81300,24 @@ fn try_vectorized_span_aggregation(
             LeafAggSpec::AnyLastVal(_) | LeafAggSpec::AnyPayload { is_last: true, .. }
         )
     };
+    let has_json_extremum = leaves.iter().any(|lf| {
+        matches!(
+            lf,
+            LeafAggSpec::Min(NumSrc::Attr(_)) | LeafAggSpec::Max(NumSrc::Attr(_))
+        )
+    });
     let merge_accs = |dst: &mut [Acc], src: Vec<Acc>| -> Result<()> {
-        merge_vec_agg_accs(dst, src, &leaves, leaf_keeps_last, acc_merge_strict)
+        let before_json_bytes = if has_json_extremum {
+            accs_json_extremum_bytes(dst).saturating_add(accs_json_extremum_bytes(&src))
+        } else {
+            0
+        };
+        merge_vec_agg_accs(dst, src, &leaves, leaf_keeps_last, acc_merge_strict)?;
+        if before_json_bytes > 0 {
+            let after_json_bytes = accs_json_extremum_bytes(dst);
+            qctx.release_memory(before_json_bytes.saturating_sub(after_json_bytes));
+        }
+        Ok(())
     };
 
     // O(1) METADATA-ONLY FAST PATH (ClickHouse/Snowflake/DuckDB):
@@ -81352,6 +81777,16 @@ fn try_vectorized_span_aggregation(
                         *m = Some(v);
                     }
                 }
+                (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
+                    if let Some(v) = shredded.get(k).and_then(|c| c.get_row(i as u32)) {
+                        update_json_extremum(slot, v, false, merkle_handle, qctx)?;
+                    }
+                }
+                (Acc::MaxJson(slot), LeafAggSpec::Max(NumSrc::Attr(k))) => {
+                    if let Some(v) = shredded.get(k).and_then(|c| c.get_row(i as u32)) {
+                        update_json_extremum(slot, v, true, merkle_handle, qctx)?;
+                    }
+                }
                 (
                     Acc::Quantile(q),
                     LeafAggSpec::PercentileDisc(NumSrc::Core(c), _, _),
@@ -81545,6 +81980,8 @@ fn try_vectorized_span_aggregation(
                 Acc::Max(m) => SpillAcc::Max(m),
                 Acc::MinInt(m) => SpillAcc::MinJson(m.map(JsonValue::Int)),
                 Acc::MaxInt(m) => SpillAcc::MaxJson(m.map(JsonValue::Int)),
+                Acc::MinJson(m) => SpillAcc::MinJson(m.map(|b| *b)),
+                Acc::MaxJson(m) => SpillAcc::MaxJson(m.map(|b| *b)),
                 Acc::Hll(h) => SpillAcc::Hll(*h),
                 Acc::Quantile(q) => match *q {
                     HybridQuantile::ExactUnbounded(vals) => SpillAcc::ExactSamples(vals),
@@ -81593,32 +82030,26 @@ fn try_vectorized_span_aggregation(
                         Acc::Welford(Box::new(WelfordAcc { count, mean, m2 }))
                     }
                     SpillAcc::AnyVal(v, _) => Acc::AnyVal(v.map(Box::new)),
-                    SpillAcc::MinJson(v) => {
-                        if matches!(
-                            leaves[li],
-                            LeafAggSpec::Min(NumSrc::Core(ref c)) if is_vec_core_int_col(c)
-                        ) {
+                    SpillAcc::MinJson(v) => match &leaves[li] {
+                        LeafAggSpec::Min(NumSrc::Core(c)) if is_vec_core_int_col(c) => {
                             Acc::MinInt(v.and_then(|j| match j {
                                 JsonValue::Int(n) => Some(n),
                                 _ => None,
                             }))
-                        } else {
-                            Acc::Min(v.and_then(|j| j.as_f64()).unwrap_or(f64::INFINITY))
                         }
-                    }
-                    SpillAcc::MaxJson(v) => {
-                        if matches!(
-                            leaves[li],
-                            LeafAggSpec::Max(NumSrc::Core(ref c)) if is_vec_core_int_col(c)
-                        ) {
+                        LeafAggSpec::Min(NumSrc::Attr(_)) => Acc::MinJson(v.map(Box::new)),
+                        _ => Acc::Min(v.and_then(|j| j.as_f64()).unwrap_or(f64::INFINITY)),
+                    },
+                    SpillAcc::MaxJson(v) => match &leaves[li] {
+                        LeafAggSpec::Max(NumSrc::Core(c)) if is_vec_core_int_col(c) => {
                             Acc::MaxInt(v.and_then(|j| match j {
                                 JsonValue::Int(n) => Some(n),
                                 _ => None,
                             }))
-                        } else {
-                            Acc::Max(v.and_then(|j| j.as_f64()).unwrap_or(f64::NEG_INFINITY))
                         }
-                    }
+                        LeafAggSpec::Max(NumSrc::Attr(_)) => Acc::MaxJson(v.map(Box::new)),
+                        _ => Acc::Max(v.and_then(|j| j.as_f64()).unwrap_or(f64::NEG_INFINITY)),
+                    },
                 }
             })
             .collect()
@@ -82758,6 +83189,44 @@ fn try_vectorized_span_aggregation(
                     _ => None,
                 }
             }
+
+            #[inline(always)]
+            fn update_attr_extremum(
+                &self,
+                i: usize,
+                slot: &mut Option<Box<JsonValue>>,
+                is_max: bool,
+                merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+                qctx: &QueryExecutionContext,
+            ) -> Result<()> {
+                match self {
+                    Self::AttrFloats {
+                        row_ids,
+                        vals,
+                        cursor,
+                    } => {
+                        if let Some(pos) = lookup_attr_cursor(row_ids, cursor, i) {
+                            update_f64_extremum(slot, vals[pos], is_max, qctx)?;
+                        }
+                    }
+                    Self::AttrInts {
+                        row_ids,
+                        vals,
+                        cursor,
+                    } => {
+                        if let Some(pos) = lookup_attr_cursor(row_ids, cursor, i) {
+                            update_i64_extremum(slot, vals[pos], is_max, qctx)?;
+                        }
+                    }
+                    Self::AttrOther(col) => {
+                        if let Some(v) = col.and_then(|c| c.get_row(i as u32)) {
+                            update_json_extremum(slot, v, is_max, merkle, qctx)?;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
         }
 
         enum SegLeafBinding<'a> {
@@ -82966,6 +83435,12 @@ fn try_vectorized_span_aggregation(
                         {
                             *m = Some(v);
                         }
+                    }
+                    (Acc::MinJson(slot), LeafAggSpec::Min(_), SegLeafBinding::Num(nb, false)) => {
+                        nb.update_attr_extremum(i, slot, false, merkle_handle, qctx)?;
+                    }
+                    (Acc::MaxJson(slot), LeafAggSpec::Max(_), SegLeafBinding::Num(nb, false)) => {
+                        nb.update_attr_extremum(i, slot, true, merkle_handle, qctx)?;
                     }
                     (
                         Acc::Quantile(q),
@@ -83684,6 +84159,7 @@ fn try_vectorized_span_aggregation(
                 && dict.len() <= 262_144
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || dict.len().saturating_mul(per_group_acc_bytes) >= t
                         || dict
                             .iter()
@@ -84237,6 +84713,7 @@ fn try_vectorized_span_aggregation(
                 && dict.len() <= 262_144
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || dict.len().saturating_mul(per_group_acc_bytes) >= t
                         || dict
                             .iter()
@@ -84722,6 +85199,7 @@ fn try_vectorized_span_aggregation(
             if let Some(DecodedStringCol::Fsst(fcol)) = proj.str_col(gc)
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || (selected_cnt as usize).saturating_mul(per_group_acc_bytes) >= t
                 })
             {
@@ -84798,6 +85276,7 @@ fn try_vectorized_span_aggregation(
             if let Some(DecodedStringCol::Direct(vals)) = proj.str_col(gc)
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || (selected_cnt as usize).saturating_mul(per_group_acc_bytes) >= t
                 })
             {
@@ -87807,27 +88286,34 @@ fn try_vectorized_span_aggregation(
                     | LeafAggSpec::PercentileDisc(_, _, _)
             )
         });
+        let has_extra_mem = has_unbounded_quantile || has_json_extremum;
         let accs_extra_len_bytes = |accs: &[Acc]| -> usize {
             accs.iter()
                 .map(|a| match a {
                     Acc::Quantile(q) => q.extra_len_bytes(),
+                    Acc::MinJson(v) | Acc::MaxJson(v) => {
+                        v.as_deref().map_or(0, json_value_heap_bytes)
+                    }
                     _ => 0,
                 })
                 .sum()
         };
-        let mut local_extra_len_bytes: usize = if has_unbounded_quantile && spill_cfg.is_some() {
+        let mut local_extra_len_bytes: usize = if has_extra_mem && spill_cfg.is_some() {
             local.values().map(|accs| accs_extra_len_bytes(accs)).sum()
         } else {
             0
         };
         let map_extra_cap_bytes = |m: &HashMap<Vec<TypedGroupKey>, Vec<Acc>>| -> usize {
-            if !has_unbounded_quantile {
+            if !has_extra_mem {
                 return 0;
             }
             m.values()
                 .flat_map(|accs| accs.iter())
                 .map(|a| match a {
                     Acc::Quantile(q) => q.extra_cap_bytes(),
+                    Acc::MinJson(v) | Acc::MaxJson(v) => {
+                        v.as_deref().map_or(0, json_value_heap_bytes)
+                    }
                     _ => 0,
                 })
                 .sum()
@@ -87837,7 +88323,7 @@ fn try_vectorized_span_aggregation(
             build_proj_group_key(&proj, &shredded, i, &mut key_buf)?;
             let mut need_spill_check = false;
             if local.contains_key(&key_buf) {
-                if has_unbounded_quantile && spill_cfg.is_some() {
+                if has_extra_mem && spill_cfg.is_some() {
                     handle_row_idx = handle_row_idx.wrapping_add(1);
                     if (handle_row_idx & 255) == 0 {
                         need_spill_check = true;
@@ -87889,15 +88375,21 @@ fn try_vectorized_span_aggregation(
                 local_key_bytes = local_key_bytes.saturating_add(kb);
                 local.entry(key_buf.clone()).or_insert_with(&make_accs)
             };
-            let before_extra = if has_unbounded_quantile && spill_cfg.is_some() {
+            let before_extra = if has_extra_mem && spill_cfg.is_some() {
                 accs_extra_len_bytes(accs)
             } else {
                 0
             };
             let res = update_row_accs(accs, &proj, &shredded, &cond_masks, i);
-            if has_unbounded_quantile && spill_cfg.is_some() {
-                local_extra_len_bytes = local_extra_len_bytes
-                    .saturating_add(accs_extra_len_bytes(accs).saturating_sub(before_extra));
+            if has_extra_mem && spill_cfg.is_some() {
+                let after_extra = accs_extra_len_bytes(accs);
+                if after_extra >= before_extra {
+                    local_extra_len_bytes =
+                        local_extra_len_bytes.saturating_add(after_extra - before_extra);
+                } else {
+                    local_extra_len_bytes =
+                        local_extra_len_bytes.saturating_sub(before_extra - after_extra);
+                }
             }
             res
         };
@@ -87943,26 +88435,29 @@ fn try_vectorized_span_aggregation(
                 | LeafAggSpec::PercentileDisc(_, _, _)
         )
     });
+    let has_extra_mem_outer = has_unbounded_quantile_outer || has_json_extremum;
     let extra_len_bytes_of = |m: &HashMap<Vec<TypedGroupKey>, Vec<Acc>>| -> usize {
-        if !has_unbounded_quantile_outer {
+        if !has_extra_mem_outer {
             return 0;
         }
         m.values()
             .flat_map(|accs| accs.iter())
             .map(|a| match a {
                 Acc::Quantile(q) => q.extra_len_bytes(),
+                Acc::MinJson(v) | Acc::MaxJson(v) => v.as_deref().map_or(0, json_value_heap_bytes),
                 _ => 0,
             })
             .sum()
     };
     let extra_cap_bytes_of = |m: &HashMap<Vec<TypedGroupKey>, Vec<Acc>>| -> usize {
-        if !has_unbounded_quantile_outer {
+        if !has_extra_mem_outer {
             return 0;
         }
         m.values()
             .flat_map(|accs| accs.iter())
             .map(|a| match a {
                 Acc::Quantile(q) => q.extra_cap_bytes(),
+                Acc::MinJson(v) | Acc::MaxJson(v) => v.as_deref().map_or(0, json_value_heap_bytes),
                 _ => 0,
             })
             .sum()
@@ -88263,7 +88758,7 @@ fn try_vectorized_span_aggregation(
     } else {
         0
     };
-    let mut groups_extra_len_bytes: usize = if has_unbounded_quantile_outer && spill_cfg.is_some() {
+    let mut groups_extra_len_bytes: usize = if has_extra_mem_outer && spill_cfg.is_some() {
         extra_len_bytes_of(&groups)
     } else {
         0
@@ -88272,6 +88767,7 @@ fn try_vectorized_span_aggregation(
         accs.iter()
             .map(|a| match a {
                 Acc::Quantile(q) => q.extra_len_bytes(),
+                Acc::MinJson(v) | Acc::MaxJson(v) => v.as_deref().map_or(0, json_value_heap_bytes),
                 _ => 0,
             })
             .sum()
@@ -88348,7 +88844,7 @@ fn try_vectorized_span_aggregation(
             .collect::<Result<Vec<TypedGroupKey>>>()?;
         let mut mem_need_spill = false;
         if groups.contains_key(&gkey) {
-            if has_unbounded_quantile_outer && spill_cfg.is_some() && (mem_idx & 255) == 0 {
+            if has_extra_mem_outer && spill_cfg.is_some() && (mem_idx & 255) == 0 {
                 mem_need_spill = true;
             }
         } else {
@@ -88394,7 +88890,7 @@ fn try_vectorized_span_aggregation(
             groups_key_bytes = groups_key_bytes.saturating_add(kb);
             groups.entry(gkey).or_insert_with(make_accs)
         };
-        let mem_before_extra = if has_unbounded_quantile_outer && spill_cfg.is_some() {
+        let mem_before_extra = if has_extra_mem_outer && spill_cfg.is_some() {
             mem_accs_extra_len_bytes(accs)
         } else {
             0
@@ -88573,6 +89069,16 @@ fn try_vectorized_span_aggregation(
                         *m = Some(v);
                     }
                 }
+                (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
+                    if let Some(v) = get_span_attr(sp, k) {
+                        update_json_extremum(slot, v, false, merkle_handle, qctx)?;
+                    }
+                }
+                (Acc::MaxJson(slot), LeafAggSpec::Max(NumSrc::Attr(k))) => {
+                    if let Some(v) = get_span_attr(sp, k) {
+                        update_json_extremum(slot, v, true, merkle_handle, qctx)?;
+                    }
+                }
                 (
                     Acc::Quantile(q),
                     LeafAggSpec::PercentileDisc(NumSrc::Core(c), _, _),
@@ -88632,9 +89138,15 @@ fn try_vectorized_span_aggregation(
                 _ => {}
             }
         }
-        if has_unbounded_quantile_outer && spill_cfg.is_some() {
-            groups_extra_len_bytes = groups_extra_len_bytes
-                .saturating_add(mem_accs_extra_len_bytes(accs).saturating_sub(mem_before_extra));
+        if has_extra_mem_outer && spill_cfg.is_some() {
+            let mem_after_extra = mem_accs_extra_len_bytes(accs);
+            if mem_after_extra >= mem_before_extra {
+                groups_extra_len_bytes =
+                    groups_extra_len_bytes.saturating_add(mem_after_extra - mem_before_extra);
+            } else {
+                groups_extra_len_bytes =
+                    groups_extra_len_bytes.saturating_sub(mem_before_extra - mem_after_extra);
+            }
         }
         Ok(())
     };
@@ -88699,13 +89211,17 @@ fn try_vectorized_span_aggregation(
     if let Some(mut agg) = ext_agg {
         if !groups.is_empty() {
             let est = groups.len().saturating_mul(per_group_acc_bytes);
+            let extra_cap = extra_cap_bytes_of(&groups);
             let mut drained_key_bytes = 0usize;
             for (gk, a) in groups.drain() {
                 drained_key_bytes = drained_key_bytes.saturating_add(group_key_bytes(&gk));
                 let sk = gk.iter().map(typed_group_key_to_spill).collect();
                 agg.merge_group(sk, acc_vec_to_spill(a))?;
             }
-            qctx.release_memory(est.saturating_add(drained_key_bytes));
+            qctx.release_memory(
+                est.saturating_add(drained_key_bytes)
+                    .saturating_add(extra_cap),
+            );
         }
         let columns: Vec<String> = proj_rewrites.iter().map(|(c, _)| c.clone()).collect();
         let mut sorter_opt = if !order_rewrites.is_empty()
@@ -88782,6 +89298,9 @@ fn try_vectorized_span_aggregation(
                     }
                     (Acc::MinInt(m), _) | (Acc::MaxInt(m), _) => {
                         m.map(JsonValue::Int).unwrap_or(JsonValue::Null)
+                    }
+                    (Acc::MinJson(v), _) | (Acc::MaxJson(v), _) => {
+                        v.as_deref().cloned().unwrap_or(JsonValue::Null)
                     }
                     (Acc::Hll(h), LeafAggSpec::ApproxUniq(_)) => {
                         JsonValue::Int(h.estimate() as i64)
@@ -89069,6 +89588,9 @@ fn try_vectorized_span_aggregation(
                 (Acc::MinInt(m), _) | (Acc::MaxInt(m), _) => {
                     m.map(JsonValue::Int).unwrap_or(JsonValue::Null)
                 }
+                (Acc::MinJson(v), _) | (Acc::MaxJson(v), _) => {
+                    v.as_deref().cloned().unwrap_or(JsonValue::Null)
+                }
                 (Acc::Hll(h), LeafAggSpec::ApproxUniq(_)) => JsonValue::Int(h.estimate() as i64),
                 (Acc::Hll(h), LeafAggSpec::HllSketch(_)) => JsonValue::String(h.to_wire_b64()),
                 (Acc::ExactSet(set), LeafAggSpec::UniqExact(_) | LeafAggSpec::UniqExactIf(_, _)) => {
@@ -89240,6 +89762,9 @@ fn try_vectorized_span_aggregation(
                 }
                 (Acc::MinInt(m), _) | (Acc::MaxInt(m), _) => {
                     m.map(JsonValue::Int).unwrap_or(JsonValue::Null)
+                }
+                (Acc::MinJson(v), _) | (Acc::MaxJson(v), _) => {
+                    v.as_deref().cloned().unwrap_or(JsonValue::Null)
                 }
                 (Acc::Hll(h), LeafAggSpec::ApproxUniq(_)) => {
                     JsonValue::Int(h.estimate() as i64)
@@ -98557,6 +99082,13 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
     if a.is_empty() || b.is_empty() {
         return JsonValue::Null;
     }
+    let qctx = ctx.extras.as_deref().and_then(|e| e.qctx.as_ref());
+    if let Some(qc) = qctx
+        && let Err(e) = qc.check()
+    {
+        ctx.record_eval_error(e);
+        return JsonValue::Null;
+    }
     // 1. Direct 64-hex Merkle node hashes (zero trace scan!) when both are 32-byte BLAKE3 hashes.
     if a.len() == 64
         && b.len() == 64
@@ -98585,11 +99117,19 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
                 1 => JsonValue::Int(0),
                 _ => JsonValue::Float(0.0),
             },
+            Err(
+                e @ (DbError::ResourceExhausted(_)
+                | DbError::Timeout(_)
+                | DbError::PermissionDenied(_)),
+            ) => {
+                ctx.record_eval_error(e);
+                JsonValue::Null
+            }
             Err(_) => JsonValue::Null,
         };
     }
     // 2. Trace IDs resolved strictly through caller's RBAC & tenant RLS!
-    match db.diff_trajectories_merkle_with_role(a, b, false, ctx.active_role.as_deref()) {
+    match db.diff_trajectories_merkle_with_ctx(a, b, false, ctx.active_role.as_deref(), qctx) {
         Ok(diff) => match mode {
             0 => diff
                 .lca_hash
@@ -98598,6 +99138,14 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
             1 => JsonValue::Int(diff.divergence_step_index as i64),
             _ => JsonValue::Float(diff.prefix_share_ratio),
         },
+        Err(
+            e @ (DbError::ResourceExhausted(_)
+            | DbError::Timeout(_)
+            | DbError::PermissionDenied(_)),
+        ) => {
+            ctx.record_eval_error(e);
+            JsonValue::Null
+        }
         Err(_) => JsonValue::Null,
     }
 }

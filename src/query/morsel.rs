@@ -468,13 +468,15 @@ pub fn run_scoped<F>(num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    // Pool workers evaluate custom-table aggregates and dictionary lookups for the caller, so they
-    // inherit whether the caller applies a replicated log entry (and its apply level) and any
-    // active query budget.
+    // Pool workers evaluate custom-table aggregates, query tasks, and dictionary lookups for the
+    // caller, so they inherit whether the caller applies a replicated log entry (see
+    // `ct_int_expr_legacy`), the caller's dedicated replicated-apply compatibility flags, the
+    // dictionary apply context, and any active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
     let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
+    let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
@@ -483,9 +485,14 @@ where
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
                     crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-                        crate::cluster::apply_level::with_dict_worker_apply_context(
-                            dict_apply,
-                            || f(idx),
+                        crate::query::lexer::with_backtick_quoted_ident_legacy(
+                            backtick_legacy,
+                            || {
+                                crate::cluster::apply_level::with_dict_worker_apply_context(
+                                    dict_apply,
+                                    || f(idx),
+                                )
+                            },
                         )
                     })
                 })
@@ -508,6 +515,7 @@ where
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
     let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
+    let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
     let task = |idx: usize| {
@@ -516,9 +524,14 @@ where
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
                     crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-                        crate::cluster::apply_level::with_dict_worker_apply_context(
-                            dict_apply,
-                            || f(idx),
+                        crate::query::lexer::with_backtick_quoted_ident_legacy(
+                            backtick_legacy,
+                            || {
+                                crate::cluster::apply_level::with_dict_worker_apply_context(
+                                    dict_apply,
+                                    || f(idx),
+                                )
+                            },
                         )
                     })
                 })
