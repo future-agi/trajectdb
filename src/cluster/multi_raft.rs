@@ -41891,17 +41891,23 @@ mod routed_replication_tests {
 
         let seed_evolved = |db: &TrajectDb, tbl: &str| -> Result<()> {
             db.query(&format!(
-                "CREATE TABLE {tbl} (id Int64, raw String, amt String) ENGINE = MergeTree ORDER BY id"
+                "CREATE TABLE {tbl} (id Int64, raw String, amt String, arr Array(Float64)) ENGINE = MergeTree ORDER BY id"
             ))?;
             // Two separate flushed segments force `compact_snapshot` onto the evolved row path.
-            db.query(&format!(
-                "INSERT INTO {tbl} VALUES (1, 'NaN', '12345678901234567890.123456')"
-            ))?;
-            db.custom_tables().flush_table(tbl)?;
-            db.query(&format!(
-                "INSERT INTO {tbl} VALUES (2, 'Infinity', '2.5'), (3, '-Infinity', '3.5')"
-            ))?;
-            db.custom_tables().flush_table(tbl)?;
+            // Insert under level-1 apply so `arr` (Array(Float64)) stores legacy String('NaN'/'Infinity').
+            with_raft_apply_entry_for_test(7, 45, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                db.query(&format!(
+                    "INSERT INTO {tbl} VALUES (1, 'NaN', '12345678901234567890.123456', ['NaN', 'Infinity'])"
+                ))
+                .unwrap();
+                db.custom_tables().flush_table(tbl).unwrap();
+                db.query(&format!(
+                    "INSERT INTO {tbl} VALUES (2, 'Infinity', '2.5', ['-Infinity']), (3, '-Infinity', '3.5', ['1.25'])"
+                ))
+                .unwrap();
+                db.custom_tables().flush_table(tbl).unwrap();
+            });
             db.query(&format!("ALTER TABLE {tbl} MODIFY COLUMN raw Float64"))?;
             db.query(&format!("ALTER TABLE {tbl} MODIFY COLUMN amt Decimal(38, 6)"))?;
             Ok(())
@@ -41977,7 +41983,7 @@ mod routed_replication_tests {
             with_raft_apply_entry_for_test(7, 50, || {
                 let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
                 let rows = target_db
-                    .query(&format!("SELECT id, raw, amt FROM {tbl} ORDER BY id"))
+                    .query(&format!("SELECT id, raw, amt, arr FROM {tbl} ORDER BY id"))
                     .unwrap()
                     .rows;
                 assert_eq!(rows.len(), 3, "{stage}");
@@ -41988,6 +41994,19 @@ mod routed_replication_tests {
                     matches!(rows[0][2], JsonValue::Float(_)),
                     "{stage}: level-1 must return legacy Decimal Float, got {:?}",
                     rows[0]
+                );
+                assert_eq!(
+                    rows[0][3],
+                    JsonValue::Array(vec![
+                        JsonValue::String("NaN".into()),
+                        JsonValue::String("Infinity".into()),
+                    ]),
+                    "{stage}: level-1 nested Array(Float64) must keep legacy strings"
+                );
+                assert_eq!(
+                    rows[1][3],
+                    JsonValue::Array(vec![JsonValue::String("-Infinity".into())]),
+                    "{stage}: level-1 nested Array(Float64) row 2"
                 );
                 let filt_gt = target_db
                     .query(&format!("SELECT id FROM {tbl} WHERE raw > 0 ORDER BY id"))
@@ -42005,7 +42024,7 @@ mod routed_replication_tests {
             with_raft_apply_entry_for_test(7, 51, || {
                 let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
                 let rows = target_db
-                    .query(&format!("SELECT id, raw, amt FROM {tbl} ORDER BY id"))
+                    .query(&format!("SELECT id, raw, amt, arr FROM {tbl} ORDER BY id"))
                     .unwrap()
                     .rows;
                 assert_eq!(rows.len(), 3, "{stage}");
@@ -42020,6 +42039,27 @@ mod routed_replication_tests {
                     matches!(rows[0][2], JsonValue::Float(_)),
                     "{stage}: evolved Decimal must stay consistent across all replicas after adoption, got {:?}",
                     rows[0]
+                );
+                match &rows[0][3] {
+                    JsonValue::Array(a) => {
+                        assert_eq!(a.len(), 2, "{stage}: nested Array(Float64) len");
+                        assert!(
+                            matches!(a[0], JsonValue::Float(f) if f.is_nan()),
+                            "{stage}: level-2 nested Array(Float64) must coerce 'NaN' to Float(NaN), got {:?}",
+                            a[0]
+                        );
+                        assert_eq!(
+                            a[1],
+                            JsonValue::Float(f64::INFINITY),
+                            "{stage}: level-2 nested Array(Float64) must coerce 'Infinity' to Float(Inf)"
+                        );
+                    }
+                    other => panic!("{stage}: unexpected arr row 1: {other:?}"),
+                }
+                assert_eq!(
+                    rows[1][3],
+                    JsonValue::Array(vec![JsonValue::Float(f64::NEG_INFINITY)]),
+                    "{stage}: level-2 nested Array(Float64) row 2"
                 );
                 // Predicate filters at level 2 must also coerce non-evolved String('Infinity') /
                 // String('-Infinity') / String('NaN') segments identically to uncompacted evolved

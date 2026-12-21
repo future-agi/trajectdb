@@ -6107,13 +6107,151 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
 }
 
 #[inline]
-fn is_ieee_float_col(ty: &CustomColType) -> bool {
+fn contains_ieee_float_col(ty: &CustomColType) -> bool {
     match ty {
-        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-            is_ieee_float_col(inner)
+        CustomColType::Nullable(inner)
+        | CustomColType::LowCardinality(inner)
+        | CustomColType::Array(inner) => contains_ieee_float_col(inner),
+        CustomColType::Map(kty, vty) => {
+            contains_ieee_float_col(kty) || contains_ieee_float_col(vty)
+        }
+        CustomColType::Tuple(elems) | CustomColType::Variant(elems) => {
+            elems.iter().any(contains_ieee_float_col)
         }
         CustomColType::Float32 | CustomColType::Float64 => true,
         _ => false,
+    }
+}
+
+fn val_has_string_in_ieee_float_leaf(ty: &CustomColType, val: &JsonValue) -> bool {
+    match (ty, val) {
+        (_, JsonValue::Null) => false,
+        (CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner), v) => {
+            val_has_string_in_ieee_float_leaf(inner, v)
+        }
+        (CustomColType::Float32 | CustomColType::Float64, JsonValue::String(_)) => true,
+        (CustomColType::Array(inner), JsonValue::Array(items)) => items
+            .iter()
+            .any(|item| val_has_string_in_ieee_float_leaf(inner, item)),
+        (CustomColType::Array(_), JsonValue::String(_)) => true,
+        (CustomColType::Tuple(elems), JsonValue::Array(items)) => items
+            .iter()
+            .enumerate()
+            .any(|(i, item)| {
+                elems
+                    .get(i)
+                    .is_some_and(|t| val_has_string_in_ieee_float_leaf(t, item))
+            }),
+        (CustomColType::Tuple(_), JsonValue::String(_)) => true,
+        (CustomColType::Map(_, vty), JsonValue::Object(map)) => map
+            .values()
+            .any(|v| val_has_string_in_ieee_float_leaf(vty, v)),
+        (CustomColType::Map(_, _), JsonValue::String(_)) => true,
+        (CustomColType::Variant(types), v) => types
+            .iter()
+            .any(|t| val_has_string_in_ieee_float_leaf(t, v)),
+        _ => false,
+    }
+}
+
+/// Coerce ONLY `JsonValue::String` values at `Float32`/`Float64` leaves (top-level or nested
+/// inside `Array`/`Map`/`Tuple`/`Variant`) under level-2 IEEE special rules, leaving all other
+/// leaves (such as exact `Decimal` strings) untouched.
+fn coerce_ieee_float_strings_only(ty: &CustomColType, val: JsonValue) -> JsonValue {
+    match (ty, val) {
+        (_, JsonValue::Null) => JsonValue::Null,
+        (CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner), v) => {
+            coerce_ieee_float_strings_only(inner, v)
+        }
+        (CustomColType::Float32, v @ JsonValue::String(_)) => match coerce_f64_with_specials(&v) {
+            JsonValue::Float(f) => JsonValue::Float((f as f32) as f64),
+            other => other,
+        },
+        (CustomColType::Float64, v @ JsonValue::String(_)) => coerce_f64_with_specials(&v),
+        (CustomColType::Array(inner), JsonValue::Array(items)) => JsonValue::Array(
+            items
+                .into_iter()
+                .map(|item| coerce_ieee_float_strings_only(inner, item))
+                .collect(),
+        ),
+        (CustomColType::Array(inner), v @ JsonValue::String(_)) => {
+            if let JsonValue::String(ref s) = v {
+                let trimmed = s.trim();
+                if trimmed.starts_with('[')
+                    && trimmed.ends_with(']')
+                    && let Ok(JsonValue::Array(items)) = json::parse(trimmed)
+                {
+                    return JsonValue::Array(
+                        items
+                            .into_iter()
+                            .map(|item| coerce_ieee_float_strings_only(inner, item))
+                            .collect(),
+                    );
+                }
+            }
+            v
+        }
+        (CustomColType::Tuple(elems), JsonValue::Array(items)) => JsonValue::Array(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| match elems.get(i) {
+                    Some(t) => coerce_ieee_float_strings_only(t, item),
+                    None => item,
+                })
+                .collect(),
+        ),
+        (CustomColType::Tuple(elems), v @ JsonValue::String(_)) => {
+            if let JsonValue::String(ref s) = v {
+                let trimmed = s.trim();
+                if trimmed.starts_with('[')
+                    && trimmed.ends_with(']')
+                    && let Ok(JsonValue::Array(items)) = json::parse(trimmed)
+                {
+                    return JsonValue::Array(
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, item)| match elems.get(i) {
+                                Some(t) => coerce_ieee_float_strings_only(t, item),
+                                None => item,
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            v
+        }
+        (CustomColType::Map(_, vty), JsonValue::Object(map)) => JsonValue::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, coerce_ieee_float_strings_only(vty, v)))
+                .collect(),
+        ),
+        (CustomColType::Map(_, vty), v @ JsonValue::String(_)) => {
+            if let JsonValue::String(ref s) = v {
+                let trimmed = s.trim();
+                if trimmed.starts_with('{')
+                    && trimmed.ends_with('}')
+                    && let Ok(JsonValue::Object(map)) = json::parse(trimmed)
+                {
+                    return JsonValue::Object(
+                        map.into_iter()
+                            .map(|(k, v)| (k, coerce_ieee_float_strings_only(vty, v)))
+                            .collect(),
+                    );
+                }
+            }
+            v
+        }
+        (CustomColType::Variant(types), v) => {
+            for t in types {
+                if val_has_string_in_ieee_float_leaf(t, &v) {
+                    return coerce_ieee_float_strings_only(t, v);
+                }
+            }
+            v
+        }
+        (_, other) => other,
     }
 }
 
@@ -6142,12 +6280,13 @@ fn coerce_segment_read_value(
     if needs_coerce {
         col_type.coerce_value_for_segment_evolution(&raw_val)
     } else if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
-        && matches!(raw_val, JsonValue::String(_))
-        && is_ieee_float_col(col_type)
+        && contains_ieee_float_col(col_type)
+        && val_has_string_in_ieee_float_leaf(col_type, &raw_val)
     {
         // Level-2 read-time coercion of legacy String("NaN"/"Infinity"/"-Infinity") baked into
-        // non-evolved Float32/Float64 segments by earlier builds or level-1 rewrites/snapshots.
-        col_type.coerce_value(&raw_val)
+        // non-evolved Float32/Float64 columns (including nested Array/Map/Tuple/Variant leaves)
+        // by earlier builds or level-1 rewrites/snapshots/inserts.
+        coerce_ieee_float_strings_only(col_type, raw_val)
     } else {
         raw_val
     }
@@ -46895,6 +47034,22 @@ impl<'a> CtBlockView<'a> {
         if raw.is_empty() {
             return Err(DbError::Corruption("empty .ctseg column block".into()));
         }
+        // At apply level 2, decline fast columnar views for any Float32/Float64 (or nested
+        // float container) column whose block is stored in a string/JSON encoding (e.g., an
+        // all-string DICT_STR/STRING block baked at level 1 or by earlier builds), so callers
+        // (`load_typed_columns_filtered_impl`, `filter_segment_surviving_rows_plan`, fast scans,
+        // aggregates) fall back to the row path where `coerce_segment_read_value` coerces
+        // `String("NaN"/"Infinity"/"-Infinity")` to IEEE floats.
+        if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && raw_block_may_hold_string_values(raw)
+            && schema
+                .columns
+                .iter()
+                .find(|c| c.col_id == col_id)
+                .is_some_and(|c| contains_ieee_float_col(&c.col_type))
+        {
+            return Ok(None);
+        }
         let tag = raw[0];
         if !matches!(tag, COL_ENC_INT64_BP128 | COL_ENC_DICT_STR_FDBP) {
             return Self::parse(raw, row_count);
@@ -54833,7 +54988,7 @@ fn filter_segment_surviving_rows(
                             }
                         };
                         if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
-                            && is_ieee_float_col(&col_def.col_type)
+                            && contains_ieee_float_col(&col_def.col_type)
                             && raw_block_may_hold_string_values(raw_slice)
                         {
                             let active_indices: Vec<usize> = match surviving.take() {
@@ -55072,7 +55227,7 @@ fn filter_segment_surviving_rows(
                         let effective = if cleared_cutoff.is_some_and(|c| wseq < c) {
                             col_def.materialize_default()
                         } else if let Some(promoted) = extras[k].get(&col_def.name) {
-                            col_def.col_type.coerce_value(promoted)
+                            col_def.col_type.coerce_value_for_segment_evolution(promoted)
                         } else {
                             col_def.materialize_default()
                         };
@@ -58154,7 +58309,7 @@ fn filter_segment_surviving_rows_plan(
                 break;
             };
             if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
-                && is_ieee_float_col(&schema.columns[ci].col_type)
+                && contains_ieee_float_col(&schema.columns[ci].col_type)
                 && raw_block_may_hold_string_values(raw_bytes)
             {
                 all_viewable = false;
@@ -98096,7 +98251,19 @@ fn materialize_memtable_row_owned(
     schema: &CustomTableSchema,
     required_names: Option<&HashSet<String>>,
 ) -> CustomRow {
-    if required_names.is_none() && schema.col_cleared_before_seq.is_empty() {
+    let has_level2_float_str =
+        !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && schema.columns.iter().any(|c| {
+                contains_ieee_float_col(&c.col_type)
+                    && mr
+                        .data
+                        .get(&c.name)
+                        .is_some_and(|v| val_has_string_in_ieee_float_leaf(&c.col_type, v))
+            });
+    if required_names.is_none()
+        && schema.col_cleared_before_seq.is_empty()
+        && !has_level2_float_str
+    {
         return (*mr.data).clone();
     }
     let mut row = CustomRow::new();
@@ -100527,8 +100694,11 @@ fn materialize_memtable_row(
     let has_level2_float_str =
         !crate::cluster::apply_level::legacy_relational_type_coercion_active()
             && schema.columns.iter().any(|c| {
-                is_ieee_float_col(&c.col_type)
-                    && matches!(mr.data.get(&c.name), Some(JsonValue::String(_)))
+                contains_ieee_float_col(&c.col_type)
+                    && mr
+                        .data
+                        .get(&c.name)
+                        .is_some_and(|v| val_has_string_in_ieee_float_leaf(&c.col_type, v))
             });
     if required_names.is_none()
         && schema.col_cleared_before_seq.is_empty()
@@ -117626,6 +117796,284 @@ mod scan_perf_tests {
                 "Side B worker {tid:?} must coerce 'NaN' to Float(NaN) at level 2, got {coerced_nan:?}"
             );
         }
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_typed_path_memtable_owned_and_promoted_decimal_filter_parity() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_lvl2_typed_mem_promo_{}",
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CustomTableStore::open(&dir).unwrap();
+
+        // 1. All-non-finite single Float64 segment (all-string DICT_STR/STRING block) + unflushed
+        //    level-1 memtable row (`materialize_memtable_row_owned` unprojected scan).
+        let f_schema = CustomTableSchema::new(
+            "all_nf_f64",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("raw", CustomColType::Float64),
+                CustomColDef::new(
+                    "arr",
+                    CustomColType::Array(Box::new(CustomColType::Float64)),
+                ),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(f_schema, false).unwrap();
+        let mk_f = |id: i64, raw: &str, arr: &[&str]| -> CustomRow {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::Int(id));
+            m.insert("raw".into(), JsonValue::String(raw.into()));
+            m.insert(
+                "arr".into(),
+                JsonValue::Array(arr.iter().map(|s| JsonValue::String((*s).into())).collect()),
+            );
+            m
+        };
+        // Insert at level 1 -> stores String("NaN") and [String("NaN"), String("Infinity")]!
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 201, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            store
+                .insert_rows(
+                    "all_nf_f64",
+                    vec![
+                        mk_f(1, "NaN", &["NaN", "Infinity"]),
+                        mk_f(2, "Infinity", &["-Infinity"]),
+                    ],
+                )
+                .unwrap();
+        });
+        // Flush rows 1 & 2 into a single all-string Float64 segment, then insert row 3 at level 1
+        // and leave it UNFLUSHED in the memtable.
+        store.flush_table("all_nf_f64").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 202, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            store
+                .insert_rows("all_nf_f64", vec![mk_f(3, "NaN", &["NaN"])])
+                .unwrap();
+        });
+
+        // At level 1: unprojected scan (`materialize_memtable_row_owned` + segment) returns legacy strings.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 203, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            let mut rows = store
+                .read_rows_filtered("all_nf_f64", &[], None, None)
+                .unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].get("raw"), Some(&JsonValue::String("NaN".into())));
+            assert_eq!(rows[2].get("raw"), Some(&JsonValue::String("NaN".into())));
+            assert_eq!(
+                rows[0].get("arr"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String("Infinity".into()),
+                ]))
+            );
+            assert_eq!(
+                rows[2].get("arr"),
+                Some(&JsonValue::Array(vec![JsonValue::String("NaN".into())]))
+            );
+        });
+
+        // At level 2: BOTH flushed all-string Float64 segment AND unflushed memtable row coerce
+        // identically on unprojected `SELECT *` AND `load_typed_columns_filtered` declines the
+        // all-string Float64 block (returning None so callers fall back to the row path).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 204, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let mut rows = store
+                .read_rows_filtered("all_nf_f64", &[], None, None)
+                .unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert_eq!(rows.len(), 3);
+            assert!(
+                matches!(rows[0].get("raw"), Some(JsonValue::Float(f)) if f.is_nan()),
+                "flushed all-string Float64 segment must read Float(NaN): {:?}",
+                rows[0]
+            );
+            assert_eq!(rows[1].get("raw"), Some(&JsonValue::Float(f64::INFINITY)));
+            assert!(
+                matches!(rows[2].get("raw"), Some(JsonValue::Float(f)) if f.is_nan()),
+                "unflushed memtable row must match flushed segment via materialize_memtable_row_owned: {:?}",
+                rows[2]
+            );
+            for (idx, row) in rows.iter().enumerate() {
+                match row.get("arr") {
+                    Some(JsonValue::Array(a)) => match idx {
+                        0 => {
+                            assert!(matches!(a[0], JsonValue::Float(f) if f.is_nan()));
+                            assert_eq!(a[1], JsonValue::Float(f64::INFINITY));
+                        }
+                        1 => assert_eq!(a[0], JsonValue::Float(f64::NEG_INFINITY)),
+                        2 => assert!(matches!(a[0], JsonValue::Float(f) if f.is_nan())),
+                        _ => unreachable!(),
+                    },
+                    other => panic!("unexpected arr at row {idx}: {other:?}"),
+                }
+            }
+        });
+
+        // Flush row 3 so the table has empty memtable (single-segment / multi-segment typed path),
+        // then verify `load_typed_columns_filtered` declines the all-string Float64 block at level 2.
+        store.flush_table("all_nf_f64").unwrap();
+        store.compact_table("all_nf_f64").unwrap();
+        // Also test a freshly-flushed all-string single Float64 segment (1 segment, empty memtable).
+        let single_schema = CustomTableSchema::new(
+            "single_all_str_f64",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("raw", CustomColType::Float64),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(single_schema, false).unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 205, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            let mut r1 = BTreeMap::new();
+            r1.insert("id".into(), JsonValue::Int(1));
+            r1.insert("raw".into(), JsonValue::String("NaN".into()));
+            let mut r2 = BTreeMap::new();
+            r2.insert("id".into(), JsonValue::Int(2));
+            r2.insert("raw".into(), JsonValue::String("Infinity".into()));
+            store.insert_rows("single_all_str_f64", vec![r1, r2]).unwrap();
+        });
+        store.flush_table("single_all_str_f64").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 206, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let typed = store
+                .load_typed_columns_filtered(
+                    "single_all_str_f64",
+                    false,
+                    &[],
+                    &["id".into(), "raw".into()],
+                )
+                .unwrap();
+            assert!(
+                typed.is_none(),
+                "level-2 load_typed_columns_filtered must decline all-string Float64 block so row path coerces to Float(NaN)"
+            );
+            let mut rows = store
+                .read_rows_filtered("single_all_str_f64", &[], None, None)
+                .unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert!(matches!(rows[0].get("raw"), Some(JsonValue::Float(f)) if f.is_nan()));
+            assert_eq!(rows[1].get("raw"), Some(&JsonValue::Float(f64::INFINITY)));
+        });
+
+        // 2. Promoted-extra Decimal column: WHERE filter must evaluate the exact same f64 value
+        //    as the read path (and match after compaction) at level 2!
+        let mut p_schema = CustomTableSchema::new(
+            "promo_dec",
+            vec![CustomColDef::new("id", CustomColType::Int64)],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        p_schema.allow_extra_columns = true;
+        store.create_table(p_schema, false).unwrap();
+        let big_str = "12345678901234567890.123456";
+        let mut pr = BTreeMap::new();
+        pr.insert("id".into(), JsonValue::Int(1));
+        pr.insert("amt".into(), JsonValue::String(big_str.into()));
+        store.insert_rows("promo_dec", vec![pr]).unwrap();
+        store.flush_table("promo_dec").unwrap();
+        // Promote `amt` from `__extra` to declared `Decimal(38, 6)`!
+        store
+            .add_column(
+                "promo_dec",
+                CustomColDef::new(
+                    "amt",
+                    CustomColType::Decimal {
+                        precision: 38,
+                        scale: 6,
+                    },
+                ),
+                AddColumnPosition::Last,
+                false,
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+        let assert_promo_consistent = |stage: &str| {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 207, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                let all = store
+                    .read_rows_filtered("promo_dec", &[], None, None)
+                    .unwrap();
+                assert_eq!(all.len(), 1, "{stage}");
+                assert!(
+                    matches!(all[0].get("amt"), Some(JsonValue::Float(_))),
+                    "{stage}: promoted Decimal read must return legacy Float, got {:?}",
+                    all[0].get("amt")
+                );
+                // EqStr(big_str) must NOT match because promoted filter uses the same f64
+                // evolution coercion as read (never exact String)!
+                let by_str = store
+                    .read_rows_filtered(
+                        "promo_dec",
+                        &[CtColPred::EqStr("amt".into(), big_str.into())],
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert!(
+                    by_str.is_empty(),
+                    "{stage}: promoted Decimal filter must match read value (Float, not String), got {by_str:?}"
+                );
+                let by_num = store
+                    .read_rows_filtered(
+                        "promo_dec",
+                        &[CtColPred::GtNum("amt".into(), 1.0e19)],
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(by_num.len(), 1, "{stage}: numeric filter must match promoted Decimal Float");
+            });
+        };
+        assert_promo_consistent("before compaction (promoted __extra)");
+        // Add a second segment and compact so the promotion is baked into a declared column block.
+        let mut pr2 = BTreeMap::new();
+        pr2.insert("id".into(), JsonValue::Int(2));
+        pr2.insert("amt".into(), JsonValue::Float(1.0));
+        store.insert_rows("promo_dec", vec![pr2]).unwrap();
+        store.flush_table("promo_dec").unwrap();
+        store.compact_table("promo_dec").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 208, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let by_str = store
+                .read_rows_filtered(
+                    "promo_dec",
+                    &[CtColPred::EqStr("amt".into(), big_str.into())],
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                by_str.is_empty(),
+                "after compaction, promoted Decimal filter must still match before-compaction result"
+            );
+            let by_num = store
+                .read_rows_filtered(
+                    "promo_dec",
+                    &[CtColPred::GtNum("amt".into(), 1.0e19)],
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(by_num.len(), 1);
+        });
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
