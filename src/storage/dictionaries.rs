@@ -5090,4 +5090,138 @@ mod dictionary_semantics_tests {
 
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn system_reload_dictionaries_skips_deterministic_owner_and_cross_tenant_denials_in_level2_apply() {
+        let dir = temp_dir("sys_reload_det_owner_l2");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.create_role(role("super_adm", true, true, true)).unwrap();
+        db.create_role(role("adm_t1", false, true, true)).unwrap();
+        db.create_role(role("role_o", false, false, true)).unwrap();
+        db.create_role(role("role_a", false, false, true)).unwrap();
+        db.create_role(role("role_b", false, false, true)).unwrap();
+
+        db.create_policy(policy("p_adm_t1", "spans", "adm_t1", "project_id", "t1"))
+            .unwrap();
+        db.create_policy(policy("p_role_o", "spans", "role_o", "project_id", "t1"))
+            .unwrap();
+        db.create_policy(policy("p_role_a", "spans", "role_a", "project_id", "t1"))
+            .unwrap();
+        db.create_policy(policy("p_role_b", "spans", "role_b", "project_id", "t2"))
+            .unwrap();
+
+        // Scenario A: tenant-scoped can_admin creates a dictionary over a table owned by role_o.
+        // CREATE succeeds (loads as admin) while recording refresh_is_admin=false; reload checks
+        // src_schema.check_owner_access(Some("adm_t1"), false, Some("t1")) -> "object access denied".
+        db.query_as_role(
+            "CREATE TABLE tbl_o (id String, v String, project_id String) ENGINE = MergeTree() ORDER BY id",
+            Some("role_o"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO tbl_o VALUES ('k1', 'v1', 't1')",
+            Some("role_o"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY d_over_o (id String, v String DEFAULT '', project_id String DEFAULT '') \
+             PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'tbl_o')) LAYOUT(HASHED()) LIFETIME(0)",
+            Some("adm_t1"),
+        )
+        .unwrap();
+
+        // Scenario B: role-owned dictionary whose source table is dropped and recreated under
+        // another owner/tenant -> "object access denied" / "cross-tenant dictionary load denied".
+        db.query_as_role(
+            "CREATE TABLE tbl_reowned (id String, v String, project_id String) ENGINE = MergeTree() ORDER BY id",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO tbl_reowned VALUES ('a1', 'av1', 't1')",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY d_reowned (id String, v String DEFAULT '', project_id String DEFAULT '') \
+             PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'tbl_reowned')) LAYOUT(HASHED()) LIFETIME(0)",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role("DROP TABLE tbl_reowned", Some("super_adm"))
+            .unwrap();
+        db.query_as_role(
+            "CREATE TABLE tbl_reowned (id String, v String, project_id String) ENGINE = MergeTree() ORDER BY id",
+            Some("role_b"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO tbl_reowned VALUES ('b1', 'bv1', 't2')",
+            Some("role_b"),
+        )
+        .unwrap();
+
+        // Sibling accessible table dictionary that must still reload cleanly.
+        db.query_as_role(
+            "CREATE TABLE tbl_ok (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            Some("super_adm"),
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO tbl_ok VALUES ('ok1', 'ov1')", Some("super_adm"))
+            .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY z_ok (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'tbl_ok')) LAYOUT(HASHED()) LIFETIME(0)",
+            Some("super_adm"),
+        )
+        .unwrap();
+
+        // Level-2 replicated SYSTEM RELOAD DICTIONARIES must skip deterministic ownership/tenant
+        // denials cleanly (no follower halt) and reload accessible sibling dictionaries.
+        db.query_as_role("INSERT INTO tbl_ok VALUES ('ok2', 'ov2')", Some("super_adm"))
+            .unwrap();
+        let l2_res = with_raft_apply_entry_for_test(0, 29, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("super_adm"))
+        })
+        .unwrap();
+        assert_eq!(
+            l2_res.rows,
+            vec![vec![
+                JsonValue::String("SYSTEM RELOAD DICTIONARIES".into()),
+                JsonValue::Int(1),
+            ]]
+        );
+        assert_eq!(
+            db.query_as_role(
+                "SELECT dictGet('z_ok', 'v', 'ok2'), dictHas('d_reowned', 'b1')",
+                Some("super_adm"),
+            )
+            .unwrap()
+            .rows,
+            vec![vec![JsonValue::String("ov2".into()), JsonValue::Int(0)]]
+        );
+
+        // Direct non-replicated SYSTEM RELOAD DICTIONARIES also skips them and reloads z_ok.
+        db.query_as_role("INSERT INTO tbl_ok VALUES ('ok3', 'ov3')", Some("super_adm"))
+            .unwrap();
+        let direct_res = db
+            .query_as_role("SYSTEM RELOAD DICTIONARIES", Some("super_adm"))
+            .unwrap();
+        assert_eq!(
+            direct_res.rows,
+            vec![vec![
+                JsonValue::String("SYSTEM RELOAD DICTIONARIES".into()),
+                JsonValue::Int(1),
+            ]]
+        );
+        assert_eq!(
+            db.query_as_role("SELECT dictGet('z_ok', 'v', 'ok3')", Some("super_adm"))
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("ov3".into())]]
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }

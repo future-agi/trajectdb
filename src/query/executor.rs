@@ -9754,6 +9754,13 @@ pub(crate) fn execute_statement_inner(
                                             | DbError::PayloadTooLarge(_)
                                             | DbError::Json(_),
                                         ) => continue,
+                                        Err(DbError::PermissionDenied(ref msg))
+                                            if is_deterministic_dict_reload_permission_denied(
+                                                msg,
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
                                         Err(e) if in_replicated => return Err(e),
                                         Err(_) => continue,
                                     }
@@ -44272,6 +44279,18 @@ fn record_dict_lookup_error(ctx: &EvalContext, err: DbError) {
             }
         }
     }
+}
+
+/// Return `true` only for deterministic replicated-catalog ownership or cross-tenant
+/// `PermissionDenied` errors emitted by `populate_loaded_dict_from_table` /
+/// `CustomTableSchema::check_owner_access`. Node-local denials (missing/locked TDE master
+/// `KeyRing`, missing named encryption keys, read-only replicas, etc.) MUST return `false` so
+/// level-2 replicated apply propagates them instead of silently keeping stale dictionary rows.
+fn is_deterministic_dict_reload_permission_denied(msg: &str) -> bool {
+    msg == "object access denied"
+        || msg == "only an admin may modify or drop an unowned object"
+        || msg.starts_with("cross-tenant dictionary load denied ")
+        || msg.contains("belongs to another tenant")
 }
 
 /// Return `true` when a legacy table-backed dictionary with no recorded `refresh_*` / `owner_role`
