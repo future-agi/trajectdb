@@ -6201,6 +6201,7 @@ fn infer_clickhouse_col_type(rows: &[Vec<JsonValue>], col_idx: usize) -> &'stati
             match v {
                 JsonValue::Null => continue,
                 JsonValue::Int(_) => return "Int64",
+                JsonValue::UInt(_) => return "UInt64",
                 JsonValue::Float(_) => return "Float64",
                 JsonValue::Bool(_) => return "Bool",
                 JsonValue::Array(_) => return "Array(String)",
@@ -8612,6 +8613,7 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                     Some(date) => escape_clickhouse_tsv(&date),
                     None => i.to_string(),
                 },
+                JsonValue::UInt(u) => u.to_string(),
                 JsonValue::Float(f) => format!("{f}"),
                 JsonValue::Bool(b) => {
                     if col_types
@@ -8623,8 +8625,12 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                         b.to_string()
                     }
                 }
-                other => {
-                    escape_clickhouse_tsv(&sanitize_public_json(other).to_canonical_string())
+                JsonValue::Array(_) | JsonValue::Object(_) => {
+                    let sanitized = sanitize_public_json(v);
+                    crate::server::ch_http_format::format_clickhouse_composite_text(
+                        sanitized.as_ref(),
+                        col_types.get(idx).map(String::as_str),
+                    )
                 }
             })
             .collect();
@@ -10198,11 +10204,9 @@ fn handle_clickhouse_http(
                     &r.iter()
                         .enumerate()
                         .map(|(idx, v)| {
-                            let cell = format_ch_http_json_cell(
-                                v,
-                                ch_col_types.get(idx).map(String::as_str),
-                            );
-                            crate::security::escape_csv_cell(&cell)
+                            let col_ty = ch_col_types.get(idx).map(String::as_str);
+                            let cell = format_ch_http_json_cell(v, col_ty);
+                            crate::server::ch_http_format::escape_clickhouse_csv_cell(&cell, col_ty)
                         })
                         .collect::<Vec<_>>()
                         .join(","),

@@ -23,6 +23,9 @@ pub enum ScoreSource {
     Heuristic = 2,
     UnitTest = 3,
     Guardrail = 4,
+    Programmatic = 5,
+    Rlvr = 6,
+    Api = 7,
 }
 
 impl ScoreSource {
@@ -33,17 +36,34 @@ impl ScoreSource {
             ScoreSource::Heuristic => "HEURISTIC",
             ScoreSource::UnitTest => "UNIT_TEST",
             ScoreSource::Guardrail => "GUARDRAIL",
+            ScoreSource::Programmatic => "PROGRAMMATIC",
+            ScoreSource::Rlvr => "RLVR",
+            ScoreSource::Api => "API",
         }
     }
 
-    pub fn from_str_loose(s: &str) -> Self {
+    /// Strict parser used on external write ingress (REST, ClickHouse, SQL) so unsupported
+    /// score sources are rejected explicitly rather than silently rewritten to `HEURISTIC`.
+    pub fn from_str_strict(s: &str) -> Result<Self> {
         match s.trim().to_ascii_uppercase().as_str() {
-            "HUMAN" | "ANNOTATOR" => ScoreSource::Human,
-            "LLM_JUDGE" | "LLM" | "JUDGE" => ScoreSource::LlmJudge,
-            "UNIT_TEST" | "TEST" | "CODE" => ScoreSource::UnitTest,
-            "GUARDRAIL" | "POLICY" => ScoreSource::Guardrail,
-            _ => ScoreSource::Heuristic,
+            "HUMAN" | "ANNOTATOR" => Ok(ScoreSource::Human),
+            "LLM_JUDGE" | "LLM" | "JUDGE" => Ok(ScoreSource::LlmJudge),
+            "HEURISTIC" => Ok(ScoreSource::Heuristic),
+            "UNIT_TEST" | "TEST" | "CODE" => Ok(ScoreSource::UnitTest),
+            "GUARDRAIL" | "POLICY" => Ok(ScoreSource::Guardrail),
+            "PROGRAMMATIC" => Ok(ScoreSource::Programmatic),
+            "RLVR" => Ok(ScoreSource::Rlvr),
+            "API" => Ok(ScoreSource::Api),
+            other => Err(DbError::InvalidArgument(format!(
+                "unsupported score source '{other}'; expected one of HUMAN, LLM_JUDGE, HEURISTIC, UNIT_TEST, GUARDRAIL, PROGRAMMATIC, RLVR, API"
+            ))),
         }
+    }
+
+    /// Loose parser for replicated-log apply and storage replay so committed entries decode
+    /// without failing.
+    pub fn from_str_loose(s: &str) -> Self {
+        Self::from_str_strict(s).unwrap_or(ScoreSource::Heuristic)
     }
 
     pub fn from_u8(v: u8) -> Self {
@@ -52,8 +72,21 @@ impl ScoreSource {
             1 => ScoreSource::LlmJudge,
             3 => ScoreSource::UnitTest,
             4 => ScoreSource::Guardrail,
+            5 => ScoreSource::Programmatic,
+            6 => ScoreSource::Rlvr,
+            7 => ScoreSource::Api,
             _ => ScoreSource::Heuristic,
         }
+    }
+
+    /// Returns `true` for extended score source codes (`5..=7`) that require every Multi-Raft
+    /// replica to support them before replication.
+    #[inline]
+    pub fn uses_extended_source_code(self) -> bool {
+        matches!(
+            self,
+            ScoreSource::Programmatic | ScoreSource::Rlvr | ScoreSource::Api
+        )
     }
 }
 
@@ -437,15 +470,28 @@ impl EvalScore {
         let now = now_unix_nanos();
 
         let annotator = non_empty_str(&["annotator_id", "annotator"]);
-        let source = non_empty_str(&["source", "score_source", "eval_source"])
-            .map(ScoreSource::from_str_loose)
-            .unwrap_or_else(|| {
+        let loose_source = {
+            #[cfg(feature = "full")]
+            {
+                crate::engine::in_replicated_apply()
+                    || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+            }
+            #[cfg(not(feature = "full"))]
+            {
+                false
+            }
+        };
+        let source = match non_empty_str(&["source", "score_source", "eval_source"]) {
+            Some(raw) if loose_source => ScoreSource::from_str_loose(raw),
+            Some(raw) => ScoreSource::from_str_strict(raw)?,
+            None => {
                 if annotator.is_some() {
                     ScoreSource::Human
                 } else {
                     ScoreSource::Heuristic
                 }
-            });
+            }
+        };
         let explicit_eval_version = non_empty_str(&[
             "evaluator_version",
             "custom_eval_config_id",

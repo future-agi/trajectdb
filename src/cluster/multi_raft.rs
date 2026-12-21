@@ -1824,6 +1824,9 @@ pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     ROUTED_REPLICATION_BARRIER_OP,
     EXECUTE_DDL_AT_OP,
     APPLY_LOCAL_HTTP_WRITE_AT_OP,
+    INGEST_SCORE_BATCH_EXT_OP,
+    APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP,
+    EXECUTE_DDL_EXT_SCORES_OP,
     ERASURE_HALT_CAPABILITY,
     MEDIA_IMAGE_OWNER_CAPABILITY,
     EDGE_SYNC_OWNER_CAPABILITY,
@@ -1853,6 +1856,158 @@ pub const EXECUTE_DDL_AT_OP: &str = "execute_ddl_at";
 /// `ApplyLocalHttpWrite` counterpart of [`EXECUTE_DDL_AT_OP`], for the same compaction
 /// statements sent as SQL through `POST /api/v1/query` or the ClickHouse `/` endpoint.
 pub const APPLY_LOCAL_HTTP_WRITE_AT_OP: &str = "apply_local_http_write_at";
+
+/// Capability-gated op for `IngestScoreBatch` entries carrying extended score source codes
+/// (`PROGRAMMATIC`, `RLVR`, `API`). Older replicas reject unknown ops rather than silently
+/// decoding them as `HEURISTIC`, and both coordinator routing and shard leaders enforce the
+/// mixed-version gate until every replica advertises support.
+pub const INGEST_SCORE_BATCH_EXT_OP: &str = "ingest_score_batch_ext";
+
+/// Capability-gated op for `ApplyLocalHttpWrite` entries carrying extended score source codes
+/// (`PROGRAMMATIC`, `RLVR`, `API`) via REST, SQL, or ClickHouse HTTP score writes.
+pub const APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP: &str = "apply_local_http_write_scores_ext";
+
+/// Capability-gated op for `ExecuteDdl` entries carrying extended score source codes
+/// (`PROGRAMMATIC`, `RLVR`, `API`) in SQL `INSERT INTO scores` statements.
+pub const EXECUTE_DDL_EXT_SCORES_OP: &str = "execute_ddl_scores_ext";
+
+fn score_obj_uses_extended_source(v: &JsonValue) -> bool {
+    ["source", "score_source", "eval_source"].iter().any(|k| {
+        v.get(k)
+            .and_then(JsonValue::as_str)
+            .and_then(|s| crate::model::eval::ScoreSource::from_str_strict(s).ok())
+            .is_some_and(|src| src.uses_extended_source_code())
+    })
+}
+
+fn score_json_value_uses_extended_source(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Array(arr) => arr.iter().any(score_obj_uses_extended_source),
+        JsonValue::Object(map) => {
+            if score_obj_uses_extended_source(v) {
+                return true;
+            }
+            if let Some(JsonValue::Array(arr)) = map.get("scores") {
+                return arr.iter().any(score_obj_uses_extended_source);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn score_json_uses_extended_source(raw: &str) -> bool {
+    if !contains_extended_score_source_token(raw) {
+        return false;
+    }
+    if let Ok(v) = json::parse(raw) {
+        return score_json_value_uses_extended_source(&v);
+    }
+    // NDJSON / JSONEachRow lines.
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .any(|l| {
+            json::parse(l)
+                .ok()
+                .is_some_and(|v| score_json_value_uses_extended_source(&v))
+        })
+}
+
+fn contains_extended_score_source_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let has_word = |needle: &[u8]| {
+        if bytes.len() < needle.len() {
+            return false;
+        }
+        for i in 0..=bytes.len() - needle.len() {
+            if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                let prev_ok = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let next_ok = i + needle.len() == bytes.len()
+                    || !(bytes[i + needle.len()].is_ascii_alphanumeric()
+                        || bytes[i + needle.len()] == b'_');
+                if prev_ok && next_ok {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    has_word(b"PROGRAMMATIC") || has_word(b"RLVR") || has_word(b"API")
+}
+
+fn sql_targets_scores_table(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    (lower.contains("insert") || lower.contains("scores"))
+        && [
+            "scores",
+            "eval_results",
+            "annotations",
+            "tracer_eval_logger",
+            "tracer_eval_logger_v2",
+            "model_hub_score",
+        ]
+        .iter()
+        .any(|tbl| lower.contains(tbl))
+}
+
+fn sql_writes_extended_score_source(sql: &str) -> bool {
+    sql_targets_scores_table(sql) && contains_extended_score_source_token(sql)
+}
+
+fn local_http_write_uses_extended_score_source(
+    path: &str,
+    query: &str,
+    headers: &BTreeMap<String, String>,
+    body_b64: &str,
+) -> bool {
+    let raw_bytes = if body_b64.is_empty() {
+        Vec::new()
+    } else {
+        match crate::codec::base64::base64_decode_bounded(
+            body_b64,
+            crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+        ) {
+            Ok(b) => b,
+            Err(_) => return false,
+        }
+    };
+    let decoded_bytes = match headers.get("content-encoding") {
+        Some(ce) if !ce.trim().is_empty() => {
+            crate::server::http::decompress_http_request_body(
+                &raw_bytes,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .unwrap_or(raw_bytes)
+        }
+        _ => raw_bytes,
+    };
+    let body_str = std::str::from_utf8(&decoded_bytes).unwrap_or("");
+    let clean_path = path.trim_end_matches('/');
+    if clean_path == "/api/v1/scores" || clean_path == "/api/v1/scores/batch" {
+        return score_json_uses_extended_source(body_str);
+    }
+    if clean_path == "/api/v1/query" || clean_path == "/api/v1/sql" {
+        if let Ok(JsonValue::Object(m)) = json::parse(body_str)
+            && let Some(q) = m.get("query").or_else(|| m.get("sql")).and_then(JsonValue::as_str)
+        {
+            return sql_writes_extended_score_source(q);
+        }
+        return sql_writes_extended_score_source(body_str)
+            || sql_writes_extended_score_source(query);
+    }
+    if clean_path.is_empty() || clean_path == "/clickhouse" {
+        let q_decoded = crate::server::routes::parse_query_param(query, "query")
+            .unwrap_or_else(|| query.to_string());
+        if sql_targets_scores_table(&q_decoded) || sql_targets_scores_table(body_str) {
+            return contains_extended_score_source_token(&q_decoded)
+                || contains_extended_score_source_token(body_str);
+        }
+    }
+    false
+}
 
 /// Replicated-entry feature: span batches whose input messages carry GenAI `parts`.
 ///
@@ -2398,11 +2553,35 @@ impl MultiRaftCmd {
     pub fn op_name(&self) -> &'static str {
         match self {
             Self::IngestSpanBatch { .. } => "ingest_span_batch",
-            Self::IngestScoreBatch { .. } => "ingest_score_batch",
-            Self::ExecuteDdl { .. } => "execute_ddl",
+            Self::IngestScoreBatch { scores_json, .. } => {
+                if score_json_uses_extended_source(scores_json) {
+                    INGEST_SCORE_BATCH_EXT_OP
+                } else {
+                    "ingest_score_batch"
+                }
+            }
+            Self::ExecuteDdl { sql, .. } => {
+                if sql_writes_extended_score_source(sql) {
+                    EXECUTE_DDL_EXT_SCORES_OP
+                } else {
+                    "execute_ddl"
+                }
+            }
             Self::InsertCustomRows { .. } => "insert_custom_rows",
             Self::DeleteByFilter { .. } => "delete_by_filter",
-            Self::ApplyLocalHttpWrite { .. } => "apply_local_http_write",
+            Self::ApplyLocalHttpWrite {
+                path,
+                query,
+                headers,
+                body_b64,
+                ..
+            } => {
+                if local_http_write_uses_extended_score_source(path, query, headers, body_b64) {
+                    APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP
+                } else {
+                    "apply_local_http_write"
+                }
+            }
             Self::EpochFence { .. } => "epoch_fence",
             Self::Noop => "noop",
             Self::ActivateFeature { .. } => "activate_feature",
@@ -2674,7 +2853,7 @@ impl MultiRaftCmd {
                 caller_role,
                 tenant_scope,
             } => {
-                m.insert("op".into(), JsonValue::String("ingest_score_batch".into()));
+                m.insert("op".into(), JsonValue::String(self.op_name().into()));
                 m.insert("fencing_term".into(), JsonValue::Int(*fencing_term as i64));
                 m.insert("scores_json".into(), JsonValue::String(scores_json.clone()));
                 if let Some(r) = caller_role {
@@ -2689,7 +2868,7 @@ impl MultiRaftCmd {
                 sql,
                 caller_role,
             } => {
-                m.insert("op".into(), JsonValue::String("execute_ddl".into()));
+                m.insert("op".into(), JsonValue::String(self.op_name().into()));
                 m.insert("fencing_term".into(), JsonValue::Int(*fencing_term as i64));
                 m.insert("sql".into(), JsonValue::String(sql.clone()));
                 if let Some(r) = caller_role {
@@ -2740,7 +2919,7 @@ impl MultiRaftCmd {
             } => {
                 m.insert(
                     "op".into(),
-                    JsonValue::String("apply_local_http_write".into()),
+                    JsonValue::String(self.op_name().into()),
                 );
                 m.insert("fencing_term".into(), JsonValue::Int(*fencing_term as i64));
                 m.insert("method".into(), JsonValue::String(method.clone()));
@@ -2801,7 +2980,7 @@ impl MultiRaftCmd {
                     spans_json,
                 })
             }
-            "ingest_score_batch" => {
+            "ingest_score_batch" | INGEST_SCORE_BATCH_EXT_OP => {
                 let fencing_term = v.get("fencing_term").and_then(|x| x.as_u64()).unwrap_or(0);
                 let scores_json = v
                     .get("scores_json")
@@ -2827,7 +3006,7 @@ impl MultiRaftCmd {
                 })
             }
             // The stamped op decodes to the same command; only `decode_log_entry` reports it.
-            "execute_ddl" | EXECUTE_DDL_AT_OP => {
+            "execute_ddl" | EXECUTE_DDL_AT_OP | EXECUTE_DDL_EXT_SCORES_OP => {
                 let fencing_term = v.get("fencing_term").and_then(|x| x.as_u64()).unwrap_or(0);
                 let sql = v
                     .get("sql")
@@ -2895,7 +3074,9 @@ impl MultiRaftCmd {
                     user_id,
                 })
             }
-            "apply_local_http_write" | APPLY_LOCAL_HTTP_WRITE_AT_OP => {
+            "apply_local_http_write"
+            | APPLY_LOCAL_HTTP_WRITE_AT_OP
+            | APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP => {
                 let fencing_term = v.get("fencing_term").and_then(|x| x.as_u64()).unwrap_or(0);
                 let method = v
                     .get("method")
@@ -38550,6 +38731,293 @@ mod routed_replication_tests {
 
         node.set_partitioned(false);
         node.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extended_score_sources_mixed_version_gate_and_post_upgrade_replication() {
+        use crate::model::eval::{EvalScore, ScoreSource};
+        use crate::model::ids::TraceId;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = temp_dir("ext_score_sources_gate");
+        let legacy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let legacy_addr = legacy_listener.local_addr().unwrap().to_string();
+        let stop_legacy = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop_legacy.clone();
+        let _ = legacy_listener.set_nonblocking(true);
+        // Legacy replica 3 advertises baseline ops + `apply_local_http_write`, but NOT the
+        // extended score source ops (`ingest_score_batch_ext` / `apply_local_http_write_scores_ext`).
+        let legacy_thread = std::thread::spawn(move || {
+            let legacy_ops = r#"["ingest_span_batch","ingest_score_batch","execute_ddl","insert_custom_rows","delete_by_filter","apply_local_http_write","epoch_fence","noop"]"#;
+            while !stop_bg.load(Ordering::Acquire) {
+                match legacy_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req_str.contains("/status") {
+                            format!(
+                                r#"{{"shard_id":0,"node_id":3,"role":"FOLLOWER","current_term":1,"commit_index":0,"last_applied":0,"snapshot_index":0,"log_len":0,"fencing_term":1,"highest_observed_term":1,"total_spans":0,"apply_error_count":0,"supported_ops":{legacy_ops}}}"#
+                            )
+                        } else if req_str.contains("/request_vote") {
+                            format!(r#"{{"term":1,"vote_granted":true,"supported_ops":{legacy_ops}}}"#)
+                        } else {
+                            format!(r#"{{"term":1,"success":true,"match_index":0,"supported_ops":{legacy_ops}}}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let p1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = p1.local_addr().unwrap().to_string();
+        drop(p1);
+        let p2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = p2.local_addr().unwrap().to_string();
+        drop(p2);
+
+        let mut all_peers = HashMap::new();
+        all_peers.insert(1u64, addr1.clone());
+        all_peers.insert(2u64, addr2.clone());
+        all_peers.insert(3u64, legacy_addr.clone());
+
+        let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db1"))).unwrap());
+        let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db2"))).unwrap());
+        let n1 =
+            MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(1, &addr1, dir.join("n1")))
+                .unwrap();
+        let n2 =
+            MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(2, &addr2, dir.join("n2")))
+                .unwrap();
+
+        let mut peers1 = all_peers.clone();
+        peers1.remove(&1);
+        let g1 = n1.add_shard(0, peers1, db1.clone(), None).unwrap();
+        let mut peers2 = all_peers.clone();
+        peers2.remove(&2);
+        let g2 = n2.add_shard(0, peers2, db2.clone(), None).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if g1.status().unwrap().role == RaftRole::Leader
+                || g2.status().unwrap().role == RaftRole::Leader
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let leader_group = if g1.status().unwrap().role == RaftRole::Leader {
+            g1.clone()
+        } else {
+            g2.clone()
+        };
+        assert_eq!(leader_group.status().unwrap().role, RaftRole::Leader);
+        std::thread::sleep(Duration::from_millis(250));
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![
+                ShardReplicaEndpoint::new(1, 0, &addr1, &addr1),
+                ShardReplicaEndpoint::new(2, 0, &addr2, &addr2),
+                ShardReplicaEndpoint::new(3, 0, &legacy_addr, &legacy_addr),
+            ],
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "");
+
+        let tid = TraceId(0xBEEFu128.to_be_bytes());
+        let make_score = |name: &str, src: ScoreSource| EvalScore {
+            score_id: format!("sc_{name}"),
+            trace_id: tid,
+            span_id: None,
+            name: name.into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: src,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_700_000_000_000_000_000,
+            version_ns: 1_700_000_000_000_000_000,
+        };
+
+        // 1. Legacy score source continues to replicate cleanly during rolling upgrade.
+        let legacy_cmd = MultiRaftCmd::from_scores(0, &[make_score("human", ScoreSource::Human)]);
+        assert_eq!(legacy_cmd.op_name(), "ingest_score_batch");
+        router
+            .propose_cmd_with_failover(0, &legacy_cmd, None, Duration::from_secs(5))
+            .expect("legacy score write must succeed in mixed-version group");
+
+        // 2. Extended score sources via IngestScoreBatch AND ApplyLocalHttpWrite (REST + SQL)
+        //    must be refused with mixed_version_gate until every replica upgrades.
+        for src in [ScoreSource::Programmatic, ScoreSource::Rlvr, ScoreSource::Api] {
+            let ext_batch = MultiRaftCmd::from_scores(0, &[make_score(src.as_str(), src)]);
+            assert_eq!(ext_batch.op_name(), INGEST_SCORE_BATCH_EXT_OP);
+            let err = router
+                .propose_cmd_with_failover(0, &ext_batch, None, Duration::from_secs(5))
+                .expect_err("extended IngestScoreBatch must be refused in mixed-version group");
+            assert!(
+                matches!(err, DbError::Unavailable { reason: MIXED_VERSION_GATE_REASON, .. }),
+                "expected mixed_version_gate for {src:?}, got {err:?}"
+            );
+            assert_eq!(err.http_status(), 503);
+
+            let http_body = format!(
+                "{{\"trace_id\":\"{}\",\"name\":\"http_{}\",\"value_num\":0.9,\"source\":\"{}\"}}",
+                tid.to_hex(),
+                src.as_str(),
+                src.as_str()
+            );
+            let http_err = router
+                .propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/api/v1/scores".into(),
+                    String::new(),
+                    http_body.as_bytes(),
+                    BTreeMap::new(),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .expect_err("extended ApplyLocalHttpWrite must be refused in mixed-version group");
+            assert!(
+                matches!(http_err, DbError::Unavailable { reason: MIXED_VERSION_GATE_REASON, .. }),
+                "expected mixed_version_gate for HTTP {src:?}, got {http_err:?}"
+            );
+            assert_eq!(http_err.http_status(), 503);
+
+            let sql_body = format!(
+                "{{\"query\":\"INSERT INTO scores (trace_id, name, value_num, source) VALUES ('{}', 'sql_{}', 0.8, '{}')\"}}",
+                tid.to_hex(),
+                src.as_str(),
+                src.as_str()
+            );
+            let sql_err = router
+                .propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/api/v1/query".into(),
+                    String::new(),
+                    sql_body.as_bytes(),
+                    BTreeMap::new(),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .expect_err("extended SQL score write must be refused in mixed-version group");
+            assert!(
+                matches!(sql_err, DbError::Unavailable { reason: MIXED_VERSION_GATE_REASON, .. }),
+                "expected mixed_version_gate for SQL {src:?}, got {sql_err:?}"
+            );
+        }
+
+        // Stop legacy mock node 3 and start upgraded real replica 3 at the same address.
+        stop_legacy.store(true, Ordering::SeqCst);
+        let _ = legacy_thread.join();
+
+        let db3 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db3"))).unwrap());
+        let n3 =
+            MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(3, &legacy_addr, dir.join("n3")))
+                .unwrap();
+        let mut peers3 = all_peers.clone();
+        peers3.remove(&3);
+        let g3 = n3.add_shard(0, peers3, db3.clone(), None).unwrap();
+
+        // Wait until router + leader observe upgraded capabilities from replica 3 and commit.
+        let upgrade_deadline = Instant::now() + Duration::from_secs(12);
+        let batch_all = MultiRaftCmd::from_scores(
+            0,
+            &[
+                make_score("prog", ScoreSource::Programmatic),
+                make_score("rlvr", ScoreSource::Rlvr),
+                make_score("api", ScoreSource::Api),
+            ],
+        );
+        let mut committed = false;
+        while Instant::now() < upgrade_deadline {
+            if let Ok(st) = router.transport.send_status(&legacy_addr, 0) {
+                router
+                    .tracker
+                    .update_replica_supported_ops(0, &legacy_addr, status_gate_ops(&st));
+            }
+            if router
+                .propose_cmd_with_failover(0, &batch_all, None, Duration::from_secs(3))
+                .is_ok()
+            {
+                committed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            committed,
+            "extended score write must commit once all 3 replicas are upgraded"
+        );
+
+        // Wait for all 3 replicas to apply and verify every replica stores identical labels.
+        let apply_deadline = Instant::now() + Duration::from_secs(8);
+        for (idx, replica_db) in [&db1, &db2, &db3].into_iter().enumerate() {
+            loop {
+                let res = replica_db
+                    .query(&format!(
+                        "SELECT name, source FROM scores WHERE trace_id = '{}' ORDER BY name",
+                        tid.to_hex()
+                    ))
+                    .unwrap();
+                if res.rows.len() >= 4 || Instant::now() >= apply_deadline {
+                    let map: BTreeMap<String, String> = res
+                        .rows
+                        .iter()
+                        .map(|r| {
+                            (
+                                r[0].as_str().unwrap().to_string(),
+                                r[1].as_str().unwrap().to_string(),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(
+                        map.get("prog").map(String::as_str),
+                        Some("PROGRAMMATIC"),
+                        "replica {idx}: {map:?}"
+                    );
+                    assert_eq!(
+                        map.get("rlvr").map(String::as_str),
+                        Some("RLVR"),
+                        "replica {idx}: {map:?}"
+                    );
+                    assert_eq!(
+                        map.get("api").map(String::as_str),
+                        Some("API"),
+                        "replica {idx}: {map:?}"
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+
+        drop(g1);
+        drop(g2);
+        drop(g3);
+        n1.stop();
+        n2.stop();
+        n3.stop();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3773,7 +3773,7 @@ struct PreparedStmtEntry {
 fn approx_json_value_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 8,
-        JsonValue::Int(_) | JsonValue::Float(_) => 16,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 16,
         JsonValue::String(s) => 24usize.saturating_add(s.len()),
         JsonValue::Array(arr) => arr
             .iter()
@@ -6890,7 +6890,9 @@ fn infer_flight_col_kind(col_name: &str, rows: &[Vec<JsonValue>], col_idx: usize
             Some(JsonValue::Int(_)) => saw_int = true,
             Some(JsonValue::Float(_)) => saw_float = true,
             Some(JsonValue::Bool(_)) => saw_bool = true,
-            Some(JsonValue::String(_)) | Some(JsonValue::Object(_)) => saw_str = true,
+            Some(JsonValue::String(_))
+            | Some(JsonValue::Object(_))
+            | Some(JsonValue::UInt(_)) => saw_str = true,
             Some(JsonValue::Array(elems)) => {
                 saw_arr = true;
                 for e in elems {

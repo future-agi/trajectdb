@@ -33,7 +33,7 @@ use crate::query::expr_vm::{compile_expr, VmColumnBatch, VmType, VM_BATCH_SIZE};
 use crate::query::morsel::{ParallelMorselHashJoin, UNMATCHED_ROW_SENTINEL};
 use crate::query::namespace::implicit_alias;
 use crate::query::planner::{build_select_plan, row_group_may_match, segment_may_match, PushdownHints};
-use crate::security::{read_copy_file, write_copy_file, RlsPolicy, RoleDef};
+use crate::security::{read_copy_file_cancellable, write_copy_file, RlsPolicy, RoleDef};
 use crate::storage::columnar_seg::ColumnarSegment;
 use crate::storage::custom_tables::{
     AddColumnPosition, ColumnEncryption, CtAggExpr, CtColCmpOp, CtColPred, CtIntSet, CtStrSet,
@@ -302,6 +302,9 @@ impl RebalanceExcludeFilter {
 pub struct QueryExecutionContext {
     pub deadline: Option<Instant>,
     pub cancel: Arc<AtomicBool>,
+    /// Optional server shutdown flag; when set, `check()` aborts with a non-ambiguous
+    /// `server_shutdown` error so in-flight statements stop cleanly before the final flush.
+    pub shutdown: Option<Arc<AtomicBool>>,
     pub max_memory_bytes: usize,
     pub used_bytes: Arc<AtomicUsize>,
     /// Optional base directory for RAII spill-to-disk external `GROUP BY` / `ORDER BY` runs.
@@ -456,6 +459,7 @@ impl QueryExecutionContext {
         Self {
             deadline,
             cancel: cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+            shutdown: None,
             max_memory_bytes,
             used_bytes: Arc::new(AtomicUsize::new(0)),
             spill_dir: None,
@@ -576,6 +580,16 @@ impl QueryExecutionContext {
     /// Check cancellation and deadline mid-query (called between every segment and every row group!).
     #[inline]
     pub fn check(&self) -> Result<()> {
+        if let Some(ref sd) = self.shutdown
+            && sd.load(AtomicOrdering::Acquire)
+        {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
         if self.cancel.load(AtomicOrdering::Relaxed) {
             return Err(DbError::QueryExec(
                 "query cancelled by client request".into(),
@@ -1027,6 +1041,7 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
 fn infer_json_value_ch_type(v: &JsonValue) -> String {
     match v {
         JsonValue::Int(_) => "Int64".into(),
+        JsonValue::UInt(_) => "UInt64".into(),
         JsonValue::Float(_) => "Float64".into(),
         JsonValue::Bool(_) => "Bool".into(),
         JsonValue::Object(_) => "Map(String, String)".into(),
@@ -1037,6 +1052,7 @@ fn infer_json_value_ch_type(v: &JsonValue) -> String {
                 .map(|x| match x {
                     JsonValue::Float(_) => "Float64",
                     JsonValue::Int(_) => "Int64",
+                    JsonValue::UInt(_) => "UInt64",
                     JsonValue::Bool(_) => "Bool",
                     _ => "String",
                 })
@@ -1312,6 +1328,7 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
         Expr::Column(c) => column_type(c),
         Expr::Literal(lit) => match lit {
             Literal::Int(_) => Some("Int64".into()),
+            Literal::UInt(_) => Some("UInt64".into()),
             Literal::Float(_) => Some("Float64".into()),
             Literal::Bool(_) => Some("Bool".into()),
             Literal::Str(_) => Some("String".into()),
@@ -1938,6 +1955,7 @@ pub(crate) fn format_cell(v: &JsonValue) -> String {
         JsonValue::Null => "NULL".into(),
         JsonValue::Bool(b) => b.to_string(),
         JsonValue::Int(i) => i.to_string(),
+        JsonValue::UInt(u) => u.to_string(),
         JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
         JsonValue::String(s) => s.clone(),
         other => other.to_canonical_string(),
@@ -7029,9 +7047,22 @@ pub(crate) fn execute_statement_inner(
             path,
             format,
         } => {
+            let check = || -> Result<()> {
+                if db.is_shutting_down() {
+                    return Err(DbError::unavailable(
+                        "server_shutdown",
+                        1_000,
+                        false,
+                        "statement cancelled: server is shutting down",
+                    ));
+                }
+                qctx.check()
+            };
+            check()?;
             let allowed_dir = db.copy_allowed_dir()?;
-            let imported_rows = read_copy_file(&path, &allowed_dir, &format)?;
-            let count = db.insert_into_table_in(session_id, &table, imported_rows)?;
+            let imported_rows = read_copy_file_cancellable(&path, &allowed_dir, &format, check)?;
+            let count =
+                db.insert_into_table_in_cancellable(session_id, &table, imported_rows, check)?;
             Ok(QueryResult {
                 columns: vec!["table".into(), "format".into(), "rows_imported".into()],
                 rows: vec![vec![
@@ -8110,8 +8141,29 @@ pub(crate) fn execute_statement_inner(
                                 (c.name, ch_ty)
                             })
                             .collect()
+                    } else if let Ok(Some(dict_def)) = db.dictionaries().get_dictionary(&low) {
+                        let pk_ty = match dict_def.layout {
+                            crate::storage::dictionaries::DictionaryLayout::Flat => "UInt64",
+                            _ => "String",
+                        };
+                        let mut cols: Vec<(String, String)> = dict_def
+                            .primary_keys
+                            .iter()
+                            .map(|pk| (pk.clone(), pk_ty.to_string()))
+                            .collect();
+                        for attr in &dict_def.attributes {
+                            if !cols.iter().any(|(n, _)| n == &attr.name) {
+                                cols.push((
+                                    attr.name.clone(),
+                                    attr.attr_type.as_ch_str(),
+                                ));
+                            }
+                        }
+                        cols
                     } else {
-                        vec![("column".into(), "String".into())]
+                        return Err(DbError::NotFound(format!(
+                            "Table {table} does not exist"
+                        )));
                     }
                 }
             }
@@ -9171,6 +9223,15 @@ pub(crate) fn execute_statement_inner(
             Err(DbError::NotFound(format!("table '{table}' not found")))
         }
         Statement::OptimizeTable { table, final_modifier, cleanup, .. } => {
+            qctx.check()?;
+            if db.is_shutting_down() {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
             if let Some(actual) = resolve_custom_table_name(db, &table) {
                 let opts = optimize_custom_table_options(db, &actual, final_modifier, cleanup)?;
                 let rep = db.custom_tables().compact_table_with(&actual, opts)?;
@@ -13082,6 +13143,7 @@ pub(crate) fn expr_to_sql(expr: &Expr) -> String {
         Expr::Literal(Literal::Null) => "NULL".into(),
         Expr::Literal(Literal::Bool(b)) => if *b { "true" } else { "false" }.into(),
         Expr::Literal(Literal::Int(i)) => i.to_string(),
+        Expr::Literal(Literal::UInt(u)) => u.to_string(),
         Expr::Literal(Literal::Float(f)) => format!("{f}"),
         Expr::Literal(Literal::Str(s)) => format!("'{}'", s.replace('\'', "''")),
         Expr::Column(c) => c.clone(),
@@ -13738,6 +13800,9 @@ fn push_ct_cmp_pred(
         ) => match val {
             JsonValue::Int(i) => {
                 if i.unsigned_abs() > (1u64 << 53) {
+                    if matches!(col_ty, Some(CustomColType::UInt64)) {
+                        return false;
+                    }
                     push_str(col, op, i.to_string(), out);
                 } else {
                     push_num(col, op, *i as f64, out);
@@ -13799,6 +13864,9 @@ fn push_ct_cmp_pred(
             }
             JsonValue::Int(i) => {
                 if i.unsigned_abs() > (1u64 << 53) {
+                    if matches!(col_ty, Some(CustomColType::UInt64)) {
+                        return false;
+                    }
                     push_str(col, op, i.to_string(), out);
                 } else {
                     push_num(col, op, *i as f64, out);
@@ -22054,6 +22122,7 @@ fn json_to_literal_opt(v: &JsonValue) -> Option<Literal> {
         JsonValue::Null => Some(Literal::Null),
         JsonValue::Bool(b) => Some(Literal::Bool(*b)),
         JsonValue::Int(i) => Some(Literal::Int(*i)),
+        JsonValue::UInt(u) => Some(Literal::UInt(*u)),
         JsonValue::Float(f) if f.is_finite() => Some(Literal::Float(*f)),
         JsonValue::String(s) => Some(Literal::Str(s.clone())),
         _ => None,
@@ -22065,6 +22134,7 @@ fn group_key_to_literal_opt(k: &TypedGroupKey) -> Option<Literal> {
         TypedGroupKey::Null => Some(Literal::Null),
         TypedGroupKey::Bool(b) => Some(Literal::Bool(*b)),
         TypedGroupKey::Int(i) => Some(Literal::Int(*i)),
+        TypedGroupKey::UInt(u) => Some(Literal::UInt(*u)),
         TypedGroupKey::FloatBits(bits) => {
             let f = f64::from_bits(*bits);
             f.is_finite().then_some(Literal::Float(f))
@@ -33688,6 +33758,7 @@ fn execute_select_leaf_inner(
                                     if let Some(ridx) = resolve_r_col(c) {
                                         let jv_opt = match l {
                                             Literal::Int(i) => Some(JsonValue::Int(*i)),
+                                            Literal::UInt(u) => Some(JsonValue::from_u64(*u)),
                                             Literal::Float(f) => Some(JsonValue::Float(*f)),
                                             Literal::Str(s) => Some(JsonValue::String(s.clone())),
                                             Literal::Bool(b) => Some(JsonValue::Bool(*b)),
@@ -35125,6 +35196,7 @@ fn execute_select_leaf_inner(
                     .position(|vc| vc.eq_ignore_ascii_case(bare))?;
                 let jv = match l {
                     Literal::Int(i) => JsonValue::Int(*i),
+                    Literal::UInt(u) => JsonValue::from_u64(*u),
                     Literal::Float(f) => JsonValue::Float(*f),
                     Literal::Str(s) => JsonValue::String(s.clone()),
                     Literal::Bool(b) => JsonValue::Bool(*b),
@@ -37809,6 +37881,7 @@ fn compare_number_text(
     {
         return match number {
             JsonValue::Int(i) => Some((*i as i128).cmp(&(ns as i128))),
+            JsonValue::UInt(u) => Some((*u as i128).cmp(&(ns as i128))),
             // Comparing through `ns as f64` rounds adjacent nanoseconds at
             // modern epoch values. Convert the parsed timestamp to an exact
             // Int64 and use the shared Int/Float ordering instead.
@@ -37870,10 +37943,18 @@ pub(crate) fn compare_predicate_values(
     equality: Option<(&Expr, &Expr, &ComparisonSources)>,
 ) -> Option<Ordering> {
     let (number, text, reverse) = match (lv, rv) {
-        (JsonValue::Int(_) | JsonValue::Float(_), JsonValue::String(s)) => (lv, s, false),
-        (JsonValue::String(s), JsonValue::Int(_) | JsonValue::Float(_)) => (rv, s, true),
-        // Compare the represented numbers without rounding an Int64 to f64.
-        (JsonValue::Int(_), JsonValue::Float(_)) | (JsonValue::Float(_), JsonValue::Int(_)) => {
+        (JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_), JsonValue::String(s)) => {
+            (lv, s, false)
+        }
+        (JsonValue::String(s), JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)) => {
+            (rv, s, true)
+        }
+        // Compare the represented numbers without rounding an Int64/UInt64 to f64.
+        (JsonValue::Int(_) | JsonValue::UInt(_), JsonValue::Float(_))
+        | (JsonValue::Float(_), JsonValue::Int(_) | JsonValue::UInt(_))
+        | (JsonValue::Int(_), JsonValue::UInt(_))
+        | (JsonValue::UInt(_), JsonValue::Int(_))
+        | (JsonValue::UInt(_), JsonValue::UInt(_)) => {
             return Some(crate::query::spill::cmp_json_total(lv, rv));
         }
         _ => return Some(compare_json_with_ts(lv, rv, is_ts_col)),
@@ -38197,7 +38278,8 @@ fn computed_subscript_default<'a>(values: impl Iterator<Item = &'a JsonValue>) -
             (JsonValue::Null, _) => return JsonValue::Null,
             (JsonValue::String(_), _) | (_, JsonValue::String(_)) => JsonValue::String(String::new()),
             (JsonValue::Float(_), _) | (_, JsonValue::Float(_)) => JsonValue::Float(0.0),
-            (JsonValue::Int(_), _) | (_, JsonValue::Int(_)) => JsonValue::Int(0),
+            (JsonValue::Int(_) | JsonValue::UInt(_), _)
+            | (_, JsonValue::Int(_) | JsonValue::UInt(_)) => JsonValue::Int(0),
             (JsonValue::Bool(_), _) => JsonValue::Bool(false),
             (JsonValue::Array(_), _) => JsonValue::Array(Vec::new()),
             (JsonValue::Object(_), _) => JsonValue::Object(BTreeMap::new()),
@@ -38266,6 +38348,7 @@ fn eval_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             Literal::Null => JsonValue::Null,
             Literal::Bool(b) => JsonValue::Bool(*b),
             Literal::Int(i) => JsonValue::Int(*i),
+            Literal::UInt(u) => JsonValue::from_u64(*u),
             Literal::Float(f) => JsonValue::Float(*f),
             Literal::Str(s) => JsonValue::String(s.clone()),
         },
@@ -38311,6 +38394,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             Literal::Null => JsonValue::Null,
             Literal::Bool(b) => JsonValue::Bool(*b),
             Literal::Int(i) => JsonValue::Int(*i),
+            Literal::UInt(u) => JsonValue::from_u64(*u),
             Literal::Float(f) => JsonValue::Float(*f),
             Literal::Str(s) => JsonValue::String(s.clone()),
         },
@@ -38570,6 +38654,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         }
         Expr::UnaryNeg(inner) => match eval_expr(inner, row, ctx) {
             JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
+            JsonValue::UInt(u) if u == (i64::MAX as u64) + 1 => JsonValue::Int(i64::MIN),
+            JsonValue::UInt(u) => JsonValue::Float(-(u as f64)),
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
@@ -39101,6 +39187,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let ty = match v {
                     JsonValue::Null => "Nullable(Nothing)",
                     JsonValue::Bool(_) => "Bool",
+                    JsonValue::UInt(_) => "UInt64",
                     JsonValue::Int(i) => {
                         if (0..=255).contains(&i) {
                             "UInt8"
@@ -43878,9 +43965,42 @@ pub fn sql_function_kind(name: &str, window: bool) -> Option<&'static str> {
     }
 }
 
+/// Normalize a SQL `CAST` target type (strip optional `pg_catalog.` prefix and map
+/// PostgreSQL catalog/object-identifier type names onto their underlying column types).
+pub(crate) fn normalize_cast_target_type(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.len() > "pg_catalog.".len()
+        && trimmed[.."pg_catalog.".len()].eq_ignore_ascii_case("pg_catalog.")
+    {
+        trimmed["pg_catalog.".len()..].trim()
+    } else {
+        trimmed
+    };
+    if stripped.eq_ignore_ascii_case("oid") {
+        "UInt32"
+    } else if stripped.eq_ignore_ascii_case("name")
+        || stripped.eq_ignore_ascii_case("regclass")
+        || stripped.eq_ignore_ascii_case("regnamespace")
+        || stripped.eq_ignore_ascii_case("regtype")
+        || stripped.eq_ignore_ascii_case("regproc")
+        || stripped.eq_ignore_ascii_case("regprocedure")
+        || stripped.eq_ignore_ascii_case("regoper")
+        || stripped.eq_ignore_ascii_case("regoperator")
+        || stripped.eq_ignore_ascii_case("regconfig")
+        || stripped.eq_ignore_ascii_case("regdictionary")
+        || stripped.eq_ignore_ascii_case("regrole")
+        || stripped.eq_ignore_ascii_case("regcollation")
+    {
+        "String"
+    } else {
+        stripped
+    }
+}
+
 /// Shared SQL `CAST(expr AS T)` / `expr::T` evaluator backed by `CustomColType::parse_ch_type`.
 pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonValue> {
-    let parsed = CustomColType::parse_ch_type(target_type).map_err(|_| {
+    let norm = normalize_cast_target_type(target_type);
+    let parsed = CustomColType::parse_ch_type(norm).map_err(|_| {
         DbError::QueryExec(format!("unsupported CAST target type '{target_type}'"))
     })?;
     if matches!(v, JsonValue::Null) {
@@ -44212,7 +44332,8 @@ fn validate_expr_functions_depth(
             expr: inner,
             target_type,
         } => {
-            CustomColType::parse_ch_type(target_type).map_err(|_| {
+            let norm = normalize_cast_target_type(target_type);
+            CustomColType::parse_ch_type(norm).map_err(|_| {
                 DbError::QueryExec(format!("unsupported CAST target type '{target_type}'"))
             })?;
             validate_expr_functions_depth(inner, allow_mv_state, next)
@@ -45279,6 +45400,14 @@ impl ExactSumAcc {
                     self.int_sum += *i as i128;
                 }
             }
+            JsonValue::UInt(u) => {
+                self.any = true;
+                if self.has_float {
+                    self.float_sum += *u as f64;
+                } else {
+                    self.int_sum += *u as i128;
+                }
+            }
             JsonValue::Float(f) => {
                 self.any = true;
                 if !self.has_float {
@@ -45597,6 +45726,7 @@ fn merged_type_name(arg: Option<&Expr>, value: &JsonValue) -> String {
         JsonValue::Null => "Nullable(Nothing)",
         JsonValue::Bool(_) => "Bool",
         JsonValue::Int(i) => clickhouse_int_type_name(*i),
+        JsonValue::UInt(_) => "UInt64",
         JsonValue::Float(_) => "Float64",
         JsonValue::String(_) => "String",
         JsonValue::Array(_) => "Array(Dynamic)",
@@ -45688,9 +45818,30 @@ fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
         (_, JsonValue::Null) => Ordering::Greater,
         (JsonValue::Bool(x), JsonValue::Bool(y)) => x.cmp(y),
         (JsonValue::Int(x), JsonValue::Int(y)) => x.cmp(y),
+        (JsonValue::UInt(x), JsonValue::UInt(y)) => x.cmp(y),
+        (JsonValue::Int(x), JsonValue::UInt(y)) => {
+            if *x < 0 {
+                Ordering::Less
+            } else {
+                (*x as u64).cmp(y)
+            }
+        }
+        (JsonValue::UInt(x), JsonValue::Int(y)) => {
+            if *y < 0 {
+                Ordering::Greater
+            } else {
+                x.cmp(&(*y as u64))
+            }
+        }
         (JsonValue::Float(x), JsonValue::Float(y)) => norm_f64(*x).total_cmp(&norm_f64(*y)),
         (JsonValue::Int(x), JsonValue::Float(y)) => norm_f64(*x as f64).total_cmp(&norm_f64(*y)),
         (JsonValue::Float(x), JsonValue::Int(y)) => norm_f64(*x).total_cmp(&norm_f64(*y as f64)),
+        (JsonValue::UInt(x), JsonValue::Float(y)) => {
+            crate::query::spill::cmp_u64_f64_exact(*x, *y)
+        }
+        (JsonValue::Float(x), JsonValue::UInt(y)) => {
+            crate::query::spill::cmp_u64_f64_exact(*y, *x).reverse()
+        }
         (JsonValue::String(x), JsonValue::String(y)) => x.cmp(y),
         (JsonValue::Array(xs), JsonValue::Array(ys)) => {
             for (x, y) in xs.iter().zip(ys.iter()) {
@@ -45898,6 +46049,7 @@ fn json_contains_substring_ci(v: &JsonValue, needle_low: &str) -> bool {
         JsonValue::Null => false,
         JsonValue::String(s) => s.to_lowercase().contains(needle_low),
         JsonValue::Int(i) => i.to_string().contains(needle_low),
+        JsonValue::UInt(u) => u.to_string().contains(needle_low),
         JsonValue::Float(f) => format!("{f}").contains(needle_low),
         JsonValue::Bool(b) => (if *b { "true" } else { "false" }).contains(needle_low),
         JsonValue::Array(arr) => arr.iter().any(|x| json_contains_substring_ci(x, needle_low)),
@@ -47040,6 +47192,7 @@ fn default_expr_name(expr: &Expr) -> String {
             Literal::Null => "NULL".into(),
             Literal::Bool(b) => b.to_string(),
             Literal::Int(i) => i.to_string(),
+            Literal::UInt(u) => u.to_string(),
             Literal::Float(f) => f.to_string(),
             Literal::Str(s) => format!("'{s}'"),
         },
@@ -47413,6 +47566,7 @@ enum TypedGroupKey {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     FloatBits(u64),
     Str(String),
 }
@@ -47422,6 +47576,7 @@ fn to_group_key(v: &JsonValue) -> TypedGroupKey {
         JsonValue::Null => TypedGroupKey::Null,
         JsonValue::Bool(b) => TypedGroupKey::Bool(*b),
         JsonValue::Int(i) => TypedGroupKey::Int(*i),
+        JsonValue::UInt(u) => TypedGroupKey::UInt(*u),
         JsonValue::Float(f) => {
             if f.is_nan() {
                 TypedGroupKey::FloatBits(f64::NAN.to_bits())
@@ -47978,6 +48133,7 @@ fn typed_group_key_to_spill(k: &TypedGroupKey) -> crate::query::spill::SpillGrou
         TypedGroupKey::Null => SpillGroupKey::Null,
         TypedGroupKey::Bool(b) => SpillGroupKey::Bool(*b),
         TypedGroupKey::Int(i) => SpillGroupKey::Int(*i),
+        TypedGroupKey::UInt(u) => SpillGroupKey::Str(u.to_string()),
         TypedGroupKey::FloatBits(bits) => SpillGroupKey::FloatBits(*bits),
         TypedGroupKey::Str(s) => SpillGroupKey::Str(s.clone()),
     }
@@ -48776,6 +48932,7 @@ fn json_to_literal_expr(v: JsonValue) -> Expr {
         JsonValue::Null => Expr::Literal(Literal::Null),
         JsonValue::Bool(b) => Expr::Literal(Literal::Bool(b)),
         JsonValue::Int(i) => Expr::Literal(Literal::Int(i)),
+        JsonValue::UInt(u) => Expr::Literal(Literal::UInt(u)),
         JsonValue::Float(f) => Expr::Literal(Literal::Float(f)),
         JsonValue::String(s) => Expr::Literal(Literal::Str(s)),
         JsonValue::Array(arr) => Expr::Function {
@@ -53173,6 +53330,11 @@ fn extract_eval_score_filter(
                                     "HEURISTIC" => Some(crate::model::eval::ScoreSource::Heuristic),
                                     "UNIT_TEST" => Some(crate::model::eval::ScoreSource::UnitTest),
                                     "GUARDRAIL" => Some(crate::model::eval::ScoreSource::Guardrail),
+                                    "PROGRAMMATIC" => {
+                                        Some(crate::model::eval::ScoreSource::Programmatic)
+                                    }
+                                    "RLVR" => Some(crate::model::eval::ScoreSource::Rlvr),
+                                    "API" => Some(crate::model::eval::ScoreSource::Api),
                                     _ => None,
                                 };
                                 match parsed {
@@ -56414,8 +56576,9 @@ impl VjLit {
         Some(match lit {
             Literal::Null => VjLit::Null,
             Literal::Bool(b) => VjLit::Bool(*b),
-            Literal::Int(_) | Literal::Float(_) if kind == 4 => return None,
+            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) if kind == 4 => return None,
             Literal::Int(i) => VjLit::Int(*i),
+            Literal::UInt(_) => return None,
             Literal::Float(f) => VjLit::Float(*f),
             Literal::Str(s) if matches!(kind, 1 | 2) => {
                 if is_timestamp_col_name(name) {
@@ -66788,6 +66951,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     Literal::Null => JsonValue::Null,
                     Literal::Bool(b) => JsonValue::Bool(*b),
                     Literal::Int(i) => JsonValue::Int(*i),
+                    Literal::UInt(u) => JsonValue::from_u64(*u),
                     Literal::Float(f) => JsonValue::Float(*f),
                     Literal::Str(s) => JsonValue::String(s.clone()),
                 };
@@ -72001,6 +72165,7 @@ fn fold_pure_vec_value(expr: Expr) -> Expr {
     let empty_ctx = EvalContext::default();
     match eval_expr(&expr, &empty_row, &empty_ctx) {
         JsonValue::Int(i) => Expr::Literal(Literal::Int(i)),
+        JsonValue::UInt(u) => Expr::Literal(Literal::UInt(u)),
         JsonValue::Float(f) if f.is_finite() => Expr::Literal(Literal::Float(f)),
         JsonValue::Bool(b) => Expr::Literal(Literal::Bool(b)),
         JsonValue::String(s) => Expr::Literal(Literal::Str(s)),
@@ -84833,6 +84998,7 @@ fn try_vectorized_span_aggregation(
             TypedGroupKey::Null => JsonValue::Null,
             TypedGroupKey::Bool(b) => JsonValue::Bool(*b),
             TypedGroupKey::Int(i) => JsonValue::Int(*i),
+            TypedGroupKey::UInt(u) => JsonValue::from_u64(*u),
             TypedGroupKey::FloatBits(b) => JsonValue::Float(f64::from_bits(*b)),
             TypedGroupKey::Str(s) => JsonValue::String(s.clone()),
         }
@@ -93107,6 +93273,10 @@ fn hash_group_key_tuple(keys: &[TypedGroupKey]) -> u64 {
                 2u8.hash(&mut h);
                 i.hash(&mut h);
             }
+            TypedGroupKey::UInt(u) => {
+                5u8.hash(&mut h);
+                u.hash(&mut h);
+            }
             TypedGroupKey::FloatBits(bits) => {
                 3u8.hash(&mut h);
                 bits.hash(&mut h);
@@ -98031,6 +98201,7 @@ fn ast_literal_to_json(lit: &Literal) -> JsonValue {
         Literal::Null => JsonValue::Null,
         Literal::Bool(b) => JsonValue::Bool(*b),
         Literal::Int(i) => JsonValue::Int(*i),
+        Literal::UInt(u) => JsonValue::from_u64(*u),
         Literal::Float(f) => JsonValue::Float(*f),
         Literal::Str(s) => JsonValue::String(s.clone()),
     }
@@ -98041,6 +98212,7 @@ fn json_value_to_ast_literal(val: &JsonValue) -> Option<Literal> {
         JsonValue::Null => None,
         JsonValue::Bool(b) => Some(Literal::Bool(*b)),
         JsonValue::Int(i) => Some(Literal::Int(*i)),
+        JsonValue::UInt(u) => Some(Literal::UInt(*u)),
         JsonValue::Float(f) if f.is_finite() => Some(Literal::Float(*f)),
         JsonValue::String(s) => Some(Literal::Str(s.clone())),
         _ => None,

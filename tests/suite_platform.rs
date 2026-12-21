@@ -360,5 +360,7 @@ mod tra77_report;
 mod tra99_named_catalog;
 #[path = "voice_and_multimodal_streams.rs"]
 mod voice_and_multimodal_streams;
+#[path = "e2e_wire_exports_shutdown_tidx_webui_otlp.rs"]
+mod e2e_wire_exports_shutdown_tidx_webui_otlp;
 #[path = "wide_attrs_and_multilevel.rs"]
 mod wide_attrs_and_multilevel;

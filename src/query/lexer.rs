@@ -9,6 +9,7 @@ pub enum Token {
     Ident(String),
     StringLit(String),
     IntLit(i64),
+    UintLit(u64),
     FloatLit(f64),
     // Symbols & operators
     Comma,
@@ -287,6 +288,7 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                     Some(
                         Token::Ident(_)
                             | Token::IntLit(_)
+                            | Token::UintLit(_)
                             | Token::FloatLit(_)
                             | Token::StringLit(_)
                             | Token::RParen
@@ -585,10 +587,13 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                         .map_err(|_| DbError::QueryParse(format!("invalid float '{num}'")))?;
                     tokens.push(Token::FloatLit(f));
                 } else {
-                    let iv = num
-                        .parse::<i64>()
-                        .map_err(|_| DbError::QueryParse(format!("invalid integer '{num}'")))?;
-                    tokens.push(Token::IntLit(iv));
+                    if let Ok(iv) = num.parse::<i64>() {
+                        tokens.push(Token::IntLit(iv));
+                    } else if let Ok(uv) = num.parse::<u64>() {
+                        tokens.push(Token::UintLit(uv));
+                    } else {
+                        return Err(DbError::QueryParse(format!("invalid integer '{num}'")));
+                    }
                 }
             }
             c if c.is_ascii_alphabetic()

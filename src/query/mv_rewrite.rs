@@ -290,6 +290,7 @@ fn literal_to_json(lit: &Literal) -> JsonValue {
         Literal::Null => JsonValue::Null,
         Literal::Bool(b) => JsonValue::Bool(*b),
         Literal::Int(i) => JsonValue::Int(*i),
+        Literal::UInt(u) => JsonValue::from_u64(*u),
         Literal::Float(f) => JsonValue::Float(*f),
         Literal::Str(s) => JsonValue::String(s.clone()),
     }

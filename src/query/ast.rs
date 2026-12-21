@@ -967,16 +967,20 @@ pub enum Literal {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     Float(f64),
     Str(String),
 }
 
 impl Literal {
-    /// Keep integers exact (including values beyond f64's 53-bit mantissa).
+    /// Keep integers exact (including values beyond f64's 53-bit mantissa and UInt64 values above `i64::MAX`).
     pub(crate) fn parse_numeric(text: &str) -> Option<Self> {
         let text = text.trim();
         if let Ok(i) = text.parse::<i64>() {
             return Some(Self::Int(i));
+        }
+        if let Ok(u) = text.parse::<u64>() {
+            return Some(Self::UInt(u));
         }
         let f = text.parse::<f64>().ok()?;
         f.is_finite().then_some(Self::Float(f))

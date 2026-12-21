@@ -1,9 +1,16 @@
 //! Optimistic local compaction. Plans own immutable input snapshots and
 //! reserved segment IDs. Only manifest publication mutates the active catalog.
 use super::*;
+use crate::storage::fst_index::max_tidx_file_bytes;
 use std::collections::{HashMap, HashSet};
 
 const MAX_SPANS_PER_COMPACTED_SEG: usize = 131_072;
+
+fn seg_tidx_disk_bytes(seg: &ColumnarSegment) -> u64 {
+    fs::metadata(tidx_path_for_segment(&seg.path))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
 
 pub(crate) struct HotMergePlan {
     pub report: HotCompactionReport,
@@ -14,6 +21,7 @@ pub(crate) struct HotMergePlan {
     batches: Vec<Vec<usize>>,
     reclaim: Vec<usize>,
     first_id: u64,
+    reserved_ids: u64,
     mmap_cap: usize,
 }
 
@@ -41,6 +49,9 @@ impl ColumnarStore {
     ) -> Result<HotMergePlan> {
         const MAX_SPANS_PER_COMPACTION_BATCH: usize = 262_144;
         const MAX_DISK_BYTES_PER_COMPACTED_SEG: u64 = 96 * 1024 * 1024;
+        // Leave headroom below the shared `.tidx` reader cap so merged FST dictionaries and
+        // optional TIXE envelopes stay safely inside the limit without wasted merge passes.
+        let tidx_batch_budget = (max_tidx_file_bytes() / 4).saturating_mul(3).max(1);
         let small_hot_indices: Vec<usize> = self
             .segments
             .iter()
@@ -50,28 +61,34 @@ impl ColumnarStore {
                     && !pinned(s.zonemap.segment_id)
                     && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
                     && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+                    && seg_tidx_disk_bytes(s) < tidx_batch_budget
             })
             .map(|(idx, _)| idx)
             .collect();
-        // Partition small hot segments into bounded batches (each batch <= 256k spans AND <= 96 MiB disk!)
+        // Partition small hot segments into bounded batches (spans, .tseg bytes, AND .tidx bytes!)
         let mut batches: Vec<Vec<usize>> = Vec::new();
         let mut curr_batch: Vec<usize> = Vec::new();
         let mut curr_rows = 0usize;
         let mut curr_bytes = 0u64;
+        let mut curr_tidx_bytes = 0u64;
         for idx in small_hot_indices {
             let rc = self.segments[idx].zonemap.row_count as usize;
             let sz = self.segments[idx].file_size_bytes;
+            let tidx_sz = seg_tidx_disk_bytes(&self.segments[idx]);
             if !curr_batch.is_empty()
                 && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG
+                    || curr_tidx_bytes.saturating_add(tidx_sz) > tidx_batch_budget)
             {
                 batches.push(std::mem::take(&mut curr_batch));
                 curr_rows = 0;
                 curr_bytes = 0;
+                curr_tidx_bytes = 0;
             }
             curr_batch.push(idx);
             curr_rows += rc;
             curr_bytes = curr_bytes.saturating_add(sz);
+            curr_tidx_bytes = curr_tidx_bytes.saturating_add(tidx_sz);
         }
         if !curr_batch.is_empty() {
             batches.push(curr_batch);
@@ -99,12 +116,16 @@ impl ColumnarStore {
             && active_batches[0].len() == self.segments.len()
             && self.pending_cold.is_empty();
 
-        // Every selected segment is smaller than an output segment. Reserving
-        // one ID per input covers the worst case, including single .tdv rewrites.
+        // Reserve extra segment IDs so adaptive `.tidx`-cap chunk splitting never runs out of IDs.
         let compacted = merging.len() + reclaim.len();
+        let reserved_ids = if compacted == 0 {
+            0
+        } else {
+            (compacted as u64).saturating_mul(16).max(64)
+        };
         let first_id = self.next_segment_id;
         self.next_segment_id = first_id
-            .checked_add(compacted as u64)
+            .checked_add(reserved_ids)
             .ok_or_else(|| DbError::Storage("segment ID space exhausted".into()))?;
         Ok(HotMergePlan {
             report: HotCompactionReport {
@@ -118,6 +139,7 @@ impl ColumnarStore {
             batches: active_batches,
             reclaim,
             first_id,
+            reserved_ids,
             mmap_cap: self.max_mmap_segments,
         })
     }
@@ -125,6 +147,25 @@ impl ColumnarStore {
 
 impl HotMergePlan {
     pub fn build(&self) -> Result<HotMergeOutput> {
+        self.build_cancellable(None)
+    }
+
+    pub fn build_cancellable(
+        &self,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<HotMergeOutput> {
+        let check_shutdown = || -> Result<()> {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         let mut output = HotMergeOutput {
             inputs: self
                 .batches
@@ -136,22 +177,42 @@ impl HotMergePlan {
             segments: Vec::new(),
             reclaimed_from: HashMap::new(),
         };
-        let write = |out: &mut HotMergeOutput, spans: &[Span], min_lsn, max_lsn| -> Result<u64> {
-            let id = self.first_id + out.segments.len() as u64;
-            let seg = ColumnarSegment::write_with_options_handle(
+        let mut next_offset = 0u64;
+        let write_bounded = |out: &mut HotMergeOutput,
+                             next_off: &mut u64,
+                             spans: &[Span],
+                             min_lsn: u64,
+                             max_lsn: u64|
+         -> Result<Vec<u64>> {
+            check_shutdown()?;
+            let mut emitted = out.segments.len();
+            let segs = ColumnarSegment::write_bounded_segments(
                 &self.dir,
-                id,
                 min_lsn,
                 max_lsn,
                 spans,
                 self.key_ring.clone(),
                 self.merkle.as_ref(),
-                out.segments.len() < self.mmap_cap,
+                || {
+                    if *next_off >= self.reserved_ids {
+                        return Ok(None);
+                    }
+                    let id = self.first_id + *next_off;
+                    let allow_mmap = emitted < self.mmap_cap;
+                    *next_off += 1;
+                    emitted += 1;
+                    Ok(Some((id, allow_mmap)))
+                },
             )?;
-            out.segments.push(seg);
-            Ok(id)
+            let mut ids = Vec::with_capacity(segs.len());
+            for seg in segs {
+                ids.push(seg.zonemap.segment_id);
+                out.segments.push(seg);
+            }
+            Ok(ids)
         };
         for batch in &self.batches {
+            check_shutdown()?;
             // Sort batch indices by `segment_id ASC` so monotonic `rank` matches exact write order.
             let mut ordered_batch = batch.clone();
             ordered_batch.sort_by_key(|&idx| self.segments[idx].zonemap.segment_id);
@@ -162,10 +223,14 @@ impl HotMergePlan {
             let mut max_lsn = 0u64;
             let mut next_rank = 0usize;
             for &idx in &ordered_batch {
+                check_shutdown()?;
                 let seg = &self.segments[idx];
                 min_lsn = min_lsn.min(seg.zonemap.min_lsn);
                 max_lsn = max_lsn.max(seg.zonemap.max_lsn);
                 for sp in seg.read_all_spans()? {
+                    if next_rank & 1023 == 0 {
+                        check_shutdown()?;
+                    }
                     let key = sp.lww_key();
                     let ver = sp.lww_version();
                     let del = sp.is_lww_deleted();
@@ -240,15 +305,23 @@ impl HotMergePlan {
                     .then_with(|| a.span_id.cmp(&b.span_id))
             });
             for chunk in spans.chunks(MAX_SPANS_PER_COMPACTED_SEG) {
-                write(&mut output, chunk, min_lsn, max_lsn)?;
+                write_bounded(&mut output, &mut next_offset, chunk, min_lsn, max_lsn)?;
             }
         }
         for &idx in &self.reclaim {
             let seg = &self.segments[idx];
             let live = seg.read_all_spans()?;
             if !live.is_empty() {
-                let id = write(&mut output, &live, seg.zonemap.min_lsn, seg.zonemap.max_lsn)?;
-                output.reclaimed_from.insert(id, seg.zonemap.segment_id);
+                let ids = write_bounded(
+                    &mut output,
+                    &mut next_offset,
+                    &live,
+                    seg.zonemap.min_lsn,
+                    seg.zonemap.max_lsn,
+                )?;
+                for id in ids {
+                    output.reclaimed_from.insert(id, seg.zonemap.segment_id);
+                }
             }
         }
         Ok(output)

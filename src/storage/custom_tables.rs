@@ -901,6 +901,11 @@ fn zeroize_json_value(v: &mut JsonValue) {
             zeroize_bytes(&mut b);
             *n = 0;
         }
+        JsonValue::UInt(n) => {
+            let mut b = n.to_ne_bytes();
+            zeroize_bytes(&mut b);
+            *n = 0;
+        }
         JsonValue::Float(f) => {
             let mut b = f.to_ne_bytes();
             zeroize_bytes(&mut b);
@@ -4869,7 +4874,7 @@ const COMPACT_CTSEG_MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 fn estimate_json_val_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 2,
-        JsonValue::Int(_) | JsonValue::Float(_) => 10,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 10,
         JsonValue::String(s) => s.len().saturating_add(6),
         JsonValue::Array(arr) => {
             arr.iter()
@@ -5581,8 +5586,17 @@ impl CustomColType {
             CustomColType::UInt32 => coerce_unsigned_clamped(val, u32::MAX as i64),
             CustomColType::UInt64 => match val {
                 JsonValue::Int(i) => JsonValue::Int((*i).max(0)),
+                JsonValue::UInt(u) => JsonValue::from_u64(*u),
                 JsonValue::Bool(b) => JsonValue::Int(if *b { 1 } else { 0 }),
-                JsonValue::Float(f) if f.is_finite() => JsonValue::Int((*f).max(0.0) as i64),
+                JsonValue::Float(f) if f.is_finite() => {
+                    if *f <= 0.0 {
+                        JsonValue::Int(0)
+                    } else if *f >= u64::MAX as f64 {
+                        JsonValue::UInt(u64::MAX)
+                    } else {
+                        JsonValue::from_u64(*f as u64)
+                    }
+                }
                 JsonValue::String(s) => {
                     if let Ok(u) = s.trim().parse::<u64>() {
                         if u <= i64::MAX as u64 {
@@ -5598,6 +5612,7 @@ impl CustomColType {
             },
             CustomColType::UInt128 => match val {
                 JsonValue::Int(i) => JsonValue::Int((*i).max(0)),
+                JsonValue::UInt(u) => JsonValue::from_u64(*u),
                 JsonValue::Bool(b) => JsonValue::Int(if *b { 1 } else { 0 }),
                 JsonValue::Float(f) if f.is_finite() => {
                     let v = (*f).max(0.0) as u128;
@@ -50344,6 +50359,35 @@ impl<'a> CompiledPredOp<'a> {
             JsonValue::Null => self.matches_null(),
             JsonValue::String(s) => self.matches_raw_scalar(RawScalarRef::Str(s.as_str())),
             JsonValue::Int(i) => self.matches_raw_scalar(RawScalarRef::Int(*i)),
+            JsonValue::UInt(u) => match self {
+                CompiledPredOp::AlwaysTrue | CompiledPredOp::IsNotNull => true,
+                CompiledPredOp::AlwaysFalse => false,
+                CompiledPredOp::EqNum { target, as_exact_i64, .. } => {
+                    as_exact_i64.is_none()
+                        && crate::query::spill::cmp_u64_f64_exact(*u, *target) == Ordering::Equal
+                }
+                CompiledPredOp::NotEqNum { target, as_exact_i64, .. } => {
+                    as_exact_i64.is_some()
+                        || crate::query::spill::cmp_u64_f64_exact(*u, *target) != Ordering::Equal
+                }
+                CompiledPredOp::GteNum { target, .. } => {
+                    crate::query::spill::cmp_u64_f64_exact(*u, *target) != Ordering::Less
+                }
+                CompiledPredOp::LteNum { target, .. } => {
+                    crate::query::spill::cmp_u64_f64_exact(*u, *target) != Ordering::Greater
+                }
+                CompiledPredOp::GtNum { target, .. } => {
+                    crate::query::spill::cmp_u64_f64_exact(*u, *target) == Ordering::Greater
+                }
+                CompiledPredOp::LtNum { target, .. } => {
+                    crate::query::spill::cmp_u64_f64_exact(*u, *target) == Ordering::Less
+                }
+                CompiledPredOp::NotInJson { vals, .. } => !vals.iter().any(|item| {
+                    crate::query::spill::cmp_json_total(&JsonValue::UInt(*u), item)
+                        == Ordering::Equal
+                }),
+                _ => self.matches_raw_scalar(RawScalarRef::Float(*u as f64)),
+            },
             JsonValue::Float(f) => self.matches_raw_scalar(RawScalarRef::Float(*f)),
             JsonValue::Bool(b) => self.matches_raw_scalar(RawScalarRef::Bool(*b)),
             JsonValue::Array(_) | JsonValue::Object(_) => {

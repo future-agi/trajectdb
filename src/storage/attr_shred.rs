@@ -237,7 +237,10 @@ impl SubcolumnarAttrStore {
                     JsonValue::Float(_) => p.float_cnt += 1,
                     JsonValue::Bool(_) => p.bool_cnt += 1,
                     JsonValue::String(_) => p.str_cnt += 1,
-                    JsonValue::Null | JsonValue::Array(_) | JsonValue::Object(_) => {
+                    JsonValue::Null
+                    | JsonValue::UInt(_)
+                    | JsonValue::Array(_)
+                    | JsonValue::Object(_) => {
                         p.other_cnt += 1;
                     }
                 }

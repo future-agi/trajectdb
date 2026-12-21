@@ -1547,6 +1547,163 @@ impl ColumnarSegment {
         )
     }
 
+    /// Write `spans_in` into one or more segments whose `.tidx` sidecars each stay within the
+    /// shared [`crate::storage::fst_index::max_tidx_file_bytes`] reader/writer cap. When a chunk's
+    /// `.tidx` exceeds the cap, recursively splits the chunk in half while slots remain; if a
+    /// single span alone exceeds the cap (or no extra slot is available), writes the segment
+    /// without a `.tidx` sidecar so readers can always open it cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_bounded_segments<F>(
+        dir: &Path,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        mut alloc_slot: F,
+    ) -> Result<Vec<Self>>
+    where
+        F: FnMut() -> Result<Option<(u64, bool)>>,
+    {
+        fn write_rec(
+            dir: &Path,
+            min_lsn: u64,
+            max_lsn: u64,
+            spans: &[Span],
+            key_ring: &Option<KeyRing>,
+            merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+            alloc_slot: &mut dyn FnMut() -> Result<Option<(u64, bool)>>,
+            out: &mut Vec<ColumnarSegment>,
+        ) -> Result<()> {
+            if spans.is_empty() {
+                return Ok(());
+            }
+            let Some((seg_id, allow_mmap)) = alloc_slot()? else {
+                return Err(DbError::Storage(
+                    "segment ID reservation exhausted during bounded write".into(),
+                ));
+            };
+            match ColumnarSegment::write_with_options_handle(
+                dir,
+                seg_id,
+                min_lsn,
+                max_lsn,
+                spans,
+                key_ring.clone(),
+                merkle_handle,
+                allow_mmap,
+            ) {
+                Ok(seg) => {
+                    out.push(seg);
+                    Ok(())
+                }
+                Err(e) if crate::storage::fst_index::is_tidx_cap_exceeded(&e) => {
+                    if spans.len() > 1 {
+                        let mid = spans.len() / 2;
+                        let (left, right) = spans.split_at(mid);
+                        // Reuse `seg_id` for the left half? Safer to let the next slot allocate
+                        // a fresh monotonic ID, or reuse `seg_id` since the failed write unlinked
+                        // its `.tseg` and `.tidx` before returning. Reusing `seg_id` avoids
+                        // consuming an extra ID when splitting!
+                        let mut reused = Some((seg_id, allow_mmap));
+                        let mut next_slot = || -> Result<Option<(u64, bool)>> {
+                            if let Some(slot) = reused.take() {
+                                Ok(Some(slot))
+                            } else {
+                                alloc_slot()
+                            }
+                        };
+                        let before_len = out.len();
+                        let split_res = write_rec(
+                            dir,
+                            min_lsn,
+                            max_lsn,
+                            left,
+                            key_ring,
+                            merkle_handle,
+                            &mut next_slot,
+                            out,
+                        )
+                        .and_then(|()| {
+                            write_rec(
+                                dir,
+                                min_lsn,
+                                max_lsn,
+                                right,
+                                key_ring,
+                                merkle_handle,
+                                &mut next_slot,
+                                out,
+                            )
+                        });
+                        match split_res {
+                            Ok(()) => Ok(()),
+                            Err(split_err) => {
+                                for seg in out.drain(before_len..) {
+                                    seg.mark_unlink_on_drop();
+                                }
+                                // If slot reservation was exhausted, fall back to a no-FST segment
+                                // using the original slot so compaction still completes safely.
+                                if split_err.to_string().contains("reservation exhausted") {
+                                    let seg = ColumnarSegment::write_with_options_handle_ext(
+                                        dir,
+                                        seg_id,
+                                        min_lsn,
+                                        max_lsn,
+                                        spans,
+                                        key_ring.clone(),
+                                        merkle_handle,
+                                        allow_mmap,
+                                        false,
+                                        CompressionProfile::default(),
+                                    )?;
+                                    out.push(seg);
+                                    Ok(())
+                                } else {
+                                    Err(split_err)
+                                }
+                            }
+                        }
+                    } else {
+                        let seg = ColumnarSegment::write_with_options_handle_ext(
+                            dir,
+                            seg_id,
+                            min_lsn,
+                            max_lsn,
+                            spans,
+                            key_ring.clone(),
+                            merkle_handle,
+                            allow_mmap,
+                            false,
+                            CompressionProfile::default(),
+                        )?;
+                        out.push(seg);
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        let mut out = Vec::new();
+        if let Err(e) = write_rec(
+            dir,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            &key_ring,
+            merkle_handle,
+            &mut alloc_slot,
+            &mut out,
+        ) {
+            for seg in out {
+                seg.mark_unlink_on_drop();
+            }
+            return Err(e);
+        }
+        Ok(out)
+    }
+
     /// Lock-free segment writer with explicit [`CompressionProfile`] control.
     #[allow(clippy::too_many_arguments)]
     pub fn write_with_options_handle_profile(
@@ -8711,23 +8868,28 @@ impl ColumnarStore {
                         }
                     }
                     let chunk_spans: Vec<Span> = spans.drain(..end).collect();
-                    let seg_id = next_id;
-                    next_id += 1;
-                    let allow_mmap =
-                        self.max_mmap_segments > 0 && new_segs.len() < self.max_mmap_segments;
-                    let new_seg = ColumnarSegment::write_with_options_handle(
+                    let mut emitted = new_segs.len();
+                    let segs = ColumnarSegment::write_bounded_segments(
                         &self.dir,
-                        seg_id,
                         min_lsn,
                         max_lsn,
                         &chunk_spans,
                         self.key_ring.clone(),
                         self.merkle_handle.as_ref(),
-                        allow_mmap,
+                        || {
+                            let seg_id = next_id;
+                            next_id += 1;
+                            let allow_mmap =
+                                self.max_mmap_segments > 0 && emitted < self.max_mmap_segments;
+                            emitted += 1;
+                            Ok(Some((seg_id, allow_mmap)))
+                        },
                     )?;
                     drop(chunk_spans);
-                    created_paths.push(new_seg.path.clone());
-                    new_segs.push(Arc::new(new_seg));
+                    for new_seg in segs {
+                        created_paths.push(new_seg.path.clone());
+                        new_segs.push(Arc::new(new_seg));
+                    }
                 }
             }
             Ok(())

@@ -13298,6 +13298,10 @@ fn hash_json_value_blake3(h: &mut Blake3Hasher, v: &JsonValue) {
             h.update(&[2u8]);
             h.update(&i.to_be_bytes());
         }
+        JsonValue::UInt(u) => {
+            h.update(&[7u8]);
+            h.update(&u.to_be_bytes());
+        }
         JsonValue::Float(f) => {
             h.update(&[3u8]);
             h.update(&f.to_bits().to_be_bytes());
@@ -13492,7 +13496,7 @@ fn strip_buffered_op_columns(
 fn estimate_json_value_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 4,
-        JsonValue::Int(_) | JsonValue::Float(_) => 12,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 12,
         JsonValue::String(s) => s.len().saturating_add(8),
         JsonValue::Array(arr) => arr
             .iter()

@@ -4259,6 +4259,12 @@ impl Parser<'_> {
                         }
                         out.push_str(&i.to_string());
                     }
+                    Token::UintLit(u) => {
+                        if needs_space {
+                            out.push(' ');
+                        }
+                        out.push_str(&u.to_string());
+                    }
                     Token::FloatLit(f) => {
                         if needs_space {
                             out.push(' ');
@@ -4292,6 +4298,16 @@ impl Parser<'_> {
     /// cast also evaluates; `time` stays unsupported there, as it is in its one-word form. DDL
     /// column types do not use this.
     fn parse_cast_target_type(&mut self) -> Result<String> {
+        let mut schema_prefix: Option<String> = None;
+        if let Token::Ident(schema) = self.peek().clone()
+            && matches!(self.peek_at(1), Token::Dot)
+        {
+            self.advance();
+            self.advance();
+            if !schema.eq_ignore_ascii_case("pg_catalog") {
+                schema_prefix = Some(schema);
+            }
+        }
         let ty = self.parse_clickhouse_type()?;
         let upper = ty.to_ascii_uppercase();
         let base = upper.split('(').next().unwrap_or("").trim_end().to_string();
@@ -4299,10 +4315,10 @@ impl Parser<'_> {
             .strip_prefix(base.as_str())
             .filter(|rest| rest.starts_with('('))
             .map(str::to_string);
-        match base.as_str() {
+        let mut resolved = match base.as_str() {
             "DOUBLE" if precision.is_none() && self.peek_kw("PRECISION") => {
                 self.advance();
-                Ok("DOUBLE PRECISION".into())
+                "DOUBLE PRECISION".into()
             }
             "CHARACTER" if precision.is_none() && self.peek_kw("VARYING") => {
                 self.advance();
@@ -4321,9 +4337,9 @@ impl Parser<'_> {
                             "expected ')' after CHARACTER VARYING length".into(),
                         ));
                     }
-                    Ok(format!("VARCHAR({n})"))
+                    format!("VARCHAR({n})")
                 } else {
-                    Ok("CHARACTER VARYING".into())
+                    "CHARACTER VARYING".into()
                 }
             }
             "TIMESTAMP" | "TIME"
@@ -4336,17 +4352,26 @@ impl Parser<'_> {
                 self.advance();
                 self.advance();
                 let zone = if with_zone { "WITH TIME ZONE" } else { "WITHOUT TIME ZONE" };
-                Ok(match (base.as_str(), precision) {
+                match (base.as_str(), precision) {
                     // `parse_ch_type` reads `TIMESTAMP(p)` and `DateTime64(p)`, not a precision
                     // followed by a zone clause; both map to the same DateTime64(p) column type.
                     ("TIMESTAMP", Some(p)) if with_zone => format!("DATETIME64{p}"),
                     ("TIMESTAMP", Some(p)) => format!("TIMESTAMP{p}"),
                     (_, Some(p)) => format!("{base}{p} {zone}"),
                     (_, None) => format!("{base} {zone}"),
-                })
+                }
             }
-            _ => Ok(ty),
+            _ => ty,
+        };
+        if let Some(schema) = schema_prefix {
+            resolved = format!("{schema}.{resolved}");
         }
+        while matches!(self.peek(), Token::LBracket) && matches!(self.peek_at(1), Token::RBracket) {
+            self.advance();
+            self.advance();
+            resolved = format!("Array({resolved})");
+        }
+        Ok(resolved)
     }
 
     /// Skip a balanced parenthesized block `(...)`.
@@ -6964,6 +6989,10 @@ impl Parser<'_> {
                 self.advance();
                 Ok(Expr::Literal(Literal::Int(i)))
             }
+            Token::UintLit(u) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::UInt(u)))
+            }
             Token::FloatLit(f) => {
                 self.advance();
                 Ok(Expr::Literal(Literal::Float(f)))
@@ -8040,6 +8069,7 @@ fn tokens_to_sql_fragment(tokens: &[Token]) -> String {
                 out.push('\'');
             }
             Token::IntLit(i) => out.push_str(&i.to_string()),
+            Token::UintLit(u) => out.push_str(&u.to_string()),
             Token::FloatLit(f) => out.push_str(&f.to_string()),
             Token::Comma => out.push(','),
             Token::Dot => out.push('.'),

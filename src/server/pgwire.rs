@@ -192,8 +192,9 @@ impl PgWireHandle {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
-        // Gracefully wait up to 2s for active sessions to observe shutdown & close cleanly
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Gracefully wait up to 5s for active sessions (already cancelled on shutdown) to flush
+        // their ErrorResponse and close cleanly so clients never see an ambiguous disconnect.
+        let deadline = Instant::now() + Duration::from_secs(5);
         while self.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -3751,6 +3752,8 @@ pub fn pg_sqlstate(error: &DbError, cancelled: bool) -> &'static str {
         DbError::Timeout(_) => "57014",
         DbError::Conflict(_) => "40001",
         DbError::ResourceExhausted(_) => "53200",
+        // admin_shutdown: statement cancelled during graceful server stop (non-ambiguous).
+        DbError::Unavailable { reason: "server_shutdown", .. } => "57P01",
         // statement_completion_unknown: the write may or may not have been applied.
         DbError::Unavailable { ambiguous: true, .. } => "40003",
         // cannot_connect_now: this node cannot serve the statement until it recovers.
@@ -8796,8 +8799,139 @@ fn try_handle_pg_catalog_query(
         ));
     }
 
+    // 13b. `pgjdbc` `DatabaseMetaData.getPrimaryKeys` (`pg_index` + `pg_attribute` + `_pg_expandarray`)
+    if has_pg("pg_index")
+        && has_pg("pg_attribute")
+        && (upper.contains("_PG_EXPANDARRAY")
+            || (upper.contains("INDISPRIMARY") && upper.contains("KEY_SEQ")))
+    {
+        let schema_filter = extract_pg_eq_or_like_literal(trimmed, "nspname");
+        let table_filter = extract_pg_eq_or_like_literal(trimmed, "relname");
+        let schema_matches = match schema_filter.as_ref() {
+            None => true,
+            Some((pat, is_like)) => {
+                if *is_like {
+                    pg_like_match("public", pat, true, None)
+                } else {
+                    pat.eq_ignore_ascii_case("public")
+                }
+            }
+        };
+        let mut rows: Vec<Vec<JsonValue>> = Vec::new();
+        if schema_matches {
+            let rels = collect_pg_catalog_relations(db, &catalog_access);
+            for rel in rels {
+                if rel.primary_key_cols.is_empty() {
+                    continue;
+                }
+                if let Some((ref pat, is_like)) = table_filter {
+                    let ok = if is_like {
+                        pg_like_match(&rel.name, pat, true, None)
+                    } else {
+                        rel.name.eq_ignore_ascii_case(pat)
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+                let pk_name = format!("{}_pkey", rel.name);
+                for (seq, pk_col) in rel.primary_key_cols.iter().enumerate() {
+                    let col_name = rel
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(pk_col))
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| pk_col.clone());
+                    rows.push(vec![
+                        JsonValue::Null,
+                        JsonValue::String("public".into()),
+                        JsonValue::String(rel.name.clone()),
+                        JsonValue::String(col_name),
+                        JsonValue::Int((seq + 1) as i64),
+                        JsonValue::String(pk_name.clone()),
+                    ]);
+                }
+            }
+            rows.sort_by(|a, b| {
+                let ta = a[2].as_str().unwrap_or("");
+                let tb = b[2].as_str().unwrap_or("");
+                let pa = a[5].as_str().unwrap_or("");
+                let pb = b[5].as_str().unwrap_or("");
+                let ka = a[4].as_i64().unwrap_or(0);
+                let kb = b[4].as_i64().unwrap_or(0);
+                ta.cmp(tb).then_with(|| pa.cmp(pb)).then_with(|| ka.cmp(&kb))
+            });
+        }
+        let n = rows.len();
+        return Some(PgExecOutcome::Rows {
+            columns: vec![
+                "table_cat".into(),
+                "table_schem".into(),
+                "table_name".into(),
+                "column_name".into(),
+                "key_seq".into(),
+                "pk_name".into(),
+            ],
+            col_types: vec![
+                OID_TEXT.into(),
+                OID_NAME.into(),
+                OID_NAME.into(),
+                OID_NAME.into(),
+                OID_INT2.into(),
+                OID_NAME.into(),
+            ],
+            rows,
+            command_tag: format!("SELECT {n}"),
+        });
+    }
+
     // 14. `pg_catalog.pg_index` / `pg_index`
     if primary_is_pg("pg_index") || (has_pg("pg_index") && !has_pg("pg_attribute")) {
+        let rels = collect_pg_catalog_relations(db, &catalog_access);
+        let mut rows = Vec::new();
+        for rel in rels {
+            if rel.primary_key_cols.is_empty() {
+                continue;
+            }
+            let attnums: Vec<String> = rel
+                .primary_key_cols
+                .iter()
+                .filter_map(|pk| {
+                    rel.columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(pk))
+                        .map(|idx| (idx + 1).to_string())
+                })
+                .collect();
+            if attnums.is_empty() {
+                continue;
+            }
+            let natts = attnums.len() as i64;
+            rows.push(vec![
+                JsonValue::Int(rel.oid + 100_000),
+                JsonValue::Int(rel.oid),
+                JsonValue::Int(natts),
+                JsonValue::Int(natts),
+                JsonValue::Bool(true),
+                JsonValue::Bool(true),
+                JsonValue::Bool(false),
+                JsonValue::Bool(true),
+                JsonValue::Bool(false),
+                JsonValue::Bool(true),
+                JsonValue::Bool(false),
+                JsonValue::Bool(true),
+                JsonValue::Bool(true),
+                JsonValue::Bool(false),
+                JsonValue::String(attnums.join(" ")),
+                JsonValue::String(vec!["0"; attnums.len()].join(" ")),
+                JsonValue::String(vec!["0"; attnums.len()].join(" ")),
+                JsonValue::String(vec!["0"; attnums.len()].join(" ")),
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::String(format!("{}_pkey", rel.name)),
+                JsonValue::String("public".into()),
+            ]);
+        }
         return Some(filter_and_project_catalog(
             trimmed,
             upper,
@@ -8829,6 +8963,124 @@ fn try_handle_pg_catalog_query(
                 OID_OID, OID_OID, OID_INT2, OID_INT2, OID_BOOL, OID_BOOL, OID_BOOL, OID_BOOL,
                 OID_BOOL, OID_BOOL, OID_BOOL, OID_BOOL, OID_BOOL, OID_BOOL, OID_TEXT, OID_TEXT,
                 OID_TEXT, OID_TEXT, OID_TEXT, OID_TEXT, OID_NAME, OID_NAME,
+            ],
+            rows,
+            session_user,
+        ));
+    }
+
+    // 14b. `pg_catalog.pg_statistic_ext` (queried by `psql \d` / `\d+` in PG 14-17)
+    if primary_is_pg("pg_statistic_ext") || has_pg("pg_statistic_ext") {
+        return Some(filter_and_project_catalog(
+            trimmed,
+            upper,
+            vec![
+                "oid".into(),
+                "stxrelid".into(),
+                "stxname".into(),
+                "stxnamespace".into(),
+                "stxowner".into(),
+                "stxstattarget".into(),
+                "stxkeys".into(),
+                "stxkind".into(),
+                "stxexprs".into(),
+                "nsp".into(),
+                "columns".into(),
+                "ndist_enabled".into(),
+                "deps_enabled".into(),
+                "mcv_enabled".into(),
+            ],
+            vec![
+                OID_OID, OID_OID, OID_NAME, OID_OID, OID_OID, OID_INT4, OID_TEXT, OID_TEXT_ARRAY,
+                OID_TEXT, OID_TEXT, OID_TEXT, OID_BOOL, OID_BOOL, OID_BOOL,
+            ],
+            Vec::new(),
+            session_user,
+        ));
+    }
+
+    // 14c. `pg_catalog.pg_policy` (queried by `psql \d` / `\d+` when `relrowsecurity` is set)
+    if primary_is_pg("pg_policy") || has_pg("pg_policy") {
+        return Some(filter_and_project_catalog(
+            trimmed,
+            upper,
+            vec![
+                "oid".into(),
+                "polname".into(),
+                "polrelid".into(),
+                "polcmd".into(),
+                "polpermissive".into(),
+                "polroles".into(),
+                "polqual".into(),
+                "polwithcheck".into(),
+            ],
+            vec![
+                OID_OID, OID_NAME, OID_OID, OID_CHAR, OID_BOOL, OID_OID_ARRAY, OID_TEXT, OID_TEXT,
+            ],
+            Vec::new(),
+            session_user,
+        ));
+    }
+
+    // 14d. `pg_catalog.pg_publication` / `pg_publication_rel` / `pg_publication_tables`
+    if primary_is_pg("pg_publication")
+        || has_pg("pg_publication")
+        || primary_is_pg("pg_publication_rel")
+        || has_pg("pg_publication_rel")
+        || primary_is_pg("pg_publication_tables")
+        || has_pg("pg_publication_tables")
+    {
+        return Some(filter_and_project_catalog(
+            trimmed,
+            upper,
+            vec![
+                "oid".into(),
+                "pubname".into(),
+                "pubowner".into(),
+                "puballtables".into(),
+                "prpubid".into(),
+                "prrelid".into(),
+                "prqual".into(),
+                "prattrs".into(),
+            ],
+            vec![
+                OID_OID, OID_NAME, OID_OID, OID_BOOL, OID_OID, OID_OID, OID_TEXT, OID_INT2_ARRAY,
+            ],
+            Vec::new(),
+            session_user,
+        ));
+    }
+
+    // 14e. `pg_catalog.pg_trigger`, `pg_rewrite`, `pg_rules`, `pg_foreign_table`, `pg_partitioned_table`
+    if primary_is_pg("pg_trigger")
+        || has_pg("pg_trigger")
+        || primary_is_pg("pg_rewrite")
+        || has_pg("pg_rewrite")
+        || primary_is_pg("pg_rules")
+        || has_pg("pg_rules")
+        || primary_is_pg("pg_foreign_table")
+        || has_pg("pg_foreign_table")
+        || primary_is_pg("pg_partitioned_table")
+        || has_pg("pg_partitioned_table")
+    {
+        return Some(filter_and_project_catalog(
+            trimmed,
+            upper,
+            vec![
+                "oid".into(),
+                "tgname".into(),
+                "tgrelid".into(),
+                "tgenabled".into(),
+                "tgisinternal".into(),
+                "rulename".into(),
+                "ev_class".into(),
+                "ftrelid".into(),
+                "partrelid".into(),
+                "partstrat".into(),
+            ],
+            vec![
+                OID_OID, OID_NAME, OID_OID, OID_CHAR, OID_BOOL, OID_NAME, OID_OID, OID_OID,
+                OID_OID, OID_CHAR,
             ],
             Vec::new(),
             session_user,
@@ -9183,12 +9435,79 @@ struct PgCatalogCol {
     is_nullable: bool,
 }
 
+/// Extract a single-quoted string literal compared to `col_name` (qualified or unqualified)
+/// using `=` or `LIKE` anywhere inside `sql` (including inside a derived subquery `WHERE`).
+fn extract_pg_eq_or_like_literal(sql: &str, col_name: &str) -> Option<(String, bool)> {
+    let lower = sql.to_ascii_lowercase();
+    let needle = col_name.to_ascii_lowercase();
+    let bytes = sql.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = lower[search_from..].find(&needle) {
+        let start = search_from + rel_idx;
+        let end = start + needle.len();
+        search_from = end;
+        let prev_ok = start == 0
+            || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_';
+        let next_ok = end == bytes.len()
+            || !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_';
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        let mut p = end;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let is_like = if bytes.get(p) == Some(&b'=') {
+            p += 1;
+            false
+        } else if lower[p..].starts_with("like")
+            && !bytes.get(p + 4).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            p += 4;
+            true
+        } else if lower[p..].starts_with("ilike")
+            && !bytes.get(p + 5).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            p += 5;
+            true
+        } else {
+            continue;
+        };
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if matches!(bytes.get(p), Some(b'E' | b'e')) && bytes.get(p + 1) == Some(&b'\'') {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b'\'') {
+            continue;
+        }
+        p += 1;
+        let mut val = String::new();
+        while p < bytes.len() {
+            if bytes[p] == b'\'' {
+                if bytes.get(p + 1) == Some(&b'\'') {
+                    val.push('\'');
+                    p += 2;
+                    continue;
+                }
+                return Some((val, is_like));
+            }
+            let ch = sql[p..].chars().next()?;
+            val.push(ch);
+            p += ch.len_utf8();
+        }
+    }
+    None
+}
+
 struct PgCatalogRelation {
     oid: i64,
     name: String,
     relkind: &'static str,
     info_table_type: &'static str,
     columns: Vec<PgCatalogCol>,
+    primary_key_cols: Vec<String>,
 }
 
 /// Unified RBAC- and owner-filtered catalog relation collector ensuring identical relation OIDs
@@ -9239,12 +9558,13 @@ fn collect_pg_catalog_relations(
                 relkind: "r",
                 info_table_type: "BASE TABLE",
                 columns: cdefs,
+                primary_key_cols: Vec::new(),
             });
         }
         rel_oid += 1;
     }
 
-    for (tname, cols) in db.list_user_table_schemas() {
+    for (tname, cols, pks) in db.list_user_table_schemas_with_pks() {
         if catalog_access.allows_table(&tname) && seen_names.insert(tname.to_ascii_lowercase()) {
             let cdefs: Vec<PgCatalogCol> = cols
                 .into_iter()
@@ -9267,6 +9587,7 @@ fn collect_pg_catalog_relations(
                 relkind: "r",
                 info_table_type: "BASE TABLE",
                 columns: cdefs,
+                primary_key_cols: pks,
             });
         }
         rel_oid += 1;
@@ -9277,6 +9598,7 @@ fn collect_pg_catalog_relations(
             if catalog_access.can_see_custom_table(&schema)
                 && seen_names.insert(schema.name.to_ascii_lowercase())
             {
+                let pks = schema.primary_key.clone();
                 let cdefs: Vec<PgCatalogCol> = schema
                     .columns
                     .into_iter()
@@ -9298,6 +9620,7 @@ fn collect_pg_catalog_relations(
                     relkind: "r",
                     info_table_type: "BASE TABLE",
                     columns: cdefs,
+                    primary_key_cols: pks,
                 });
             }
             rel_oid += 1;
@@ -9334,6 +9657,7 @@ fn collect_pg_catalog_relations(
                     relkind: "m",
                     info_table_type: "MATERIALIZED VIEW",
                     columns: cdefs,
+                    primary_key_cols: Vec::new(),
                 });
             }
             rel_oid += 1;
@@ -9718,6 +10042,7 @@ fn infer_result_column_types_with_schema(
                     JsonValue::Null => OID_TEXT,
                     JsonValue::Bool(_) => OID_BOOL,
                     JsonValue::Int(_) => OID_INT8,
+                    JsonValue::UInt(_) => OID_NUMERIC,
                     JsonValue::Float(_) => OID_FLOAT8,
                     JsonValue::Object(_) | JsonValue::Array(_) => OID_JSONB,
                     JsonValue::String(_) => OID_TEXT,

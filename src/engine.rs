@@ -1257,7 +1257,11 @@ fn json_len_lower_bound_within(value: &JsonValue, used: &mut usize, budget: usiz
                 *used <= budget && json_len_lower_bound_within(item, used, budget)
             });
         }
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 1,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => 1,
     };
     *used = used.saturating_add(leaf);
     *used <= budget
@@ -3073,6 +3077,9 @@ pub struct TrajectDb {
     oidc_settings: Arc<Mutex<oidc_settings::Settings>>,
     audit_logger: Arc<AuditLogger>,
     media_acl: Arc<MediaAclStore>,
+    /// Set by `begin_shutdown()` after `--drain-secs` so long in-flight statements (`COPY`,
+    /// `OPTIMIZE`, scans) abort cleanly and release locks before the final flush.
+    shutdown_cancel: Arc<AtomicBool>,
     kms_manager: Arc<RwLock<Option<Arc<KmsEnvelopeManager>>>>,
     kms_vault_lock: Arc<Mutex<()>>,
     mv_catalog: Arc<crate::storage::materialized_views::MaterializedViewCatalog>,
@@ -5799,6 +5806,7 @@ impl TrajectDb {
             oidc_settings,
             audit_logger,
             media_acl,
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
             kms_manager,
             kms_vault_lock: Arc::new(Mutex::new(())),
             mv_catalog,
@@ -17596,6 +17604,46 @@ impl TrajectDb {
             .collect()
     }
 
+    /// Snapshot all active legacy user table schemas together with their declared primary-key columns.
+    #[allow(clippy::type_complexity)]
+    pub fn list_user_table_schemas_with_pks(
+        &self,
+    ) -> Vec<(String, Vec<(String, String)>, Vec<String>)> {
+        let Ok(db) = self.inner.read() else {
+            return Vec::new();
+        };
+        db.eval_lsm
+            .all_user_tables()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| {
+                let mut pks = Vec::new();
+                let mut cols = Vec::with_capacity(t.columns.len());
+                for c in t.columns {
+                    if c.primary_key {
+                        pks.push(c.name.clone());
+                    }
+                    cols.push((c.name, c.col_type));
+                }
+                (t.name, cols, pks)
+            })
+            .collect()
+    }
+
+    /// Look up the committed schema of a legacy user table without uncommitted session state
+    /// or synthetic fallback columns.
+    pub fn describe_user_table_stateless(&self, table: &str) -> Option<Vec<(String, String)>> {
+        let db = self.inner.read().ok()?;
+        let low = table.to_ascii_lowercase();
+        let ut = db.eval_lsm.get_user_table(&low).ok()??;
+        Some(
+            ut.columns
+                .into_iter()
+                .map(|c| (c.name, c.col_type))
+                .collect(),
+        )
+    }
+
     pub fn audit_logger(&self) -> &Arc<AuditLogger> {
         &self.audit_logger
     }
@@ -18651,17 +18699,58 @@ impl TrajectDb {
         self.insert_into_table_in(DEFAULT_TX_SESSION, name, rows)
     }
 
+    /// Signal graceful shutdown cancellation to all still-running statements (`COPY`,
+    /// `OPTIMIZE`, long queries) so locks release promptly before the final shutdown flush.
+    pub fn begin_shutdown(&self) {
+        self.shutdown_cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::begin_shutdown`] has been triggered on this database handle.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_cancel.load(Ordering::Acquire)
+    }
+
+    /// Shared shutdown cancellation flag observed by in-flight query & maintenance contexts.
+    pub fn shutdown_cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown_cancel)
+    }
+
     pub fn insert_into_table_in(
         &self,
         session_id: &str,
         name: &str,
         rows: Vec<BTreeMap<String, JsonValue>>,
     ) -> Result<usize> {
+        let shutdown = self.shutdown_cancel_flag();
+        self.insert_into_table_in_cancellable(session_id, name, rows, || {
+            if shutdown.load(Ordering::Acquire) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Insert rows into a relational user table with periodic cooperative cancellation checks
+    /// before persisting to WAL/LSM, ensuring cancelled imports roll back atomically.
+    pub fn insert_into_table_in_cancellable(
+        &self,
+        session_id: &str,
+        name: &str,
+        rows: Vec<BTreeMap<String, JsonValue>>,
+        mut check_cancel: impl FnMut() -> Result<()>,
+    ) -> Result<usize> {
         self.ensure_writable()?;
+        check_cancel()?;
         // Fail-closed cross-region geo-residency enforcement BEFORE user table mutation (`[RT5-P0-4]`)!
         if !rows.is_empty() {
             self.enforce_geo_residency_for_maps(&rows)?;
         }
+        check_cancel()?;
         let mut db = self
             .inner
             .write()
@@ -18670,9 +18759,13 @@ impl TrajectDb {
         let mut tbl = load_effective_table_in(&db, session_id, &key)?
             .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
         let count = rows.len();
-        for r in rows {
+        for (idx, r) in rows.into_iter().enumerate() {
+            if idx & 63 == 0 {
+                check_cancel()?;
+            }
             tbl.validate_and_insert(r)?;
         }
+        check_cancel()?;
         save_effective_table_in(&mut db, session_id, key, tbl)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(count)
@@ -23523,7 +23616,7 @@ impl TrajectDb {
     /// Construct a `QueryExecutionContext` inheriting `max_query_ms` and `max_query_memory_bytes`
     /// from `DbConfig` plus an optional external cancellation flag (e.g., PGwire `CancelRequest`).
     pub fn default_query_ctx(&self, cancel: Option<Arc<AtomicBool>>) -> QueryExecutionContext {
-        if let Ok(db) = self.inner.read() {
+        let mut qctx = if let Ok(db) = self.inner.read() {
             let mut qctx = QueryExecutionContext::new(
                 db.config.max_query_ms,
                 db.config.max_query_memory_bytes,
@@ -23537,7 +23630,9 @@ impl TrajectDb {
             qctx
         } else {
             QueryExecutionContext::new(None, 256 * 1024 * 1024, cancel)
-        }
+        };
+        qctx.shutdown = Some(self.shutdown_cancel_flag());
+        qctx
     }
 
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
@@ -28517,6 +28612,7 @@ impl WriteScopeType<'_> {
             JsonValue::Null | JsonValue::Array(_) | JsonValue::Object(_) => false,
             JsonValue::String(s) => !s.trim().is_empty() && allows(s),
             JsonValue::Int(i) => allowed.iter().any(|v| v.integer == Some(*i)),
+            JsonValue::UInt(u) => allows(&u.to_string()),
             JsonValue::Bool(b) => allows(if *b { "true" } else { "false" }),
             JsonValue::Float(f) if !f.is_finite() => false,
             JsonValue::Float(f) if matches!(self, Self::Attribute(_) | Self::DictionaryKey) => {

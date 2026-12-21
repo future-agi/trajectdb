@@ -197,6 +197,7 @@ pub(crate) fn optional_lossless_u64(obj: &JsonValue, field: &str) -> Result<Opti
     match obj.get(field) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::Int(i)) => u64::try_from(*i).map(Some).map_err(|_| invalid()),
+        Some(JsonValue::UInt(u)) => Ok(Some(*u)),
         Some(JsonValue::String(s)) => s.parse::<u64>().map(Some).map_err(|_| invalid()),
         Some(_) => Err(invalid()),
     }

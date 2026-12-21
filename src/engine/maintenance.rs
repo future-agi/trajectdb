@@ -31,7 +31,7 @@ impl TrajectDb {
             }
             #[cfg(test)]
             self.pause_maintenance("merge");
-            let mut output = plan.build()?;
+            let mut output = plan.build_cancellable(Some(&self.shutdown_cancel))?;
             // Staged outputs now sit in segments/ without being in the catalog.
             #[cfg(test)]
             self.pause_maintenance("merge_built");

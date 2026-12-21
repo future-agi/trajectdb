@@ -12948,7 +12948,8 @@ fn cast_target_in_expr(e: &crate::query::ast::Expr, depth: usize) -> Option<Stri
     let next = depth + 1;
     match e {
         Expr::Cast { expr, target_type } => {
-            if crate::storage::custom_tables::CustomColType::parse_ch_type(target_type).is_err() {
+            let norm = crate::query::executor::normalize_cast_target_type(target_type);
+            if crate::storage::custom_tables::CustomColType::parse_ch_type(norm).is_err() {
                 return Some(target_type.clone());
             }
             cast_target_in_expr(expr, next)
@@ -16805,8 +16806,9 @@ fn scatter_gather_clickhouse(
                     &r.iter()
                         .enumerate()
                         .map(|(idx, v)| {
+                            let col_ty = ch_col_types.get(idx).map(String::as_str);
                             let cell = ch_cell(v.clone(), idx);
-                            crate::security::escape_csv_cell(&cell)
+                            crate::server::ch_http_format::escape_clickhouse_csv_cell(&cell, col_ty)
                         })
                         .collect::<Vec<_>>()
                         .join(","),
@@ -22350,6 +22352,7 @@ fn format_expr_sql_with_dialect(
             Literal::Null => "NULL".into(),
             Literal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
             Literal::Int(i) => i.to_string(),
+            Literal::UInt(u) => u.to_string(),
             Literal::Float(f) => format!("{f}"),
             Literal::Str(s) => sql_quote_string_literal_for_dialect(s, dialect),
         }),
@@ -22594,6 +22597,7 @@ fn canonical_expr_key(e: &crate::query::ast::Expr) -> Option<String> {
             Literal::Null => "null".into(),
             Literal::Bool(b) => if *b { "true" } else { "false" }.into(),
             Literal::Int(i) => i.to_string(),
+            Literal::UInt(u) => u.to_string(),
             Literal::Float(f) => format!("{f}"),
             Literal::Str(s) => format!("'{}'", s.replace('\'', "''")),
         }),
@@ -28442,6 +28446,7 @@ fn eval_having_val_guarded(
             Literal::Null => JsonValue::Null,
             Literal::Bool(b) => JsonValue::Bool(*b),
             Literal::Int(i) => JsonValue::Int(*i),
+            Literal::UInt(u) => JsonValue::from_u64(*u),
             Literal::Float(f) => JsonValue::Float(*f),
             Literal::Str(s) => JsonValue::String(s.clone()),
         },
@@ -29501,6 +29506,7 @@ fn eval_literal_json(lit: &crate::query::ast::Literal) -> JsonValue {
         Literal::Null => JsonValue::Null,
         Literal::Bool(b) => JsonValue::Bool(*b),
         Literal::Int(i) => JsonValue::Int(*i),
+        Literal::UInt(u) => JsonValue::from_u64(*u),
         Literal::Float(f) => JsonValue::Float(*f),
         Literal::Str(s) => JsonValue::String(s.clone()),
     }

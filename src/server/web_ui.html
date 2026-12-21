@@ -184,13 +184,164 @@ function apiFetch(input, init = {}) {
   });
 }
 
+class ExactInt {
+  constructor(raw) { this.raw = raw; }
+  toString() { return this.raw; }
+  valueOf() { return Number(this.raw); }
+}
+
+// Lossless RFC 8259 JSON parser: keeps integer tokens outside JS safe-integer precision
+// as ExactInt(raw) so 64-bit IDs and nanosecond timestamps never round through IEEE-754 double.
+function parseJsonLossless(text) {
+  let i = 0;
+  const n = text.length;
+  function skipWs() {
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+      else break;
+    }
+  }
+  function parseString() {
+    const start = i;
+    i++; // opening '"'
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 92) { i += 2; continue; }
+      if (c === 34) { i++; return JSON.parse(text.slice(start, i)); }
+      i++;
+    }
+    throw new SyntaxError('Unterminated JSON string');
+  }
+  function parseNumber() {
+    const start = i;
+    if (text.charCodeAt(i) === 45) i++;
+    let isFloat = false;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c >= 48 && c <= 57) { i++; }
+      else if (c === 46 || c === 101 || c === 69) {
+        isFloat = true;
+        i++;
+        if (i < n && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) i++;
+      } else break;
+    }
+    const raw = text.slice(start, i);
+    const num = Number(raw);
+    if (!isFloat && (!Number.isSafeInteger(num) || String(num) !== raw)) {
+      return new ExactInt(raw);
+    }
+    return num;
+  }
+  function parseValue() {
+    skipWs();
+    if (i >= n) throw new SyntaxError('Unexpected end of JSON');
+    const c = text.charCodeAt(i);
+    if (c === 34) return parseString();
+    if (c === 123) {
+      i++;
+      const obj = {};
+      skipWs();
+      if (i < n && text.charCodeAt(i) === 125) { i++; return obj; }
+      while (true) {
+        skipWs();
+        const k = parseString();
+        skipWs();
+        if (text.charCodeAt(i) !== 58) throw new SyntaxError('Expected :');
+        i++;
+        obj[k] = parseValue();
+        skipWs();
+        const sep = text.charCodeAt(i);
+        if (sep === 44) { i++; continue; }
+        if (sep === 125) { i++; return obj; }
+        throw new SyntaxError('Expected , or }');
+      }
+    }
+    if (c === 91) {
+      i++;
+      const arr = [];
+      skipWs();
+      if (i < n && text.charCodeAt(i) === 93) { i++; return arr; }
+      while (true) {
+        arr.push(parseValue());
+        skipWs();
+        const sep = text.charCodeAt(i);
+        if (sep === 44) { i++; continue; }
+        if (sep === 93) { i++; return arr; }
+        throw new SyntaxError('Expected , or ]');
+      }
+    }
+    if (c === 116 && text.slice(i, i + 4) === 'true') { i += 4; return true; }
+    if (c === 102 && text.slice(i, i + 5) === 'false') { i += 5; return false; }
+    if (c === 110 && text.slice(i, i + 4) === 'null') { i += 4; return null; }
+    if (c === 45 || (c >= 48 && c <= 57)) return parseNumber();
+    throw new SyntaxError('Unexpected token in JSON');
+  }
+  const val = parseValue();
+  skipWs();
+  if (i !== n) throw new SyntaxError('Trailing characters in JSON');
+  return val;
+}
+
+function stringifyJsonLossless(val, space = 0, depth = 0) {
+  if (val === null || val === undefined) return 'null';
+  if (val instanceof ExactInt) return val.raw;
+  if (typeof val === 'boolean') return val ? 'true' : 'false';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'null';
+  if (typeof val === 'string') return JSON.stringify(val);
+  const pad = space ? '\n' + ' '.repeat(space * (depth + 1)) : '';
+  const closePad = space ? '\n' + ' '.repeat(space * depth) : '';
+  const colon = space ? ': ' : ':';
+  if (Array.isArray(val)) {
+    if (val.length === 0) return '[]';
+    return '[' + pad + val.map(x => stringifyJsonLossless(x, space, depth + 1)).join(',' + pad) + closePad + ']';
+  }
+  if (typeof val === 'object') {
+    const keys = Object.keys(val).filter(k => val[k] !== undefined);
+    if (keys.length === 0) return '{}';
+    return '{' + pad + keys.map(k => JSON.stringify(k) + colon + stringifyJsonLossless(val[k], space, depth + 1)).join(',' + pad) + closePad + '}';
+  }
+  return 'null';
+}
+
+function formatQueryCell(v) {
+  if (v === null || v === undefined) return 'NULL';
+  if (v instanceof ExactInt) return v.raw;
+  if (typeof v === 'number') return !Number.isInteger(v) ? v.toFixed(4) : String(v);
+  if (typeof v === 'object') return stringifyJsonLossless(v, 0);
+  return String(v);
+}
+
+function renderQueryResultHtml(d) {
+  const cols = d.columns || [];
+  let html = '<table><thead><tr>' + cols.map(c => `<th>${escapeHtml(c)}</th>`).join('') + '</tr></thead><tbody>';
+  for (const row of (d.rows || [])) {
+    html += '<tr>' + cols.map((c, i) => {
+      // Rows are positional arrays when a column label repeats (e.g. JOIN a.id, b.id).
+      const v = Array.isArray(row) ? row[i] : row[c];
+      const str = formatQueryCell(v);
+      if (c === 'trace_id' && str.length >= 16) {
+        return `<td><a href="#" class="trace-jump" data-trace-id="${escapeHtml(str)}" style="color:var(--accent)">${escapeHtml(str.slice(0,16))}...</a></td>`;
+      }
+      const cls = c === 'status' ? (str === 'ERROR' ? 'err' : 'ok') : '';
+      return `<td class="${cls}">${escapeHtml(str)}</td>`;
+    }).join('') + '</tr>';
+  }
+  html += '</tbody></table>';
+  return html;
+}
+
+async function readJsonLossless(resp) {
+  return parseJsonLossless(await resp.text());
+}
+
 async function loadStats() {
   const r = await apiFetch('/api/v1/stats');
   if (!r.ok) {
     document.getElementById('statsGrid').innerHTML = '';
     return;
   }
-  const s = await r.json();
+  const s = await readJsonLossless(r);
   const cards = [
     ['Traces / Spans', `${s.total_traces} / ${s.total_spans}`, `${s.columnar_segments} .tseg segs`],
     ['Merkle-DAG Dedup', `${(s.merkle_dedup_savings_ratio||1).toFixed(2)}x`, `${s.merkle_unique_chunks} chunks (${s.merkle_dedup_message_refs} deduped)`],
@@ -209,7 +360,7 @@ async function executeQuery(q, { readOnly = false, recordExplicit = false } = {}
   const headers = {'Content-Type':'application/json'};
   if (readOnly) headers['X-TrajectDB-Read-Only'] = '1';
   const r = await apiFetch('/api/v1/query', { method: 'POST', headers, body: JSON.stringify({query: q}) });
-  const d = await r.json();
+  const d = await readJsonLossless(r);
   if (d.error) {
     if (recordExplicit && !readOnly) lastExplicitReadQuery = null;
     document.getElementById('queryMeta').innerHTML = `<span class="err">Error: ${escapeHtml(d.error)}</span>`;
@@ -220,27 +371,12 @@ async function executeQuery(q, { readOnly = false, recordExplicit = false } = {}
     const head = q.trim().replace(/^(--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*/g, '').split(/\s+/)[0]?.toUpperCase();
     lastExplicitReadQuery = (head === 'SELECT' || head === 'WITH' || head === 'SHOW' || head === 'DESCRIBE' || head === 'EXPLAIN') ? q : null;
   }
-  document.getElementById('queryMeta').textContent = `${d.row_count} rows in ${(d.elapsed_ms||0).toFixed(2)} ms · segments scanned=${d.segments_scanned}, pruned=${d.segments_pruned}`;
+  document.getElementById('queryMeta').textContent = `${d.row_count} rows in ${(Number(d.elapsed_ms)||0).toFixed(2)} ms · segments scanned=${d.segments_scanned}, pruned=${d.segments_pruned}`;
   if (d.text) {
     document.getElementById('queryResult').innerHTML = `<pre>${escapeHtml(d.text)}</pre>`;
     return;
   }
-  const cols = d.columns || [];
-  let html = '<table><thead><tr>' + cols.map(c => `<th>${escapeHtml(c)}</th>`).join('') + '</tr></thead><tbody>';
-  for (const row of (d.rows || [])) {
-    html += '<tr>' + cols.map((c, i) => {
-      // Rows are positional arrays when a column label repeats (e.g. JOIN a.id, b.id).
-      const v = Array.isArray(row) ? row[i] : row[c];
-      let str = v === null || v === undefined ? 'NULL' : (typeof v === 'number' && !Number.isInteger(v) ? v.toFixed(4) : String(v));
-      if (c === 'trace_id' && str.length >= 16) {
-        return `<td><a href="#" class="trace-jump" data-trace-id="${escapeHtml(str)}" style="color:var(--accent)">${escapeHtml(str.slice(0,16))}...</a></td>`;
-      }
-      const cls = c === 'status' ? (str === 'ERROR' ? 'err' : 'ok') : '';
-      return `<td class="${cls}">${escapeHtml(str)}</td>`;
-    }).join('') + '</tr>';
-  }
-  html += '</tbody></table>';
-  document.getElementById('queryResult').innerHTML = html;
+  document.getElementById('queryResult').innerHTML = renderQueryResultHtml(d);
 }
 
 async function runQuery() {
@@ -261,12 +397,12 @@ async function inspectTrace() {
   const view = document.getElementById('traceView');
   try {
     const [tr, ca] = await Promise.all([
-      apiFetch(`/api/v1/traces/${enc}/tree`).then(r => r.json()),
-      apiFetch(`/api/v1/traces/${enc}/cache`).then(r => r.json()),
+      apiFetch(`/api/v1/traces/${enc}/tree`).then(readJsonLossless),
+      apiFetch(`/api/v1/traces/${enc}/cache`).then(readJsonLossless),
     ]);
     view.innerHTML =
       `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(traceTreeText(tr))}</pre>` +
-      `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(JSON.stringify(ca, null, 2))}</pre>`;
+      `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(stringifyJsonLossless(ca, 2))}</pre>`;
   } catch (e) {
     view.innerHTML = `<span class="err">Trace view failed: ${escapeHtml(e && e.message ? e.message : e)}</span>`;
   }
@@ -279,10 +415,10 @@ const TRACE_TREE_JSON_MAX_DEPTH = 64;
 const TRACE_TREE_INDENT_CAP = 32;
 
 function traceTreeText(tr) {
-  if (!tr || typeof tr !== 'object' || !Array.isArray(tr.roots)) return JSON.stringify(tr, null, 2);
+  if (!tr || typeof tr !== 'object' || !Array.isArray(tr.roots)) return stringifyJsonLossless(tr, 2);
   if (Number(tr.max_depth) <= TRACE_TREE_JSON_MAX_DEPTH) {
     try {
-      return JSON.stringify(tr, null, 2);
+      return stringifyJsonLossless(tr, 2);
     } catch (_) {
       // Fall through to the flat listing.
     }
@@ -291,7 +427,7 @@ function traceTreeText(tr) {
   for (const k of Object.keys(tr)) {
     if (k !== 'roots') summary[k] = tr[k];
   }
-  const lines = [JSON.stringify(summary, null, 2), `spans (one per line, depth-first; * = critical path; indentation stops at depth ${TRACE_TREE_INDENT_CAP}):`];
+  const lines = [stringifyJsonLossless(summary, 2), `spans (one per line, depth-first; * = critical path; indentation stops at depth ${TRACE_TREE_INDENT_CAP}):`];
   const stack = [];
   for (let i = tr.roots.length - 1; i >= 0; i--) stack.push(tr.roots[i]);
   while (stack.length) {
@@ -300,7 +436,7 @@ function traceTreeText(tr) {
     const depth = Number(n.depth) || 0;
     let span;
     try {
-      span = JSON.stringify(n.span);
+      span = stringifyJsonLossless(n.span, 0);
     } catch (_) {
       span = '(span too deeply nested to show)';
     }
@@ -315,8 +451,8 @@ async function createReplay() {
   const tid = document.getElementById('traceIdInput').value.trim();
   const step = document.getElementById('replayStepInput').value || 1;
   if (!tid) return;
-  const r = await apiFetch(`/api/v1/replay/${encodeURIComponent(tid)}/${encodeURIComponent(step)}`, { method: 'POST', headers: {'Content-Type':'application/json'} }).then(r => r.json());
-  document.getElementById('traceView').innerHTML = `<h3>Forkable Replay Plan (Step ${escapeHtml(step)})</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  const r = await apiFetch(`/api/v1/replay/${encodeURIComponent(tid)}/${encodeURIComponent(step)}`, { method: 'POST', headers: {'Content-Type':'application/json'} }).then(readJsonLossless);
+  document.getElementById('traceView').innerHTML = `<h3>Forkable Replay Plan (Step ${escapeHtml(step)})</h3><pre>${escapeHtml(stringifyJsonLossless(r, 2))}</pre>`;
 }
 
 async function runDiff() {
@@ -326,8 +462,8 @@ async function runDiff() {
   const r = await apiFetch('/api/v1/experiments/diff', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({exp_a, exp_b, metric})
-  }).then(r => r.json());
-  document.getElementById('diffView').innerHTML = `<pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  }).then(readJsonLossless);
+  document.getElementById('diffView').innerHTML = `<pre>${escapeHtml(stringifyJsonLossless(r, 2))}</pre>`;
 }
 
 async function runHybrid() {
@@ -335,16 +471,16 @@ async function runHybrid() {
   const r = await apiFetch('/api/v1/search/hybrid', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({query, limit: 15})
-  }).then(r => r.json());
-  document.getElementById('clusterView').innerHTML = `<h3>Hybrid BM25 + HNSW RRF Results</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  }).then(readJsonLossless);
+  document.getElementById('clusterView').innerHTML = `<h3>Hybrid BM25 + HNSW RRF Results</h3><pre>${escapeHtml(stringifyJsonLossless(r, 2))}</pre>`;
 }
 
 async function runClusters() {
   const r = await apiFetch('/api/v1/failures/cluster', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({k: 3})
-  }).then(r => r.json());
-  document.getElementById('clusterView').innerHTML = `<h3>Semantic Failure Clusters (k-means++ over HNSW/Sketch Embeddings)</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  }).then(readJsonLossless);
+  document.getElementById('clusterView').innerHTML = `<h3>Semantic Failure Clusters (k-means++ over HNSW/Sketch Embeddings)</h3><pre>${escapeHtml(stringifyJsonLossless(r, 2))}</pre>`;
 }
 
 async function compactDb() {
