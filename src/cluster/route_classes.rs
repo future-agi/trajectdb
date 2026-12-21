@@ -133,6 +133,12 @@ pub const DEDICATED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/robotics/episodes/{id}/lerobot"),
     ("GET", "/api/v1/admin/migrations"),
     ("POST", "/api/v1/admin/migrations/record"),
+    ("POST", "/api/v1/branches/{id}/spans"),
+    ("GET", "/api/v1/branches/{id}/spans"),
+    ("GET", "/api/v1/branches/{id}/traces/{id}"),
+    ("GET", "/api/v1/iceberg/schedules"),
+    ("POST", "/api/v1/iceberg/schedules"),
+    ("DELETE", "/api/v1/iceberg/schedules/{id}"),
 ];
 
 const MERKLE_REASON: &str = "Merkle-DAG analyses count shared DAG nodes, rank across every \
@@ -217,6 +223,7 @@ pub fn classify(method: &str, path: &str, body: &[u8]) -> Option<RouteRule> {
             ("POST", ["rollups" | "sources" | "cdc-sinks"]) => rule(Reference, Write),
             ("DELETE", ["rollups" | "sources" | "cdc-sinks", _]) => rule(Reference, Write),
             ("GET", ["cdc-sinks", "stats"]) => rule(NodeLocalAdmin, Read),
+            ("POST", ["cdc-sinks", _, "replay-dlq"]) => rule(NodeLocalAdmin, Write),
             ("GET", ["rollups", _, "query"]) => refused(ROLLUP_QUERY_REASON),
             _ => None,
         },
@@ -603,6 +610,7 @@ mod tests {
             ("GET", "/api/v1/streaming/cdc-sinks", "reference", Read),
             ("POST", "/api/v1/streaming/cdc-sinks", "reference", Write),
             ("GET", "/api/v1/streaming/cdc-sinks/stats", "node_local_admin", Read),
+            ("POST", "/api/v1/streaming/cdc-sinks/c1/replay-dlq", "node_local_admin", Write),
             ("DELETE", "/api/v1/streaming/cdc-sinks/c1", "reference", Write),
             ("GET", "/api/v1/cluster/geo/policies", "reference", Read),
             ("POST", "/api/v1/cluster/geo/policies", "reference", Write),

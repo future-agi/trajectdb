@@ -29,6 +29,15 @@ use crate::storage::vector::{HnswIndex, VectorHit};
 /// Most IDs kept. Updates past it stay out of IVF results until the next `.tivf` build.
 pub(super) const MAX_IVF_DELTA_IDS: usize = 50_000;
 
+/// Span attribute keys checked when pre-filtering IVF delta entries by `tenant_id`.
+pub(super) const TENANT_ATTR_KEYS: [&str; 5] = [
+    "project_id",
+    "org_id",
+    "workspace_id",
+    "customer_id",
+    "tenant_id",
+];
+
 fn unpack(id: &[u8; 24]) -> (TraceId, SpanId) {
     let mut trace = [0u8; 16];
     trace.copy_from_slice(&id[..16]);
@@ -37,16 +46,50 @@ fn unpack(id: &[u8; 24]) -> (TraceId, SpanId) {
     (TraceId(trace), SpanId(span))
 }
 
+/// Fixed-size set of hashed tenant tags stored per delta entry (`<= 5` hashes, 48 bytes inline,
+/// zero heap allocation). Matches the `.tivf` base-list `tenant_hash_u64` filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeltaTenantHashes {
+    hashes: [u64; TENANT_ATTR_KEYS.len()],
+    len: u8,
+}
+
+impl DeltaTenantHashes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn push_str(&mut self, value: &str) {
+        if value.is_empty() || (self.len as usize) >= self.hashes.len() {
+            return;
+        }
+        let h = crate::storage::ivf_vector::tenant_hash_u64(value);
+        if self.hashes[..self.len as usize].contains(&h) {
+            return;
+        }
+        self.hashes[self.len as usize] = h;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn contains_hash(&self, h: u64) -> bool {
+        self.hashes[..self.len as usize].contains(&h)
+    }
+}
+
 /// Record `(trace_id, span_id)` after its explicit embedding was indexed, when the attached IVF
 /// index masks that ID (the indexed vector is an older version).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn note_indexed(
     delta: &mut HashSet<[u8; 24]>,
     delta_vectors: &mut HashMap<[u8; 24], Vec<f32>>,
+    delta_tenants: &mut HashMap<[u8; 24], DeltaTenantHashes>,
     ivf: Option<&IvfVectorIndex>,
     hnsw_dim: usize,
     trace_id: TraceId,
     span_id: SpanId,
     vector: &[f32],
+    tenant_tags: DeltaTenantHashes,
 ) {
     if let Some(ivf) = ivf
         && ivf.dim() == vector.len()
@@ -54,8 +97,8 @@ pub(super) fn note_indexed(
     {
         let id = pack_ivf_id(trace_id, span_id);
         // The cap limits new IDs, not updates to an ID already being tracked. In particular, a
-        // dimension-mismatched sidecar vector must continue to follow the span's latest update
-        // after the delta reaches its cap.
+        // dimension-mismatched sidecar vector and tenant hashes must continue to follow the span's
+        // latest update after the delta reaches its cap.
         if delta.contains(&id) || delta.len() < MAX_IVF_DELTA_IDS {
             delta.insert(id);
             // HNSW cannot hold an explicit vector whose dimension differs from its configured
@@ -63,9 +106,24 @@ pub(super) fn note_indexed(
             // scores it without changing HNSW's dimension or its persisted format.
             if ivf.dim() != hnsw_dim {
                 delta_vectors.insert(id, vector.to_vec());
+            } else {
+                delta_vectors.remove(&id);
+            }
+            if tenant_tags.is_empty() {
+                delta_tenants.remove(&id);
+            } else {
+                delta_tenants.insert(id, tenant_tags);
             }
         }
     }
+}
+
+/// Drop tenant hashes for any ID no longer present in `delta`.
+pub(super) fn prune_tenants(
+    delta_tenants: &mut HashMap<[u8; 24], DeltaTenantHashes>,
+    delta: &HashSet<[u8; 24]>,
+) {
+    delta_tenants.retain(|id, _| delta.contains(id));
 }
 
 /// Drop IDs whose vector left HNSW (a delete, or the first half of an update).
@@ -224,23 +282,37 @@ pub(super) fn hits(
     limit: usize,
     distance: impl FnMut(&[f32]) -> Option<(f32, f32)>,
 ) -> Vec<VectorHit> {
-    hits_with_vectors(delta, &HashMap::new(), hnsw, limit, distance)
+    hits_with_vectors(delta, &HashMap::new(), &HashMap::new(), hnsw, limit, None, distance)
 }
 
 /// Like [`hits`], also scoring explicit vectors whose dimension does not match HNSW's.
+/// When `tenant_id` is `Some(want)`, entries are pre-filtered via `delta_tenants` before scoring
+/// and before cutting the top-`limit` shortlist so other tenants' updates never starve or alter
+/// the caller's top-`limit`.
 pub(super) fn hits_with_vectors(
     delta: &HashSet<[u8; 24]>,
     delta_vectors: &HashMap<[u8; 24], Vec<f32>>,
+    delta_tenants: &HashMap<[u8; 24], DeltaTenantHashes>,
     hnsw: &HnswIndex,
     limit: usize,
+    tenant_id: Option<&str>,
     mut distance: impl FnMut(&[f32]) -> Option<(f32, f32)>,
 ) -> Vec<VectorHit> {
     if limit == 0 {
         return Vec::new();
     }
+    let want_hash = tenant_id.map(crate::storage::ivf_vector::tenant_hash_u64);
     let mut best: BinaryHeap<Ranked> =
         BinaryHeap::with_capacity(limit.min(delta.len()).saturating_add(1));
     for id in delta {
+        if let Some(wh) = want_hash {
+            let matches = delta_tenants
+                .get(id)
+                .is_some_and(|tags| tags.contains_hash(wh));
+            if !matches {
+                continue;
+            }
+        }
         let (trace_id, span_id) = unpack(id);
         let vector = delta_vectors
             .get(id)
@@ -374,7 +446,7 @@ mod tests {
         let packed = pack_ivf_id(trace_id, span_id);
         let delta = HashSet::from([packed]);
         let vectors = HashMap::from([(packed, vec![0.0, 1.0, 0.0, 0.0])]);
-        let got = hits_with_vectors(&delta, &vectors, &hnsw, 1, |v| {
+        let got = hits_with_vectors(&delta, &vectors, &HashMap::new(), &hnsw, 1, None, |v| {
             Some((1.0 - v[1], v[1]))
         });
         assert_eq!(got.len(), 1);
@@ -417,25 +489,35 @@ mod tests {
         delta.insert(packed);
         assert_eq!(delta.len(), MAX_IVF_DELTA_IDS);
         let mut vectors = HashMap::new();
+        let mut tenants = HashMap::new();
+        let mut tags_a = DeltaTenantHashes::default();
+        tags_a.push_str("tenant_a");
+        let mut tags_b = DeltaTenantHashes::default();
+        tags_b.push_str("tenant_b");
         note_indexed(
             &mut delta,
             &mut vectors,
+            &mut tenants,
             Some(&ivf),
             128,
             trace_id,
             span_id,
             &[0.1, 0.2],
+            tags_a,
         );
         note_indexed(
             &mut delta,
             &mut vectors,
+            &mut tenants,
             Some(&ivf),
             128,
             trace_id,
             span_id,
             &[0.3, 0.4],
+            tags_b,
         );
         assert_eq!(vectors.get(&packed), Some(&vec![0.3, 0.4]));
+        assert_eq!(tenants.get(&packed), Some(&tags_b));
 
         drop(ivf);
         let _ = std::fs::remove_file(path);
@@ -488,7 +570,7 @@ mod tests {
         assert!(!kept_vectors.contains_key(&erased_id));
         assert!(!kept_vectors.contains_key(&erased_trace_id));
         assert_eq!(
-            hits_with_vectors(&kept_delta, &kept_vectors, &hnsw, 1, |v| {
+            hits_with_vectors(&kept_delta, &kept_vectors, &HashMap::new(), &hnsw, 1, None, |v| {
                 Some((v[0], v[1]))
             })
             .len(),
@@ -568,5 +650,47 @@ mod tests {
         let ivf_hits = vec![hit(1, 0.1), hit(2, 0.3)];
         let got = merge(ivf_hits, Vec::new(), 1);
         assert_eq!(got.len(), 2, "IVF hits are already cut to k by the index");
+    }
+
+    #[test]
+    fn hits_pre_filter_by_tenant_before_cutting_shortlist() {
+        let mut hnsw = HnswIndex::new(2, DistanceMetric::Cosine);
+        let mut delta = HashSet::new();
+        let mut tenants = HashMap::new();
+        let mut tags_a = DeltaTenantHashes::default();
+        tags_a.push_str("tenant_a");
+        // 100 tenant_a entries all closer than tenant_b's entry.
+        for n in 1u8..=100 {
+            let (t, s) = id(n);
+            let packed = pack_ivf_id(t, s);
+            hnsw.insert(t, s, &[0.0001 * f32::from(n), 1.0]);
+            delta.insert(packed);
+            tenants.insert(packed, tags_a);
+        }
+        let (tb, sb) = id(200);
+        let packed_b = pack_ivf_id(tb, sb);
+        hnsw.insert(tb, sb, &[0.5, 1.0]);
+        delta.insert(packed_b);
+        let mut tags_b = DeltaTenantHashes::default();
+        tags_b.push_str("tenant_b");
+        tenants.insert(packed_b, tags_b);
+
+        let mut scored = 0usize;
+        let got = hits_with_vectors(
+            &delta,
+            &HashMap::new(),
+            &tenants,
+            &hnsw,
+            1,
+            Some("tenant_b"),
+            |v| {
+                scored += 1;
+                Some((v[0], 1.0 - v[0]))
+            },
+        );
+        assert_eq!(scored, 1, "only matching tenant entries are scored");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].trace_id, tb);
+        assert_eq!(got[0].span_id, sb);
     }
 }

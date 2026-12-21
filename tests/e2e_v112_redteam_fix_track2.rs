@@ -3305,10 +3305,12 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
         let mut parent = make_span(tid, parent_sid, "gpt-4o", i * 2);
         parent.user_id = format!("user-{}", i % 2);
         parent.conversation_id = format!("conv-{i}");
+        parent.output_text = format!("resp-{i}");
         let mut child = make_span(tid, child_sid, "gpt-4o", i * 2 + 1);
         child.parent_span_id = Some(parent_sid);
         child.user_id = format!("user-{}", i % 2);
         child.conversation_id = format!("conv-{i}");
+        child.output_text = format!("resp-child-{i}");
         writer_dbs[shard].ingest_spans(vec![parent, child]).unwrap();
         let score = EvalScore {
             score_id: format!("score-{i}"),
@@ -3360,6 +3362,11 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
     let sql_cases: &[(&str, &str, i64)] = &[
         ("control_spans", "SELECT count() AS cnt FROM spans", 16),
         (
+            "late_payload_dremel",
+            "SELECT model, count() AS cnt, any(output_text) AS sample_out FROM spans GROUP BY model ORDER BY cnt DESC LIMIT 1",
+            16,
+        ),
+        (
             "spans_join_scores",
             "SELECT count() AS cnt FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id",
             16,
@@ -3394,9 +3401,19 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
             );
             let routed_after = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
             let fb_after = coord_ro.state().reader_fallback_queries.load(Ordering::Relaxed);
+            let min_reader_hops = if name == "late_payload_dremel" {
+                // Pass 1 scans 2 shards + Pass 2 late-payload hydration scans 2 shards = 4 reader calls.
+                assert!(
+                    body.contains("resp-"),
+                    "late-payload pass 2 must hydrate output_text from readers: {body}"
+                );
+                4
+            } else {
+                1
+            };
             assert!(
-                routed_after > routed_before,
-                "{name} (pref={pref_hdr:?}) must route to readers (routed {routed_before} -> {routed_after})"
+                routed_after >= routed_before + min_reader_hops,
+                "{name} (pref={pref_hdr:?}) must route to readers (routed {routed_before} -> {routed_after}, need +{min_reader_hops})"
             );
             assert_eq!(fb_after, fb_before, "{name} must never fall back under readers_only");
         }
@@ -3596,7 +3613,10 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
         );
     }
 
+    // Under `prefer_readers`, key-routed REST reads go directly to writers so single-key lookups
+    // stay fresh and never record reader fallback even when readers are down.
     let fb_before = coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed);
+    let routed_before = coord_pref.state().reader_routed_queries.load(Ordering::Relaxed);
     let (code, body) = http_req(
         &coord_pref.addr,
         "GET",
@@ -3604,11 +3624,17 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
         &[],
         "",
     );
-    assert_eq!(code, 200, "prefer_readers GET trace fallback: {body}");
+    assert_eq!(code, 200, "prefer_readers GET trace direct writer read: {body}");
     assert!(body.contains(&sample_trace_hex));
-    assert!(
-        coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed) > fb_before,
-        "prefer_readers GET trace fallback must record fallback metric"
+    assert_eq!(
+        coord_pref.state().reader_routed_queries.load(Ordering::Relaxed),
+        routed_before,
+        "prefer_readers GET trace must not route to readers"
+    );
+    assert_eq!(
+        coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed),
+        fb_before,
+        "prefer_readers GET trace goes straight to writers without fallback"
     );
 
     coord_ro.stop();
@@ -3732,30 +3758,32 @@ fn non_multiraft_mutating_sql_does_not_failover_after_in_flight_disconnect() {
     let _ = j2.join();
 }
 
-/// Under `prefer_readers`, a 404 from a stateless reader that has not yet tailed a newly
-/// written trace must fall back to the owning writer and return 200 rather than surfacing a
-/// stale `not found` error.
+/// Under `prefer_readers`, key-routed REST reads (`GET /api/v1/traces/<id>`, etc.) must stay
+/// direct to owning writers so newly appended spans and untailed traces never receive stale
+/// 200/404 answers from stateless readers, while `/api/v1/query` reader 400/404 misses fall
+/// back cleanly to writers.
 #[test]
-fn prefer_readers_falls_back_to_writer_on_untailed_trace_404() {
+fn prefer_readers_keeps_key_routed_reads_fresh_and_falls_back_on_query_400_404() {
     use trajectdb::server::http::start_multi_shard_reader;
 
-    let dir = unique_temp_dir("prefer_readers_trace_404_fallback");
+    let dir = unique_temp_dir("prefer_readers_fresh_key_and_query_404");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let mut wcfg = DbConfig::new(dir.join("writer"));
     wcfg.cold_store = Some(Arc::clone(&store));
     wcfg.object_store_primary = true;
-    wcfg.object_store_prefix = "pref-404/shard-0".into();
+    wcfg.object_store_prefix = "pref-fresh/shard-0".into();
     let writer_db = TrajectDb::open(wcfg).unwrap();
-    let old_tid = TraceId::new_random();
+    let existing_tid = TraceId::new_random();
+    let first_sid = SpanId::new_random();
     writer_db
-        .ingest_spans(vec![make_span(old_tid, SpanId::new_random(), "gpt-4o", 1)])
+        .ingest_spans(vec![make_span(existing_tid, first_sid, "gpt-4o", 1)])
         .unwrap();
     writer_db.flush().unwrap();
 
     let mut rcfg = DbConfig::new(dir.join("reader")).with_read_only(true);
     rcfg.cold_store = Some(Arc::clone(&store));
     rcfg.object_store_primary = true;
-    rcfg.object_store_prefix = "pref-404/shard-0".into();
+    rcfg.object_store_prefix = "pref-fresh/shard-0".into();
     let reader_db = Arc::new(TrajectDb::open(rcfg).unwrap());
     let reader_srv =
         start_multi_shard_reader(HashMap::from([(0usize, reader_db)]), "127.0.0.1:0", 2).unwrap();
@@ -3770,22 +3798,31 @@ fn prefer_readers_falls_back_to_writer_on_untailed_trace_404() {
         .with_reader_pool(vec![format!("http://{}", reader_srv.addr)]);
     let coord = spawn_coordinator_with_config(ring, coord_cfg).unwrap();
 
-    // Flushed trace is served directly from the reader.
-    let (code_old, body_old) = http_req(
+    // Append a second span to `existing_tid` without flushing: the reader would return a stale
+    // 200 with only `first_sid`, whereas `prefer_readers` must serve the fresh writer state.
+    let second_sid = SpanId::new_random();
+    writer_db
+        .ingest_spans(vec![make_span(existing_tid, second_sid, "gpt-4o", 2)])
+        .unwrap();
+    let (code_existing, body_existing) = http_req(
         &coord.addr,
         "GET",
-        &format!("/api/v1/traces/{}", old_tid.to_hex()),
+        &format!("/api/v1/traces/{}", existing_tid.to_hex()),
         &[],
         "",
     );
-    assert_eq!(code_old, 200, "flushed trace from reader: {body_old}");
-    assert_eq!(coord.state().reader_routed_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(code_existing, 200, "fresh existing trace from writer: {body_existing}");
+    assert!(
+        body_existing.contains(&first_sid.to_hex()) && body_existing.contains(&second_sid.to_hex()),
+        "prefer_readers must serve both spans fresh from writer (no stale 200 from reader): {body_existing}"
+    );
+    assert_eq!(coord.state().reader_routed_queries.load(Ordering::Relaxed), 0);
     assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 0);
 
-    // Newly written trace (unflushed -> reader returns 404) falls back cleanly to writer -> 200.
+    // Brand-new untailed trace also reads directly from the writer -> 200.
     let fresh_tid = TraceId::new_random();
     writer_db
-        .ingest_spans(vec![make_span(fresh_tid, SpanId::new_random(), "gpt-4o", 2)])
+        .ingest_spans(vec![make_span(fresh_tid, SpanId::new_random(), "gpt-4o", 3)])
         .unwrap();
     let (code_fresh, body_fresh) = http_req(
         &coord.addr,
@@ -3794,11 +3831,28 @@ fn prefer_readers_falls_back_to_writer_on_untailed_trace_404() {
         &[],
         "",
     );
-    assert_eq!(
-        code_fresh, 200,
-        "prefer_readers must fall back to writer when reader returns 404 on untailed trace: {body_fresh}"
-    );
+    assert_eq!(code_fresh, 200, "untailed trace from writer: {body_fresh}");
     assert!(body_fresh.contains(&fresh_tid.to_hex()), "{body_fresh}");
+    assert_eq!(coord.state().reader_routed_queries.load(Ordering::Relaxed), 0);
+
+    // Meanwhile, a `/api/v1/query` against a newly created custom table that the reader has not
+    // yet tailed receives a reader 400/404 miss and falls back cleanly to the writer.
+    writer_db
+        .query("CREATE TABLE untailed_tbl (id Int64, note String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    writer_db
+        .query("INSERT INTO untailed_tbl VALUES (7, 'fresh-row')")
+        .unwrap();
+    let (code_q, body_q) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        r#"{"query":"SELECT count() AS cnt FROM untailed_tbl"}"#,
+    );
+    assert_eq!(code_q, 200, "prefer_readers query 400/404 fallback: {body_q}");
+    let vq = json::parse(&body_q).unwrap();
+    assert_eq!(json_first_row_i64(&vq, "cnt"), Some(1), "{body_q}");
     assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 1);
 
     coord.stop();

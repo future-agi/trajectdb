@@ -3588,3 +3588,508 @@ fn pgwire_tableless_cast_expressions_are_computed_not_echoed() {
     pg.stop();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn pg_extract_err_field(body: &[u8], target: u8) -> String {
+    let mut pos = 0usize;
+    while pos < body.len() && body[pos] != 0 {
+        let field = body[pos];
+        pos += 1;
+        let z = body[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(body.len() - pos);
+        let val = String::from_utf8_lossy(&body[pos..pos + z]).to_string();
+        pos += z + 1;
+        if field == target {
+            return val;
+        }
+    }
+    String::new()
+}
+
+#[derive(Debug)]
+struct PgStartupError {
+    code: String,
+    message: String,
+    params_before_error: BTreeMap<String, String>,
+    saw_auth_ok: bool,
+}
+
+fn pg_try_connect_with_params_and_password(
+    addr: &str,
+    params: &[(&str, &str)],
+    cleartext_password: Option<&str>,
+) -> std::result::Result<(TcpStream, BTreeMap<String, String>), PgStartupError> {
+    let mut s = TcpStream::connect(addr).expect("connect pgwire");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&196608u32.to_be_bytes()); // v3.0
+    for (k, v) in params {
+        payload.extend_from_slice(k.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(v.as_bytes());
+        payload.push(0);
+    }
+    payload.push(0);
+    let total_len = (payload.len() + 4) as u32;
+    s.write_all(&total_len.to_be_bytes()).unwrap();
+    s.write_all(&payload).unwrap();
+    s.flush().unwrap();
+
+    let mut server_params = BTreeMap::new();
+    let mut saw_auth_ok = false;
+    loop {
+        let (tag, body) = pg_read_msg(&mut s);
+        match tag {
+            b'R' => {
+                if body.len() >= 4 {
+                    let auth_code = u32::from_be_bytes(body[0..4].try_into().unwrap());
+                    if auth_code == 0 {
+                        saw_auth_ok = true;
+                    } else if auth_code == 3 {
+                        let pw = cleartext_password
+                            .expect("server requested cleartext password but none was supplied");
+                        let mut pw_buf = pw.as_bytes().to_vec();
+                        pw_buf.push(0);
+                        pg_write_msg(&mut s, b'p', &pw_buf);
+                        s.flush().unwrap();
+                    }
+                }
+            }
+            b'S' => {
+                let mut parts = body.split(|&b| b == 0);
+                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                    server_params.insert(
+                        String::from_utf8_lossy(k).to_string(),
+                        String::from_utf8_lossy(v).to_string(),
+                    );
+                }
+            }
+            b'K' => {}
+            b'Z' => return Ok((s, server_params)),
+            b'E' => {
+                // Verify prompt socket close (not a 10s read timeout) with no trailing frames.
+                s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                let mut extra = [0u8; 1];
+                match s.read(&mut extra) {
+                    Ok(0) => {}
+                    Ok(n) => panic!(
+                        "server must close connection after startup ErrorResponse without sending more frames (got {n} bytes)"
+                    ),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        panic!("server kept connection open after startup ErrorResponse: {e}");
+                    }
+                    Err(_) => {}
+                }
+                return Err(PgStartupError {
+                    code: pg_extract_err_code(&body),
+                    message: pg_extract_err_field(&body, b'M'),
+                    params_before_error: server_params,
+                    saw_auth_ok,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pg_try_connect_with_params(
+    addr: &str,
+    params: &[(&str, &str)],
+) -> std::result::Result<(TcpStream, BTreeMap<String, String>), PgStartupError> {
+    pg_try_connect_with_params_and_password(addr, params, None)
+}
+
+#[test]
+fn pgwire_rejects_non_utf8_client_encoding_at_startup_and_set() {
+    let dir = temp_dir("pg-client-encoding-utf8");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE enc (id UInt32, s String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO enc VALUES (1, 'café'), (2, 'Äpfel')")
+        .unwrap();
+    let pg = spawn_pgwire_server_with_config(db, PgWireConfig::new("127.0.0.1:0")).unwrap();
+
+    // 1. Non-UTF-8 StartupMessage parameters (direct and via options=-c) must fail closed
+    //    before AuthenticationOk, ParameterStatus, or ReadyForQuery.
+    let bad_startups: &[&[(&str, &str)]] = &[
+        &[("user", "trajectdb"), ("client_encoding", "LATIN1")],
+        &[("user", "trajectdb"), ("client_encoding", "latin1")],
+        &[("user", "trajectdb"), ("CLIENT_ENCODING", "WIN1252")],
+        &[("user", "trajectdb"), ("client_encoding", "ISO_8859_1")],
+        &[("user", "trajectdb"), ("client_encoding", "LATIN9")],
+        &[("user", "trajectdb"), ("options", "-c client_encoding=LATIN1")],
+        &[("user", "trajectdb"), ("options", "-c client-encoding=LATIN1")],
+        &[("user", "trajectdb"), ("options", "--client-encoding=WIN1252")],
+        &[
+            ("user", "trajectdb"),
+            ("client_encoding", "UTF8"),
+            ("options", "-c client_encoding=LATIN1"),
+        ],
+    ];
+    for startup_params in bad_startups {
+        let Err(err) = pg_try_connect_with_params(&pg.addr, startup_params) else {
+            panic!("non-UTF-8 startup must fail: {startup_params:?}");
+        };
+        assert_eq!(err.code, "22023", "{startup_params:?}: {err:?}");
+        assert!(
+            err.message.contains("UTF8"),
+            "error message must mention UTF8: {err:?}"
+        );
+        assert!(
+            err.params_before_error.is_empty(),
+            "must never emit ParameterStatus before rejecting startup encoding: {err:?}"
+        );
+        assert!(
+            !err.saw_auth_ok,
+            "must reject startup encoding before AuthenticationOk: {err:?}"
+        );
+    }
+
+    // 2. UTF-8 and C/POSIX-locale SQL_ASCII startup spellings succeed and canonicalize to UTF8.
+    let ok_startups: &[&[(&str, &str)]] = &[
+        &[("user", "trajectdb"), ("client_encoding", "UTF8")],
+        &[("user", "trajectdb"), ("client_encoding", "utf-8")],
+        &[("user", "trajectdb"), ("client_encoding", "UTF_8")],
+        &[("user", "trajectdb"), ("client_encoding", "UNICODE")],
+        &[("user", "trajectdb"), ("client_encoding", "SQL_ASCII")],
+        &[("user", "trajectdb"), ("client_encoding", "sql_ascii")],
+        &[("user", "trajectdb"), ("client_encoding", "DEFAULT")],
+        &[("user", "trajectdb"), ("options", "-c client_encoding=utf-8")],
+        &[("user", "trajectdb"), ("options", "-c client-encoding=SQL_ASCII")],
+    ];
+    for startup_params in ok_startups {
+        let (mut s, reported) = pg_connect_with_params(&pg.addr, startup_params);
+        assert_eq!(
+            reported.get("client_encoding").map(String::as_str),
+            Some("UTF8"),
+            "{startup_params:?}"
+        );
+        for probe in [
+            "SHOW client_encoding",
+            "SELECT current_setting('client_encoding')",
+            "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'client_encoding'",
+        ] {
+            let r = pg_simple(&mut s, probe);
+            assert_eq!(r.error_code, None, "{probe}");
+            assert_eq!(
+                r.rows,
+                vec![vec![Some(b"UTF8".to_vec())]],
+                "{startup_params:?} / {probe}"
+            );
+        }
+    }
+
+    // 3. Mid-session SET client_encoding / SET NAMES / set_config rejections across Simple
+    //    and Extended protocols, keeping session encoding UTF8 and exact UTF-8 results.
+    let run = |s: &mut TcpStream, sql: &str, extended: bool| {
+        if extended {
+            pg_ext_query(s, sql, &[], &[], &[], &[])
+        } else {
+            pg_simple(s, sql)
+        }
+    };
+    for extended in [false, true] {
+        let (mut s, reported) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
+        assert_eq!(reported.get("client_encoding").map(String::as_str), Some("UTF8"));
+
+        for sql in [
+            "SET client_encoding TO 'LATIN1'",
+            "SET client_encoding = 'LATIN1'",
+            "SET SESSION client_encoding TO 'WIN1252'",
+            "SET LOCAL client_encoding = 'ISO_8859_1'",
+            "SET \"client_encoding\" = 'LATIN9'",
+            "SET client_encoding tO 'LATIN1'",
+            "SET client_encoding TO 'a=b'",
+            "SET NAMES 'LATIN1'",
+            "SET NAMES LATIN1",
+            "SET SESSION NAMES 'WIN1252'",
+            "SET LOCAL NAMES 'LATIN1'",
+            "/* driver */ SET client_encoding = 'LATIN1'",
+        ] {
+            let r = run(&mut s, sql, extended);
+            assert_eq!(r.error_code.as_deref(), Some("22023"), "extended={extended}: {sql}");
+            assert!(
+                r.params.is_empty(),
+                "rejected SET must not emit ParameterStatus: {sql}"
+            );
+            assert_eq!(r.ready_status, b'I', "extended={extended}: {sql}");
+        }
+
+        let sc = run(&mut s, "SELECT set_config('client_encoding', 'LATIN1', false)", extended);
+        assert_eq!(sc.error_code.as_deref(), Some("0A000"), "extended={extended}");
+        assert!(sc.params.is_empty());
+        assert_eq!(sc.ready_status, b'I');
+
+        // Session stays UTF8 and reads exact UTF-8 strings without mojibake.
+        assert_eq!(
+            run(&mut s, "SHOW client_encoding", extended).rows,
+            vec![vec![Some(b"UTF8".to_vec())]]
+        );
+        assert_eq!(
+            run(&mut s, "SELECT s FROM enc WHERE id = 1", extended).rows,
+            vec![vec![Some("café".as_bytes().to_vec())]]
+        );
+        assert_eq!(
+            run(&mut s, "SELECT s FROM enc WHERE id = 2", extended).rows,
+            vec![vec![Some("Äpfel".as_bytes().to_vec())]]
+        );
+        assert_eq!(
+            run(&mut s, "SELECT count(*) FROM enc WHERE s = 'café'", extended).rows,
+            vec![vec![Some(b"1".to_vec())]]
+        );
+
+        // Inside an explicit transaction, a rejected SET aborts the transaction cleanly.
+        assert_eq!(run(&mut s, "BEGIN", extended).ready_status, b'T');
+        let in_tx = run(&mut s, "SET client_encoding TO 'LATIN1'", extended);
+        assert_eq!(in_tx.error_code.as_deref(), Some("22023"));
+        assert!(in_tx.params.is_empty());
+        assert_eq!(in_tx.ready_status, b'E');
+        assert_eq!(run(&mut s, "ROLLBACK", extended).ready_status, b'I');
+        assert_eq!(
+            run(&mut s, "SHOW client_encoding", extended).rows,
+            vec![vec![Some(b"UTF8".to_vec())]]
+        );
+
+        // UTF-8 / SQL_ASCII SET / bare SET NAMES / RESET spellings succeed and report canonical UTF8.
+        for ok_sql in [
+            "SET client_encoding TO 'UTF8'",
+            "SET client_encoding = 'utf-8'",
+            "SET client_encoding TO 'UNICODE'",
+            "SET client_encoding TO 'SQL_ASCII'",
+            "SET client_encoding TO DEFAULT",
+            "SET NAMES",
+            "SET NAMES 'UTF8'",
+            "SET NAMES 'utf-8'",
+            "SET NAMES 'UNICODE'",
+            "SET NAMES 'SQL_ASCII'",
+            "SET NAMES DEFAULT",
+            "RESET client_encoding",
+        ] {
+            let r = run(&mut s, ok_sql, extended);
+            assert_eq!(r.error_code, None, "extended={extended}: {ok_sql}");
+            assert!(
+                r.params.iter().any(|(k, v)| k == "client_encoding" && v == "UTF8"),
+                "expected canonical ParameterStatus(client_encoding=UTF8) for {ok_sql}: {:?}",
+                r.params
+            );
+            assert_eq!(
+                run(&mut s, "SHOW client_encoding", extended).rows,
+                vec![vec![Some(b"UTF8".to_vec())]]
+            );
+        }
+    }
+
+    // 4. Positive control: UTF-8 INSERT + WHERE + SELECT round-trip `café`, `Äpfel`, `naïve`
+    //    without U+FFFD replacement over both Simple and Extended protocols.
+    let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb"), ("client_encoding", "UTF-8")]);
+    assert_eq!(pg_simple(&mut s, "INSERT INTO enc VALUES (3, 'naïve')").error_code, None);
+    assert_eq!(
+        pg_ext_query(
+            &mut s,
+            "INSERT INTO enc VALUES ($1, $2)",
+            &[23, 25],
+            &[0, 0],
+            &[Some(b"4"), Some("naïve".as_bytes())],
+            &[0],
+        )
+        .error_code,
+        None
+    );
+    assert_eq!(
+        pg_simple(&mut s, "SELECT s FROM enc WHERE id = 3").rows,
+        vec![vec![Some("naïve".as_bytes().to_vec())]]
+    );
+    assert_eq!(
+        pg_ext_query(
+            &mut s,
+            "SELECT count(*) FROM enc WHERE s = $1",
+            &[25],
+            &[0],
+            &[Some("naïve".as_bytes())],
+            &[0],
+        )
+        .rows,
+        vec![vec![Some(b"2".to_vec())]]
+    );
+    assert_eq!(
+        pg_simple(&mut s, "SELECT s FROM enc ORDER BY id").rows,
+        vec![
+            vec![Some("café".as_bytes().to_vec())],
+            vec![Some("Äpfel".as_bytes().to_vec())],
+            vec![Some("naïve".as_bytes().to_vec())],
+            vec![Some("naïve".as_bytes().to_vec())],
+        ]
+    );
+
+    drop(s);
+    pg.stop();
+    let _ = std::fs::remove_dir_all(dir);
+
+    // 5. Authenticated login refusal: bad password still fails with 28P01 before encoding check,
+    //    valid password + LATIN1 fails with 22023 without AuthenticationOk or ParameterStatus,
+    //    and valid password + C-locale SQL_ASCII connects cleanly as UTF8.
+    let auth_dir = temp_dir("pg-client-encoding-auth");
+    let mut auth_db_cfg = DbConfig::new(&auth_dir);
+    auth_db_cfg.api_keys = vec!["pg-enc-secret".into()];
+    let auth_db = TrajectDb::open(auth_db_cfg).unwrap();
+    let mut auth_pg_cfg = PgWireConfig::new("127.0.0.1:0");
+    auth_pg_cfg.auth_mode = trajectdb::server::pgwire::PgAuthMode::Cleartext;
+    let auth_pg = spawn_pgwire_server_with_config(auth_db, auth_pg_cfg).unwrap();
+
+    let Err(bad_pw_err) = pg_try_connect_with_params_and_password(
+        &auth_pg.addr,
+        &[("user", "admin"), ("client_encoding", "LATIN1")],
+        Some("wrong-key"),
+    ) else {
+        panic!("wrong password must fail with 28P01");
+    };
+    assert_eq!(bad_pw_err.code, "28P01", "{bad_pw_err:?}");
+    assert!(!bad_pw_err.saw_auth_ok);
+
+    let Err(auth_enc_err) = pg_try_connect_with_params_and_password(
+        &auth_pg.addr,
+        &[("user", "admin"), ("client_encoding", "LATIN1")],
+        Some("pg-enc-secret"),
+    ) else {
+        panic!("authenticated LATIN1 startup must fail with 22023");
+    };
+    assert_eq!(auth_enc_err.code, "22023", "{auth_enc_err:?}");
+    assert!(auth_enc_err.message.contains("UTF8"), "{auth_enc_err:?}");
+    assert!(auth_enc_err.params_before_error.is_empty(), "{auth_enc_err:?}");
+    assert!(!auth_enc_err.saw_auth_ok, "{auth_enc_err:?}");
+
+    let (mut auth_s, auth_reported) = pg_try_connect_with_params_and_password(
+        &auth_pg.addr,
+        &[("user", "admin"), ("client_encoding", "SQL_ASCII")],
+        Some("pg-enc-secret"),
+    )
+    .expect("authenticated C-locale SQL_ASCII startup must succeed");
+    assert_eq!(
+        auth_reported.get("client_encoding").map(String::as_str),
+        Some("UTF8")
+    );
+    assert_eq!(
+        pg_simple(&mut auth_s, "SHOW client_encoding").rows,
+        vec![vec![Some(b"UTF8".to_vec())]]
+    );
+    drop(auth_s);
+    auth_pg.stop();
+    let _ = std::fs::remove_dir_all(auth_dir);
+}
+
+#[test]
+fn pgwire_coordinator_rejects_non_utf8_client_encoding_at_startup_and_set() {
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let root = temp_dir("pg_coord_client_encoding");
+    std::fs::create_dir_all(&root).unwrap();
+    let listen = || {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string()
+    };
+    let start = |args: &[&str], addr: &str| {
+        let mut server = Server(
+            Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+                .args(args)
+                .current_dir(&root)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while TcpStream::connect(addr).is_err() {
+            assert!(
+                server.0.try_wait().unwrap().is_none(),
+                "server exited before listening on {addr}"
+            );
+            assert!(Instant::now() < deadline, "server startup timed out on {addr}");
+            thread::sleep(Duration::from_millis(25));
+        }
+        server
+    };
+    let http = listen();
+    let shard = start(&["serve", "--bind", &http, "--data", "data"], &http);
+    let pg = listen();
+    let coord = start(
+        &[
+            "coordinator",
+            "--shards",
+            &format!("0=http://{http}"),
+            "--bind",
+            &listen(),
+            "--pg-bind",
+            &pg,
+        ],
+        &pg,
+    );
+
+    let bad_coord_startups: &[&[(&str, &str)]] = &[
+        &[("user", "trajectdb"), ("client_encoding", "LATIN1")],
+        &[("user", "trajectdb"), ("options", "-c client_encoding=WIN1252")],
+        &[("user", "trajectdb"), ("options", "-c client-encoding=LATIN1")],
+    ];
+    for bad_startup in bad_coord_startups {
+        let Err(err) = pg_try_connect_with_params(&pg, bad_startup) else {
+            panic!("coordinator startup must reject {bad_startup:?}");
+        };
+        assert_eq!(err.code, "22023", "{bad_startup:?}: {err:?}");
+        assert!(err.message.contains("UTF8"), "{err:?}");
+        assert!(err.params_before_error.is_empty(), "{err:?}");
+        assert!(!err.saw_auth_ok, "{err:?}");
+    }
+
+    // C/POSIX-locale psql sends SQL_ASCII at startup; coordinator must accept it as UTF8.
+    let (mut s_ascii, reported_ascii) =
+        pg_connect_with_params(&pg, &[("user", "trajectdb"), ("client_encoding", "SQL_ASCII")]);
+    assert_eq!(
+        reported_ascii.get("client_encoding").map(String::as_str),
+        Some("UTF8")
+    );
+    assert_eq!(pg_simple(&mut s_ascii, "SELECT 1").rows, vec![vec![Some(vec![b'1'])]]);
+    drop(s_ascii);
+
+    let (mut s, reported) =
+        pg_connect_with_params(&pg, &[("user", "trajectdb"), ("client_encoding", "UNICODE")]);
+    assert_eq!(reported.get("client_encoding").map(String::as_str), Some("UTF8"));
+
+    for bad_sql in ["SET client_encoding TO 'LATIN1'", "SET NAMES 'LATIN1'"] {
+        let r = pg_simple(&mut s, bad_sql);
+        assert_eq!(r.error_code.as_deref(), Some("22023"), "{bad_sql}");
+        assert_eq!(r.ready_status, b'I');
+    }
+    for ok_sql in [
+        "SET client_encoding TO 'UTF8'",
+        "SET client_encoding = 'UNICODE'",
+        "SET client_encoding = 'SQL_ASCII'",
+        "SET NAMES",
+        "SET NAMES 'utf-8'",
+        "SET NAMES 'SQL_ASCII'",
+    ] {
+        let r = pg_simple(&mut s, ok_sql);
+        assert_eq!(r.error_code, None, "{ok_sql}");
+        assert_eq!(r.ready_status, b'I');
+    }
+    assert_eq!(pg_simple(&mut s, "SELECT 1").rows, vec![vec![Some(vec![b'1'])]]);
+
+    drop((s, coord, shard));
+    let _ = std::fs::remove_dir_all(root);
+}
