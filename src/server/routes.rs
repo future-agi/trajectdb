@@ -9129,13 +9129,134 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
                 && let Ok(val) = json::parse(s)
                 && val.get("method").and_then(JsonValue::as_str) == Some("tools/call")
                 && let Some(params) = val.get("params")
-                && params.get("name").and_then(JsonValue::as_str) == Some("trajectdb_store_memory")
                 && let Some(args) = params.get("arguments")
-                && let Ok(mem) = MemoryRecord::from_json(args)
-                && db.memory_needs_trace_tenant_geo_lookup(&mem)
-                && let Some(tid) = mem.source_trace_id
             {
-                tids.insert(tid);
+                match params.get("name").and_then(JsonValue::as_str) {
+                    Some("trajectdb_store_memory") => {
+                        if let Ok(mem) = MemoryRecord::from_json(args)
+                            && db.memory_needs_trace_tenant_geo_lookup(&mem)
+                            && let Some(tid) = mem.source_trace_id
+                        {
+                            tids.insert(tid);
+                        }
+                    }
+                    Some("manage_branch")
+                        if args
+                            .get("action")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|a| a.trim().eq_ignore_ascii_case("merge")) =>
+                    {
+                        if let Ok(source) = json_req_str(args, &["source", "source_branch"], "source")
+                            && let Ok(target) =
+                                json_req_str(args, &["target", "target_branch"], "target")
+                            && let Ok(req_tenant) = json_opt_tenant(args)
+                            && let Ok(eff_tenant) = resolve_v190_tenant_required(
+                                db,
+                                principal,
+                                req_tenant.as_deref(),
+                            )
+                        {
+                            let (btids, bspans) =
+                                db.extract_branch_merge_geo_trace_ids(source, target, &eff_tenant);
+                            tids.extend(btids);
+                            overlay_spans.extend(bspans);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "/api/v1/branches/merge" => {
+            if let Ok(val) = parse_http_json_object_or_empty(req)
+                && let Ok(source) = json_req_str(&val, &["source", "source_branch"], "source")
+                && let Ok(target) = json_req_str(&val, &["target", "target_branch"], "target")
+                && let Ok(req_tenant) = json_opt_tenant(&val)
+                && let Ok(eff_tenant) =
+                    resolve_v190_tenant_required(db, principal, req_tenant.as_deref())
+            {
+                let (btids, bspans) =
+                    db.extract_branch_merge_geo_trace_ids(source, target, &eff_tenant);
+                tids.extend(btids);
+                overlay_spans.extend(bspans);
+            }
+        }
+        "/api/v1/query" => {
+            if let Ok(s) = std::str::from_utf8(&req.body) {
+                let sql_opt = if let Ok(JsonValue::Object(obj)) = json::parse(s) {
+                    obj.get("query")
+                        .or_else(|| obj.get("sql"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                } else {
+                    Some(s.to_string())
+                };
+                if let Some(sql) = sql_opt
+                    && let Ok(crate::query::ast::Statement::MergeBranch {
+                        source,
+                        target,
+                        tenant,
+                        ..
+                    }) = crate::query::parser::parse_query(&sql)
+                {
+                    let role = if principal.is_superuser {
+                        None
+                    } else {
+                        principal.resolved_role.as_deref()
+                    };
+                    if let Ok(eff_opt) = crate::query::executor::resolve_merkle_tenant_scope(
+                        db,
+                        tenant.as_deref(),
+                        role,
+                    ) {
+                        let eff = eff_opt.unwrap_or_else(|| {
+                            crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                        });
+                        let (btids, bspans) =
+                            db.extract_branch_merge_geo_trace_ids(&source, &target, &eff);
+                        tids.extend(btids);
+                        overlay_spans.extend(bspans);
+                    }
+                }
+            }
+        }
+        "/api/v1/admin/migrations/record" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+            {
+                let mut sqls: Vec<&str> = Vec::new();
+                if let Some(arr) = val.get("statements").and_then(JsonValue::as_array) {
+                    sqls.extend(arr.iter().filter_map(JsonValue::as_str));
+                }
+                if let Some(sql) = val.get("sql").and_then(JsonValue::as_str) {
+                    sqls.push(sql);
+                }
+                let role = if principal.is_superuser {
+                    None
+                } else {
+                    principal.resolved_role.as_deref()
+                };
+                for sql in sqls {
+                    if let Ok(crate::query::ast::Statement::MergeBranch {
+                        source,
+                        target,
+                        tenant,
+                        ..
+                    }) = crate::query::parser::parse_query(sql)
+                        && let Ok(eff_opt) = crate::query::executor::resolve_merkle_tenant_scope(
+                            db,
+                            tenant.as_deref(),
+                            role,
+                        )
+                    {
+                        let eff = eff_opt.unwrap_or_else(|| {
+                            crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                        });
+                        let (btids, bspans) =
+                            db.extract_branch_merge_geo_trace_ids(&source, &target, &eff);
+                        tids.extend(btids);
+                        overlay_spans.extend(bspans);
+                    }
+                }
             }
         }
         "/api/v1/media" => {
@@ -9187,7 +9308,8 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
             }
         }
         "" => {
-            // ClickHouse HTTP `POST /`: check for `INSERT INTO scores` (JsonEachRow or Native).
+            // ClickHouse HTTP `POST /`: check for `INSERT INTO scores` (JsonEachRow or Native)
+            // as well as SQL `MERGE BRANCH` statements.
             if !req.headers.contains_key("content-encoding") {
                 let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
                 if let Some(parsed) = parse_clickhouse_http_insert(&q_param, &req.body) {
@@ -9239,12 +9361,218 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
                             }
                         }
                     }
+                } else {
+                    let sql_text = if !q_param.trim().is_empty() {
+                        Some(q_param)
+                    } else {
+                        std::str::from_utf8(&req.body).ok().map(str::to_string)
+                    };
+                    if let Some(sql) = sql_text
+                        && let Ok(crate::query::ast::Statement::MergeBranch {
+                            source,
+                            target,
+                            tenant,
+                            ..
+                        }) = crate::query::parser::parse_query(&sql)
+                    {
+                        let role = if principal.is_superuser {
+                            None
+                        } else {
+                            principal.resolved_role.as_deref()
+                        };
+                        if let Ok(eff_opt) = crate::query::executor::resolve_merkle_tenant_scope(
+                            db,
+                            tenant.as_deref(),
+                            role,
+                        ) {
+                            let eff = eff_opt.unwrap_or_else(|| {
+                                crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                            });
+                            let (btids, bspans) =
+                                db.extract_branch_merge_geo_trace_ids(&source, &target, &eff);
+                            tids.extend(btids);
+                            overlay_spans.extend(bspans);
+                        }
+                    }
                 }
             }
         }
         _ => {}
     }
     (tids, overlay_spans)
+}
+
+/// Leader propose-time geo-residency pre-check for replicated HTTP writes at apply level >= 2
+/// (`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`). Refuses deterministic geo-residency violations
+/// before appending to the Raft log so rejected writes return 403 cleanly without entering the
+/// log or causing followers to process denied entries.
+pub(crate) fn precheck_replicated_http_geo_residency(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+) -> crate::error::Result<()> {
+    if !db.geo_residency_enforcement_active() || !req.method.eq_ignore_ascii_case("POST") {
+        return Ok(());
+    }
+    let norm_path = req.path.trim_end_matches('/');
+    let precheck_memory = |val: &JsonValue| -> crate::error::Result<()> {
+        let Ok(mut mem) = MemoryRecord::from_json(val) else {
+            return Ok(());
+        };
+        if !principal.is_superuser {
+            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "memories") else {
+                return Ok(());
+            };
+            if validate_and_stamp_memory_rls(principal, std::slice::from_mut(&mut mem)).is_err() {
+                return Ok(());
+            }
+            if validate_and_stamp_attrs_rls(
+                &mut mem.attributes,
+                Some(&mut mem.user_id),
+                Some(&mut mem.agent_name),
+                &preds,
+                "memories",
+            )
+            .is_err()
+            {
+                return Ok(());
+            }
+        }
+        db.enforce_geo_residency_for_memory_with_stamped(&mem, stamped)
+    };
+
+    match norm_path {
+        "/api/v1/memories" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+            {
+                precheck_memory(&val)?;
+            }
+        }
+        "/mcp" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && val.get("method").and_then(JsonValue::as_str) == Some("tools/call")
+                && let Some(params) = val.get("params")
+                && params.get("name").and_then(JsonValue::as_str) == Some("trajectdb_store_memory")
+                && let Some(args) = params.get("arguments")
+            {
+                precheck_memory(args)?;
+            }
+        }
+        "/api/v1/rl/signals" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Ok(sig) = crate::model::rl::RlSignal::from_json(&val)
+            {
+                let preds = resolve_ingest_rls_predicates(db, principal, "rl_signals")
+                    .unwrap_or_default();
+                let explicit_tenant = ["tenant_id", "project_id", "org_id", "workspace_id"]
+                    .iter()
+                    .find_map(|k| {
+                        preds
+                            .iter()
+                            .find(|(col, _)| col == k)
+                            .map(|(_, v)| v.clone())
+                    })
+                    .or_else(|| {
+                        if principal.tenant_scopes.len() == 1 {
+                            principal
+                                .tenant_scopes
+                                .first()
+                                .filter(|s| {
+                                    let s = s.trim();
+                                    !s.is_empty()
+                                        && s != "*"
+                                        && !s.starts_with("scope:")
+                                        && !s.starts_with("role:")
+                                })
+                                .cloned()
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        if principal.is_superuser {
+                            json_opt_tenant(&val).ok().flatten()
+                        } else {
+                            None
+                        }
+                    });
+                db.enforce_geo_residency_for_rl_signal_with_stamped(
+                    &sig,
+                    explicit_tenant.as_deref(),
+                    stamped,
+                )?;
+            }
+        }
+        "/api/v1/scores" => {
+            let has_rls_preds = !principal.is_superuser
+                && resolve_ingest_rls_predicates(db, principal, "scores")
+                    .is_ok_and(|p| !p.is_empty());
+            if !has_rls_preds
+                && let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+            {
+                let rows: Vec<&JsonValue> = if let Some(arr) = val.as_array() {
+                    arr.iter().collect()
+                } else if let Some(arr) = val.get("scores").and_then(JsonValue::as_array) {
+                    arr.iter().collect()
+                } else {
+                    vec![&val]
+                };
+                let mut scores = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if let Ok(sc) = crate::model::eval::EvalScore::from_json(row) {
+                        scores.push(sc);
+                    }
+                }
+                db.enforce_geo_residency_for_scores_with_stamped(&scores, stamped)?;
+            }
+        }
+        "/api/v1/media" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Ok(asset) = MediaAsset::from_json(&val)
+            {
+                db.enforce_geo_residency_for_media_with_stamped(
+                    &asset.attributes,
+                    &asset.user_id,
+                    Some(&asset.trace_id),
+                    stamped,
+                )?;
+            }
+        }
+        "/api/v1/media/image" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Ok(Some(owner)) = resolve_raw_image_owner(&val, principal)
+            {
+                db.enforce_geo_residency_for_media_with_stamped(
+                    &BTreeMap::new(),
+                    &owner.user_id,
+                    owner.trace_id.as_ref(),
+                    stamped,
+                )?;
+            }
+        }
+        "/api/v1/edge/sync" => {
+            if principal.is_admin
+                && let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Some(mems) = val.get("memories").and_then(JsonValue::as_array)
+            {
+                for item in mems {
+                    if let Ok(mem) = MemoryRecord::from_json(item) {
+                        db.enforce_geo_residency_for_memory_with_stamped(&mem, stamped)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {

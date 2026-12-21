@@ -3302,7 +3302,9 @@ impl MultiRaftCmd {
                 && !resolved_tenants.is_empty()
                 && matches!(
                     self,
-                    Self::IngestScoreBatch { .. } | Self::ApplyLocalHttpWrite { .. }
+                    Self::ExecuteDdl { .. }
+                        | Self::IngestScoreBatch { .. }
+                        | Self::ApplyLocalHttpWrite { .. }
                 )
             {
                 let mut m = BTreeMap::new();
@@ -3428,7 +3430,9 @@ impl MultiRaftCmd {
             Some(JsonValue::Object(obj))
                 if matches!(
                     cmd,
-                    Self::IngestScoreBatch { .. } | Self::ApplyLocalHttpWrite { .. }
+                    Self::ExecuteDdl { .. }
+                        | Self::IngestScoreBatch { .. }
+                        | Self::ApplyLocalHttpWrite { .. }
                 ) =>
             {
                 let mut map = BTreeMap::new();
@@ -5116,10 +5120,14 @@ impl AppliedEntryError {
         {
             return false;
         }
+        let level2_geo_deterministic = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+        ) && low.contains("geo_residency_violation:");
         low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
             || low.contains("cannot shadow materialized view")
             || low.contains("cross-tenant ")
             || low.contains("belongs to another tenant")
+            || level2_geo_deterministic
     }
 
     /// Return `true` when `err` can depend on local replica state (missing custom table/view/object,
@@ -6113,6 +6121,9 @@ fn classify_local_http_write_response(
             // request / cross-tenant scope). NEVER allowlist local RBAC role/grant denials: if a
             // leader-authorized write hits an RBAC 403 on a follower, the follower's RBAC catalog
             // diverged and apply MUST halt rather than silently skipping committed writes.
+            let level2_geo_deterministic = !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+            ) && low.contains("geo_residency_violation:");
             let is_deterministic_403 = resp.status == 403
                 && !low.contains("unknown role")
                 && !low.contains("unknown caller_role")
@@ -6128,7 +6139,8 @@ fn classify_local_http_write_response(
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
                     || low.contains("cross-tenant ")
-                    || low.contains("belongs to another tenant"));
+                    || low.contains("belongs to another tenant")
+                    || level2_geo_deterministic);
             let is_deterministic_404 = resp.status == 404
                 && (err_class.as_deref() == Some("deterministic_client")
                     || low.contains("route not found")
@@ -11228,6 +11240,9 @@ impl ShardRaftGroup {
         // resolved authoritatively on the leader before appending so apply is replica-deterministic.
         let mut geo_trace_ids: HashSet<TraceId> = HashSet::new();
         let mut geo_overlay_spans: Vec<Span> = Vec::new();
+        let mut geo_precheck_scores: Option<Vec<crate::model::eval::EvalScore>> = None;
+        let mut geo_precheck_http: Option<(HttpRequest, crate::engine::AuthenticatedPrincipal)> =
+            None;
         // A computed value for a `Vector(N)` column that only an apply-time check could verify.
         // The statement is refused below, under the runtime lock, when the entry will not be
         // stamped for strict value checks.
@@ -11320,6 +11335,26 @@ impl ShardRaftGroup {
                     &stmt,
                     dml_role.as_deref(),
                 )?;
+                if let crate::query::ast::Statement::MergeBranch {
+                    ref source,
+                    ref target,
+                    ref tenant,
+                    ..
+                } = stmt
+                    && let Ok(eff_opt) = crate::query::executor::resolve_merkle_tenant_scope(
+                        &self.db,
+                        tenant.as_deref(),
+                        caller_role.as_deref(),
+                    )
+                {
+                    let eff = eff_opt
+                        .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                    let (btids, bspans) =
+                        self.db
+                            .extract_branch_merge_geo_trace_ids(source, target, &eff);
+                    geo_trace_ids.extend(btids);
+                    geo_overlay_spans.extend(bspans);
+                }
                 // Materialize volatile functions (`now()`, `now64(...)`, `generateUUIDv4()`)
                 // once on the leader before proposing so all replicas apply identical values
                 // (e.g. `ALTER TABLE ... UPDATE col = now()`).
@@ -11399,6 +11434,7 @@ impl ShardRaftGroup {
                         geo_trace_ids.insert(sc.trace_id);
                     }
                 }
+                geo_precheck_scores = Some(scores);
             }
             MultiRaftCmd::InsertCustomRows {
                 table,
@@ -11590,6 +11626,7 @@ impl ShardRaftGroup {
                     );
                 geo_trace_ids.extend(http_geo_tids);
                 geo_overlay_spans.extend(http_overlay_spans);
+                geo_precheck_http = Some((auth_req.clone(), verified.clone()));
                 // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
                 // apply path keeps the legacy coercion for every replica.
                 pre_check_http_write_container_text(
@@ -11777,8 +11814,11 @@ impl ShardRaftGroup {
 
         // Resolve trace tenants authoritatively on the leader BEFORE acquiring `runtime` so lock
         // ordering is respected and level-2 apply never consults node-local cache or storage.
+        // At apply level >= 2 with geo enforcement active, also pre-check deterministic
+        // geo-residency violations before appending to the Raft log.
         let geo_enforcement_active = self.db.geo_residency_enforcement_active();
-        let resolved_trace_tenants = if !geo_trace_ids.is_empty() {
+        let mut ran_level2_geo_precheck = false;
+        let resolved_trace_tenants = if !geo_trace_ids.is_empty() || geo_enforcement_active {
             let effective_level = self
                 .runtime
                 .lock()
@@ -11786,19 +11826,39 @@ impl ShardRaftGroup {
                 .effective_apply_level();
             if effective_level >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
             {
-                if geo_enforcement_active {
-                    Some(self.db.resolve_trace_tenants_authoritative_with_spans(
-                        &geo_trace_ids,
-                        &geo_overlay_spans,
-                    )?)
-                } else {
-                    self.db
-                        .resolve_trace_tenants_authoritative_with_spans(
+                let stamped = if !geo_trace_ids.is_empty() {
+                    if geo_enforcement_active {
+                        Some(self.db.resolve_trace_tenants_authoritative_with_spans(
                             &geo_trace_ids,
                             &geo_overlay_spans,
-                        )
-                        .ok()
+                        )?)
+                    } else {
+                        self.db
+                            .resolve_trace_tenants_authoritative_with_spans(
+                                &geo_trace_ids,
+                                &geo_overlay_spans,
+                            )
+                            .ok()
+                    }
+                } else {
+                    None
+                };
+                if geo_enforcement_active {
+                    if let Some(ref scores) = geo_precheck_scores {
+                        self.db
+                            .enforce_geo_residency_for_scores_with_stamped(scores, stamped.as_ref())?;
+                    }
+                    if let Some((ref http_req, ref http_principal)) = geo_precheck_http {
+                        crate::server::routes::precheck_replicated_http_geo_residency(
+                            &self.db,
+                            http_req,
+                            http_principal,
+                            stamped.as_ref(),
+                        )?;
+                    }
+                    ran_level2_geo_precheck = true;
                 }
+                stamped
             } else {
                 None
             }
@@ -12012,9 +12072,10 @@ impl ShardRaftGroup {
             // check passed above. An owned entry keeps the strict value stamp like any other entry.
             let stamp_level = rt.effective_apply_level();
             if stamp_level >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
-                && !geo_trace_ids.is_empty()
                 && geo_enforcement_active
-                && resolved_trace_tenants.is_none()
+                && ((!geo_trace_ids.is_empty() && resolved_trace_tenants.is_none())
+                    || (!ran_level2_geo_precheck
+                        && (geo_precheck_scores.is_some() || geo_precheck_http.is_some())))
             {
                 return Err(DbError::ResourceExhausted(format!(
                     "shard {} advanced to apply level {stamp_level} while resolving geo trace tenants; retry proposal",
@@ -42132,15 +42193,60 @@ mod routed_replication_tests {
                 index: 10 + idx_off as u64,
                 command: sc_bytes,
             };
-            let res = group.apply_single_entry(&entry_deny, false);
+            let out_deny = group
+                .apply_single_entry(&entry_deny, false)
+                .expect("level-2 stamped geo denial must NOT halt follower apply");
+            assert_eq!(out_deny.applied_count, 0);
             assert!(
-                matches!(res, Err(DbError::PermissionDenied(_))),
-                "follower must deny stamped Unresolved/Contested score despite warm local cache: {:?}",
-                res.err()
+                matches!(
+                    out_deny.apply_error,
+                    Some(AppliedEntryError::PermissionDenied(_))
+                ),
+                "follower must record deterministic PermissionDenied on stamped Unresolved/Contested score"
             );
         }
 
-        // Verify ONLY `m_ok` was written and ZERO denied scores were written.
+        // 3. Follower applies a level-2 POST /api/v1/memories with NO tenant/trace (empty tenant):
+        //    MUST return Ok with HTTP 403 and NOT halt follower apply!
+        let empty_mem_bytes = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"memory_id":"m_no_tenant","content":"denied"}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: vec!["*".into()],
+                unscoped_single_tenant: false,
+                auth_method: "test".into(),
+            }),
+        }
+        .to_log_bytes_issued(
+            crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+            None,
+            LogEnvelopeFlags::default(),
+        );
+        let out_empty_mem = group
+            .apply_single_entry(
+                &RaftLogEntry {
+                    term: 1,
+                    index: 20,
+                    command: empty_mem_bytes,
+                },
+                false,
+            )
+            .expect("level-2 empty-tenant memory denial must NOT halt follower apply");
+        assert_eq!(out_empty_mem.http_response.as_ref().map(|r| r.0), Some(403));
+
+        // Verify ONLY `m_ok` was written and ZERO denied scores or memories were written.
         let mems = db.query("SELECT memory_id FROM memories").unwrap();
         assert_eq!(mems.rows.len(), 1);
         let scores = db.query("SELECT score_id FROM scores").unwrap();

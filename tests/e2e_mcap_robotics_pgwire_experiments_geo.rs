@@ -2036,65 +2036,27 @@ fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
         );
     }
 
-    // Level 2: storage fallback enabled on all four paths AND route-level geo gate active on
-    // POST /api/v1/memories (EU-pinned trace succeeds with 201; unregistered tenant gets 403).
-    {
-        let _lvl2 = ApplyLevelScope::enter(LEVEL_MEMORY_HTTP_GEO_GATE);
-        for (path, body) in &cache_only_http_cases {
-            let resp = handle_request(
-                &db,
-                &HttpRequest {
-                    method: "POST".into(),
-                    path: (*path).into(),
-                    query: String::new(),
-                    headers: HashMap::new(),
-                    body: body.as_bytes().to_vec(),
-                },
-            );
-            assert_eq!(
-                resp.status,
-                201,
-                "level-2 geo gate on {path} must resolve tenant from storage: {}",
-                String::from_utf8_lossy(&resp.body)
-            );
-        }
-
-        let resp_mem_eu = handle_request(
+    // Direct non-replicated HTTP writes (outside Multi-Raft apply): durable-storage trace-tenant
+    // lookup on cache miss AND route-level geo-residency gate on POST /api/v1/memories are active.
+    for (path, body) in &cache_only_http_cases {
+        let resp = handle_request(
             &db,
             &HttpRequest {
                 method: "POST".into(),
-                path: "/api/v1/memories".into(),
+                path: (*path).into(),
                 query: String::new(),
                 headers: HashMap::new(),
-                body: mem_eu_body.as_bytes().to_vec(),
+                body: body.as_bytes().to_vec(),
             },
         );
         assert_eq!(
-            resp_mem_eu.status,
+            resp.status,
             201,
-            "level-2 POST /api/v1/memories must resolve EU trace tenant from storage: {}",
-            String::from_utf8_lossy(&resp_mem_eu.body)
-        );
-
-        let resp_mem_unreg = handle_request(
-            &db,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/api/v1/memories".into(),
-                query: String::new(),
-                headers: HashMap::new(),
-                body: mem_unreg_body.as_bytes().to_vec(),
-            },
-        );
-        assert_eq!(
-            resp_mem_unreg.status,
-            403,
-            "level-2 POST /api/v1/memories must reject unregistered tenant: {}",
-            String::from_utf8_lossy(&resp_mem_unreg.body)
+            "direct write geo gate on {path} must resolve tenant from durable storage: {}",
+            String::from_utf8_lossy(&resp.body)
         );
     }
 
-    // Direct HTTP write (outside Multi-Raft apply): route geo gate + storage lookup both active.
     let direct_unreg = handle_request(
         &db,
         &HttpRequest {
@@ -2117,6 +2079,109 @@ fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
         },
     );
     assert_eq!(direct_eu.status, 201);
+
+    // Real Multi-Raft apply level 2 after restart (empty `trace_tenant_cache`): leader resolves
+    // trace tenants authoritatively from durable storage at propose time, stamps them into
+    // `resolved_trace_tenants`, and level-2 apply reads only the leader stamp. Unregistered
+    // memory writes are refused with 403 without halting apply.
+    drop(db);
+    {
+        use std::sync::Arc;
+        use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+        let mr_db = Arc::new(open_geo_db(dir.0.as_path()));
+        let raft_dir = TempDir::new("geo_all_four_mr_l2");
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            raft_dir.0.join("raft"),
+            Arc::clone(&mr_db),
+        ))
+        .expect("open ShardRaftGroup");
+        group.trigger_election().expect("elect leader");
+        group.apply_committed().expect("apply election noop");
+        assert!(
+            group
+                .maybe_propose_apply_level_adoption()
+                .expect("propose level 2 adoption")
+        );
+        group.apply_committed().expect("apply adopt level 2");
+        assert_eq!(group.status().unwrap().apply_level, LEVEL_MEMORY_HTTP_GEO_GATE);
+
+        let mr_cases = [
+            (
+                "/api/v1/scores",
+                format!(
+                    r#"{{"trace_id":"{}","name":"acc_mr","value_num":0.9}}"#,
+                    eu_traces[0].to_hex()
+                ),
+            ),
+            (
+                "/api/v1/rl/signals",
+                format!(
+                    r#"{{"signal_id":"rl_mr_l2","trace_id":"{}","outcome_reward":1.0}}"#,
+                    eu_traces[1].to_hex()
+                ),
+            ),
+            (
+                "/api/v1/memories",
+                format!(
+                    r#"{{"memory_id":"mem_mr_l2_eu","content":"hi","source_trace_id":"{}"}}"#,
+                    eu_traces[2].to_hex()
+                ),
+            ),
+            (
+                "/api/v1/media/image",
+                format!(
+                    r#"{{"width":1,"height":1,"pixel_format":"gray8","pixels_b64":"AA==","trace_id":"{}"}}"#,
+                    eu_traces[3].to_hex()
+                ),
+            ),
+        ];
+        for (path, body) in &mr_cases {
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: (*path).into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            };
+            let (idx, term, spans) = group
+                .propose_cmd_local(cmd, None)
+                .unwrap_or_else(|e| panic!("propose level-2 {path} failed: {e}"))
+                .expect("leader accepted");
+            let receipt = group
+                .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("wait_for_commit level-2 {path} failed: {e}"));
+            assert_eq!(
+                receipt.http_status,
+                Some(201),
+                "real Multi-Raft level-2 {path} must succeed via leader-stamped trace tenant: {receipt:?}"
+            );
+        }
+
+        // Unregistered memory at level 2 is refused cleanly (403) without halting apply.
+        let unreg_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: trajectdb::codec::base64::base64_encode(mem_unreg_body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let unreg_res = group.propose_cmd_local(unreg_cmd, None);
+        assert!(
+            matches!(unreg_res, Err(trajectdb::DbError::PermissionDenied(_))),
+            "level-2 unregistered memory must be refused with PermissionDenied: {unreg_res:?}"
+        );
+        assert!(group.status().unwrap().last_apply_error.is_none());
+    }
 }
 
 // ============================================================================
@@ -2820,10 +2885,25 @@ fn multiraft_level2_geo_trace_tenant_stamping_is_replica_deterministic() {
         );
     }
 
-    // 3. Now verify leader-stamped denials on `missing_tid`, `deleted_tid` (leader had stale
-    //    `trace_tenant_cache` entry before `purge_trace`!), and `contested_tid` (followers only
-    //    saw `eu-corp`!): leader MUST deny all 4 paths, AND followers MUST NEVER store any denied
-    //    row (zero silent divergence even though followers have warm local EU cache + spans!).
+    // 3. Verify level-2 geo-residency denials on:
+    //    - untagged `POST /api/v1/memories {"memory_id":"m_no_tenant","content":"x"}` (empty tenant),
+    //    - `missing_tid`, `deleted_tid` (leader had stale `trace_tenant_cache` before `purge_trace`),
+    //      and `contested_tid` (followers only saw `eu-corp`) across all 4 paths!
+    //    Leader MUST refuse every denied write cleanly with PermissionDenied (403) before the log,
+    //    NO replica (leader OR follower!) may halt (`last_apply_error == None`), and subsequent
+    //    allowed writes MUST commit and apply cleanly on ALL 3 replicas!
+    let empty_mem_res = leader_group.propose_cmd_local(
+        http_cmd(
+            "/api/v1/memories",
+            r#"{"memory_id":"m_no_tenant","content":"x"}"#.to_string(),
+        ),
+        None,
+    );
+    assert!(
+        matches!(empty_mem_res, Err(trajectdb::DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+        "untagged POST /api/v1/memories must be refused with geo_residency_violation: {empty_mem_res:?}"
+    );
+
     for (tag, tid) in [
         ("missing", missing_tid),
         ("deleted", deleted_tid),
@@ -2845,94 +2925,93 @@ fn multiraft_level2_geo_trace_tenant_stamping_is_replica_deterministic() {
             created_ns: now_unix_nanos(),
             version_ns: now_unix_nanos(),
         };
-        let (idx, term, spans) = leader_group
-            .propose_cmd_local(
-                MultiRaftCmd::IngestScoreBatch {
-                    fencing_term: 0,
-                    scores_json: JsonValue::Array(vec![sc_deny.to_json()]).to_canonical_string(),
-                    caller_role: None,
-                    tenant_scope: None,
-                },
-                None,
-            )
-            .expect("propose denied score")
-            .expect("leader accepted");
-        let sc_res = leader_group.wait_for_commit(idx, term, spans, Duration::from_secs(8));
+        let sc_res = leader_group.propose_cmd_local(
+            MultiRaftCmd::IngestScoreBatch {
+                fencing_term: 0,
+                scores_json: JsonValue::Array(vec![sc_deny.to_json()]).to_canonical_string(),
+                caller_role: None,
+                tenant_scope: None,
+            },
+            None,
+        );
         assert!(
-            matches!(sc_res, Err(trajectdb::DbError::PermissionDenied(_))),
-            "IngestScoreBatch for {tag} must be denied with PermissionDenied: {sc_res:?}"
+            matches!(sc_res, Err(trajectdb::DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "IngestScoreBatch for {tag} must be refused with geo_residency_violation: {sc_res:?}"
         );
 
-        let (idx, term, spans) = leader_group
-            .propose_cmd_local(
-                http_cmd(
-                    "/api/v1/rl/signals",
-                    format!(
-                        r#"{{"signal_id":"rl_mr_{tag}","trace_id":"{}","outcome_reward":0.5}}"#,
-                        tid.to_hex()
-                    ),
+        let rl_res = leader_group.propose_cmd_local(
+            http_cmd(
+                "/api/v1/rl/signals",
+                format!(
+                    r#"{{"signal_id":"rl_mr_{tag}","trace_id":"{}","outcome_reward":0.5}}"#,
+                    tid.to_hex()
                 ),
-                None,
-            )
-            .expect("propose rl")
-            .expect("leader accepted");
-        let rl_rec = leader_group
-            .wait_for_commit(idx, term, spans, Duration::from_secs(8))
-            .expect("wait_for_commit rl");
-        assert_eq!(
-            rl_rec.http_status,
-            Some(403),
-            "RL signal for {tag} must be denied 403: {rl_rec:?}"
+            ),
+            None,
+        );
+        assert!(
+            matches!(rl_res, Err(trajectdb::DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "RL signal for {tag} must be refused with geo_residency_violation: {rl_res:?}"
         );
 
-        let (idx, term, spans) = leader_group
-            .propose_cmd_local(
-                http_cmd(
-                    "/api/v1/memories",
-                    format!(
-                        r#"{{"memory_id":"mem_mr_{tag}","content":"denied {tag}","source_trace_id":"{}"}}"#,
-                        tid.to_hex()
-                    ),
+        let mem_res = leader_group.propose_cmd_local(
+            http_cmd(
+                "/api/v1/memories",
+                format!(
+                    r#"{{"memory_id":"mem_mr_{tag}","content":"denied {tag}","source_trace_id":"{}"}}"#,
+                    tid.to_hex()
                 ),
-                None,
-            )
-            .expect("propose mem")
-            .expect("leader accepted");
-        let mem_rec = leader_group
-            .wait_for_commit(idx, term, spans, Duration::from_secs(8))
-            .expect("wait_for_commit mem");
-        assert_eq!(
-            mem_rec.http_status,
-            Some(403),
-            "memory for {tag} must be denied 403: {mem_rec:?}"
+            ),
+            None,
+        );
+        assert!(
+            matches!(mem_res, Err(trajectdb::DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "memory for {tag} must be refused with geo_residency_violation: {mem_res:?}"
         );
 
-        let (idx, term, spans) = leader_group
-            .propose_cmd_local(
-                http_cmd(
-                    "/api/v1/media/image",
-                    format!(
-                        r#"{{"width":1,"height":1,"pixel_format":"gray8","pixels_b64":"AQ==","trace_id":"{}"}}"#,
-                        tid.to_hex()
-                    ),
+        let img_res = leader_group.propose_cmd_local(
+            http_cmd(
+                "/api/v1/media/image",
+                format!(
+                    r#"{{"width":1,"height":1,"pixel_format":"gray8","pixels_b64":"AQ==","trace_id":"{}"}}"#,
+                    tid.to_hex()
                 ),
-                None,
-            )
-            .expect("propose img")
-            .expect("leader accepted");
-        let img_rec = leader_group
-            .wait_for_commit(idx, term, spans, Duration::from_secs(8))
-            .expect("wait_for_commit img");
-        assert_eq!(
-            img_rec.http_status,
-            Some(403),
-            "media/image for {tag} must be denied 403: {img_rec:?}"
+            ),
+            None,
+        );
+        assert!(
+            matches!(img_res, Err(trajectdb::DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "media/image for {tag} must be refused with geo_residency_violation: {img_res:?}"
         );
     }
 
-    // Give followers a brief window to receive/attempt the denied entries and verify ZERO denied
-    // rows were written on ANY replica (leader OR followers with warm local EU caches!).
-    std::thread::sleep(Duration::from_millis(250));
+    // 4. Propose follow-up allowed writes AFTER all denials and wait via `propose_and_wait`
+    //    (which asserts `last_apply_error.is_none()` AND `last_applied >= receipt.index` on
+    //    EVERY replica in the 3-node shard!), proving ZERO followers halted!
+    let followup_mem = propose_and_wait(http_cmd(
+        "/api/v1/memories",
+        format!(
+            r#"{{"memory_id":"mem_mr_eu_after_denials","content":"healthy after denials","source_trace_id":"{}"}}"#,
+            eu_tid.to_hex()
+        ),
+    ));
+    assert_eq!(followup_mem.http_status, Some(201), "{followup_mem:?}");
+
+    for (idx, n) in nodes.iter().enumerate() {
+        let st = n.shard_status(0).expect("shard status");
+        assert!(
+            st.last_apply_error.is_none(),
+            "replica {idx} halted after level-2 geo denials: {:?}",
+            st.last_apply_error
+        );
+        assert!(
+            st.last_applied >= followup_mem.index,
+            "replica {idx} failed to advance past follow-up index {}: last_applied={}",
+            followup_mem.index,
+            st.last_applied
+        );
+    }
+
     for (idx, db) in dbs.iter().enumerate() {
         let scores = db.query("SELECT score_id FROM scores ORDER BY score_id").unwrap();
         let score_ids: Vec<String> = scores
@@ -2966,8 +3045,8 @@ fn multiraft_level2_geo_trace_tenant_stamping_is_replica_deterministic() {
             .collect();
         assert_eq!(
             mem_ids,
-            vec!["mem_mr_eu".to_string()],
-            "replica {idx} stored a denied memory: {mem_ids:?}"
+            vec!["mem_mr_eu".to_string(), "mem_mr_eu_after_denials".to_string()],
+            "replica {idx} diverged on memories: {mem_ids:?}"
         );
 
         let media = db.query("SELECT trace_id FROM media_assets ORDER BY trace_id").unwrap();
@@ -2986,4 +3065,189 @@ fn multiraft_level2_geo_trace_tenant_stamping_is_replica_deterministic() {
     for n in nodes {
         n.stop();
     }
+}
+
+// ============================================================================
+// Test 14: Multi-Raft level-2 `/api/v1/branches/merge` and SQL `MERGE BRANCH`
+//          stamp branch-eval trace tenants (using branch spans + storage)
+// ============================================================================
+
+#[test]
+fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
+    use std::sync::Arc;
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::storage::branching::{BranchCatalog, MAIN_BRANCH};
+
+    let dir = TempDir::new("multiraft_l2_branch_merge_geo");
+    let db_dir = dir.0.join("db");
+    let main_tid = TraceId::new_random();
+    let http_branch_tid = TraceId::new_random();
+    let sql_branch_tid = TraceId::new_random();
+
+    let mk_eu_span = |tid: TraceId, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String("eu-corp".into()));
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: now_unix_nanos(),
+            end_ns: now_unix_nanos() + 1_000,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+    let mk_unscoped_eval = |score_id: &str, tid: TraceId| EvalScore {
+        score_id: score_id.into(),
+        trace_id: tid,
+        span_id: None,
+        name: "accuracy".into(),
+        value_num: Some(0.95),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Heuristic,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now_unix_nanos(),
+        version_ns: now_unix_nanos(),
+    };
+
+    let open_geo_db = |path: &std::path::Path| {
+        let mut cfg = DbConfig::new(path).with_geo_default_deny_unregistered(true);
+        cfg.region_id = Some("eu-west-1".into());
+        TrajectDb::open(cfg).expect("open geo db")
+    };
+
+    // 1. Seed `main_tid` on `main` (flushed to storage) and create two branches holding unscoped
+    //    eval scores referencing both in-branch spans (`http_branch_tid`, `sql_branch_tid`) and
+    //    `main_tid`.
+    {
+        let db = open_geo_db(&db_dir);
+        let eu = RegionId::new("eu-west-1").unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+        )
+        .unwrap();
+        db.ingest_spans(vec![mk_eu_span(main_tid, "main_eu_span")])
+            .unwrap();
+        db.flush().unwrap();
+        db.create_branch("exp_http", Some(MAIN_BRANCH), "eu-corp", "http merge")
+            .unwrap();
+        db.create_branch("exp_sql", Some(MAIN_BRANCH), "eu-corp", "sql merge")
+            .unwrap();
+    }
+
+    // Write branch overlay spans + unscoped eval scores into the branch catalog before reopen.
+    {
+        let cat = BranchCatalog::open(&db_dir, None).expect("open branch catalog");
+        cat.write_span_to_branch("exp_http", "eu-corp", mk_eu_span(http_branch_tid, "br_http"))
+            .unwrap();
+        cat.write_eval_to_branch(
+            "exp_http",
+            "eu-corp",
+            mk_unscoped_eval("sc_br_http_overlay", http_branch_tid),
+        )
+        .unwrap();
+        cat.write_eval_to_branch(
+            "exp_http",
+            "eu-corp",
+            mk_unscoped_eval("sc_br_http_main", main_tid),
+        )
+        .unwrap();
+
+        cat.write_span_to_branch("exp_sql", "eu-corp", mk_eu_span(sql_branch_tid, "br_sql"))
+            .unwrap();
+        cat.write_eval_to_branch(
+            "exp_sql",
+            "eu-corp",
+            mk_unscoped_eval("sc_br_sql_overlay", sql_branch_tid),
+        )
+        .unwrap();
+    }
+
+    // 2. Reopen DB (empty `trace_tenant_cache`) and open a real Multi-Raft shard at apply level 2.
+    let db = Arc::new(open_geo_db(&db_dir));
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        dir.0.join("raft"),
+        Arc::clone(&db),
+    ))
+    .expect("open ShardRaftGroup");
+    group.trigger_election().expect("elect leader");
+    group.apply_committed().expect("apply election noop");
+    assert!(
+        group
+            .maybe_propose_apply_level_adoption()
+            .expect("propose level 2 adoption")
+    );
+    group.apply_committed().expect("apply adopt level 2");
+    assert_eq!(group.status().unwrap().apply_level, 2);
+
+    // 3. Merge `exp_http` via replicated HTTP `POST /api/v1/branches/merge`: leader must stamp
+    //    both `http_branch_tid` (from branch overlay spans) and `main_tid` (from durable storage).
+    let http_merge = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/api/v1/branches/merge".into(),
+        query: String::new(),
+        body_b64: trajectdb::codec::base64::base64_encode(
+            br#"{"source":"exp_http","target":"main","tenant_id":"eu-corp","policy":"source_wins"}"#,
+        ),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: None,
+    };
+    let (idx, term, spans) = group
+        .propose_cmd_local(http_merge, None)
+        .expect("propose HTTP branch merge")
+        .expect("leader accepted");
+    let http_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("wait_for_commit HTTP branch merge");
+    assert_eq!(
+        http_rec.http_status,
+        Some(200),
+        "level-2 HTTP branch merge must succeed with stamped eval trace tenants: {http_rec:?}"
+    );
+
+    // 4. Merge `exp_sql` via replicated `ExecuteDdl` (`MERGE BRANCH ...`): leader must stamp
+    //    `sql_branch_tid` from the branch's overlay spans.
+    let (idx, term, spans) = group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(
+                0,
+                "MERGE BRANCH exp_sql INTO main WITH CONFLICT SOURCE_WINS TENANT 'eu-corp'".into(),
+                None,
+            ),
+            None,
+        )
+        .expect("propose SQL MERGE BRANCH")
+        .expect("leader accepted");
+    group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("wait_for_commit SQL MERGE BRANCH");
+
+    assert!(group.status().unwrap().last_apply_error.is_none());
+    let scores = db.query("SELECT score_id FROM scores ORDER BY score_id").unwrap();
+    let score_ids: Vec<String> = scores
+        .rows
+        .iter()
+        .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+        .collect();
+    assert_eq!(
+        score_ids,
+        vec![
+            "sc_br_http_main".to_string(),
+            "sc_br_http_overlay".to_string(),
+            "sc_br_sql_overlay".to_string(),
+        ],
+        "all merged branch eval scores must be stored on main at apply level 2: {score_ids:?}"
+    );
 }

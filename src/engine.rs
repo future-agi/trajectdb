@@ -36750,6 +36750,161 @@ impl TrajectDb {
         tenants.is_empty()
     }
 
+    /// Collect trace IDs (and in-branch overlay spans) for eval scores that would be promoted
+    /// onto `main` by `merge_branch(source, target, tenant_id, ...)`, so the Multi-Raft leader
+    /// can resolve and stamp `resolved_trace_tenants` at apply level >= 2 before proposing.
+    pub(crate) fn extract_branch_merge_geo_trace_ids(
+        &self,
+        source: &str,
+        target: &str,
+        tenant_id: &str,
+    ) -> (HashSet<TraceId>, Vec<Span>) {
+        let mut tids = HashSet::new();
+        let mut overlay_spans = Vec::new();
+        if target.trim() != MAIN_BRANCH {
+            return (tids, overlay_spans);
+        }
+        let Ok(src_meta) = self.branches.get_branch(source, tenant_id) else {
+            return (tids, overlay_spans);
+        };
+        for ev in src_meta.overlay_evals.values() {
+            if self.score_needs_trace_tenant_geo_lookup(ev) {
+                tids.insert(ev.trace_id);
+            }
+        }
+        if !tids.is_empty() {
+            for sp in src_meta.overlay_spans.values() {
+                if tids.contains(&sp.trace_id) {
+                    let mut cloned = sp.clone();
+                    cloned.attributes.remove("is_deleted");
+                    cloned.attributes.remove("_peerdb_is_deleted");
+                    overlay_spans.push(cloned);
+                }
+            }
+        }
+        (tids, overlay_spans)
+    }
+
+    fn lookup_stamped_trace_tenant(
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+        trace_id: &TraceId,
+    ) -> Option<String> {
+        use crate::cluster::multi_raft::StampedTraceTenant;
+        stamped.and_then(|m| match m.get(trace_id) {
+            Some(StampedTraceTenant::Resolved(t)) => Some(t.clone()),
+            Some(StampedTraceTenant::Unresolved | StampedTraceTenant::Contested) | None => None,
+        })
+    }
+
+    pub(crate) fn enforce_geo_residency_for_scores_with_stamped(
+        &self,
+        scores: &[EvalScore],
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if !self.geo_residency_enforcement_active() || scores.is_empty() {
+            return Ok(());
+        }
+        let oidc_col = self.configured_oidc_tenant_col();
+        let mut tenants: Vec<String> = Vec::with_capacity(scores.len());
+        for sc in scores {
+            let mut item_tenants = Vec::new();
+            if let Some(meta) = sc.parse_rationale_metadata() {
+                extract_geo_tenants_from_map(&meta, oidc_col.as_deref(), &mut item_tenants);
+            }
+            if item_tenants.is_empty() {
+                let ts = sc.tenant_scope();
+                if !ts.is_empty() {
+                    item_tenants.push(ts);
+                } else if let Some(tid) = Self::lookup_stamped_trace_tenant(stamped, &sc.trace_id) {
+                    item_tenants.push(tid);
+                }
+            }
+            if item_tenants.is_empty() {
+                tenants.push(String::new());
+            } else {
+                tenants.extend(item_tenants);
+            }
+        }
+        self.enforce_geo_residency_for_tenants(&tenants)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_memory_with_stamped(
+        &self,
+        mem: &MemoryRecord,
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let oidc_col = self.configured_oidc_tenant_col();
+        let mut tenants = Vec::new();
+        extract_geo_tenants_from_map(&mem.attributes, oidc_col.as_deref(), &mut tenants);
+        if tenants.is_empty()
+            && oidc_col.as_deref() == Some("user_id")
+            && !mem.user_id.trim().is_empty()
+        {
+            tenants.push(mem.user_id.trim().to_ascii_lowercase());
+        }
+        if tenants.is_empty()
+            && let Some(ref tid) = mem.source_trace_id
+            && let Some(t) = Self::lookup_stamped_trace_tenant(stamped, tid)
+        {
+            tenants.push(t);
+        }
+        if tenants.is_empty() {
+            tenants.push(String::new());
+        }
+        self.enforce_geo_residency_for_tenants(&tenants)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_media_with_stamped(
+        &self,
+        attributes: &BTreeMap<String, JsonValue>,
+        user_id: &str,
+        trace_id: Option<&TraceId>,
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let oidc_col = self.configured_oidc_tenant_col();
+        let mut tenants = Vec::new();
+        extract_geo_tenants_from_map(attributes, oidc_col.as_deref(), &mut tenants);
+        if tenants.is_empty()
+            && oidc_col.as_deref() == Some("user_id")
+            && !user_id.trim().is_empty()
+        {
+            tenants.push(user_id.trim().to_string());
+        }
+        if tenants.is_empty()
+            && let Some(tid) = trace_id
+            && let Some(t) = Self::lookup_stamped_trace_tenant(stamped, tid)
+        {
+            tenants.push(t);
+        }
+        if tenants.is_empty() {
+            tenants.push(String::new());
+        }
+        self.enforce_geo_residency_for_tenants(&tenants)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_rl_signal_with_stamped(
+        &self,
+        sig: &RlSignal,
+        explicit_tenant: Option<&str>,
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let tenant = if let Some(t) = explicit_tenant {
+            validate_store_label("tenant_id", t)?
+        } else {
+            Self::lookup_stamped_trace_tenant(stamped, &sig.trace_id).unwrap_or_default()
+        };
+        self.enforce_geo_residency_for_tenants(&[tenant])
+    }
+
     fn index_live_rl_signal(&self, sig: &RlSignal) {
         // 1. Check explicit signal_id -> tenant map first.
         if !sig.signal_id.is_empty()
