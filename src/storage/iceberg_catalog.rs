@@ -507,58 +507,58 @@ fn local_path_from_uri(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
-fn next_local_metadata_version(
-    meta_dir: &Path,
+fn highest_replicated_metadata_version(
     existing_metadata_location: Option<&str>,
     existing_metadata: Option<&JsonValue>,
-    min_version: i64,
-) -> Result<i64> {
+) -> Option<i64> {
     let mut highest: Option<i64> = None;
-    let mut observe_path = |raw: &str| {
+    let observe_path = |raw: &str, highest: &mut Option<i64>| {
         if let Some(p) = local_path_from_uri(raw)
             && let Some(fname) = p.file_name().and_then(|n| n.to_str())
             && let Some(ver) = crate::storage::iceberg::metadata_file_version(fname)
         {
-            highest = Some(highest.map_or(ver, |cur| cur.max(ver)));
+            *highest = Some(highest.map_or(ver, |cur| cur.max(ver)));
         }
     };
     if let Some(loc) = existing_metadata_location {
-        observe_path(loc);
+        observe_path(loc, &mut highest);
     }
-    if let Some(meta) = existing_metadata
-        && let Some(log) = meta.get("metadata-log").and_then(|v| v.as_array())
-    {
-        for entry in log {
-            if let Some(mf) = entry.get("metadata-file").and_then(|v| v.as_str()) {
-                observe_path(mf);
+    if let Some(meta) = existing_metadata {
+        if let Some(seq) = meta.get("last-sequence-number").and_then(|v| v.as_i64()) {
+            highest = Some(highest.map_or(seq, |cur| cur.max(seq)));
+        }
+        if let Some(log) = meta.get("metadata-log").and_then(|v| v.as_array()) {
+            for entry in log {
+                if let Some(mf) = entry.get("metadata-file").and_then(|v| v.as_str()) {
+                    observe_path(mf, &mut highest);
+                }
             }
         }
     }
-    if meta_dir.is_dir()
-        && let Ok(rd) = fs::read_dir(meta_dir)
-    {
-        for entry in rd.flatten() {
-            let fname = entry.file_name();
-            if let Some(s) = fname.to_str()
-                && let Some(ver) = crate::storage::iceberg::metadata_file_version(s)
-            {
-                highest = Some(highest.map_or(ver, |cur| cur.max(ver)));
-            }
-        }
+    highest
+}
+
+/// Computes the next Iceberg metadata file version strictly from replicated catalog state
+/// (never scanning the local filesystem), so replaying a log entry after a local crash or I/O
+/// error produces the exact same version and sequence numbers on every replica.
+fn next_replicated_metadata_version(
+    existing_metadata_location: Option<&str>,
+    existing_metadata: Option<&JsonValue>,
+    prior_dropped_version: Option<i64>,
+    min_version: i64,
+) -> Result<i64> {
+    let mut highest =
+        highest_replicated_metadata_version(existing_metadata_location, existing_metadata);
+    if let Some(dv) = prior_dropped_version {
+        highest = Some(highest.map_or(dv, |cur| cur.max(dv)));
     }
-    let mut next = match highest {
-        Some(h) => h
+    match highest {
+        Some(h) => Ok(h
             .checked_add(1)
             .ok_or_else(|| DbError::Corruption("Iceberg metadata version overflow".into()))?
-            .max(min_version),
-        None => min_version,
-    };
-    while meta_dir.join(format!("v{next}.metadata.json")).exists() {
-        next = next
-            .checked_add(1)
-            .ok_or_else(|| DbError::Corruption("Iceberg metadata version overflow".into()))?;
+            .max(min_version)),
+        None => Ok(min_version),
     }
-    Ok(next)
 }
 
 const MAX_ICEBERG_SCHEMA_DEPTH: usize = 32;
@@ -1312,6 +1312,10 @@ struct CatalogState {
     namespaces: BTreeMap<String, CatalogNamespaceEntry>,
     /// Tables removed from `namespaces` whose requested purge has not yet completed.
     pending_purges: BTreeMap<String, CatalogTableEntry>,
+    /// Highest metadata version recorded for metadata directories dropped without purge,
+    /// keyed deterministically so re-creating a table at the same location advances past
+    /// unpurged metadata files purely from replicated catalog state.
+    dropped_metadata_versions: BTreeMap<String, i64>,
 }
 
 impl CatalogState {
@@ -1330,6 +1334,13 @@ impl CatalogState {
             }
             root.insert("pending_purges".into(), JsonValue::Object(pp_map));
         }
+        if !self.dropped_metadata_versions.is_empty() {
+            let mut dm_map = BTreeMap::new();
+            for (k, ver) in &self.dropped_metadata_versions {
+                dm_map.insert(k.clone(), JsonValue::Int(*ver));
+            }
+            root.insert("dropped_metadata_versions".into(), JsonValue::Object(dm_map));
+        }
         JsonValue::Object(root)
     }
 
@@ -1347,9 +1358,21 @@ impl CatalogState {
                 pending_purges.insert(k.clone(), CatalogTableEntry::from_json(entry_val)?);
             }
         }
+        let mut dropped_metadata_versions = BTreeMap::new();
+        if let Some(dm_obj) = v
+            .get("dropped_metadata_versions")
+            .and_then(|x| x.as_object())
+        {
+            for (k, ver_val) in dm_obj {
+                if let Some(ver) = ver_val.as_i64() {
+                    dropped_metadata_versions.insert(k.clone(), ver);
+                }
+            }
+        }
         Ok(Self {
             namespaces,
             pending_purges,
+            dropped_metadata_versions,
         })
     }
 }
@@ -2308,8 +2331,10 @@ impl IcebergRestCatalog {
             merged_props.insert(k, v);
         }
 
+        let meta_dir_key = self.deterministic_meta_dir_key(&meta_dir);
         let meta_ver = if v2_semantics {
-            match next_local_metadata_version(&meta_dir, None, None, 0) {
+            let prior_dropped = guard.dropped_metadata_versions.get(&meta_dir_key).copied();
+            match next_replicated_metadata_version(None, None, prior_dropped, 0) {
                 Ok(v) => v,
                 Err(e) => return iceberg_error(500, "InternalServerError", e.to_string()),
             }
@@ -2365,6 +2390,9 @@ impl IcebergRestCatalog {
 
         let metadata_location = meta_file_path.to_string_lossy().into_owned();
         let mut next = guard.clone();
+        if v2_semantics {
+            next.dropped_metadata_versions.remove(&meta_dir_key);
+        }
         if let Some(ns_mut) = next.namespaces.get_mut(namespace) {
             ns_mut.tables.insert(
                 name.to_string(),
@@ -2399,6 +2427,22 @@ impl IcebergRestCatalog {
             }
         }
         self.table_metadata_dir(namespace, name)
+    }
+
+    /// Replica-independent key for a metadata directory, using a relative key under
+    /// `self.catalog_dir` so replicas with different local data directories derive identical keys.
+    fn deterministic_meta_dir_key(&self, meta_dir: &Path) -> String {
+        if let Ok(rel) = meta_dir.strip_prefix(&self.catalog_dir) {
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("catalog:{rel_str}")
+        } else {
+            let norm = meta_dir.to_string_lossy().trim_end_matches('/').to_string();
+            format!("path:{norm}")
+        }
     }
 
     /// Register a live TrajectDB-exported Iceberg v2 table directly into the REST catalog.
@@ -2735,10 +2779,10 @@ impl IcebergRestCatalog {
             &existing_table.metadata_location,
         );
         let next_ver = if v2_semantics {
-            match next_local_metadata_version(
-                &meta_dir,
+            match next_replicated_metadata_version(
                 Some(&existing_table.metadata_location),
                 Some(&existing_table.metadata),
+                None,
                 new_seq,
             ) {
                 Ok(v) => v,
@@ -3995,10 +4039,10 @@ impl IcebergRestCatalog {
             name,
             &existing_table.metadata_location,
         );
-        let next_ver = match next_local_metadata_version(
-            &meta_dir,
+        let next_ver = match next_replicated_metadata_version(
             Some(&existing_table.metadata_location),
             Some(&existing_table.metadata),
+            None,
             final_seq,
         ) {
             Ok(v) => v,
@@ -4263,10 +4307,10 @@ impl IcebergRestCatalog {
             &existing_table.metadata_location,
         );
         let (new_metadata_val, fname, hint_bytes) = if v2_semantics {
-            let next_ver = match next_local_metadata_version(
-                &meta_dir,
+            let next_ver = match next_replicated_metadata_version(
                 Some(&existing_table.metadata_location),
                 Some(&existing_table.metadata),
+                None,
                 cur_seq.saturating_add(1),
             ) {
                 Ok(v) => v,
@@ -4417,10 +4461,10 @@ impl IcebergRestCatalog {
             &existing_table.metadata_location,
         );
         let (new_metadata_val, fname, hint_bytes) = if v2_semantics {
-            let next_ver = match next_local_metadata_version(
-                &meta_dir,
+            let next_ver = match next_replicated_metadata_version(
                 Some(&existing_table.metadata_location),
                 Some(&existing_table.metadata),
+                None,
                 cur_seq.saturating_add(1),
             ) {
                 Ok(v) => v,
@@ -4753,6 +4797,14 @@ impl IcebergRestCatalog {
         {
             let mut cleared = guard.clone();
             cleared.pending_purges.remove(&purge_guard.key);
+            let meta_dir = self.effective_local_metadata_dir(
+                namespace,
+                name,
+                &entry_to_purge.metadata_location,
+            );
+            cleared
+                .dropped_metadata_versions
+                .remove(&self.deterministic_meta_dir_key(&meta_dir));
             if let Err(e) = self.persist_state(&cleared) {
                 let msg = e.to_string();
                 purge_guard.finish(Err(msg.clone()));
@@ -4916,6 +4968,28 @@ impl IcebergRestCatalog {
                             .insert(pp_key.clone(), removed_entry.clone());
                         Some(pp_key)
                     } else {
+                        let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+                        );
+                        if v2_semantics
+                            && let Some(ver) = highest_replicated_metadata_version(
+                                Some(&removed_entry.metadata_location),
+                                Some(&removed_entry.metadata),
+                            )
+                        {
+                            let meta_dir = self.effective_local_metadata_dir(
+                                namespace,
+                                name,
+                                &removed_entry.metadata_location,
+                            );
+                            let key = self.deterministic_meta_dir_key(&meta_dir);
+                            let cur = next
+                                .dropped_metadata_versions
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(i64::MIN);
+                            next.dropped_metadata_versions.insert(key, cur.max(ver));
+                        }
                         None
                     };
                     if let Err(e) = self.persist_state(&next) {
@@ -9843,6 +9917,219 @@ mod tests {
                 .0,
             200
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_level2_metadata_version_deterministic_with_leftover_crashed_files() {
+        let dir = fresh_temp_dir("iceberg_l2_replay_det");
+        let dir_clean = dir.join("peer_clean");
+        let dir_crashed = dir.join("peer_crashed");
+        fs::create_dir_all(&dir_clean).unwrap();
+        fs::create_dir_all(&dir_crashed).unwrap();
+
+        let peer_clean =
+            IcebergRestCatalog::open(&dir_clean, local_file_uri(&dir_clean)).expect("open clean");
+        let peer_crashed = IcebergRestCatalog::open(&dir_crashed, local_file_uri(&dir_crashed))
+            .expect("open crashed");
+
+        assert_eq!(peer_clean.create_namespace("ns", BTreeMap::new()).0, 200);
+        assert_eq!(peer_crashed.create_namespace("ns", BTreeMap::new()).0, 200);
+
+        let fields = vec![IcebergFieldDef::new(1, "id", "long", true)];
+        let crashed_meta_dir = dir_crashed.join("ns/tbl/metadata");
+        let clean_meta_dir = dir_clean.join("ns/tbl/metadata");
+
+        let assert_peers_match = |label: &str,
+                                  r_clean: &JsonValue,
+                                  r_crashed: &JsonValue,
+                                  expected_ver: i64| {
+            let fname = format!("v{expected_ver}.metadata.json");
+            let loc_clean = r_clean
+                .get("metadata-location")
+                .and_then(|v| v.as_str())
+                .expect("clean metadata-location");
+            let loc_crashed = r_crashed
+                .get("metadata-location")
+                .and_then(|v| v.as_str())
+                .expect("crashed metadata-location");
+            assert_eq!(
+                Path::new(loc_clean).file_name().and_then(|n| n.to_str()),
+                Some(fname.as_str()),
+                "{label}: clean peer filename mismatch"
+            );
+            assert_eq!(
+                Path::new(loc_crashed).file_name().and_then(|n| n.to_str()),
+                Some(fname.as_str()),
+                "{label}: crashed peer filename mismatch"
+            );
+            let m_clean = r_clean.get("metadata").expect("clean metadata");
+            let m_crashed = r_crashed.get("metadata").expect("crashed metadata");
+            assert_eq!(
+                m_clean.get("last-sequence-number").and_then(|v| v.as_i64()),
+                Some(expected_ver),
+                "{label}: clean last-sequence-number"
+            );
+            assert_eq!(
+                m_crashed
+                    .get("last-sequence-number")
+                    .and_then(|v| v.as_i64()),
+                Some(expected_ver),
+                "{label}: crashed last-sequence-number"
+            );
+            let snap_seqs = |m: &JsonValue| -> Vec<(i64, i64)> {
+                m.get("snapshots")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| {
+                                Some((
+                                    s.get("snapshot-id")?.as_i64()?,
+                                    s.get("sequence-number")?.as_i64()?,
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            assert_eq!(
+                snap_seqs(m_clean),
+                snap_seqs(m_crashed),
+                "{label}: snapshot sequence-numbers must match across replicas"
+            );
+            assert_eq!(
+                fs::read_to_string(clean_meta_dir.join("version-hint.text")).unwrap(),
+                expected_ver.to_string(),
+                "{label}: clean version-hint.text"
+            );
+            assert_eq!(
+                fs::read_to_string(crashed_meta_dir.join("version-hint.text")).unwrap(),
+                expected_ver.to_string(),
+                "{label}: crashed version-hint.text"
+            );
+            let written_crashed = fs::read_to_string(loc_crashed).unwrap();
+            assert!(
+                written_crashed.contains(&format!("\"last-sequence-number\":{expected_ver}")),
+                "{label}: leftover file on crashed peer must be overwritten atomically"
+            );
+        };
+
+        let _lvl_guard = crate::cluster::apply_level::ApplyLevelScope::enter(
+            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+        );
+
+        // 1. create_table: plant leftover v0/v1/v9 files on peer_crashed before replay.
+        fs::create_dir_all(&crashed_meta_dir).unwrap();
+        for n in [0, 1, 9] {
+            fs::write(
+                crashed_meta_dir.join(format!("v{n}.metadata.json")),
+                b"corrupt-leftover-before-persist",
+            )
+            .unwrap();
+        }
+        fs::write(crashed_meta_dir.join("version-hint.text"), "9").unwrap();
+
+        let (st1, b1) =
+            peer_clean.create_table("ns", "tbl", fields.clone(), BTreeMap::new(), None);
+        let (st2, b2) =
+            peer_crashed.create_table("ns", "tbl", fields.clone(), BTreeMap::new(), None);
+        assert_eq!((st1, st2), (200, 200));
+        assert_peers_match("create_table", &b1, &b2, 0);
+
+        // 2. commit_table_snapshot: plant leftover v1/v2 on peer_crashed before replay.
+        for n in [1, 2] {
+            fs::write(
+                crashed_meta_dir.join(format!("v{n}.metadata.json")),
+                b"corrupt-leftover-snap",
+            )
+            .unwrap();
+        }
+        let commit1 = IcebergSnapshotCommit::append(101, "file:///tmp/s101.avro");
+        let (st1, b1) = peer_clean.commit_table_snapshot("ns", "tbl", None, commit1.clone());
+        let (st2, b2) = peer_crashed.commit_table_snapshot("ns", "tbl", None, commit1);
+        assert_eq!((st1, st2), (200, 200));
+        assert_peers_match("commit_table_snapshot", &b1, &b2, 1);
+
+        // 3. commit_table_updates (add-snapshot + set-snapshot-ref): plant leftover v2/v3.
+        for n in [2, 3] {
+            fs::write(
+                crashed_meta_dir.join(format!("v{n}.metadata.json")),
+                b"corrupt-leftover-updates",
+            )
+            .unwrap();
+        }
+        let snap_update = json::parse(
+            r#"[{"action":"add-snapshot","snapshot":{"snapshot-id":102,"manifest-list":"file:///tmp/s102.avro","summary":{"operation":"append"}}},{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":102}]"#,
+        )
+        .unwrap();
+        let upd_slice = snap_update.as_array().unwrap();
+        let (st1, b1) = peer_clean.commit_table_updates("ns", "tbl", &[], upd_slice);
+        let (st2, b2) = peer_crashed.commit_table_updates("ns", "tbl", &[], upd_slice);
+        assert_eq!((st1, st2), (200, 200));
+        assert_peers_match("commit_table_updates_snapshot", &b1, &b2, 2);
+
+        // 4. commit_table_updates (metadata-only set-properties): plant leftover v3/v4.
+        for n in [3, 4] {
+            fs::write(
+                crashed_meta_dir.join(format!("v{n}.metadata.json")),
+                b"corrupt-leftover-props",
+            )
+            .unwrap();
+        }
+        let prop_update = json::parse(
+            r#"[{"action":"set-properties","updates":{"owner":"team"}}]"#,
+        )
+        .unwrap();
+        let prop_slice = prop_update.as_array().unwrap();
+        let (st1, b1) = peer_clean.commit_table_updates("ns", "tbl", &[], prop_slice);
+        let (st2, b2) = peer_crashed.commit_table_updates("ns", "tbl", &[], prop_slice);
+        assert_eq!((st1, st2), (200, 200));
+        assert_peers_match("commit_table_updates_props", &b1, &b2, 3);
+
+        // 5. set_snapshot_ref: plant leftover v4/v5.
+        for n in [4, 5] {
+            fs::write(
+                crashed_meta_dir.join(format!("v{n}.metadata.json")),
+                b"corrupt-leftover-setref",
+            )
+            .unwrap();
+        }
+        let (st1, b1) =
+            peer_clean.set_snapshot_ref("ns", "tbl", "release", "tag", 102, None, None);
+        let (st2, b2) =
+            peer_crashed.set_snapshot_ref("ns", "tbl", "release", "tag", 102, None, None);
+        assert_eq!((st1, st2), (200, 200));
+        assert_peers_match("set_snapshot_ref", &b1, &b2, 4);
+
+        // 6. remove_snapshot_ref: plant leftover v5/v6.
+        for n in [5, 6] {
+            fs::write(
+                crashed_meta_dir.join(format!("v{n}.metadata.json")),
+                b"corrupt-leftover-rmref",
+            )
+            .unwrap();
+        }
+        let (st1, b1) = peer_clean.remove_snapshot_ref("ns", "tbl", "release");
+        let (st2, b2) = peer_crashed.remove_snapshot_ref("ns", "tbl", "release");
+        assert_eq!((st1, st2), (200, 200));
+        assert_peers_match("remove_snapshot_ref", &b1, &b2, 5);
+
+        // 7. drop without purge + re-create: both peers deterministically advance to v6 from
+        //    replicated `dropped_metadata_versions`, ignoring leftover v6/v7 files on peer_crashed.
+        assert_eq!(peer_clean.drop_table_with_purge("ns", "tbl", false).0, 204);
+        assert_eq!(peer_crashed.drop_table_with_purge("ns", "tbl", false).0, 204);
+        for n in [6, 7] {
+            fs::write(
+                crashed_meta_dir.join(format!("v{n}.metadata.json")),
+                b"corrupt-leftover-recreate",
+            )
+            .unwrap();
+        }
+        let (st1, b1) = peer_clean.create_table("ns", "tbl", fields.clone(), BTreeMap::new(), None);
+        let (st2, b2) = peer_crashed.create_table("ns", "tbl", fields, BTreeMap::new(), None);
+        assert_eq!((st1, st2), (200, 200));
+        assert_peers_match("recreate_after_unpurged_drop", &b1, &b2, 6);
 
         let _ = fs::remove_dir_all(&dir);
     }
