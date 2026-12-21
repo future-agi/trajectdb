@@ -10431,9 +10431,13 @@ fn collect_seg_temporal_zm_modes(seg: &CtsegMeta) -> BTreeMap<u32, TemporalZmMod
 }
 
 fn apply_seg_temporal_zm_modes(meta: &mut CtsegMeta, modes: &BTreeMap<u32, TemporalZmMode>) {
+    for ent in meta.cols_by_id.values_mut() {
+        ent.temporal_zm_mode = TemporalZmMode::Legacy;
+    }
     for (&cid, &mode) in modes {
         if let Some(ent) = meta.cols_by_id.get_mut(&cid)
             && ent.zone_map.is_some()
+            && ent.col_type.is_temporal()
         {
             ent.temporal_zm_mode = mode;
         }
@@ -32603,14 +32607,7 @@ fn load_table_segments(
             max_seg_id = max_seg_id.max(seg_id);
             flushed_seq = flushed_seq.max(meta.next_write_seq);
             if let Some(col_modes) = m.temporal_zm_modes.get(&meta.seg_id) {
-                for (&cid, &mode) in col_modes {
-                    if let Some(ent) = meta.cols_by_id.get_mut(&cid)
-                        && ent.zone_map.is_some()
-                        && ent.col_type.is_temporal()
-                    {
-                        ent.temporal_zm_mode = mode;
-                    }
-                }
+                apply_seg_temporal_zm_modes(meta, col_modes);
             }
         }
         segments.extend(metas);

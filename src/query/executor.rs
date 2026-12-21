@@ -13913,7 +13913,8 @@ fn push_ct_cmp_pred(
             | CustomColType::Enum16(_),
         ) => match val {
             JsonValue::String(s) => {
-                if is_timestamp_col_name(&col)
+                if !legacy_dml_temporal_apply()
+                    && is_timestamp_col_name(&col)
                     && (s.contains('T')
                         || s.contains('t')
                         || s.ends_with('Z')
@@ -14214,6 +14215,7 @@ fn collect_custom_ct_predicates(
                 && let (Some(lf), Some(rf)) = (ct_col_cmp_family(lty), ct_col_cmp_family(rty))
                 && lf == rf
                 && !(lf == 2
+                    && !legacy_dml_temporal_apply()
                     && (is_timestamp_col_name(&lc)
                         || is_timestamp_col_name(&rc)
                         || custom_col_type_is_temporal(lty)
@@ -41399,7 +41401,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         }
                         JsonValue::String(s) if !ctx.is_legacy_temporal_eval() => {
                             let t = s.trim();
-                            if let Ok(i) = t.parse::<i64>() {
+                            if !t.is_empty()
+                                && (t.bytes().all(|b| b.is_ascii_digit())
+                                    || (t.starts_with('-')
+                                        && t.len() > 1
+                                        && t[1..].bytes().all(|b| b.is_ascii_digit())))
+                                && let Ok(i) = t.parse::<i64>()
+                            {
                                 Some(normalize_epoch_to_ns(i))
                             } else {
                                 parse_iso_str_to_unix_ns_signed(t)
@@ -41450,7 +41458,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         }
                         JsonValue::String(s) => {
                             let t = s.trim();
-                            if let Ok(i) = t.parse::<i64>() {
+                            if !t.is_empty()
+                                && (t.bytes().all(|b| b.is_ascii_digit())
+                                    || (t.starts_with('-')
+                                        && t.len() > 1
+                                        && t[1..].bytes().all(|b| b.is_ascii_digit())))
+                                && let Ok(i) = t.parse::<i64>()
+                            {
                                 Some(normalize_epoch_to_ns(i))
                             } else {
                                 parse_iso_str_to_unix_ns_signed(t)
@@ -46170,6 +46184,11 @@ fn scale_epoch_int_to_ns(v: i64) -> i64 {
 /// misclassify near-1970 values like `±3.6e12 ns` as milliseconds!).
 #[inline]
 fn expr_returns_unix_ns(expr: &Expr) -> bool {
+    expr_returns_unix_ns_for_eval(expr, false)
+}
+
+#[inline]
+fn expr_returns_unix_ns_for_eval(expr: &Expr, legacy: bool) -> bool {
     if let Expr::Column(c) = expr {
         let base = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
         if matches!(
@@ -46188,12 +46207,6 @@ fn expr_returns_unix_ns(expr: &Expr) -> bool {
                     | "FROMUNIXTIMESTAMP64MILLI"
                     | "FROMUNIXTIMESTAMP64NANO"
                     | "FROMUNIXTIMESTAMP"
-                    | "TODATETIME64"
-                    | "TODATETIME"
-                    | "PARSEDATETIME64BESTEFFORT"
-                    | "PARSEDATETIME64BESTEFFORTORNULL"
-                    | "PARSEDATETIMEBESTEFFORT"
-                    | "PARSEDATETIMEBESTEFFORTORNULL"
                     | "NOW"
                     | "NOW64"
                     | "DATE_TRUNC"
@@ -46226,7 +46239,16 @@ fn expr_returns_unix_ns(expr: &Expr) -> bool {
                     | "SUBTRACTMICROSECONDS"
                     | "ADDWEEKS"
                     | "SUBTRACTWEEKS"
-            )
+            ) || (!legacy
+                && matches!(
+                    name.as_str(),
+                    "TODATETIME64"
+                        | "TODATETIME"
+                        | "PARSEDATETIME64BESTEFFORT"
+                        | "PARSEDATETIME64BESTEFFORTORNULL"
+                        | "PARSEDATETIMEBESTEFFORT"
+                        | "PARSEDATETIMEBESTEFFORTORNULL"
+                ))
     )
 }
 
@@ -46370,7 +46392,7 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
         }
         _ => false,
     };
-    if is_raw_ns_col || expr_returns_unix_ns(expr) {
+    if is_raw_ns_col || expr_returns_unix_ns_for_eval(expr, ctx.is_legacy_temporal_eval()) {
         match &v {
             JsonValue::Int(i) => Some(*i),
             JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
@@ -46485,7 +46507,7 @@ fn merged_value_to_unix_ns(arg: Option<&Expr>, v: &JsonValue) -> Option<i64> {
     if matches!(v, JsonValue::Null) {
         return None;
     }
-    if arg.is_some_and(expr_returns_unix_ns) {
+    if arg.is_some_and(|e| expr_returns_unix_ns_for_eval(e, legacy_dml_temporal_apply())) {
         return match v {
             JsonValue::Int(i) => Some(*i),
             JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
@@ -57481,7 +57503,9 @@ fn vj_col_is_temporal(
     qual_col: &str,
     bare_col: &str,
 ) -> bool {
-    if let Some(types) = ctx_extras.and_then(|e| e.subscript_column_types.as_deref()) {
+    if !legacy_dml_temporal_apply()
+        && let Some(types) = ctx_extras.and_then(|e| e.subscript_column_types.as_deref())
+    {
         let qlow = qual_col.to_ascii_lowercase();
         if let Some(ct) = types.get(&qlow) {
             return custom_col_type_is_temporal(ct) || is_timestamp_col_name(bare_col);
@@ -57515,7 +57539,8 @@ impl VjLit {
                 }
             }
             Literal::Str(s) => {
-                if is_ts
+                if !legacy_dml_temporal_apply()
+                    && is_ts
                     && (s.contains('T')
                         || s.contains('t')
                         || s.ends_with('Z')
@@ -104197,10 +104222,10 @@ mod tests {
         );
 
         // 4. TIME_BUCKET and toUnixTimestamp* at level 1.
-        db.query("CREATE TABLE fn_src (id Int64, s String, p String) ENGINE=MergeTree ORDER BY id")
+        db.query("CREATE TABLE fn_src (id Int64, s String, p String, e70 String) ENGINE=MergeTree ORDER BY id")
             .unwrap();
         db.query(
-            "INSERT INTO fn_src VALUES (1, '2026-03-08 00:00:30', '1969-12-31 23:59:59.5')",
+            "INSERT INTO fn_src VALUES (1, '2026-03-08 00:00:30', '1969-12-31 23:59:59.5', '1970-01-01 00:00:01')",
         )
         .unwrap();
         let fn_row = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 65, || {
@@ -104217,6 +104242,53 @@ mod tests {
         assert!(matches!(fn_row[0], JsonValue::Null), "level-1 time_bucket on ISO string must be NULL");
         assert_eq!(fn_row[1].as_i64(), Some(0), "level-1 toUnixTimestamp pre-1970 must truncate toward 0");
         assert_eq!(fn_row[2].as_i64(), Some(-500), "level-1 toUnixTimestamp64Milli pre-1970 must truncate");
+        // Level-1 toYear(toDateTime64(e70, 3)) must keep dev auto-scaling (2001), while direct
+        // evaluation treats non-constant toDateTime64 output as exact Unix ns (1970).
+        let direct_dt64_year = db
+            .query("SELECT toYear(toDateTime64(e70, 3)) FROM fn_src")
+            .unwrap()
+            .rows[0][0]
+            .as_i64();
+        assert_eq!(
+            direct_dt64_year,
+            Some(1970),
+            "direct toYear(toDateTime64(e70, 3)) must not rescale ns"
+        );
+        let l1_dt64_year = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 79, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query("SELECT toYear(toDateTime64(e70, 3)) FROM fn_src")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+        });
+        assert_eq!(
+            l1_dt64_year,
+            Some(2001),
+            "level-1 toYear(toDateTime64(e70, 3)) must match dev auto-scaling"
+        );
+        // Replicated `DELETE ... WHERE toYear(toDateTime(n)) = 1970` with n = 5000:
+        // dev scales 5e12 ns as ms -> 5e18 (year 2128) and keeps row 1 at level 1; direct yields 1970.
+        db.query("CREATE TABLE dt_del_l1 (id Int64, n Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO dt_del_l1 VALUES (1, 5000)").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 86, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query("DELETE FROM dt_del_l1 WHERE toYear(toDateTime(n)) = 1970")
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT id FROM dt_del_l1").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "level-1 DELETE WHERE toYear(toDateTime(n)) = 1970 must keep row 1 like dev"
+        );
+        assert_eq!(
+            db.query("SELECT toYear(toDateTime(n)) FROM dt_del_l1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1970),
+            "direct toYear(toDateTime(n)) with n=5000 must return 1970 without rescaling ns"
+        );
 
         // 5. Conditional eval_expr_to_unix_ns branch recursion must stay disabled at level 1
         // (covers both COALESCE and DATE_TRUNC(IF(..))).
@@ -104381,35 +104453,84 @@ mod tests {
                 Some("DateTime64(3)"),
                 "level-1 fast-agg string toTypeName(max(d3)) (flushed={flushed}) must not bind declared type"
             );
-            // Fast-agg HAVING gate (hav_ctx.bind_subscript_types_map): direct/level-2 binds
-            // DateTime64(3) on max(d3) so HAVING toTypeName(max(d3)) = 'DateTime64(3)' keeps both
-            // groups; level-1 leaves hav_ctx unbound and returns empty (matching dev).
-            let direct_hav = db
-                .query(
-                    "SELECT k FROM fa_str GROUP BY k HAVING toTypeName(max(d3)) = 'DateTime64(3)'",
-                )
-                .unwrap()
-                .rows;
+            // Fast-agg HAVING gate (hav_ctx.bind_subscript_types_map): verify directly via
+            // `try_custom_table_fast_agg` (non-vacuous: must return `Some`) that direct/level-2
+            // binds DateTime64(3) on `max(d3)`/`min(d3)` so HAVING matches, while level-1 leaves
+            // `hav_ctx` unbound and returns empty (matching dev).
+            let fa_str_schema = db.custom_tables().describe_table("fa_str").unwrap();
+            let hav_sql =
+                "SELECT k FROM fa_str GROUP BY k HAVING toTypeName(max(d3)) = 'DateTime64(3)'";
+            let Statement::Select(hav_stmt) = crate::query::parser::parse_query(hav_sql).unwrap()
+            else {
+                panic!("expected Select");
+            };
+            let direct_hav_fast = try_custom_table_fast_agg(
+                &db,
+                "fa_str",
+                &fa_str_schema,
+                false,
+                &[],
+                &hav_stmt,
+                &QueryExecutionContext::default(),
+                Instant::now(),
+            )
+            .unwrap()
+            .expect("fast-agg HAVING toTypeName(max(d3)) must execute on fast-agg path");
             assert_eq!(
-                direct_hav.len(),
+                direct_hav_fast.rows.len(),
                 2,
                 "direct fast-agg HAVING toTypeName(max(d3)) (flushed={flushed}) must match both groups"
             );
-            let l1_hav = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+            let l1_hav_fast = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
                 0,
                 76 + u64::from(flushed),
                 || {
                     let _level = ApplyLevelScope::enter(l1);
+                    try_custom_table_fast_agg(
+                        &db,
+                        "fa_str",
+                        &fa_str_schema,
+                        false,
+                        &[],
+                        &hav_stmt,
+                        &QueryExecutionContext::default(),
+                        Instant::now(),
+                    )
+                    .unwrap()
+                    .expect("level-1 fast-agg HAVING must stay on fast-agg path")
+                },
+            );
+            assert!(
+                l1_hav_fast.rows.is_empty(),
+                "level-1 fast-agg HAVING toTypeName(max(d3)) (flushed={flushed}) must not bind declared type"
+            );
+            // Temporal instant HAVING comparison (`min(d3) = '2026-06-01 01:00:00'`): direct
+            // compares chronologically ('2026-06-01T01:00:00Z' == '2026-06-01 01:00:00' -> group 1);
+            // level-1 keeps lexicographical min ('2026-06-01 23:00:00') -> empty.
+            let direct_ts_hav = db
+                .query("SELECT k FROM fa_str GROUP BY k HAVING min(d3) = '2026-06-01 01:00:00'")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                direct_ts_hav,
+                vec![vec![JsonValue::Int(1)]],
+                "direct fast-agg HAVING min(d3) instant compare (flushed={flushed}) must match group 1"
+            );
+            let l1_ts_hav = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                80 + u64::from(flushed),
+                || {
+                    let _level = ApplyLevelScope::enter(l1);
                     db.query(
-                        "SELECT k FROM fa_str GROUP BY k HAVING toTypeName(max(d3)) = 'DateTime64(3)'",
+                        "SELECT k FROM fa_str GROUP BY k HAVING min(d3) = '2026-06-01 01:00:00'",
                     )
                     .unwrap()
                     .rows
                 },
             );
             assert!(
-                l1_hav.is_empty(),
-                "level-1 fast-agg HAVING toTypeName(max(d3)) (flushed={flushed}) must not bind declared type"
+                l1_ts_hav.is_empty(),
+                "level-1 fast-agg HAVING min(d3) (flushed={flushed}) must keep legacy lexicographic min"
             );
         }
 
@@ -104492,7 +104613,7 @@ mod tests {
             panic!("expected Select");
         };
         let expected_copart = vec![vec![JsonValue::String("s100".into()), JsonValue::Int(1)]];
-        if let Some(fast_res) = try_execute_copart_self_antimatch_agg(
+        let fast_res = try_execute_copart_self_antimatch_agg(
             &db,
             &copart_stmt,
             &empty_ctes,
@@ -104501,12 +104622,11 @@ mod tests {
             Instant::now(),
         )
         .unwrap()
-        {
-            assert_eq!(
-                fast_res.rows, expected_copart,
-                "copart fast path on String created_at > updated_at must compare chronologically"
-            );
-        }
+        .expect("copart fast path must execute on String created_at > updated_at");
+        assert_eq!(
+            fast_res.rows, expected_copart,
+            "copart fast path on String created_at > updated_at must compare chronologically"
+        );
         let copart_rows = db.query(copart_sql).unwrap().rows;
         assert_eq!(
             copart_rows, expected_copart,
@@ -104573,9 +104693,52 @@ mod tests {
         let dec_ns_sql = "SELECT l1.v FROM dec_fact l1 \
             WHERE EXISTS (SELECT 1 FROM dec_fact l2 WHERE l2.k = l1.k AND l2.v <> l1.v AND l2.created_ns > '1767225600') \
             ORDER BY l1.v";
+        let Statement::Select(mut dec_ns_stmt) =
+            crate::query::parser::parse_query(dec_ns_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        let mut dec_ns_ctx = EvalContext::default();
+        decorrelate_where_subqueries(
+            &db,
+            &mut dec_ns_stmt,
+            &empty_ctes,
+            &mut dec_ns_ctx,
+            Instant::now(),
+            None,
+            "",
+            &QueryExecutionContext::default(),
+            0,
+            &admin,
+        )
+        .unwrap();
+        assert!(
+            !dec_ns_ctx
+                .extras
+                .as_deref()
+                .is_some_and(|e| !e.corr_ne_tables.is_empty()),
+            "decorrelate_where_subqueries Pat3 must defer Int64 created_ns > '1767225600' when resolve_inner_col sets is_ts=true"
+        );
         assert!(
             db.query(dec_ns_sql).unwrap().rows.is_empty(),
             "Pat3 decorrelation on Int64 created_ns > '1767225600' must compare by instant (empty)"
+        );
+        // Level-1 decorrelation parity on flushed String created_at > updated_at:
+        // dev pushes raw-byte `ColCmp` into storage (`single_branch_pushed_all = true`), where
+        // `'2026-03-08 12:00:00' > '2026-03-08T10:00:00Z'` is false in ASCII -> empty.
+        let l1_dec_str_ids: Vec<i64> =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 82, || {
+                let _level = ApplyLevelScope::enter(l1);
+                db.query(dec_str_sql)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|r| r[0].as_i64().unwrap())
+                    .collect()
+            });
+        assert!(
+            l1_dec_str_ids.is_empty(),
+            "level-1 Pat3 decorrelation on flushed String created_at > updated_at must match dev raw-byte ColCmp pushdown"
         );
 
         // 7c. Vectorized join (`try_execute_vectorized_ctseg_join_agg` / `vj_col_is_temporal`):
@@ -104697,6 +104860,119 @@ mod tests {
         assert!(
             db.query(vj_ns_lit_sql).unwrap().rows.is_empty(),
             "vectorized join query on Int64 created_ns > '1767225600' must compare by instant (empty)"
+        );
+        // Level-1 vectorized join parity on String created_at > updated_at and Int64 created_ns.
+        let l1_vj_col = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 83, || {
+            let _level = ApplyLevelScope::enter(l1);
+            try_execute_vectorized_ctseg_join_agg(
+                &db,
+                &vj_col_stmt,
+                "vj_a",
+                &empty_ctes,
+                None,
+                true,
+                None,
+                true,
+                &[],
+                &[],
+                &vj_ctx,
+                Instant::now(),
+            )
+            .unwrap()
+            .expect("level-1 vectorized join CmpColCol must execute inline")
+        });
+        assert_eq!(
+            l1_vj_col.rows,
+            vec![vec![JsonValue::Int(100), JsonValue::Int(1)]],
+            "level-1 vectorized join CmpColCol on String created_at > updated_at must match dev"
+        );
+        let l1_vj_ns = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 84, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query(vj_ns_lit_sql).unwrap().rows
+        });
+        assert!(
+            l1_vj_ns.is_empty(),
+            "level-1 vectorized join query on Int64 created_ns > '1767225600' must match dev"
+        );
+        // At level 1, VjLit::for_column keeps dev's inline VjLit::Str byte compare for String
+        // timestamp-named columns ('2026-03-08 12:00:00' > '2026-03-08T10:00:00Z' is false in ASCII).
+        let l1_vj_str_lit = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 87, || {
+            let _level = ApplyLevelScope::enter(l1);
+            try_execute_vectorized_ctseg_join_agg(
+                &db,
+                &vj_str_lit_stmt,
+                "vj_a",
+                &empty_ctes,
+                None,
+                true,
+                None,
+                true,
+                &[],
+                &[],
+                &vj_ctx,
+                Instant::now(),
+            )
+            .unwrap()
+            .expect("level-1 vectorized join CmpColLit on String created_at must run inline like dev")
+        });
+        assert!(
+            l1_vj_str_lit.rows.is_empty(),
+            "level-1 vectorized join String created_at > ISO-T must keep dev inline byte compare"
+        );
+
+        // 7d. Level-1 flushed String temporal-named pushdown parity (dev pushed raw-byte GtStr and
+        // ColCmp on flushed String columns in SELECT/subquery scans, whereas direct queries defer
+        // to chronological compare).
+        db.query(
+            "CREATE TABLE str_ts_l1 (id Int64, created_at String, updated_at String) \
+             ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO str_ts_l1 VALUES \
+             (1, '2026-03-08 12:00:00', '2026-03-08T10:00:00Z')",
+        )
+        .unwrap();
+        db.custom_tables().flush_table("str_ts_l1").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 85, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query(
+                "DELETE FROM str_ts_l1 WHERE id IN \
+                 (SELECT id FROM str_ts_l1 WHERE created_at > '2026-03-08T10:00:00Z')",
+            )
+            .unwrap();
+            db.query(
+                "DELETE FROM str_ts_l1 WHERE id IN \
+                 (SELECT id FROM str_ts_l1 WHERE created_at > updated_at)",
+            )
+            .unwrap();
+        });
+        let str_ts_surv: Vec<i64> = db
+            .query("SELECT id FROM str_ts_l1 ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            str_ts_surv,
+            vec![1],
+            "level-1 flushed String temporal-named subquery pushdown must keep dev raw-byte parity"
+        );
+        // Direct SELECT on the same flushed row compares chronologically and matches row 1.
+        assert_eq!(
+            db.query("SELECT id FROM str_ts_l1 WHERE created_at > '2026-03-08T10:00:00Z'")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "direct query on flushed String created_at > ISO-T literal must compare chronologically"
+        );
+        assert_eq!(
+            db.query("SELECT id FROM str_ts_l1 WHERE created_at > updated_at")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "direct query on flushed String created_at > updated_at must compare chronologically"
         );
 
         drop(db);
