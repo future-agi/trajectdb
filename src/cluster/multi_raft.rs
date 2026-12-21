@@ -35661,6 +35661,191 @@ mod tests {
         Ok(())
     }
 
+    /// Regression test for rolling-upgrade pricing table drift:
+    /// When a stored row carries a historical `cost_usd` stamped by an earlier binary's pricing
+    /// table (e.g. `cache_write_tokens > 0` or `gpt-4.1-nano`), a byte-identical equal-`_version`
+    /// retry omitting `cost_usd` (`0.0`) MUST:
+    /// 1. Pass the level-1 leader pre-propose gate without a spurious 503 `mixed_version_gate`
+    ///    (while a genuinely changed payload still returns 503 `mixed_version_gate`).
+    /// 2. Be treated identically as a strict no-op at apply level 2 across two replicas holding
+    ///    different stored `cost_usd` values (preserving MV `has_retraction == false` and HLL
+    ///    rollup readability on both replicas).
+    #[test]
+    fn pre_upgrade_pricing_cost_usd_omitted_cost_retry_stays_noop_at_level1_and_level2()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, APPLY_LEVEL_UNSTAMPED,
+            LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+        };
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        let dir = temp_dir("pre_upgrade_pricing_cost_retry");
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let make_span = |cost_usd: f64, name: &str| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.into(),
+                model: "gpt-4.1-nano".into(),
+                user_id: "u1".into(),
+                input_tokens: 1_000,
+                output_tokens: 500,
+                cache_write_tokens: 250,
+                cost_usd,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(7));
+            sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+            sp
+        };
+
+        // 1. Level-1 leader pre-propose gate: stored row has historical pre-upgrade `cost_usd`
+        //    (`0.00999`); identical omitted-cost retry (`0.0`) MUST succeed, not 503.
+        {
+            let l1_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("l1_db")))?);
+            let mut l1_cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("l1_raft"),
+                Arc::clone(&l1_db),
+            );
+            l1_cfg.preserve_downgrade = true;
+            let l1_leader = ShardRaftGroup::open(l1_cfg)?;
+            let _ = l1_leader.trigger_election()?;
+            l1_leader.apply_committed()?;
+            assert_eq!(l1_leader.apply_level(), APPLY_LEVEL_UNSTAMPED);
+
+            // Seed row stamped with an earlier release's pricing-table estimate.
+            l1_db.ingest_spans_lww(vec![make_span(0.00999, "nano_call")])?;
+
+            // Byte-identical omitted-cost retry MUST pass the level-1 pre-propose gate.
+            let (idx_ok, _, _) = l1_leader
+                .propose_cmd_local(
+                    MultiRaftCmd::from_spans(0, &[make_span(0.0, "nano_call")]),
+                    None,
+                )?
+                .expect("level-1 leader must accept omitted-cost retry of pre-upgrade priced row");
+            assert_eq!(l1_leader.last_applied_index(), idx_ok);
+
+            // Genuine payload change at equal version MUST still be refused with 503.
+            let err = l1_leader
+                .propose_cmd_local(
+                    MultiRaftCmd::from_spans(0, &[make_span(0.0, "nano_call_changed")]),
+                    None,
+                )
+                .expect_err("changed payload at equal version must still be refused at level 1");
+            assert!(
+                matches!(
+                    err,
+                    DbError::Unavailable {
+                        reason: "mixed_version_gate",
+                        ambiguous: false,
+                        ..
+                    }
+                ),
+                "expected mixed_version_gate 503 refusal, got {err:?}"
+            );
+            drop(l1_leader);
+            drop(l1_db);
+        }
+
+        // 2. Level-2 replicated apply across two replicas holding different stored `cost_usd`
+        //    values (replica A: historical v1.12.0 price `0.00999`; replica B: current binary's
+        //    price via `0.0` auto-estimation). An identical omitted-cost retry MUST stay a strict
+        //    no-op on BOTH replicas.
+        let open_l2 = |tag: &str, seeded_cost: f64| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let db_dir = dir.join(format!("l2_db_{tag}"));
+            let raft_dir = dir.join(format!("l2_raft_{tag}"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            )?;
+            let mut db_cfg = DbConfig::new(&db_dir);
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(TrajectDb::open(db_cfg)?);
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                Arc::clone(&db),
+            ))?;
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_preupg ENGINE = AggregatingMergeTree() ORDER BY model \
+                 AS SELECT model, countState() AS cnt, minState(cost_usd) AS min_c, \
+                 maxState(cost_usd) AS max_c FROM spans GROUP BY model",
+            )?;
+            db.create_rollup_view(RollupViewDef {
+                name: "rv_preupg_hll".into(),
+                tenant_id: String::new(),
+                time_bucket_ns: 60_000_000_000,
+                group_by_fields: vec!["model".into()],
+                where_filters: Vec::new(),
+                metrics: vec![
+                    RollupMetricSpec::count(),
+                    RollupMetricSpec::uniq_hll("user_id"),
+                ],
+                max_groups_per_view: 100,
+                created_ns: 0,
+            })?;
+            db.ingest_spans_lww(vec![make_span(seeded_cost, "nano_call")])?;
+            Ok((db, group))
+        };
+
+        let (db_old_price, grp_old) = open_l2("old_price", 0.00999)?;
+        let (db_new_price, grp_new) = open_l2("new_price", 0.0)?;
+        assert!(
+            (db_old_price.get_trace_spans(&tid)?[0].cost_usd
+                - db_new_price.get_trace_spans(&tid)?[0].cost_usd)
+                .abs()
+                > 1e-9,
+            "replicas must hold distinct stored cost_usd values before retry"
+        );
+
+        let retry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[make_span(0.0, "nano_call")])
+                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+        };
+        let o1 = grp_old.apply_single_entry(&retry, false)?;
+        let o2 = grp_new.apply_single_entry(&retry, false)?;
+        assert!(o1.apply_error.is_none());
+        assert!(o2.apply_error.is_none());
+
+        for (label, db) in [("old_price", &db_old_price), ("new_price", &db_new_price)] {
+            assert!(
+                !db.mv_catalog().mv_has_retraction("mv_preupg"),
+                "{label}: omitted-cost retry must stay a no-op with zero MV retraction"
+            );
+            let mv_rows = db.mv_catalog().query_mv_rows("mv_preupg")?;
+            assert_eq!(mv_rows.len(), 1);
+            assert_eq!(mv_rows[0].values["cnt"].as_u64(), Some(1), "{label}: cnt");
+            let hll = db
+                .query_rollup_view("rv_preupg_hll", "", None, None)
+                .unwrap_or_else(|e| {
+                    panic!("{label}: HLL rollup must stay readable after omitted-cost retry: {e}")
+                });
+            assert_eq!(hll.rows.len(), 1);
+        }
+
+        drop(grp_old);
+        drop(grp_new);
+        drop(db_old_price);
+        drop(db_new_price);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     /// Coordinator SQL and Multi-Raft migrations are logged as `ApplyLocalHttpWrite` entries. A
     /// stamped one is refused at apply on a follower like a stamped `ExecuteDdl`: the replica
     /// records the HTTP 400 answer, records no apply error, does not halt and writes nothing. The

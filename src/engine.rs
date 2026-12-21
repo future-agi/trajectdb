@@ -41723,37 +41723,13 @@ fn spans_logically_equal(
         return Ok(false);
     }
 
-    // Normalize auto-estimated cost when the caller omitted `cost_usd`.
-    // In replicated apply / Multi-Raft paths (`replicated_cost_mode`), NEVER depend on the
-    // node-local `flags.auto_cost_estimation` config: normalize BOTH `existing.cost_usd` and
-    // `incoming.cost_usd` deterministically through the pure pricing function `estimate_cost_usd`
-    // so two replicas with opposite `auto_cost_estimation` settings (even across restarts or
-    // snapshots) ALWAYS reach the exact same identical-vs-replace decision.
-    let (existing_cost, incoming_cost) = if replicated_cost_mode {
-        if !incoming.model.is_empty() && !incoming.is_lww_deleted() {
-            let est = estimate_cost_usd(
-                &incoming.model,
-                incoming.input_tokens,
-                incoming.output_tokens,
-                incoming.cache_read_tokens,
-                incoming.cache_write_tokens,
-                incoming.reasoning_tokens,
-            );
-            let ex_c = if f64_bit_equal(existing.cost_usd, 0.0) {
-                est
-            } else {
-                existing.cost_usd
-            };
-            let in_c = if f64_bit_equal(incoming.cost_usd, 0.0) {
-                est
-            } else {
-                incoming.cost_usd
-            };
-            (ex_c, in_c)
-        } else {
-            (existing.cost_usd, incoming.cost_usd)
-        }
-    } else {
+    // Normalize auto-estimated cost when the caller omitted `cost_usd` on standalone writes.
+    // In replicated apply / Multi-Raft paths (`replicated_cost_mode`), omit `cost_usd` from the
+    // identity check altogether: stored `existing.cost_usd` may reflect node-local
+    // `auto_cost_estimation` or a historical pricing table from an earlier release during a
+    // rolling upgrade, so comparing against `existing.cost_usd` would either diverge replicas at
+    // level 2 or spuriously refuse identical omitted-cost retries at level 1.
+    if !replicated_cost_mode {
         let mut inc_c = incoming.cost_usd;
         if source != SpanWriteSource::StoredRow
             && flags.auto_cost_estimation
@@ -41770,10 +41746,9 @@ fn spans_logically_equal(
                 incoming.reasoning_tokens,
             );
         }
-        (existing.cost_usd, inc_c)
-    };
-    if !f64_bit_equal(existing_cost, incoming_cost) {
-        return Ok(false);
+        if !f64_bit_equal(existing.cost_usd, inc_c) {
+            return Ok(false);
+        }
     }
 
     // Fast key check before any Merkle hydration.

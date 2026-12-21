@@ -224,8 +224,9 @@ std::thread_local! {
     /// scoped morsel workers so node-local `max_query_memory_bytes` never diverges replicas.
     static WORKER_SKIP_EVAL_BUDGET: Cell<bool> = const { Cell::new(false) };
     /// Narrow open-time WAL replay flag set ONLY when replaying pre-level-2 Multi-Raft MVs and
-    /// rollups so PR #36's equal-version and global-MV retraction gates preserve level-1 parity
-    /// without entering a broad `ApplyLevelScope` (which would affect unrelated level-2 gates).
+    /// rollups so `LEVEL_EQUAL_VERSION_SPAN_REPLACE` and `LEVEL_GLOBAL_MV_RETRACTION` gates
+    /// preserve level-1 parity without entering a broad `ApplyLevelScope` (which would affect
+    /// unrelated level-2 gates).
     static LEGACY_EQVER_VIEW_REPLAY: Cell<bool> = const { Cell::new(false) };
 }
 
