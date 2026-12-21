@@ -7923,7 +7923,11 @@ impl ShardRaftGroup {
                 // 3. Reconcile ONLY this shard's owned traces in local TrajectDb atomically under
                 // both locks BEFORE committing Raft snapshot metadata (if DB install fails, Raft
                 // state remains untouched; other shard groups sharing `self.db` are NEVER touched!).
-                let next_owned = self.install_snapshot_into_db(&parsed, &rt.owned_traces)?;
+                let next_owned = self.install_snapshot_into_db_at_level(
+                    &parsed,
+                    &rt.owned_traces,
+                    rt.active_apply_level,
+                )?;
                 let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
                 if req.term >= rt.node.current_term {
                     rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
@@ -8275,8 +8279,15 @@ impl ShardRaftGroup {
                 }
             }
 
-            for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
-                self.db.purge_trace_except(tid, Some(&session.seen_eval_keys))?;
+            // Snapshot reconciliation runs under the shard's recorded apply level so level-1
+            // shards emit literal dev-format V3 records and handle zero-trace scores even when the
+            // binary supports a higher apply level.
+            {
+                let _apply_level =
+                    crate::cluster::apply_level::ApplyLevelScope::enter(rt.active_apply_level);
+                for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
+                    self.db.purge_trace_except(tid, Some(&session.seen_eval_keys))?;
+                }
             }
 
             // Spans and scores replay after the purge, so the surviving spans of a partially
@@ -8510,10 +8521,20 @@ impl ShardRaftGroup {
         Ok(())
     }
 
+    #[cfg(test)]
     fn install_snapshot_into_db(
         &self,
         snap: &ShardSnapshotPayload,
         owned_traces: &HashSet<TraceId>,
+    ) -> Result<HashSet<TraceId>> {
+        self.install_snapshot_into_db_at_level(snap, owned_traces, self.apply_level())
+    }
+
+    fn install_snapshot_into_db_at_level(
+        &self,
+        snap: &ShardSnapshotPayload,
+        owned_traces: &HashSet<TraceId>,
+        apply_level: u32,
     ) -> Result<HashSet<TraceId>> {
         // Reconcile STRICTLY within this shard's trace ownership (`owned_traces ∪ snap_all_traces`)
         // at exact `SpanLwwKey` granularity (tenant_scope + trace_id + span_id + raw_span_id) so:
@@ -8589,6 +8610,11 @@ impl ShardRaftGroup {
         }
         if reconcile {
             seen_eval_keys.extend(snap.scores.iter().map(snapshot_score_key));
+            // Snapshot reconciliation runs under the shard's recorded apply level so level-1
+            // shards emit literal dev-format V3 records and handle zero-trace scores even when the
+            // binary supports a higher apply level.
+            let _apply_level =
+                crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
             for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
                 self.db.purge_trace_except(tid, Some(&seen_eval_keys))?;
             }
@@ -23268,6 +23294,337 @@ mod tests {
             }
             drop(group);
             let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    /// Reconciling a snapshot that drops a previously owned zero-trace score must succeed on
+    /// level-1 replicas, erase the zero-trace score, emit no `RebalancePruneAux` frame, and
+    /// write a literal dev-format V3 `GdprPurgeTrace` payload.
+    #[test]
+    fn snapshot_install_reconciles_zero_trace_score_with_dev_v3_wal() -> Result<()> {
+        let dir = temp_dir("snapshot_zero_trace_score");
+        let group = purge_test_group(&dir)?;
+        let now = now_unix_nanos();
+        let zero_score = EvalScore {
+            score_id: "sc-zero-snap".into(),
+            trace_id: TraceId::ZERO,
+            span_id: None,
+            name: "q".into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Human,
+            evaluator_version: String::new(),
+            rationale: "snap".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: now,
+            version_ns: now,
+        };
+        let snap1 = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 7,
+            applied_index: 1,
+            fencing_term: 1,
+            fencing_leader_id: 2,
+            spans: Vec::new(),
+            scores: vec![zero_score.clone()],
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+        };
+        let owned = group.install_snapshot_into_db(&snap1, &HashSet::new())?;
+        assert!(owned.contains(&TraceId::ZERO));
+        assert_eq!(group.db.query("SELECT score_id FROM scores")?.rows.len(), 1);
+
+        let before_install = group.db.wal_last_lsn();
+        let snap2 = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 7,
+            applied_index: 2,
+            fencing_term: 1,
+            fencing_leader_id: 2,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+        };
+        group.install_snapshot_into_db(&snap2, &owned)?;
+        assert!(
+            group.db.query("SELECT score_id FROM scores")?.rows.is_empty(),
+            "zero-trace score dropped by snap2 must be purged"
+        );
+        let entries = group.db.wal_entries_since(before_install, 100)?;
+        assert!(
+            !entries.iter().any(|e| {
+                e.record_type == crate::storage::wal::WalRecordType::RebalancePruneAux
+                    && e.payload.starts_with(b"TDB_EVAL_DEL_V1\0")
+            }),
+            "snapshot install must not emit TDB_EVAL_DEL_V1 RebalancePruneAux"
+        );
+        let purge_entries: Vec<_> = entries
+            .iter()
+            .filter(|e| e.record_type == crate::storage::wal::WalRecordType::GdprPurgeTrace)
+            .collect();
+        assert_eq!(purge_entries.len(), 1);
+        let mut expected = b"V3\0".to_vec();
+        crate::codec::varint::encode_u64(0, &mut expected);
+        let target_hex = TraceId::ZERO.to_hex();
+        crate::codec::varint::encode_u64(target_hex.len() as u64, &mut expected);
+        expected.extend_from_slice(target_hex.as_bytes());
+        let expected_key = format!("1:{}", zero_score.lsm_key());
+        crate::codec::varint::encode_u64(zero_score.version_ns.saturating_add(1), &mut expected);
+        crate::codec::varint::encode_u64(expected_key.len() as u64, &mut expected);
+        expected.extend_from_slice(expected_key.as_bytes());
+        assert_eq!(
+            purge_entries[0].payload, expected,
+            "snapshot install GdprPurgeTrace payload must match literal dev V3 format"
+        );
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Reconciling a snapshot that drops a non-zero trace must run under the shard's recorded
+    /// `active_apply_level`, never the replica's `apply_level_max()`: a shard still recorded at
+    /// level 1 on a build supporting level 2 must keep legacy level-1 GDPR reconciliation and
+    /// literal dev V3 WAL output on both single-payload and streamed snapshot installs, while a
+    /// shard recorded at level 2 erases trace-linked Eval LSM rows.
+    #[test]
+    fn snapshot_install_non_zero_trace_uses_recorded_apply_level_not_max() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE,
+        };
+        use crate::model::rl::RlSignal;
+        use crate::robotics::{PlanGraph, PlanStep, SensorFrame};
+
+        let level2 = LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE;
+        let level1 = level2 - 1;
+        for streamed in [false, true] {
+            for (recorded_level, expect_erased) in [(level1, false), (level2, true)] {
+                let dir = temp_dir(&format!(
+                    "snapshot_nonzero_level_{streamed}_{recorded_level}"
+                ));
+                let persist_dir = dir.join("multi_raft").join("shard_7");
+                fs::create_dir_all(&persist_dir)?;
+                fs::write(
+                    persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(recorded_level),
+                )?;
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+                let mut cfg = ShardRaftConfig::new(
+                    7,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    &dir,
+                    db,
+                );
+                cfg.apply_level_max_override = Some(level2);
+                let group = ShardRaftGroup::open(cfg)?;
+                assert_eq!(group.apply_level(), recorded_level);
+                assert_eq!(group.apply_level_max(), level2);
+
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                let now = now_unix_nanos();
+                let sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    user_id: "alice".into(),
+                    name: "snap-op".into(),
+                    ..Span::default()
+                };
+                if streamed {
+                    let chunk1 = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 7,
+                        chunk_seq: 0,
+                        total_chunks: 1,
+                        applied_index: 1,
+                        fencing_term: 1,
+                        fencing_leader_id: 2,
+                        spans: vec![sp],
+                        scores: Vec::new(),
+                        custom_tables_chunk_json: None,
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                    };
+                    let req1 = InstallSnapshotReq {
+                        term: 1,
+                        leader_id: 2,
+                        last_included_index: 1,
+                        last_included_term: 1,
+                        data: chunk1.to_bytes(),
+                    };
+                    assert!(group.handle_install_snapshot_chunk(&req1, 0, 1, true)?.success);
+                } else {
+                    let snap1 = ShardSnapshotPayload {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 7,
+                        applied_index: 1,
+                        fencing_term: 1,
+                        fencing_leader_id: 2,
+                        spans: vec![sp],
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                    };
+                    let owned = group.install_snapshot_into_db(&snap1, &HashSet::new())?;
+                    assert!(owned.contains(&tid));
+                }
+
+                // Seed trace-linked PlanGraph, SensorFrame, and RlSignal on `tid`.
+                group.db.put_plan(PlanGraph {
+                    plan_id: "snap-plan".into(),
+                    trace_id: tid,
+                    agent_name: "agent".into(),
+                    version: 1,
+                    goal: "g".into(),
+                    steps: vec![PlanStep {
+                        node_id: "n1".into(),
+                        parent_id: None,
+                        description: "d".into(),
+                        status: "DONE".into(),
+                        predicted_outcome: "ok".into(),
+                        actual_outcome: "ok".into(),
+                        prediction_error: 0.0,
+                    }],
+                    created_ns: now,
+                })?;
+                let frame = SensorFrame::from_json(&crate::codec::json::parse(&format!(
+                    r#"{{"frame_id":"snap-frame","embodiment_id":"arm-1","episode_id":"ep-snap",
+                        "trace_id":"{}","step_index":0,"timestamp_ns":{now},"task_instruction":"t"}}"#,
+                    tid.to_hex()
+                ))?)?;
+                group.db.put_sensor_frame(frame)?;
+                group.db.put_rl_signal(RlSignal {
+                    signal_id: "snap-sig".into(),
+                    trace_id: tid,
+                    created_ns: now,
+                    ..RlSignal::default()
+                })?;
+
+                let before_install = group.db.wal_last_lsn();
+                if streamed {
+                    let chunk2 = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 7,
+                        chunk_seq: 0,
+                        total_chunks: 1,
+                        applied_index: 2,
+                        fencing_term: 1,
+                        fencing_leader_id: 2,
+                        spans: Vec::new(),
+                        scores: Vec::new(),
+                        custom_tables_chunk_json: None,
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                    };
+                    let req2 = InstallSnapshotReq {
+                        term: 1,
+                        leader_id: 2,
+                        last_included_index: 2,
+                        last_included_term: 1,
+                        data: chunk2.to_bytes(),
+                    };
+                    assert!(group.handle_install_snapshot_chunk(&req2, 0, 1, true)?.success);
+                } else {
+                    let snap2 = ShardSnapshotPayload {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 7,
+                        applied_index: 2,
+                        fencing_term: 1,
+                        fencing_leader_id: 2,
+                        spans: Vec::new(),
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                    };
+                    group.install_snapshot_into_db(&snap2, &HashSet::from([tid]))?;
+                }
+
+                assert!(
+                    group.db.get_trace_spans(&tid)?.is_empty(),
+                    "dropped trace spans must be purged (streamed={streamed}, level={recorded_level})"
+                );
+                let expected_rows = usize::from(!expect_erased);
+                assert_eq!(
+                    group.db.query("SELECT plan_id FROM plans")?.rows.len(),
+                    expected_rows,
+                    "plans (streamed={streamed}, level={recorded_level})"
+                );
+                assert_eq!(
+                    group.db.query("SELECT frame_id FROM sensor_frames")?.rows.len(),
+                    expected_rows,
+                    "sensor_frames (streamed={streamed}, level={recorded_level})"
+                );
+                assert_eq!(
+                    group.db.query("SELECT signal_id FROM rl_signals")?.rows.len(),
+                    expected_rows,
+                    "rl_signals (streamed={streamed}, level={recorded_level})"
+                );
+
+                let entries = group.db.wal_entries_since(before_install, 100)?;
+                assert!(
+                    !entries.iter().any(|e| {
+                        e.record_type == crate::storage::wal::WalRecordType::RebalancePruneAux
+                    }),
+                    "snapshot install must not emit RebalancePruneAux"
+                );
+                let purge_entries: Vec<_> = entries
+                    .iter()
+                    .filter(|e| e.record_type == crate::storage::wal::WalRecordType::GdprPurgeTrace)
+                    .collect();
+                assert_eq!(purge_entries.len(), 1);
+                let mut expected_dev_v3 = b"V3\0".to_vec();
+                crate::codec::varint::encode_u64(0, &mut expected_dev_v3);
+                let target_hex = tid.to_hex();
+                crate::codec::varint::encode_u64(target_hex.len() as u64, &mut expected_dev_v3);
+                expected_dev_v3.extend_from_slice(target_hex.as_bytes());
+                if !expect_erased {
+                    assert_eq!(
+                        purge_entries[0].payload, expected_dev_v3,
+                        "level-1 snapshot install must emit literal dev V3 payload even when apply_level_max=2 (streamed={streamed})"
+                    );
+                } else {
+                    assert!(
+                        purge_entries[0].payload.starts_with(b"V3\0")
+                            && purge_entries[0].payload.len() > expected_dev_v3.len(),
+                        "level-2 snapshot install must carry extended tombstones in single V3 payload (streamed={streamed})"
+                    );
+                }
+                drop(group);
+                let _ = fs::remove_dir_all(dir);
+            }
         }
         Ok(())
     }
