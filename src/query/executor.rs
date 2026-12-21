@@ -12824,6 +12824,9 @@ impl ComparisonSources {
     }
 
     fn temporal_expr(&self, expr: &Expr) -> bool {
+        if self.temporal.is_empty() {
+            return false;
+        }
         match expr {
             Expr::Column(c) => self.temporal(c),
             Expr::Function { name, args }
@@ -12834,8 +12837,9 @@ impl ComparisonSources {
             {
                 args.iter().any(|a| self.temporal_expr(a))
             }
-            Expr::Cast { target_type, .. } => CustomColType::parse_ch_type(target_type)
-                .is_ok_and(|ty| is_temporal_col_type(&ty)),
+            // Explicit `CAST` produces its target representation directly (raw numeric/string
+            // for non-temporal targets, canonical ISO date string for `Date`/`Date32`, and Unix
+            // nanoseconds for `DateTime`/`DateTime64`), so it must never be tier-scaled again.
             _ => false,
         }
     }
@@ -111494,28 +111498,98 @@ mod tests {
             vec![11]
         );
 
-        // Contrast: CAST to an explicit temporal type still classifies as temporal.
-        let cs = ComparisonSources::default();
-        assert!(cs.temporal_expr(&Expr::Cast {
-            expr: Box::new(Expr::Column("x".into())),
-            target_type: "DateTime64(3,'UTC')".into(),
+        // Contrast: bare declared temporal columns and COALESCE preserve temporal classification,
+        // while explicit CAST expressions are never re-classified as declared temporal.
+        let mut cs = ComparisonSources::default();
+        let schema = db.custom_tables().describe_table("t").unwrap();
+        cs.bind_col_classes_schema(&schema, "t");
+        assert!(cs.temporal_expr(&Expr::Column("ts".into())));
+        assert!(cs.temporal_expr(&Expr::Function {
+            name: "COALESCE".into(),
+            args: vec![Expr::Column("ts".into()), Expr::Literal(Literal::Null)],
         }));
-        assert!(cs.temporal_expr(&Expr::Cast {
-            expr: Box::new(Expr::Column("x".into())),
-            target_type: "Nullable(DateTime)".into(),
-        }));
-        assert!(cs.temporal_expr(&Expr::Cast {
-            expr: Box::new(Expr::Column("x".into())),
-            target_type: "Timestamp".into(),
-        }));
-        assert!(!cs.temporal_expr(&Expr::Cast {
-            expr: Box::new(Expr::Column("ts".into())),
-            target_type: "Int64".into(),
-        }));
-        assert!(!cs.temporal_expr(&Expr::Cast {
-            expr: Box::new(Expr::Column("ts".into())),
-            target_type: "String".into(),
-        }));
+        for target_type in [
+            "Int64",
+            "Float64",
+            "String",
+            "DateTime",
+            "DateTime64(3,'UTC')",
+            "Nullable(DateTime)",
+            "Timestamp",
+        ] {
+            assert!(
+                !cs.temporal_expr(&Expr::Cast {
+                    expr: Box::new(Expr::Column("ts".into())),
+                    target_type: target_type.into(),
+                }),
+                "CAST(ts AS {target_type}) must not be treated as declared temporal"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cast_to_datetime_pre_1970_04_26_no_double_scaling() {
+        let dir = test_temp_dir("cast_dt_pre_1970_04_26");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // `1970-04-25 00:00:00` is 9,849,600,000,000,000 ns (< 1e16), while
+        // `1970-04-27 00:00:00` is 10,022,400,000,000,000 ns (>= 1e16).
+        // `CAST(... AS DateTime/DateTime64)` already evaluates to Unix nanoseconds, so comparing
+        // cast outputs must never tier-scale them again (for either String or DateTime64 sources).
+        db.query(
+            "CREATE TABLE t_str (k Int64, a String, b String) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_str VALUES (1, '1970-04-25 00:00:00', '1970-04-27 00:00:00')",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE t_dt (k Int64, a DateTime64(3,'UTC'), b DateTime64(3,'UTC')) \
+             ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_dt VALUES (1, '1970-04-25 00:00:00', '1970-04-27 00:00:00')",
+        )
+        .unwrap();
+
+        for tbl in ["t_str", "t_dt"] {
+            for ty in ["DateTime", "DateTime64(3)"] {
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) < CAST(b AS {ty})"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} <"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) >= CAST(b AS {ty})"
+                    )),
+                    Vec::<i64>::new(),
+                    "{tbl} {ty} >="
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) = CAST(a AS {ty})"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} ="
+                );
+            }
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
