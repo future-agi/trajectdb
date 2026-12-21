@@ -8521,8 +8521,9 @@ impl CustomColDef {
 
     /// Reject malformed date or timestamp strings (and non-scalar values) written into a
     /// temporal column (`Date`, `Date32`, `DateTime`, `DateTime64`, `DateTime64Tz`).
-    /// Used by replicated-write leader pre-checks, so wall-clock keywords (`'now'`, `'today'`,
-    /// `'tomorrow'`, `'yesterday'`) are also rejected before entering the Raft log.
+    /// Used by leader and coordinator schema pre-checks: wall-clock keywords (`'now'`, `'today'`,
+    /// `'tomorrow'`, `'yesterday'`) are accepted as valid temporal syntax here because the leader
+    /// materializes them into concrete ISO values before proposing into the Raft log.
     pub fn reject_invalid_temporal_value(&self, value: &JsonValue) -> Result<()> {
         let mut ty = &self.col_type;
         while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = ty {
@@ -13299,6 +13300,28 @@ impl CustomTableStore {
     /// Describe a single custom table schema.
     pub fn describe_table(&self, table: &str) -> Result<CustomTableSchema> {
         Ok(self.tables.get(table)?.schema.clone())
+    }
+
+    /// O(1) by-name temporal-column lookup (exact or ASCII case-insensitive, without cloning
+    /// unrelated table schemas).
+    pub(crate) fn table_temporal_columns(
+        &self,
+        table: &str,
+    ) -> Option<Vec<(String, Option<TemporalColKind>)>> {
+        let state = self.tables.lookup(table, true).ok()??;
+        Some(
+            state
+                .schema
+                .columns
+                .iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        temporal_kind_for_type_name(&c.col_type.to_ch_type_str()),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// TRA-308: reject caller rows whose `Array`/`Tuple`/`Map` strings are not JSON text of the
@@ -26489,6 +26512,7 @@ impl CustomTableStore {
                 let mut updated_rows = Vec::with_capacity(live.len());
                 let mut updated_count = 0usize;
                 let mut next_seq = state.next_seq;
+                let mut stmt_now_ns: Option<i128> = None;
                 for row in live {
                     if predicate(&row.data)? {
                         let mut mutated = (*row.data).clone();
@@ -26498,6 +26522,7 @@ impl CustomTableStore {
                             &row.data,
                             &state.schema,
                             &declared_names,
+                            &mut stmt_now_ns,
                         )?;
                         let seq = next_seq;
                         next_seq = next_seq.saturating_add(1);
@@ -26535,6 +26560,7 @@ impl CustomTableStore {
                 let mut next_seq = state.next_seq;
                 let mut next_seg_id = state.next_seg_id;
                 let mut updated_count = 0usize;
+                let mut stmt_now_ns: Option<i128> = None;
                 let mut new_segments: Vec<CtsegMeta> = Vec::with_capacity(state.segments.len());
                 let mut old_paths_to_remove: Vec<PathBuf> = Vec::new();
                 let mut written_new_paths: Vec<PathBuf> = Vec::new();
@@ -26563,6 +26589,7 @@ impl CustomTableStore {
                                     &row.data,
                                     &state.schema,
                                     &declared_names,
+                                    &mut stmt_now_ns,
                                 )
                             }) {
                                 for p in &written_new_paths {
@@ -30753,6 +30780,7 @@ fn normalize_mutated_row(
     original: &CustomRow,
     schema: &CustomTableSchema,
     declared_names: &HashSet<String>,
+    stmt_now_ns: &mut Option<i128>,
 ) -> Result<()> {
     if !schema.allow_extra_columns {
         row.retain(|k, _| declared_names.contains(k));
@@ -30775,7 +30803,6 @@ fn normalize_mutated_row(
     let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
     );
-    let mut stmt_now_ns: Option<i128> = None;
     for col in &schema.columns {
         if let Some(existing) = row.get(&col.name) {
             let changed = original.get(&col.name) != Some(existing);
@@ -30785,7 +30812,7 @@ fn normalize_mutated_row(
             let normalized_temporal;
             let effective = if strict_temporal && changed {
                 if let Some(norm) =
-                    col.validate_and_normalize_temporal_value_at(existing, &mut stmt_now_ns)?
+                    col.validate_and_normalize_temporal_value_at(existing, stmt_now_ns)?
                 {
                     normalized_temporal = norm;
                     &normalized_temporal
@@ -102202,7 +102229,8 @@ fn update_strict_container_text_follows_the_entry_apply_level() {
             ("id".into(), JsonValue::Int(id)),
             ("vals".into(), JsonValue::String(vals.into())),
         ]);
-        normalize_mutated_row(&mut row, &original, &schema, &declared)
+        let mut stmt_now_ns = None;
+        normalize_mutated_row(&mut row, &original, &schema, &declared, &mut stmt_now_ns)
     };
     // `vals` changed to other undecodable text, or left as stored while `id` changed.
     let changed = || update(1, "[3,4");

@@ -1219,7 +1219,8 @@ fn test_malformed_temporal_strings_rejected_in_casts_pgwire_binds_and_inserts() 
         "repeated binary PGwire reads of a row inserted with 'now'/'today' must never drift"
     );
 
-    // Multi-row direct INSERT resolves 'now' with ONE single statement-level timestamp.
+    // Multi-row direct INSERT (custom + relational), multi-row custom UPDATE, and multi-param
+    // PGwire Bind all resolve 'now' using ONE single statement-level UTC timestamp.
     db.query("INSERT INTO mt_temp VALUES (25, 'today', 'now'), (26, 'today', 'now')")
         .unwrap();
     let multi_now = db
@@ -1228,7 +1229,40 @@ fn test_malformed_temporal_strings_rejected_in_casts_pgwire_binds_and_inserts() 
     assert_eq!(multi_now.rows.len(), 2);
     assert_eq!(
         multi_now.rows[0][2], multi_now.rows[1][2],
-        "multi-row INSERT must materialize 'now' to one statement-level timestamp"
+        "multi-row custom INSERT must materialize 'now' to one statement-level timestamp"
+    );
+    db.query("UPDATE mt_temp SET ts = 'now' WHERE id IN (25, 26)")
+        .unwrap();
+    let multi_upd = db
+        .query("SELECT id, ts FROM mt_temp WHERE id IN (25, 26) ORDER BY id")
+        .unwrap();
+    assert_eq!(multi_upd.rows.len(), 2);
+    assert_eq!(
+        multi_upd.rows[0][1], multi_upd.rows[1][1],
+        "multi-row custom UPDATE must materialize 'now' to one statement-level timestamp"
+    );
+    db.query("INSERT INTO pg_temp VALUES (25, 'today', 'now', '1 day'), (26, 'today', 'now', '1 day')")
+        .unwrap();
+    let rel_multi_now = db
+        .query("SELECT id, ts FROM pg_temp WHERE id IN (25, 26) ORDER BY id")
+        .unwrap();
+    assert_eq!(rel_multi_now.rows.len(), 2);
+    assert_eq!(
+        rel_multi_now.rows[0][1], rel_multi_now.rows[1][1],
+        "multi-row relational INSERT must materialize 'now' to one statement-level timestamp"
+    );
+    let bind_two_now = pg_parse_bind_describe_portal(
+        &mut s,
+        "SELECT $1 AS t1, $2 AS t2",
+        &[1184u32, 1184u32],
+        &[Some(b"now"), Some(b"now")],
+        &[],
+        true,
+    );
+    assert_eq!(bind_two_now.error_code, None, "{:?}", bind_two_now.error_msg);
+    assert_eq!(
+        bind_two_now.rows[0][0], bind_two_now.rows[0][1],
+        "multi-param PGwire Bind must materialize 'now' to one Bind-level timestamp"
     );
 
     // A legacy level-1 row storing raw literal 'today'/'now' must NOT fabricate the read-time

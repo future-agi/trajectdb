@@ -19058,8 +19058,9 @@ impl TrajectDb {
         let mut tbl = load_effective_table_in(&db, session_id, &key)?
             .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
         let count = rows.len();
+        let mut stmt_now_ns: Option<i128> = None;
         for r in rows {
-            tbl.validate_and_insert(r)?;
+            tbl.validate_and_insert_at(r, &mut stmt_now_ns)?;
         }
         save_effective_table_in(&mut db, session_id, key, tbl)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -19090,6 +19091,19 @@ impl TrajectDb {
         save_effective_table_in(&mut db, session_id, key, tbl)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(affected)
+    }
+
+    /// O(1) by-name column schema lookup for a relational `UserTable` (avoids decoding other tables).
+    pub(crate) fn user_table_columns(&self, name: &str) -> Option<Vec<(String, String)>> {
+        let db = self.inner.read().ok()?;
+        let key = name.to_ascii_lowercase();
+        let tbl = load_effective_table_in(&db, DEFAULT_TX_SESSION, &key).ok()??;
+        Some(
+            tbl.columns
+                .into_iter()
+                .map(|c| (c.name, c.col_type))
+                .collect(),
+        )
     }
 
     pub fn list_user_tables(&self) -> Result<Vec<UserTable>> {

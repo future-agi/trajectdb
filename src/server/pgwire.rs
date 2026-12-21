@@ -2220,6 +2220,7 @@ fn parse_ext_bind(
     pos += 2;
     let mut bound_literals: Vec<String> = Vec::with_capacity(n_params);
     let mut remaining_array_elems = MAX_PG_ARRAY_TOTAL_ELEMS;
+    let mut bind_now_ns: Option<i128> = None;
     for idx in 0..n_params {
         if pos + 4 > body.len() {
             return Err(("08P01".into(), "truncated param len in Bind".into()));
@@ -2242,8 +2243,15 @@ fn parse_ext_bind(
             param_fmts.get(idx).copied().unwrap_or(0)
         };
         let oid = ps.param_oids.get(idx).copied().unwrap_or(0);
-        let lit = decode_pg_param_to_sql_literal(raw, fmt, oid, 0, &mut remaining_array_elems)
-            .map_err(|(code, msg)| (code.to_string(), msg))?;
+        let lit = decode_pg_param_to_sql_literal_at(
+            raw,
+            fmt,
+            oid,
+            0,
+            &mut remaining_array_elems,
+            &mut bind_now_ns,
+        )
+        .map_err(|(code, msg)| (code.to_string(), msg))?;
         bound_literals.push(lit);
     }
 
@@ -2832,6 +2840,18 @@ fn decode_pg_param_to_sql_literal(
     depth: usize,
     remaining_elems: &mut usize,
 ) -> std::result::Result<String, (&'static str, String)> {
+    let mut bind_now_ns: Option<i128> = None;
+    decode_pg_param_to_sql_literal_at(raw, fmt, oid, depth, remaining_elems, &mut bind_now_ns)
+}
+
+fn decode_pg_param_to_sql_literal_at(
+    raw: &[u8],
+    fmt: i16,
+    oid: u32,
+    depth: usize,
+    remaining_elems: &mut usize,
+    bind_now_ns: &mut Option<i128>,
+) -> std::result::Result<String, (&'static str, String)> {
     if fmt != 0 && fmt != 1 {
         return Err(("22P02", format!("unsupported parameter format code {fmt}")));
     }
@@ -3036,7 +3056,10 @@ fn decode_pg_param_to_sql_literal(
                     return Ok(if pos { "'infinity'" } else { "'-infinity'" }.to_string());
                 }
                 Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
-                    let ((y, m, d), _) = kw.resolve_wall_clock();
+                    let now_ns = *bind_now_ns.get_or_insert_with(
+                        crate::storage::custom_tables::current_utc_nanos_for_temporal,
+                    );
+                    let ((y, m, d), _) = kw.resolve_at(now_ns);
                     return Ok(format!("'{y:04}-{m:02}-{d:02}'"));
                 }
                 Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
@@ -3058,7 +3081,10 @@ fn decode_pg_param_to_sql_literal(
                 .map_err(|_| ("22007", "invalid UTF-8 in timestamp parameter".to_string()))?;
             match crate::storage::custom_tables::parse_strict_temporal_detailed(text) {
                 Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
-                    let (_, utc_ns) = kw.resolve_wall_clock();
+                    let now_ns = *bind_now_ns.get_or_insert_with(
+                        crate::storage::custom_tables::current_utc_nanos_for_temporal,
+                    );
+                    let (_, utc_ns) = kw.resolve_at(now_ns);
                     let iso = crate::storage::custom_tables::format_utc_ns_iso_micros(utc_ns);
                     return Ok(format!("'{iso}'"));
                 }

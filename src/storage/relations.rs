@@ -82,12 +82,20 @@ impl UserTable {
             .map(|c| c.name.as_str())
     }
 
-    pub fn validate_and_insert(&mut self, mut row: BTreeMap<String, JsonValue>) -> Result<()> {
+    pub fn validate_and_insert(&mut self, row: BTreeMap<String, JsonValue>) -> Result<()> {
+        let mut stmt_now_ns: Option<i128> = None;
+        self.validate_and_insert_at(row, &mut stmt_now_ns)
+    }
+
+    pub fn validate_and_insert_at(
+        &mut self,
+        mut row: BTreeMap<String, JsonValue>,
+        stmt_now_ns: &mut Option<i128>,
+    ) -> Result<()> {
         let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
             crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
         );
         let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none();
-        let mut stmt_now_ns: Option<i128> = None;
         for col in &self.columns {
             if strict_temporal
                 && let Some(cur) = row.get(&col.name)
@@ -97,7 +105,7 @@ impl UserTable {
                         &col.col_type,
                         cur,
                         allow_wall_clock,
-                        &mut stmt_now_ns,
+                        stmt_now_ns,
                     )?
             {
                 row.insert(col.name.clone(), norm);
