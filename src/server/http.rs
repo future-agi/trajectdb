@@ -4774,12 +4774,7 @@ fn dispatch_reader_request_auth_then_decompress<T>(
 
     if let Some((id, db, checkpoint)) = selected {
         let response = handle_request_auth_then_decompress(db, req, policy);
-        // Server errors (5xx) are never marked as served checkpoints. Client/application
-        // 4xx responses from a mounted shard (such as 404 trace not found) carry the same
-        // served-shard and checkpoint metadata as 2xx responses so coordinators can distinguish
-        // a genuine mounted-shard 404/400 from an unmounted-shard routing miss and enforce
-        // staleness bounds on negative lookups.
-        if !(200..500).contains(&response.status) {
+        if !(200..300).contains(&response.status) {
             return response;
         }
         if let Some(cp) = checkpoint {

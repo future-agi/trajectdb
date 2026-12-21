@@ -3550,6 +3550,40 @@ fn pgwire_tableless_cast_expressions_are_computed_not_echoed() {
     assert_eq!(v, 3.5);
     assert_eq!(r.cols[0].1, 1700, "Execute for SELECT $1::numeric + 1 must report numeric (OID 1700)");
 
+    // Table-column integer arithmetic stays widened to int8 (OID 20) so Int16/Int32 column
+    // products exceeding i16/i32 range keep succeeding in binary extended protocol.
+    let ddl = pg_simple(
+        &mut s,
+        "CREATE TABLE t_int_arith (a Int16, b Int16, c Int32, d Int32) ENGINE = MergeTree ORDER BY a",
+    );
+    assert_eq!(ddl.error_code, None, "create t_int_arith");
+    let ins = pg_simple(
+        &mut s,
+        "INSERT INTO t_int_arith (a, b, c, d) VALUES (200, 200, 100000, 100000)",
+    );
+    assert_eq!(ins.error_code, None, "insert t_int_arith");
+    assert_eq!(
+        describe_stmt_oids(&mut s, "SELECT a * b, c * d FROM t_int_arith", &[]),
+        vec![20, 20],
+        "table-column Int16/Int32 arithmetic must remain described as int8 (OID 20)"
+    );
+    let r_tbl_bin = pg_ext_query(
+        &mut s,
+        "SELECT a * b, c * d FROM t_int_arith",
+        &[],
+        &[],
+        &[],
+        &[1, 1],
+    );
+    assert_eq!(r_tbl_bin.error_code, None, "binary table-column arithmetic must succeed");
+    assert_eq!(r_tbl_bin.cols[0].1, 20);
+    assert_eq!(r_tbl_bin.cols[1].1, 20);
+    assert_eq!(r_tbl_bin.rows[0][0].as_deref(), Some(&40_000i64.to_be_bytes()[..]));
+    assert_eq!(
+        r_tbl_bin.rows[0][1].as_deref(),
+        Some(&10_000_000_000i64.to_be_bytes()[..])
+    );
+
     drop(s);
     pg.stop();
     let _ = std::fs::remove_dir_all(dir);

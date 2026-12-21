@@ -13240,14 +13240,7 @@ fn dispatch_shard_read_with_policy(
             true,
             state.effective_client_tls(),
         ) {
-            Ok((c, resp_hdrs, rb))
-                if (200..300).contains(&c)
-                    || (matches!(c, 400 | 404)
-                        && resp_hdrs
-                            .get("x-trajectdb-served-shard")
-                            .and_then(|s| s.trim().parse::<u32>().ok())
-                            == Some(shard_id)) =>
-            {
+            Ok((c, resp_hdrs, rb)) if (200..300).contains(&c) => {
                 // Legacy readers can echo the logical target while serving a physical
                 // ordinal. Require the mounted writer's group and a numeric checkpoint.
                 // This checks ownership, not freshness: even index zero can be published.
@@ -14306,7 +14299,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 let st = if msg.contains("413") { 413 } else { 503 };
                 (st, msg)
             })?
-        } else {
+        } else if use_readers {
             dispatch_shard_read_with_policy(
                 state,
                 shard_id,
@@ -14316,7 +14309,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 &body,
                 &eff_hdrs,
                 &hrw_affinity_scope,
-                use_readers,
+                true,
                 allow_writer_fallback,
                 reader_staleness_bound_ms,
                 per_shard_cap,
@@ -14324,6 +14317,25 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 cancelled,
                 Some(&used_cold_reader),
             )?
+        } else {
+            // Preserve `allow_in_flight_retry = is_read_only_select` so non-read-only SQL
+            // on coordinators without a Multi-Raft router never fails over mid-flight.
+            send_with_safe_failover_budgeted(
+                state,
+                writer_eps,
+                "POST",
+                "/api/v1/query",
+                &body,
+                &eff_hdrs,
+                is_read_only_select,
+                per_shard_cap,
+                Some((&fanin_bytes, max_fanin)),
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                let st = if msg.contains("413") { 413 } else { 502 };
+                (st, msg)
+            })?
         };
         if !(200..300).contains(&code) {
             return Err((

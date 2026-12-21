@@ -9745,12 +9745,26 @@ fn find_outer_select_offset(sql: &str) -> Option<usize> {
     find_top_level_sql_keyword(sql, "SELECT")
 }
 
+/// Whether `expr` contains an explicit `CAST` / `::type` expression (excluding column references).
+fn expr_has_explicit_cast(expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match expr {
+        Expr::Cast { .. } => true,
+        Expr::UnaryNeg(inner) => expr_has_explicit_cast(inner),
+        Expr::Binary { left, right, .. } => {
+            expr_has_explicit_cast(left) || expr_has_explicit_cast(right)
+        }
+        _ => false,
+    }
+}
+
 /// Resolve the PostgreSQL OID of an arithmetic operand. Integer literals that fit in `i32`
-/// behave as `int4` inside arithmetic (matching PostgreSQL, where `4::int4 + 1` yields `int4`,
-/// while `4::int4 + 3000000000` widens to `int8`).
+/// behave as `int4` inside tableless cast arithmetic (matching PostgreSQL, where `4::int4 + 1`
+/// yields `int4`, while `4::int4 + 3000000000` widens to `int8`).
 fn arithmetic_operand_oid(
     expr: &crate::query::ast::Expr,
     columns: &HashMap<String, PgResultType>,
+    tableless: bool,
 ) -> Option<u32> {
     use crate::query::ast::{Expr, Literal};
     match expr {
@@ -9762,15 +9776,25 @@ fn arithmetic_operand_oid(
                 let fits_i32 = n.checked_neg().is_some_and(|v| i32::try_from(v).is_ok());
                 Some(if fits_i32 { OID_INT4 } else { OID_INT8 })
             }
-            _ => arithmetic_operand_oid(inner, columns),
+            _ => arithmetic_operand_oid(inner, columns, tableless),
         },
-        _ => projected_pg_type(expr, columns).map(|ty| ty.oid),
+        _ => projected_pg_type(expr, columns, tableless).map(|ty| ty.oid),
     }
 }
 
 /// Resolve computed projection types without executing the SELECT. In particular,
 /// aggregate aliases carry the type of the argument, not the spelling of the alias.
-fn projected_pg_type(expr: &crate::query::ast::Expr, columns: &HashMap<String, PgResultType>) -> Option<PgResultType> {
+///
+/// For queries with a `FROM` table, integer arithmetic widens to `OID_INT8` (matching the SQL
+/// executor's `i64` arithmetic so `Int16`/`Int32` column expressions such as `200 * 200` or
+/// `100000 * 100000` never fail binary `int2`/`int4` encoding). For tableless `SELECT`
+/// expressions containing an explicit integer cast (e.g. `4::int4 + 1`, `$1::int4 + 1`),
+/// PostgreSQL integer width promotion is preserved.
+fn projected_pg_type(
+    expr: &crate::query::ast::Expr,
+    columns: &HashMap<String, PgResultType>,
+    tableless: bool,
+) -> Option<PgResultType> {
     use crate::query::ast::{BinOp, Expr, Literal};
     match expr {
         Expr::Column(name) => columns.get(&normalize_catalog_ident(name)).copied(),
@@ -9778,10 +9802,11 @@ fn projected_pg_type(expr: &crate::query::ast::Expr, columns: &HashMap<String, P
         Expr::Literal(Literal::Int(_)) | Expr::CountDistinct(_) => Some(OID_INT8.into()),
         Expr::Literal(Literal::Float(_)) => Some(OID_FLOAT8.into()),
         Expr::Literal(Literal::Bool(_)) => Some(OID_BOOL.into()),
-        Expr::UnaryNeg(value) => projected_pg_type(value, columns),
+        Expr::UnaryNeg(value) => projected_pg_type(value, columns, tableless),
         Expr::Function { name, args } => match name.as_str() {
-            "MIN" | "MAX" | "ANY" | "COALESCE" | "ARGMIN" | "ARGMAX" =>
-                projected_pg_type(args.first()?, columns),
+            "MIN" | "MAX" | "ANY" | "COALESCE" | "ARGMIN" | "ARGMAX" => {
+                projected_pg_type(args.first()?, columns, tableless)
+            }
             "COUNT" | "COUNTIF" | "COUNT_IF" => Some(OID_INT8.into()),
             "AVG" | "ROUND" | "ABS" | "SQRT" => Some(OID_FLOAT8.into()),
             _ => None,
@@ -9789,23 +9814,27 @@ fn projected_pg_type(expr: &crate::query::ast::Expr, columns: &HashMap<String, P
         Expr::Binary { op, left, right } => Some(match op {
             BinOp::Div => OID_FLOAT8,
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                let lhs = arithmetic_operand_oid(left, columns)?;
-                let rhs = arithmetic_operand_oid(right, columns)?;
+                let lhs = arithmetic_operand_oid(left, columns, tableless)?;
+                let rhs = arithmetic_operand_oid(right, columns, tableless)?;
                 let is_int = |oid: u32| matches!(oid, OID_INT2 | OID_INT4 | OID_INT8);
                 if is_int(lhs) && is_int(rhs) {
-                    if lhs == OID_INT8 || rhs == OID_INT8 {
-                        OID_INT8
-                    } else if lhs == OID_INT4 || rhs == OID_INT4 {
-                        OID_INT4
+                    if tableless
+                        && (expr_has_explicit_cast(left) || expr_has_explicit_cast(right))
+                    {
+                        if lhs == OID_INT8 || rhs == OID_INT8 {
+                            OID_INT8
+                        } else if lhs == OID_INT4 || rhs == OID_INT4 {
+                            OID_INT4
+                        } else {
+                            OID_INT2
+                        }
                     } else {
-                        OID_INT2
+                        OID_INT8
                     }
                 } else if (lhs == OID_NUMERIC && (rhs == OID_NUMERIC || is_int(rhs)))
                     || (rhs == OID_NUMERIC && is_int(lhs))
                 {
                     OID_NUMERIC
-                } else if lhs == OID_FLOAT4 && rhs == OID_FLOAT4 {
-                    OID_FLOAT4
                 } else {
                     OID_FLOAT8
                 }
@@ -10266,8 +10295,11 @@ fn describe_statement_columns(
             (cname, oid)
         };
 
+        let tableless_select = from_pos.is_none() && from_tables.is_empty();
         let projected = match projections.get(index) {
-            Some(SelectItem::Expr { expr, .. }) => projected_pg_type(expr, &col_oid_map),
+            Some(SelectItem::Expr { expr, .. }) => {
+                projected_pg_type(expr, &col_oid_map, tableless_select)
+            }
             _ => None,
         };
         let final_type = cast_opt.map(PgResultType::from_cast).or(projected)

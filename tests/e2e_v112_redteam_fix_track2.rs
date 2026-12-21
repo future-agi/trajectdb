@@ -3438,6 +3438,89 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
         );
     }
 
+    // Phase 1b: Under a Multi-Raft router with a staleness bound, shuffle JOINs and entity queries
+    // enforce `X-TrajectDB-Served-Shard`, `X-TrajectDB-Raft-Index`, and `reader_max_staleness_ms`.
+    {
+        let mr_topology = HashMap::from([
+            (
+                0u32,
+                vec![ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    format!("http://{}", writer_srvs[0].addr),
+                    "127.0.0.1:1".to_string(),
+                )],
+            ),
+            (
+                1u32,
+                vec![ShardReplicaEndpoint::new(
+                    2,
+                    1,
+                    format!("http://{}", writer_srvs[1].addr),
+                    "127.0.0.1:1".to_string(),
+                )],
+            ),
+        ]);
+        let shuffle_age_ms = Arc::new(AtomicU64::new(60_000));
+        let shuffle_age_c = Arc::clone(&shuffle_age_ms);
+        let stale_reader = MockHttpServer::spawn(move |_method, path, hdrs, _body| {
+            if path == "/readyz" {
+                return (200, vec![], r#"{"ready":true}"#.into());
+            }
+            let target = hdrs
+                .get("x-trajectdb-target-shard")
+                .cloned()
+                .unwrap_or_else(|| "0".into());
+            (
+                200,
+                vec![
+                    ("X-TrajectDB-Served-Shard".into(), target),
+                    ("X-TrajectDB-Raft-Index".into(), "5".into()),
+                    (
+                        "X-TrajectDB-Checkpoint-Age-Ms".into(),
+                        shuffle_age_c.load(Ordering::Relaxed).to_string(),
+                    ),
+                ],
+                String::new(),
+            )
+        });
+        let mr_cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(ReadRoutingPolicy::ReadersOnly)
+            .with_reader_pool(vec![format!("http://{}", stale_reader.addr)])
+            .with_multi_raft_router(Arc::new(ShardLeaderRouter::with_replicas(
+                mr_topology,
+                None,
+                "localhost",
+            )))
+            .with_reader_max_staleness_ms(1_000);
+        let coord_mr = spawn_coordinator_with_config(ring.clone(), mr_cfg).unwrap();
+        for sql in [
+            "SELECT count() AS cnt FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id",
+            "SELECT count() AS cnt FROM users",
+            "SELECT count() AS cnt FROM conversations",
+        ] {
+            let stale_before = coord_mr.state().reader_stale_replies.load(Ordering::Relaxed);
+            let (code, body) = http_req(
+                &coord_mr.addr,
+                "POST",
+                "/api/v1/query",
+                &[("Content-Type", "application/json")],
+                &format!(r#"{{"query":"{sql}"}}"#),
+            );
+            assert_eq!(
+                code, 503,
+                "Multi-Raft readers_only must discard stale shuffle replies for `{sql}`: {body}"
+            );
+            assert!(body.contains("staleness bound"), "{body}");
+            assert!(
+                coord_mr.state().reader_stale_replies.load(Ordering::Relaxed) > stale_before,
+                "stale shuffle reply must increment reader_stale_replies_total"
+            );
+        }
+        coord_mr.stop();
+        stale_reader.stop();
+    }
+
     // Phase 2: Stop the reader pod. Under `readers_only`, EVERY query must fail closed with 503
     // (including with `X-TrajectDB-Read-Preference: primary`), never silently hitting writers!
     reader_srv.stop();
@@ -3533,5 +3616,193 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
     for srv in writer_srvs {
         srv.stop();
     }
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// On a single-shard coordinator without a Multi-Raft router, mutating SQL via `POST /api/v1/query`
+/// must never fail over to a second replica after an in-flight connection drop (preserving
+/// at-most-once delivery on non-idempotent statements).
+#[test]
+fn non_multiraft_mutating_sql_does_not_failover_after_in_flight_disconnect() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let replica1_hits = Arc::new(AtomicUsize::new(0));
+    let replica2_hits = Arc::new(AtomicUsize::new(0));
+
+    // Replica 1 answers health probes cleanly, but when `POST /api/v1/query` arrives it reads the
+    // request bytes (so the mutation is in-flight) and immediately closes the socket.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let (h1_c, stop1_c) = (Arc::clone(&replica1_hits), Arc::clone(&stop1));
+    l1.set_nonblocking(true).unwrap();
+    let j1 = thread::spawn(move || {
+        while !stop1_c.load(Ordering::Acquire) {
+            match l1.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    if head.starts_with("POST /api/v1/query") {
+                        h1_c.fetch_add(1, Ordering::SeqCst);
+                        drop(s);
+                    } else {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Replica 2 would answer 200 OK if failover ever reached it.
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let (h2_c, stop2_c) = (Arc::clone(&replica2_hits), Arc::clone(&stop2));
+    l2.set_nonblocking(true).unwrap();
+    let j2 = thread::spawn(move || {
+        while !stop2_c.load(Ordering::Acquire) {
+            match l2.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    if head.starts_with("POST /api/v1/query") {
+                        h2_c.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"columns":["status"],"rows":[{"status":"OK"}],"row_count":1}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    } else {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut ring = ConsistentHashRing::new(8);
+    ring.add_shard(0, vec![format!("http://{addr1}"), format!("http://{addr2}")]);
+    let cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_read_routing_policy(ReadRoutingPolicy::WritersOnly);
+    let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+
+    // Non-read-only SQL (`DELETE FROM spans WHERE ...`) on a single-shard non-Multi-Raft
+    // coordinator must fail with 502 after Replica 1 drops mid-flight and NEVER hit Replica 2.
+    let (code, body) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        r#"{"query":"DELETE FROM spans WHERE model = 'gpt-4o'"}"#,
+    );
+    assert_eq!(code, 502, "in-flight mutation failure must return 502: {body}");
+    assert_eq!(
+        replica1_hits.load(Ordering::SeqCst),
+        1,
+        "replica 1 must receive the mutation exactly once"
+    );
+    assert_eq!(
+        replica2_hits.load(Ordering::SeqCst),
+        0,
+        "mutating SQL must NEVER fail over to replica 2 after an in-flight disconnect"
+    );
+
+    coord.stop();
+    stop1.store(true, Ordering::Release);
+    stop2.store(true, Ordering::Release);
+    let _ = j1.join();
+    let _ = j2.join();
+}
+
+/// Under `prefer_readers`, a 404 from a stateless reader that has not yet tailed a newly
+/// written trace must fall back to the owning writer and return 200 rather than surfacing a
+/// stale `not found` error.
+#[test]
+fn prefer_readers_falls_back_to_writer_on_untailed_trace_404() {
+    use trajectdb::server::http::start_multi_shard_reader;
+
+    let dir = unique_temp_dir("prefer_readers_trace_404_fallback");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let mut wcfg = DbConfig::new(dir.join("writer"));
+    wcfg.cold_store = Some(Arc::clone(&store));
+    wcfg.object_store_primary = true;
+    wcfg.object_store_prefix = "pref-404/shard-0".into();
+    let writer_db = TrajectDb::open(wcfg).unwrap();
+    let old_tid = TraceId::new_random();
+    writer_db
+        .ingest_spans(vec![make_span(old_tid, SpanId::new_random(), "gpt-4o", 1)])
+        .unwrap();
+    writer_db.flush().unwrap();
+
+    let mut rcfg = DbConfig::new(dir.join("reader")).with_read_only(true);
+    rcfg.cold_store = Some(Arc::clone(&store));
+    rcfg.object_store_primary = true;
+    rcfg.object_store_prefix = "pref-404/shard-0".into();
+    let reader_db = Arc::new(TrajectDb::open(rcfg).unwrap());
+    let reader_srv =
+        start_multi_shard_reader(HashMap::from([(0usize, reader_db)]), "127.0.0.1:0", 2).unwrap();
+    let mut w_hcfg = HttpServerConfig::new("127.0.0.1:0");
+    w_hcfg.workers = 2;
+    let writer_srv = spawn_server_with_config(writer_db.clone(), w_hcfg).unwrap();
+
+    let mut ring = ConsistentHashRing::new(8);
+    ring.add_shard(0, vec![format!("http://{}", writer_srv.addr)]);
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_read_routing_policy(ReadRoutingPolicy::PreferReaders)
+        .with_reader_pool(vec![format!("http://{}", reader_srv.addr)]);
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).unwrap();
+
+    // Flushed trace is served directly from the reader.
+    let (code_old, body_old) = http_req(
+        &coord.addr,
+        "GET",
+        &format!("/api/v1/traces/{}", old_tid.to_hex()),
+        &[],
+        "",
+    );
+    assert_eq!(code_old, 200, "flushed trace from reader: {body_old}");
+    assert_eq!(coord.state().reader_routed_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 0);
+
+    // Newly written trace (unflushed -> reader returns 404) falls back cleanly to writer -> 200.
+    let fresh_tid = TraceId::new_random();
+    writer_db
+        .ingest_spans(vec![make_span(fresh_tid, SpanId::new_random(), "gpt-4o", 2)])
+        .unwrap();
+    let (code_fresh, body_fresh) = http_req(
+        &coord.addr,
+        "GET",
+        &format!("/api/v1/traces/{}", fresh_tid.to_hex()),
+        &[],
+        "",
+    );
+    assert_eq!(
+        code_fresh, 200,
+        "prefer_readers must fall back to writer when reader returns 404 on untailed trace: {body_fresh}"
+    );
+    assert!(body_fresh.contains(&fresh_tid.to_hex()), "{body_fresh}");
+    assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 1);
+
+    coord.stop();
+    reader_srv.stop();
+    writer_srv.stop();
     let _ = fs::remove_dir_all(dir);
 }
