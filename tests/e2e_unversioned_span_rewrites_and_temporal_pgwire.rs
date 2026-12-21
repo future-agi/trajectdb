@@ -542,10 +542,10 @@ fn test_unversioned_span_rewrites_reconcile_consistently_across_all_query_shapes
     assert_eq!(r1.rows.len(), 2);
     assert_eq!(r1.rows[0][0], JsonValue::String("clean_model_a".into()));
     assert_eq!(r1.rows[0][1], JsonValue::Int(3));
-    assert_eq!(r1.rows[0][2], JsonValue::Int(30));
+    assert_eq!(r1.rows[0][2].as_f64(), Some(30.0));
     assert_eq!(r1.rows[1][0], JsonValue::String("clean_model_b".into()));
     assert_eq!(r1.rows[1][1], JsonValue::Int(3));
-    assert_eq!(r1.rows[1][2], JsonValue::Int(60));
+    assert_eq!(r1.rows[1][2].as_f64(), Some(60.0));
     let (col_hits_before, _, _) = trajectdb::storage::columnar_seg::column_cache_stats();
     let r2 = reader_live.query(agg_sql).unwrap();
     assert_eq!(r2.rows, r1.rows);
@@ -585,7 +585,7 @@ fn test_unversioned_span_rewrites_reconcile_consistently_across_all_query_shapes
         .query("SELECT COUNT(*), SUM(input_tokens) FROM spans")
         .unwrap();
     assert_eq!(live_agg.rows[0][0], JsonValue::Int(6));
-    assert_eq!(live_agg.rows[0][1], JsonValue::Int(120));
+    assert_eq!(live_agg.rows[0][1].as_f64(), Some(120.0));
 
     // Brand-new reader booting from the updated manifest also reconciles consistently.
     let mut r_fresh_cfg = test_cfg(&s3_reader_fresh_dir);
@@ -597,7 +597,7 @@ fn test_unversioned_span_rewrites_reconcile_consistently_across_all_query_shapes
         .query("SELECT COUNT(*), SUM(input_tokens) FROM spans")
         .unwrap();
     assert_eq!(fresh_agg.rows[0][0], JsonValue::Int(6));
-    assert_eq!(fresh_agg.rows[0][1], JsonValue::Int(120));
+    assert_eq!(fresh_agg.rows[0][1].as_f64(), Some(120.0));
 
     drop(reader_fresh);
     drop(reader_live);
