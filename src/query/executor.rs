@@ -12782,27 +12782,131 @@ fn is_datetime_cast_target(raw: &str) -> bool {
     )
 }
 
-/// Fast, allocation-free check for expressions whose runtime `JsonValue::Int` value is already
-/// Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)` and datetime-to-ns parsers).
+/// Fast, allocation-free check for scalar functions whose `JsonValue::Int` output is always
+/// Unix nanoseconds (never epoch seconds/milliseconds/microseconds).
 #[inline]
-fn expr_produces_unix_ns(expr: &Expr) -> bool {
+fn is_unix_ns_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("TODATETIME")
+        || name.eq_ignore_ascii_case("TODATETIME64")
+        || name.eq_ignore_ascii_case("PARSEDATETIME64BESTEFFORT")
+        || name.eq_ignore_ascii_case("PARSEDATETIME64BESTEFFORTORNULL")
+        || name.eq_ignore_ascii_case("PARSEDATETIMEBESTEFFORT")
+        || name.eq_ignore_ascii_case("PARSEDATETIMEBESTEFFORTORNULL")
+        || name.eq_ignore_ascii_case("TOSTARTOFSECOND")
+        || name.eq_ignore_ascii_case("TOSTARTOFMINUTE")
+        || name.eq_ignore_ascii_case("TOSTARTOFFIVEMINUTES")
+        || name.eq_ignore_ascii_case("TOSTARTOFTENMINUTES")
+        || name.eq_ignore_ascii_case("TOSTARTOFFIFTEENMINUTES")
+        || name.eq_ignore_ascii_case("TOSTARTOFHOUR")
+        || name.eq_ignore_ascii_case("TOSTARTOFDAY")
+        || name.eq_ignore_ascii_case("TODATE")
+        || name.eq_ignore_ascii_case("TOMONDAY")
+        || name.eq_ignore_ascii_case("TOSTARTOFWEEK")
+        || name.eq_ignore_ascii_case("TOLASTDAYOFWEEK")
+        || name.eq_ignore_ascii_case("TOSTARTOFMONTH")
+        || name.eq_ignore_ascii_case("TOSTARTOFQUARTER")
+        || name.eq_ignore_ascii_case("TOSTARTOFYEAR")
+        || name.eq_ignore_ascii_case("TOSTARTOFINTERVAL")
+        || name.eq_ignore_ascii_case("DATE_TRUNC")
+        || name.eq_ignore_ascii_case("TIME_BUCKET")
+        || name.eq_ignore_ascii_case("DATEADD")
+        || name.eq_ignore_ascii_case("DATE_ADD")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64MILLI")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64MICRO")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64NANO")
+        || name.eq_ignore_ascii_case("TOUNIXTIMESTAMP64NANO")
+        || name.eq_ignore_ascii_case("TODAY")
+        || name.eq_ignore_ascii_case("YESTERDAY")
+        || name.eq_ignore_ascii_case("NOW")
+        || name.eq_ignore_ascii_case("NOW64")
+        || name.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+        || name.eq_ignore_ascii_case("ADDYEARS")
+        || name.eq_ignore_ascii_case("SUBTRACTYEARS")
+        || name.eq_ignore_ascii_case("ADDQUARTERS")
+        || name.eq_ignore_ascii_case("SUBTRACTQUARTERS")
+        || name.eq_ignore_ascii_case("ADDMONTHS")
+        || name.eq_ignore_ascii_case("SUBTRACTMONTHS")
+        || name.eq_ignore_ascii_case("ADDWEEKS")
+        || name.eq_ignore_ascii_case("SUBTRACTWEEKS")
+        || name.eq_ignore_ascii_case("ADDDAYS")
+        || name.eq_ignore_ascii_case("SUBTRACTDAYS")
+        || name.eq_ignore_ascii_case("ADDHOURS")
+        || name.eq_ignore_ascii_case("SUBTRACTHOURS")
+        || name.eq_ignore_ascii_case("ADDMINUTES")
+        || name.eq_ignore_ascii_case("SUBTRACTMINUTES")
+        || name.eq_ignore_ascii_case("ADDSECONDS")
+        || name.eq_ignore_ascii_case("SUBTRACTSECONDS")
+        || name.eq_ignore_ascii_case("ADDMILLISECONDS")
+        || name.eq_ignore_ascii_case("SUBTRACTMILLISECONDS")
+        || name.eq_ignore_ascii_case("ADDMICROSECONDS")
+        || name.eq_ignore_ascii_case("SUBTRACTMICROSECONDS")
+}
+
+#[inline]
+fn is_interval_expr(expr: &Expr) -> bool {
     match expr {
+        Expr::Function { name, .. } => {
+            name.eq_ignore_ascii_case("INTERVAL")
+                || name.eq_ignore_ascii_case("TOINTERVALSECOND")
+                || name.eq_ignore_ascii_case("TOINTERVALMINUTE")
+                || name.eq_ignore_ascii_case("TOINTERVALHOUR")
+                || name.eq_ignore_ascii_case("TOINTERVALDAY")
+        }
+        Expr::UnaryNeg(inner) => is_interval_expr(inner),
+        Expr::Binary {
+            left,
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+            right,
+        } => is_interval_expr(left) || is_interval_expr(right),
+        _ => false,
+    }
+}
+
+/// Fast, allocation-free check for expressions whose runtime `JsonValue::Int` value is already
+/// Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, datetime-to-ns/truncation
+/// functions, pass-through aggregates/conditionals over them, and bound CTE/subquery columns).
+#[inline]
+fn expr_produces_unix_ns_with(
+    expr: &Expr,
+    col_is_already_ns: &impl Fn(&str) -> bool,
+    scalar_subq_is_already_ns: &impl Fn(&SelectStmt) -> bool,
+) -> bool {
+    let rec = |e: &Expr| expr_produces_unix_ns_with(e, col_is_already_ns, scalar_subq_is_already_ns);
+    match expr {
+        Expr::Column(c) => col_is_already_ns(c),
         Expr::Cast { target_type, .. } => is_datetime_cast_target(target_type),
         Expr::Function { name, args } => {
-            if name.eq_ignore_ascii_case("TODATETIME")
-                || name.eq_ignore_ascii_case("TODATETIME64")
-                || name.eq_ignore_ascii_case("PARSEDATETIME64BESTEFFORT")
-                || name.eq_ignore_ascii_case("PARSEDATETIME64BESTEFFORTORNULL")
-                || name.eq_ignore_ascii_case("PARSEDATETIMEBESTEFFORT")
-                || name.eq_ignore_ascii_case("PARSEDATETIMEBESTEFFORTORNULL")
-            {
+            if is_unix_ns_function(name) {
                 true
+            } else if name.eq_ignore_ascii_case("MIN")
+                || name.eq_ignore_ascii_case("MAX")
+                || name.eq_ignore_ascii_case("ANY")
+                || name.eq_ignore_ascii_case("ANYLAST")
+                || name.eq_ignore_ascii_case("ANY_VALUE")
+                || name.eq_ignore_ascii_case("FIRST_VALUE")
+                || name.eq_ignore_ascii_case("LAST_VALUE")
+                || name.eq_ignore_ascii_case("ARGMIN")
+                || name.eq_ignore_ascii_case("ARGMAX")
+                || name.eq_ignore_ascii_case("NULLIF")
+            {
+                args.first().is_some_and(rec)
             } else if name.eq_ignore_ascii_case("COALESCE")
                 || name.eq_ignore_ascii_case("IFNULL")
             {
                 let mut any_ns = false;
                 for arg in args {
-                    if expr_produces_unix_ns(arg) {
+                    if rec(arg) {
+                        any_ns = true;
+                    } else if !matches!(arg, Expr::Literal(Literal::Null)) {
+                        return false;
+                    }
+                }
+                any_ns
+            } else if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
+                let mut any_ns = false;
+                for arg in [&args[1], &args[2]] {
+                    if rec(arg) {
                         any_ns = true;
                     } else if !matches!(arg, Expr::Literal(Literal::Null)) {
                         return false;
@@ -12813,8 +12917,66 @@ fn expr_produces_unix_ns(expr: &Expr) -> bool {
                 false
             }
         }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            let mut any_ns = false;
+            for (_, val) in branches {
+                if rec(val) {
+                    any_ns = true;
+                } else if !matches!(val, Expr::Literal(Literal::Null)) {
+                    return false;
+                }
+            }
+            if let Some(el) = else_expr {
+                if rec(el) {
+                    any_ns = true;
+                } else if !matches!(el.as_ref(), Expr::Literal(Literal::Null)) {
+                    return false;
+                }
+            }
+            any_ns
+        }
+        Expr::Window { func, args, .. } => {
+            (func.eq_ignore_ascii_case("MIN")
+                || func.eq_ignore_ascii_case("MAX")
+                || func.eq_ignore_ascii_case("FIRST_VALUE")
+                || func.eq_ignore_ascii_case("LAST_VALUE")
+                || func.eq_ignore_ascii_case("LAG")
+                || func.eq_ignore_ascii_case("LEAD")
+                || func.eq_ignore_ascii_case("NTH_VALUE"))
+                && args.first().is_some_and(rec)
+        }
+        Expr::Binary {
+            left,
+            op: op @ (BinOp::Add | BinOp::Sub),
+            right,
+        } => {
+            (rec(left) && is_interval_expr(right))
+                || (matches!(op, BinOp::Add) && is_interval_expr(left) && rec(right))
+        }
+        Expr::ScalarSubquery(sub) => scalar_subq_is_already_ns(sub),
         _ => false,
     }
+}
+
+#[inline]
+fn select_expr_directly_produces_unix_ns(sub: &SelectStmt) -> bool {
+    let single_ok = |s: &SelectStmt| -> bool {
+        s.projections.len() == 1
+            && matches!(
+                &s.projections[0],
+                SelectItem::Expr { expr, .. } if expr_produces_unix_ns(expr)
+            )
+    };
+    single_ok(sub) && sub.set_ops.iter().all(|(_, arm)| single_ok(arm))
+}
+
+#[inline]
+fn expr_produces_unix_ns(expr: &Expr) -> bool {
+    expr_produces_unix_ns_with(expr, &|_| false, &select_expr_directly_produces_unix_ns)
 }
 
 /// True when `i` is a positive Unix-nanosecond value below `10^16` (before `1970-04-26 17:46:40Z`)
@@ -12860,6 +13022,13 @@ pub(crate) struct ComparisonSources {
     /// Declared non-temporal numeric columns per table/CTE qualifier so `NumericInKeys` skips
     /// allocating `from_num_ts` entries that cannot be matched by a numeric LHS.
     plain_numeric: Vec<(String, Arc<HashSet<String>>)>,
+    /// CTE / derived-table / view / HAVING-alias output columns whose defining expression already
+    /// evaluates to Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, `toStartOf*`,
+    /// `toDateTime*`, etc.). Excluded from `temporal` so downstream comparisons keep them raw.
+    already_unix_ns: Vec<(String, Arc<HashSet<String>>)>,
+    /// Precomputed `ScalarSubquery` keys whose projection is already Unix nanoseconds (so they
+    /// stay `OperandScale::AlreadyUnixNs` and are not flattened into bare ambiguous integers).
+    already_ns_scalar_subqueries: HashSet<String>,
 }
 
 impl ComparisonSources {
@@ -12930,21 +13099,46 @@ impl ComparisonSources {
         self.push_col_classes(qualifier, temporal, plain_numeric);
     }
 
-    fn bind_col_classes_map(
+    fn bind_already_unix_ns_set(&mut self, qualifier: &str, already_ns: HashSet<String>) {
+        if already_ns.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = self
+            .already_unix_ns
+            .iter_mut()
+            .find(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            let merged = Arc::make_mut(existing);
+            merged.extend(already_ns);
+        } else {
+            self.already_unix_ns
+                .push((qualifier.to_owned(), Arc::new(already_ns)));
+        }
+    }
+
+    fn bind_col_classes_map_with_ns(
         &mut self,
         col_types: &HashMap<String, CustomColType>,
+        already_ns: &HashSet<String>,
         qualifier: &str,
     ) {
         let mut temporal = HashSet::new();
         let mut plain_numeric = HashSet::new();
         for (name, ty) in col_types {
+            let low = name.to_ascii_lowercase();
+            if already_ns.contains(&low) {
+                continue;
+            }
             if is_temporal_col_type(ty) {
-                temporal.insert(name.to_ascii_lowercase());
+                temporal.insert(low);
             } else if is_plain_numeric_col_type(ty) {
-                plain_numeric.insert(name.to_ascii_lowercase());
+                plain_numeric.insert(low);
             }
         }
         self.push_col_classes(qualifier, temporal, plain_numeric);
+        if !already_ns.is_empty() {
+            self.bind_already_unix_ns_set(qualifier, already_ns.clone());
+        }
     }
 
     fn has_col_in(entries: &[(String, Arc<HashSet<String>>)], name: &str) -> bool {
@@ -12990,8 +13184,23 @@ impl ComparisonSources {
     }
 
     #[inline]
+    fn already_unix_ns_expr(&self, expr: &Expr) -> bool {
+        expr_produces_unix_ns_with(
+            expr,
+            &|c| !self.already_unix_ns.is_empty() && Self::has_col_in(&self.already_unix_ns, c),
+            &|sub| {
+                (!self.already_ns_scalar_subqueries.is_empty()
+                    && self
+                        .already_ns_scalar_subqueries
+                        .contains(&format!("{sub:?}")))
+                    || select_expr_directly_produces_unix_ns(sub)
+            },
+        )
+    }
+
+    #[inline]
     fn operand_scale(&self, expr: &Expr) -> OperandScale {
-        if expr_produces_unix_ns(expr) {
+        if self.already_unix_ns_expr(expr) {
             OperandScale::AlreadyUnixNs
         } else if self.temporal_expr(expr) {
             OperandScale::DeclaredTemporal
@@ -13006,7 +13215,9 @@ impl ComparisonSources {
         }
         match expr {
             Expr::Column(c) => {
-                Self::has_col_in(&self.plain_numeric, c) && !Self::has_col_in(&self.temporal, c)
+                Self::has_col_in(&self.plain_numeric, c)
+                    && !Self::has_col_in(&self.temporal, c)
+                    && !Self::has_col_in(&self.already_unix_ns, c)
             }
             _ => false,
         }
@@ -18254,7 +18465,15 @@ fn inspect_expr_for_fast_path(
 const MAX_SELECT_DEPTH: usize = 32;
 
 #[allow(clippy::type_complexity)]
-type CteMap = HashMap<String, (Vec<String>, Vec<RowMap>, HashMap<String, CustomColType>)>;
+type CteMap = HashMap<
+    String,
+    (
+        Vec<String>,
+        Vec<RowMap>,
+        HashMap<String, CustomColType>,
+        HashSet<String>,
+    ),
+>;
 
 fn remap_col_types_with_aliases(
     col_types: &HashMap<String, CustomColType>,
@@ -18271,6 +18490,220 @@ fn remap_col_types_with_aliases(
         }
     }
     remapped
+}
+
+fn remap_already_ns_with_aliases(
+    already_ns: &HashSet<String>,
+    orig_cols: &[String],
+    aliases: &[String],
+) -> HashSet<String> {
+    if aliases.is_empty() || already_ns.is_empty() {
+        return already_ns.clone();
+    }
+    let mut remapped = HashSet::with_capacity(already_ns.len());
+    for (orig, alias) in orig_cols.iter().zip(aliases.iter()) {
+        if already_ns.contains(&orig.to_ascii_lowercase()) {
+            remapped.insert(alias.to_ascii_lowercase());
+        }
+    }
+    remapped
+}
+
+/// Infer lowercased output column names of `stmt` whose defining expression already evaluates to
+/// Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, `toDateTime*`, `toStartOf*`,
+/// `toDate`, `toMonday`, `DATE_TRUNC`, `TIME_BUCKET`, aggregates/conditionals over them, or
+/// columns propagated from an upstream CTE/derived-table/view `AlreadyUnixNs` column).
+fn infer_select_already_ns_cols(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    ctes: &CteMap,
+    depth: usize,
+) -> HashSet<String> {
+    fn proj_output_names(stmt: &SelectStmt) -> Vec<String> {
+        stmt.projections
+            .iter()
+            .filter_map(|p| match p {
+                SelectItem::Expr { expr, alias } => {
+                    Some(alias.clone().unwrap_or_else(|| default_expr_name(expr)))
+                }
+                SelectItem::Wildcard => None,
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_source_already_ns(
+        db: &TrajectDb,
+        table: &TableRef,
+        alias: Option<&str>,
+        col_aliases: &[String],
+        ctes: &CteMap,
+        local_cte_ns: &HashMap<String, (Vec<String>, HashSet<String>)>,
+        depth: usize,
+        out: &mut Vec<(String, Arc<HashSet<String>>)>,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        let mut orig_cols: Vec<String> = Vec::new();
+        let mut tbl_ns: HashSet<String> = HashSet::new();
+        match table {
+            TableRef::Subquery(sub) => {
+                orig_cols = proj_output_names(sub);
+                tbl_ns = infer_inner_ns(db, sub, ctes, local_cte_ns, depth + 1);
+            }
+            TableRef::MaterializedView(name) => {
+                let low = name.to_ascii_lowercase();
+                if let Some((cols, ns)) = local_cte_ns.get(&low) {
+                    orig_cols = cols.clone();
+                    tbl_ns = ns.clone();
+                } else if let Some((cols, _, _, ns)) = ctes.get(&low) {
+                    orig_cols = cols.clone();
+                    tbl_ns = ns.clone();
+                } else if let Ok(guard) = db.inner.read()
+                    && let Ok(Some(mv)) = guard.eval_lsm.get_materialized_view(&low)
+                    && let Some(raw_sql) = mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX)
+                {
+                    let raw_sql = raw_sql.to_string();
+                    let vcols = mv.columns.clone();
+                    drop(guard);
+                    if let Ok((Statement::Select(vsel), _)) = parse_view_sql_with_dialect(&raw_sql)
+                    {
+                        let inner = infer_inner_ns(db, &vsel, ctes, local_cte_ns, depth + 1);
+                        if !vcols.is_empty() {
+                            let pnames = proj_output_names(&vsel);
+                            if pnames.len() == vcols.len() {
+                                orig_cols = vcols.clone();
+                                tbl_ns = remap_already_ns_with_aliases(&inner, &pnames, &vcols);
+                            } else {
+                                orig_cols = pnames;
+                                tbl_ns = inner;
+                            }
+                        } else {
+                            orig_cols = proj_output_names(&vsel);
+                            tbl_ns = inner;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !col_aliases.is_empty() && orig_cols.len() == col_aliases.len() {
+            tbl_ns = remap_already_ns_with_aliases(&tbl_ns, &orig_cols, col_aliases);
+        }
+        if !tbl_ns.is_empty() {
+            let qual = alias.unwrap_or("").to_owned();
+            out.push((qual, Arc::new(tbl_ns)));
+        }
+    }
+
+    fn infer_single_ns(
+        db: &TrajectDb,
+        stmt: &SelectStmt,
+        ctes: &CteMap,
+        parent_local: &HashMap<String, (Vec<String>, HashSet<String>)>,
+        depth: usize,
+    ) -> HashSet<String> {
+        if depth > 16 {
+            return HashSet::new();
+        }
+        let mut local_cte_ns = parent_local.clone();
+        for cte in &stmt.ctes {
+            let ns = infer_inner_ns(db, &cte.query, ctes, &local_cte_ns, depth + 1);
+            let cols = proj_output_names(&cte.query);
+            local_cte_ns.insert(cte.name.to_ascii_lowercase(), (cols, ns));
+        }
+        let mut sources = ComparisonSources::default();
+        bind_source_already_ns(
+            db,
+            &stmt.from,
+            stmt.from_alias.as_deref().or(stmt.from_raw_name.as_deref()),
+            &stmt.from_column_aliases,
+            ctes,
+            &local_cte_ns,
+            depth,
+            &mut sources.already_unix_ns,
+        );
+        for jc in &stmt.joins {
+            bind_source_already_ns(
+                db,
+                &jc.table,
+                jc.alias.as_deref().or(jc.table_raw_name.as_deref()),
+                &jc.column_aliases,
+                ctes,
+                &local_cte_ns,
+                depth,
+                &mut sources.already_unix_ns,
+            );
+        }
+        let mut out = HashSet::new();
+        for p in &stmt.projections {
+            match p {
+                SelectItem::Wildcard => {
+                    for (_, cols) in &sources.already_unix_ns {
+                        out.extend(cols.iter().cloned());
+                    }
+                }
+                SelectItem::Expr { expr, alias } => {
+                    if let Expr::Column(c) = expr
+                        && let Some(prefix) = c.strip_suffix(".*")
+                    {
+                        for (q, cols) in &sources.already_unix_ns {
+                            if q.eq_ignore_ascii_case(prefix) {
+                                out.extend(cols.iter().cloned());
+                            }
+                        }
+                        continue;
+                    }
+                    if sources.already_unix_ns_expr(expr) {
+                        let name = alias
+                            .as_deref()
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_else(|| default_expr_name(expr).to_ascii_lowercase());
+                        out.insert(name);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn infer_inner_ns(
+        db: &TrajectDb,
+        stmt: &SelectStmt,
+        ctes: &CteMap,
+        parent_local: &HashMap<String, (Vec<String>, HashSet<String>)>,
+        depth: usize,
+    ) -> HashSet<String> {
+        let mut out = infer_single_ns(db, stmt, ctes, parent_local, depth);
+        if out.is_empty() || stmt.set_ops.is_empty() {
+            return out;
+        }
+        let head_names = proj_output_names(stmt);
+        for (_, arm) in &stmt.set_ops {
+            let arm_ns = infer_single_ns(db, arm, ctes, parent_local, depth);
+            let arm_names = proj_output_names(arm);
+            if !head_names.is_empty() && head_names.len() == arm_names.len() {
+                let mut kept = HashSet::new();
+                for (hn, an) in head_names.iter().zip(arm_names.iter()) {
+                    let hlow = hn.to_ascii_lowercase();
+                    let alow = an.to_ascii_lowercase();
+                    if out.contains(&hlow) && arm_ns.contains(&alow) {
+                        kept.insert(hlow);
+                    }
+                }
+                out = kept;
+            } else {
+                out.retain(|k| arm_ns.contains(k));
+            }
+            if out.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
+    infer_inner_ns(db, stmt, ctes, &HashMap::new(), depth)
 }
 
 fn infer_select_subscript_types(
@@ -18316,7 +18749,7 @@ fn infer_select_subscript_types(
                 let low = name.to_ascii_lowercase();
                 if let Some(lt) = local_cte_types.get(&low) {
                     tbl_types = lt.clone();
-                } else if let Some((cols, _, ct)) = ctes.get(&low) {
+                } else if let Some((cols, _, ct, _)) = ctes.get(&low) {
                     orig_cols = cols.clone();
                     tbl_types = ct.clone();
                 } else if let Some(actual) = resolve_custom_table_name(db, name)
@@ -19224,7 +19657,7 @@ fn resolve_table_ref_known_cols(
 ) -> Option<Vec<String>> {
     let check_name = |cand: &str| -> Option<Vec<String>> {
         let low = cand.to_ascii_lowercase();
-        if let Some((cols, _, _)) = ctes.get(&low) {
+        if let Some((cols, _, _, _)) = ctes.get(&low) {
             return Some(cols.clone());
         }
         if let Some(actual) = resolve_custom_table_name(db, cand)
@@ -20057,7 +20490,7 @@ fn subquery_is_correlated_dml_scoped(
         if let Some(cols) = infer_cte_output_cols_dml(db, &cte.query, &local_ctes) {
             local_ctes.insert(
                 cte.name.to_ascii_lowercase(),
-                (cols, Vec::new(), HashMap::new()),
+                (cols, Vec::new(), HashMap::new(), HashSet::new()),
             );
         }
     }
@@ -20890,14 +21323,18 @@ fn single_select_projection_scale(
     if expr_produces_unix_ns(expr) {
         return OperandScale::AlreadyUnixNs;
     }
-    let col_types = infer_select_subscript_types(db, subquery, ctes, 0);
-    if col_types.is_empty() {
-        return OperandScale::Plain;
-    }
     let proj_name = alias
         .as_deref()
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| default_expr_name(expr).to_ascii_lowercase());
+    let already_ns = infer_select_already_ns_cols(db, subquery, ctes, 0);
+    if already_ns.contains(&proj_name) {
+        return OperandScale::AlreadyUnixNs;
+    }
+    let col_types = infer_select_subscript_types(db, subquery, ctes, 0);
+    if col_types.is_empty() {
+        return OperandScale::Plain;
+    }
     if col_types.get(&proj_name).is_some_and(is_temporal_col_type) {
         OperandScale::DeclaredTemporal
     } else {
@@ -21103,6 +21540,13 @@ fn precompute_subqueries(
                 return Ok(());
             }
             let key = format!("{subquery:?}");
+            if crate::cluster::apply_level::epoch_datetime_compare_active()
+                && subquery_projection_scale(db, subquery, ctes) == OperandScale::AlreadyUnixNs
+            {
+                ctx.comparison_sources
+                    .already_ns_scalar_subqueries
+                    .insert(key.clone());
+            }
             if let std::collections::hash_map::Entry::Vacant(e) = ctx.scalar_subqueries.entry(key) {
                 let res = execute_select_with_ctes_depth(
                     db,
@@ -22949,11 +23393,18 @@ fn substitute_precomputed_subqueries_in_expr(
     match expr {
         Expr::ScalarSubquery(sub) => {
             let key = format!("{sub:?}");
-            if let Some(Ok(val)) = ctx.scalar_subqueries.get(&key)
-                && let Some(lit) = json_to_literal_opt(val)
-            {
-                *expr = Expr::Literal(lit);
-                *changed = true;
+            if let Some(Ok(val)) = ctx.scalar_subqueries.get(&key) {
+                let keep_subquery = ctx
+                    .comparison_sources
+                    .already_ns_scalar_subqueries
+                    .contains(&key)
+                    && matches!(val, JsonValue::Int(i) if is_ambiguous_unix_ns_i64(*i));
+                if !keep_subquery
+                    && let Some(lit) = json_to_literal_opt(val)
+                {
+                    *expr = Expr::Literal(lit);
+                    *changed = true;
+                }
             }
         }
         Expr::Exists(sub) => {
@@ -29018,6 +29469,7 @@ fn execute_select_with_ctes_depth(
         for cte in local_cte_defs {
             qctx.check()?;
             let cte_col_types = infer_select_subscript_types(db, &cte.query, &merged_ctes, 0);
+            let cte_already_ns = infer_select_already_ns_cols(db, &cte.query, &merged_ctes, 0);
             let res = execute_select_with_ctes_depth(
                 db,
                 Box::new(cte.query),
@@ -29041,7 +29493,7 @@ fn execute_select_with_ctes_depth(
                 .collect();
             merged_ctes.insert(
                 cte.name.to_ascii_lowercase(),
-                (res.columns, rows, cte_col_types),
+                (res.columns, rows, cte_col_types, cte_already_ns),
             );
         }
         // Also merge derived tables once local CTEs have been materialized into `merged_ctes`.
@@ -29086,6 +29538,7 @@ fn execute_select_with_ctes_depth(
             let from_col_aliases = std::mem::take(&mut stmt.from_column_aliases);
             if let TableRef::Subquery(sub) = prev_from {
                 let raw_sub_types = infer_select_subscript_types(db, &sub, &merged_ctes, 0);
+                let raw_sub_ns = infer_select_already_ns_cols(db, &sub, &merged_ctes, 0);
                 let mut sub_res = execute_select_with_ctes_depth(
                     db,
                     sub,
@@ -29098,6 +29551,11 @@ fn execute_select_with_ctes_depth(
                 )?;
                 let sub_col_types = remap_col_types_with_aliases(
                     &raw_sub_types,
+                    &sub_res.columns,
+                    &from_col_aliases,
+                );
+                let sub_already_ns = remap_already_ns_with_aliases(
+                    &raw_sub_ns,
                     &sub_res.columns,
                     &from_col_aliases,
                 );
@@ -29117,7 +29575,10 @@ fn execute_select_with_ctes_depth(
                         m
                     })
                     .collect();
-                merged_ctes.insert(synth_name, (sub_res.columns, rows, sub_col_types));
+                merged_ctes.insert(
+                    synth_name,
+                    (sub_res.columns, rows, sub_col_types, sub_already_ns),
+                );
             }
         }
         let mut acc = *execute_select_leaf_boxed(
@@ -34465,10 +34926,11 @@ fn execute_select_leaf_inner(
             let low = view_name.to_ascii_lowercase();
             if low == "__dual__" {
                 (Vec::new(), vec![BTreeMap::new()])
-            } else if let Some((cols, rows, col_types)) = ctes.get(&low) {
+            } else if let Some((cols, rows, col_types, already_ns)) = ctes.get(&low) {
                 let qual = stmt.from_alias.as_deref().unwrap_or(view_name.as_str());
                 ctx.bind_subscript_types_map(col_types, Some(qual));
-                ctx.comparison_sources.bind_col_classes_map(col_types, qual);
+                ctx.comparison_sources
+                    .bind_col_classes_map_with_ns(col_types, already_ns, qual);
                 (cols.clone(), rows.clone())
             } else if let Some(mv_def) = db
                 .mv_catalog()
@@ -36161,7 +36623,8 @@ fn execute_select_leaf_inner(
         };
         if let Ok((Statement::Select(ref vsel), _)) = parse_view_sql_with_dialect(vsql) {
             let raw_vtypes = infer_select_subscript_types(db, vsel, ctes, 0);
-            let vtypes = if !vcols.is_empty() && vcols.len() == v_res.columns.len() {
+            let raw_vns = infer_select_already_ns_cols(db, vsel, ctes, 0);
+            let (vtypes, vns) = if !vcols.is_empty() && vcols.len() == v_res.columns.len() {
                 let proj_names: Vec<String> = vsel
                     .projections
                     .iter()
@@ -36173,17 +36636,20 @@ fn execute_select_leaf_inner(
                     })
                     .collect();
                 if proj_names.len() == vcols.len() {
-                    remap_col_types_with_aliases(&raw_vtypes, &proj_names, vcols)
+                    (
+                        remap_col_types_with_aliases(&raw_vtypes, &proj_names, vcols),
+                        remap_already_ns_with_aliases(&raw_vns, &proj_names, vcols),
+                    )
                 } else {
-                    raw_vtypes
+                    (raw_vtypes, raw_vns)
                 }
             } else {
-                raw_vtypes
+                (raw_vtypes, raw_vns)
             };
-            ctx.bind_subscript_types_map(
-                &vtypes,
-                stmt.from_alias.as_deref().or(Some(vname.as_str())),
-            );
+            let vqual = stmt.from_alias.as_deref().or(Some(vname.as_str()));
+            ctx.bind_subscript_types_map(&vtypes, vqual);
+            ctx.comparison_sources
+                .bind_col_classes_map_with_ns(&vtypes, &vns, vqual.unwrap_or(""));
         }
         let rows: Vec<RowMap> = v_res
             .rows
@@ -36208,6 +36674,7 @@ fn execute_select_leaf_inner(
         (v_res.columns.clone(), rows)
     } else if let TableRef::Subquery(ref sub) = stmt.from {
         let raw_sub_types = infer_select_subscript_types(db, sub, ctes, 0);
+        let raw_sub_ns = infer_select_already_ns_cols(db, sub, ctes, 0);
         let mut sub_res = execute_select_with_ctes_depth(
             db,
             sub.clone(),
@@ -36223,7 +36690,17 @@ fn execute_select_leaf_inner(
             &sub_res.columns,
             &stmt.from_column_aliases,
         );
+        let sub_ns = remap_already_ns_with_aliases(
+            &raw_sub_ns,
+            &sub_res.columns,
+            &stmt.from_column_aliases,
+        );
         ctx.bind_subscript_types_map(&sub_types, stmt.from_alias.as_deref());
+        ctx.comparison_sources.bind_col_classes_map_with_ns(
+            &sub_types,
+            &sub_ns,
+            stmt.from_alias.as_deref().unwrap_or(""),
+        );
         apply_column_aliases_to_result(
             &mut sub_res,
             &stmt.from_column_aliases,
@@ -36895,6 +37372,10 @@ fn execute_select_leaf_inner(
             let mut right_sources = ComparisonSources::default();
             right_sources.bind_custom(&r_schema, jc.alias.as_deref().unwrap_or(&r_actual));
             if let Some(ref rw) = residual_right_where {
+                if !ctx.comparison_sources.already_ns_scalar_subqueries.is_empty() {
+                    right_sources.already_ns_scalar_subqueries =
+                        ctx.comparison_sources.already_ns_scalar_subqueries.clone();
+                }
                 std::mem::swap(&mut ctx.comparison_sources, &mut right_sources);
                 r_rows.retain(|row| eval_bool(rw, row, &ctx));
                 std::mem::swap(&mut ctx.comparison_sources, &mut right_sources);
@@ -36922,6 +37403,10 @@ fn execute_select_leaf_inner(
                 {
                     ctx.comparison_sources.plain_numeric.push((q, cols));
                 }
+            }
+            for (q, cols) in right_sources.already_unix_ns {
+                ctx.comparison_sources
+                    .bind_already_unix_ns_set(&q, (*cols).clone());
             }
 
             let r_join_cols: Vec<String> = if let Some(ref pcols) = r_proj {
@@ -37204,6 +37689,12 @@ fn execute_select_leaf_inner(
         } else {
             HashMap::new()
         };
+        let raw_right_already_ns =
+            if matches!(jc.table, TableRef::Subquery(_) | TableRef::MaterializedView(_)) {
+                infer_select_already_ns_cols(db, &sub_sel, ctes, 0)
+            } else {
+                HashSet::new()
+            };
         let r_res = execute_select_with_ctes_depth(
             db,
             Box::new(sub_sel),
@@ -37214,7 +37705,12 @@ fn execute_select_leaf_inner(
             qctx,
             depth + 1,
         )?;
-        if !right_subscript_types.is_empty() {
+        let right_already_ns = if !jc.column_aliases.is_empty() && !raw_right_already_ns.is_empty() {
+            remap_already_ns_with_aliases(&raw_right_already_ns, &r_res.columns, &jc.column_aliases)
+        } else {
+            raw_right_already_ns
+        };
+        if !right_subscript_types.is_empty() || !right_already_ns.is_empty() {
             let r_qualifier: Option<String> = jc.alias.clone().or_else(|| {
                 jc.table_raw_name
                     .as_deref()
@@ -37226,9 +37722,14 @@ fn execute_select_leaf_inner(
                             .then_some(rn)
                     })
             });
-            ctx.bind_subscript_types_map(&right_subscript_types, r_qualifier.as_deref());
-            ctx.comparison_sources
-                .bind_col_classes_map(&right_subscript_types, r_qualifier.as_deref().unwrap_or(""));
+            if !right_subscript_types.is_empty() {
+                ctx.bind_subscript_types_map(&right_subscript_types, r_qualifier.as_deref());
+            }
+            ctx.comparison_sources.bind_col_classes_map_with_ns(
+                &right_subscript_types,
+                &right_already_ns,
+                r_qualifier.as_deref().unwrap_or(""),
+            );
         }
         let r_cols = r_res.columns;
         let r_rows: Vec<RowMap> = r_res
@@ -49553,6 +50054,33 @@ fn execute_aggregation(
         Ok(sort_env)
     };
 
+    let having_ctx_owned;
+    let having_ctx: &EvalContext = if stmt.having.is_some() {
+        let mut alias_ns = HashSet::new();
+        for p in &stmt.projections {
+            if let SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } = p
+                && ctx.comparison_sources.already_unix_ns_expr(expr)
+            {
+                alias_ns.insert(alias.to_ascii_lowercase());
+            }
+        }
+        if alias_ns.is_empty() {
+            ctx
+        } else {
+            let mut cloned = ctx.clone();
+            cloned
+                .comparison_sources
+                .bind_already_unix_ns_set("", alias_ns);
+            having_ctx_owned = cloned;
+            &having_ctx_owned
+        }
+    } else {
+        ctx
+    };
+
     let ncols = columns.len();
     let mut out_rows: Vec<(Vec<JsonValue>, RowMap, RowMap)> = Vec::new();
     for (_key, group_rows) in groups {
@@ -49591,7 +50119,7 @@ fn execute_aggregation(
             }
         }
         if let Some(hav) = &stmt.having {
-            let hv = eval_agg_expr(hav, &group_rows, &out, ctx, qctx)?;
+            let hv = eval_agg_expr(hav, &group_rows, &out, having_ctx, qctx)?;
             if !json_truthy(&hv) {
                 continue;
             }
@@ -49672,7 +50200,7 @@ fn execute_aggregation(
                 }
                 let rollup_passes_having = match &stmt.having {
                     Some(hav) => {
-                        let hv = eval_agg_expr(hav, &sub_rows, &sub_row, ctx, qctx)?;
+                        let hv = eval_agg_expr(hav, &sub_rows, &sub_row, having_ctx, qctx)?;
                         json_truthy(&hv)
                     }
                     None => true,
@@ -58771,6 +59299,8 @@ enum VjHavingPred {
         left: VjPostAggExpr,
         op: VjCmpOp,
         right: VjPostAggExpr,
+        lhs_scale: OperandScale,
+        rhs_scale: OperandScale,
         eval_error: Arc<std::sync::Mutex<Option<DbError>>>,
     },
 }
@@ -58802,7 +59332,14 @@ impl VjHavingPred {
                 }
                 if any_unk { None } else { Some(false) }
             }
-            VjHavingPred::Cmp { left, op, right, eval_error } => {
+            VjHavingPred::Cmp {
+                left,
+                op,
+                right,
+                lhs_scale,
+                rhs_scale,
+                eval_error,
+            } => {
                 let lv = left.eval(gkeys, aggs);
                 let rv = right.eval(gkeys, aggs);
                 if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
@@ -58813,7 +59350,9 @@ impl VjHavingPred {
                 {
                     return Some(matches!(op, VjCmpOp::Neq));
                 }
-                let Some(ord) = compare_predicate_values(&lv, &rv, false, None) else {
+                let Some(ord) = compare_predicate_values_with_scales(
+                    &lv, &rv, false, *lhs_scale, *rhs_scale, None,
+                ) else {
                     if let Ok(mut err) = eval_error.lock() {
                         err.get_or_insert_with(invalid_numeric_comparison);
                     }
@@ -69116,6 +69655,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                         left: l,
                         op: cop,
                         right: r,
+                        lhs_scale: ctx.comparison_sources.operand_scale(left),
+                        rhs_scale: ctx.comparison_sources.operand_scale(right),
                         eval_error: Arc::clone(&ctx.eval_error),
                     })
                 }
@@ -112336,7 +112877,164 @@ mod tests {
             vec![10]
         );
 
-        // 5. Apply-level-1 parity: CAST(... AS DateTime) against ISO text matches baseline.
+        // 5. CTE / derived-table projections, other already-ns datetime functions, HAVING
+        //    aggregates, and scalar subqueries must also never double-scale pre-1970-04-26 instants.
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT k FROM c WHERE d < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_dt) \
+                 SELECT k FROM c WHERE d < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c1 AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str), \
+                      c2 AS (SELECT k, d FROM c1) \
+                 SELECT k FROM c2 WHERE d = '1970-04-25 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT m.k FROM t_mix m JOIN c ON m.k = c.k WHERE c.d < m.ts_col ORDER BY m.k"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT k FROM t_mix WHERE ts_col IN (SELECT d FROM c) ORDER BY k"
+            ),
+            vec![3, 5]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT 1 AS grp, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT r.id FROM c l ASOF JOIN ar_cast r \
+                 ON l.grp = r.grp AND l.d >= r.ts_col"
+            ),
+            vec![10]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM (SELECT k, CAST(a AS DateTime) AS d FROM t_str LIMIT 10) sub \
+                 WHERE d < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM (SELECT k, CAST(a AS DateTime) FROM t_str LIMIT 10) AS sub(k, dt) \
+                 WHERE dt < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        for fn_expr in [
+            "toStartOfDay(a)",
+            "toDate(a)",
+            "toStartOfHour(a)",
+            "toStartOfMinute(a)",
+            "toStartOfSecond(a)",
+            "toMonday(a)",
+            "toStartOfWeek(a)",
+            "toStartOfMonth(a)",
+            "toStartOfQuarter(a)",
+            "toStartOfYear(a)",
+            "date_trunc('day', a)",
+            "fromUnixTimestamp(9849600)",
+        ] {
+            assert_eq!(
+                keys(&format!(
+                    "SELECT k FROM t_str WHERE {fn_expr} < '1970-04-26 00:00:00'"
+                )),
+                vec![1],
+                "{fn_expr} < iso"
+            );
+            assert_eq!(
+                keys(&format!(
+                    "SELECT k FROM t_str WHERE {fn_expr} > '1970-04-26 00:00:00'"
+                )),
+                Vec::<i64>::new(),
+                "{fn_expr} > iso"
+            );
+        }
+        assert_eq!(
+            keys("SELECT k FROM t_mix WHERE toStartOfDay(a) < ts_col ORDER BY k"),
+            vec![1, 2, 4]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str GROUP BY k \
+                 HAVING max(CAST(a AS DateTime)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str GROUP BY k \
+                 HAVING min(CAST(a AS DateTime)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k, max(CAST(a AS DateTime)) AS mx FROM t_str GROUP BY k \
+                 HAVING mx < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE (SELECT CAST('1970-04-25 00:00:00' AS DateTime)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE a < (SELECT CAST('1970-04-26 00:00:00' AS DateTime))"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE a > (SELECT CAST('1970-04-26 00:00:00' AS DateTime))"
+            ),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_mix \
+                 WHERE ts_col > (SELECT CAST('1970-04-25 00:00:00' AS DateTime)) ORDER BY k"
+            ),
+            vec![1, 2, 4]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE '1970-04-26 00:00:00' > (SELECT max(CAST(a AS DateTime)) FROM t_str)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT k FROM t_str WHERE '1970-04-26 00:00:00' > (SELECT max(d) FROM c)"
+            ),
+            vec![1]
+        );
+
+        // 6. Apply-level-1 parity: CAST(... AS DateTime) and related Unix-ns expressions match baseline.
         {
             let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
             assert_eq!(
@@ -112356,6 +113054,31 @@ mod tests {
             );
             assert_eq!(
                 keys("SELECT k FROM t_str WHERE CAST(a AS DateTime) IN ('1970-04-25 00:00:00')"),
+                vec![1]
+            );
+            assert_eq!(
+                keys(
+                    "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                     SELECT k FROM c WHERE d < '1970-04-26 00:00:00'"
+                ),
+                vec![1]
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_str WHERE toStartOfDay(a) < '1970-04-26 00:00:00'"),
+                vec![1]
+            );
+            assert_eq!(
+                keys(
+                    "SELECT k FROM t_str GROUP BY k \
+                     HAVING max(CAST(a AS DateTime)) < '1970-04-26 00:00:00'"
+                ),
+                vec![1]
+            );
+            assert_eq!(
+                keys(
+                    "SELECT k FROM t_str \
+                     WHERE a < (SELECT CAST('1970-04-26 00:00:00' AS DateTime))"
+                ),
                 vec![1]
             );
         }
