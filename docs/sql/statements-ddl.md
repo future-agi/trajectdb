@@ -235,7 +235,7 @@ ALTER TABLE [ <db>. ]<table_name> [ ON CLUSTER <cluster> ]
 | `DROP COLUMN [IF EXISTS] <col>` | Custom tables, `spans`, `scores` | Immediately hides column on read; physical `.ctseg` bytes reclaimed on `OPTIMIZE TABLE` / compaction. |
 | `MODIFY COLUMN [IF EXISTS] <col> <type> [DEFAULT <expr>] [CODEC(...)] [COMMENT '...']` | Custom tables, `spans`, `scores` | Updates type/default/codec/comment; coerces historical values to the new type on read. |
 | `RENAME COLUMN [IF EXISTS] <old> TO <new>` | Custom tables, `spans`, `scores` | Preserves internal `col_id` (custom tables) or `attr_key` (`spans`/`scores`) so historical rows map seamlessly with zero rewrite. |
-| `CLEAR COLUMN [IF EXISTS] <col>` | Custom tables, `spans`, `scores` | Advances a monotonic cutoff watermark (`col_cleared_before_seq` / `cleared_before_ns`) so prior rows return default/`NULL` while future writes retain values. |
+| `CLEAR COLUMN [IF EXISTS] <col>` | Custom tables, `spans`, `scores` | Advances a monotonic write-order cutoff (`col_cleared_before_seq` on custom tables, `cleared_at_epoch` on `spans`) or `cleared_before_ns` (`scores`) so prior rows return default/`NULL` while future writes retain values regardless of span timestamps. |
 | `ADD INDEX [IF NOT EXISTS] <name> <expr> TYPE <type> [GRANULARITY <n>]` | Custom tables | Registers skip-index definition in the table schema catalog. |
 | `DROP INDEX [IF EXISTS] <name>` | Custom tables | Removes skip-index definition from the schema catalog. |
 | `MATERIALIZE INDEX [IF EXISTS] <name>` | Custom tables | Eligible text indexes build local sidecars. A partition argument is ignored. |
@@ -651,9 +651,9 @@ DIFF TRAJECTORY 'trace-pass-01' AND 'trace-fail-09';
 DIFF TRAJECTORY FAILURE_CLUSTER WHERE project_id = 'coding-prod' LIMIT 50;
 SELECT MERKLE_LCA('trace-a', 'trace-b'), DIVERGENCE_POINT('trace-a', 'trace-b'), MERKLE_PREFIX_SHARE('trace-a', 'trace-b');
 
--- KV-Cache reuse economics & agent loop pathology detection
+-- KV-Cache reuse economics & agent loop pathology detection (evaluates SQL span WHERE predicates including TRAJECTORY; subqueries, MATCHES and SIMILAR TO return an error)
 ANALYZE KV_CACHE WHERE project_id = 'chat-prod';
-DETECT AGENT_LOOPS WHERE project_id = 'coding-prod';
+DETECT AGENT_LOOPS WHERE project_id = 'coding-prod' AND trace_id = '0123456789abcdef0123456789abcdef';
 ```
 
 ---

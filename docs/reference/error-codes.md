@@ -29,6 +29,7 @@ Most [REST failures](https://github.com/future-agi/trajectdb/blob/main/src/serve
 | 73 | Unknown HTTP output format | Choose a [supported encoding](../interfaces/http-rest-api.md#select-output-formats). |
 | 102, 271 | Unexpected packet, bad framing or corrupt data | Check the driver and input. Inspect repeated corruption before resuming. |
 | 159, 241 | Timeout, memory or size limit | Reduce work or split the data. |
+| 164 | Read-only mode (`readonly=1` or `readonly=2`) refused a write, DDL, or disallowed `SET` | Send only read queries or remove the `readonly` restriction on an authorized write connection. |
 | 202 | Too many simultaneous queries | Reduce concurrency and retry with backoff. |
 | 243 | Not enough disk space on the server (ClickHouse HTTP status 507) | Free space on the named volume, then retry. The same write fails again until then. |
 | 394 | Cancelled query | Confirm the caller still needs the result before resubmitting. |

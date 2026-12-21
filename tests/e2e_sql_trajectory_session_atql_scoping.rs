@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use trajectdb::cluster::apply_level::{
+    encode_apply_level_state, APPLY_LEVEL_STATE_FILE,
+};
 use trajectdb::cluster::multi_raft::{
     MultiRaftCmd, ReplicatedPrincipal, ShardRaftConfig, ShardRaftGroup,
 };
@@ -466,7 +469,36 @@ fn test_session_id_filter_consistent_across_flush_and_optimize() {
     db.query("OPTIMIZE TABLE spans FINAL").unwrap();
     assert_all("after_optimize");
 
-    // Verify RLS policy on `session_id` also returns rows after flush.
+    // Also verify a >=3-byte session_id differing from conversation_id across two segments
+    // (one matching segment, one non-matching segment).
+    let tw = TraceId::new_random();
+    let mut w0 = mk_span(tw, 0, 8_000, SpanKind::Agent);
+    w0.session_id = "sess_long_2".into();
+    w0.conversation_id = "conv_long_2".into();
+    w0.attributes
+        .insert("project_id".into(), JsonValue::String("proj-sess".into()));
+    db.ingest_spans(vec![w0]).unwrap();
+    db.flush().unwrap();
+
+    assert_eq!(
+        query_count(
+            &db,
+            "SELECT count() FROM spans WHERE session_id = 'sess_long_2'"
+        ),
+        1,
+        "3+ byte session_id differing from conversation_id across multiple segments"
+    );
+    assert_eq!(
+        query_count(
+            &db,
+            "SELECT count() FROM spans WHERE session_id = 'sess_missing_99'"
+        ),
+        0,
+        "non-matching 3+ byte session_id must prune cleanly"
+    );
+
+    // Verify RLS policy on `session_id` returns rows after flush on both SELECT and
+    // scan_spans_bounded callers (`ANALYZE KV_CACHE`).
     db.query("CREATE ROLE sess_reader").unwrap();
     db.query("GRANT SELECT ON spans TO sess_reader").unwrap();
     db.query("CREATE POLICY p_sess ON spans FOR sess_reader USING (session_id = 's2')")
@@ -475,6 +507,18 @@ fn test_session_id_filter_consistent_across_flush_and_optimize() {
         .query_as_role("SELECT count() FROM spans", Some("sess_reader"))
         .unwrap();
     assert_eq!(rls_res.rows[0][0].as_i64(), Some(2));
+    let kv_rls = db
+        .query_as_role("ANALYZE KV_CACHE", Some("sess_reader"))
+        .unwrap();
+    assert_eq!(
+        kv_rls
+            .extra_json
+            .as_ref()
+            .and_then(|j| j.get("spans_analyzed"))
+            .and_then(JsonValue::as_i64),
+        Some(2),
+        "scan_spans_bounded under session_id RLS must see flushed spans with differing conversation_id"
+    );
 }
 
 #[test]
@@ -1158,8 +1202,20 @@ fn test_spans_clear_column_masks_by_write_order_across_flush_restart_protocols_a
     assert_eq!(st, 200, "flush failed: {st} {resp}");
     check_http_rows("http_after_flush");
 
-    // 3. Multi-Raft leader + follower replication of CLEAR COLUMN and pre/post-clear spans.
+    // 3. Multi-Raft leader + follower replication of CLEAR COLUMN and pre/post-clear spans
+    // at apply level 2 (write-order clear epoch).
     let raft_dir = TempDirGuard::new("clear_col_raft");
+    let leader_raft_dir = raft_dir.0.join("raft_leader");
+    let follower_raft_dir = raft_dir.0.join("raft_follower");
+    for rdir in [&leader_raft_dir, &follower_raft_dir] {
+        let shard_dir = rdir.join("multi_raft").join("shard_0");
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        std::fs::write(
+            shard_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(2),
+        )
+        .unwrap();
+    }
     let leader_db = Arc::new(TrajectDb::open(DbConfig::new(raft_dir.0.join("db_leader"))).unwrap());
     let follower_db =
         Arc::new(TrajectDb::open(DbConfig::new(raft_dir.0.join("db_follower"))).unwrap());
@@ -1168,7 +1224,7 @@ fn test_spans_clear_column_masks_by_write_order_across_flush_restart_protocols_a
         1,
         "127.0.0.1:0",
         HashMap::new(),
-        raft_dir.0.join("raft_leader"),
+        &leader_raft_dir,
         leader_db.clone(),
     ))
     .unwrap();
@@ -1178,10 +1234,18 @@ fn test_spans_clear_column_masks_by_write_order_across_flush_restart_protocols_a
         2,
         "127.0.0.1:0",
         HashMap::from([(1u64, "127.0.0.1:1".into())]),
-        raft_dir.0.join("raft_follower"),
+        &follower_raft_dir,
         follower_db.clone(),
     ))
     .unwrap();
+
+    let stamp_apply_level = |bytes: Vec<u8>, level: u32| -> Vec<u8> {
+        let mut v = json::parse(&String::from_utf8(bytes).unwrap()).unwrap();
+        if let JsonValue::Object(ref mut m) = v {
+            m.insert("apply_level".into(), JsonValue::Int(i64::from(level)));
+        }
+        v.to_canonical_string().into_bytes()
+    };
 
     let admin_p = ReplicatedPrincipal {
         actor: "admin".into(),
@@ -1232,7 +1296,7 @@ fn test_spans_clear_column_masks_by_write_order_across_flush_restart_protocols_a
     let mut log_entries = Vec::with_capacity(cmds.len());
     let mut commit_term = 1u64;
     for (seq, cmd) in cmds.into_iter().enumerate() {
-        let cmd_bytes = cmd.to_bytes();
+        let cmd_bytes = stamp_apply_level(cmd.to_bytes(), 2);
         let (idx, term, n) = leader
             .propose_cmd_local(cmd, None)
             .unwrap()
@@ -1442,4 +1506,292 @@ fn test_analyze_kv_cache_and_detect_agent_loops_enforce_where_predicates() {
         db.query("ANALYZE KV_CACHE WHERE EXISTS (SELECT 1 FROM spans)")
             .is_err()
     );
+}
+
+#[test]
+fn test_trajectory_with_numeric_and_custom_attr_rls_policies() {
+    let dir = TempDirGuard::new("traj_rls_numeric_custom");
+    let db = TrajectDb::open_path(&dir.0).unwrap();
+
+    let t_num = TraceId::new_random();
+    let t_other = TraceId::new_random();
+    let t_custom = TraceId::new_random();
+    let t0: u64 = 1_750_000_500_000_000_000;
+
+    // Split root AGENT and child LLM across separate flushed segments!
+    let mut n0 = mk_span(t_num, 0, t0, SpanKind::Agent);
+    n0.attributes
+        .insert("project_id".into(), JsonValue::String("42".into()));
+    let mut o0 = mk_span(t_other, 0, t0 + 100, SpanKind::Agent);
+    o0.attributes
+        .insert("project_id".into(), JsonValue::String("99".into()));
+    let mut c0 = mk_span(t_custom, 0, t0 + 200, SpanKind::Agent);
+    c0.attributes
+        .insert("tenant_id".into(), JsonValue::String("acme".into()));
+    db.ingest_spans(vec![n0, o0, c0]).unwrap();
+    db.flush().unwrap();
+
+    let mut n1 = mk_span(t_num, 1, t0 + 5_000, SpanKind::Llm);
+    n1.model = "m-rls".into();
+    n1.attributes
+        .insert("project_id".into(), JsonValue::String("42".into()));
+    let mut o1 = mk_span(t_other, 1, t0 + 5_100, SpanKind::Llm);
+    o1.model = "m-rls".into();
+    o1.attributes
+        .insert("project_id".into(), JsonValue::String("99".into()));
+    let mut c1 = mk_span(t_custom, 1, t0 + 5_200, SpanKind::Llm);
+    c1.model = "m-rls".into();
+    c1.attributes
+        .insert("tenant_id".into(), JsonValue::String("acme".into()));
+    db.ingest_spans(vec![n1, o1, c1]).unwrap();
+    db.flush().unwrap();
+
+    db.query("CREATE ROLE num_proj_reader").unwrap();
+    db.query("GRANT SELECT ON spans TO num_proj_reader").unwrap();
+    db.query("GRANT SELECT ON traces TO num_proj_reader")
+        .unwrap();
+    db.query("CREATE POLICY p_num ON spans FOR num_proj_reader USING (project_id = '42')")
+        .unwrap();
+
+    db.query("CREATE ROLE custom_tenant_reader").unwrap();
+    db.query("GRANT SELECT ON spans TO custom_tenant_reader")
+        .unwrap();
+    db.query("GRANT SELECT ON traces TO custom_tenant_reader")
+        .unwrap();
+    db.query("CREATE POLICY p_cust ON spans FOR custom_tenant_reader USING (tenant_id = 'acme')")
+        .unwrap();
+
+    for (role, expected_tid) in [
+        ("num_proj_reader", t_num.to_hex()),
+        ("custom_tenant_reader", t_custom.to_hex()),
+    ] {
+        let r_spans = db
+            .query_as_role(
+                "SELECT DISTINCT trace_id FROM spans WHERE TRAJECTORY 'AGENT >> LLM' AND model = 'm-rls'",
+                Some(role),
+            )
+            .unwrap();
+        let got_spans: Vec<String> = r_spans
+            .rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(got_spans, vec![expected_tid.clone()], "spans role={role}");
+
+        let r_traces = db
+            .query_as_role(
+                "SELECT trace_id FROM traces WHERE TRAJECTORY 'AGENT >> LLM'",
+                Some(role),
+            )
+            .unwrap();
+        let got_traces: Vec<String> = r_traces
+            .rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(got_traces, vec![expected_tid], "traces role={role}");
+    }
+}
+
+#[test]
+fn test_analyze_and_detect_payload_where_respects_memory_budget() {
+    let dir = TempDirGuard::new("atql_hydrate_budget");
+    let big_payload = format!("needle-marker {}", "x".repeat(48 * 1024));
+    let t_hit = TraceId::new_random();
+    let t_miss = TraceId::new_random();
+    let t0: u64 = 1_750_000_600_000_000_000;
+
+    {
+        let db = TrajectDb::open_path(&dir.0).unwrap();
+        let mut s_hit = mk_span(t_hit, 0, t0, SpanKind::Llm);
+        s_hit.output_text = big_payload.clone();
+        s_hit.input_messages = vec![ChatMessage::new("user", "hello world")];
+        let mut s_miss = mk_span(t_miss, 0, t0 + 1_000, SpanKind::Llm);
+        s_miss.output_text = "y".repeat(48 * 1024);
+        s_miss.input_messages = vec![ChatMessage::new("user", "other prompt")];
+        db.ingest_spans(vec![s_hit, s_miss]).unwrap();
+        db.flush().unwrap();
+
+        // Normal memory budget: payload-hydrating WHERE selects only the matching trace.
+        let res = db
+            .query("ANALYZE KV_CACHE WHERE output_text ILIKE '%needle-marker%'")
+            .unwrap();
+        assert_eq!(
+            res.extra_json
+                .as_ref()
+                .and_then(|j| j.get("traces_analyzed"))
+                .and_then(JsonValue::as_i64),
+            Some(1)
+        );
+    }
+
+    // Tight memory budget (< hydrated payload size): must fail with memory limit error rather
+    // than hydrating unbounded payloads outside `qctx`.
+    let mut tight_cfg = DbConfig::new(&dir.0);
+    tight_cfg.max_query_memory_bytes = 8 * 1024;
+    let tight_db = TrajectDb::open(tight_cfg).unwrap();
+    let err = tight_db
+        .query("ANALYZE KV_CACHE WHERE output_text ILIKE '%needle-marker%'")
+        .unwrap_err();
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("memory") || msg.contains("budget") || msg.contains("limit"),
+        "expected memory budget error, got: {err}"
+    );
+}
+
+#[test]
+fn test_replicated_apply_level_1_vs_level_2_gates() {
+    let dir = TempDirGuard::new("apply_level_1_vs_2");
+
+    // 1. Level-1 replicated CLEAR COLUMN and span apply keep level-1 semantics:
+    //    cleared_at_epoch remains 0, cleared_before_ns is set, and spans carry no write epoch.
+    let db_l1 = Arc::new(TrajectDb::open(DbConfig::new(dir.0.join("db_l1"))).unwrap());
+    let mut l1_cfg = ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        dir.0.join("raft_l1"),
+        db_l1.clone(),
+    );
+    l1_cfg.apply_level_max_override = Some(1);
+    let g_l1 = ShardRaftGroup::open(l1_cfg).unwrap();
+    assert!(g_l1.trigger_election().unwrap().is_none());
+
+    let propose_l1 = |cmd: MultiRaftCmd| {
+        let (idx, term, n) = g_l1
+            .propose_cmd_local(cmd, None)
+            .unwrap()
+            .expect("leader must accept proposal");
+        g_l1.wait_for_commit(idx, term, n, Duration::from_secs(10))
+            .unwrap();
+    };
+    propose_l1(MultiRaftCmd::execute_ddl(
+        0,
+        "ALTER TABLE spans ADD COLUMN cc Int64 DEFAULT 7".into(),
+        None,
+    ));
+    propose_l1(MultiRaftCmd::execute_ddl(
+        0,
+        "ALTER TABLE spans CLEAR COLUMN cc".into(),
+        None,
+    ));
+    let exts_l1 = db_l1.builtin_table_extensions("spans");
+    assert_eq!(exts_l1.len(), 1);
+    assert_eq!(
+        exts_l1[0].cleared_at_epoch, 0,
+        "level-1 replicated CLEAR COLUMN must keep cleared_at_epoch=0"
+    );
+    assert!(
+        exts_l1[0].cleared_before_ns.unwrap_or(0) > 0,
+        "level-1 replicated CLEAR COLUMN must still record cleared_before_ns"
+    );
+    let mut sp_l1 = mk_span(TraceId::new_random(), 0, now_unix_nanos(), SpanKind::Agent);
+    sp_l1.attributes.insert("cc".into(), JsonValue::Int(55));
+    let tid_l1 = sp_l1.trace_id;
+    propose_l1(MultiRaftCmd::from_spans(0, &[sp_l1]));
+    let stored_l1 = db_l1.get_trace_spans_hydrated(&tid_l1).unwrap();
+    assert_eq!(
+        stored_l1[0].write_epoch(),
+        0,
+        "level-1 replicated span apply must not stamp __trajectdb_write_epoch"
+    );
+
+    // 2. Level-1 vs Level-2 replicated DML with TRAJECTORY '{==0}' subquery:
+    //    level 1 keeps legacy {==1} clamp; level 2 evaluates exact {==0}.
+    let seed_traces = |db: &TrajectDb| -> (TraceId, TraceId) {
+        let tz = TraceId::new_random(); // AGENT, LLM (0 TOOL spans)
+        let to = TraceId::new_random(); // AGENT, TOOL(bash) (1 TOOL span)
+        let t0: u64 = 1_750_000_700_000_000_000;
+        let mut tool = mk_span(to, 1, t0 + 1_000, SpanKind::Tool);
+        tool.tool_name = "bash".into();
+        db.ingest_spans(vec![
+            mk_span(tz, 0, t0, SpanKind::Agent),
+            mk_span(tz, 1, t0 + 1_000, SpanKind::Llm),
+            mk_span(to, 0, t0, SpanKind::Agent),
+            tool,
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        (tz, to)
+    };
+
+    let (tz1, to1) = seed_traces(&db_l1);
+    propose_l1(MultiRaftCmd::execute_ddl(
+        0,
+        "DELETE FROM spans WHERE trace_id IN (SELECT DISTINCT trace_id FROM spans WHERE TRAJECTORY 'TOOL{==0}')".into(),
+        None,
+    ));
+    // At level 1, TOOL{==0} clamped to TOOL{==1}, so `to1` was deleted and `tz1` remained.
+    assert_eq!(
+        query_count(
+            &db_l1,
+            &format!("SELECT count() FROM spans WHERE trace_id = '{}'", tz1.to_hex())
+        ),
+        2,
+        "level-1 replicated DML keeps legacy clamp on TOOL{{==0}}"
+    );
+    assert_eq!(
+        query_count(
+            &db_l1,
+            &format!("SELECT count() FROM spans WHERE trace_id = '{}'", to1.to_hex())
+        ),
+        0,
+        "level-1 replicated DML deletes 1-tool trace under legacy clamp"
+    );
+
+    let db_l2 = Arc::new(TrajectDb::open(DbConfig::new(dir.0.join("db_l2"))).unwrap());
+    let l2_raft_dir = dir.0.join("raft_l2");
+    let l2_shard_dir = l2_raft_dir.join("multi_raft").join("shard_0");
+    std::fs::create_dir_all(&l2_shard_dir).unwrap();
+    std::fs::write(
+        l2_shard_dir.join(APPLY_LEVEL_STATE_FILE),
+        encode_apply_level_state(2),
+    )
+    .unwrap();
+    let g_l2 = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        &l2_raft_dir,
+        db_l2.clone(),
+    ))
+    .unwrap();
+    assert!(g_l2.trigger_election().unwrap().is_none());
+    let (tz2, to2) = seed_traces(&db_l2);
+    let (idx, term, n) = g_l2
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(
+                0,
+                "DELETE FROM spans WHERE trace_id IN (SELECT DISTINCT trace_id FROM spans WHERE TRAJECTORY 'TOOL{==0}')".into(),
+                None,
+            ),
+            None,
+        )
+        .unwrap()
+        .expect("level-2 leader must accept proposal");
+    g_l2.wait_for_commit(idx, term, n, Duration::from_secs(10))
+        .unwrap();
+    // At level 2, TOOL{==0} matches exact 0-tool trace `tz2`, deleting `tz2` and keeping `to2`.
+    assert_eq!(
+        query_count(
+            &db_l2,
+            &format!("SELECT count() FROM spans WHERE trace_id = '{}'", tz2.to_hex())
+        ),
+        0,
+        "level-2 replicated DML deletes 0-tool trace under exact TOOL{{==0}}"
+    );
+    assert_eq!(
+        query_count(
+            &db_l2,
+            &format!("SELECT count() FROM spans WHERE trace_id = '{}'", to2.to_hex())
+        ),
+        2,
+        "level-2 replicated DML preserves 1-tool trace under exact TOOL{{==0}}"
+    );
+
+    drop(g_l1);
+    drop(g_l2);
 }

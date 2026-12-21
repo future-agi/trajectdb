@@ -795,7 +795,13 @@ impl TrajectoryPattern {
         if self.steps.is_empty() {
             return true;
         }
+        let legacy_repeat_clamp = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_TRAJECTORY_WHOLE_TRACE_AND_QUANTIFIERS,
+        );
         let n = items.len();
+        if legacy_repeat_clamp && n == 0 {
+            return false;
+        }
 
         scratch.next_ok.clear();
         scratch.next_ok.resize(n + 1, true);
@@ -805,8 +811,8 @@ impl TrajectoryPattern {
         for step_idx in (0..self.steps.len()).rev() {
             let step = &self.steps[step_idx];
             let (min_rep, exact) = match step.repeat {
-                RepeatSpec::AtLeast(k) => (k, false),
-                RepeatSpec::Exact(k) => (k, true),
+                RepeatSpec::AtLeast(k) => (if legacy_repeat_clamp { k.max(1) } else { k }, false),
+                RepeatSpec::Exact(k) => (if legacy_repeat_clamp { k.max(1) } else { k }, true),
             };
             let next_ok = &scratch.next_ok;
             let cur_ok = &mut scratch.cur_ok;
