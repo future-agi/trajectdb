@@ -387,36 +387,45 @@ fn test_tra85_two_region_wan_replication_residency_and_rpo_lag() {
     let (ss, bs) = http_req(&http_a, "POST", "/v1/traces", Some(otlp_strict)).unwrap();
     assert_eq!(ss, 200, "ingest strict failed: {}", String::from_utf8_lossy(&bs));
 
-    // Verify global-saas replicates to B while us-strict NEVER reaches B
+    // Verify global-saas replicates to B while us-strict is scanned & filtered without reaching B
     wait_until(Duration::from_secs(10), "global-saas span reaches region B", || {
         query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_global_1'") == Some(1)
     });
+
+    // Wait for node A to scan/filter the strict record, receive region B's ACK, and drain
+    // pending_batches to 0 before asserting residency counters and zero replication on B.
+    wait_until(
+        Duration::from_secs(5),
+        "node A filters strict tenant record and drains pending_batches to 0 for eu-west-1",
+        || {
+            let Ok((200, body)) = http_req(&http_a, "GET", "/api/v1/cluster/geo/status", None) else {
+                return false;
+            };
+            let Ok(st) = json::parse(&String::from_utf8_lossy(&body)) else {
+                return false;
+            };
+            st.get("peers")
+                .and_then(|v| v.as_array())
+                .and_then(|peers| {
+                    peers
+                        .iter()
+                        .find(|p| p.get("peer_region").and_then(|r| r.as_str()) == Some("eu-west-1"))
+                })
+                .is_some_and(|p| {
+                    p.get("pending_batches").and_then(|v| v.as_u64()) == Some(0)
+                        && p.get("lag_ms").and_then(|v| v.as_u64()) == Some(0)
+                        && p.get("records_filtered_residency")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                            >= 1
+                })
+        },
+    );
     assert_eq!(
         query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_strict_only'"),
         Some(0),
         "STRICT us-east-1 tenant span MUST NEVER replicate to eu-west-1"
     );
-
-    // Wait for node A to receive region B's ACK and drain pending_batches to 0, then verify
-    // /api/v1/cluster/geo/status and SHOW REPLICATION STATUS report peer eu-west-1 with lag 0.
-    wait_until(Duration::from_secs(5), "node A drains pending_batches to 0 for eu-west-1", || {
-        let Ok((200, body)) = http_req(&http_a, "GET", "/api/v1/cluster/geo/status", None) else {
-            return false;
-        };
-        let Ok(st) = json::parse(&String::from_utf8_lossy(&body)) else {
-            return false;
-        };
-        st.get("peers")
-            .and_then(|v| v.as_array())
-            .and_then(|peers| {
-                peers
-                    .iter()
-                    .find(|p| p.get("peer_region").and_then(|r| r.as_str()) == Some("eu-west-1"))
-            })
-            .and_then(|p| p.get("pending_batches"))
-            .and_then(|v| v.as_u64())
-            == Some(0)
-    });
     let (st_code, st_body) = http_req(&http_a, "GET", "/api/v1/cluster/geo/status", None).unwrap();
     assert_eq!(st_code, 200);
     let st_json = json::parse(&String::from_utf8_lossy(&st_body)).unwrap();
@@ -1733,5 +1742,251 @@ fn test_tra85_unshipped_spans_survive_sender_kill() {
     });
     drop(_node_a2);
     drop(_node_b2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Two serve processes peered over WAN: DELETE USER, trace purge (SQL PURGE TRACE and HTTP
+/// DELETE /api/v1/traces/<id>), and SQL DELETE FROM spans replicate through the durable outbound
+/// log to peer B within the lag bound, and queued spans for a user erased while B is stopped
+/// are scrubbed before B reconnects so B never shows that user's rows.
+#[test]
+fn test_wan_erasure_replicates_and_scrubs_offline_queue() {
+    let dir = make_temp_dir("wan_erasure_repl");
+    let bin = trajectdb_bin();
+    let hmac = "wan-erasure-shared-hmac-secret-key!";
+
+    let http_a = format!("127.0.0.1:{}", free_port());
+    let http_b = format!("127.0.0.1:{}", free_port());
+    let wan_a = format!("127.0.0.1:{}", free_port());
+    let wan_b = format!("127.0.0.1:{}", free_port());
+    let data_a = dir.join("region_a");
+    let data_b = dir.join("region_b");
+    fs::create_dir_all(&data_a).unwrap();
+    fs::create_dir_all(&data_b).unwrap();
+    let peers_a = format!("eu-west-1={wan_b}");
+    let peers_b = format!("us-east-1={wan_a}");
+
+    let _node_a = spawn_region_node(&bin, &data_a, "us-east-1", &http_a, &wan_a, &peers_a, hmac);
+    let mut node_b =
+        spawn_region_node(&bin, &data_b, "eu-west-1", &http_b, &wan_b, &peers_b, hmac);
+    wait_until(Duration::from_secs(12), "region A and B healthy", || {
+        http_req(&http_a, "GET", "/readyz", None).is_ok_and(|(c, _)| c == 200)
+            && http_req(&http_b, "GET", "/readyz", None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    let global_policy = br#"{"tenant_id":"global-saas","home_region":"us-east-1","replica_regions":["eu-west-1"],"mode":"active_active"}"#;
+    let strict_policy =
+        br#"{"tenant_id":"us-strict","home_region":"us-east-1","mode":"strict_pinned"}"#;
+    for addr in [&http_a, &http_b] {
+        let (c1, b1) =
+            http_req(addr, "POST", "/api/v1/cluster/geo/policies", Some(global_policy)).unwrap();
+        assert!(
+            c1 == 200 || c1 == 201,
+            "set global policy on {addr} ({c1}): {}",
+            String::from_utf8_lossy(&b1)
+        );
+        let (c2, b2) =
+            http_req(addr, "POST", "/api/v1/cluster/geo/policies", Some(strict_policy)).unwrap();
+        assert!(
+            c2 == 200 || c2 == 201,
+            "set strict policy on {addr} ({c2}): {}",
+            String::from_utf8_lossy(&b2)
+        );
+    }
+
+    let ingest_span = |addr: &str,
+                       tid_hex: &str,
+                       sid_hex: &str,
+                       name: &str,
+                       tenant: &str,
+                       user: &str,
+                       note: &str| {
+        let payload = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid_hex}","spanId":"{sid_hex}","name":"{name}","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"tenant_id","value":{{"stringValue":"{tenant}"}}}},{{"key":"user.id","value":{{"stringValue":"{user}"}}}},{{"key":"note","value":{{"stringValue":"{note}"}}}}]}}]}}]}}]}}"#
+        );
+        let (code, body) = http_req(addr, "POST", "/v1/traces", Some(payload.as_bytes())).unwrap();
+        assert_eq!(
+            code,
+            200,
+            "ingest {name} on {addr} failed ({code}): {}",
+            String::from_utf8_lossy(&body)
+        );
+    };
+
+    let run_sql = |addr: &str, sql: &str| {
+        let body = format!(r#"{{"query":"{sql}"}}"#);
+        let (code, resp) =
+            http_req(addr, "POST", "/api/v1/query", Some(body.as_bytes())).unwrap();
+        assert_eq!(
+            code,
+            200,
+            "SQL '{sql}' on {addr} failed ({code}): {}",
+            String::from_utf8_lossy(&resp)
+        );
+    };
+
+    // Seed spans on A across all erasure paths plus a survivor and a strict-pinned tenant span.
+    let tid_user_1 = "00000000000000000000000000900001";
+    let tid_user_2 = "00000000000000000000000000900002";
+    let tid_purge_sql = "00000000000000000000000000900003";
+    let tid_purge_http = "00000000000000000000000000900004";
+    let tid_del_user = "00000000000000000000000000900005";
+    let tid_del_trace = "00000000000000000000000000900006";
+    let tid_del_pred = "00000000000000000000000000900007";
+    let tid_keep = "00000000000000000000000000900008";
+    let tid_strict = "00000000000000000000000000900009";
+
+    ingest_span(&http_a, tid_user_1, "0000000000900001", "u_erase_1", "global-saas", "u_erase", "n1");
+    ingest_span(&http_a, tid_user_2, "0000000000900002", "u_erase_2", "global-saas", "u_erase", "n2");
+    ingest_span(&http_a, tid_purge_sql, "0000000000900003", "purge_sql_span", "global-saas", "u_trace_sql", "n3");
+    ingest_span(&http_a, tid_purge_http, "0000000000900004", "purge_http_span", "global-saas", "u_trace_http", "n4");
+    ingest_span(&http_a, tid_del_user, "0000000000900005", "del_user_span", "global-saas", "u_sql_user", "n5");
+    ingest_span(&http_a, tid_del_trace, "0000000000900006", "del_trace_span", "global-saas", "u_sql_trace", "n6");
+    ingest_span(&http_a, tid_del_pred, "0000000000900007", "del_pred_target", "global-saas", "u_sql_pred", "n7");
+    ingest_span(&http_a, tid_keep, "0000000000900008", "survivor_span", "global-saas", "u_keep", "n8");
+    ingest_span(&http_a, tid_strict, "0000000000900009", "strict_span", "us-strict", "u_erase", "n9");
+
+    wait_until(Duration::from_secs(10), "all active-active spans reach region B", || {
+        query_count(&http_b, "SELECT count() FROM spans") == Some(8)
+    });
+    assert_eq!(
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'strict_span'"),
+        Some(0),
+        "strict-pinned span must not replicate to region B"
+    );
+
+    // 1a. DELETE USER on A removes u_erase rows on B within the lag bound.
+    run_sql(&http_a, "DELETE USER 'u_erase'");
+    wait_until(Duration::from_secs(10), "DELETE USER reaches region B", || {
+        query_count(&http_b, "SELECT count() FROM spans WHERE user_id = 'u_erase'") == Some(0)
+    });
+    assert_eq!(
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'survivor_span'"),
+        Some(1)
+    );
+
+    // 1b. SQL PURGE TRACE and HTTP DELETE /api/v1/traces/<id> on A both remove trace rows on B.
+    run_sql(&http_a, &format!("PURGE TRACE '{tid_purge_sql}'"));
+    let (dc, db_resp) =
+        http_req(&http_a, "DELETE", &format!("/api/v1/traces/{tid_purge_http}"), None).unwrap();
+    assert_eq!(
+        dc,
+        200,
+        "DELETE /api/v1/traces failed ({dc}): {}",
+        String::from_utf8_lossy(&db_resp)
+    );
+    wait_until(Duration::from_secs(10), "trace purges reach region B", || {
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'purge_sql_span'") == Some(0)
+            && query_count(&http_b, "SELECT count() FROM spans WHERE name = 'purge_http_span'")
+                == Some(0)
+    });
+
+    // 1c. SQL DELETE FROM spans (user_id fast path, trace_id fast path, and general WHERE)
+    //     all remove matched rows on B.
+    run_sql(&http_a, "DELETE FROM spans WHERE user_id = 'u_sql_user'");
+    run_sql(&http_a, &format!("DELETE FROM spans WHERE trace_id = '{tid_del_trace}'"));
+    run_sql(&http_a, "DELETE FROM spans WHERE name = 'del_pred_target'");
+    wait_until(Duration::from_secs(10), "DELETE FROM spans reaches region B", || {
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'del_user_span'") == Some(0)
+            && query_count(&http_b, "SELECT count() FROM spans WHERE name = 'del_trace_span'")
+                == Some(0)
+            && query_count(&http_b, "SELECT count() FROM spans WHERE name = 'del_pred_target'")
+                == Some(0)
+    });
+    assert_eq!(
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'survivor_span'"),
+        Some(1)
+    );
+
+    // 2. Stop B, write spans for u_offline (plus a sentinel) on A, run DELETE USER 'u_offline'
+    //    on A, verify the outbound log on disk is scrubbed, restart B, and verify B never shows
+    //    u_offline's rows while still receiving the sentinel.
+    node_b.stop_now();
+
+    let offline_marker = "WAN_OFFLINE_ERASED_PAYLOAD_MARKER_8831";
+    let tid_off_1 = "00000000000000000000000000900010";
+    let tid_off_2 = "00000000000000000000000000900011";
+    let tid_off_keep = "00000000000000000000000000900012";
+    ingest_span(
+        &http_a,
+        tid_off_1,
+        "0000000000900010",
+        "offline_erased_1",
+        "global-saas",
+        "u_offline",
+        offline_marker,
+    );
+    ingest_span(
+        &http_a,
+        tid_off_2,
+        "0000000000900011",
+        "offline_erased_2",
+        "global-saas",
+        "u_offline",
+        offline_marker,
+    );
+    ingest_span(
+        &http_a,
+        tid_off_keep,
+        "0000000000900012",
+        "offline_sentinel",
+        "global-saas",
+        "u_offline_keep",
+        "sentinel",
+    );
+
+    wait_until(Duration::from_secs(5), "A queues pending batch while B is stopped", || {
+        geo_status_peer(&http_a, "eu-west-1")
+            .and_then(|p| p.get("pending_batches").and_then(|v| v.as_u64()))
+            .is_some_and(|n| n >= 1)
+    });
+
+    let outbound_dir = data_a.join("cluster").join("wan_outbound");
+    let outbound_contains = |needle: &[u8]| -> bool {
+        fs::read_dir(&outbound_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("twol"))
+            .any(|p| {
+                fs::read(&p)
+                    .unwrap_or_default()
+                    .windows(needle.len())
+                    .any(|w| w == needle)
+            })
+    };
+    assert!(
+        outbound_contains(offline_marker.as_bytes()),
+        "positive control: unshipped span payload must exist in outbound log before DELETE USER"
+    );
+
+    run_sql(&http_a, "DELETE USER 'u_offline'");
+    assert!(
+        !outbound_contains(offline_marker.as_bytes()),
+        "DELETE USER must scrub unshipped span payload from the durable outbound log on disk"
+    );
+
+    let _node_b2 =
+        spawn_region_node(&bin, &data_b, "eu-west-1", &http_b, &wan_b, &peers_b, hmac);
+    wait_until(Duration::from_secs(12), "restarted region B receives offline sentinel", || {
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'offline_sentinel'") == Some(1)
+    });
+    wait_until(Duration::from_secs(10), "A drains all pending batches to region B", || {
+        geo_status_peer(&http_a, "eu-west-1").is_some_and(|p| {
+            p.get("state").and_then(|v| v.as_str()) == Some("streaming")
+                && p.get("pending_batches").and_then(|v| v.as_u64()) == Some(0)
+        })
+    });
+    assert_eq!(
+        query_count(&http_b, "SELECT count() FROM spans WHERE user_id = 'u_offline'"),
+        Some(0),
+        "region B must never show rows for a user erased on A while B was stopped"
+    );
+    assert_eq!(
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'survivor_span'"),
+        Some(1)
+    );
+
+    drop(_node_b2);
+    drop(_node_a);
     let _ = fs::remove_dir_all(&dir);
 }

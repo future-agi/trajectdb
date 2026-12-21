@@ -29,6 +29,12 @@ use crate::error::{DbError, Result};
 pub const TDV_MAGIC: &[u8; 4] = b"TDV1";
 /// Current on-disk TDV format version.
 pub const TDV_VERSION: u32 = 1;
+/// Magic bytes identifying an incarnation-bound staged `.tdv.staged` wrapper.
+pub const STAGED_TDV_MAGIC: &[u8; 4] = b"TDVS";
+/// Current on-disk staged TDV wrapper version.
+pub const STAGED_TDV_VERSION: u32 = 1;
+/// Fixed header size of `TDVS`: magic (4) + version (4) + tseg_len (8) + tseg_fingerprint (32).
+const STAGED_TDV_HEADER_LEN: usize = 4 + 4 + 8 + 32;
 /// Maximum cardinality of an `ArrayContainer` before auto-converting to `BitmapContainer`.
 pub const ARRAY_MAX_CARDINALITY: usize = 4_096;
 /// Maximum number of runs in a `RunContainer` before auto-converting to `BitmapContainer`
@@ -1277,6 +1283,14 @@ pub fn tdv_path_for_segment(seg_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Compute the staged `.tdv` sidecar path (`<segment_path>.tdv.staged`) written before
+/// `MANIFEST` publication and promoted atomically once `MANIFEST` commits.
+pub fn staged_tdv_path_for_segment(seg_path: &Path) -> PathBuf {
+    let mut os = seg_path.as_os_str().to_os_string();
+    os.push(".tdv.staged");
+    PathBuf::from(os)
+}
+
 /// Durable `TDV1` Deletion Vector attached to an immutable `.tseg` columnar segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletionVector {
@@ -1425,22 +1439,95 @@ impl DeletionVector {
     pub fn load_optional(path: impl AsRef<Path>) -> Result<Option<Self>> {
         let path = path.as_ref();
         match fs::metadata(path) {
-            Ok(_) => Self::load(path).map(Some),
+            Ok(_) => match Self::load(path) {
+                Ok(dv) => Ok(Some(dv)),
+                Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Persist this `TDV1` deletion vector atomically via sibling temp file + `fsync` + `rename`
-    /// + parent directory sync. Never leaves a torn or partially-written `.tdv` file!
-    pub fn save_atomic(&self, path: impl AsRef<Path>) -> Result<()> {
+    /// Encode this deletion vector inside a `TDVS` staged wrapper bound to the exact
+    /// `(tseg_len, tseg_fingerprint)` incarnation of its target `.tseg` file.
+    pub fn encode_staged(&self, tseg_len: u64, tseg_fingerprint: [u8; 32]) -> Vec<u8> {
+        let inner = self.encode();
+        let mut out = Vec::with_capacity(STAGED_TDV_HEADER_LEN + inner.len() + 4);
+        out.extend_from_slice(STAGED_TDV_MAGIC);
+        out.extend_from_slice(&STAGED_TDV_VERSION.to_le_bytes());
+        out.extend_from_slice(&tseg_len.to_le_bytes());
+        out.extend_from_slice(&tseg_fingerprint);
+        out.extend_from_slice(&inner);
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Decode a `TDVS` staged wrapper, returning `(DeletionVector, tseg_len, tseg_fingerprint)`.
+    pub fn decode_staged(data: &[u8]) -> Result<(Self, u64, [u8; 32])> {
+        if data.len() < STAGED_TDV_HEADER_LEN + 4 {
+            return Err(DbError::Corruption(format!(
+                "TDVS staged file too small ({} bytes)",
+                data.len()
+            )));
+        }
+        if &data[0..4] != STAGED_TDV_MAGIC {
+            return Err(DbError::Corruption("invalid TDVS magic".into()));
+        }
+        let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        if version != STAGED_TDV_VERSION {
+            return Err(DbError::Corruption(format!(
+                "unsupported TDVS version {version}"
+            )));
+        }
+        let body = &data[..data.len() - 4];
+        let expected_crc = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+        let actual_crc = crc32c(body);
+        if actual_crc != expected_crc {
+            return Err(DbError::Corruption(format!(
+                "TDVS CRC32C mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            )));
+        }
+        let tseg_len = u64::from_le_bytes(data[8..16].try_into().unwrap());
+        let mut tseg_fingerprint = [0u8; 32];
+        tseg_fingerprint.copy_from_slice(&data[16..48]);
+        let dv = Self::decode(&body[STAGED_TDV_HEADER_LEN..])?;
+        Ok((dv, tseg_len, tseg_fingerprint))
+    }
+
+    /// Load a `.tdv.staged` wrapper if it exists, returning `Ok(None)` if absent (including
+    /// when it disappears concurrently during promotion into `.tdv`).
+    pub fn load_staged_optional(
+        path: impl AsRef<Path>,
+    ) -> Result<Option<(Self, u64, [u8; 32])>> {
         let path = path.as_ref();
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.len() > MAX_TDV_FILE_BYTES + (STAGED_TDV_HEADER_LEN as u64) + 4 {
+            return Err(DbError::Corruption(format!(
+                "TDVS file {:?} exceeds max allowed size ({})",
+                path,
+                meta.len()
+            )));
+        }
+        let data = match fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Self::decode_staged(&data).map(Some)
+    }
+
+    fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let encoded = self.encode();
         let seq = TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
         let pid = std::process::id();
         let mut tmp_os = path.as_os_str().to_os_string();
@@ -1449,7 +1536,7 @@ impl DeletionVector {
 
         let write_res = (|| -> Result<()> {
             let mut f = File::create(&tmp_path)?;
-            f.write_all(&encoded)?;
+            f.write_all(bytes)?;
             f.sync_data()?;
             Ok(())
         })();
@@ -1467,6 +1554,25 @@ impl DeletionVector {
             let _ = crate::storage::kernel_io::sync_dir(parent);
         }
         Ok(())
+    }
+
+    /// Persist this `TDV1` deletion vector atomically via sibling temp file + `fsync` + `rename`
+    /// + parent directory sync. Never leaves a torn or partially-written `.tdv` file!
+    pub fn save_atomic(&self, path: impl AsRef<Path>) -> Result<()> {
+        let encoded = self.encode();
+        Self::write_bytes_atomic(path.as_ref(), &encoded)
+    }
+
+    /// Persist this deletion vector atomically in a `TDVS` staged wrapper bound to the exact
+    /// `(tseg_len, tseg_fingerprint)` incarnation of its target `.tseg` file.
+    pub fn save_staged_atomic(
+        &self,
+        path: impl AsRef<Path>,
+        tseg_len: u64,
+        tseg_fingerprint: [u8; 32],
+    ) -> Result<()> {
+        let encoded = self.encode_staged(tseg_len, tseg_fingerprint);
+        Self::write_bytes_atomic(path.as_ref(), &encoded)
     }
 
     /// Atomically merge `new_deleted_rows` into `<path>` (creating it if absent), bump `revision`,

@@ -6,12 +6,14 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHART_DIR = REPO_ROOT / "deploy" / "helm" / "trajectdb"
 VALUES_FILE = CHART_DIR / "values.yaml"
+V1_12_0_VALUES_FILE = REPO_ROOT / "deploy" / "helm" / "fixtures" / "v1.12.0-values.yaml"
 K8S_DOC = REPO_ROOT / "docs" / "operations" / "kubernetes.md"
 
 
@@ -71,6 +73,91 @@ class TestHelmValuesStatic(unittest.TestCase):
         self.assertIn(live_read, sandbox)
         self.assertIn(f"--set {pin_flag}=", sandbox)
 
+    def test_mesh_tls_upgrade_compat_helper_and_docs(self):
+        helpers_text = (CHART_DIR / "templates" / "_helpers.tpl").read_text(encoding="utf-8")
+        shards_text = (CHART_DIR / "templates" / "shards.yaml").read_text(encoding="utf-8")
+        upgrades_text = (REPO_ROOT / "docs" / "operations" / "upgrades.md").read_text(encoding="utf-8")
+
+        self.assertIn('define "trajectdb.meshTlsPerPod"', helpers_text)
+        self.assertIn(".Release.IsUpgrade", helpers_text)
+        self.assertIn('lookup "v1" "Secret"', helpers_text)
+        self.assertIn('include "trajectdb.meshTlsPerPod"', shards_text)
+        self.assertIn("### Helm mesh TLS secrets {#mesh-tls}", upgrades_text)
+        self.assertIn("--set meshTls.perPodCerts=false", upgrades_text)
+        self.assertNotIn("helm diff", upgrades_text)
+
+    def test_v1_12_0_reuse_values_fixture_and_nil_map_guards(self):
+        """Every nested map added to values.yaml after v1.12.0 must be nil-safe in templates so
+        `helm upgrade --reuse-values` from v1.12.0 renders without nil-pointer errors."""
+        self.assertTrue(V1_12_0_VALUES_FILE.is_file(), "missing v1.12.0 values fixture")
+        fixture_text = V1_12_0_VALUES_FILE.read_text(encoding="utf-8")
+
+        # When the v1.12.0 tag is present locally, confirm the fixture matches it byte-for-byte.
+        tag_check = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "v1.12.0"],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO_ROOT),
+        )
+        if tag_check.returncode == 0:
+            v112_from_git = subprocess.check_output(
+                ["git", "show", "v1.12.0:deploy/helm/trajectdb/values.yaml"],
+                text=True,
+                cwd=str(REPO_ROOT),
+            )
+            self.assertEqual(fixture_text, v112_from_git)
+
+        # Parse all dotted key paths defined by v1.12.0 values.yaml.
+        v112_keys = set()
+        stack = []
+        for raw in fixture_text.splitlines():
+            line = raw.split("#", 1)[0].rstrip()
+            if not line.strip():
+                continue
+            m = re.match(r"^( *)([A-Za-z0-9_]+):", line)
+            if not m:
+                continue
+            indent, key = len(m.group(1)), m.group(2)
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            stack.append((indent, key))
+            v112_keys.add(tuple(k for _, k in stack))
+
+        for absent_path in (
+            ("meshTls", "perPodCerts"),
+            ("meshTls", "csi"),
+            ("shards", "startupProbe"),
+            ("coordinator", "stateDir"),
+            ("readers", "startupProbe"),
+            ("pgMirror",),
+        ):
+            self.assertNotIn(
+                absent_path,
+                v112_keys,
+                f"v1.12.0 values.yaml did not define {'.'.join(absent_path)}",
+            )
+
+        # No template outside a guarded pgMirror block may dereference a key whose parent map
+        # does not exist in v1.12.0 values.yaml.
+        unguarded = []
+        for tmpl in sorted((CHART_DIR / "templates").iterdir()):
+            text = tmpl.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for m in re.finditer(r"\$?\.Values((?:\.[A-Za-z0-9_]+)+)", line):
+                    parts = tuple(m.group(1).lstrip(".").split("."))
+                    if parts in v112_keys:
+                        continue
+                    parent_exists = len(parts) == 1 or parts[:-1] in v112_keys
+                    if not parent_exists and parts[0] != "pgMirror":
+                        unguarded.append(f"{tmpl.name}:{lineno}: .Values.{'.'.join(parts)}")
+        self.assertEqual(unguarded, [], f"unguarded post-v1.12.0 map dereferences: {unguarded}")
+
+        # Verify pgMirror blocks themselves guard nil .Values.pgMirror at entry.
+        for name in ("pg-mirror-deployment.yaml", "networkpolicy.yaml"):
+            text = (CHART_DIR / "templates" / name).read_text(encoding="utf-8")
+            self.assertNotIn("if .Values.pgMirror.enabled", text, f"{name} must guard nil .Values.pgMirror")
+            self.assertIn('dig "enabled" false (.Values.pgMirror | default dict)', text)
+
 
 @unittest.skipUnless(shutil.which("helm"), "helm CLI not installed")
 class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
@@ -79,6 +166,19 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
     def _helm_template(self, *extra_args: str) -> subprocess.CompletedProcess:
         cmd = ["helm", "template", "trajectdb", str(CHART_DIR), *extra_args]
         return subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO_ROOT))
+
+    def _helm_template_with_base_values(
+        self, base_values: Path, *extra_args: str
+    ) -> subprocess.CompletedProcess:
+        """Render the chart using `base_values` as its values.yaml, matching Helm's
+        `helm upgrade --reuse-values` behavior (where `chart.Values` is replaced by the
+        prior release's coalesced values instead of the new chart's defaults)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chart_copy = Path(tmpdir) / "trajectdb"
+            shutil.copytree(CHART_DIR, chart_copy)
+            shutil.copyfile(base_values, chart_copy / "values.yaml")
+            cmd = ["helm", "template", "trajectdb", str(chart_copy), *extra_args]
+            return subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO_ROOT))
 
     def _shard_statefulset(self, rendered: str) -> str:
         docs = [
@@ -121,6 +221,83 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
         self.assertIn("secretName: trajectdb-readers-mesh-tls", out)
         self.assertIn("secretName: trajectdb-backup-mesh-tls", out)
         self.assertNotIn("csi.cert-manager.io", out)
+
+    def test_upgrade_with_unset_per_pod_certs_keeps_v1_12_shared_leaf(self):
+        """Render against the actual v1.12.0 values.yaml as base chart values (as Helm's
+        `--reuse-values` does): all post-v1.12.0 maps are absent, and the upgrade renders cleanly
+        while keeping the v1.12.0 shared leaf when multiRaft.enabled=false."""
+        # 1. Default v1.12.0 release upgraded with --reuse-values (no overrides at all).
+        res = self._helm_template_with_base_values(V1_12_0_VALUES_FILE, "--is-upgrade")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        shard = self._shard_statefulset(res.stdout)
+        self.assertRegex(shard, r"- --tls-cert\n\s+- /etc/trajectdb/mesh-tls/tls\.crt\n")
+        self.assertRegex(shard, r"- --tls-key\n\s+- /etc/trajectdb/mesh-tls/tls\.key\n")
+        self.assertIn("--client-cert /etc/trajectdb/mesh-tls/tls.crt", shard)
+        self.assertIn("--client-key /etc/trajectdb/mesh-tls/tls.key", shard)
+        self.assertNotIn("$(POD_NAME).crt", shard)
+        self.assertNotIn("${POD_NAME}.crt", shard)
+        self.assertRegex(shard, r"startupProbe:\n(?:\s+.*\n)*?\s+periodSeconds: 5\n\s+failureThreshold: 60\n")
+        self.assertIn("secretName: trajectdb-mesh-tls", shard)
+        self.assertIn("secretName: trajectdb-mesh-tls", self._coordinator_deployment(res.stdout))
+        self.assertNotIn("name: trajectdb-pg-mirror", res.stdout)
+
+        # 2. v1.12.0 release with optional v1.12.0 features enabled (raft off, readers + HPA,
+        # backupVerify, PrometheusRule) also renders cleanly with --reuse-values.
+        full_v112 = self._helm_template_with_base_values(
+            V1_12_0_VALUES_FILE,
+            "--is-upgrade",
+            "--set", "raft.enabled=false",
+            "--set", "readers.enabled=true",
+            "--set", "readers.hpa.enabled=true",
+            "--set", "backupVerify.enabled=true",
+            "--set", "backupVerify.sharedBackupClaimName=backup-pvc",
+            "--set", "monitoring.prometheusRule.enabled=true",
+        )
+        self.assertEqual(full_v112.returncode, 0, full_v112.stderr)
+        for kind, name in (
+            ("StatefulSet", "trajectdb-shard"),
+            ("Deployment", "trajectdb-coordinator"),
+            ("StatefulSet", "trajectdb-readers"),
+            ("CronJob", "trajectdb-backup-verify"),
+        ):
+            doc = self._rendered_doc(full_v112.stdout, kind, name)
+            self.assertIn("secretName: trajectdb-mesh-tls", doc)
+        readers = self._rendered_doc(full_v112.stdout, "StatefulSet", "trajectdb-readers")
+        self.assertRegex(readers, r"startupProbe:\n(?:\s+.*\n)*?\s+periodSeconds: 5\n\s+failureThreshold: 60\n")
+        self.assertRegex(readers, r"- --data\n\s+- /data\n")
+        coord = self._coordinator_deployment(full_v112.stdout)
+        self.assertRegex(coord, r'- name: TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR\n\s+value: "true"')
+        self.assertNotRegex(coord, r"(?m)^  strategy:")
+
+        # 3. Fresh install without perPodCerts still defaults to per-pod certs.
+        fresh = self._helm_template_with_base_values(V1_12_0_VALUES_FILE)
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertIn("/etc/trajectdb/mesh-tls/$(POD_NAME).crt", self._shard_statefulset(fresh.stdout))
+
+        # 4. Multi-Raft upgrade with v1.12.0 values still fails closed with migration guidance.
+        mr = self._helm_template_with_base_values(
+            V1_12_0_VALUES_FILE,
+            "--is-upgrade",
+            "--set", "multiRaft.enabled=true",
+        )
+        self.assertNotEqual(mr.returncode, 0)
+        self.assertIn("perPodCerts=true", mr.stderr)
+        self.assertIn("docs/operations/upgrades.md#mesh-tls", mr.stderr)
+
+        # 5. Multi-Raft upgrade with v1.12.0 values succeeds once explicit per-pod certs and
+        # dedicated role Secrets are provided.
+        mr_ok = self._helm_template_with_base_values(
+            V1_12_0_VALUES_FILE,
+            "--is-upgrade",
+            "--set", "multiRaft.enabled=true",
+            "--set", "meshTls.perPodCerts=true",
+            "--set", "meshTls.coordinatorSecret=coord-mesh",
+            "--set", "meshTls.readersSecret=readers-mesh",
+            "--set", "meshTls.backupVerifySecret=backup-mesh",
+        )
+        self.assertEqual(mr_ok.returncode, 0, mr_ok.stderr)
+        self.assertIn("/etc/trajectdb/mesh-tls/$(POD_NAME).crt", self._shard_statefulset(mr_ok.stdout))
+        self.assertIn("secretName: coord-mesh", self._coordinator_deployment(mr_ok.stdout))
 
     def test_multiraft_keeps_parallel_pod_management_policy_by_default(self):
         res = self._helm_template("--set", "multiRaft.enabled=true")

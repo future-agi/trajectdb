@@ -2,6 +2,8 @@ name: Publish Private Packages (Private PyPI, GitHub NPM)
 
 # STRICTLY PRIVATE PUBLISHING WORKFLOW
 # - Container images (GHCR) are built, attested, and pushed exclusively by release.yml.
+# - GitHub Release assets, including the Python wheel and sdist, are attached exclusively by
+#   release.yml, in the job that creates the Release (scripts/check_workflow_release_assets.py).
 # - Python wheels/sdists push ONLY to a configured private registry (hard fail-closed guard blocks pypi.org).
 # - TypeScript SDK publishes privately to GitHub Packages NPM (`https://npm.pkg.github.com`, access=restricted).
 
@@ -76,75 +78,20 @@ jobs:
           print(f"Resolved tag={tag} version={version} repo={repo_lower} should_push={should_push}")
           PY
 
+  # The same Rust gate as CI (rust-gate.yml, run from this commit), so a publish run cannot use a
+  # weaker test environment than a pull request.
   ci-gate:
-    name: Publish Quality Gate (Clippy & Full Tests)
-    runs-on: ubuntu-latest
-    # Same test step as ci.yml (full nextest suite with live PostgreSQL).
-    timeout-minutes: 150
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-    steps:
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
-          sudo apt-get clean
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Add swap for the test build
-        # Same as ci.yml: the runner (about 7.7 GiB RAM) runs out of memory compiling the
-        # crate in test mode without extra swap.
-        run: |
-          sudo swapoff -a || true
-          sudo fallocate -l 8G /mnt/tdb-swapfile
-          sudo chmod 600 /mnt/tdb-swapfile
-          sudo mkswap /mnt/tdb-swapfile
-          sudo swapon /mnt/tdb-swapfile
-          free -h
-          df -h /
-      - name: Install PostgreSQL 17 server & client and lld linker
-        # Same as ci.yml: the live CDC tests start their own PostgreSQL with initdb and
-        # pg_ctl, so the publish gate needs the server, not only the client.
-        run: |
-          sudo apt-get update && sudo apt-get install -y postgresql-common
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-17 postgresql-client-17 lld
-          sudo systemctl stop postgresql || true
-          PG_BIN=/usr/lib/postgresql/17/bin
-          echo "$PG_BIN" >> "$GITHUB_PATH"
-          echo "PG_BIN_DIR=$PG_BIN" >> "$GITHUB_ENV"
-          "$PG_BIN/postgres" --version
-          "$PG_BIN/initdb" --version
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - uses: astral-sh/setup-uv@v7
-      - name: Pre-warm clickhouse-driver + lz4 + clickhouse-cityhash
-        run: uv run --with clickhouse-driver --with lz4 --with clickhouse-cityhash python3 -c "import clickhouse_driver, lz4, clickhouse_cityhash"
-      - name: Pre-warm pyarrow + protobuf (for the offline Flight SQL snapshot test)
-        run: uv run --with pyarrow --with protobuf python3 -c "import pyarrow.flight, google.protobuf"
-      - name: Clippy (-D warnings)
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Full Test Suite (Unit + DST + Fuzz + E2E)
-        # Same command and environment as ci.yml, so a publish passes exactly what CI passes.
-        env:
-          TDB_REQUIRE_LIVE_PG: "1"
-          CARGO_BUILD_JOBS: "2"
-        run: cargo nextest run --locked --all-targets --no-fail-fast
-      - name: Rust Doctests
-        run: cargo test --locked --doc
+    name: Publish Quality Gate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-gate.yml
 
   publish-private-python:
     name: Private Python SDK (Wheel/SDist + Fail-Closed Private PyPI)
     needs: [resolve-meta, ci-gate]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -169,21 +116,6 @@ jobs:
           path: sdk/python/dist/*
           retention-days: 30
 
-      - name: Attach Python wheel/sdist to GitHub Release (tag pushes only)
-        if: needs.resolve-meta.outputs.should_push == 'true' && startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.resolve-meta.outputs.tag }}
-        run: |
-          for _ in $(seq 1 45); do
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release upload "$TAG" sdk/python/dist/* --clobber
-              exit 0
-            fi
-            sleep 20
-          done
-          echo "GitHub Release $TAG not yet created after 15m; wheel/sdist preserved as workflow artifact."
-
       - name: Publish to Private Python Registry (FAIL-CLOSED against public PyPI)
         if: needs.resolve-meta.outputs.should_push == 'true'
         working-directory: sdk/python
@@ -194,7 +126,7 @@ jobs:
         run: |
           if [ -z "$PRIVATE_PYPI_URL" ] || [ -z "$PRIVATE_PYPI_TOKEN" ]; then
             echo "PRIVATE_PYPI_URL / PRIVATE_PYPI_TOKEN not configured — skipping private PyPI upload."
-            echo "Artifacts remain available via workflow artifacts and GitHub Release."
+            echo "The wheel and sdist remain available as workflow artifacts; on tag pushes release.yml attaches its own build to the GitHub Release."
             exit 0
           fi
 
