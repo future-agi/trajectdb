@@ -4301,7 +4301,12 @@ fn resolve_local_insert_target(
     if !db.role_can_write(role, &[table]) {
         return Err(DbError::PermissionDenied(format!("missing WRITE on '{table}'")));
     }
-    let desc = db.query_stateless_as_role(&format!("DESCRIBE {table}"), role)?;
+    let quoted_table = table
+        .split('.')
+        .map(|seg| format!("`{}`", seg.replace('`', "``")))
+        .collect::<Vec<_>>()
+        .join(".");
+    let desc = db.query_stateless_as_role(&format!("DESCRIBE {quoted_table}"), role)?;
     if desc.rows.is_empty() {
         return Err(DbError::NotFound(format!("Table {table} does not exist")));
     }
@@ -4525,10 +4530,15 @@ fn execute_local_insert_in_session(
                 }
                 value_tuples.push(format!("({})", vals.join(", ")));
             }
+            let quoted_table = format!("`{}`", table.replace('`', "``"));
+            let quoted_cols: Vec<String> = col_names
+                .iter()
+                .map(|c| format!("`{}`", c.replace('`', "``")))
+                .collect();
             let sql = format!(
                 "INSERT INTO {} ({}) VALUES {}",
-                table,
-                col_names.join(", "),
+                quoted_table,
+                quoted_cols.join(", "),
                 value_tuples.join(", ")
             );
             db.query_in_session(&sql, role, session_id)?;

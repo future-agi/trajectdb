@@ -6379,7 +6379,7 @@ fn find_top_level_sql_keyword(sql: &str, keyword: &str) -> Option<usize> {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        if bytes[i] == b'\'' || bytes[i] == b'"' {
+        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
             let q = bytes[i];
             i += 1;
             while i < bytes.len() {
@@ -6505,9 +6505,12 @@ fn strip_outer_parens(mut s: &str) -> &str {
 }
 
 fn normalize_catalog_ident(raw: &str) -> String {
-    let t = raw.trim().trim_matches('"');
+    let t = raw.trim().trim_matches('"').trim_matches('`');
     let last = t.rsplit('.').next().unwrap_or(t);
-    last.trim().trim_matches('"').to_ascii_lowercase()
+    last.trim()
+        .trim_matches('"')
+        .trim_matches('`')
+        .to_ascii_lowercase()
 }
 
 fn strip_pg_type_cast(raw: &str) -> (&str, Option<&str>) {
@@ -7193,7 +7196,11 @@ fn split_select_item_alias(item: &str) -> (&str, Option<String>) {
         && trimmed.is_char_boundary(ap + 4)
     {
         let expr = trimmed[..ap].trim();
-        let alias = trimmed[ap + 4..].trim().trim_matches('"').to_string();
+        let alias = trimmed[ap + 4..]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('`')
+            .to_string();
         if !alias.is_empty() {
             return (expr, Some(alias));
         }
@@ -7234,7 +7241,7 @@ fn split_select_item_alias(item: &str) -> (&str, Option<String>) {
     {
         let left = trimmed[..ws].trim_end();
         let right = trimmed[ws..].trim();
-        let right_unq = right.trim_matches('"');
+        let right_unq = right.trim_matches('"').trim_matches('`');
         let left_ends_op = left.ends_with('+')
             || left.ends_with('-')
             || left.ends_with('*')
@@ -7243,16 +7250,27 @@ fn split_select_item_alias(item: &str) -> (&str, Option<String>) {
             || left.ends_with('|')
             || left.ends_with(':')
             || left.ends_with(',');
+        let right_is_quoted = (right.starts_with('"') && right.ends_with('"') && right.len() >= 2)
+            || (right.starts_with('`') && right.ends_with('`') && right.len() >= 2);
         let right_is_simple_ident = !right_unq.is_empty()
-            && (right.starts_with('"') && right.ends_with('"')
-                || (right_unq.as_bytes()[0].is_ascii_alphabetic() || right_unq.as_bytes()[0] == b'_')
+            && (right_is_quoted
+                || ((right_unq.as_bytes()[0].is_ascii_alphabetic() || right_unq.as_bytes()[0] == b'_')
                     && right_unq
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-            && !matches!(
-                right_unq.to_ascii_uppercase().as_str(),
-                "END" | "NULL" | "TRUE" | "FALSE" | "AND" | "OR" | "NOT" | "THEN" | "ELSE" | "WHEN"
-            );
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !matches!(
+                        right_unq.to_ascii_uppercase().as_str(),
+                        "END"
+                            | "NULL"
+                            | "TRUE"
+                            | "FALSE"
+                            | "AND"
+                            | "OR"
+                            | "NOT"
+                            | "THEN"
+                            | "ELSE"
+                            | "WHEN"
+                    )));
         if !left.is_empty() && !left_ends_op && right_is_simple_ident {
             return (left, Some(right_unq.to_string()));
         }
@@ -10332,7 +10350,11 @@ fn describe_statement_columns(
             let expanded: Option<&[(String, PgResultType)]> = if it == "*" {
                 table_schemas.first().map(|(_, c)| c.as_slice())
             } else {
-                let prefix = it.trim_end_matches(".*").trim().trim_matches('"');
+                let prefix = it
+                    .trim_end_matches(".*")
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('`');
                 table_schemas
                     .iter()
                     .find(|(t, _)| {

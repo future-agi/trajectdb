@@ -35430,6 +35430,495 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Multi-Raft apply-level differential test for `LEVEL_BACKTICK_QUOTED_IDENT`:
+    /// - At level 1 (and unstamped), cases (a)-(f) plus a scoped worker-pool leg match pre-change
+    ///   (`Token::Ident`) semantics: parse errors/successes, rows deleted/inserted, catalog view
+    ///   and MV names, and persisted custom-table schema JSON strings (`columns`, `partition_by`,
+    ///   `ttl`, `indexes[].expr`, `columns[].codec`, `projections[].query`).
+    /// - At level 2 (`LEVEL_BACKTICK_QUOTED_IDENT`), the same statements use `Token::QuotedIdent`
+    ///   semantics on both the apply thread and scoped pool workers.
+    #[test]
+    fn backtick_quoted_ident_apply_level_differential_cases_a_through_f_and_pool_worker() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_BACKTICK_QUOTED_IDENT,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let open_group = |tag: &str, max_override: Option<u32>| {
+            let dir = temp_dir(tag);
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let mut cfg = ShardRaftConfig::new(
+                7,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                Arc::clone(&db),
+            );
+            cfg.apply_level_max_override = max_override;
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            (dir, db, group)
+        };
+
+        let ddl_entry = |index: u64, level: u32, sql: &str| RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: sql.into(),
+                caller_role: None,
+            }
+            .to_log_bytes(level),
+        };
+
+        let seed_base_tables = |db: &TrajectDb| {
+            // Direct DDL (outside apply) creates the source tables with keyword columns so both
+            // level-1 and level-2 apply runs see identical starting state.
+            db.query(
+                "CREATE TABLE t_src (id Int64, `order` Int64, `group` String, flag Bool) \
+                 ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query(
+                "INSERT INTO t_src (id, `order`, `group`, flag) VALUES \
+                 (1, 10, 'a', true), (2, 20, 'b', false)",
+            )
+            .unwrap();
+            db.query("CREATE TABLE t_dst (v Int64) ENGINE = MergeTree ORDER BY v")
+                .unwrap();
+            db.query("CREATE TABLE t_ts (id Int64, ts DateTime) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t_ts (id, ts) VALUES (1, '2025-06-15 12:00:00')")
+                .unwrap();
+            db.query("CREATE TABLE t_year (y Int64) ENGINE = MergeTree ORDER BY y")
+                .unwrap();
+            db.query("CREATE TABLE t_one (x Int64) ENGINE = MergeTree ORDER BY x")
+                .unwrap();
+            db.query("INSERT INTO t_one (x) VALUES (7)").unwrap();
+            db.query("CREATE TABLE t_one_dst (x Int64) ENGINE = MergeTree ORDER BY x")
+                .unwrap();
+            db.query(
+                "CREATE TABLE t_pw (id Int64, flag Bool) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO t_pw (id, flag) VALUES (1, true), (2, false)")
+                .unwrap();
+        };
+
+        let frag_ddl = "CREATE TABLE t_frag (\
+                ts DateTime, \
+                a Int64 CODEC(`ZSTD`), \
+                x Int64, \
+                INDEX idx_a `a` TYPE minmax GRANULARITY 1, \
+                PROJECTION p_ord (SELECT `a`, x ORDER BY x)\
+            ) ENGINE = MergeTree \
+            PARTITION BY toYYYYMM(`ts`) \
+            ORDER BY x \
+            TTL `ts` + INTERVAL 30 DAY";
+
+        // ── 1. Level-1 Multi-Raft apply: matches pre-change (dev) semantics on (a)-(f) + worker ──
+        let (dir1, db1, group1) = open_group("bt_apply_lvl1", None);
+        seed_base_tables(&db1);
+        let lvl1 = APPLY_LEVEL_UNSTAMPED;
+
+        // (a) CREATE VIEW ... SELECT `order` and CREATE VIEW ... SELECT `group` hit keyword guard.
+        let a_ins1 = group1
+            .apply_single_entry(&ddl_entry(1, lvl1, "CREATE VIEW v_ord AS SELECT `order` FROM t_src"), false)
+            .expect("level-1 deterministic parse error is recorded");
+        assert!(
+            a_ins1.apply_error.is_some(),
+            "level 1 must refuse CREATE VIEW ... SELECT `order`"
+        );
+        let a_view1 = group1
+            .apply_single_entry(
+                &ddl_entry(2, lvl1, "CREATE VIEW v_kw AS SELECT `group` FROM t_src"),
+                false,
+            )
+            .expect("level-1 view parse error is recorded");
+        assert!(
+            a_view1.apply_error.is_some(),
+            "level 1 must refuse CREATE VIEW ... SELECT `group`"
+        );
+
+        // (b) ALTER TABLE ... DELETE WHERE flag = `true` reads `true` as Bool(true) -> deletes id=1.
+        let b1 = group1
+            .apply_single_entry(
+                &ddl_entry(3, lvl1, "ALTER TABLE t_src DELETE WHERE flag = `true`"),
+                false,
+            )
+            .unwrap();
+        assert!(b1.apply_error.is_none(), "level 1 DELETE WHERE flag = `true`: {:?}", b1.apply_error);
+        let rem1: Vec<i64> = db1
+            .query("SELECT id FROM t_src ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(rem1, vec![2], "level 1 must delete the flag=true row");
+
+        // (c) CREATE MATERIALIZED VIEW `mv_kw` keeps literal backticks in the catalog name.
+        let c1 = group1
+            .apply_single_entry(
+                &ddl_entry(4, lvl1, "CREATE MATERIALIZED VIEW `mv_kw` AS SELECT id FROM t_src"),
+                false,
+            )
+            .unwrap();
+        assert!(c1.apply_error.is_none(), "level 1 CREATE MV: {:?}", c1.apply_error);
+        let mvs1: Vec<String> = db1
+            .list_materialized_views()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert!(
+            mvs1.iter().any(|n| n == "`mv_kw`"),
+            "level 1 MV catalog name must keep literal backticks, got {mvs1:?}"
+        );
+
+        // (d) CREATE TABLE (`constraint` String, x Int64) drops `constraint` as a CONSTRAINT clause.
+        let d1 = group1
+            .apply_single_entry(
+                &ddl_entry(
+                    5,
+                    lvl1,
+                    "CREATE TABLE t_con (`constraint` String, x Int64) ENGINE = MergeTree ORDER BY x",
+                ),
+                false,
+            )
+            .unwrap();
+        assert!(d1.apply_error.is_none(), "level 1 CREATE t_con: {:?}", d1.apply_error);
+        let con1_cols: Vec<String> = db1
+            .custom_tables()
+            .describe_table("t_con")
+            .unwrap()
+            .columns
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(con1_cols, vec!["x".to_string()], "level 1 drops `constraint` column");
+
+        // (e) tokens_to_sql_fragment persists bare identifiers (no backticks) in schema JSON.
+        let e1 = group1
+            .apply_single_entry(&ddl_entry(6, lvl1, frag_ddl), false)
+            .unwrap();
+        assert!(e1.apply_error.is_none(), "level 1 CREATE t_frag: {:?}", e1.apply_error);
+        let frag1_json = db1.custom_tables().describe_table("t_frag").unwrap().to_json();
+        assert_eq!(
+            frag1_json.get("partition_by").and_then(|v| v.as_str()),
+            Some("toYYYYMM(ts)")
+        );
+        assert_eq!(
+            frag1_json.get("ttl").and_then(|v| v.as_str()),
+            Some("ts + INTERVAL 30 DAY")
+        );
+        assert_eq!(
+            frag1_json
+                .get("columns")
+                .and_then(|v| v.as_array())
+                .and_then(|cols| cols.iter().find(|c| c.get("name").and_then(|n| n.as_str()) == Some("a")))
+                .and_then(|c| c.get("codec"))
+                .and_then(|v| v.as_str()),
+            Some("ZSTD")
+        );
+        assert_eq!(
+            frag1_json
+                .get("indexes")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|idx| idx.get("expr"))
+                .and_then(|v| v.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            frag1_json
+                .get("projections")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|p| p.get("query"))
+                .and_then(|v| v.as_str()),
+            Some("SELECT a, x ORDER BY x")
+        );
+
+        // (f) Reverse direction: EXTRACT(`year` FROM ts) and SELECT * `FROM` t succeed at level 1.
+        let f1_extract = group1
+            .apply_single_entry(
+                &ddl_entry(7, lvl1, "ALTER TABLE t_ts DELETE WHERE EXTRACT(`year` FROM ts) = 2025"),
+                false,
+            )
+            .unwrap();
+        assert!(
+            f1_extract.apply_error.is_none(),
+            "level 1 EXTRACT(`year` FROM ts) must apply: {:?}",
+            f1_extract.apply_error
+        );
+        assert_eq!(
+            db1.query("SELECT count() FROM t_ts").unwrap().rows[0][0].as_i64(),
+            Some(0)
+        );
+        let f1_from = group1
+            .apply_single_entry(
+                &ddl_entry(8, lvl1, "CREATE VIEW v_from AS SELECT * `FROM` t_one"),
+                false,
+            )
+            .unwrap();
+        assert!(
+            f1_from.apply_error.is_none(),
+            "level 1 CREATE VIEW ... SELECT * `FROM` t_one must apply: {:?}",
+            f1_from.apply_error
+        );
+
+        // Pool-worker leg at level 1: scoped pool worker inherits ONLY the dedicated backtick
+        // flag (NOT the full apply context), so ALTER ... DELETE WHERE flag = `true` deletes
+        // flag=true rows and INSERT ... SELECT `order` fails on the worker thread too.
+        let caller_tid = std::thread::current().id();
+        let ran_on_helper = AtomicBool::new(false);
+        let helper_did_delete = AtomicBool::new(false);
+        with_raft_apply_entry_for_test(7, 9, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT - 1);
+            let _ = crate::query::morsel::run_scoped_map(4, 32, |_| {
+                if std::thread::current().id() != caller_tid {
+                    ran_on_helper.store(true, AtomicOrdering::Release);
+                    // Whole apply context is NOT forwarded to pool workers.
+                    assert!(
+                        !crate::cluster::apply_level::replicated_apply_below(
+                            LEVEL_BACKTICK_QUOTED_IDENT
+                        ),
+                        "pool worker must not inherit full apply context"
+                    );
+                    assert!(
+                        !crate::query::lexer::backtick_quoted_ident_enabled(),
+                        "pool worker must inherit dedicated legacy-backtick flag"
+                    );
+                    assert!(
+                        db1.query("SELECT `order` FROM t_src").is_err(),
+                        "pool worker at level 1 must refuse SELECT `order`"
+                    );
+                    if !helper_did_delete.swap(true, AtomicOrdering::AcqRel) {
+                        db1.query("ALTER TABLE t_pw DELETE WHERE flag = `true`")
+                            .expect("pool worker level-1 DELETE WHERE flag = `true`");
+                    }
+                } else {
+                    std::thread::yield_now();
+                }
+            });
+        });
+        assert!(
+            ran_on_helper.load(AtomicOrdering::Acquire)
+                && helper_did_delete.load(AtomicOrdering::Acquire),
+            "pool-worker leg must execute on a ScopedWorkerPool helper thread"
+        );
+        let pw1_rem: Vec<i64> = db1
+            .query("SELECT id FROM t_pw ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            pw1_rem,
+            vec![2],
+            "level-1 pool worker must delete flag=true rows (dev reading)"
+        );
+
+        drop(group1);
+        let _ = fs::remove_dir_all(&dir1);
+
+        // ── 2. Level-2 Multi-Raft apply: QuotedIdent semantics on (a)-(f) + worker ──
+        let (dir2, db2, group2) = open_group("bt_apply_lvl2", Some(LEVEL_BACKTICK_QUOTED_IDENT));
+        seed_base_tables(&db2);
+        let lvl2 = LEVEL_BACKTICK_QUOTED_IDENT;
+
+        // (a) CREATE VIEW ... SELECT `order` and CREATE VIEW ... SELECT `group` succeed at level 2.
+        let a_ins2 = group2
+            .apply_single_entry(&ddl_entry(1, lvl2, "CREATE VIEW v_ord AS SELECT `order` FROM t_src"), false)
+            .unwrap();
+        assert!(a_ins2.apply_error.is_none(), "level 2 CREATE VIEW `order`: {:?}", a_ins2.apply_error);
+        let dst2: Vec<i64> = db2
+            .query("SELECT `order` FROM v_ord ORDER BY `order`")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(dst2, vec![10, 20]);
+        let a_view2 = group2
+            .apply_single_entry(
+                &ddl_entry(2, lvl2, "CREATE VIEW v_kw AS SELECT `group` FROM t_src"),
+                false,
+            )
+            .unwrap();
+        assert!(a_view2.apply_error.is_none(), "level 2 CREATE VIEW: {:?}", a_view2.apply_error);
+
+        // (b) ALTER TABLE ... DELETE WHERE flag = `true` reads `true` as column (NULL) -> 0 deleted.
+        let b2 = group2
+            .apply_single_entry(
+                &ddl_entry(3, lvl2, "ALTER TABLE t_src DELETE WHERE flag = `true`"),
+                false,
+            )
+            .unwrap();
+        assert!(b2.apply_error.is_none(), "level 2 DELETE: {:?}", b2.apply_error);
+        let rem2: Vec<i64> = db2
+            .query("SELECT id FROM t_src ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(rem2, vec![1, 2], "level 2 treats `true` as missing column, deleting 0 rows");
+
+        // (c) CREATE MATERIALIZED VIEW `mv_kw` strips backticks in the catalog name.
+        let c2 = group2
+            .apply_single_entry(
+                &ddl_entry(4, lvl2, "CREATE MATERIALIZED VIEW `mv_kw` AS SELECT id FROM t_src"),
+                false,
+            )
+            .unwrap();
+        assert!(c2.apply_error.is_none(), "level 2 CREATE MV: {:?}", c2.apply_error);
+        let mvs2: Vec<String> = db2
+            .list_materialized_views()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert!(
+            mvs2.iter().any(|n| n == "mv_kw"),
+            "level 2 MV catalog name must strip backticks, got {mvs2:?}"
+        );
+
+        // (d) CREATE TABLE (`constraint` String, x Int64) keeps `constraint` column at level 2.
+        let d2 = group2
+            .apply_single_entry(
+                &ddl_entry(
+                    5,
+                    lvl2,
+                    "CREATE TABLE t_con (`constraint` String, x Int64) ENGINE = MergeTree ORDER BY x",
+                ),
+                false,
+            )
+            .unwrap();
+        assert!(d2.apply_error.is_none(), "level 2 CREATE t_con: {:?}", d2.apply_error);
+        let con2_cols: Vec<String> = db2
+            .custom_tables()
+            .describe_table("t_con")
+            .unwrap()
+            .columns
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(
+            con2_cols,
+            vec!["constraint".to_string(), "x".to_string()],
+            "level 2 creates `constraint` column"
+        );
+
+        // (e) tokens_to_sql_fragment preserves backticks in persisted schema JSON at level 2.
+        let e2 = group2
+            .apply_single_entry(&ddl_entry(6, lvl2, frag_ddl), false)
+            .unwrap();
+        assert!(e2.apply_error.is_none(), "level 2 CREATE t_frag: {:?}", e2.apply_error);
+        let frag2_json = db2.custom_tables().describe_table("t_frag").unwrap().to_json();
+        assert_eq!(
+            frag2_json.get("partition_by").and_then(|v| v.as_str()),
+            Some("toYYYYMM(`ts`)")
+        );
+        assert_eq!(
+            frag2_json.get("ttl").and_then(|v| v.as_str()),
+            Some("`ts` + INTERVAL 30 DAY")
+        );
+        assert_eq!(
+            frag2_json
+                .get("columns")
+                .and_then(|v| v.as_array())
+                .and_then(|cols| cols.iter().find(|c| c.get("name").and_then(|n| n.as_str()) == Some("a")))
+                .and_then(|c| c.get("codec"))
+                .and_then(|v| v.as_str()),
+            Some("`ZSTD`")
+        );
+        assert_eq!(
+            frag2_json
+                .get("indexes")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|idx| idx.get("expr"))
+                .and_then(|v| v.as_str()),
+            Some("`a`")
+        );
+        assert_eq!(
+            frag2_json
+                .get("projections")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|p| p.get("query"))
+                .and_then(|v| v.as_str()),
+            Some("SELECT `a`, x ORDER BY x")
+        );
+
+        // (f) Reverse direction: EXTRACT(`year` FROM ts) and SELECT * `FROM` t fail at level 2.
+        let f2_extract = group2
+            .apply_single_entry(
+                &ddl_entry(7, lvl2, "ALTER TABLE t_ts DELETE WHERE EXTRACT(`year` FROM ts) = 2025"),
+                false,
+            )
+            .unwrap();
+        assert!(
+            f2_extract.apply_error.is_some(),
+            "level 2 must refuse EXTRACT(`year` FROM ts)"
+        );
+        let f2_from = group2
+            .apply_single_entry(
+                &ddl_entry(8, lvl2, "CREATE VIEW v_from AS SELECT * `FROM` t_one"),
+                false,
+            )
+            .unwrap();
+        assert!(
+            f2_from.apply_error.is_some(),
+            "level 2 must refuse CREATE VIEW ... SELECT * `FROM` t_one"
+        );
+
+        // Pool-worker leg at level 2: backtick-as-column holds on helper threads.
+        let ran_on_helper2 = AtomicBool::new(false);
+        let helper_did_delete2 = AtomicBool::new(false);
+        with_raft_apply_entry_for_test(7, 9, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT);
+            let _ = crate::query::morsel::run_scoped_map(4, 32, |_| {
+                if std::thread::current().id() != caller_tid {
+                    ran_on_helper2.store(true, AtomicOrdering::Release);
+                    assert!(
+                        crate::query::lexer::backtick_quoted_ident_enabled(),
+                        "level-2 pool worker must enable QuotedIdent"
+                    );
+                    if !helper_did_delete2.swap(true, AtomicOrdering::AcqRel) {
+                        db2.query("ALTER TABLE t_pw DELETE WHERE flag = `true`")
+                            .expect("level-2 pool worker DELETE WHERE flag = `true`");
+                    }
+                } else {
+                    std::thread::yield_now();
+                }
+            });
+        });
+        assert!(
+            ran_on_helper2.load(AtomicOrdering::Acquire)
+                && helper_did_delete2.load(AtomicOrdering::Acquire),
+            "level-2 pool-worker leg must execute on a helper thread"
+        );
+        let pw2_rem: Vec<i64> = db2
+            .query("SELECT id FROM t_pw ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            pw2_rem,
+            vec![1, 2],
+            "level-2 pool worker treats `true` as missing column, deleting 0 rows"
+        );
+
+        drop(group2);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
     /// Through the apply path, on a replica whose build supports the level: a committed `INSERT`
     /// whose `Array` value is undecodable text built by an expression (`concat(...)`) is stored
     /// with the permissive coercion when the entry is stamped at level 1 and unstamped for strict
