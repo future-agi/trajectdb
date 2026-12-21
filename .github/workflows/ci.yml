@@ -537,3 +537,12 @@ jobs:
             Stop-Serve $second
           }
 
+  docs-snippet-check:
+    name: Quickstart & CLI Backup Docs Snippet Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run documented backup, verify-backup, restore and quickstart checks
+        run: ./scripts/ci/verify_docs_snippets.sh

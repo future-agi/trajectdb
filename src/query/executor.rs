@@ -3793,11 +3793,13 @@ fn enforce_explain_access(
 }
 
 /// Attribute keys used for ClickHouse / PeerDB Last-Write-Wins (LWW) versioning & soft tombstones.
-const LWW_ATTR_KEYS: [&str; 4] = [
+const LWW_ATTR_KEYS: [&str; 6] = [
     "_version",
     "_peerdb_version",
     "is_deleted",
     "_peerdb_is_deleted",
+    crate::model::span::ATTR_PARTIAL_OMITTED,
+    crate::model::span::ATTR_PARTIAL_CLEARED,
 ];
 
 // SQL reads use the same LWW parser as view updates, rebuilds and compaction.
@@ -3936,7 +3938,16 @@ fn insert_span_lww(
                 incoming_rank,
             ) || (new_ver == *cur_ver && new_del == cur_del && source_order >= *cur_order)
             {
-                e.insert((new_ver, source_order, sp));
+                let mut merged = sp;
+                if !new_del && !cur_del {
+                    merged.merge_partial_from(cur_sp);
+                }
+                e.insert((new_ver, source_order, merged));
+            } else if !new_del && !cur_del {
+                // Incoming is older than current winner (e.g. out-of-order segment scan):
+                // backfill any omitted fields on the newer winner from this older span.
+                let (_, _, cur_mut) = e.get_mut();
+                cur_mut.merge_partial_from(&sp);
             }
         }
     }
@@ -5468,14 +5479,49 @@ pub(crate) fn execute_statement_inner(
                 db.bump_data_generation();
                 return Ok(ok_status_res("INSERT", inserted as i64, start));
             }
-            if !database.eq_ignore_ascii_case("default") {
+            let norm_table = table
+                .trim()
+                .trim_matches('"')
+                .trim_matches('`')
+                .to_ascii_lowercase();
+            let base_table = norm_table
+                .strip_prefix("public.")
+                .or_else(|| norm_table.strip_prefix("default."))
+                .unwrap_or(&norm_table);
+            // SQL writes into the built-in span and score tables do not apply tenant write
+            // scope or RLS policies (declared on `spans` / `scores`, which also cover their
+            // aliases), so tenant-scoped and policy-restricted roles must use the ingest APIs,
+            // which check write scope on the parsed row (`TRA-379`).
+            let builtin_canonical = match base_table {
+                "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2" => {
+                    Some("spans")
+                }
+                "scores" | "annotations" | "tracer_eval_logger" => Some("scores"),
+                _ => None,
+            };
+            let is_builtin_db = database.eq_ignore_ascii_case("default")
+                || (database.eq_ignore_ascii_case("public") && builtin_canonical.is_some());
+            if !is_builtin_db {
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
             }
-            if table.eq_ignore_ascii_case("spans")
-                || table.eq_ignore_ascii_case("observations")
-                || table.eq_ignore_ascii_case("tracer_observation_span")
+            if let Some(canonical) = builtin_canonical
+                && (caller.tenant_scope.is_some()
+                    || !rls_policies.is_empty()
+                    || !check_dml_table_and_rls(db, active_role, canonical)?.is_empty())
             {
+                return Err(DbError::PermissionDenied(format!(
+                    "SQL INSERT INTO built-in table '{table}' is not available to a tenant-scoped or \
+                     policy-restricted role; write spans and scores through the ingest API"
+                )));
+            }
+            if matches!(
+                base_table,
+                "spans"
+                    | "observations"
+                    | "tracer_observation_span"
+                    | "tracer_observation_span_v2"
+            ) {
                 let eff_branch = branch.as_deref().or(qctx.branch.as_deref());
                 let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
@@ -5494,6 +5540,7 @@ pub(crate) fn execute_statement_inner(
                     columns.clone()
                 };
                 let mut spans = Vec::with_capacity(values.len());
+                let mut has_lww_cols = false;
                 for tuple in values {
                     if tuple.len() > target_cols.len() {
                         return Err(DbError::InvalidArgument(format!(
@@ -5504,8 +5551,15 @@ pub(crate) fn execute_statement_inner(
                     }
                     let mut obj = BTreeMap::new();
                     for (col, expr) in target_cols.iter().zip(tuple.iter()) {
+                        let col_low = col.to_ascii_lowercase();
+                        if matches!(
+                            col_low.as_str(),
+                            "_version" | "_peerdb_version" | "is_deleted" | "_peerdb_is_deleted"
+                        ) {
+                            has_lww_cols = true;
+                        }
                         let val = eval_expr(expr, &empty_row, &empty_ctx);
-                        obj.insert(col.clone(), val);
+                        obj.insert(col_low, val);
                     }
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
@@ -5518,6 +5572,8 @@ pub(crate) fn execute_statement_inner(
                 {
                     db.write_spans_to_branch_as_role(br, &eff_tenant, spans, active_role)?
                         .len()
+                } else if has_lww_cols {
+                    db.ingest_spans_lww_as_role(spans, active_role)?
                 } else {
                     db.ingest_spans_dedup_as_role(spans, active_role)?.len()
                 };
@@ -5581,6 +5637,44 @@ pub(crate) fn execute_statement_inner(
                     dict_rows.push(m);
                 }
                 let inserted = db.dictionaries().upsert_rows(&dict_def.name, dict_rows)?;
+                db.bump_data_generation();
+                return Ok(ok_status_res("INSERT", inserted as i64, start));
+            }
+            if matches!(
+                base_table,
+                "scores" | "annotations" | "tracer_eval_logger"
+            ) {
+                let default_score_cols: Vec<String> = vec![
+                    "trace_id".into(),
+                    "span_id".into(),
+                    "name".into(),
+                    "value".into(),
+                    "label".into(),
+                    "comment".into(),
+                ];
+                let target_cols = if columns.is_empty() {
+                    default_score_cols
+                } else {
+                    columns
+                };
+                let mut inserted = 0usize;
+                for tuple in values {
+                    let mut m = BTreeMap::new();
+                    for (c, expr) in target_cols.iter().zip(tuple.iter()) {
+                        m.insert(c.to_ascii_lowercase(), eval_expr(expr, &empty_row, &empty_ctx));
+                    }
+                    if let Some(err) = empty_ctx.take_eval_error() {
+                        return Err(err);
+                    }
+                    if !rls_policies.is_empty() && !row_satisfies_rls(&m, &rls_policies) {
+                        return Err(DbError::PermissionDenied(format!(
+                            "new row violates row-level security policy for table '{table}'"
+                        )));
+                    }
+                    let sc = crate::model::eval::EvalScore::from_json(&JsonValue::Object(m))?;
+                    db.put_score(sc)?;
+                    inserted += 1;
+                }
                 db.bump_data_generation();
                 return Ok(ok_status_res("INSERT", inserted as i64, start));
             }
@@ -27539,16 +27633,16 @@ fn execute_select_leaf_inner(
                     let emb = embed_text_sketch(q, idx.vector.dim());
                     let hits = idx.vector.search(&emb, *k);
                     qctx.reserve_memory(hits.len().saturating_mul(192))?;
-                    let mut sp_set = HashSet::new();
-                    let mut tr_set = HashSet::new();
-                    for h in hits {
-                        sp_set.insert((h.trace_id, h.span_id));
-                        tr_set.insert(h.trace_id);
-                    }
-                    ctx.vector_hits.insert(q.clone(), sp_set);
-                    ctx.vector_traces.insert(q.clone(), tr_set);
+                let mut sp_set = HashSet::new();
+                let mut tr_set = HashSet::new();
+                for h in hits {
+                    sp_set.insert((h.trace_id, h.span_id));
+                    tr_set.insert(h.trace_id);
                 }
+                ctx.vector_hits.insert(q.clone(), sp_set);
+                ctx.vector_traces.insert(q.clone(), tr_set);
             }
+        }
         }
         // Release `indexes.read()` and `DbInner::read()` BEFORE exact streaming scan over hydrated
         // spans AND linked-text SST reads so concurrent local ingest is never blocked!
@@ -27605,15 +27699,15 @@ fn execute_select_leaf_inner(
                 )?;
                 let set_bytes = hits.len().saturating_mul(64);
                 qctx.reserve_memory(set_bytes)?;
-                let mut sp_set = HashSet::with_capacity(hits.len());
-                let mut tr_set = HashSet::new();
-                for (tid, sid) in hits {
-                    sp_set.insert((tid, sid));
-                    tr_set.insert(tid);
-                }
-                ctx.fulltext_hits.insert(q.clone(), sp_set);
-                ctx.fulltext_traces.insert(q, tr_set);
+            let mut sp_set = HashSet::with_capacity(hits.len());
+            let mut tr_set = HashSet::new();
+            for (tid, sid) in hits {
+                sp_set.insert((tid, sid));
+                tr_set.insert(tid);
             }
+            ctx.fulltext_hits.insert(q.clone(), sp_set);
+            ctx.fulltext_traces.insert(q, tr_set);
+        }
             guard = db
                 .inner
                 .read()
@@ -28552,9 +28646,9 @@ fn execute_select_leaf_inner(
                 // `eval_lsm.all_scores()` completely whenever the query doesn't reference eval scores!
                 let entity_fast_eligible = non_main_branch.is_none()
                     && matches!(
-                        stmt.from,
-                        TableRef::Traces | TableRef::Users | TableRef::Conversations
-                    ) && qctx.exclude_migrated_ring.is_none()
+                    stmt.from,
+                    TableRef::Traces | TableRef::Users | TableRef::Conversations
+                ) && qctx.exclude_migrated_ring.is_none()
                     && stmt.joins.is_empty()
                     && stmt.sample.is_none()
                     && !stmt_has_window(&stmt)
@@ -30556,11 +30650,11 @@ fn execute_select_leaf_inner(
                         }
                         if let Some(rank) = &mut ranking {
                             if !row_satisfies_rls(&row, &rls_policies) {
-                                if hbytes > 0 {
-                                    qctx.release_memory(hbytes);
-                                }
-                                continue;
+                            if hbytes > 0 {
+                                qctx.release_memory(hbytes);
                             }
+                            continue;
+                        }
                             rank.record_span(&sp, &mut row, merkle_handle_opt.as_ref(), qctx)?;
                         }
                         rows.push(row);
@@ -45755,14 +45849,14 @@ fn execute_aggregation(
                 } else {
                     sort_env.entry(g.clone()).or_insert(JsonValue::Null);
                 }
+                }
             }
-        }
-        for ob in &stmt.order_by {
-            if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_)))) {
-                continue;
-            }
-            if !sort_env.contains_key(&ob.column) {
-                let val = if let Some(ref oe) = ob.expr {
+            for ob in &stmt.order_by {
+                if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_)))) {
+                    continue;
+                }
+                if !sort_env.contains_key(&ob.column) {
+                    let val = if let Some(ref oe) = ob.expr {
                     let rolled_up = rollup_prefix_len.is_some()
                         && (is_rollup_key_in_range(oe, None, active_k..resolved_gb.len())
                             || (!expr_contains_agg(oe)
@@ -45775,11 +45869,11 @@ fn execute_aggregation(
                                     resolved_gb.len(),
                                 )));
                     if rolled_up {
-                        JsonValue::Null
+                            JsonValue::Null
+                        } else {
+                            eval_agg_expr(oe, group_rows, out, ctx, qctx)?
+                        }
                     } else {
-                        eval_agg_expr(oe, group_rows, out, ctx, qctx)?
-                    }
-                } else {
                     let col_e = Expr::Column(ob.column.clone());
                     let rolled_up = rollup_prefix_len.is_some()
                         && (is_rollup_key_in_range(&col_e, None, active_k..resolved_gb.len())
@@ -45789,19 +45883,19 @@ fn execute_aggregation(
                     } else {
                         eval_agg_expr(&col_e, group_rows, out, ctx, qctx)?
                     }
-                };
-                sort_env.insert(ob.column.clone(), val);
+                    };
+                    sort_env.insert(ob.column.clone(), val);
+                }
             }
-        }
-        for we in &win_agg_subexprs {
-            let wagg_key = format!("__wagg_{we:?}");
-            if let std::collections::btree_map::Entry::Vacant(e) = sort_env.entry(wagg_key) {
-                let v = eval_agg_expr(we, group_rows, out, ctx, qctx)?;
-                e.insert(v);
+            for we in &win_agg_subexprs {
+                let wagg_key = format!("__wagg_{we:?}");
+                if let std::collections::btree_map::Entry::Vacant(e) = sort_env.entry(wagg_key) {
+                    let v = eval_agg_expr(we, group_rows, out, ctx, qctx)?;
+                    e.insert(v);
+                }
             }
-        }
-        Ok(sort_env)
-    };
+            Ok(sort_env)
+        };
 
     let ncols = columns.len();
     let mut out_rows: Vec<(Vec<JsonValue>, RowMap, RowMap)> = Vec::new();
@@ -45916,12 +46010,12 @@ fn execute_aggregation(
                                 sub_row.insert(name, val);
                             } else {
                                 sub_row.entry(name).or_insert(val);
-                            }
-                        }
                     }
                 }
-                let rollup_passes_having = match &stmt.having {
-                    Some(hav) => {
+            }
+        }
+        let rollup_passes_having = match &stmt.having {
+            Some(hav) => {
                         let hv = eval_agg_expr(hav, &sub_rows, &sub_row, ctx, qctx)?;
                         json_truthy(&hv)
                     }
@@ -47174,12 +47268,12 @@ fn eval_agg_expr(
                     if seen.insert(canon.clone()) {
                         if let Some(qc) = qctx {
                             qc.reserve_memory(canon.len().saturating_mul(2).saturating_add(64))?;
+                            }
+                            exact_vals.push(JsonValue::String(canon));
                         }
-                        exact_vals.push(JsonValue::String(canon));
                     }
+                    Ok(JsonValue::Array(exact_vals))
                 }
-                Ok(JsonValue::Array(exact_vals))
-            }
             "HLL_SKETCH" => {
                 let mut hll = crate::cluster::hll::HllSketch::new();
                 if let Some(a) = args.first() {
@@ -51782,75 +51876,44 @@ fn try_custom_table_fast_agg(
                     "TOSTARTOFMINUTE" if args.len() == 1 => {
                         let cname = resolve_expr_col(&args[0])?;
                         if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[0]) {
+                        Some(CustomGroupKey::TimeBucketMinuteRawNs(cname))
+                    } else {
+                        Some(CustomGroupKey::TimeBucketMinute(cname))
+                    }
+                }
+                "DATE_TRUNC" if args.len() == 2 => {
+                    let Expr::Literal(Literal::Str(u)) = &args[0] else {
+                        return None;
+                    };
+                    if (u.eq_ignore_ascii_case("minute") || u.eq_ignore_ascii_case("min"))
+                        && !expr_returns_unix_ns(&args[1])
+                    {
+                        let cname = resolve_expr_col(&args[1])?;
+                            if is_dt64_9_col(&cname) {
                             Some(CustomGroupKey::TimeBucketMinuteRawNs(cname))
                         } else {
                             Some(CustomGroupKey::TimeBucketMinute(cname))
                         }
+                    } else {
+                        None
                     }
-                    "DATE_TRUNC" if args.len() == 2 => {
-                        let Expr::Literal(Literal::Str(u)) = &args[0] else {
-                            return None;
-                        };
-                        if (u.eq_ignore_ascii_case("minute") || u.eq_ignore_ascii_case("min"))
-                            && !expr_returns_unix_ns(&args[1])
-                        {
-                            let cname = resolve_expr_col(&args[1])?;
-                            if is_dt64_9_col(&cname) {
-                                Some(CustomGroupKey::TimeBucketMinuteRawNs(cname))
-                            } else {
-                                Some(CustomGroupKey::TimeBucketMinute(cname))
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    "EXTRACT_PART" if args.len() == 2 => {
-                        let Expr::Literal(Literal::Str(u)) = &args[0] else {
-                            return None;
-                        };
-                        if u.eq_ignore_ascii_case("minute") || u.eq_ignore_ascii_case("min") {
+                }
+                "EXTRACT_PART" if args.len() == 2 => {
+                    let Expr::Literal(Literal::Str(u)) = &args[0] else {
+                        return None;
+                    };
+                    if u.eq_ignore_ascii_case("minute") || u.eq_ignore_ascii_case("min") {
                             let cname = resolve_expr_col(&args[1])?;
                             if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[1]) {
                                 None
                             } else {
                                 Some(CustomGroupKey::ExtractMinute(cname))
                             }
-                        } else if u.eq_ignore_ascii_case("hour") || u.eq_ignore_ascii_case("hr") {
-                            if let Expr::Function {
-                                name: inner_fn,
-                                args: inner_args,
-                            } = &args[1]
-                                && inner_fn == "FROMUNIXTIMESTAMP64MICRO"
-                                && inner_args.len() == 1
-                            {
-                                Some(CustomGroupKey::ExtractHourMicro(resolve_expr_int_col(
-                                    &inner_args[0],
-                                )?))
-                            } else {
-                                let cname = resolve_expr_col(&args[1])?;
-                                if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[1]) {
-                                    None
-                                } else {
-                                    Some(CustomGroupKey::ExtractHour(cname))
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    "TOMINUTE" if args.len() == 1 => {
-                        let cname = resolve_expr_col(&args[0])?;
-                        if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[0]) {
-                            None
-                        } else {
-                            Some(CustomGroupKey::ExtractMinute(cname))
-                        }
-                    }
-                    "TOHOUR" if args.len() == 1 => {
+                    } else if u.eq_ignore_ascii_case("hour") || u.eq_ignore_ascii_case("hr") {
                         if let Expr::Function {
                             name: inner_fn,
                             args: inner_args,
-                        } = &args[0]
+                        } = &args[1]
                             && inner_fn == "FROMUNIXTIMESTAMP64MICRO"
                             && inner_args.len() == 1
                         {
@@ -51858,29 +51921,60 @@ fn try_custom_table_fast_agg(
                                 &inner_args[0],
                             )?))
                         } else {
+                                let cname = resolve_expr_col(&args[1])?;
+                                if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[1]) {
+                                    None
+                                } else {
+                                    Some(CustomGroupKey::ExtractHour(cname))
+                                }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                "TOMINUTE" if args.len() == 1 => {
+                        let cname = resolve_expr_col(&args[0])?;
+                        if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[0]) {
+                            None
+                        } else {
+                            Some(CustomGroupKey::ExtractMinute(cname))
+                        }
+                }
+                "TOHOUR" if args.len() == 1 => {
+                    if let Expr::Function {
+                        name: inner_fn,
+                        args: inner_args,
+                    } = &args[0]
+                        && inner_fn == "FROMUNIXTIMESTAMP64MICRO"
+                        && inner_args.len() == 1
+                    {
+                        Some(CustomGroupKey::ExtractHourMicro(resolve_expr_int_col(
+                            &inner_args[0],
+                        )?))
+                    } else {
                             let cname = resolve_expr_col(&args[0])?;
                             if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[0]) {
                                 None
                             } else {
                                 Some(CustomGroupKey::ExtractHour(cname))
                             }
-                        }
                     }
-                    "REGEXP_REPLACE" if args.len() == 3 => {
-                        let (
-                            Expr::Literal(Literal::Str(pat)),
-                            Expr::Literal(Literal::Str(repl)),
-                        ) = (&args[1], &args[2])
-                        else {
-                            return None;
-                        };
-                        Some(CustomGroupKey::RegexpReplace {
-                            col: resolve_expr_str_col(&args[0])?,
-                            pattern: pat.clone(),
-                            replacement: repl.clone(),
-                        })
-                    }
-                    _ => None,
+                }
+                "REGEXP_REPLACE" if args.len() == 3 => {
+                    let (
+                        Expr::Literal(Literal::Str(pat)),
+                        Expr::Literal(Literal::Str(repl)),
+                    ) = (&args[1], &args[2])
+                    else {
+                        return None;
+                    };
+                    Some(CustomGroupKey::RegexpReplace {
+                        col: resolve_expr_str_col(&args[0])?,
+                        pattern: pat.clone(),
+                        replacement: repl.clone(),
+                    })
+                }
+                _ => None,
                 }
             }
             Expr::Case {
@@ -73439,13 +73533,13 @@ fn try_vectorized_span_aggregation(
                             "TOSTARTOFMONTH" => "month",
                             "TOSTARTOFQUARTER" => "quarter",
                             "TOSTARTOFYEAR" => "year",
-                            _ => "week",
-                        };
-                        VecGroupKeySpec::TimeTrunc {
-                            col: cl,
-                            unit: unit.to_string(),
-                        }
+                        _ => "week",
+                    };
+                    VecGroupKeySpec::TimeTrunc {
+                        col: cl,
+                        unit: unit.to_string(),
                     }
+                }
                 }
                 "TOSTARTOFINTERVAL" if args.len() >= 2 => {
                     let Expr::Column(c) = &args[0] else {
@@ -79379,16 +79473,16 @@ fn try_vectorized_span_aggregation(
                         Some((*n, unit.as_str())),
                         true,
                     ),
-                    VecGroupKeySpec::TimeBucketMs { col, bucket_ms } => (
-                        col == "end_ns",
-                        Some(bucket_ms.saturating_mul(1_000_000).max(1)),
+                VecGroupKeySpec::TimeBucketMs { col, bucket_ms } => (
+                    col == "end_ns",
+                    Some(bucket_ms.saturating_mul(1_000_000).max(1)),
+                    None,
+                    false,
                         None,
                         false,
-                        None,
-                        false,
-                    ),
-                    _ => unreachable!(),
-                };
+                ),
+                _ => unreachable!(),
+            };
             let dur_col = if is_end { proj.duration_ns.as_deref() } else { None };
             let bucket_of = |i: usize| -> Result<i64> {
                 let ts = if let Some(dc) = dur_col {
@@ -92628,21 +92722,21 @@ fn compute_window_columns(
                             for (j, xo) in ord_f64.iter().enumerate() {
                                 let ok = match *xo {
                                     Some(xn) => {
-                                        min_v.is_none_or(|lo| xn >= norm_f64(lo))
-                                            && max_v.is_none_or(|hi| xn <= norm_f64(hi))
-                                    }
-                                    None => {
-                                        (j < pos && include_leading_nulls)
-                                            || (j > pos && include_trailing_nulls)
-                                    }
-                                };
-                                if ok {
-                                    if first_j.is_none() {
-                                        first_j = Some(j);
-                                    }
-                                    last_j = Some(j);
+                                    min_v.is_none_or(|lo| xn >= norm_f64(lo))
+                                        && max_v.is_none_or(|hi| xn <= norm_f64(hi))
                                 }
+                                None => {
+                                    (j < pos && include_leading_nulls)
+                                        || (j > pos && include_trailing_nulls)
+                                }
+                            };
+                            if ok {
+                                if first_j.is_none() {
+                                    first_j = Some(j);
+                                }
+                                last_j = Some(j);
                             }
+                        }
                             return first_j.zip(last_j);
                         }
 
@@ -92956,8 +93050,8 @@ fn compute_window_columns(
                                     }
                                     if let Some(p) = opt_pair {
                                         pairs.push(*p);
-                                    }
                                 }
+                            }
                                 let res = weighted_exact_quantile(&mut pairs, q_frac)
                                     .map(JsonValue::Float)
                                     .unwrap_or(JsonValue::Null);
@@ -98406,49 +98500,49 @@ fn score_bm25_local_corpus(
 
 /// Compute exact vector distance (`Cosine`, `L2`, or negated `Dot` for ascending top-k ranking).
 fn exact_vector_distance(emb: &[f32], qvec: &[f32], metric: VectorDistanceOp) -> Option<f32> {
-    if emb.is_empty() || emb.len() != qvec.len() {
-        return None;
-    }
-    if emb.iter().any(|v| !v.is_finite()) || qvec.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    match metric {
-        VectorDistanceOp::Cosine => {
-            let mut dot = 0.0f64;
-            let mut na = 0.0f64;
-            let mut nb = 0.0f64;
-            for (&x, &y) in emb.iter().zip(qvec.iter()) {
-                let xf = x as f64;
-                let yf = y as f64;
-                dot += xf * yf;
-                na += xf * xf;
-                nb += yf * yf;
-            }
-            let denom = na.sqrt() * nb.sqrt();
-            if denom <= 1e-24 || !denom.is_finite() || !dot.is_finite() {
-                return None;
-            }
-            Some((1.0 - (dot / denom).clamp(-1.0, 1.0)) as f32)
+        if emb.is_empty() || emb.len() != qvec.len() {
+            return None;
         }
-        VectorDistanceOp::L2 => {
-            let mut sum_sq = 0.0f64;
-            for (&x, &y) in emb.iter().zip(qvec.iter()) {
-                let d = (x as f64) - (y as f64);
-                sum_sq += d * d;
-            }
-            let d = sum_sq.sqrt() as f32;
-            d.is_finite().then_some(d)
+        if emb.iter().any(|v| !v.is_finite()) || qvec.iter().any(|v| !v.is_finite()) {
+            return None;
         }
-        VectorDistanceOp::Dot => {
-            let mut dot = 0.0f64;
-            for (&x, &y) in emb.iter().zip(qvec.iter()) {
-                dot += (x as f64) * (y as f64);
+        match metric {
+            VectorDistanceOp::Cosine => {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&x, &y) in emb.iter().zip(qvec.iter()) {
+                    let xf = x as f64;
+                    let yf = y as f64;
+                    dot += xf * yf;
+                    na += xf * xf;
+                    nb += yf * yf;
+                }
+                let denom = na.sqrt() * nb.sqrt();
+                if denom <= 1e-24 || !denom.is_finite() || !dot.is_finite() {
+                    return None;
+                }
+                Some((1.0 - (dot / denom).clamp(-1.0, 1.0)) as f32)
             }
-            // `fuse_hybrid_rrf` ranks ascending distance; negate dot product so higher dot == rank 1!
-            let neg = (-dot) as f32;
-            neg.is_finite().then_some(neg)
+            VectorDistanceOp::L2 => {
+                let mut sum_sq = 0.0f64;
+                for (&x, &y) in emb.iter().zip(qvec.iter()) {
+                    let d = (x as f64) - (y as f64);
+                    sum_sq += d * d;
+                }
+                let d = sum_sq.sqrt() as f32;
+                d.is_finite().then_some(d)
+            }
+            VectorDistanceOp::Dot => {
+                let mut dot = 0.0f64;
+                for (&x, &y) in emb.iter().zip(qvec.iter()) {
+                    dot += (x as f64) * (y as f64);
+                }
+                // `fuse_hybrid_rrf` ranks ascending distance; negate dot product so higher dot == rank 1!
+                let neg = (-dot) as f32;
+                neg.is_finite().then_some(neg)
+            }
         }
-    }
 }
 
 /// Out-of-line Track 3C Cost-Based Hybrid / Vector / BM25 Top-K Executor (`#[inline(never)]`).
@@ -103142,9 +103236,9 @@ mod tests {
                         res.rows[ri][col].as_f64().unwrap().to_bits(),
                         crate::eval::stats::percentile(vals, pct).to_bits(),
                         "{lbl} {name}: {fname}"
-                    );
-                }
+                );
             }
+        }
         }
 
         // Spill-config check: force spill on BOTH vectorized GROUP BY and SELECT DISTINCT row-path GROUP BY!

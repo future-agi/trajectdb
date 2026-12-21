@@ -36,17 +36,17 @@ use crate::codec::base64::{base64_decode, base64_encode, hex_encode};
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::aead::KeyRing;
 use crate::error::{DbError, Result};
-use crate::model::ids::{now_unix_nanos, Rng64, SpanId, TraceId};
-use crate::model::span::{lww_winner_replaces, Span, SpanLwwKey};
+use crate::model::ids::{Rng64, SpanId, TraceId, now_unix_nanos};
+use crate::model::span::{Span, SpanLwwKey, lww_winner_replaces};
 use crate::storage::bloom::BloomFilter;
 use crate::storage::columnar_seg::{ColumnarSegment, SegmentZoneMap};
 use crate::storage::deletion_vec::RoaringBitmap32;
 use crate::storage::fst_index::{
-    is_unicode_fold_queryable, tidx_key_for_segment_key, FstQueryScope, SegmentFstIndex,
+    FstQueryScope, SegmentFstIndex, is_unicode_fold_queryable, tidx_key_for_segment_key,
 };
 use crate::storage::object_store::{
-    plan_coalesced_ranges, ByteRange, CoalescedGetStats, ObjectStore,
-    DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_MERGED_BYTES,
+    ByteRange, CoalescedGetStats, DEFAULT_COALESCE_MAX_GAP_BYTES,
+    DEFAULT_COALESCE_MAX_MERGED_BYTES, ObjectStore, plan_coalesced_ranges,
 };
 
 /// Default maximum optimistic-CAS retries with randomized backoff on manifest commit contention.
@@ -378,7 +378,10 @@ fn now_unix_secs() -> u64 {
 /// `ranked_spans` carries `(commit_rank, span)` where higher `commit_rank` represents later commits.
 /// When `retain_tombstones` is `false`, winning tombstones are filtered out; when `true` (partial
 /// compaction), winning tombstones are retained so older uncompacted segments cannot resurrect them.
-fn dedup_lww_spans(ranked_spans: Vec<(usize, Span)>, retain_tombstones: bool) -> (Vec<Span>, usize) {
+fn dedup_lww_spans(
+    ranked_spans: Vec<(usize, Span)>,
+    retain_tombstones: bool,
+) -> (Vec<Span>, usize) {
     if ranked_spans.is_empty() {
         return (Vec::new(), 0);
     }
@@ -393,7 +396,13 @@ fn dedup_lww_spans(ranked_spans: Vec<(usize, Span)>, retain_tombstones: bool) ->
         match winners.get_mut(&key) {
             Some(entry) => {
                 if lww_winner_replaces(entry.0, entry.1, entry.2, ver, del, rank) {
+                    let mut span = span;
+                    if !del && !entry.1 {
+                        span.merge_partial_from(&entry.3);
+                    }
                     *entry = (ver, del, rank, span);
+                } else if !entry.1 && !del {
+                    entry.3.merge_partial_from(&span);
                 }
             }
             None => {
@@ -1030,7 +1039,11 @@ fn discover_latest_manifest_version(
     let hint_version = store
         .get(&current_key)
         .ok()
-        .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
+        .and_then(|b| {
+            std::str::from_utf8(&b)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        })
         .unwrap_or(0);
 
     let mut start = hint_version.max(known_min_version);
@@ -1369,13 +1382,9 @@ pub fn gc_orphan_segments(
     prefix: &str,
     grace_period_secs: u64,
 ) -> Result<GcStats> {
-    gc_orphan_segments_checked(
-        store,
-        prefix,
-        grace_period_secs,
-        now_unix_secs(),
-        |k| store.last_modified_secs(k),
-    )
+    gc_orphan_segments_checked(store, prefix, grace_period_secs, now_unix_secs(), |k| {
+        store.last_modified_secs(k)
+    })
 }
 
 /// Receipt returned by [`StatelessS3Ingestor::ingest_spans`],
@@ -2258,8 +2267,8 @@ impl StatelessIngestorCore {
                     {
                         merged_segments.insert(pos, restored.clone());
                         pos += 1;
-                    }
                 }
+            }
             }
 
             let format = if write_full {
@@ -2706,11 +2715,9 @@ impl StatelessS3Ingestor {
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let prior_len = guard.spans.len();
-            if let Err(e) = guard.push_all_bounded(
-                spans,
-                incoming_bytes,
-                self.core.config.max_retry_bytes,
-            ) {
+            if let Err(e) =
+                guard.push_all_bounded(spans, incoming_bytes, self.core.config.max_retry_bytes)
+            {
                 self.core
                     .backpressure_rejections
                     .fetch_add(1, Ordering::Relaxed);
@@ -2858,11 +2865,9 @@ impl StatelessS3Ingestor {
                 .buffer
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if let Err(e) = guard.push_all_bounded(
-                spans,
-                incoming_bytes,
-                self.core.config.max_retry_bytes,
-            ) {
+            if let Err(e) =
+                guard.push_all_bounded(spans, incoming_bytes, self.core.config.max_retry_bytes)
+            {
                 self.core
                     .backpressure_rejections
                     .fetch_add(1, Ordering::Relaxed);
@@ -4776,9 +4781,8 @@ impl StatelessS3Reader {
                 let rank = base_rank.saturating_add(row_i);
                 match winners.get_mut(&key) {
                     Some(existing) => {
-                        if lww_winner_replaces(
-                            existing.0, existing.1, existing.2, ver, true, rank,
-                        ) {
+                        if lww_winner_replaces(existing.0, existing.1, existing.2, ver, true, rank)
+                        {
                             *existing = (ver, true, rank, None);
                         }
                     }
@@ -4791,11 +4795,7 @@ impl StatelessS3Reader {
 
         // Scan overlapping segments newest-first (`max_ts DESC`) and early-stop once we hold
         // `max_rows` unique live spans!
-        indexed_segs.sort_by(|a, b| {
-            b.1.max_ts
-                .cmp(&a.1.max_ts)
-                .then_with(|| b.0.cmp(&a.0))
-        });
+        indexed_segs.sort_by(|a, b| b.1.max_ts.cmp(&a.1.max_ts).then_with(|| b.0.cmp(&a.0)));
 
         for (seg_idx, seg_meta) in indexed_segs {
             if live_count >= max_rows {
@@ -4884,7 +4884,11 @@ impl StatelessS3Reader {
         limit: usize,
         predicate: impl Fn(&Span) -> bool,
     ) -> Result<ProgressiveScanResult> {
-        self.scan_progressive_newest_first_filtered(limit, &StatelessScanFilter::default(), predicate)
+        self.scan_progressive_newest_first_filtered(
+            limit,
+            &StatelessScanFilter::default(),
+            predicate,
+        )
     }
 
     /// Progressive backward-in-time scan with structured zonemap + Bloom filter pushdown prior to
@@ -4974,10 +4978,8 @@ impl StatelessS3Reader {
                 seg_meta.segment_id,
                 &seg_meta.object_key,
             )?;
-            let seg = ColumnarSegment::open_with_keyring(
-                &lease.path,
-                self.key_ring.as_deref().cloned(),
-            )?;
+            let seg =
+                ColumnarSegment::open_with_keyring(&lease.path, self.key_ring.as_deref().cloned())?;
             if !filter.matches_zonemap(&seg.zonemap) {
                 drop(seg);
                 segments_pruned_zonemap += 1;
@@ -5035,10 +5037,8 @@ impl StatelessS3Reader {
                 seg_meta.segment_id,
                 &seg_meta.object_key,
             )?;
-            let seg = ColumnarSegment::open_with_keyring(
-                &lease.path,
-                self.key_ring.as_deref().cloned(),
-            )?;
+            let seg =
+                ColumnarSegment::open_with_keyring(&lease.path, self.key_ring.as_deref().cloned())?;
             let spans = seg.read_all_spans()?;
             drop(seg);
             for sp in spans {

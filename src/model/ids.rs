@@ -23,10 +23,18 @@ pub const ATTR_RAW_PARENT_SPAN_ID: &str = "__trajectdb_raw_parent_span_id";
 /// (canonical `col=val[;col2=val2]` sorted by column name, `TRA-13`). Clients can NEVER set or
 /// spoof this key; it is stripped/rejected on every ingest entrypoint and hidden from public JSON.
 pub const ATTR_RLS_TENANT_SCOPE: &str = "__trajectdb_rls_scope";
+/// Internal attribute key recording comma-separated fields omitted on a partial span JSON payload
+/// (e.g. `start_ns,end_ns,kind,status`) so LWW merges preserve earlier values instead of overwriting
+/// them with parser defaults. Hidden from public JSON/SQL output.
+pub const ATTR_PARTIAL_OMITTED: &str = "__trajectdb_partial_omitted";
+/// Internal attribute key recording comma-separated fields explicitly cleared (`null` / `""` /
+/// `[]` / `{}`) on a partial span JSON payload so LWW merges honor explicit clears while still
+/// preserving omitted fields. Hidden from public JSON/SQL output.
+pub const ATTR_PARTIAL_CLEARED: &str = "__trajectdb_partial_cleared";
 
-/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs or
-/// server-stamped RLS tenant scope) that must be stripped/rejected on client ingest and hidden
-/// from public JSON `attributes` output.
+/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs,
+/// server-stamped RLS tenant scope, or partial-update merge hints) that must be stripped/rejected
+/// on client ingest and hidden from public JSON `attributes` output.
 #[inline]
 pub fn is_internal_raw_id_attr(key: &str) -> bool {
     matches!(
@@ -35,6 +43,8 @@ pub fn is_internal_raw_id_attr(key: &str) -> bool {
             | ATTR_RAW_TRACE_ID
             | ATTR_RAW_PARENT_SPAN_ID
             | ATTR_RLS_TENANT_SCOPE
+            | ATTR_PARTIAL_OMITTED
+            | ATTR_PARTIAL_CLEARED
     )
 }
 

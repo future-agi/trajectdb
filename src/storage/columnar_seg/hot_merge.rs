@@ -55,9 +55,9 @@ impl ColumnarStore {
             std::collections::BTreeMap::new();
         for (idx, s) in self.segments.iter().enumerate() {
             if !s.is_cold_remote()
-                && !pinned(s.zonemap.segment_id)
-                && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
-                && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+                    && !pinned(s.zonemap.segment_id)
+                    && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
+                    && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
                 && let Some(bucket) = segment_watermark_bucket(
                     s.zonemap.min_lsn,
                     s.zonemap.max_lsn,
@@ -71,27 +71,27 @@ impl ColumnarStore {
         // (each batch <= 256k spans AND <= 96 MiB disk), never mixing across active watermarks.
         let mut batches: Vec<Vec<usize>> = Vec::new();
         for (_, small_hot_indices) in by_bucket {
-            let mut curr_batch: Vec<usize> = Vec::new();
-            let mut curr_rows = 0usize;
-            let mut curr_bytes = 0u64;
-            for idx in small_hot_indices {
-                let rc = self.segments[idx].zonemap.row_count as usize;
-                let sz = self.segments[idx].file_size_bytes;
-                if !curr_batch.is_empty()
-                    && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                        || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
-                {
-                    batches.push(std::mem::take(&mut curr_batch));
-                    curr_rows = 0;
-                    curr_bytes = 0;
-                }
-                curr_batch.push(idx);
-                curr_rows += rc;
-                curr_bytes = curr_bytes.saturating_add(sz);
+        let mut curr_batch: Vec<usize> = Vec::new();
+        let mut curr_rows = 0usize;
+        let mut curr_bytes = 0u64;
+        for idx in small_hot_indices {
+            let rc = self.segments[idx].zonemap.row_count as usize;
+            let sz = self.segments[idx].file_size_bytes;
+            if !curr_batch.is_empty()
+                && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
+                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+            {
+                batches.push(std::mem::take(&mut curr_batch));
+                curr_rows = 0;
+                curr_bytes = 0;
             }
-            if !curr_batch.is_empty() {
-                batches.push(curr_batch);
-            }
+            curr_batch.push(idx);
+            curr_rows += rc;
+            curr_bytes = curr_bytes.saturating_add(sz);
+        }
+        if !curr_batch.is_empty() {
+            batches.push(curr_batch);
+        }
         }
         // Only compact batches with >= 2 segments
         let active_batches: Vec<Vec<usize>> =
@@ -217,9 +217,19 @@ impl HotMergePlan {
                             v.insert((ver, del, rank, sp));
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            let (cur_ver, cur_del, cur_rank, _) = o.get();
+                            let (cur_ver, cur_del, cur_rank, cur_sp) = o.get_mut();
                             if lww_winner_replaces(*cur_ver, *cur_del, *cur_rank, ver, del, rank) {
-                                o.insert((ver, del, rank, sp));
+                                // A newer partial update keeps the fields it leaves unset.
+                                let mut sp = sp;
+                                if !del && !*cur_del {
+                                    sp.merge_partial_from(cur_sp);
+                                }
+                                *cur_ver = ver;
+                                *cur_del = del;
+                                *cur_rank = rank;
+                                *cur_sp = sp;
+                            } else if !*cur_del && !del {
+                                cur_sp.merge_partial_from(&sp);
                             }
                         }
                     }

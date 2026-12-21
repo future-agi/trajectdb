@@ -23,11 +23,9 @@ use std::time::{Duration, Instant};
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::aead::KeyRing;
 use crate::error::{DbError, Result};
-use crate::model::ids::{
-    now_unix_nanos, SpanId, TraceId, ATTR_RAW_SPAN_ID, ATTR_RLS_TENANT_SCOPE,
-};
-use crate::model::span::{lww_winner_replaces, Span, SpanLwwKey};
-use crate::storage::catalog_v3::{CatalogV3, SegmentCatalogInput, DEFAULT_MAX_CACHED_LEAVES};
+use crate::model::ids::{ATTR_RAW_SPAN_ID, ATTR_RLS_TENANT_SCOPE, SpanId, TraceId, now_unix_nanos};
+use crate::model::span::{Span, SpanLwwKey, lww_winner_replaces};
+use crate::storage::catalog_v3::{CatalogV3, DEFAULT_MAX_CACHED_LEAVES, SegmentCatalogInput};
 use crate::storage::columnar_seg::{ColMask, ColumnarSegment, ColumnarStore};
 use crate::storage::eval_lsm::EvalLsmStore;
 use crate::storage::object_store::ObjectStore;
@@ -585,7 +583,11 @@ impl ManifestCatalog {
             .store
             .get(&self.floor_hint_key())
             .ok()
-            .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
+            .and_then(|b| {
+                std::str::from_utf8(&b)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
             .unwrap_or(0);
         let hint_key = self.latest_hint_key();
         if let Ok(hint_bytes) = self.store.get(&hint_key)
@@ -662,7 +664,11 @@ impl ManifestCatalog {
             .store
             .get(&hint_key)
             .ok()
-            .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
+            .and_then(|b| {
+                std::str::from_utf8(&b)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
             .unwrap_or(0);
         if epoch > cur_latest {
             let _ = self.store.put(&hint_key, epoch.to_string().as_bytes());
@@ -747,7 +753,11 @@ impl ManifestCatalog {
                 .store
                 .get(&self.floor_hint_key())
                 .ok()
-                .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
+                .and_then(|b| {
+                    std::str::from_utf8(&b)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })
                 .unwrap_or(0);
             let new_floor = prev_floor.max(oldest_ep.saturating_sub(1));
             if new_floor > prev_floor {
@@ -816,11 +826,9 @@ impl ManifestCatalog {
                 let mut live_catl3_leaves: HashSet<String> = HashSet::new();
                 let mut all_surviving_cat_roots_loaded = true;
                 for rk in &surviving_cat_roots {
-                    match self
-                        .store
-                        .get(rk)
-                        .and_then(|b| CatalogV3::deserialize_root_manifest(&b, self.key_ring.as_ref()))
-                    {
+                    match self.store.get(rk).and_then(|b| {
+                        CatalogV3::deserialize_root_manifest(&b, self.key_ring.as_ref())
+                    }) {
                         Ok(root) => {
                             for sb in root.super_blocks {
                                 live_catl3_leaves.insert(sb.leaf_object_key);
@@ -1055,11 +1063,8 @@ impl ManifestCatalog {
                 next_seg_id = next_seg_id.max(ns.segment_id + 1);
                 max_lsn = max_lsn.max(ns.max_lsn);
             }
-            let (inline_segs, seg_refs) = self.maybe_partition_segments(
-                next_epoch,
-                merged,
-                base.segment_list_refs.clone(),
-            )?;
+            let (inline_segs, seg_refs) =
+                self.maybe_partition_segments(next_epoch, merged, base.segment_list_refs.clone())?;
             let mut merged_eval = base.eval_ssts.clone();
             let existing_eval_keys: HashSet<&str> =
                 base.eval_ssts.iter().map(|s| s.object_key.as_str()).collect();
@@ -3062,12 +3067,12 @@ where
             )
         {
             by_bucket.entry(bucket).or_default().push(s.clone());
-        }
+    }
     }
     for (_, mut mixed) in by_bucket {
         if mixed.len() >= min_req {
-            mixed.sort_by_key(|s| s.zonemap.segment_id);
-            mixed.truncate(config.max_segments_per_cycle.max(1));
+    mixed.sort_by_key(|s| s.zonemap.segment_id);
+    mixed.truncate(config.max_segments_per_cycle.max(1));
             return mixed;
         }
     }
@@ -3107,9 +3112,9 @@ where
         std::collections::BTreeMap::new();
     for (idx, s) in snapshot.iter().enumerate() {
         if !s.is_cold_remote()
-            && !is_pinned(s.zonemap.segment_id)
-            && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
-            && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+                && !is_pinned(s.zonemap.segment_id)
+                && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
+                && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
             && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
                 s.zonemap.min_lsn,
                 s.zonemap.max_lsn,
@@ -3125,27 +3130,27 @@ where
 
     let mut batches: Vec<Vec<usize>> = Vec::new();
     for (_, small_hot_indices) in by_bucket {
-        let mut curr_batch: Vec<usize> = Vec::new();
-        let mut curr_rows = 0usize;
-        let mut curr_bytes = 0u64;
-        for idx in small_hot_indices {
-            let rc = snapshot[idx].zonemap.row_count as usize;
-            let sz = snapshot[idx].file_size_bytes;
-            if !curr_batch.is_empty()
-                && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
-            {
-                batches.push(std::mem::take(&mut curr_batch));
-                curr_rows = 0;
-                curr_bytes = 0;
-            }
-            curr_batch.push(idx);
-            curr_rows += rc;
-            curr_bytes = curr_bytes.saturating_add(sz);
+    let mut curr_batch: Vec<usize> = Vec::new();
+    let mut curr_rows = 0usize;
+    let mut curr_bytes = 0u64;
+    for idx in small_hot_indices {
+        let rc = snapshot[idx].zonemap.row_count as usize;
+        let sz = snapshot[idx].file_size_bytes;
+        if !curr_batch.is_empty()
+            && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
+                || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+        {
+            batches.push(std::mem::take(&mut curr_batch));
+            curr_rows = 0;
+            curr_bytes = 0;
         }
-        if !curr_batch.is_empty() {
-            batches.push(curr_batch);
-        }
+        curr_batch.push(idx);
+        curr_rows += rc;
+        curr_bytes = curr_bytes.saturating_add(sz);
+    }
+    if !curr_batch.is_empty() {
+        batches.push(curr_batch);
+    }
     }
     let active_batches: Vec<Vec<usize>> = batches.into_iter().filter(|b| b.len() >= 2).collect();
     if active_batches.is_empty() {
@@ -3187,9 +3192,18 @@ where
                             v.insert((ver, del, rank, sp));
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            let (cur_ver, cur_del, cur_rank, _) = o.get();
+                            let (cur_ver, cur_del, cur_rank, cur_sp) = o.get_mut();
                             if lww_winner_replaces(*cur_ver, *cur_del, *cur_rank, ver, del, rank) {
-                                o.insert((ver, del, rank, sp));
+                                let mut sp = sp;
+                                if !del && !*cur_del {
+                                    sp.merge_partial_from(cur_sp);
+                                }
+                                *cur_ver = ver;
+                                *cur_del = del;
+                                *cur_rank = rank;
+                                *cur_sp = sp;
+                            } else if !*cur_del && !del {
+                                cur_sp.merge_partial_from(&sp);
                             }
                         }
                     }
@@ -3341,33 +3355,33 @@ where
         total_segs
     };
     for (_, mut unpinned) in by_bucket {
-        if unpinned.is_empty() {
+    if unpinned.is_empty() {
             continue;
-        }
-        unpinned.sort_by_key(|s| s.zonemap.segment_id);
-        let cfg = AutoTenantCompactorConfig::default()
-            .with_min_mixed_segments(1)
-            .with_tenant_split_threshold_rows(target_rows.clamp(16_384, 524_288))
-            .with_max_segments_per_cycle(unpinned.len().max(1));
-        let out_dir = columnar.dir().to_path_buf();
-        let key_ring = columnar.key_ring_clone();
-        let Some(plan) = build_tenant_repack_offlock(
-            &unpinned,
+    }
+    unpinned.sort_by_key(|s| s.zonemap.segment_id);
+    let cfg = AutoTenantCompactorConfig::default()
+        .with_min_mixed_segments(1)
+        .with_tenant_split_threshold_rows(target_rows.clamp(16_384, 524_288))
+        .with_max_segments_per_cycle(unpinned.len().max(1));
+    let out_dir = columnar.dir().to_path_buf();
+    let key_ring = columnar.key_ring_clone();
+    let Some(plan) = build_tenant_repack_offlock(
+        &unpinned,
             total_arg,
-            &out_dir,
-            &cfg,
-            key_ring,
-            merkle_handle,
-            || Ok(columnar.reserve_offlock_flush_slot()),
-        )?
-        else {
+        &out_dir,
+        &cfg,
+        key_ring,
+        merkle_handle,
+        || Ok(columnar.reserve_offlock_flush_slot()),
+    )?
+    else {
             continue;
-        };
-        let in_cnt = plan.replaced_segments.len();
-        drop(unpinned);
+    };
+    let in_cnt = plan.replaced_segments.len();
+    drop(unpinned);
         if plan.commit_to_columnar_store_with_pin_check(columnar, &is_pinned)? {
             total_repacked = total_repacked.saturating_add(in_cnt);
-        }
+    }
     }
     Ok(total_repacked)
 }
@@ -3720,10 +3734,16 @@ where
                         match merged.get_mut(&k) {
                             Some((ev, edel, erank, esp)) => {
                                 if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
+                                    let mut sp = sp;
+                                    if !del && !*edel {
+                                        sp.merge_partial_from(esp);
+                                    }
                                     *ev = v;
                                     *edel = del;
                                     *erank = rank;
                                     *esp = sp;
+                                } else if !*edel && !del {
+                                    esp.merge_partial_from(&sp);
                                 }
                             }
                             None => {
@@ -3887,15 +3907,11 @@ pub fn run_auto_compaction_pass_on_stores(
     if !selected.is_empty() {
         let dir = columnar.dir().to_path_buf();
         let kr = columnar.key_ring_clone();
-        if let Some(plan) = build_tenant_repack_offlock(
-            &selected,
-            total_segs,
-            &dir,
-            config,
-            kr,
-            None,
-            || Ok(columnar.reserve_offlock_flush_slot()),
-        )? {
+        if let Some(plan) =
+            build_tenant_repack_offlock(&selected, total_segs, &dir, config, kr, None, || {
+                Ok(columnar.reserve_offlock_flush_slot())
+            })?
+        {
             let in_cnt = plan.replaced_segments.len();
             let out_cnt = plan.new_segments.len();
             let pure_cnt = plan.tenant_pure_segments_created;
@@ -4010,10 +4026,7 @@ pub struct AutoTenantCompactorHandle {
 impl AutoTenantCompactorHandle {
     /// Spawn the named background auto-compactor thread driven by a caller-provided pass closure
     /// (enabling `engine.rs` to perform off-lock repacking + brief atomic manifest swaps!).
-    pub fn spawn_with_callback<F>(
-        config: AutoTenantCompactorConfig,
-        pass_fn: F,
-    ) -> Result<Self>
+    pub fn spawn_with_callback<F>(config: AutoTenantCompactorConfig, pass_fn: F) -> Result<Self>
     where
         F: Fn() -> Result<AutoCompactionPassResult> + Send + 'static,
     {
@@ -4248,7 +4261,12 @@ mod tests {
         for i in 0..60u64 {
             let tid = TraceId::new_random();
             let s1 = make_test_span(tid, SpanId::new_random(), base_ns + i * 100, None);
-            let s2 = make_test_span(tid, SpanId::new_random(), base_ns + i * 100 + 50, Some("proj_z"));
+            let s2 = make_test_span(
+                tid,
+                SpanId::new_random(),
+                base_ns + i * 100 + 50,
+                Some("proj_z"),
+            );
             all_spans.push(s1);
             all_spans.push(s2);
         }

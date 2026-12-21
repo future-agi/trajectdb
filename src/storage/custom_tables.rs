@@ -4582,10 +4582,10 @@ impl CompiledRegexpReplace {
                 if full_re.replace_into(s, replacement, false, scratch) {
                     scratch.as_slice()
                 } else {
-                    b
-                }
+                b
             }
         }
+    }
     }
 
     /// The memo slot value for dictionary entry `b`: `None` when the result is `b` itself.
@@ -26632,8 +26632,17 @@ impl CustomTableStore {
     /// Compact a custom table (applying LWW deduplication for ReplacingMergeTree,
     /// enforcing `TTL` row expiration, and re-sorting `.ctseg` segments by `ORDER BY`).
     pub fn compact_table(&self, table: &str) -> Result<CustomTableCompactionReport> {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        self.compact_table_at(table, now_ns)
+    }
+
+    /// Compact a custom table evaluating any configured `TTL` rules against `now_ns`.
+    pub fn compact_table_at(&self, table: &str, now_ns: i64) -> Result<CustomTableCompactionReport> {
         let lease = self.tables.lease(table, false)?;
-        let report = lease.rewrite(table, |state| self.compact_snapshot(table, state),
+        let report = lease.rewrite(table, |state| self.compact_snapshot(table, state, now_ns),
             || init_wal_file(&self.wal_path(table)))?;
         // A compaction to empty appends a catalog delta; checkpoint with no lease held.
         drop(lease);
@@ -26641,7 +26650,12 @@ impl CustomTableStore {
         Ok(report)
     }
 
-    fn compact_snapshot(&self, table: &str, state: &mut TableState) -> Result<CustomTableCompactionReport> {
+    fn compact_snapshot(
+        &self,
+        table: &str,
+        state: &mut TableState,
+        now_ns: i64,
+    ) -> Result<CustomTableCompactionReport> {
         let rows_before = state.total_row_count();
         let table_name = state.schema.name.clone();
 
@@ -26784,10 +26798,6 @@ impl CustomTableStore {
                 (all_rows, 0)
             };
         if let Some(ref ttl) = ttl_spec {
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
             let before_ttl = compacted.len();
             let mut surviving = Vec::with_capacity(before_ttl);
             for row in compacted {
@@ -26817,6 +26827,23 @@ impl CustomTableStore {
             rows_after,
             tombstones_purged,
         })
+    }
+
+    /// Enforce configured `TTL` delete policies across all custom tables at `now_ns`.
+    /// Returns the total number of expired rows purged.
+    pub fn enforce_ttl_all(&self, now_ns: i64) -> Result<usize> {
+        let ttl_tables: Vec<String> = self
+            .list_tables()?
+            .into_iter()
+            .filter(|s| s.ttl.is_some())
+            .map(|s| s.name)
+            .collect();
+        let mut total_purged = 0usize;
+        for name in ttl_tables {
+            let rep = self.compact_table_at(&name, now_ns)?;
+            total_purged = total_purged.saturating_add(rep.tombstones_purged);
+        }
+        Ok(total_purged)
     }
 
     /// Zero-`BTreeMap` parallel columnar compaction for plain `MergeTree` tables:
@@ -48986,9 +49013,9 @@ fn compile_ct_pred_plan<'a>(
                             groups.push(fused);
                         }
                     } else {
-                        or_groups.push(compiled_branches);
-                    }
+                    or_groups.push(compiled_branches);
                 }
+            }
             }
             CtColPred::ColCmp {
                 left_col,
@@ -99017,9 +99044,9 @@ fn has_later_valid_wal_frame(raw: &[u8], start: usize) -> bool {
             _ => false,
         };
         if format_ok && crc32c(payload) == expected_crc {
-            return true;
+                return true;
+            }
         }
-    }
     false
 }
 

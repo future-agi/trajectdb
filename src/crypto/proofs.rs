@@ -92,11 +92,12 @@ fn u64_to_json(v: u64) -> JsonValue {
 }
 
 fn parse_hex_32(val: &JsonValue, field: &str) -> Result<[u8; 32]> {
-    let s = val
-        .as_str()
-        .ok_or_else(|| DbError::InvalidArgument(format!("proof field '{field}' must be hex string")))?;
-    let bytes = hex_decode(s.trim())
-        .map_err(|e| DbError::InvalidArgument(format!("invalid hex in proof field '{field}': {e}")))?;
+    let s = val.as_str().ok_or_else(|| {
+        DbError::InvalidArgument(format!("proof field '{field}' must be hex string"))
+    })?;
+    let bytes = hex_decode(s.trim()).map_err(|e| {
+        DbError::InvalidArgument(format!("invalid hex in proof field '{field}': {e}"))
+    })?;
     if bytes.len() != 32 {
         return Err(DbError::InvalidArgument(format!(
             "proof field '{field}' must be 32 bytes (64 hex chars), got {}",
@@ -109,11 +110,16 @@ fn parse_hex_32(val: &JsonValue, field: &str) -> Result<[u8; 32]> {
 }
 
 fn require_field<'a>(obj: &'a BTreeMap<String, JsonValue>, name: &str) -> Result<&'a JsonValue> {
-    obj.get(name)
-        .ok_or_else(|| DbError::InvalidArgument(format!("proof JSON missing required field '{name}'")))
+    obj.get(name).ok_or_else(|| {
+        DbError::InvalidArgument(format!("proof JSON missing required field '{name}'"))
+    })
 }
 
-fn require_bounded_str(obj: &BTreeMap<String, JsonValue>, name: &str, label: &str) -> Result<String> {
+fn require_bounded_str(
+    obj: &BTreeMap<String, JsonValue>,
+    name: &str,
+    label: &str,
+) -> Result<String> {
     let s = require_field(obj, name)?
         .as_str()
         .ok_or_else(|| DbError::InvalidArgument(format!("{label} '{name}' must be string")))?;
@@ -231,7 +237,10 @@ impl HybridPqSignature {
 
     pub fn to_json_value(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        m.insert("version".into(), JsonValue::String(HYBRID_PQ_SIG_VERSION.into()));
+        m.insert(
+            "version".into(),
+            JsonValue::String(HYBRID_PQ_SIG_VERSION.into()),
+        );
         m.insert(
             "ed25519_sig".into(),
             JsonValue::String(hex_encode(&self.ed25519_sig)),
@@ -362,14 +371,18 @@ impl HybridPqVerifyingKey {
     }
 
     pub fn from_hex(hex: &str) -> Result<Self> {
-        let bytes = hex_decode(hex.trim())
-            .map_err(|e| DbError::InvalidArgument(format!("invalid HybridPqVerifyingKey hex: {e}")))?;
+        let bytes = hex_decode(hex.trim()).map_err(|e| {
+            DbError::InvalidArgument(format!("invalid HybridPqVerifyingKey hex: {e}"))
+        })?;
         Self::from_bytes(&bytes)
     }
 
     pub fn to_json_value(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        m.insert("version".into(), JsonValue::String(HYBRID_PQ_PK_VERSION.into()));
+        m.insert(
+            "version".into(),
+            JsonValue::String(HYBRID_PQ_PK_VERSION.into()),
+        );
         m.insert("key_id".into(), JsonValue::String(self.key_id()));
         m.insert(
             "ed25519_pk".into(),
@@ -586,7 +599,11 @@ impl HybridPqSigningKey {
     }
 
     /// Deterministically sign `message` (`ML-DSA-65` `rnd = [0u8; 32]` + RFC 8032 `Ed25519`).
-    pub fn sign_deterministic(&self, domain_label: &str, message: &[u8]) -> Result<HybridPqSignature> {
+    pub fn sign_deterministic(
+        &self,
+        domain_label: &str,
+        message: &[u8],
+    ) -> Result<HybridPqSignature> {
         let ctx = build_hybrid_context(domain_label)?;
         let fp = self.verifying_key.fingerprint();
         let input = build_hybrid_signing_input(&fp, domain_label, message);
@@ -715,6 +732,88 @@ impl TraceMerkleTree {
             entries: entries.to_vec(),
             layers,
         })
+    }
+
+    /// Build binary BLAKE3 Merkle tree layers directly from precomputed 32-byte leaf hashes
+    /// (`O(N)` BLAKE3 pair hashing, zero `TraceLeafEntry` clones).
+    ///
+    /// Identical to [`Self::build`]: unpaired right-most nodes on odd-width levels are promoted
+    /// directly without duplication.
+    pub fn build_hash_layers(leaves: Vec<[u8; 32]>) -> Result<Vec<Vec<[u8; 32]>>> {
+        if leaves.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "cannot build TraceMerkleTree from empty entries".into(),
+            ));
+        }
+        let mut layers = Vec::new();
+        layers.push(leaves);
+        while layers.last().unwrap().len() > 1 {
+            let prev = layers.last().unwrap();
+            let next_len = prev.len().div_ceil(2);
+            let mut next = Vec::with_capacity(next_len);
+            let mut i = 0usize;
+            while i < prev.len() {
+                if i + 1 < prev.len() {
+                    next.push(hash_merkle_node(&prev[i], &prev[i + 1]));
+                } else {
+                    next.push(prev[i]);
+                }
+                i += 2;
+            }
+            layers.push(next);
+        }
+        Ok(layers)
+    }
+
+    /// Generate a verifiable [`TraceInclusionProof`] for `leaf_index` from prebuilt hash layers
+    /// and the target [`TraceLeafEntry`] (`O(log N)` sibling extraction, zero entry clones).
+    pub fn prove_from_layers(
+        layers: &[Vec<[u8; 32]>],
+        leaf_index: usize,
+        entry: &TraceLeafEntry,
+        attestation_key: &[u8; 32],
+    ) -> Result<TraceInclusionProof> {
+        let tree_size = layers.first().map_or(0, Vec::len);
+        if tree_size == 0 || leaf_index >= tree_size {
+            return Err(DbError::InvalidArgument(format!(
+                "leaf_index {leaf_index} out of bounds for tree_size {tree_size}"
+            )));
+        }
+        let leaf_hash = layers[0][leaf_index];
+        let top = layers.last().unwrap()[0];
+        let merkle_root = commit_merkle_root(tree_size as u64, &top);
+        let mut siblings = Vec::with_capacity(layers.len().saturating_sub(1));
+
+        let mut idx = leaf_index;
+        for layer in &layers[..layers.len() - 1] {
+            if idx.is_multiple_of(2) {
+                if idx + 1 < layer.len() {
+                    siblings.push((true, layer[idx + 1]));
+                }
+            } else {
+                siblings.push((false, layer[idx - 1]));
+            }
+            idx /= 2;
+        }
+
+        let mut proof = TraceInclusionProof {
+            version: INCLUSION_PROOF_VERSION.to_string(),
+            leaf_hash,
+            siblings,
+            merkle_root,
+            leaf_index: leaf_index as u64,
+            tree_size: tree_size as u64,
+            trace_id: entry.trace_id.clone(),
+            tenant_id: entry.tenant_id.clone(),
+            span_count: entry.span_count,
+            content_hash: entry.content_hash,
+            sealed_at_ns: entry.sealed_at_ns,
+            attestation_mac: [0u8; 32],
+            hybrid_pq_signature: None,
+            signer_public_key_id: None,
+        };
+        proof.attestation_mac = compute_inclusion_attestation_mac(&proof, attestation_key);
+        Ok(proof)
     }
 
     /// Return the 32-byte BLAKE3 Merkle root committing `tree_size` and every leaf in this tree.
@@ -1142,9 +1241,15 @@ impl TraceInclusionProof {
 
     pub fn to_json_value(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        m.insert("proof_type".into(), JsonValue::String("trace_inclusion".into()));
+        m.insert(
+            "proof_type".into(),
+            JsonValue::String("trace_inclusion".into()),
+        );
         m.insert("version".into(), JsonValue::String(self.version.clone()));
-        m.insert("leaf_hash".into(), JsonValue::String(hex_encode(&self.leaf_hash)));
+        m.insert(
+            "leaf_hash".into(),
+            JsonValue::String(hex_encode(&self.leaf_hash)),
+        );
         let sibs: Vec<JsonValue> = self
             .siblings
             .iter()
@@ -1156,13 +1261,22 @@ impl TraceInclusionProof {
             })
             .collect();
         m.insert("siblings".into(), JsonValue::Array(sibs));
-        m.insert("merkle_root".into(), JsonValue::String(hex_encode(&self.merkle_root)));
+        m.insert(
+            "merkle_root".into(),
+            JsonValue::String(hex_encode(&self.merkle_root)),
+        );
         m.insert("leaf_index".into(), u64_to_json(self.leaf_index));
         m.insert("tree_size".into(), u64_to_json(self.tree_size));
         m.insert("trace_id".into(), JsonValue::String(self.trace_id.clone()));
-        m.insert("tenant_id".into(), JsonValue::String(self.tenant_id.clone()));
+        m.insert(
+            "tenant_id".into(),
+            JsonValue::String(self.tenant_id.clone()),
+        );
         m.insert("span_count".into(), u64_to_json(self.span_count));
-        m.insert("content_hash".into(), JsonValue::String(hex_encode(&self.content_hash)));
+        m.insert(
+            "content_hash".into(),
+            JsonValue::String(hex_encode(&self.content_hash)),
+        );
         m.insert("sealed_at_ns".into(), u64_to_json(self.sealed_at_ns));
         m.insert(
             "attestation_mac".into(),
@@ -1172,7 +1286,10 @@ impl TraceInclusionProof {
             m.insert("hybrid_pq_signature".into(), sig.to_json_value());
         }
         if let Some(ref kid) = self.signer_public_key_id {
-            m.insert("signer_public_key_id".into(), JsonValue::String(kid.clone()));
+            m.insert(
+                "signer_public_key_id".into(),
+                JsonValue::String(kid.clone()),
+            );
         }
         JsonValue::Object(m)
     }
@@ -1221,9 +1338,9 @@ impl TraceInclusionProof {
             let sm = entry.as_object().ok_or_else(|| {
                 DbError::InvalidArgument("proof sibling entry must be object".into())
             })?;
-            let is_right = require_field(sm, "is_right")?
-                .as_bool()
-                .ok_or_else(|| DbError::InvalidArgument("sibling 'is_right' must be bool".into()))?;
+            let is_right = require_field(sm, "is_right")?.as_bool().ok_or_else(|| {
+                DbError::InvalidArgument("sibling 'is_right' must be bool".into())
+            })?;
             let hash = parse_hex_32(require_field(sm, "hash")?, "siblings[].hash")?;
             siblings.push((is_right, hash));
         }
@@ -1535,11 +1652,20 @@ impl CryptoErasureProof {
 
     pub fn to_json_value(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        m.insert("proof_type".into(), JsonValue::String("crypto_erasure".into()));
+        m.insert(
+            "proof_type".into(),
+            JsonValue::String("crypto_erasure".into()),
+        );
         m.insert("version".into(), JsonValue::String(self.version.clone()));
         m.insert("key_name".into(), JsonValue::String(self.key_name.clone()));
-        m.insert("key_version".into(), JsonValue::Int(self.key_version as i64));
-        m.insert("cipher_suite".into(), JsonValue::String(self.cipher_suite.clone()));
+        m.insert(
+            "key_version".into(),
+            JsonValue::Int(self.key_version as i64),
+        );
+        m.insert(
+            "cipher_suite".into(),
+            JsonValue::String(self.cipher_suite.clone()),
+        );
         m.insert(
             "destroyed_key_fingerprint_blake3".into(),
             JsonValue::String(hex_encode(&self.destroyed_key_fingerprint_blake3)),
@@ -1583,7 +1709,10 @@ impl CryptoErasureProof {
             m.insert("hybrid_pq_signature".into(), sig.to_json_value());
         }
         if let Some(ref kid) = self.signer_public_key_id {
-            m.insert("signer_public_key_id".into(), JsonValue::String(kid.clone()));
+            m.insert(
+                "signer_public_key_id".into(),
+                JsonValue::String(kid.clone()),
+            );
         }
         JsonValue::Object(m)
     }
@@ -1598,9 +1727,9 @@ impl CryptoErasureProof {
         })?;
         let version = require_bounded_str(obj, "version", "erasure proof")?;
         let key_name = require_bounded_str(obj, "key_name", "erasure proof")?;
-        let key_version_u64 = require_field(obj, "key_version")?
-            .as_u64()
-            .ok_or_else(|| DbError::InvalidArgument("erasure proof 'key_version' must be u32".into()))?;
+        let key_version_u64 = require_field(obj, "key_version")?.as_u64().ok_or_else(|| {
+            DbError::InvalidArgument("erasure proof 'key_version' must be u32".into())
+        })?;
         let key_version = u32::try_from(key_version_u64).map_err(|_| {
             DbError::InvalidArgument("erasure proof 'key_version' exceeds u32::MAX".into())
         })?;
