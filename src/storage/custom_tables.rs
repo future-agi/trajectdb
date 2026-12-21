@@ -5519,12 +5519,26 @@ impl CustomColType {
     /// so LWW dedup keys, comparisons, and `MODIFY COLUMN` schema-on-read behave
     /// deterministically (e.g. `1` vs `"1"` on `Int64`/`UInt64`/`String` columns).
     pub fn coerce_value(&self, val: &JsonValue) -> JsonValue {
+        self.coerce_value_inner(val, true)
+    }
+
+    /// Coerce a value read from a historical `.ctseg` column whose segment type differs from the
+    /// current schema type (`ALTER TABLE MODIFY COLUMN`). Keeps `Decimal` read-time evolution on
+    /// the legacy `f64` path so replicas with uncompacted evolved segments never diverge after
+    /// level-2 adoption from replicas whose evolved segments were baked by earlier builds or
+    /// level-1 snapshots/compactions, while write-time `INSERT`/`UPDATE`/`COPY` into `Decimal`
+    /// columns uses [`Self::coerce_value`] and preserves exact precision.
+    fn coerce_value_for_segment_evolution(&self, val: &JsonValue) -> JsonValue {
+        self.coerce_value_inner(val, false)
+    }
+
+    fn coerce_value_inner(&self, val: &JsonValue, exact_decimal: bool) -> JsonValue {
         if matches!(val, JsonValue::Null) {
             return JsonValue::Null;
         }
         match self {
             CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-                inner.coerce_value(val)
+                inner.coerce_value_inner(val, exact_decimal)
             }
             CustomColType::Dynamic => val.clone(),
             CustomColType::Variant(types) => {
@@ -5552,7 +5566,7 @@ impl CustomColType {
                         )
                         | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
                         | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_)) => {
-                            return ty.coerce_value(val);
+                            return ty.coerce_value_inner(val, exact_decimal);
                         }
                         _ => {}
                     }
@@ -5696,7 +5710,9 @@ impl CustomColType {
             },
             CustomColType::Float64 => coerce_f64_with_specials(val),
             CustomColType::Decimal { scale, .. } => {
-                if !crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+                if exact_decimal
+                    && !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+                {
                     match val {
                         JsonValue::Int(i) if i.unsigned_abs() > (1u64 << 53) => {
                             return JsonValue::Int(*i);
@@ -5755,9 +5771,12 @@ impl CustomColType {
                 other => other.clone(),
             },
             CustomColType::Array(inner) => match val {
-                JsonValue::Array(items) => {
-                    JsonValue::Array(items.iter().map(|i| inner.coerce_value(i)).collect())
-                }
+                JsonValue::Array(items) => JsonValue::Array(
+                    items
+                        .iter()
+                        .map(|i| inner.coerce_value_inner(i, exact_decimal))
+                        .collect(),
+                ),
                 JsonValue::String(s) => {
                     let trimmed = s.trim();
                     if trimmed.starts_with('[')
@@ -5765,7 +5784,10 @@ impl CustomColType {
                         && let Ok(JsonValue::Array(items)) = json::parse(trimmed)
                     {
                         return JsonValue::Array(
-                            items.iter().map(|i| inner.coerce_value(i)).collect(),
+                            items
+                                .iter()
+                                .map(|i| inner.coerce_value_inner(i, exact_decimal))
+                                .collect(),
                         );
                     }
                     val.clone()
@@ -5778,7 +5800,7 @@ impl CustomColType {
                         .iter()
                         .enumerate()
                         .map(|(idx, item)| match elem_types.get(idx) {
-                            Some(ty) => ty.coerce_value(item),
+                            Some(ty) => ty.coerce_value_inner(item, exact_decimal),
                             None => item.clone(),
                         })
                         .collect(),
@@ -5794,7 +5816,7 @@ impl CustomColType {
                                 .iter()
                                 .enumerate()
                                 .map(|(idx, item)| match elem_types.get(idx) {
-                                    Some(ty) => ty.coerce_value(item),
+                                    Some(ty) => ty.coerce_value_inner(item, exact_decimal),
                                     None => item.clone(),
                                 })
                                 .collect(),
@@ -5807,7 +5829,7 @@ impl CustomColType {
             CustomColType::Map(_, vty) => match val {
                 JsonValue::Object(map) => JsonValue::Object(
                     map.iter()
-                        .map(|(k, v)| (k.clone(), vty.coerce_value(v)))
+                        .map(|(k, v)| (k.clone(), vty.coerce_value_inner(v, exact_decimal)))
                         .collect(),
                 ),
                 JsonValue::String(s) => {
@@ -5818,7 +5840,7 @@ impl CustomColType {
                     {
                         return JsonValue::Object(
                             map.iter()
-                                .map(|(k, v)| (k.clone(), vty.coerce_value(v)))
+                                .map(|(k, v)| (k.clone(), vty.coerce_value_inner(v, exact_decimal)))
                                 .collect(),
                         );
                     }
@@ -6081,6 +6103,53 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
             .map(JsonValue::Float)
             .unwrap_or_else(|| val.clone()),
         other => other.clone(),
+    }
+}
+
+#[inline]
+fn is_ieee_float_col(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            is_ieee_float_col(inner)
+        }
+        CustomColType::Float32 | CustomColType::Float64 => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn raw_block_may_hold_string_values(raw: &[u8]) -> bool {
+    !matches!(
+        raw.first().copied(),
+        Some(
+            COL_ENC_INT64
+                | COL_ENC_FLOAT64
+                | COL_ENC_BOOL
+                | COL_ENC_U64_SEQ
+                | COL_ENC_INT64_BP128
+                | COL_ENC_U64_SEQ_BP128
+                | COL_ENC_FLOAT64_ALP
+        )
+    )
+}
+
+#[inline]
+fn coerce_segment_read_value(
+    col_type: &CustomColType,
+    raw_val: JsonValue,
+    needs_coerce: bool,
+) -> JsonValue {
+    if needs_coerce {
+        col_type.coerce_value_for_segment_evolution(&raw_val)
+    } else if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+        && matches!(raw_val, JsonValue::String(_))
+        && is_ieee_float_col(col_type)
+    {
+        // Level-2 read-time coercion of legacy String("NaN"/"Infinity"/"-Infinity") baked into
+        // non-evolved Float32/Float64 segments by earlier builds or level-1 rewrites/snapshots.
+        col_type.coerce_value(&raw_val)
+    } else {
+        raw_val
     }
 }
 
@@ -54763,7 +54832,42 @@ fn filter_segment_surviving_rows(
                                 owned_tmp.as_slice()
                             }
                         };
-                        if !filter_raw_block_into_surviving(
+                        if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+                            && is_ieee_float_col(&col_def.col_type)
+                            && raw_block_may_hold_string_values(raw_slice)
+                        {
+                            let active_indices: Vec<usize> = match surviving.take() {
+                                Some(v) => v,
+                                None => (0..row_count).collect(),
+                            };
+                            if active_indices.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            let vals: Vec<JsonValue> = match decode_column_block_selected(
+                                raw_slice,
+                                row_count,
+                                &active_indices,
+                                false,
+                            )? {
+                                DecodedColumn::Json(v) => v,
+                                _ => vec![JsonValue::Null; active_indices.len()],
+                            };
+                            let mut next = Vec::with_capacity(active_indices.len());
+                            for (k, &row_idx) in active_indices.iter().enumerate() {
+                                let effective = coerce_segment_read_value(
+                                    &col_def.col_type,
+                                    vals[k].clone(),
+                                    false,
+                                );
+                                if group.ops.iter().all(|op| op.matches_json(&effective)) {
+                                    next.push(row_idx);
+                                    if group_limit == Some(next.len()) {
+                                        break;
+                                    }
+                                }
+                            }
+                            surviving = Some(next);
+                        } else if !filter_raw_block_into_surviving(
                             raw_slice,
                             row_count,
                             &group.ops,
@@ -54858,7 +54962,7 @@ fn filter_segment_surviving_rows(
                             let effective = if cleared_cutoff.is_some_and(|c| wseq < c) {
                                 col_def.materialize_default()
                             } else {
-                                col_def.col_type.coerce_value(&vals[k])
+                                col_def.col_type.coerce_value_for_segment_evolution(&vals[k])
                             };
                             if group.ops.iter().all(|op| op.matches_json(&effective)) {
                                 next.push(row_idx);
@@ -58049,6 +58153,13 @@ fn filter_segment_surviving_rows_plan(
                 all_viewable = false;
                 break;
             };
+            if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+                && is_ieee_float_col(&schema.columns[ci].col_type)
+                && raw_block_may_hold_string_values(raw_bytes)
+            {
+                all_viewable = false;
+                break;
+            }
             match CtBlockView::parse_cached(
                 raw_bytes,
                 row_count,
@@ -58581,15 +58692,11 @@ fn read_segment_rows_selected(
             }
             if let Some((vals, needs_coerce)) = json_cols.get_mut(&col.col_id) {
                 let raw_val = std::mem::replace(&mut vals[k], JsonValue::Null);
-                let final_val = if *needs_coerce {
-                    col.col_type.coerce_value(&raw_val)
-                } else {
-                    raw_val
-                };
+                let final_val = coerce_segment_read_value(&col.col_type, raw_val, *needs_coerce);
                 row.insert(col.name.clone(), final_val);
                 extra_map.remove(&col.name);
             } else if let Some(promoted) = extra_map.remove(&col.name) {
-                let coerced = col.col_type.coerce_value(&promoted);
+                let coerced = col.col_type.coerce_value_for_segment_evolution(&promoted);
                 row.insert(col.name.clone(), coerced);
             } else {
                 row.insert(col.name.clone(), col.materialize_default());
@@ -96380,6 +96487,14 @@ impl CtTypedCol {
                     vals.push(0.0);
                     ct_push_null_bit(nulls, row_idx, true);
                     true
+                } else if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+                    if let Some(f) = val.and_then(JsonValue::as_f64) {
+                        vals.push(f);
+                        ct_push_null_bit(nulls, row_idx, false);
+                        true
+                    } else {
+                        false
+                    }
                 } else if let Some(JsonValue::Float(f)) = val {
                     vals.push(*f);
                     ct_push_null_bit(nulls, row_idx, false);
@@ -100370,15 +100485,11 @@ fn read_segment_rows_evolved(
                     .get_mut(i)
                     .map(|slot| std::mem::replace(slot, JsonValue::Null))
                     .unwrap_or(JsonValue::Null);
-                let final_val = if *needs_coerce {
-                    col.col_type.coerce_value(&raw_val)
-                } else {
-                    raw_val
-                };
+                let final_val = coerce_segment_read_value(&col.col_type, raw_val, *needs_coerce);
                 row.insert(col.name.clone(), final_val);
                 extra_map.remove(&col.name);
             } else if let Some(promoted) = extra_map.remove(&col.name) {
-                let coerced = col.col_type.coerce_value(&promoted);
+                let coerced = col.col_type.coerce_value_for_segment_evolution(&promoted);
                 row.insert(col.name.clone(), coerced);
             } else {
                 row.insert(col.name.clone(), col.materialize_default());
@@ -100413,7 +100524,16 @@ fn materialize_memtable_row(
     schema: &CustomTableSchema,
     required_names: Option<&HashSet<String>>,
 ) -> StoredRow {
-    if required_names.is_none() && schema.col_cleared_before_seq.is_empty() {
+    let has_level2_float_str =
+        !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && schema.columns.iter().any(|c| {
+                is_ieee_float_col(&c.col_type)
+                    && matches!(mr.data.get(&c.name), Some(JsonValue::String(_)))
+            });
+    if required_names.is_none()
+        && schema.col_cleared_before_seq.is_empty()
+        && !has_level2_float_str
+    {
         return mr.clone();
     }
     let mut row = CustomRow::new();
