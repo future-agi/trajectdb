@@ -578,6 +578,52 @@ pub(crate) fn lookup_pricing_v1(model: &str) -> Option<ModelPricing> {
     None
 }
 
+/// Built-in pricing table matching the earlier `v1.12.0` release (before `gpt-4.1-nano` /
+/// `gpt-5-nano` tiers and `cache_write_tokens` uncached-input deduction were added).
+pub(crate) fn lookup_pricing_v1120(model: &str) -> Option<ModelPricing> {
+    let m = model.to_ascii_lowercase();
+    if m.is_empty() {
+        return None;
+    }
+    if m.contains("gpt-4o") || m.contains("gpt-4.1") || m.contains("gpt-5") {
+        let (input, cached, output) = if m.contains("mini") {
+            (0.15, 0.075, 0.60)
+        } else {
+            (2.50, 1.25, 10.0)
+        };
+        return Some(ModelPricing {
+            input_per_million: input,
+            cache_read_per_million: cached,
+            cache_write_per_million: input,
+            output_per_million: output,
+            reasoning_per_million: output,
+        });
+    }
+    lookup_pricing_v1(model)
+}
+
+/// Earlier `v1.12.0` cost estimator (`uncached_input = input.saturating_sub(cache_read)` without
+/// subtracting `cache_write`, and `gpt-4.1-nano` / `gpt-5-nano` priced at `gpt-4o` rates).
+pub(crate) fn estimate_cost_usd_v1120(
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    reasoning_tokens: u64,
+) -> f64 {
+    let Some(p) = lookup_pricing_v1120(model) else {
+        return 0.0;
+    };
+    let uncached_input = input_tokens.saturating_sub(cache_read_tokens);
+    let regular_output = output_tokens.saturating_sub(reasoning_tokens);
+    (uncached_input as f64) * (p.input_per_million / 1_000_000.0)
+        + (cache_read_tokens as f64) * (p.cache_read_per_million / 1_000_000.0)
+        + (cache_write_tokens as f64) * (p.cache_write_per_million / 1_000_000.0)
+        + (regular_output as f64) * (p.output_per_million / 1_000_000.0)
+        + (reasoning_tokens as f64) * (p.reasoning_per_million / 1_000_000.0)
+}
+
 /// Apply-level 1 (pre-level-2) cost estimator for Multi-Raft entries below `LEVEL_PER_MODEL_PRICING`.
 pub(crate) fn estimate_cost_usd_v1(
     model: &str,

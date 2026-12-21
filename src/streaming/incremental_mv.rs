@@ -850,15 +850,10 @@ impl NumField {
 
     #[inline(always)]
     fn extract(&self, span: &Span) -> Option<f64> {
-        self.extract_with_cost_override(span, None)
-    }
-
-    #[inline(always)]
-    fn extract_with_cost_override(&self, span: &Span, cost_override: Option<f64>) -> Option<f64> {
         let v = match self {
             Self::DurationMs => span.duration_ms(),
             Self::DurationNs => span.duration_ns() as f64,
-            Self::CostUsd => cost_override.unwrap_or(span.cost_usd),
+            Self::CostUsd => span.cost_usd,
             Self::InputTokens => span.input_tokens as f64,
             Self::OutputTokens => span.output_tokens as f64,
             Self::TotalTokens => span.total_tokens() as f64,
@@ -974,11 +969,6 @@ impl CompiledFilter {
 
     #[inline(always)]
     fn matches(&self, span: &Span) -> bool {
-        self.matches_with_cost_override(span, None)
-    }
-
-    #[inline(always)]
-    fn matches_with_cost_override(&self, span: &Span, cost_override: Option<f64>) -> bool {
         match self {
             Self::Eq(d, v) => d.extract(span).as_ref() == v.as_str(),
             Self::NotEq(d, v) => d.extract(span).as_ref() != v.as_str(),
@@ -986,18 +976,10 @@ impl CompiledFilter {
                 let extracted = d.extract(span);
                 vals.iter().any(|x| x.as_str() == extracted.as_ref())
             }
-            Self::Gt(n, v) => n
-                .extract_with_cost_override(span, cost_override)
-                .is_some_and(|x| x > *v),
-            Self::Gte(n, v) => n
-                .extract_with_cost_override(span, cost_override)
-                .is_some_and(|x| x >= *v),
-            Self::Lt(n, v) => n
-                .extract_with_cost_override(span, cost_override)
-                .is_some_and(|x| x < *v),
-            Self::Lte(n, v) => n
-                .extract_with_cost_override(span, cost_override)
-                .is_some_and(|x| x <= *v),
+            Self::Gt(n, v) => n.extract(span).is_some_and(|x| x > *v),
+            Self::Gte(n, v) => n.extract(span).is_some_and(|x| x >= *v),
+            Self::Lt(n, v) => n.extract(span).is_some_and(|x| x < *v),
+            Self::Lte(n, v) => n.extract(span).is_some_and(|x| x <= *v),
         }
     }
 }
@@ -1827,6 +1809,30 @@ impl CompiledRollupView {
         }
     }
 
+    fn reads_cost_usd(&self) -> bool {
+        self.filters.iter().any(|f| {
+            matches!(
+                f,
+                CompiledFilter::Gt(NumField::CostUsd, _)
+                    | CompiledFilter::Gte(NumField::CostUsd, _)
+                    | CompiledFilter::Lt(NumField::CostUsd, _)
+                    | CompiledFilter::Lte(NumField::CostUsd, _)
+            )
+        }) || self.metrics.iter().any(|m| {
+            matches!(
+                m,
+                CompiledMetric::Sum(NumField::CostUsd)
+                    | CompiledMetric::Min(NumField::CostUsd)
+                    | CompiledMetric::Max(NumField::CostUsd)
+                    | CompiledMetric::Avg(NumField::CostUsd)
+                    | CompiledMetric::QuantileDDSketch {
+                        field: NumField::CostUsd,
+                        ..
+                    }
+            )
+        })
+    }
+
     fn preview_matches_seen(
         &self,
         st: &ViewMutableState,
@@ -1834,12 +1840,8 @@ impl CompiledRollupView {
         bucket_start_ns: u64,
         prev: &RollupSeenRecord,
         key_scratch: &mut Vec<u8>,
-        cost_override: Option<f64>,
     ) -> bool {
-        let filtered_out = self
-            .filters
-            .iter()
-            .any(|f| !f.matches_with_cost_override(span, cost_override))
+        let filtered_out = self.filters.iter().any(|f| !f.matches(span))
             || st
                 .retained_from_bucket_ns
                 .is_some_and(|rf| bucket_start_ns < rf);
@@ -1860,9 +1862,7 @@ impl CompiledRollupView {
                 | CompiledMetric::Min(f)
                 | CompiledMetric::Max(f)
                 | CompiledMetric::Avg(f)
-                | CompiledMetric::QuantileDDSketch { field: f, .. } => {
-                    f.extract_with_cost_override(span, cost_override)
-                }
+                | CompiledMetric::QuantileDDSketch { field: f, .. } => f.extract(span),
                 CompiledMetric::UniqHll(field) => {
                     field.hash_span(span).map(|h| ((h >> 12) + 2) as f64)
                 }
@@ -1923,25 +1923,12 @@ impl CompiledRollupView {
             if in_ver == prev.version
                 && !in_del
                 && !prev.is_deleted
-                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch, None)
-                && (!crate::model::span::view_cost_provenance_needs_independence_check(
-                    prev.cost_provenance,
-                    span,
-                ) || (self.preview_matches_seen(
-                    st,
-                    span,
-                    bucket_start_ns,
-                    &prev,
-                    key_scratch,
-                    Some(0.0),
-                ) && self.preview_matches_seen(
-                    st,
-                    span,
-                    bucket_start_ns,
-                    &prev,
-                    key_scratch,
-                    Some(1.0),
-                )))
+                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch)
+                && (!self.reads_cost_usd()
+                    || !crate::model::span::view_cost_provenance_needs_independence_check(
+                        prev.cost_provenance,
+                        span,
+                    ))
             {
                 return;
             }

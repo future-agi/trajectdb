@@ -36220,6 +36220,41 @@ mod tests {
                     "{tag}: expected 503 mixed_version_gate on 10.0 -> 25.0, got {err:?}"
                 );
                 assert!((l1_db.get_trace_spans(&tid)?[0].cost_usd - 10.0).abs() < 1e-9);
+
+                // Byte-identical explicit `E_v1` retry on a level-1 `Legacy` row MUST also be
+                // accepted (never refused with 503 `mixed_version_gate`) while a real cost change
+                // from `E_v1` -> `25.0` is refused with 503.
+                if !model.is_empty() {
+                    let est_v1 = crate::model::pricing::estimate_cost_usd_v1(
+                        model, in_tok, out_tok, 0, 0, 0,
+                    );
+                    assert!(est_v1 > 0.0);
+                    let tid_ev1 = TraceId::new_random();
+                    let sid_ev1 = SpanId::new_random();
+                    let make_ev1 = |cost: f64| {
+                        let mut sp = make_sp(cost);
+                        sp.trace_id = tid_ev1;
+                        sp.span_id = sid_ev1;
+                        sp
+                    };
+                    l1_leader
+                        .propose_cmd_local(MultiRaftCmd::from_spans(0, &[make_ev1(est_v1)]), None)?
+                        .expect("initial explicit E_v1 commits at level 1");
+                    l1_leader
+                        .propose_cmd_local(MultiRaftCmd::from_spans(0, &[make_ev1(est_v1)]), None)?
+                        .expect("byte-identical explicit E_v1 retry must NOT return 503 at level 1");
+                    let err_ev1 = l1_leader
+                        .propose_cmd_local(MultiRaftCmd::from_spans(0, &[make_ev1(25.0)]), None)
+                        .expect_err("explicit E_v1 -> 25.0 must still be refused at level 1");
+                    assert!(matches!(
+                        err_ev1,
+                        DbError::Unavailable {
+                            reason: "mixed_version_gate",
+                            ambiguous: false,
+                            ..
+                        }
+                    ));
+                }
                 drop(l1_leader);
                 drop(l1_db);
             }
@@ -37309,6 +37344,11 @@ mod tests {
                              ORDER BY model AS SELECT model, countState() AS cnt, \
                              uniqState(user_id) AS u FROM spans GROUP BY model",
                         )?;
+                        db.query(
+                            "CREATE MATERIALIZED VIEW mv_mix_thresh ENGINE = AggregatingMergeTree() \
+                             ORDER BY model AS SELECT model, countIfState(cost_usd > 5.0) AS high_c \
+                             FROM spans GROUP BY model",
+                        )?;
                         db.create_rollup_view(RollupViewDef {
                             name: "rv_mix_hll".into(),
                             tenant_id: String::new(),
@@ -37503,6 +37543,10 @@ mod tests {
                         "{tag}/{label}: explicit est_v1 on pre-L2 omitted row must retract cost MV on BOTH"
                     );
                     assert!(
+                        db.mv_catalog().mv_has_retraction("mv_mix_thresh"),
+                        "{tag}/{label}: explicit est_v1 on pre-L2 omitted row must retract threshold cost MV on BOTH"
+                    );
+                    assert!(
                         !db.mv_catalog().mv_has_retraction("mv_mix_no_cost"),
                         "{tag}/{label}: non-cost MV must keep has_retraction == false on BOTH"
                     );
@@ -37670,6 +37714,290 @@ mod tests {
                 drop(db_on);
                 drop(db_off);
             }
+        }
+
+        // Subcase 4: Pre-upgrade rows written by `v1.12.0` (`E_1120 != E_v1` for
+        // `cache_write_tokens > 0` on `gpt-4o` -> `0.008125` vs `0.0075`, and for `gpt-4.1-nano`
+        // -> `0.0075` vs `0.0003`) under mixed `auto_on` vs `auto_off`:
+        // verify omitted LWW retry, omitted Append resend (zero storage-vs-MV drift!),
+        // explicit-`E_1120` LWW promotion + subsequent strict no-op, and unrelated-field (`name`)
+        // update all produce identical outcomes across `auto_on` and `auto_off`.
+        for (tag, model, cache_write, expected_e1120) in [
+            ("v1120_gpt4o_cache_write", "gpt-4o", 250u64, 0.008125f64),
+            ("v1120_gpt41nano", "gpt-4.1-nano", 0u64, 0.0075f64),
+        ] {
+            let e_1120 = crate::model::pricing::estimate_cost_usd_v1120(
+                model, 1_000, 500, 0, cache_write, 0,
+            );
+            let e_v1 = crate::model::pricing::estimate_cost_usd_v1(
+                model, 1_000, 500, 0, cache_write, 0,
+            );
+            assert!((e_1120 - expected_e1120).abs() < 1e-12, "{tag}: e_1120={e_1120}");
+            assert!((e_1120 - e_v1).abs() > 1e-6, "{tag}: expected E_1120 != E_v1");
+
+            type ReplicaHandle = (Arc<TrajectDb>, Arc<ShardRaftGroup>);
+            let open_one = |side: &str, auto_cost: bool| -> Result<ReplicaHandle> {
+                let base = dir.join(format!("{tag}_{side}"));
+                let mut cfg = DbConfig::new(base.join("db"));
+                cfg.auto_cost_estimation = auto_cost;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(cfg)?);
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    base.join("raft"),
+                    Arc::clone(&db),
+                );
+                rcfg.preserve_downgrade = true;
+                let grp = ShardRaftGroup::open(rcfg)?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_1120_cost ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt, \
+                     minState(cost_usd) AS min_c, sumState(cost_usd) AS sum_c \
+                     FROM spans GROUP BY model",
+                )?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_1120_no_cost ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt, \
+                     uniqState(user_id) AS u FROM spans GROUP BY model",
+                )?;
+                db.create_rollup_view(RollupViewDef {
+                    name: "rv_1120_hll".into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                        RollupMetricSpec::uniq_hll("user_id"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })?;
+                Ok((db, grp))
+            };
+            let (db_on, grp_on) = open_one("auto_on", true)?;
+            let (db_off, grp_off) = open_one("auto_off", false)?;
+
+            let tid_lww = TraceId::new_random();
+            let sid_lww = SpanId::new_random();
+            let tid_app = TraceId::new_random();
+            let sid_app = SpanId::new_random();
+            let make_1120 = |tid: TraceId, sid: SpanId, name: &str, cost_usd: f64| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: name.into(),
+                    model: model.into(),
+                    user_id: "u1".into(),
+                    input_tokens: 1_000,
+                    output_tokens: 500,
+                    cache_write_tokens: cache_write,
+                    cost_usd,
+                    start_ns: 1_770_000_000_000_000_000,
+                    end_ns: 1_770_000_000_001_000_000,
+                    ..Span::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(7));
+                sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+                sp
+            };
+            let make_app = |idx: u64, level: u32, cost: f64| {
+                let body = format!(
+                    r#"[{{"trace_id":"{}","span_id":"{}","name":"v1120_app","model":"{}","user_id":"u1","input_tokens":1000,"output_tokens":500,"cache_write_tokens":{},"cost_usd":{},"start_ns":1770000000000000000,"end_ns":1770000000001000000,"_version":7,"is_deleted":0}}]"#,
+                    tid_app.to_hex(),
+                    sid_app.to_hex(),
+                    model,
+                    cache_write,
+                    cost,
+                );
+                RaftLogEntry {
+                    index: idx,
+                    term: 1,
+                    command: MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 1,
+                        method: "POST".into(),
+                        path: "/api/v1/spans".into(),
+                        query: String::new(),
+                        body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                        headers: BTreeMap::new(),
+                        auth_token: None,
+                        principal: Some(admin.clone()),
+                    }
+                    .to_log_bytes(level),
+                }
+            };
+
+            // Seed v1.12.0 pre-upgrade rows at level 1: `auto_on` has Legacy(E_1120),
+            // `auto_off` has Legacy(0.0).
+            assert!(
+                grp_on
+                    .apply_single_entry(
+                        &RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::from_spans(
+                                1,
+                                &[make_1120(tid_lww, sid_lww, "v1120_lww", e_1120)],
+                            )
+                            .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                        },
+                        false,
+                    )?
+                    .apply_error
+                    .is_none()
+            );
+            assert!(
+                grp_off
+                    .apply_single_entry(
+                        &RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::from_spans(
+                                1,
+                                &[make_1120(tid_lww, sid_lww, "v1120_lww", 0.0)],
+                            )
+                            .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                        },
+                        false,
+                    )?
+                    .apply_error
+                    .is_none()
+            );
+            assert!(
+                grp_on
+                    .apply_single_entry(&make_app(2, APPLY_LEVEL_UNSTAMPED, e_1120), false)?
+                    .apply_error
+                    .is_none()
+            );
+            assert!(
+                grp_off
+                    .apply_single_entry(&make_app(2, APPLY_LEVEL_UNSTAMPED, 0.0), false)?
+                    .apply_error
+                    .is_none()
+            );
+
+            // Adopt apply level 2 on both replicas.
+            let adopt = RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: MultiRaftCmd::AdoptApplyLevel {
+                    level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                }
+                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            };
+            assert!(grp_on.apply_single_entry(&adopt, false)?.apply_error.is_none());
+            assert!(grp_off.apply_single_entry(&adopt, false)?.apply_error.is_none());
+
+            // Level-2 omitted LWW retry + level-2 omitted Append resend -> strict no-ops on BOTH!
+            let omit_lww = RaftLogEntry {
+                index: 4,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[make_1120(tid_lww, sid_lww, "v1120_lww", 0.0)],
+                )
+                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            };
+            assert!(grp_on.apply_single_entry(&omit_lww, false)?.apply_error.is_none());
+            assert!(grp_off.apply_single_entry(&omit_lww, false)?.apply_error.is_none());
+            let omit_app = make_app(5, LEVEL_EQUAL_VERSION_SPAN_REPLACE, 0.0);
+            assert!(grp_on.apply_single_entry(&omit_app, false)?.apply_error.is_none());
+            assert!(grp_off.apply_single_entry(&omit_app, false)?.apply_error.is_none());
+
+            for (label, db, expected_sum) in [
+                ("auto_on", &db_on, 2.0 * e_1120),
+                ("auto_off", &db_off, 0.0),
+            ] {
+                assert!(
+                    !db.mv_catalog().mv_has_retraction("mv_1120_cost"),
+                    "{tag}/{label}: v1.12.0 omitted retries must not retract cost MV"
+                );
+                assert!(
+                    !db.mv_catalog().mv_has_retraction("mv_1120_no_cost"),
+                    "{tag}/{label}: non-cost MV must stay clean"
+                );
+                assert!(
+                    db.query_rollup_view("rv_1120_hll", "", None, None).is_ok(),
+                    "{tag}/{label}: HLL rollup must stay readable"
+                );
+                let sql_sum = db.query("SELECT SUM(cost_usd) FROM spans")?.rows[0][0]
+                    .as_f64()
+                    .unwrap();
+                let mv_sum = db.query("SELECT sumMerge(sum_c) FROM mv_1120_cost")?.rows[0][0]
+                    .as_f64()
+                    .unwrap();
+                assert!(
+                    (sql_sum - expected_sum).abs() < 1e-12
+                        && (mv_sum - expected_sum).abs() < 1e-12,
+                    "{tag}/{label}: storage {sql_sum} and MV {mv_sum} must match {expected_sum}"
+                );
+            }
+
+            // Explicit-`E_1120` LWW write -> promotes to `ExplicitLevel2` identically on BOTH!
+            let exp_lww = RaftLogEntry {
+                index: 6,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[make_1120(tid_lww, sid_lww, "v1120_lww", e_1120)],
+                )
+                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            };
+            assert!(grp_on.apply_single_entry(&exp_lww, false)?.apply_error.is_none());
+            assert!(grp_off.apply_single_entry(&exp_lww, false)?.apply_error.is_none());
+            for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                let stored = &db.get_trace_spans(&tid_lww)?[0];
+                assert!(
+                    (stored.cost_usd - e_1120).abs() < 1e-12
+                        && stored.cost_provenance == CostProvenance::ExplicitLevel2,
+                    "{tag}/{label}: explicit E_1120 must promote to ExplicitLevel2"
+                );
+                assert!(
+                    db.mv_catalog().mv_has_retraction("mv_1120_cost"),
+                    "{tag}/{label}: explicit E_1120 must retract cost MV identically on BOTH"
+                );
+                assert!(
+                    !db.mv_catalog().mv_has_retraction("mv_1120_no_cost"),
+                    "{tag}/{label}: non-cost MV must keep has_retraction == false"
+                );
+                assert!(
+                    db.query_rollup_view("rv_1120_hll", "", None, None).is_err(),
+                    "{tag}/{label}: explicit E_1120 must invalidate cost+HLL rollup identically on BOTH"
+                );
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_1120_post ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt FROM spans GROUP BY model",
+                )?;
+            }
+
+            // Subsequent explicit-`E_1120` retry stays a strict no-op on BOTH.
+            let exp_lww_retry = RaftLogEntry {
+                index: 7,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[make_1120(tid_lww, sid_lww, "v1120_lww", e_1120)],
+                )
+                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            };
+            assert!(grp_on.apply_single_entry(&exp_lww_retry, false)?.apply_error.is_none());
+            assert!(grp_off.apply_single_entry(&exp_lww_retry, false)?.apply_error.is_none());
+            for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                assert!(
+                    db.mv_catalog().query_mv_rows("mv_1120_post")?.is_empty(),
+                    "{tag}/{label}: subsequent ExplicitLevel2 E_1120 retry must be a strict no-op"
+                );
+            }
+
+            drop(grp_on);
+            drop(grp_off);
+            drop(db_on);
+            drop(db_off);
         }
 
         let _ = fs::remove_dir_all(dir);

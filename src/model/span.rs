@@ -598,9 +598,10 @@ fn f64_cost_bit_equal(a: f64, b: f64) -> bool {
     (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits()
 }
 
-/// Returns `true` when `span` is auto-priceable and `span.cost_usd` matches the pure deterministic
-/// level-1 / pre-upgrade auto-estimated price (`estimate_cost_usd_v1`) for its `(model, tokens)`.
-pub fn span_cost_matches_v1_estimate(span: &Span) -> bool {
+/// Returns `true` when `span` is auto-priceable and `span.cost_usd` matches either of the pure
+/// deterministic pre-level-2 auto-estimated prices (`estimate_cost_usd_v1` for level-1 entries or
+/// `estimate_cost_usd_v1120` for rows written by `v1.12.0`).
+pub fn span_cost_matches_pre_level2_estimate(span: &Span) -> bool {
     if !span_is_auto_priceable(span) || span.cost_usd == 0.0 {
         return false;
     }
@@ -612,13 +613,24 @@ pub fn span_cost_matches_v1_estimate(span: &Span) -> bool {
         span.cache_write_tokens,
         span.reasoning_tokens,
     );
-    v1 > 0.0 && f64_cost_bit_equal(span.cost_usd, v1)
+    if v1 > 0.0 && f64_cost_bit_equal(span.cost_usd, v1) {
+        return true;
+    }
+    let v1120 = crate::model::pricing::estimate_cost_usd_v1120(
+        &span.model,
+        span.input_tokens,
+        span.output_tokens,
+        span.cache_read_tokens,
+        span.cache_write_tokens,
+        span.reasoning_tokens,
+    );
+    v1120 > 0.0 && f64_cost_bit_equal(span.cost_usd, v1120)
 }
 
-/// Returns `true` when an equal-`_version` MV/rollup update with matching preview still requires a
-/// cost-independence check (evaluating both `cost_usd = 0.0` and `cost_usd = 1.0`) so replicas
-/// with different `auto_cost_estimation` settings reach identical `has_retraction` and HLL rollup
-/// outcomes on both post-level-2 and pre-level-2 rows.
+/// Returns `true` when an equal-`_version` MV/rollup update with matching preview still requires
+/// checking whether the view reads `cost_usd` so replicas with different `auto_cost_estimation`
+/// settings reach identical `has_retraction` and HLL rollup outcomes on unfiltered views for both
+/// post-level-2 and pre-level-2 rows.
 pub fn view_cost_provenance_needs_independence_check(prev: CostProvenance, span: &Span) -> bool {
     let cur = span.cost_provenance;
     if prev == cur {
@@ -636,7 +648,7 @@ pub fn view_cost_provenance_needs_independence_check(prev: CostProvenance, span:
             CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2,
         ) => true,
         (CostProvenance::Legacy, CostProvenance::ExplicitLevel2) => {
-            span_cost_matches_v1_estimate(span)
+            span_cost_matches_pre_level2_estimate(span)
         }
         (
             CostProvenance::Legacy,
@@ -653,6 +665,14 @@ pub fn view_cost_provenance_needs_independence_check(prev: CostProvenance, span:
                 span.cache_write_tokens,
                 span.reasoning_tokens,
             );
+            let v1120 = crate::model::pricing::estimate_cost_usd_v1120(
+                &span.model,
+                span.input_tokens,
+                span.output_tokens,
+                span.cache_read_tokens,
+                span.cache_write_tokens,
+                span.reasoning_tokens,
+            );
             let v2 = crate::model::pricing::estimate_cost_usd(
                 &span.model,
                 span.input_tokens,
@@ -661,7 +681,7 @@ pub fn view_cost_provenance_needs_independence_check(prev: CostProvenance, span:
                 span.cache_write_tokens,
                 span.reasoning_tokens,
             );
-            !f64_cost_bit_equal(v1, v2)
+            !f64_cost_bit_equal(v1, v2) || !f64_cost_bit_equal(v1120, v2)
         }
         (_, CostProvenance::Legacy) => true,
         _ => false,

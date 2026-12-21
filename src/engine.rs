@@ -42695,11 +42695,12 @@ enum CostCompareMode {
     ///   - Omitted incoming `cost_usd` (`0.0`) is treated as matching so pre-upgrade rows stamped
     ///     by an earlier pricing table never trigger a spurious 503 (and explicit->omitted stays
     ///     consistent with LWW).
-    ///   - Explicit non-zero incoming `cost_usd` against an omitted/auto-estimated existing row
-    ///     returns `Ok(false)` (503 `mixed_version_gate`), even if the explicit cost equals the
-    ///     leader's estimate (since `auto_cost_estimation=false` replicas hold `0.0`).
-    ///   - Explicit non-zero incoming `cost_usd` against an explicit existing row is compared
-    ///     bit-exactly (`10.0 -> 10.0` passes; `10.0 -> 25.0` returns 503).
+    ///   - Explicit non-zero incoming `cost_usd` against a stored row with `AutoEstimated` or
+    ///     `OmittedLevel2` provenance or `cost_usd == 0.0` returns `Ok(false)` (503
+    ///     `mixed_version_gate`).
+    ///   - Explicit non-zero incoming `cost_usd` against any non-zero `Legacy` or `ExplicitLevel2`
+    ///     row is compared bit-exactly (`10.0 -> 10.0`, `E_v1 -> E_v1`, and `E_1120 -> E_1120`
+    ///     all pass without spurious 503; `10.0 -> 25.0` returns 503).
     LeaderPrePropose,
     /// Multi-Raft replicated LWW apply (comparing stored `existing` against pre-estimate
     /// `incoming`):
@@ -42710,20 +42711,22 @@ enum CostCompareMode {
     ///     explicit->omitted LWW resend keeps the stored explicit cost consistently on every
     ///     replica).
     ///   - Explicit non-zero incoming `cost_usd` against an omitted/auto-estimated existing row
-    ///     (`AutoEstimated`, `OmittedLevel2`, or `Legacy` with `0.0` / `estimate_cost_usd_v1`)
-    ///     returns `Ok(false)` so every replica replaces deterministically regardless of
-    ///     `auto_cost_estimation`.
-    ///   - Explicit non-zero incoming `cost_usd` against an explicit existing row (including
-    ///     pre-upgrade rows) is compared bit-exactly: `10.0 -> 10.0` stays a strict no-op (never
-    ///     setting MV `has_retraction` or invalidating legacy HLL rollups) while `10.0 -> 25.0`
-    ///     replaces on every replica.
+    ///     (`AutoEstimated`, `OmittedLevel2`, or `Legacy` with `0.0`, `estimate_cost_usd_v1`, or
+    ///     `estimate_cost_usd_v1120`) returns `Ok(false)` so every replica replaces deterministically
+    ///     to `ExplicitLevel2` regardless of `auto_cost_estimation` (promoting any pre-level-2
+    ///     `Legacy` row whose stored cost bit-equals `E_v1` or `E_1120` once to `ExplicitLevel2`,
+    ///     after which subsequent retries stay strict no-ops).
+    ///   - Explicit non-zero incoming `cost_usd` against an explicit existing row (`ExplicitLevel2`,
+    ///     or `Legacy` with a non-zero cost not matching `E_v1`/`E_1120`, such as `10.0`) is
+    ///     compared bit-exactly: `10.0 -> 10.0` stays a strict no-op (zero MV `has_retraction`,
+    ///     legacy HLL rollups remain readable) while `10.0 -> 25.0` replaces on every replica.
     ReplicatedLwwApply,
     /// Multi-Raft replicated Append view-dedup (post-`estimate_missing_cost` `prepared_spans`),
     /// stored-vs-stored `max_ver_all_identical` checks, and replicated open-time WAL replay:
     /// both `existing` and `incoming` have already passed through `estimate_missing_cost`, so
-    /// `CostProvenance` (`AutoEstimated`/`OmittedLevel2` or `Legacy` `0.0`/`estimate_cost_usd_v1`)
-    /// identifies omitted-cost writes identically across `auto_cost_estimation=true` and
-    /// `auto_cost_estimation=false` replicas.
+    /// `CostProvenance` (`AutoEstimated`/`OmittedLevel2` or `Legacy` `0.0` / `estimate_cost_usd_v1`
+    /// / `estimate_cost_usd_v1120`) identifies omitted-cost writes identically across
+    /// `auto_cost_estimation=true` and `auto_cost_estimation=false` replicas.
     /// - On non-auto-priceable spans, compare `cost_usd` bit-exactly.
     /// - On auto-priceable spans:
     ///   - `omitted -> omitted` returns `Ok(true)` (identical on `auto_on` and `auto_off`).
@@ -42820,7 +42823,7 @@ fn spans_logically_equal(
             CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2 => true,
             CostProvenance::ExplicitLevel2 => false,
             CostProvenance::Legacy => {
-                ex.cost_usd == 0.0 || crate::model::span::span_cost_matches_v1_estimate(ex)
+                ex.cost_usd == 0.0 || crate::model::span::span_cost_matches_pre_level2_estimate(ex)
             }
         }
     };
@@ -42853,7 +42856,25 @@ fn spans_logically_equal(
                 return Ok(false);
             }
         }
-        CostCompareMode::LeaderPrePropose | CostCompareMode::ReplicatedLwwApply => {
+        CostCompareMode::LeaderPrePropose => {
+            if auto_priceable {
+                if !incoming_was_omitted(incoming) {
+                    use crate::model::span::CostProvenance;
+                    let existing_omitted_l1 = match existing.cost_provenance {
+                        CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2 => true,
+                        CostProvenance::ExplicitLevel2 => false,
+                        CostProvenance::Legacy => existing.cost_usd == 0.0,
+                    };
+                    if existing_omitted_l1 || !f64_bit_equal(existing.cost_usd, incoming.cost_usd)
+                    {
+                        return Ok(false);
+                    }
+                }
+            } else if !f64_bit_equal(existing.cost_usd, incoming.cost_usd) {
+                return Ok(false);
+            }
+        }
+        CostCompareMode::ReplicatedLwwApply => {
             if auto_priceable {
                 if !incoming_was_omitted(incoming)
                     && (existing_was_omitted(existing)

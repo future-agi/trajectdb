@@ -3630,23 +3630,25 @@ impl LoadedMv {
                 // Identical duplicate tombstone -> strictly idempotent no-op.
                 return false;
             }
+            let probe = CostReadProbeRowAccessor::new(accessor);
             if incoming_ver == prev.version
                 && !incoming_del
                 && !prev.is_deleted
-                && self.preview_matches_seen(accessor, &prev)
-                && (!crate::model::span::view_cost_provenance_needs_independence_check(
-                    prev.cost_provenance,
-                    span,
-                ) || (self.preview_matches_seen(&CostOverrideRowAccessor(accessor, 0.0), &prev)
-                    && self.preview_matches_seen(&CostOverrideRowAccessor(accessor, 1.0), &prev)))
+                && self.preview_matches_seen(&probe, &prev)
+                && (!probe.read_cost()
+                    || !crate::model::span::view_cost_provenance_needs_independence_check(
+                        prev.cost_provenance,
+                        span,
+                    ))
             {
                 // Identical live retry at equal version with identical group & aggregate inputs
                 // -> strictly idempotent no-op (avoids redundant WAL deltas, never double-counts
                 // non-retractable aggregates, and preserves `has_retraction == false`).
                 // When the stored and incoming cost provenances can correspond to a `cost_usd`
                 // transition on a peer with a different `auto_cost_estimation` setting, require
-                // the preview to be completely independent of `cost_usd` (matches for both `0.0`
-                // and `1.0`) so all replicas agree identically on retraction and `has_retraction`.
+                // that evaluating the MV never read `cost_usd` (including threshold aggregates and
+                // conditional combinators such as `countIfState(cost_usd > ...)`) so all replicas
+                // agree identically on retraction and `has_retraction`.
                 return false;
             }
             // Winning higher version, equal-version rewrite, or tombstone: retract prior
@@ -7313,22 +7315,38 @@ impl RowAccessor for BoundRowAccessor<'_> {
     }
 }
 
-struct CostOverrideRowAccessor<'a>(&'a dyn RowAccessor, f64);
+struct CostReadProbeRowAccessor<'a> {
+    inner: &'a dyn RowAccessor,
+    read_cost: std::cell::Cell<bool>,
+}
 
-impl RowAccessor for CostOverrideRowAccessor<'_> {
+impl<'a> CostReadProbeRowAccessor<'a> {
+    fn new(inner: &'a dyn RowAccessor) -> Self {
+        Self {
+            inner,
+            read_cost: std::cell::Cell::new(false),
+        }
+    }
+
+    fn read_cost(&self) -> bool {
+        self.read_cost.get()
+    }
+}
+
+impl RowAccessor for CostReadProbeRowAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
-        self.0.matches_mv_scope(def)
+        self.inner.matches_mv_scope(def)
     }
 
     fn get_value(&self, field: &str) -> Option<JsonValue> {
         if matches!(field, "cost" | "cost_usd") {
-            return Some(JsonValue::Float(self.1));
+            self.read_cost.set(true);
         }
-        self.0.get_value(field)
+        self.inner.get_value(field)
     }
 
     fn get_attribute(&self, key: &str) -> Option<JsonValue> {
-        self.0.get_attribute(key)
+        self.inner.get_attribute(key)
     }
 }
 
