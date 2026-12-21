@@ -6,6 +6,8 @@ mod clickhouse_native;
 #[path = "support/require.rs"]
 mod require;
 
+#[path = "e2e_clickhouse_tuple_function_types.rs"]
+mod e2e_clickhouse_tuple_function_types;
 #[path = "e2e_ivf_delta_tenant_isolation.rs"]
 mod e2e_ivf_delta_tenant_isolation;
 #[path = "e2e_pgwire_copy_relations_ndarrays_dates.rs"]
