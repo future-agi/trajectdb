@@ -116,6 +116,8 @@ pub const CH_ERR_SYNTAX_ERROR: i32 = 62;
 pub const CH_ERR_UNKNOWN_DATABASE: i32 = 81;
 pub const CH_ERR_UNEXPECTED_PACKET: i32 = 102;
 pub const CH_ERR_TIMEOUT_EXCEEDED: i32 = 159;
+/// `READONLY`: query or setting modification refused because `readonly` mode is active.
+pub const CH_ERR_READONLY: i32 = 164;
 pub const CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES: i32 = 202;
 pub const CH_ERR_MEMORY_LIMIT_EXCEEDED: i32 = 241;
 /// `NOT_ENOUGH_SPACE`: the volume is full or the disk quota is exhausted.
@@ -1846,6 +1848,8 @@ struct SessionState {
     /// Stored per connection ONLY for live re-authorization on every query (never logged!).
     supplied_key: Option<String>,
     principal: AuthenticatedPrincipal,
+    /// Per-connection ClickHouse `readonly` mode latched via `SET readonly = 1|2`.
+    readonly: crate::server::ch_http_format::ClickHouseReadOnlyMode,
 }
 
 struct ChSessionCleanupGuard {
@@ -2052,6 +2056,7 @@ fn handle_connection(
         quota_key,
         supplied_key,
         principal,
+        readonly: crate::server::ch_http_format::ClickHouseReadOnlyMode::Off,
     };
 
     let _ = io.set_write_timeout(Some(cfg.write_timeout));
@@ -2449,9 +2454,72 @@ fn handle_query_packet<RW: Read + Write>(
         return Ok(true);
     }
 
+    // Enforce ClickHouse `readonly=1` / `readonly=2` from connection session state, Query packet
+    // settings, and inline `SETTINGS` clauses.
+    use crate::server::ch_http_format::{
+        apply_inline_settings_readonly, check_clickhouse_readonly_sql,
+        parse_clickhouse_set_statement, ClickHouseReadOnlyMode, ParsedClickHouseSet,
+    };
+    let mut query_ro = ClickHouseReadOnlyMode::Off;
+    let mut explicit_query_ro = false;
+    for (k, v) in &parsed.settings {
+        if k.trim().eq_ignore_ascii_case("readonly") {
+            let parsed_mode = match ClickHouseReadOnlyMode::parse_value(v) {
+                Ok(m) => m,
+                Err(msg) => {
+                    write_exception(io, CH_ERR_BAD_ARGUMENTS, &msg)?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+            };
+            query_ro = query_ro.strictest(parsed_mode);
+            explicit_query_ro = true;
+        }
+    }
+    if session.readonly.is_active() && explicit_query_ro && query_ro != session.readonly {
+        write_exception(
+            io,
+            CH_ERR_READONLY,
+            "Cannot modify 'readonly' setting in read-only mode (READONLY)",
+        )?;
+        io.flush()?;
+        return Ok(true);
+    }
+    let mut effective_ro = session.readonly.strictest(query_ro);
+
+    let (_, _, trailing_settings) =
+        crate::server::routes::strip_trailing_clickhouse_format_and_settings(raw_sql);
+    effective_ro = match apply_inline_settings_readonly(effective_ro, &trailing_settings) {
+        Ok(m) => m,
+        Err((_, code, msg)) => {
+            write_exception(io, code, &msg)?;
+            io.flush()?;
+            return Ok(true);
+        }
+    };
+
     // Check streaming `INSERT INTO <table> [(cols)] VALUES | FORMAT <name>` BEFORE param
     // substitution. The client sends the rows as Native blocks whatever the format name is.
     if let Some(insert_spec) = parse_streaming_insert(raw_sql) {
+        if let Some(inline_ro_raw) = query_inline_readonly_setting(raw_sql) {
+            match ClickHouseReadOnlyMode::parse_value(&inline_ro_raw) {
+                Ok(m) => effective_ro = effective_ro.strictest(m),
+                Err(msg) => {
+                    write_exception(io, CH_ERR_BAD_ARGUMENTS, &msg)?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+            }
+        }
+        if effective_ro.is_active() {
+            write_exception(
+                io,
+                CH_ERR_READONLY,
+                "Cannot execute INSERT query in read-only mode (READONLY)",
+            )?;
+            io.flush()?;
+            return Ok(true);
+        }
         return handle_streaming_insert(
             io,
             handler,
@@ -2466,6 +2534,15 @@ fn handle_query_packet<RW: Read + Write>(
     // Inline text after `FORMAT <name>` is not decoded on this protocol. Say so instead of
     // letting the SQL parser report a misleading "expected VALUES" syntax error.
     if let Some(format) = inline_insert_format(raw_sql) {
+        if effective_ro.is_active() {
+            write_exception(
+                io,
+                CH_ERR_READONLY,
+                "Cannot execute INSERT query in read-only mode (READONLY)",
+            )?;
+            io.flush()?;
+            return Ok(true);
+        }
         write_exception(
             io,
             CH_ERR_BAD_ARGUMENTS,
@@ -2480,8 +2557,12 @@ fn handle_query_packet<RW: Read + Write>(
         return Ok(true);
     }
 
-    // Strip optional trailing `FORMAT <fmt>` and safely substitute ClickHouse query parameters.
-    let stripped_sql = strip_trailing_format(raw_sql);
+    // Strip optional trailing `FORMAT <fmt>` / `SETTINGS ...` and safely substitute ClickHouse query parameters.
+    let stripped_sql = if !trailing_settings.is_empty() {
+        crate::server::routes::strip_trailing_clickhouse_format(raw_sql).0
+    } else {
+        strip_trailing_format(raw_sql)
+    };
     let sql = if !parsed.parameters.is_empty() {
         match substitute_clickhouse_params(&stripped_sql, &parsed.parameters) {
             Ok(s) => s,
@@ -2494,6 +2575,83 @@ fn handle_query_packet<RW: Read + Write>(
     } else {
         stripped_sql
     };
+
+    match parse_clickhouse_set_statement(&sql) {
+        ParsedClickHouseSet::NotSet => {}
+        ParsedClickHouseSet::TrajectDbSet | ParsedClickHouseSet::MalformedOrMulti => {
+            if effective_ro.is_active() {
+                write_exception(
+                    io,
+                    CH_ERR_READONLY,
+                    "Cannot modify settings in read-only mode (READONLY)",
+                )?;
+                io.flush()?;
+                return Ok(true);
+            }
+        }
+        ParsedClickHouseSet::Settings(assignments) => {
+            match effective_ro {
+                ClickHouseReadOnlyMode::Strict => {
+                    write_exception(
+                        io,
+                        CH_ERR_READONLY,
+                        "Cannot modify settings in read-only mode (READONLY)",
+                    )?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+                ClickHouseReadOnlyMode::AllowSettings => {
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        write_exception(
+                            io,
+                            CH_ERR_READONLY,
+                            "Cannot modify 'readonly' setting in read-only mode (READONLY)",
+                        )?;
+                        io.flush()?;
+                        return Ok(true);
+                    }
+                    write_end_of_stream(io)?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+                ClickHouseReadOnlyMode::Off => {
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        for a in &assignments {
+                            if a.key.eq_ignore_ascii_case("readonly") {
+                                match ClickHouseReadOnlyMode::parse_value(&a.value) {
+                                    Ok(m) => {
+                                        session.readonly = session.readonly.strictest(m);
+                                    }
+                                    Err(msg) => {
+                                        write_exception(io, CH_ERR_BAD_ARGUMENTS, &msg)?;
+                                        io.flush()?;
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                        }
+                        write_end_of_stream(io)?;
+                        io.flush()?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    if effective_ro.is_active()
+        && let Err(msg) = check_clickhouse_readonly_sql(&sql)
+    {
+        write_exception(io, CH_ERR_READONLY, msg)?;
+        io.flush()?;
+        return Ok(true);
+    }
 
     // Handle lightweight ClickHouse client handshake/metadata probe queries cleanly.
     if let Some(res) = try_clickhouse_compat_query(&sql, session) {
@@ -2893,6 +3051,35 @@ fn query_sets_lww_scope(settings: &BTreeMap<String, String>, sql: &str) -> bool 
         }
         false
     })
+}
+
+fn query_inline_readonly_setting(sql: &str) -> Option<String> {
+    let toks = scan_top_level_sql_tokens(sql);
+    for (s_idx, t) in toks.iter().enumerate() {
+        if t.is_quoted || !t.text.eq_ignore_ascii_case("SETTINGS") {
+            continue;
+        }
+        let mut idx = s_idx + 1;
+        while let (Some(key), Some(eq), Some(val)) =
+            (toks.get(idx), toks.get(idx + 1), toks.get(idx + 2))
+        {
+            if eq.is_quoted || eq.text != "=" {
+                break;
+            }
+            if key
+                .text
+                .trim_matches(['\'', '"', '`'])
+                .eq_ignore_ascii_case("readonly")
+            {
+                return Some(val.text.trim_matches(['\'', '"']).to_string());
+            }
+            match toks.get(idx + 3) {
+                Some(sep) if !sep.is_quoted && sep.text == "," => idx += 4,
+                _ => break,
+            }
+        }
+    }
+    None
 }
 
 /// Parses `<table> [(col1, col2, ...)] [SETTINGS k = v, ...]`, the INSERT target before
@@ -4610,7 +4797,7 @@ fn parse_sql_type_to_ch(t: &str) -> ChType {
     match t.trim().to_ascii_uppercase().as_str() {
         "INT" | "INTEGER" | "BIGINT" | "INT64" => ChType::Int64,
         "UINT64" => ChType::UInt64,
-        "FLOAT" | "DOUBLE" | "REAL" | "FLOAT64" => ChType::Float64,
+        "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" | "FLOAT64" => ChType::Float64,
         "BOOL" | "BOOLEAN" => ChType::Bool,
         "TIMESTAMP" => ChType::DateTime64(9),
         _ => ChType::String,
@@ -7354,8 +7541,10 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
         DbError::Corruption(_) | DbError::Codec(_) => CH_ERR_CORRUPTED_DATA,
         DbError::StorageFull(_) => CH_ERR_NOT_ENOUGH_SPACE,
         DbError::Io(e) if crate::error::is_storage_full_io(e) => CH_ERR_NOT_ENOUGH_SPACE,
-        // A node fault the client should retry, not a query to fix.
-        DbError::Unavailable { .. } => CH_ERR_UNKNOWN_EXCEPTION,
+        // A node fault or storage error the client should not treat as a syntax error.
+        DbError::Unavailable { .. } | DbError::Storage(_) | DbError::Io(_) => {
+            CH_ERR_UNKNOWN_EXCEPTION
+        }
         _ => CH_ERR_SYNTAX_ERROR,
     }
 }
@@ -8515,6 +8704,7 @@ mod tests {
                 quota_key: String::new(),
                 supplied_key: None,
                 principal: handler.authenticate(None).unwrap(),
+                readonly: crate::server::ch_http_format::ClickHouseReadOnlyMode::Off,
             };
             let mut conn = Duplex {
                 input: Cursor::new(query_packet_bytes(settings, sql)),

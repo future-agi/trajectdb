@@ -440,12 +440,14 @@ fn test_full_compaction_with_pending_cold_keeps_tombstones() {
         .unwrap();
         db.flush().unwrap();
     }
-    // Model a detached cold segment: listed in the MANIFEST, but no cold store is attached, so it
-    // stays pending (contents unknown) after reopen.
-    let mut manifest = fs::read_to_string(segs_dir.join("MANIFEST")).unwrap();
-    if !manifest.ends_with('\n') {
-        manifest.push('\n');
-    }
+    // Model a detached cold segment in a footerless legacy MANIFEST: listed in the MANIFEST, but no
+    // cold store is attached, so it stays pending (contents unknown) after reopen.
+    let mut manifest: String = fs::read_to_string(segs_dir.join("MANIFEST"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("checksum_blake3="))
+        .map(|l| format!("{l}\n"))
+        .collect();
     manifest.push_str("cold_seg=seg_9999999.tseg|cold/detached/seg_9999999.tseg|4096\n");
     fs::write(segs_dir.join("MANIFEST"), manifest).unwrap();
     {

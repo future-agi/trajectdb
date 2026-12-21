@@ -381,7 +381,9 @@ impl LockedBundle {
     pub fn unpack_if_present(&self, work_dir: &Path) -> Result<()> {
         self.recover_orphan()?;
         if self.target.try_exists()? {
-            unpack_tdb_to_dir(&self.target, work_dir)?;
+            // The session owns `work_dir` (it holds the bundle lock), so this internal path
+            // skips the empty-destination check that guards user-facing unpacks.
+            unpack_into(&self.target, work_dir, false)?;
         }
         Ok(())
     }
@@ -528,8 +530,54 @@ fn pack_locked(src_dir: &Path, bundle: &LockedBundle) -> Result<BundleStats> {
 }
 
 /// Verify cryptographic BLAKE3 integrity and unpack a single-file `.tdb` container into `dst_dir`.
+///
+/// `dst_dir` must not exist yet or must be an empty directory. A directory holding any entry
+/// (a live data directory always holds `.trajectdb.lock`) is refused before a byte is written,
+/// so an unpack can never overwrite acknowledged data.
 pub fn unpack_tdb_to_dir(tdb_path: impl AsRef<Path>, dst_dir: impl AsRef<Path>) -> Result<BundleStats> {
-    unpack_into(tdb_path.as_ref(), dst_dir.as_ref(), false)
+    let dst_dir = dst_dir.as_ref();
+    ensure_unpack_destination_empty(dst_dir)?;
+    unpack_into(tdb_path.as_ref(), dst_dir, false)
+}
+
+/// Refuse an unpack destination that exists and is not an empty directory. Reads only.
+fn ensure_unpack_destination_empty(dst_dir: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(dst_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing to unpack .tdb into symlink directory '{}'",
+            dst_dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing to unpack .tdb into '{}': it exists and is not a directory",
+            dst_dir.display()
+        )));
+    }
+    if dst_dir
+        .join(crate::storage::backup::DATA_DIR_LOCK_FILE)
+        .symlink_metadata()
+        .is_ok()
+    {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing to unpack .tdb into '{}': it is a TrajectDB data directory ({} present, possibly held by a running server); unpack into a new or empty directory",
+            dst_dir.display(),
+            crate::storage::backup::DATA_DIR_LOCK_FILE
+        )));
+    }
+    if let Some(entry) = fs::read_dir(dst_dir)?.next() {
+        let _ = entry?;
+        return Err(DbError::InvalidArgument(format!(
+            "refusing to unpack .tdb into non-empty directory '{}'; unpack into a new or empty directory",
+            dst_dir.display()
+        )));
+    }
+    Ok(())
 }
 
 fn sync_bundle_dir(path: &Path) -> Result<()> {
@@ -1488,7 +1536,8 @@ mod tests {
         let mut raw = fs::read(&tdb).unwrap();
         raw[TDB1_HEADER_BYTES] ^= 0xFF;
         fs::write(&tdb, raw).unwrap();
-        assert!(unpack_tdb_to_dir(&tdb, &dst).is_err());
+        let dst_tampered = root.join("dst_tampered");
+        assert!(unpack_tdb_to_dir(&tdb, &dst_tampered).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -902,6 +902,14 @@ fn handle_pg_session(
 
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
+    // Validate client_encoding before recording auth.pgwire.success or sending AuthenticationOk,
+    // so refused non-UTF-8 startups never emit a login-success audit record or ParameterStatus.
+    if let Err(msg) = validate_pg_startup_client_encoding(&startup_gucs) {
+        send_error(&mut stream, "22023", msg)?;
+        let _ = stream.flush();
+        return Ok(());
+    }
+
     // 3. Startup Completion: AuthenticationOk + full PostgreSQL ParameterStatus + random BackendKeyData
     let role_name = verified_role;
     let success_labels =
@@ -976,6 +984,10 @@ fn handle_pg_session(
                 "transaction_read_only" | "default_transaction_read_only"
             )
         {
+            continue;
+        }
+        if is_pg_client_encoding_key(&gk) {
+            session_params.insert("client_encoding".into(), "UTF8".into());
             continue;
         }
         session_params.insert(gk, gv);
@@ -3759,7 +3771,7 @@ pub fn pg_sqlstate(error: &DbError, cancelled: bool) -> &'static str {
         DbError::Io(e) if crate::error::is_storage_full_io(e) => "53100",
         // A local read or write that did not complete, or an object store or peer that kept
         // failing: PostgreSQL's io_error. A code decoded from a relayed shard body wins.
-        DbError::Io(_) => "58030",
+        DbError::Io(_) | DbError::Storage(_) => "58030",
         DbError::Http(msg) => match pg_shard_sqlstate(msg) {
             Some(state) if state != "42000" => state,
             _ => "58030",
@@ -3925,7 +3937,10 @@ fn pg_relayed_error_state(status: Option<&str>, error: &str, retry_hint: bool) -
         "57P03"
     } else if error.starts_with("Data corruption: ") {
         "XX001"
-    } else if error.starts_with("I/O error: ") || error.starts_with("HTTP error: ") {
+    } else if error.starts_with("I/O error: ")
+        || error.starts_with("HTTP error: ")
+        || error.starts_with("Storage error: ")
+    {
         "58030"
     } else {
         pg_statement_state(
@@ -3965,6 +3980,96 @@ pub fn pg_timezone_error(sql: &str) -> Option<&'static str> {
     let stripped = strip_pg_sql_comments(sql);
     let normalized = normalize_pg_whitespace(stripped.trim().trim_end_matches(';'));
     pg_set_timezone(&normalized.to_ascii_uppercase())?.err()
+}
+
+fn strip_pg_single_quote_pair(value: &str) -> &str {
+    let s = value.trim();
+    if s.len() >= 2
+        && ((s.starts_with('\'') && s.ends_with('\''))
+            || (s.starts_with('"') && s.ends_with('"')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn is_pg_client_encoding_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("client_encoding") || key.eq_ignore_ascii_case("client-encoding")
+}
+
+/// Validates a PGwire `client_encoding` value.
+/// TrajectDB exchanges UTF-8 exclusively on the wire; `SQL_ASCII` (sent by `psql` in C/POSIX
+/// locales) is accepted as UTF-8-compatible and canonicalized to `UTF8`. Any other encoding is
+/// rejected rather than echoed back while continuing to send and parse UTF-8 bytes.
+pub fn pg_validate_client_encoding(value: &str) -> std::result::Result<&'static str, &'static str> {
+    let trimmed = strip_pg_single_quote_pair(value);
+    if trimmed.eq_ignore_ascii_case("UTF8")
+        || trimmed.eq_ignore_ascii_case("UTF-8")
+        || trimmed.eq_ignore_ascii_case("UTF_8")
+        || trimmed.eq_ignore_ascii_case("UNICODE")
+        || trimmed.eq_ignore_ascii_case("SQL_ASCII")
+        || trimmed.eq_ignore_ascii_case("SQLASCII")
+        || trimmed.eq_ignore_ascii_case("DEFAULT")
+    {
+        Ok("UTF8")
+    } else {
+        Err("invalid value for parameter \"client_encoding\": TrajectDB supports UTF8 only")
+    }
+}
+
+/// Validates every `client_encoding` startup parameter (including `-c client_encoding=...`
+/// and `-c client-encoding=...` inside `options`). Accepts only UTF-8 / `SQL_ASCII` spellings;
+/// rejects any other encoding with an error message for SQLSTATE `22023`.
+pub fn validate_pg_startup_client_encoding(
+    startup_gucs: &[(String, String)],
+) -> std::result::Result<(), &'static str> {
+    for (k, v) in startup_gucs {
+        if is_pg_client_encoding_key(k) {
+            pg_validate_client_encoding(v)?;
+        } else if k.eq_ignore_ascii_case("options") {
+            for (ok, ov) in parse_pg_startup_options(v) {
+                if is_pg_client_encoding_key(&ok) {
+                    pg_validate_client_encoding(&ov)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pg_set_client_encoding(upper: &str) -> Option<std::result::Result<&'static str, &'static str>> {
+    let rest = upper.strip_prefix("SET ")?;
+    let rest = rest
+        .strip_prefix("SESSION ")
+        .or_else(|| rest.strip_prefix("LOCAL "))
+        .unwrap_or(rest);
+    if let Some(after_names) = rest
+        .strip_prefix("NAMES")
+        .filter(|after| after.is_empty() || after.starts_with([' ', '\'', '"']))
+    {
+        let trimmed = after_names.trim();
+        if trimmed.is_empty() {
+            // Bare `SET NAMES` is equivalent to `SET NAMES DEFAULT` in PostgreSQL.
+            return Some(Ok("UTF8"));
+        }
+        return Some(pg_validate_client_encoding(trimmed));
+    }
+    let (word, after_word) = rest.split_at(rest.find([' ', '=', '\'']).unwrap_or(rest.len()));
+    if word.trim_matches('"') != "CLIENT_ENCODING" {
+        return None;
+    }
+    let after_word = after_word.trim_start();
+    let value = if let Some(val) = after_word.strip_prefix('=') {
+        val
+    } else if let Some(val) = pg_starts_with_kw(after_word, "TO") {
+        val
+    } else {
+        return Some(Err(
+            "invalid value for parameter \"client_encoding\": TrajectDB supports UTF8 only",
+        ));
+    };
+    Some(pg_validate_client_encoding(value))
 }
 fn starts_with_pg_session_keyword(upper: &str) -> bool {
     for kw in ["SET", "RESET"] {
@@ -4058,15 +4163,14 @@ pub fn coordinator_driver_setting(
     if let Some(zone) = pg_set_timezone(&upper) {
         return Some(zone.map(|_| ()).map_err(|msg| ("22023", msg)));
     }
+    if let Some(enc) = pg_set_client_encoding(&upper) {
+        return Some(enc.map(|_| ()).map_err(|msg| ("22023", msg)));
+    }
     let rest = rest
         .strip_prefix("SESSION ")
         .or_else(|| rest.strip_prefix("LOCAL "))
         .unwrap_or(rest);
-    let (name, value) = if let Some(encoding) = rest.strip_prefix("NAMES ") {
-        ("CLIENT_ENCODING", encoding)
-    } else if let Some(pair) = rest.split_once('=').or_else(|| rest.split_once(" TO ")) {
-        pair
-    } else {
+    let Some((name, value)) = rest.split_once('=').or_else(|| rest.split_once(" TO ")) else {
         return unsupported;
     };
     let value = value.trim();
@@ -4076,10 +4180,6 @@ pub fn coordinator_driver_setting(
     match name.trim().trim_matches('"') {
         "EXTRA_FLOAT_DIGITS" | "APPLICATION_NAME" | "DATESTYLE" | "INTERVALSTYLE"
         | "CLIENT_MIN_MESSAGES" => Some(Ok(())),
-        "CLIENT_ENCODING" => match value.trim_matches(['\'', '"']) {
-            "UTF8" | "UTF-8" | "DEFAULT" => Some(Ok(())),
-            _ => Some(Err(("22023", "the coordinator supports UTF8 only"))),
-        },
         "STANDARD_CONFORMING_STRINGS" => match value.trim_matches(['\'', '"']) {
             "ON" | "TRUE" | "1" | "DEFAULT" => Some(Ok(())),
             _ => Some(Err(("22023", "the coordinator uses standard SQL strings"))),
@@ -4157,6 +4257,132 @@ fn tra339_coordinator_driver_settings_have_explicit_outcomes() {
         coordinator_driver_setting("-- note\nSELECT 'SET ROLE'"),
         None
     );
+}
+
+#[cfg(test)]
+#[test]
+fn pg_client_encoding_validation_and_set_utf8_only() {
+    for ok in [
+        "UTF8",
+        "utf8",
+        "UTF-8",
+        "utf-8",
+        "UTF_8",
+        "UNICODE",
+        "unicode",
+        "SQL_ASCII",
+        "sql_ascii",
+        "SQLASCII",
+        "DEFAULT",
+        "'UTF8'",
+        "'utf-8'",
+        "'UNICODE'",
+        "'SQL_ASCII'",
+        "\"UTF8\"",
+    ] {
+        assert_eq!(pg_validate_client_encoding(ok), Ok("UTF8"), "{ok}");
+    }
+    for bad in [
+        "",
+        "   ",
+        "''",
+        "LATIN1",
+        "'LATIN1'",
+        "WIN1252",
+        "ISO_8859_1",
+        "LATIN9",
+        "EUC_JP",
+        "' UTF8 '",
+        "''UTF8''",
+        "'UTF8\"",
+        "'UTF8', 'LATIN1'",
+    ] {
+        assert!(pg_validate_client_encoding(bad).is_err(), "{bad}");
+    }
+
+    assert!(validate_pg_startup_client_encoding(&[
+        ("user".into(), "trajectdb".into()),
+        ("client_encoding".into(), "utf-8".into()),
+        ("options".into(), "-c client_encoding=UNICODE -c client-encoding=SQL_ASCII".into()),
+    ])
+    .is_ok());
+    let bad_startups: &[&[(&str, &str)]] = &[
+        &[("client_encoding", "LATIN1")],
+        &[("CLIENT_ENCODING", "WIN1252")],
+        &[("client-encoding", "LATIN1")],
+        &[("options", "-c client_encoding=LATIN1")],
+        &[("options", "-c client-encoding=LATIN1")],
+        &[("options", "--client-encoding=WIN1252")],
+        &[
+            ("client_encoding", "UTF8"),
+            ("options", "-c client_encoding=ISO_8859_1"),
+        ],
+    ];
+    for bad_startup in bad_startups {
+        let pairs: Vec<(String, String)> = bad_startup
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        assert!(
+            validate_pg_startup_client_encoding(&pairs).is_err(),
+            "{bad_startup:?}"
+        );
+    }
+
+    for sql in [
+        "SET client_encoding TO 'UTF8'",
+        "SET client_encoding = 'utf-8'",
+        "SET SESSION client_encoding = 'UNICODE'",
+        "SET client_encoding = 'SQL_ASCII'",
+        "SET LOCAL client_encoding TO DEFAULT",
+        "SET NAMES",
+        "SET SESSION NAMES",
+        "SET NAMES 'UTF8'",
+        "SET NAMES 'utf-8'",
+        "SET NAMES 'UNICODE'",
+        "SET NAMES 'SQL_ASCII'",
+        "SET NAMES DEFAULT",
+    ] {
+        assert_eq!(
+            pg_set_client_encoding(&sql.to_ascii_uppercase()),
+            Some(Ok("UTF8")),
+            "{sql}"
+        );
+        assert_eq!(coordinator_driver_setting(sql), Some(Ok(())), "{sql}");
+    }
+    for sql in [
+        "SET client_encoding TO 'LATIN1'",
+        "SET client_encoding = 'WIN1252'",
+        "SET SESSION client_encoding TO 'ISO_8859_1'",
+        "SET LOCAL \"client_encoding\" = 'LATIN9'",
+        "SET client_encoding TO 'a=b'",
+        "SET NAMES 'LATIN1'",
+        "SET NAMES LATIN1",
+        "SET NAMES'LATIN1'",
+    ] {
+        assert!(
+            matches!(
+                pg_set_client_encoding(&sql.to_ascii_uppercase()),
+                Some(Err(_))
+            ),
+            "{sql}"
+        );
+        assert!(
+            matches!(coordinator_driver_setting(sql), Some(Err(("22023", _)))),
+            "{sql}"
+        );
+    }
+    for unrelated in [
+        "SET application_name = 'client_encoding = LATIN1'",
+        "SET names_extra = 'foo'",
+        "SET TimeZone = 'UTC'",
+    ] {
+        assert_eq!(
+            pg_set_client_encoding(&unrelated.to_ascii_uppercase()),
+            None,
+            "{unrelated}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4693,7 +4919,6 @@ fn exec_pg_sql(
         } else {
             rest
         };
-        let rest_up = rest.to_ascii_uppercase();
         if let Some(zone) = pg_set_timezone(&upper) {
             let zone = zone.map_err(|msg| {
                 if *tx_state == PgTxState::InTx {
@@ -4702,10 +4927,15 @@ fn exec_pg_sql(
                 ("22023".to_string(), msg.to_string())
             })?;
             param_updates.push(("TimeZone".into(), zone.into()));
-        } else if rest_up.starts_with("NAMES ") {
-            let v = rest["NAMES ".len()..].trim().trim_matches('\'');
-            session_params.insert("client_encoding".into(), v.to_string());
-            param_updates.push(("client_encoding".into(), v.to_string()));
+        } else if let Some(enc) = pg_set_client_encoding(&upper) {
+            let enc = enc.map_err(|msg| {
+                if *tx_state == PgTxState::InTx {
+                    *tx_state = PgTxState::Failed;
+                }
+                ("22023".to_string(), msg.to_string())
+            })?;
+            session_params.insert("client_encoding".into(), enc.into());
+            param_updates.push(("client_encoding".into(), enc.into()));
         } else if let Some((k, v)) = rest
             .split_once('=')
             .or_else(|| rest.split_once(" TO "))
@@ -4942,6 +5172,7 @@ fn exec_pg_sql(
                 .unwrap_or_else(|| match p.as_str() {
                     "server_version_num" => "150000".into(),
                     "server_version" => format!("15.0 (TrajectDB {})", env!("CARGO_PKG_VERSION")),
+                    "client_encoding" | "server_encoding" => "UTF8".into(),
                     "standard_conforming_strings" => "on".into(),
                     "transaction_read_only" | "default_transaction_read_only" => {
                         if db_read_only { "on".into() } else { "off".into() }
@@ -7566,6 +7797,7 @@ fn eval_pg_scalar_probe_expr(
             .unwrap_or_else(|| match key.as_str() {
                 "server_version_num" => "150000".into(),
                 "server_version" => format!("15.0 (TrajectDB {})", env!("CARGO_PKG_VERSION")),
+                "client_encoding" | "server_encoding" => "UTF8".into(),
                 "standard_conforming_strings" => "on".into(),
                 "timezone" => "UTC".into(),
                 "extra_float_digits" => "1".into(),
