@@ -17621,9 +17621,9 @@ fn scatter_gather_clickhouse(
             return JsonValue::String(dt);
         }
         if let JsonValue::Bool(b) = v
-            && ch_col_types
-                .get(idx)
-                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+            && ch_col_types.get(idx).is_some_and(|t| {
+                t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+            })
         {
             return JsonValue::Int(i64::from(b));
         }
@@ -17723,9 +17723,10 @@ fn scatter_gather_clickhouse(
                         }) {
                             JsonValue::String(dt)
                         } else if let JsonValue::Bool(b) = v
-                            && types_owned
-                                .get(idx)
-                                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+                            && types_owned.get(idx).is_some_and(|t| {
+                                t.eq_ignore_ascii_case("UInt8")
+                                    || t.eq_ignore_ascii_case("Nullable(UInt8)")
+                            })
                         {
                             JsonValue::Int(i64::from(b))
                         } else {
@@ -36944,10 +36945,6 @@ fn backfill_pass_for_migration(
                     format!("invalid JSON from shard {src_sid} export: {e}"),
                 )
             })?;
-            let src_clear_epoch = val
-                .get("span_clear_epoch")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
             let spans = val
                 .get("spans")
                 .and_then(|v| v.as_array())
@@ -36977,17 +36974,12 @@ fn backfill_pass_for_migration(
                     .to_canonical_string()
                     .into_bytes();
                 let imp_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
-                let imp_path = if src_clear_epoch > 0 {
-                    format!("/api/v1/internal/shard/import?span_clear_epoch={src_clear_epoch}")
-                } else {
-                    "/api/v1/internal/shard/import".to_string()
-                };
                 let (imp_code, imp_body) = send_shard_write(
                     state,
                     new_shard_id,
                     new_eps,
                     "POST",
-                    &imp_path,
+                    "/api/v1/internal/shard/import",
                     &payload,
                     &imp_hdrs,
                 )

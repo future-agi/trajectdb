@@ -2356,3 +2356,197 @@ fn test_spans_clear_column_restart_secondary_index_and_branch_writes() {
         );
     }
 }
+
+#[test]
+fn http_shard_rebalance_export_import_handles_level1_target_and_skewed_clear_epochs() {
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let base_guard = TempDirGuard::new("http_rebalance_clear_epochs");
+    let base = &base_guard.0;
+    let src_dir = base.join("src");
+    let l1_dir = base.join("l1_dst");
+    let high_dir = base.join("high_dst");
+
+    let tid = TraceId::from_hex("00000000000000000000000000009911").unwrap();
+    let sid_masked = SpanId::from_hex("0000000000009911").unwrap();
+    let sid_visible = SpanId::from_hex("0000000000009912").unwrap();
+    let t0 = 1_760_000_000_000_000_000u64;
+
+    let db_src = TrajectDb::open(DbConfig::new(&src_dir)).unwrap();
+    db_src
+        .query("ALTER TABLE spans ADD COLUMN c Int64 DEFAULT -1")
+        .unwrap();
+    db_src
+        .query("ALTER TABLE spans ADD COLUMN d Int64 DEFAULT -2")
+        .unwrap();
+    // Epoch 1: clear d, then insert span 1 (c=10, d=20) stamped epoch 1.
+    db_src.query("ALTER TABLE spans CLEAR COLUMN d").unwrap();
+    let mut sp_masked = Span {
+        trace_id: tid,
+        span_id: sid_masked,
+        name: "http_rb_masked".into(),
+        kind: SpanKind::Agent,
+        start_ns: t0,
+        end_ns: t0 + 1_000,
+        output_text: "beacon".into(),
+        ..Default::default()
+    };
+    sp_masked.attributes.insert("c".into(), JsonValue::Int(10));
+    sp_masked.attributes.insert("d".into(), JsonValue::Int(20));
+    db_src.ingest_spans(vec![sp_masked]).unwrap();
+    // Epoch 2: clear c (masks sp_masked.c), then insert span 2 (c=77, d=88) stamped epoch 2.
+    db_src.query("ALTER TABLE spans CLEAR COLUMN c").unwrap();
+    let mut sp_visible = Span {
+        trace_id: tid,
+        span_id: sid_visible,
+        name: "http_rb_visible".into(),
+        kind: SpanKind::Agent,
+        start_ns: t0 + 2_000,
+        end_ns: t0 + 3_000,
+        output_text: "beacon one two three four".into(),
+        ..Default::default()
+    };
+    sp_visible.attributes.insert("c".into(), JsonValue::Int(77));
+    sp_visible.attributes.insert("d".into(), JsonValue::Int(88));
+    db_src.ingest_spans(vec![sp_visible]).unwrap();
+    assert_eq!(db_src.search_fulltext("beacon", 10).unwrap().len(), 2);
+
+    // Export via real HTTP route `/api/v1/internal/shard/export`.
+    let export_req = HttpRequest {
+        method: "GET".into(),
+        path: "/api/v1/internal/shard/export".into(),
+        query: "offset=0&limit=100&export_id=http-rb-1".into(),
+        headers: std::collections::HashMap::new(),
+        body: Vec::new(),
+    };
+    let export_resp = handle_request(&db_src, &export_req);
+    assert_eq!(export_resp.status, 200);
+    let export_json =
+        trajectdb::codec::json::parse(&String::from_utf8(export_resp.body).unwrap()).unwrap();
+    let exported_spans = export_json
+        .get("spans")
+        .and_then(|v| v.as_array())
+        .expect("export spans array")
+        .to_vec();
+    assert_eq!(exported_spans.len(), 2);
+    let import_payload = JsonValue::Array(exported_spans)
+        .to_canonical_string()
+        .into_bytes();
+
+    // Target 1: fresh split shard at apply level 1 (epoch 0).
+    let l1_bm25 = {
+        let db_l1 = TrajectDb::open(DbConfig::new(&l1_dir)).unwrap();
+        db_l1
+            .query("ALTER TABLE spans ADD COLUMN c Int64 DEFAULT -1")
+            .unwrap();
+        db_l1
+            .query("ALTER TABLE spans ADD COLUMN d Int64 DEFAULT -2")
+            .unwrap();
+        let import_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/internal/shard/import".into(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: import_payload.clone(),
+        };
+        let import_resp = {
+            let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
+            handle_request(&db_l1, &import_req)
+        };
+        assert_eq!(import_resp.status, 201);
+        assert_eq!(db_l1.search_fulltext("1", 10).unwrap().len(), 0);
+        assert_eq!(db_l1.search_fulltext("2", 10).unwrap().len(), 0);
+        assert_eq!(
+            db_l1.search_fulltext("10", 10).unwrap().len(),
+            0,
+            "cleared attribute value c=10 must be stripped during rebalance export"
+        );
+        assert_eq!(
+            db_l1
+                .query("SELECT name, c, d FROM spans ORDER BY name")
+                .unwrap()
+                .rows,
+            vec![
+                vec![
+                    JsonValue::String("http_rb_masked".into()),
+                    JsonValue::Int(-1),
+                    JsonValue::Int(20),
+                ],
+                vec![
+                    JsonValue::String("http_rb_visible".into()),
+                    JsonValue::Int(77),
+                    JsonValue::Int(88),
+                ],
+            ]
+        );
+        let hits = db_l1.search_fulltext("beacon", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        hits
+    };
+    // Reopen level-1 target: post-restart fulltext/BM25 matches live 100% and has 0 stamp hits!
+    {
+        let db_l1_reopen = TrajectDb::open(DbConfig::new(&l1_dir)).unwrap();
+        assert_eq!(db_l1_reopen.search_fulltext("1", 10).unwrap().len(), 0);
+        assert_eq!(db_l1_reopen.search_fulltext("2", 10).unwrap().len(), 0);
+        assert_eq!(db_l1_reopen.search_fulltext("10", 10).unwrap().len(), 0);
+        let reopen_bm25 = db_l1_reopen.search_fulltext("beacon", 10).unwrap();
+        assert_eq!(l1_bm25.len(), reopen_bm25.len());
+        for (lh, rh) in l1_bm25.iter().zip(reopen_bm25.iter()) {
+            assert_eq!(lh.doc_ref.span_id, rh.doc_ref.span_id);
+            assert!((lh.score - rh.score).abs() < 1e-12);
+        }
+    }
+
+    // Target 2: level-2 shard with a HIGHER clear epoch (c.cleared_at_epoch = 3).
+    {
+        let db_high = TrajectDb::open(DbConfig::new(&high_dir)).unwrap();
+        db_high
+            .query("ALTER TABLE spans ADD COLUMN c Int64 DEFAULT -1")
+            .unwrap();
+        db_high
+            .query("ALTER TABLE spans ADD COLUMN d Int64 DEFAULT -2")
+            .unwrap();
+        db_high.query("ALTER TABLE spans CLEAR COLUMN d").unwrap();
+        db_high.query("ALTER TABLE spans CLEAR COLUMN c").unwrap();
+        db_high.query("ALTER TABLE spans CLEAR COLUMN c").unwrap();
+        assert_eq!(db_high.span_clear_epoch(), 3);
+
+        let import_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/internal/shard/import".into(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: import_payload,
+        };
+        let import_resp = handle_request(&db_high, &import_req);
+        assert_eq!(import_resp.status, 201);
+        assert_eq!(
+            db_high
+                .query("SELECT name, c, d FROM spans ORDER BY name")
+                .unwrap()
+                .rows,
+            vec![
+                vec![
+                    JsonValue::String("http_rb_masked".into()),
+                    JsonValue::Int(-1),
+                    JsonValue::Int(20),
+                ],
+                vec![
+                    JsonValue::String("http_rb_visible".into()),
+                    JsonValue::Int(77),
+                    JsonValue::Int(88),
+                ],
+            ]
+        );
+        assert_eq!(db_high.search_fulltext("3", 10).unwrap().len(), 0);
+        // Future CLEAR on target masks imported visible span too.
+        db_high.query("ALTER TABLE spans CLEAR COLUMN c").unwrap();
+        assert_eq!(
+            query_count(&db_high, "SELECT c FROM spans WHERE name = 'http_rb_visible'"),
+            -1
+        );
+    }
+
+    drop(db_src);
+}

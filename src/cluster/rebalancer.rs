@@ -1647,7 +1647,6 @@ pub struct ExportedSpanBatch {
     pub eof: bool,
     pub spans: Vec<Span>,
     pub batch_blake3: [u8; 32],
-    pub source_span_clear_epoch: u64,
 }
 
 /// Abstract shard transport used by [`ShardSplitController`].
@@ -1670,19 +1669,6 @@ pub trait ShardSplitTransport: Send + Sync {
         spans: Vec<Span>,
         expected_batch_blake3: &[u8; 32],
     ) -> Result<usize>;
-
-    /// Like [`Self::import_spans_verified`], also propagating the source shard's persisted
-    /// `spans` clear epoch so the target raises its clear epoch before importing stamped spans.
-    fn import_spans_verified_with_clear_epoch(
-        &self,
-        shard_id: u32,
-        endpoints: &[String],
-        spans: Vec<Span>,
-        expected_batch_blake3: &[u8; 32],
-        _min_span_clear_epoch: u64,
-    ) -> Result<usize> {
-        self.import_spans_verified(shard_id, endpoints, spans, expected_batch_blake3)
-    }
 
     /// Paginated MVCC-snapshot export of hydrated spans from a shard.
     fn export_spans_page(
@@ -1810,26 +1796,9 @@ impl ShardSplitTransport for InProcessTrajectDbTransport {
     fn import_spans_verified(
         &self,
         shard_id: u32,
-        endpoints: &[String],
-        spans: Vec<Span>,
-        expected_batch_blake3: &[u8; 32],
-    ) -> Result<usize> {
-        self.import_spans_verified_with_clear_epoch(
-            shard_id,
-            endpoints,
-            spans,
-            expected_batch_blake3,
-            0,
-        )
-    }
-
-    fn import_spans_verified_with_clear_epoch(
-        &self,
-        shard_id: u32,
         _endpoints: &[String],
         spans: Vec<Span>,
         expected_batch_blake3: &[u8; 32],
-        min_span_clear_epoch: u64,
     ) -> Result<usize> {
         let actual = compute_span_batch_blake3(&spans);
         if &actual != expected_batch_blake3 {
@@ -1839,14 +1808,11 @@ impl ShardSplitTransport for InProcessTrajectDbTransport {
                 hex_encode(&actual)
             )));
         }
-        let db = self.get_shard(shard_id)?;
-        if min_span_clear_epoch > 0 {
-            db.raise_span_clear_epoch_at_least(min_span_clear_epoch)?;
-        }
         if spans.is_empty() {
             return Ok(0);
         }
-        let ids = db.import_stored_spans(spans)?;
+        let db = self.get_shard(shard_id)?;
+        let ids = db.import_rebalanced_spans(spans)?;
         Ok(ids.len())
     }
 
@@ -1860,8 +1826,7 @@ impl ShardSplitTransport for InProcessTrajectDbTransport {
     ) -> Result<ExportedSpanBatch> {
         let db = self.get_shard(shard_id)?;
         let eff_limit = limit.clamp(1, 2_000);
-        let source_span_clear_epoch = db.span_clear_epoch();
-        let spans = db.export_hydrated_spans_page_for_key(export_id, offset, eff_limit)?;
+        let spans = db.export_rebalanced_spans_page_for_key(export_id, offset, eff_limit)?;
         let batch_blake3 = compute_span_batch_blake3(&spans);
         let len = spans.len();
         Ok(ExportedSpanBatch {
@@ -1871,7 +1836,6 @@ impl ShardSplitTransport for InProcessTrajectDbTransport {
             eof: len < eff_limit,
             spans,
             batch_blake3,
-            source_span_clear_epoch,
         })
     }
 
@@ -2622,23 +2586,6 @@ impl ShardSplitTransport for HttpShardSplitTransport {
         spans: Vec<Span>,
         expected_batch_blake3: &[u8; 32],
     ) -> Result<usize> {
-        self.import_spans_verified_with_clear_epoch(
-            shard_id,
-            endpoints,
-            spans,
-            expected_batch_blake3,
-            0,
-        )
-    }
-
-    fn import_spans_verified_with_clear_epoch(
-        &self,
-        shard_id: u32,
-        endpoints: &[String],
-        spans: Vec<Span>,
-        expected_batch_blake3: &[u8; 32],
-        min_span_clear_epoch: u64,
-    ) -> Result<usize> {
         let actual = compute_span_batch_blake3(&spans);
         if &actual != expected_batch_blake3 {
             return Err(DbError::Corruption(format!(
@@ -2647,12 +2594,7 @@ impl ShardSplitTransport for HttpShardSplitTransport {
                 hex_encode(&actual)
             )));
         }
-        let path = if min_span_clear_epoch > 0 {
-            format!("/api/v1/internal/shard/import?span_clear_epoch={min_span_clear_epoch}")
-        } else {
-            "/api/v1/internal/shard/import".to_string()
-        };
-        self.post_span_batch(shard_id, endpoints, spans, &path)
+        self.post_span_batch(shard_id, endpoints, spans, "/api/v1/internal/shard/import")
     }
 
     fn export_spans_page(
@@ -2676,10 +2618,6 @@ impl ShardSplitTransport for HttpShardSplitTransport {
             )));
         }
         let val = json::parse(&String::from_utf8_lossy(&body))?;
-        let source_span_clear_epoch = val
-            .get("span_clear_epoch")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
         let arr = val
             .get("spans")
             .and_then(|v| v.as_array())
@@ -2698,7 +2636,6 @@ impl ShardSplitTransport for HttpShardSplitTransport {
             eof: len < eff_limit,
             spans,
             batch_blake3,
-            source_span_clear_epoch,
         })
     }
 
@@ -3894,12 +3831,11 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                     let batch_blake3 = compute_span_batch_blake3(&migrating_batch);
                     batch_hash_hex = hex_encode(&batch_blake3);
                     let batch_len = migrating_batch.len() as u64;
-                    if let Err(e) = self.transport.import_spans_verified_with_clear_epoch(
+                    if let Err(e) = self.transport.import_spans_verified(
                         rec.new_shard_id,
                         &rec.new_endpoints,
                         migrating_batch,
                         &batch_blake3,
-                        page.source_span_clear_epoch,
                     ) {
                         self.transport
                             .release_export_snapshot(*src_sid, src_eps, &export_id);
@@ -3992,12 +3928,11 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                         }
                         if !delta_spans.is_empty() {
                             let batch_blake3 = compute_span_batch_blake3(&delta_spans);
-                            if let Err(e) = self.transport.import_spans_verified_with_clear_epoch(
+                            if let Err(e) = self.transport.import_spans_verified(
                                 rec.new_shard_id,
                                 &rec.new_endpoints,
                                 delta_spans,
                                 &batch_blake3,
-                                page.source_span_clear_epoch,
                             ) {
                                 self.transport
                                     .release_export_snapshot(*src_sid, src_eps, &delta_export_id);
