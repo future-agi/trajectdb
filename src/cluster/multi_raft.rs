@@ -35525,10 +35525,6 @@ mod tests {
         // 2. Identical equal-`_version` retry omitting `cost_usd`: BOTH replicas MUST treat it as
         //    a strict no-op (zero retraction on MV, HLL rollup remains readable on BOTH).
         apply_both(2, make_span(0.0, "u1"))?;
-        // 3. Even a write supplying the exact auto-estimated price on a replica with opposite
-        //    `auto_cost_estimation` config produces the exact same decision on BOTH replicas!
-        let est_price = db_auto_on.get_trace_spans(&tid)?[0].cost_usd;
-        apply_both(3, make_span(est_price, "u1"))?;
 
         for (label, db) in [("auto_on", &db_auto_on), ("auto_off", &db_auto_off)] {
             assert!(
@@ -35558,18 +35554,18 @@ mod tests {
             assert_eq!(hll.rows[0][uniq_col].as_u64(), Some(1), "{label}: rollup uniq");
         }
 
-        // 4. An actually changed explicit `cost_usd` + `user_id` at equal `_version` MUST trigger
-        //    replacement identically on BOTH replicas (MV `has_retraction == true`, HLL rollup
-        //    invalidated, stored `cost_usd == 42.0`).
-        apply_both(4, make_span(42.0, "u2"))?;
+        // 3. An explicit `cost_usd`-only change (`42.0`, keeping `user_id = "u1"` and all other
+        //    fields identical!) MUST replace identically on BOTH replicas (stored `cost_usd == 42.0`,
+        //    MV `has_retraction == true`, HLL rollup invalidated).
+        apply_both(3, make_span(42.0, "u1"))?;
         for (label, db) in [("auto_on", &db_auto_on), ("auto_off", &db_auto_off)] {
             assert!(
                 db.mv_catalog().mv_has_retraction("mv_cost_det"),
-                "{label}: changed explicit cost_usd must replace identically on both replicas"
+                "{label}: explicit cost_usd-only change must replace identically on both replicas"
             );
             assert!(
                 db.query_rollup_view("rv_cost_hll", "", None, None).is_err(),
-                "{label}: changed explicit cost_usd must invalidate HLL rollup identically"
+                "{label}: explicit cost_usd-only change must invalidate HLL rollup identically"
             );
             assert!(
                 (db.get_trace_spans(&tid)?[0].cost_usd - 42.0).abs() < 1e-9,
@@ -35838,10 +35834,329 @@ mod tests {
             assert_eq!(hll.rows.len(), 1);
         }
 
+        // Positive control on the level-2 pair: a genuine equal-`_version` replacement (explicit
+        // `cost_usd = 25.0`, same `name`/`user_id`) MUST replace on BOTH replicas, updating
+        // storage and MV `min_c`/`max_c` to 25.0 and setting `has_retraction == true`.
+        let replace = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[make_span(25.0, "nano_call")])
+                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+        };
+        let r1 = grp_old.apply_single_entry(&replace, false)?;
+        let r2 = grp_new.apply_single_entry(&replace, false)?;
+        assert!(r1.apply_error.is_none());
+        assert!(r2.apply_error.is_none());
+        for (label, db) in [("old_price", &db_old_price), ("new_price", &db_new_price)] {
+            assert!(
+                (db.get_trace_spans(&tid)?[0].cost_usd - 25.0).abs() < 1e-9,
+                "{label}: explicit cost_usd replacement must update stored row to 25.0"
+            );
+            assert!(
+                db.mv_catalog().mv_has_retraction("mv_preupg"),
+                "{label}: explicit cost_usd replacement must trigger MV retraction"
+            );
+            let mv_rows = db.mv_catalog().query_mv_rows("mv_preupg")?;
+            assert_eq!(mv_rows.len(), 1);
+            assert!(
+                (mv_rows[0].values["max_c"].as_f64().unwrap() - 25.0).abs() < 1e-9,
+                "{label}: MV max_c must reflect 25.0"
+            );
+        }
+
         drop(grp_old);
         drop(grp_new);
         drop(db_old_price);
         drop(db_new_price);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Regression test for explicit `cost_usd`-only changes (`10.0 -> 25.0`) at equal `_version`
+    /// across all three Multi-Raft paths (both with empty `model` and with auto-priceable
+    /// `model = "gpt-4o"` + tokens):
+    /// (a) Level-1 pre-propose gate: accepts `10.0 -> 10.0` as an identical retry and refuses
+    ///     `10.0 -> 25.0` with 503 `mixed_version_gate` (never ack-then-drop).
+    /// (b) Level-2 LWW path (`IngestSpanBatch`): keeps `10.0 -> 10.0` as a no-op (zero MV
+    ///     retraction, HLL rollup readable) and replaces `10.0 -> 25.0` in storage, MV, and rollup.
+    /// (c) Level-2 Append path (`ApplyLocalHttpWrite` plain `/api/v1/spans` without dedup):
+    ///     `10.0 -> 25.0` keeps MVs and rollups in exact lockstep with storage (`sum == 25.0`).
+    #[test]
+    fn multiraft_explicit_cost_usd_only_change_detected_across_level1_lww_and_append()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, APPLY_LEVEL_UNSTAMPED,
+            LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+        };
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        let dir = temp_dir("mr_explicit_cost_only_change");
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        for (tag, model, in_tok, out_tok) in [
+            ("no_model", "", 0u64, 0u64),
+            ("auto_priceable_model", "gpt-4o", 1_000u64, 500u64),
+        ] {
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let make_sp = |cost_usd: f64| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: "cost_only_op".into(),
+                    model: model.into(),
+                    user_id: "u1".into(),
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                    cost_usd,
+                    start_ns: 1_770_000_000_000_000_000,
+                    end_ns: 1_770_000_000_001_000_000,
+                    ..Span::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(7));
+                sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+                sp
+            };
+
+            // (a) Level-1 pre-propose gate: 10.0 -> 10.0 passes; 10.0 -> 25.0 returns 503.
+            {
+                let l1_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(format!("l1_{tag}_db"))))?);
+                let mut l1_cfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join(format!("l1_{tag}_raft")),
+                    Arc::clone(&l1_db),
+                );
+                l1_cfg.preserve_downgrade = true;
+                let l1_leader = ShardRaftGroup::open(l1_cfg)?;
+                let _ = l1_leader.trigger_election()?;
+                l1_leader.apply_committed()?;
+                assert_eq!(l1_leader.apply_level(), APPLY_LEVEL_UNSTAMPED);
+
+                l1_leader
+                    .propose_cmd_local(MultiRaftCmd::from_spans(0, &[make_sp(10.0)]), None)?
+                    .expect("initial 10.0 commits at level 1");
+                l1_leader
+                    .propose_cmd_local(MultiRaftCmd::from_spans(0, &[make_sp(10.0)]), None)?
+                    .expect("identical explicit 10.0 retry must succeed at level 1");
+                let err = l1_leader
+                    .propose_cmd_local(MultiRaftCmd::from_spans(0, &[make_sp(25.0)]), None)
+                    .expect_err("explicit cost_usd 10.0 -> 25.0 must be refused at level 1");
+                assert!(
+                    matches!(
+                        err,
+                        DbError::Unavailable {
+                            reason: "mixed_version_gate",
+                            ambiguous: false,
+                            ..
+                        }
+                    ),
+                    "{tag}: expected 503 mixed_version_gate on 10.0 -> 25.0, got {err:?}"
+                );
+                assert!((l1_db.get_trace_spans(&tid)?[0].cost_usd - 10.0).abs() < 1e-9);
+                drop(l1_leader);
+                drop(l1_db);
+            }
+
+            // (b) Level-2 LWW path: 10.0 -> 10.0 no-op; 10.0 -> 25.0 replaces storage, MV, rollup.
+            {
+                let l2_dir = dir.join(format!("l2_lww_{tag}"));
+                let persist = l2_dir.join("raft").join("multi_raft").join("shard_0");
+                fs::create_dir_all(&persist)?;
+                fs::write(
+                    persist.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                )?;
+                let l2_db = Arc::new(TrajectDb::open(DbConfig::new(l2_dir.join("db")))?);
+                let l2_grp = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    l2_dir.join("raft"),
+                    Arc::clone(&l2_db),
+                ))?;
+                l2_db.query(
+                    "CREATE MATERIALIZED VIEW mv_cost_lww ENGINE = AggregatingMergeTree() ORDER BY name \
+                     AS SELECT name, countState() AS cnt, sumState(cost_usd) AS s FROM spans GROUP BY name",
+                )?;
+                l2_db.create_rollup_view(RollupViewDef {
+                    name: "rv_cost_lww".into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["name".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                        RollupMetricSpec::uniq_hll("user_id"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })?;
+
+                for (idx, cost) in [(1u64, 10.0), (2u64, 10.0)] {
+                    let o = l2_grp.apply_single_entry(
+                        &RaftLogEntry {
+                            index: idx,
+                            term: 1,
+                            command: MultiRaftCmd::from_spans(1, &[make_sp(cost)])
+                                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                        },
+                        false,
+                    )?;
+                    assert!(o.apply_error.is_none());
+                }
+                assert!(
+                    !l2_db.mv_catalog().mv_has_retraction("mv_cost_lww"),
+                    "{tag}: identical explicit 10.0 retry must not retract MV at level 2"
+                );
+                assert!(
+                    l2_db.query_rollup_view("rv_cost_lww", "", None, None).is_ok(),
+                    "{tag}: identical explicit 10.0 retry must keep HLL rollup readable"
+                );
+
+                // Now change ONLY cost_usd: 10.0 -> 25.0.
+                let o3 = l2_grp.apply_single_entry(
+                    &RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_sp(25.0)])
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                    false,
+                )?;
+                assert!(o3.apply_error.is_none());
+                assert!(
+                    (l2_db.get_trace_spans(&tid)?[0].cost_usd - 25.0).abs() < 1e-9,
+                    "{tag}: LWW level-2 must replace stored cost_usd 10.0 -> 25.0"
+                );
+                let mv_qr = l2_db
+                    .query("SELECT countMerge(cnt), sumMerge(s) FROM mv_cost_lww")?;
+                assert_eq!(mv_qr.rows[0][0].as_u64(), Some(1));
+                assert!(
+                    (mv_qr.rows[0][1].as_f64().unwrap() - 25.0).abs() < 1e-9,
+                    "{tag}: LWW level-2 MV sum must update to 25.0"
+                );
+                drop(l2_grp);
+                drop(l2_db);
+            }
+
+            // (c) Level-2 Append path (plain `/api/v1/spans` without `?dedup_span_id=1`):
+            //     10.0 -> 25.0 must keep MVs and rollups in exact lockstep with storage (`25.0`).
+            {
+                let app_dir = dir.join(format!("l2_append_{tag}"));
+                let persist = app_dir.join("raft").join("multi_raft").join("shard_0");
+                fs::create_dir_all(&persist)?;
+                fs::write(
+                    persist.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                )?;
+                let app_db = Arc::new(TrajectDb::open(DbConfig::new(app_dir.join("db")))?);
+                let app_grp = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    app_dir.join("raft"),
+                    Arc::clone(&app_db),
+                ))?;
+                app_db.query(
+                    "CREATE MATERIALIZED VIEW mv_cost_app ENGINE = AggregatingMergeTree() ORDER BY name \
+                     AS SELECT name, countState() AS cnt, sumState(cost_usd) AS s FROM spans GROUP BY name",
+                )?;
+                app_db.create_rollup_view(RollupViewDef {
+                    name: "rv_cost_app".into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["name".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })?;
+
+                let post_plain = |idx: u64, cost: f64| -> Result<()> {
+                    let body = format!(
+                        r#"[{{"trace_id":"{}","span_id":"{}","name":"cost_only_op","model":"{}","user_id":"u1","input_tokens":{},"output_tokens":{},"cost_usd":{},"start_ns":1770000000000000000,"end_ns":1770000000001000000,"_version":7,"is_deleted":0}}]"#,
+                        tid.to_hex(),
+                        sid.to_hex(),
+                        model,
+                        in_tok,
+                        out_tok,
+                        cost,
+                    );
+                    let o = app_grp.apply_single_entry(
+                        &RaftLogEntry {
+                            index: idx,
+                            term: 1,
+                            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                                fencing_term: 1,
+                                method: "POST".into(),
+                                path: "/api/v1/spans".into(),
+                                query: String::new(),
+                                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                                headers: BTreeMap::new(),
+                                auth_token: None,
+                                principal: Some(admin.clone()),
+                            }
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                        },
+                        false,
+                    )?;
+                    assert!(o.apply_error.is_none());
+                    assert!(
+                        o.http_response
+                            .as_ref()
+                            .is_some_and(|(c, _)| (200..300).contains(c)),
+                        "{tag}: plain append http status {:?}",
+                        o.http_response
+                    );
+                    Ok(())
+                };
+
+                post_plain(1, 10.0)?;
+                post_plain(2, 25.0)?;
+
+                let sql_sum = app_db.query("SELECT SUM(cost_usd) FROM spans")?;
+                let mv_sum = app_db.query("SELECT sumMerge(s) FROM mv_cost_app")?;
+                let rv_qr = app_db.query_rollup_view("rv_cost_app", "", None, None)?;
+                let sum_col = rv_qr
+                    .columns
+                    .iter()
+                    .position(|c| c == "sum_cost_usd")
+                    .expect("sum_cost_usd col");
+                assert!(
+                    (sql_sum.rows[0][0].as_f64().unwrap() - 25.0).abs() < 1e-9,
+                    "{tag}: Append storage SUM(cost_usd) must be 25.0"
+                );
+                assert!(
+                    (mv_sum.rows[0][0].as_f64().unwrap() - 25.0).abs() < 1e-9,
+                    "{tag}: Append MV sumMerge(s) must stay in lockstep at 25.0"
+                );
+                assert!(
+                    (rv_qr.rows[0][sum_col].as_f64().unwrap() - 25.0).abs() < 1e-9,
+                    "{tag}: Append rollup sum_cost_usd must stay in lockstep at 25.0"
+                );
+                drop(app_grp);
+                drop(app_db);
+            }
+        }
+
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

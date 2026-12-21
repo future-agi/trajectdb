@@ -27383,7 +27383,7 @@ impl TrajectDb {
             &merkle,
             SpanWriteSource::Versioned,
             self.ingest_flags,
-            true,
+            CostCompareMode::LeaderPrePropose,
         )
         .unwrap_or(false)
     }
@@ -27550,8 +27550,13 @@ impl TrajectDb {
             }
         }
 
-        let replicated_cost_mode = in_replicated_apply()
-            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let cost_mode = if in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            CostCompareMode::ReplicatedApply
+        } else {
+            CostCompareMode::Standalone
+        };
         // Only skip when the incoming span matches the current winning stored span and no earlier
         // span in the same batch has already altered that key's state.
         let mut mutated_in_batch: HashSet<SpanLwwKey> = HashSet::new();
@@ -27570,7 +27575,7 @@ impl TrajectDb {
                     &merkle_handle,
                     source,
                     self.ingest_flags,
-                    replicated_cost_mode,
+                    cost_mode,
                 )?
             } else {
                 false
@@ -27724,7 +27729,7 @@ impl TrajectDb {
                                             &merkle,
                                             SpanWriteSource::Versioned,
                                             self.ingest_flags,
-                                            true,
+                                            CostCompareMode::LeaderPrePropose,
                                         )?
                                     {
                                         entry.max_ver_all_identical = false;
@@ -27813,7 +27818,7 @@ impl TrajectDb {
                                         &merkle_handle,
                                         SpanWriteSource::Versioned,
                                         self.ingest_flags,
-                                        true,
+                                        CostCompareMode::LeaderPrePropose,
                                     )?
                                 {
                                     entry.max_ver_all_identical = false;
@@ -27855,7 +27860,7 @@ impl TrajectDb {
                             &merkle_handle,
                             SpanWriteSource::Versioned,
                             self.ingest_flags,
-                            true,
+                            CostCompareMode::LeaderPrePropose,
                         )?,
                         None => false,
                     };
@@ -28288,9 +28293,14 @@ impl TrajectDb {
                                             &merkle,
                                             source,
                                             self.ingest_flags,
-                                            in_replicated_apply()
+                                            if in_replicated_apply()
                                                 || crate::cluster::multi_raft::current_raft_apply_entry()
-                                                    .is_some(),
+                                                    .is_some()
+                                            {
+                                                CostCompareMode::ReplicatedApply
+                                            } else {
+                                                CostCompareMode::Standalone
+                                            },
                                         )?
                                     {
                                         entry.max_ver_all_identical = false;
@@ -28411,9 +28421,14 @@ impl TrajectDb {
                                         &merkle_handle,
                                         source,
                                         self.ingest_flags,
-                                        in_replicated_apply()
+                                        if in_replicated_apply()
                                             || crate::cluster::multi_raft::current_raft_apply_entry()
-                                                .is_some(),
+                                                .is_some()
+                                        {
+                                            CostCompareMode::ReplicatedApply
+                                        } else {
+                                            CostCompareMode::Standalone
+                                        },
                                     )?
                                 {
                                     entry.max_ver_all_identical = false;
@@ -28532,9 +28547,14 @@ impl TrajectDb {
                                     &merkle_handle,
                                     source,
                                     self.ingest_flags,
-                                    in_replicated_apply()
+                                    if in_replicated_apply()
                                         || crate::cluster::multi_raft::current_raft_apply_entry()
-                                            .is_some(),
+                                            .is_some()
+                                    {
+                                        CostCompareMode::ReplicatedApply
+                                    } else {
+                                        CostCompareMode::Standalone
+                                    },
                                 )?,
                                 None => false,
                             };
@@ -30581,7 +30601,11 @@ fn filter_identical_replay_spans(
                                 merkle,
                                 SpanWriteSource::StoredRow,
                                 flags,
-                                replicated_cost_mode,
+                                if replicated_cost_mode {
+                                    CostCompareMode::ReplicatedApply
+                                } else {
+                                    CostCompareMode::Standalone
+                                },
                             )
                             .unwrap_or(false)
                         {
@@ -30662,7 +30686,11 @@ fn filter_identical_replay_spans(
                                 merkle,
                                 SpanWriteSource::StoredRow,
                                 flags,
-                                replicated_cost_mode,
+                                if replicated_cost_mode {
+                                    CostCompareMode::ReplicatedApply
+                                } else {
+                                    CostCompareMode::Standalone
+                                },
                             )
                             .unwrap_or(false)
                         })
@@ -41645,11 +41673,33 @@ fn span_has_unhydrated_refs(sp: &Span) -> bool {
         })
 }
 
+/// Controls how [`spans_logically_equal`] evaluates `cost_usd`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CostCompareMode {
+    /// Standalone non-replicated writes: normalize omitted incoming `cost_usd` (`0.0`) with
+    /// `flags.auto_cost_estimation` and compare bit-exactly against `existing.cost_usd`.
+    Standalone,
+    /// Multi-Raft leader pre-propose check below `LEVEL_EQUAL_VERSION_SPAN_REPLACE`: skip
+    /// `cost_usd` only when the incoming span omits it on an auto-priceable span (so pre-upgrade
+    /// rows stamped by an earlier pricing table are not spuriously refused with 503), and compare
+    /// bit-exactly otherwise (so explicit cost changes like `10.0 -> 25.0` are refused with 503
+    /// while explicit identical retries like `10.0 -> 10.0` pass).
+    LeaderPrePropose,
+    /// Multi-Raft replicated apply and replicated open-time WAL replay: NEVER depend on
+    /// node-local `existing.cost_usd` for auto-priceable spans (non-empty `model` and non-zero
+    /// tokens). If the incoming span omits `cost_usd` (`0.0`), treat cost as matching (no-op);
+    /// if the incoming span carries an explicit non-zero `cost_usd`, return `Ok(false)` so every
+    /// replica writes the explicit `cost_usd` deterministically (MVs/rollups deduplicate
+    /// unchanged values via `preview_matches_seen`). When auto-cost estimation cannot run (empty
+    /// `model` or zero tokens), `existing.cost_usd` is purely replicated and compared bit-exactly.
+    ReplicatedApply,
+}
+
 /// Returns `Ok(true)` when `incoming` is a logically identical retry of `existing` (all scalar,
 /// metadata, attribute, and payload fields match after normalizing omitted timestamps and
-/// auto-estimated cost). Used at equal `(_version, is_deleted=false)` so identical retries,
-/// rebalance imports, and shard-split backfills remain strict no-ops while changed payloads
-/// trigger canonical later-write-wins replacement.
+/// applying `cost_mode` rules for `cost_usd`). Used at equal `(_version, is_deleted=false)` so
+/// identical retries, rebalance imports, and shard-split backfills remain strict no-ops while
+/// changed payloads trigger canonical later-write-wins replacement.
 ///
 /// During replicated apply at or above `LEVEL_REPLICATED_NODE_LOCAL_HALT`, a node-local Merkle
 /// hydration failure (missing or corrupt chunk) returns `Err(DbError::Storage(...))` so the
@@ -41661,7 +41711,7 @@ fn spans_logically_equal(
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
     source: SpanWriteSource,
     flags: IngestPrepFlags,
-    replicated_cost_mode: bool,
+    cost_mode: CostCompareMode,
 ) -> Result<bool> {
     if existing.trace_id != incoming.trace_id
         || existing.span_id != incoming.span_id
@@ -41723,31 +41773,59 @@ fn spans_logically_equal(
         return Ok(false);
     }
 
-    // Normalize auto-estimated cost when the caller omitted `cost_usd` on standalone writes.
-    // In replicated apply / Multi-Raft paths (`replicated_cost_mode`), omit `cost_usd` from the
-    // identity check altogether: stored `existing.cost_usd` may reflect node-local
-    // `auto_cost_estimation` or a historical pricing table from an earlier release during a
-    // rolling upgrade, so comparing against `existing.cost_usd` would either diverge replicas at
-    // level 2 or spuriously refuse identical omitted-cost retries at level 1.
-    if !replicated_cost_mode {
-        let mut inc_c = incoming.cost_usd;
-        if source != SpanWriteSource::StoredRow
-            && flags.auto_cost_estimation
-            && inc_c == 0.0
-            && !incoming.model.is_empty()
-            && !incoming.is_lww_deleted()
-        {
-            inc_c = estimate_cost_usd(
-                &incoming.model,
-                incoming.input_tokens,
-                incoming.output_tokens,
-                incoming.cache_read_tokens,
-                incoming.cache_write_tokens,
-                incoming.reasoning_tokens,
-            );
+    let span_has_tokens = incoming.input_tokens > 0
+        || incoming.output_tokens > 0
+        || incoming.cache_read_tokens > 0
+        || incoming.cache_write_tokens > 0
+        || incoming.reasoning_tokens > 0;
+    let auto_priceable =
+        !incoming.model.is_empty() && span_has_tokens && !incoming.is_lww_deleted();
+    match cost_mode {
+        CostCompareMode::Standalone => {
+            let mut inc_c = incoming.cost_usd;
+            if source != SpanWriteSource::StoredRow
+                && flags.auto_cost_estimation
+                && inc_c == 0.0
+                && !incoming.model.is_empty()
+                && !incoming.is_lww_deleted()
+            {
+                inc_c = estimate_cost_usd(
+                    &incoming.model,
+                    incoming.input_tokens,
+                    incoming.output_tokens,
+                    incoming.cache_read_tokens,
+                    incoming.cache_write_tokens,
+                    incoming.reasoning_tokens,
+                );
+            }
+            if !f64_bit_equal(existing.cost_usd, inc_c) {
+                return Ok(false);
+            }
         }
-        if !f64_bit_equal(existing.cost_usd, inc_c) {
-            return Ok(false);
+        CostCompareMode::LeaderPrePropose => {
+            let incoming_omits_auto_priced =
+                auto_priceable && f64_bit_equal(incoming.cost_usd, 0.0);
+            if !incoming_omits_auto_priced
+                && !f64_bit_equal(existing.cost_usd, incoming.cost_usd)
+            {
+                return Ok(false);
+            }
+        }
+        CostCompareMode::ReplicatedApply => {
+            if auto_priceable {
+                // Never read node-local `existing.cost_usd` for auto-priceable spans:
+                // - Omitted `cost_usd` (`0.0`) -> treat cost as matching (strict no-op across all
+                //   pricing tables and `auto_cost_estimation` settings).
+                // - Explicit non-zero `cost_usd` -> do not short-circuit here so every replica
+                //   applies the explicit `cost_usd` deterministically (storage updates on
+                //   `10.0 -> 25.0`, and MVs/rollups deduplicate unchanged `10.0 -> 10.0` via
+                //   `preview_matches_seen`).
+                if !f64_bit_equal(incoming.cost_usd, 0.0) {
+                    return Ok(false);
+                }
+            } else if !f64_bit_equal(existing.cost_usd, incoming.cost_usd) {
+                return Ok(false);
+            }
         }
     }
 
