@@ -943,14 +943,45 @@ fn test_rt3_12_mcap_spec_hardening_and_strict_crc() {
         Err(DbError::Corruption(_))
     ));
 
-    // 7. Dependent LZ4 frame (FLG bit 0x20 = 0, B.Indep=0) -> REJECTED!
+    // 7a. Dependent LZ4 frame (FLG bit 0x20 = 0, B.Indep=0) with valid header checksum &
+    //     uncompressed size -> ACCEPTED on direct path!
     let mut dep_lz4_chunk_data = header_rec.clone();
-    // Magic + FLG=0x40 (version=01, B.Indep=0) + BD=0x70 + dummy HC + EndMark
-    let dep_lz4 = vec![0x04, 0x22, 0x4D, 0x18, 0x40, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00];
-    let dep_chunk = make_mcap_chunk_body(0, 0, 10, 0, "lz4", &dep_lz4);
+    let mut dep_inner = Vec::new();
+    write_mcap_record(
+        OP_CHANNEL,
+        &make_mcap_channel_body(1, 0, "/dep_lz4_topic", "raw"),
+        &mut dep_inner,
+    );
+    // Magic + FLG=0x40 (version=01, B.Indep=0) + BD=0x70 + exact HC=0xDF + uncompressed block + EndMark
+    let mut dep_lz4 = vec![0x04, 0x22, 0x4D, 0x18, 0x40, 0x70, 0xDF];
+    let block_hdr = (dep_inner.len() as u32) | 0x8000_0000;
+    dep_lz4.extend_from_slice(&block_hdr.to_le_bytes());
+    dep_lz4.extend_from_slice(&dep_inner);
+    dep_lz4.extend_from_slice(&0u32.to_le_bytes());
+    let dep_chunk = make_mcap_chunk_body(
+        0,
+        0,
+        dep_inner.len() as u64,
+        crc32_ieee(&dep_inner),
+        "lz4",
+        &dep_lz4,
+    );
     write_mcap_record(OP_CHUNK, &dep_chunk, &mut dep_lz4_chunk_data);
     let file_dep_lz4 = finalize_mcap_with_crcs(&dep_lz4_chunk_data, &[], None, None, None);
-    assert!(read_mcap(&file_dep_lz4).is_err());
+    let decoded_dep = read_mcap(&file_dep_lz4).expect("direct path decodes valid B.Indep=0 chunk");
+    assert_eq!(decoded_dep.channels.len(), 1);
+    assert_eq!(decoded_dep.channels[&1].topic, "/dep_lz4_topic");
+
+    // 7b. Same valid B.Indep=0 chunk under unstamped level-1 Raft apply -> REJECTED with B.Indep=0!
+    {
+        let _l1 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
+        let err = read_mcap(&file_dep_lz4)
+            .expect_err("unstamped level-1 apply must reject dependent LZ4 blocks");
+        assert!(
+            matches!(err, DbError::Codec(ref m) if m.contains("B.Indep=0")),
+            "expected explicit B.Indep=0 refusal at level 1, got {err:?}"
+        );
+    }
 
     // 8. read_mcap_strict accepts valid McapWriter output (None, LZ4, Zstd), rejects crc == 0!
     for comp in [McapCompression::None, McapCompression::Lz4, McapCompression::Zstd] {

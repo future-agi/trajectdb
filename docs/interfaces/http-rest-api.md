@@ -742,7 +742,7 @@ source that skipped malformed messages.
 
 | Field | Meaning |
 | --- | --- |
-| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears after a successful poll. |
+| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears only after a successful poll. For Kafka, the client has no `FindCoordinator` (API key `10`) and sends `OffsetCommit` (API key `8`, v2) straight to `brokers[0]`; when the broker rejects the commit (for example `NOT_COORDINATOR`, `error_code=16`), `stalled` stays `true` and offsets do not advance. |
 | `skipped_count` | Persisted count of messages skipped for permanent decoding errors across the source. A multi-span message counts once. |
 | `last_error` | A current poll failure, otherwise the most recent persisted decode error, or `null`. |
 | `partition_status` | Per-partition status with the same fields, plus `partition`, `next_offset` and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
@@ -750,15 +750,24 @@ source that skipped malformed messages.
 For JSON, OTLP JSON, OTLP protobuf and auto-detected payloads, a decoding failure
 discards the whole malformed message. The consumer records the error class and
 position without saving the original payload. It ingests the other messages,
-then advances Kafka offsets or sends JetStream `+TERM` for malformed messages and
-`+ACK` for valid ones. Preserve a broker-side copy if you need to recover bad input.
+then attempts to commit Kafka offsets via `OffsetCommit` v2 directly to
+`brokers[0]` (or sends JetStream `+TERM` for malformed messages and `+ACK` for
+valid ones). Because the Kafka client does not implement `FindCoordinator` (API
+key `10`), a broker that is not the group coordinator returns an error such as
+`NOT_COORDINATOR` (`error_code=16`); in that case `stalled` stays `true` and
+neither the broker offset nor the local checkpoint (`next_offset`,
+`skipped_count`, `last_skipped_offset`) advances. Preserve a broker-side copy if
+you need to recover bad input.
 
 The consumer waits for local WAL fsync or synchronous S3 publication, including
 when ordinary requests use `--stateless-s3-durability async`. It writes and syncs
 the staged checkpoint before acknowledging the broker, then publishes that file.
-An ingest or staging failure leaves the batch unacknowledged. Delivery is at least
-once. Retries use deterministic span IDs. A crash between broker acknowledgement
-and local file publication can leave local status behind the broker.
+An ingest, staging, or broker-acknowledgement failure (including a Kafka
+`OffsetCommit` error such as `NOT_COORDINATOR`) leaves the staged checkpoint
+unpublished and local offsets unchanged. Valid spans from the batch were already
+ingested before the commit attempt, so delivery is at least once; retries use
+deterministic span IDs. A crash between broker acknowledgement and local file
+publication can leave local status behind the broker.
 
 ### Continuous alert dedup {#continuous-alert-dedup}
 

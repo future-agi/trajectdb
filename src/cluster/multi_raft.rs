@@ -5168,6 +5168,13 @@ impl AppliedEntryError {
             DbError::InvalidArgument(m) => Some(Self::InvalidArgument(m.clone())),
             DbError::QueryParse(m) => Some(Self::QueryParse(m.clone())),
             DbError::QueryExec(m) => Some(Self::QueryExec(m.clone())),
+            DbError::QueryCancelled(m)
+                if !crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+                ) =>
+            {
+                Some(Self::QueryExec(m.clone()))
+            }
             DbError::NotFound(m) => Some(Self::NotFound(m.clone())),
             DbError::PermissionDenied(m) => Some(Self::PermissionDenied(m.clone())),
             DbError::PayloadTooLarge(m) => Some(Self::PayloadTooLarge(m.clone())),
@@ -6010,6 +6017,16 @@ fn classify_local_http_write_response(
             body_str.as_deref().unwrap_or("")
         )));
     }
+    if resp.status == 499
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+        )
+    {
+        return Err(DbError::Storage(format!(
+            "Multi-Raft LocalHttpWrite {method} {path} was cancelled locally (HTTP 499): {}",
+            body_str.as_deref().unwrap_or("")
+        )));
+    }
     if let Some(ref cls) = err_class {
         match cls.as_str() {
             "deterministic_client" => {
@@ -6031,6 +6048,17 @@ fn classify_local_http_write_response(
             // `storage_io` is the migration routes' class for `Storage` and `Io` errors.
             "storage" | "storage_full" | "io" | "storage_io" | "corruption" | "lock_poisoned"
             | "upstream_http" | "internal" | "node_local" | "timeout" => {
+                return Err(DbError::Storage(format!(
+                    "Multi-Raft LocalHttpWrite {method} {path} failed with node-local error class '{cls}' (HTTP {}): {}",
+                    resp.status,
+                    body_str.as_deref().unwrap_or("")
+                )));
+            }
+            "cancelled"
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+                ) =>
+            {
                 return Err(DbError::Storage(format!(
                     "Multi-Raft LocalHttpWrite {method} {path} failed with node-local error class '{cls}' (HTTP {}): {}",
                     resp.status,
@@ -8461,7 +8489,9 @@ impl ShardRaftGroup {
             }
 
             // Spans and scores replay after the purge, so the surviving spans of a partially
-            // deleted trace come back with the rest of the snapshot.
+            // deleted trace come back with the rest of the snapshot. Keep snapshot replay on the
+            // cache-only trace-tenant lookup path (no node-local storage fallback).
+            let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
             for &seq in &session.data_chunks {
                 let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                 if !part.spans.is_empty() {
@@ -8696,6 +8726,7 @@ impl ShardRaftGroup {
         snap: &ShardSnapshotPayload,
         owned_traces: &HashSet<TraceId>,
     ) -> Result<HashSet<TraceId>> {
+        let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
         // Reconcile STRICTLY within this shard's trace ownership (`owned_traces ∪ snap_all_traces`)
         // at exact `SpanLwwKey` granularity (tenant_scope + trace_id + span_id + raw_span_id) so:
         // - Partial-trace `DeleteByFilter` deletions NEVER resurrect on snapshot install (Audit #6),
@@ -11808,6 +11839,7 @@ impl ShardRaftGroup {
         // At apply level >= 2 with geo enforcement active, also pre-check deterministic
         // geo-residency violations before appending to the Raft log.
         let geo_enforcement_active = self.db.geo_residency_enforcement_active();
+        let mut ran_level2_geo_trace_resolution = false;
         let mut ran_level2_geo_precheck = false;
         let resolved_trace_tenants = if !geo_trace_ids.is_empty() || geo_enforcement_active {
             let effective_level = self
@@ -11818,7 +11850,7 @@ impl ShardRaftGroup {
             if effective_level >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
             {
                 let stamped = if !geo_trace_ids.is_empty() {
-                    if geo_enforcement_active {
+                    let res = if geo_enforcement_active {
                         Some(self.db.resolve_trace_tenants_authoritative_with_spans(
                             &geo_trace_ids,
                             &geo_overlay_spans,
@@ -11830,7 +11862,9 @@ impl ShardRaftGroup {
                                 &geo_overlay_spans,
                             )
                             .ok()
-                    }
+                    };
+                    ran_level2_geo_trace_resolution = true;
+                    res
                 } else {
                     None
                 };
@@ -12072,9 +12106,9 @@ impl ShardRaftGroup {
             // check passed above. An owned entry keeps the strict value stamp like any other entry.
             let stamp_level = rt.effective_apply_level();
             if stamp_level >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
-                && geo_enforcement_active
-                && ((!geo_trace_ids.is_empty() && resolved_trace_tenants.is_none())
-                    || (!ran_level2_geo_precheck
+                && ((!geo_trace_ids.is_empty() && !ran_level2_geo_trace_resolution)
+                    || (geo_enforcement_active
+                        && !ran_level2_geo_precheck
                         && (geo_precheck_scores.is_some()
                             || geo_precheck_http.is_some()
                             || !geo_precheck_branch_ops.is_empty()
@@ -34393,6 +34427,60 @@ mod tests {
                 "X-TrajectDB-Error-Class: {cls} must halt follower apply"
             );
         }
+        // Both direct apply and HTTP 499 / `cancelled` error class gate halting behind
+        // LEVEL_QUERY_CANCELLED_HALTS_APPLY so level-1 replicated entries keep legacy advancing semantics.
+        let r499 = HttpResponse::error_json(499, "Query cancelled: query cancelled by client request")
+            .with_header("X-TrajectDB-Error-Class", "cancelled");
+        let r_cls_cancelled = HttpResponse::error_json(400, "local cancel")
+            .with_header("X-TrajectDB-Error-Class", "cancelled");
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r499, (true, true, true), false)
+                    .is_ok(),
+                "level-1 HTTP 499 cancelled preserves legacy advancing semantics"
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r_cls_cancelled, (true, true, true), false)
+                    .is_ok(),
+                "level-1 X-TrajectDB-Error-Class: cancelled preserves legacy advancing semantics"
+            );
+            assert!(
+                matches!(
+                    AppliedEntryError::from_apply_error(
+                        &DbError::QueryCancelled("client cancel".into()),
+                        false
+                    ),
+                    Some(AppliedEntryError::QueryExec(_))
+                ),
+                "level-1 direct apply preserves legacy QueryExec recording"
+            );
+        }
+        {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r499, (true, true, true), false)
+                    .is_err(),
+                "level-2 HTTP 499 cancelled must halt apply instead of advancing"
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r_cls_cancelled, (true, true, true), false)
+                    .is_err(),
+                "level-2 X-TrajectDB-Error-Class: cancelled must halt apply"
+            );
+            assert!(
+                AppliedEntryError::from_apply_error(
+                    &DbError::QueryCancelled("client cancel".into()),
+                    false
+                )
+                .is_none(),
+                "level-2 direct apply halts on QueryCancelled"
+            );
+        }
         let r_det_400 = HttpResponse::error_json(400, "Query parse error: syntax")
             .with_header("X-TrajectDB-Error-Class", "deterministic_client");
         assert!(
@@ -42255,6 +42343,160 @@ mod routed_replication_tests {
         assert_eq!(mems.rows.len(), 1);
         let scores = db.query("SELECT score_id FROM scores").unwrap();
         assert_eq!(scores.rows.len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_and_direct_writes_do_not_pollute_level1_trace_tenant_cache() {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+        use crate::model::eval::{EvalScore, ScoreSource};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+
+        let dir = temp_dir("snapshot_and_direct_trace_tenant_cache_parity");
+        let db_dir = dir.join("db");
+        let tid_eu = TraceId::new_random();
+        let eu = RegionId::new("eu-west-1").unwrap();
+
+        let open_geo_db = |path: &std::path::Path| {
+            let mut cfg = DbConfig::new(path).with_geo_default_deny_unregistered(true);
+            cfg.region_id = Some("eu-west-1".into());
+            TrajectDb::open(cfg).expect("open geo db")
+        };
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String("eu-corp".into()));
+        let eu_span = Span {
+            trace_id: tid_eu,
+            span_id: SpanId::new_random(),
+            name: "eu_root".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_000,
+            end_ns: 2_000,
+            attributes: attrs,
+            ..Span::default()
+        };
+        let mk_score = |score_id: &str| EvalScore {
+            score_id: score_id.into(),
+            trace_id: tid_eu,
+            span_id: None,
+            name: "accuracy".into(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 3_000,
+            version_ns: 3_000,
+        };
+
+        // 1. Seed `eu_span` to disk and reopen so `trace_tenant_cache` is EMPTY.
+        {
+            let db = open_geo_db(&db_dir);
+            db.set_geo_residency_policy(
+                GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu.clone()]).unwrap(),
+            )
+            .unwrap();
+            db.ingest_spans(vec![eu_span.clone()]).unwrap();
+            db.flush().unwrap();
+        }
+
+        let db = Arc::new(open_geo_db(&db_dir));
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            7,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            Arc::clone(&db),
+        ))
+        .expect("open shard group");
+
+        // 2. Direct client write resolves `tid_eu` from durable storage on cache miss and succeeds,
+        //    WITHOUT writing into the shared `trace_tenant_cache`.
+        db.put_scores(vec![mk_score("sc_direct_ok")])
+            .expect("direct client write must resolve trace tenant from storage");
+
+        // 3. Level-1 Multi-Raft apply on the SAME `db` must still see a cache miss (exact dev
+        //    parity — direct write did NOT pollute `trace_tenant_cache`)!
+        let sc_l1 = mk_score("sc_l1_miss");
+        let l1_cmd = MultiRaftCmd::IngestScoreBatch {
+            fencing_term: 1,
+            scores_json: JsonValue::Array(vec![sc_l1.to_json()]).to_canonical_string(),
+            caller_role: None,
+            tenant_scope: None,
+        }
+        .to_log_bytes(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED);
+        let l1_res = group.apply_single_entry(
+            &RaftLogEntry {
+                term: 1,
+                index: 1,
+                command: l1_cmd,
+            },
+            false,
+        );
+        assert!(
+            matches!(l1_res, Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "level-1 apply must stay cache-only and not observe direct write storage lookup: {:?}",
+            l1_res.err()
+        );
+
+        // 4. BOTH legacy (`install_snapshot_into_db`) and streamed (`handle_install_snapshot_chunk`)
+        //    snapshot installs carrying ONLY an unscoped score for `tid_eu` (no span in snapshot)
+        //    must stay cache-only (never falling back to node-local storage)!
+        let score_json = mk_score("sc_snap_only").to_json().to_canonical_string();
+        for streamed in [false, true] {
+            let tag = if streamed {
+                SNAPSHOT_STREAM_CHUNK_TAG
+            } else {
+                SNAPSHOT_FORMAT_TAG
+            };
+            let data = format!(
+                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[],"scores":[{score_json}],"apply_level":1}}"#
+            )
+            .into_bytes();
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 2,
+                data,
+            };
+            let snap_res = group.handle_install_snapshot_chunk(&req, 0, total_len, true);
+            assert!(
+                matches!(snap_res, Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+                "streamed={streamed}: snapshot install must stay cache-only and not fall back to local storage: {snap_res:?}"
+            );
+        }
+
+        // 5. A snapshot carrying BOTH the span and score succeeds because `import_stored_spans`
+        //    populates `trace_tenant_cache` identically to dev.
+        let span_json = eu_span.to_internal_json().to_canonical_string();
+        let data_with_span = format!(
+            r#"{{"format":"{SNAPSHOT_FORMAT_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":6,"fencing_term":2,"fencing_leader_id":1,"spans":[{span_json}],"scores":[{score_json}],"apply_level":1}}"#
+        )
+        .into_bytes();
+        let total_len = data_with_span.len();
+        let ok_resp = group
+            .handle_install_snapshot_chunk(
+                &InstallSnapshotReq {
+                    term: 2,
+                    leader_id: 1,
+                    last_included_index: 6,
+                    last_included_term: 2,
+                    data: data_with_span,
+                },
+                0,
+                total_len,
+                true,
+            )
+            .expect("snapshot with span + score must install cleanly");
+        assert!(ok_resp.success);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

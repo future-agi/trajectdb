@@ -3770,7 +3770,7 @@ pub fn pg_sqlstate(error: &DbError, cancelled: bool) -> &'static str {
             _ => pg_missing_object_state(msg),
         },
         DbError::PermissionDenied(msg) => pg_permission_state(msg),
-        DbError::Timeout(_) => "57014",
+        DbError::Timeout(_) | DbError::QueryCancelled(_) => "57014",
         DbError::Conflict(_) => "40001",
         DbError::ResourceExhausted(_) => "53200",
         // statement_completion_unknown: the write may or may not have been applied.
@@ -10185,7 +10185,9 @@ fn describe_prepared_statement(
 
 /// Static wire descriptions for analytics / clustering / search statements whose result
 /// columns do not come from a `SELECT` projection list.
-fn describe_analytics_statement_columns(up: &str) -> Option<(Vec<String>, Vec<PgResultType>)> {
+fn describe_analytics_statement_columns(
+    up: &str,
+) -> Option<(Vec<String>, Vec<PgResultType>, Vec<bool>)> {
     let spec: &[(&str, u32)] = if let Some(rest) = pg_starts_with_kw(up, "ANALYZE") {
         if pg_starts_with_kw(rest, "COHORT_RETENTION").is_some() {
             &[
@@ -10315,9 +10317,10 @@ fn describe_analytics_statement_columns(up: &str) -> Option<(Vec<String>, Vec<Pg
     } else {
         return None;
     };
-    let cols = spec.iter().map(|(name, _)| (*name).to_string()).collect();
-    let oids = spec.iter().map(|(_, oid)| PgResultType::from(*oid)).collect();
-    Some((cols, oids))
+    let cols: Vec<String> = spec.iter().map(|(name, _)| (*name).to_string()).collect();
+    let oids: Vec<PgResultType> = spec.iter().map(|(_, oid)| PgResultType::from(*oid)).collect();
+    let known = vec![true; cols.len()];
+    Some((cols, oids, known))
 }
 
 /// The body of `describe_prepared_statement`. Only `expand_join_star` expands `*` and `t.*` over
@@ -10376,8 +10379,8 @@ fn describe_statement_columns(
         let oids: Vec<PgResultType> = vec![OID_TEXT.into(); cols.len()];
         return Some((cols, oids));
     }
-    if let Some(desc) = describe_analytics_statement_columns(&up) {
-        return Some(desc);
+    if let Some((cols, oids, _known)) = describe_analytics_statement_columns(&up) {
+        return Some((cols, oids));
     }
     let Some(sel_pos) = find_outer_select_offset(trimmed) else {
         return Some((vec!["result".into()], vec![OID_TEXT.into()]));

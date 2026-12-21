@@ -5454,7 +5454,19 @@ fn handle_export_parquet(db: &TrajectDb, req: &HttpRequest, role: Option<&str>) 
             Ok(bytes) => HttpResponse::bytes(200, "application/vnd.apache.parquet", bytes),
             Err(e) => {
                 let msg = e.to_string();
-                let status = if msg.contains("413") { 413 } else { 400 };
+                let status = if msg.contains("413") {
+                    413
+                } else if matches!(
+                    e,
+                    crate::error::DbError::QueryCancelled(_)
+                        | crate::error::DbError::Timeout(_)
+                        | crate::error::DbError::ResourceExhausted(_)
+                        | crate::error::DbError::PayloadTooLarge(_)
+                ) {
+                    e.http_status()
+                } else {
+                    400
+                };
                 HttpResponse::error_json(status, &msg)
             }
         };
@@ -5470,7 +5482,19 @@ fn handle_export_parquet(db: &TrajectDb, req: &HttpRequest, role: Option<&str>) 
         ),
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("413") { 413 } else { 400 };
+            let status = if msg.contains("413") {
+                413
+            } else if matches!(
+                e,
+                crate::error::DbError::QueryCancelled(_)
+                    | crate::error::DbError::Timeout(_)
+                    | crate::error::DbError::ResourceExhausted(_)
+                    | crate::error::DbError::PayloadTooLarge(_)
+            ) {
+                e.http_status()
+            } else {
+                400
+            };
             HttpResponse::error_json(status, &msg)
         }
     }
@@ -5540,7 +5564,19 @@ fn handle_flight_query(
         ),
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("413") { 413 } else { 400 };
+            let status = if msg.contains("413") {
+                413
+            } else if matches!(
+                e,
+                crate::error::DbError::QueryCancelled(_)
+                    | crate::error::DbError::Timeout(_)
+                    | crate::error::DbError::ResourceExhausted(_)
+                    | crate::error::DbError::PayloadTooLarge(_)
+            ) {
+                e.http_status()
+            } else {
+                400
+            };
             HttpResponse::error_json(status, &msg)
         }
     }
@@ -5585,7 +5621,19 @@ fn handle_flight_rl(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
         Ok(stream) => HttpResponse::chunked(200, "application/vnd.apache.arrow.stream", stream),
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("413") { 413 } else { 400 };
+            let status = if msg.contains("413") {
+                413
+            } else if matches!(
+                e,
+                crate::error::DbError::QueryCancelled(_)
+                    | crate::error::DbError::Timeout(_)
+                    | crate::error::DbError::ResourceExhausted(_)
+                    | crate::error::DbError::PayloadTooLarge(_)
+            ) {
+                e.http_status()
+            } else {
+                400
+            };
             HttpResponse::error_json(status, &msg)
         }
     }
@@ -6380,6 +6428,13 @@ pub(crate) fn db_error_http_class(e: &crate::error::DbError) -> (u16, &'static s
         DbError::LockPoisoned(_) => (500, "lock_poisoned"),
         DbError::Http(_) => (502, "upstream_http"),
         DbError::Timeout(_) => (504, "timeout"),
+        DbError::QueryCancelled(_)
+            if crate::engine::in_replicated_apply()
+                || crate::cluster::multi_raft::current_raft_apply_entry().is_some() =>
+        {
+            (500, "node_local")
+        }
+        DbError::QueryCancelled(_) => (499, "cancelled"),
         DbError::PayloadTooLarge(_) => (413, "payload_too_large"),
         DbError::ResourceExhausted(_) => (429, "resource_exhausted"),
         DbError::PermissionDenied(_) => (403, "permission_denied"),
@@ -7660,6 +7715,7 @@ fn is_node_local_error_class(cls: &str) -> bool {
             | "lock_poisoned"
             | "upstream_http"
             | "timeout"
+            | "cancelled"
             | "resource_exhausted"
     )
 }
@@ -7678,8 +7734,9 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
     use crate::error::DbError;
     use crate::server::clickhouse_tcp::{
         CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_CORRUPTED_DATA,
-        CH_ERR_MEMORY_LIMIT_EXCEEDED, CH_ERR_NOT_ENOUGH_SPACE, CH_ERR_SYNTAX_ERROR,
-        CH_ERR_TIMEOUT_EXCEEDED, CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES, CH_ERR_UNKNOWN_TABLE,
+        CH_ERR_MEMORY_LIMIT_EXCEEDED, CH_ERR_NOT_ENOUGH_SPACE, CH_ERR_QUERY_WAS_CANCELLED,
+        CH_ERR_SYNTAX_ERROR, CH_ERR_TIMEOUT_EXCEEDED, CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES,
+        CH_ERR_UNKNOWN_TABLE,
     };
 
     match err {
@@ -7727,6 +7784,7 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
             }
         }
         DbError::Timeout(_) => (504, CH_ERR_TIMEOUT_EXCEEDED),
+        DbError::QueryCancelled(_) => (499, CH_ERR_QUERY_WAS_CANCELLED),
         DbError::ResourceExhausted(msg) => {
             let low = msg.to_ascii_lowercase();
             if low.contains("simultaneous") || low.contains("concurren") {
@@ -15218,6 +15276,7 @@ fn migration_error_class(e: &crate::error::DbError) -> &'static str {
         DbError::LockPoisoned(_) => "lock_poisoned",
         DbError::Http(_) => "upstream_http",
         DbError::Timeout(_) => "timeout",
+        DbError::QueryCancelled(_) => "node_local",
         DbError::PayloadTooLarge(_) => "payload_too_large",
         DbError::ResourceExhausted(_) => "resource_exhausted",
         DbError::PermissionDenied(_) => "permission_denied",
@@ -26733,9 +26792,24 @@ mod edge_sync_tests {
                 "outside apply '{msg}' keeps its 400"
             );
         }
+        assert_eq!(
+            db_error_http_class(&DbError::QueryCancelled("client cancel".into())),
+            (499, "cancelled"),
+            "outside apply QueryCancelled returns 499 cancelled"
+        );
         {
             let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
             assert!(crate::engine::in_replicated_apply());
+            assert_eq!(
+                db_error_http_class(&DbError::QueryCancelled("client cancel".into())),
+                (500, "node_local"),
+                "during apply QueryCancelled must halt as 500 node_local"
+            );
+            let cancel_resp = query_error_response(&DbError::QueryCancelled("client cancel".into()));
+            assert_eq!(cancel_resp.status, 500);
+            assert!(cancel_resp.extra_headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("X-TrajectDB-Error-Class") && v == "node_local"
+            }));
             for msg in local {
                 assert_eq!(
                     db_error_http_class(&DbError::QueryExec(msg.into())),
@@ -26774,7 +26848,7 @@ mod edge_sync_tests {
                 .map(|(_, v)| v.clone())
         };
 
-        let cases: [(DbError, u16, &str); 12] = [
+        let cases: [(DbError, u16, &str); 13] = [
             (DbError::Io(std::io::Error::other("ENOSPC")), 500, "io"),
             (DbError::Storage("disk write failed".into()), 500, "storage"),
             (DbError::StorageFull("spill volume full".into()), 507, "storage_full"),
@@ -26782,6 +26856,7 @@ mod edge_sync_tests {
             (DbError::LockPoisoned("poison".into()), 500, "lock_poisoned"),
             (DbError::Http("upstream failed".into()), 502, "upstream_http"),
             (DbError::Timeout("deadline exceeded".into()), 504, "timeout"),
+            (DbError::QueryCancelled("cancelled".into()), 499, "cancelled"),
             (DbError::ResourceExhausted("memory".into()), 429, "resource_exhausted"),
             (DbError::PermissionDenied("denied".into()), 403, "permission_denied"),
             (DbError::NotFound("table missing".into()), 400, "not_found"),
@@ -26918,7 +26993,7 @@ mod edge_sync_tests {
     #[test]
     fn test_migration_error_class_pins_every_variant() {
         use crate::error::DbError;
-        let cases: [(DbError, &str); 19] = [
+        let cases: [(DbError, &str); 20] = [
             (DbError::Io(std::io::Error::other("ENOSPC")), "storage_io"),
             (DbError::Storage("disk".into()), "storage_io"),
             (DbError::StorageFull("spill volume full".into()), "storage_io"),
@@ -26928,6 +27003,7 @@ mod edge_sync_tests {
             (DbError::LockPoisoned("poison".into()), "lock_poisoned"),
             (DbError::Http("upstream".into()), "upstream_http"),
             (DbError::Timeout("deadline".into()), "timeout"),
+            (DbError::QueryCancelled("client cancel".into()), "node_local"),
             (DbError::PayloadTooLarge("big".into()), "payload_too_large"),
             (DbError::ResourceExhausted("memory".into()), "resource_exhausted"),
             (DbError::PermissionDenied("denied".into()), "permission_denied"),

@@ -749,6 +749,155 @@ fn tra334_list_reads_gather_all_shards_and_promote_follows_dataset_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn coord_promote_resolves_cross_shard_spans_and_fails_closed() {
+    let dir = make_temp_dir("coord_promote_spans");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let health = format!("127.0.0.1:{}", free_port());
+    let (_c, coord) = spawn_coord_with_health(&[a0.clone(), a1.clone()], &health, &[]);
+
+    let mut trace_on_0: Option<(String, String, String, String)> = None;
+    let mut trace_on_1: Option<String> = None;
+    for i in 1..=24u128 {
+        let tid = format!("{:032x}", i * 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef_u128);
+        let sid = format!("{:016x}", 0x5500 + i);
+        let agent = format!("agent_{i}");
+        let model = format!("model_{i}");
+        let body = format!(
+            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"step","kind":"llm","agent_name":"{agent}","model":"{model}"}}]}}"#
+        );
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/spans/batch", &body);
+        assert!((200..300).contains(&st), "ingest trace {i}: {st} {resp}");
+        let (st0, _) = http_request(&a0, "GET", &format!("/api/v1/traces/{tid}"), "");
+        let (st1, _) = http_request(&a1, "GET", &format!("/api/v1/traces/{tid}"), "");
+        if st0 == 200 && st1 == 404 && trace_on_0.is_none() {
+            trace_on_0 = Some((tid, sid, agent, model));
+        } else if st1 == 200 && st0 == 404 && trace_on_1.is_none() {
+            trace_on_1 = Some(tid);
+        }
+        if trace_on_0.is_some() && trace_on_1.is_some() {
+            break;
+        }
+    }
+    let (t0, s0_id, agent0, model0) = trace_on_0.expect("fixture must place a trace on shard 0");
+    let t1 = trace_on_1.expect("fixture must place a trace on shard 1");
+
+    // Pick a dataset name owned by shard 1 so promoting `t0` crosses shards.
+    let mut ds_on_1: Option<String> = None;
+    for k in 0..32u32 {
+        let name = format!("ds_cross_{k}");
+        let (st, resp) = http_request(
+            &coord,
+            "POST",
+            "/api/v1/datasets",
+            &format!(r#"{{"name":"{name}","items":[]}}"#),
+        );
+        assert!((200..300).contains(&st), "create {name}: {st} {resp}");
+        let (st1, _) = http_request(&a1, "GET", &format!("/api/v1/datasets/{name}"), "");
+        let (st0, _) = http_request(&a0, "GET", &format!("/api/v1/datasets/{name}"), "");
+        if st1 == 200 && st0 == 404 {
+            ds_on_1 = Some(name);
+            break;
+        }
+    }
+    let ds_on_1 = ds_on_1.expect("fixture must place a dataset on shard 1");
+
+    let (st, resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/datasets/promote",
+        &format!(r#"{{"name":"{ds_on_1}","description":"cross shard","trace_ids":["{t0}"]}}"#),
+    );
+    assert_eq!(st, 201, "cross-shard promote must succeed: {resp}");
+    let promoted = json::parse(&resp).unwrap();
+    let check_complete = |doc: &json::JsonValue| {
+        assert_eq!(doc.get("version").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(doc.get("parent_version").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(doc.get("item_count").and_then(|v| v.as_u64()), Some(1));
+        let item = &doc
+            .get("items")
+            .and_then(|v| v.as_array())
+            .expect("items array")[0];
+        assert_eq!(
+            item.get("source_trace_id").and_then(|v| v.as_str()),
+            Some(t0.as_str())
+        );
+        assert_eq!(
+            item.get("source_span_id").and_then(|v| v.as_str()),
+            Some(s0_id.as_str()),
+            "cross-shard promote must populate source_span_id: {doc:?}"
+        );
+        let meta = item.get("metadata").expect("promoted metadata");
+        assert_eq!(
+            meta.get("agent_name").and_then(|v| v.as_str()),
+            Some(agent0.as_str())
+        );
+        assert_eq!(
+            meta.get("model").and_then(|v| v.as_str()),
+            Some(model0.as_str())
+        );
+        let tags = item
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .expect("tags array");
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].as_str(), Some("promoted_from_prod"));
+    };
+    check_complete(&promoted);
+
+    let (st, get_resp) = http_request(&coord, "GET", &format!("/api/v1/datasets/{ds_on_1}"), "");
+    assert_eq!(st, 200, "GET promoted dataset: {get_resp}");
+    check_complete(&json::parse(&get_resp).unwrap());
+
+    // Re-promoting the same trace must stay deduplicated.
+    let (st, dup_resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/datasets/promote",
+        &format!(r#"{{"name":"{ds_on_1}","trace_ids":["{t0}"]}}"#),
+    );
+    assert_eq!(st, 201, "re-promote same trace: {dup_resp}");
+    let dup_doc = json::parse(&dup_resp).unwrap();
+    assert_eq!(dup_doc.get("version").and_then(|v| v.as_u64()), Some(3));
+    assert_eq!(dup_doc.get("item_count").and_then(|v| v.as_u64()), Some(1));
+
+    // A missing trace alone must fail closed without creating the dataset.
+    let missing_tid = "ffffffffffffffffffffffffffffffff";
+    let (st, miss_resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/datasets/promote",
+        &format!(r#"{{"name":"ds_missing_only","trace_ids":["{missing_tid}"]}}"#),
+    );
+    assert_eq!(
+        st, 404,
+        "promoting a missing trace must fail closed with 404: {miss_resp}"
+    );
+    let (st, _) = http_request(&coord, "GET", "/api/v1/datasets/ds_missing_only", "");
+    assert_eq!(st, 404, "failed promote must not create dataset");
+
+    // Mixing a real trace with a missing trace must fail closed without mutating the dataset.
+    let (st, partial_resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/datasets/promote",
+        &format!(r#"{{"name":"{ds_on_1}","trace_ids":["{t1}","{missing_tid}"]}}"#),
+    );
+    assert_eq!(
+        st, 404,
+        "promoting a batch with a missing trace must fail closed: {partial_resp}"
+    );
+    let (st, unchanged_resp) =
+        http_request(&coord, "GET", &format!("/api/v1/datasets/{ds_on_1}"), "");
+    assert_eq!(st, 200, "GET unchanged dataset: {unchanged_resp}");
+    let unchanged = json::parse(&unchanged_resp).unwrap();
+    assert_eq!(unchanged.get("version").and_then(|v| v.as_u64()), Some(3));
+    assert_eq!(unchanged.get("item_count").and_then(|v| v.as_u64()), Some(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every `(method, path)` row of the generated route index in
 /// docs/interfaces/http-rest-api.md (between the `routes:start` and `routes:end` markers).
 /// Each `{...}` path parameter becomes `x`, and `/?query=…` becomes a tableless query.

@@ -510,6 +510,161 @@ impl LinearRegex {
         }
     }
 
+    /// Compute the exact output byte length of expanding `repl` with `caps` without allocating.
+    pub fn expanded_replacement_len(repl: &str, caps: &[Option<(usize, usize)>]) -> usize {
+        let rb = repl.as_bytes();
+        let mut total = 0usize;
+        let mut i = 0usize;
+        while i < rb.len() {
+            if rb[i] == b'\\' && i + 1 < rb.len() {
+                match rb[i + 1] {
+                    b'\\' => {
+                        total = total.saturating_add(1);
+                        i += 2;
+                        continue;
+                    }
+                    d @ b'0'..=b'9' => {
+                        let idx = (d - b'0') as usize;
+                        if let Some(Some((s, e))) = caps.get(idx) {
+                            total = total.saturating_add(e.saturating_sub(*s));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            } else if rb[i] == b'$' && i + 1 < rb.len() {
+                match rb[i + 1] {
+                    b'$' => {
+                        total = total.saturating_add(1);
+                        i += 2;
+                        continue;
+                    }
+                    b'{' => {
+                        let mut j = i + 2;
+                        let mut idx: usize = 0;
+                        let mut has_digit = false;
+                        while j < rb.len() && rb[j].is_ascii_digit() {
+                            has_digit = true;
+                            idx = idx
+                                .saturating_mul(10)
+                                .saturating_add((rb[j] - b'0') as usize);
+                            j += 1;
+                        }
+                        if has_digit && j < rb.len() && rb[j] == b'}' {
+                            if let Some(Some((s, e))) = caps.get(idx) {
+                                total = total.saturating_add(e.saturating_sub(*s));
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                    d @ b'0'..=b'9' => {
+                        let idx = (d - b'0') as usize;
+                        if let Some(Some((s, e))) = caps.get(idx) {
+                            total = total.saturating_add(e.saturating_sub(*s));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            total = total.saturating_add(1);
+            i += 1;
+        }
+        total
+    }
+
+    /// Bounded variant of [`Self::replace_into`] that invokes `reserve(add_bytes)` BEFORE every
+    /// output extension. Returns `None` if `reserve` rejects (e.g., query memory budget or
+    /// cancellation/deadline hit), `Some(true)` if at least one match was replaced, or
+    /// `Some(false)` if `text` did not match.
+    pub fn replace_into_checked<F: FnMut(usize) -> bool>(
+        &self,
+        text: &str,
+        replacement: &str,
+        replace_all: bool,
+        out: &mut Vec<u8>,
+        mut reserve: F,
+    ) -> Option<bool> {
+        if !replace_all {
+            let mut preferred = [None; MAX_CAPTURE_GROUPS + 1];
+            let full;
+            let caps = if self.anchored_start && self.preferred_captures(text, &mut preferred) {
+                &preferred[..=self.num_captures]
+            } else {
+                let Some(found) = self.find_captures_from(text, 0) else {
+                    return Some(false);
+                };
+                full = found;
+                full.as_slice()
+            };
+            let Some((m_start, m_end)) = caps.first().copied().flatten() else {
+                return Some(false);
+            };
+            let need = m_start
+                .saturating_add(Self::expanded_replacement_len(replacement, caps))
+                .saturating_add(text.len().saturating_sub(m_end));
+            if !reserve(need) {
+                return None;
+            }
+            out.clear();
+            out.reserve(need);
+            out.extend_from_slice(&text.as_bytes()[..m_start]);
+            Self::expand_replacement(replacement, text, caps, out);
+            out.extend_from_slice(&text.as_bytes()[m_end..]);
+            return Some(true);
+        }
+
+        let mut start_b = 0usize;
+        let mut last_emitted = 0usize;
+        let mut replaced_any = false;
+        while start_b <= text.len() {
+            let Some(caps) = self.find_captures_from(text, start_b) else {
+                break;
+            };
+            let Some((m_start, m_end)) = caps.first().copied().flatten() else {
+                break;
+            };
+            let need = m_start
+                .saturating_sub(last_emitted)
+                .saturating_add(Self::expanded_replacement_len(replacement, &caps));
+            if !reserve(need) {
+                return None;
+            }
+            if !replaced_any {
+                out.clear();
+                replaced_any = true;
+            }
+            out.extend_from_slice(&text.as_bytes()[last_emitted..m_start]);
+            Self::expand_replacement(replacement, text, &caps, out);
+            last_emitted = m_end;
+            if m_end > m_start {
+                start_b = m_end;
+            } else if m_end < text.len() {
+                let ch_len = text[m_end..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(1);
+                start_b = m_end + ch_len;
+            } else {
+                break;
+            }
+        }
+        if replaced_any {
+            let tail = text.len().saturating_sub(last_emitted);
+            if tail > 0 && !reserve(tail) {
+                return None;
+            }
+            out.extend_from_slice(&text.as_bytes()[last_emitted..]);
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
     /// Apply leftmost-first (`replace_all == false`) or global (`replace_all == true`) RE2/PikeVM
     /// regex replacement into `out`. Returns `true` if at least one match was replaced (so `out`
     /// contains the valid UTF-8 replacement bytes), or `false` if `text` did not match (`out` is

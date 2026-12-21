@@ -1877,6 +1877,8 @@ thread_local! {
     /// During replicated SQL/HTTP apply, use the leader's timestamp for erasures.
     /// Older log entries have no timestamp and use a deterministic zero floor.
     static REPLICATED_PURGE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// `true` while the current thread is installing a Multi-Raft snapshot (legacy or streamed).
+    static IN_SNAPSHOT_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `true` while the current thread executes a statement applied from a replicated log. The
@@ -1884,6 +1886,11 @@ thread_local! {
 /// and runs the ordinary compaction instead.
 pub(crate) fn in_replicated_apply() -> bool {
     REPLICATED_PURGE_FLOOR.get().is_some()
+}
+
+/// `true` while the current thread is installing a Multi-Raft snapshot (legacy or streamed).
+pub(crate) fn in_snapshot_install() -> bool {
+    IN_SNAPSHOT_INSTALL.get()
 }
 
 /// Leader timestamp (Unix nanoseconds) recorded in the replicated entry applied on this thread:
@@ -2051,6 +2058,24 @@ impl ReplicatedApplyGuard {
 impl Drop for ReplicatedApplyGuard {
     fn drop(&mut self) {
         REPLICATED_PURGE_FLOOR.set(self.prev);
+    }
+}
+
+/// Restore the enclosing snapshot-install context on early return or unwind.
+pub(crate) struct SnapshotInstallGuard {
+    prev: bool,
+}
+
+impl SnapshotInstallGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = IN_SNAPSHOT_INSTALL.replace(true);
+        Self { prev }
+    }
+}
+
+impl Drop for SnapshotInstallGuard {
+    fn drop(&mut self) {
+        IN_SNAPSHOT_INSTALL.set(self.prev);
     }
 }
 
@@ -24314,6 +24339,30 @@ impl TrajectDb {
         )
     }
 
+    pub(crate) fn query_in_clickhouse_database_cancellable(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        session_id: &str,
+        database: Option<&str>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<QueryResult> {
+        let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
+        let normalized = role.map(|r| r.to_ascii_lowercase());
+        self.query_inner_with_cancel_and_context_dialect(
+            sql,
+            normalized.as_deref(),
+            session_id,
+            Some(cancel),
+            false,
+            true,
+            database,
+            None,
+            false,
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+    }
+
     /// Execute a SQL/ATQL query with an external cooperative cancellation flag (used by PGwire
     /// `CancelRequest` and HTTP disconnect cancellation) enforcing live deadline & memory budgets!
     pub fn query_with_cancel(
@@ -35050,7 +35099,7 @@ impl ShreddedKeyRecord {
 /// Builds before this one reused the short id for a colliding trace. While a replicated log
 /// entry is applied the short id is kept as before, so replicas on old and new builds store the
 /// same id for a committed promotion; the collision rule applies to local promotions only.
-fn promoted_trace_item_id(tid: &TraceId, taken: &mut HashSet<String>) -> String {
+pub(crate) fn promoted_trace_item_id(tid: &TraceId, taken: &mut HashSet<String>) -> String {
     let hex = tid.to_hex();
     let mut item_id = format!("trace_{}", &hex[..12]);
     let replicated = crate::engine::in_replicated_apply()
@@ -43300,25 +43349,22 @@ impl TrajectDb {
         {
             return entry.clone();
         }
-        if crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
-        ) {
+        // Snapshot installs (legacy and streamed) and replicated apply below level 2 keep
+        // cache-only lookups and never fall back to node-local storage.
+        if in_snapshot_install()
+            || in_replicated_apply()
+            || crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+            )
+        {
             return None;
         }
+        // Direct client writes fall back to durable storage on cache miss without mutating the
+        // shared `trace_tenant_cache` so level-1 Multi-Raft apply on the same node never observes
+        // storage-resolved entries that the cache would not otherwise hold.
         match self.resolve_trace_tenant_from_storage(*trace_id) {
-            Some(Some(tenant)) => {
-                if let Ok(mut c) = self.trace_tenant_cache.write() {
-                    c.record(*trace_id, tenant.clone());
-                }
-                Some(tenant)
-            }
-            Some(None) => {
-                if let Ok(mut c) = self.trace_tenant_cache.write() {
-                    c.mark_contested(*trace_id);
-                }
-                None
-            }
-            None => None,
+            Some(Some(tenant)) => Some(tenant),
+            Some(None) | None => None,
         }
     }
 
