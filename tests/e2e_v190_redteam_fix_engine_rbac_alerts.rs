@@ -702,11 +702,11 @@ fn test_rt2_06_rt4_p0_3_oidc_user_id_rls_and_unscoped_multitenant_fail_closed_sq
         Some(("customer_id", "cust_42")),
     );
 
-    db.create_branch("victim_branch", None, "tenant_victim", "secret")
+    db.create_branch("victim_branch", None, "tenant_id=tenant_victim", "secret")
         .unwrap();
-    db.create_branch("oidc_branch", None, "oidc_tenant_a", "mine")
+    db.create_branch("oidc_branch", None, "user_id=oidc_tenant_a", "mine")
         .unwrap();
-    db.create_branch("cust_branch", None, "cust_42", "cust")
+    db.create_branch("cust_branch", None, "customer_id=cust_42", "cust")
         .unwrap();
 
     // Mint default OIDC JWT with tenant_id="oidc_tenant_a" (provisions RLS on `user_id = 'oidc_tenant_a'`)

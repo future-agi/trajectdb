@@ -4062,12 +4062,11 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         cfg.audit_log_path = Some(PathBuf::from(audit_p));
     }
     let audit_on_failure = audit_failure_policy(&parsed)?;
-    // Only the first unnamed bare key (`idx == 0`, mapped to superuser role `admin`) is placed
-    // in `cfg.api_keys` for PGwire superuser-alias SCRAM fallback. Subsequent bare keys
-    // (`user_1`, `user_2`, ...) and all named `role:key` entries are non-admin unless named
-    // `admin`/`superuser`/`root` and are governed strictly by their least-privilege RBAC `RoleDef`s
-    // across HTTP, ClickHouse TCP, and PGwire (`TRA-58`).
-    cfg.api_keys = api_keys
+    // Only the first unnamed bare key (`idx == 0`, mapped to superuser role `admin`) is recorded
+    // in `cfg.cli_bare_admin_keys` for PGwire superuser-alias SCRAM authentication while the
+    // `admin` role remains active. Keeping it out of static `cfg.api_keys` ensures runtime
+    // `DROP ROLE admin` revokes the credential immediately across every protocol.
+    cfg.cli_bare_admin_keys = api_keys
         .iter()
         .filter(|(role_opt, _)| role_opt.is_none())
         .take(1)
@@ -5119,7 +5118,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         if let Some(ref audit_p) = audit_log_path {
             cfg.audit_log_path = Some(audit_p.clone());
         }
-        cfg.api_keys = api_keys
+        cfg.cli_bare_admin_keys = api_keys
             .iter()
             .filter(|(role_opt, _)| role_opt.is_none())
             .take(1)

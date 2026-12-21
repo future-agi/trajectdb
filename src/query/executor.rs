@@ -2429,6 +2429,26 @@ fn enforce_statement_privileges(
                     "permission denied: role '{role_name}' requires admin or query_log grant for SHOW QUERIES"
                 )));
             }
+            if db.role_is_rls_bound(&role.role_name)? {
+                return Err(DbError::PermissionDenied(format!(
+                    "permission denied: SHOW QUERIES is not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
+                    role.role_name
+                )));
+            }
+            return Ok(());
+        }
+        Statement::ShowProcesses | Statement::KillQuery { .. } => {
+            if !role.can_admin {
+                return Err(DbError::InvalidArgument(format!(
+                    "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
+                )));
+            }
+            if db.role_is_rls_bound(&role.role_name)? {
+                return Err(DbError::PermissionDenied(format!(
+                    "permission denied: active query inspection and cancellation are not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
+                    role.role_name
+                )));
+            }
             return Ok(());
         }
         _ => {}
@@ -3563,8 +3583,14 @@ pub(crate) fn parse_view_sql_with_dialect(sql: &str) -> Result<(Statement, bool)
 }
 
 fn eval_ctx_extras_from_qctx(qctx: &QueryExecutionContext) -> Option<Box<EvalContextExtras>> {
-    if qctx.pg_dialect || qctx.clickhouse_dialect {
+    if qctx.active_database.is_some()
+        || qctx.active_actor.is_some()
+        || qctx.pg_dialect
+        || qctx.clickhouse_dialect
+    {
         Some(Box::new(EvalContextExtras {
+            active_database: qctx.active_database.clone(),
+            active_actor: qctx.active_actor.clone(),
             pg_dialect: qctx.pg_dialect,
             clickhouse_dialect: qctx.clickhouse_dialect,
             ..EvalContextExtras::default()
@@ -4177,6 +4203,17 @@ fn enforce_explain_table_access(
                 role.role_name, bare
             )));
         }
+        if bare == "query_log"
+            && guard
+                .all_policies_effective()?
+                .iter()
+                .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+        {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
+                role.role_name, bare
+            )));
+        }
         return Ok(());
     }
     if matches!(
@@ -4229,6 +4266,25 @@ fn enforce_explain_table_access(
     {
         return Err(DbError::PermissionDenied(format!(
             "permission denied for role '{}' on table '{}' (admin or explicit grant required)",
+            role.role_name, effective_lower
+        )));
+    }
+    if (matches!(tref, TableRef::QueryLog)
+        || matches!(
+            effective_lower,
+            "query_log" | "system.query_log" | "system.processes"
+        )
+        || matches!(
+            table_lower.as_str(),
+            "query_log" | "system.query_log" | "system.processes"
+        ))
+        && guard
+            .all_policies_effective()?
+            .iter()
+            .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+    {
+        return Err(DbError::PermissionDenied(format!(
+            "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
             role.role_name, effective_lower
         )));
     }
@@ -4384,6 +4440,14 @@ fn enforce_explain_access(
         | Statement::ExplainEstimate(inner) => {
             enforce_explain_access(db, inner, active_role, cte_names)
         }
+        Statement::CreateBranch { tenant, .. }
+        | Statement::ShowBranches { tenant, .. }
+        | Statement::DiffBranch { tenant, .. }
+        | Statement::MergeBranch { tenant, .. }
+        | Statement::DropBranch { tenant, .. } => {
+            let _ = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?;
+            Ok(())
+        }
         Statement::ScanMerklePii { tenant, .. }
         | Statement::ScanMerklePatterns { tenant, .. }
         | Statement::SearchMerkleBm25 { tenant, .. }
@@ -4392,11 +4456,6 @@ fn enforce_explain_access(
         | Statement::RehydrateTrajectory { tenant, .. }
         | Statement::AnalyzeCompaction { tenant, .. }
         | Statement::ProveTrace { tenant, .. }
-        | Statement::CreateBranch { tenant, .. }
-        | Statement::ShowBranches { tenant, .. }
-        | Statement::DiffBranch { tenant, .. }
-        | Statement::MergeBranch { tenant, .. }
-        | Statement::DropBranch { tenant, .. }
         | Statement::CreateContinuousAlert { tenant, .. }
         | Statement::ShowContinuousAlerts { tenant, .. }
         | Statement::DropContinuousAlert { tenant, .. }
@@ -4829,6 +4888,7 @@ pub(crate) fn execute_statement_inner(
     ensure_tx_not_read_only_if_mutating(db, session_id, &stmt)?;
     validate_statement_functions(&stmt)?;
     enforce_statement_privileges(db, &stmt, active_role)?;
+    ensure_set_role_supported(session_id, qctx, &stmt)?;
     let active_db = qctx.active_database.as_deref().unwrap_or("default");
     if !matches!(binding, BindMode::Bound)
         && let Err(err) = super::namespace::bind_statement(
@@ -4936,6 +4996,7 @@ pub(crate) fn execute_statement_inner(
                     db: Some(db.clone()),
                     active_role: active_role.map(str::to_string),
                     normalize_otel_trace_id: false,
+                    extras: eval_ctx_extras_from_qctx(qctx),
                     ..EvalContext::default()
                 };
                 let eval_setop_ob = |ob: &OrderByItem, row: &[JsonValue]| -> JsonValue {
@@ -6206,6 +6267,8 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                active_role: active_role.map(str::to_string),
+                extras: eval_ctx_extras_from_qctx(qctx),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -6254,7 +6317,7 @@ pub(crate) fn execute_statement_inner(
                 || table.eq_ignore_ascii_case("tracer_observation_span")
             {
                 let eff_branch = branch.as_deref().or(qctx.branch.as_deref());
-                let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                let eff_tenant = resolve_branch_tenant_scope(db, None, active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
                 let target_cols: Vec<String> = if columns.is_empty() {
                     vec![
@@ -7051,6 +7114,11 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::SetRole { role_name } => {
+            if let Some(ref rn) = role_name
+                && !db.role_exists(rn)
+            {
+                return Err(DbError::NotFound(format!("role '{rn}' does not exist")));
+            }
             let label = role_name.clone().unwrap_or_else(|| "NONE".into());
             db.set_role(role_name)?;
             Ok(ok_status_res(&format!("SET ROLE {label}"), 0, start))
@@ -9039,6 +9107,41 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::PurgeTrace { trace_id } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
+            if let Some(rn) = active_role
+                && !db.is_role_superuser(Some(rn))
+                && db.role_is_rls_bound(rn)?
+            {
+                let span_policies: Vec<RlsPolicy> = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    guard
+                        .all_policies_effective()?
+                        .into_iter()
+                        .filter(|p| {
+                            p.role_name.eq_ignore_ascii_case(rn)
+                                && matches!(p.table_name.as_str(), "*" | "spans" | "observations" | "traces")
+                        })
+                        .collect()
+                };
+                if span_policies.is_empty() {
+                    return Err(DbError::PermissionDenied(format!(
+                        "permission denied: role '{rn}' is bound by row-level security and lacks span ownership scope for PURGE TRACE"
+                    )));
+                }
+                let spans = db.get_trace_spans(&tid)?;
+                if !spans.is_empty()
+                    && !spans
+                        .iter()
+                        .all(|sp| span_satisfies_rls_row(sp, &span_policies))
+                {
+                    return Err(DbError::PermissionDenied(format!(
+                        "cross-tenant purge on 'spans' rejected: trace '{}' belongs to another tenant",
+                        tid.to_hex()
+                    )));
+                }
+            }
             let res = db.purge_trace_with_ctx(&tid, Some(qctx))?;
             Ok(QueryResult {
                 columns: vec![
@@ -10954,7 +11057,7 @@ pub(crate) fn execute_statement_inner(
             let plan = if let Some(ref br) = qctx.branch
                 && br != crate::storage::branching::MAIN_BRANCH
             {
-                let tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                let tenant = resolve_branch_tenant_scope(db, None, active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
                 db.create_replay_plan_on_branch(&tid, from_step, br, &tenant)?
             } else {
@@ -11626,7 +11729,7 @@ pub(crate) fn execute_statement_inner(
                     "branch description exceeds maximum length of 4096 bytes".into(),
                 ));
             }
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
+            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?
                 .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
             let meta = db.create_branch(&name, parent.as_deref(), &eff_tenant, &description)?;
             let row = vec![
@@ -11660,7 +11763,7 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::ShowBranches { tenant } => {
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
+            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?;
             let branches = db.list_branches(eff_tenant.as_deref());
             let rows: Vec<Vec<JsonValue>> = branches
                 .iter()
@@ -11717,7 +11820,7 @@ pub(crate) fn execute_statement_inner(
             target,
             tenant,
         } => {
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
+            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?
                 .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
             let diff = db.diff_branches(&base, &target, &eff_tenant)?;
             let row = vec![
@@ -11759,7 +11862,7 @@ pub(crate) fn execute_statement_inner(
             policy,
             tenant,
         } => {
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
+            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?
                 .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
             let rep = db.merge_branch(&source, &target, &eff_tenant, policy)?;
             let row = vec![
@@ -11798,7 +11901,7 @@ pub(crate) fn execute_statement_inner(
             if_exists,
             tenant,
         } => {
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
+            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?
                 .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
             match db.drop_branch(&name, &eff_tenant) {
                 Ok(rep) => Ok(QueryResult {
@@ -13123,6 +13226,100 @@ pub(crate) fn resolve_merkle_tenant_scope(
         resolve_merkle_tenant_scope_candidates(db, requested_tenant, active_role)?
             .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) }),
     )
+}
+
+/// Resolve the branch catalog tenant namespace for a SQL or REST branch operation.
+///
+/// For roles bound by row-level security policies on `spans` / `*`, the namespace includes both
+/// the normalized RLS column name and value (for example `project_id=t-A` or `org_id=t-A`, sorted
+/// and `;`-joined when multiple predicates apply). That prevents collisions between roles scoped
+/// on different columns with the same value and ensures an RLS-scoped role can never resolve to
+/// the unscoped admin `default` namespace.
+pub(crate) fn resolve_branch_tenant_scope(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<Option<String>> {
+    let req_clean: Option<String> = match requested_tenant {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() || t.len() > 256 {
+                return Err(DbError::InvalidArgument(
+                    "tenant filter must be non-empty and <= 256 bytes".into(),
+                ));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+
+    let Some(role_name) = active_role else {
+        return Ok(req_clean);
+    };
+
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let Some(role) = guard.get_role_effective(role_name)? else {
+        return Err(DbError::PermissionDenied(format!(
+            "permission denied: unknown role '{role_name}'"
+        )));
+    };
+    if role.is_superuser {
+        return Ok(req_clean);
+    }
+
+    if !role.allows_table("spans") {
+        return Err(DbError::PermissionDenied(format!(
+            "role '{}' lacks SELECT privilege on table 'spans'",
+            role.role_name
+        )));
+    }
+
+    let all_policies = guard.all_policies_effective()?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for p in &all_policies {
+        if p.role_name.eq_ignore_ascii_case(role_name)
+            && (p.table_name == "spans" || p.table_name == "*")
+        {
+            let col_low = p.filter_column.trim().to_ascii_lowercase();
+            let val = p.filter_value.trim().to_string();
+            if !col_low.is_empty() && !val.is_empty() {
+                pairs.push((col_low, val));
+            }
+        }
+    }
+    pairs.sort();
+    pairs.dedup();
+
+    if !pairs.is_empty() {
+        let canonical = pairs
+            .iter()
+            .map(|(col, val)| format!("{col}={val}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        if let Some(ref req) = req_clean {
+            let allowed = req == &canonical
+                || (pairs.len() == 1 && req == &pairs[0].1);
+            if !allowed {
+                return Err(DbError::PermissionDenied(format!(
+                    "role '{}' cannot query tenant '{}' outside its RLS tenant scope",
+                    role.role_name, req
+                )));
+            }
+        }
+        return Ok(Some(canonical));
+    }
+
+    if !role.can_admin && !all_policies.is_empty() {
+        return Err(DbError::PermissionDenied(format!(
+            "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
+            role.role_name
+        )));
+    }
+
+    Ok(req_clean)
 }
 
 /// Fail-closed RBAC + RLS + explicit `allowed_tables` resolver for Zero-ETL external lakehouse
@@ -29320,6 +29517,17 @@ fn execute_select_leaf_inner(
                     role.role_name, bare
                 )));
             }
+            if bare == "query_log"
+                && guard
+                    .all_policies_effective()?
+                    .iter()
+                    .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+            {
+                return Err(DbError::PermissionDenied(format!(
+                    "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
+                    role.role_name, bare
+                )));
+            }
         }
         let is_safe_system_introspection = matches!(
             table_name_lower.as_str(),
@@ -29357,6 +29565,22 @@ fn execute_select_leaf_inner(
         {
             return Err(DbError::InvalidArgument(format!(
                 "permission denied for role '{}' on table '{}' (admin or explicit grant required)",
+                role.role_name, table_name_lower
+            )));
+        }
+        if !role.is_superuser
+            && (matches!(&stmt.from, TableRef::QueryLog)
+                || matches!(
+                    table_name_lower.as_str(),
+                    "query_log" | "system.query_log" | "system.processes"
+                ))
+            && guard
+                .all_policies_effective()?
+                .iter()
+                .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+        {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
                 role.role_name, table_name_lower
             )));
         }
@@ -29535,7 +29759,7 @@ fn execute_select_leaf_inner(
         .filter(|&b| b != crate::storage::branching::MAIN_BRANCH)
         .map(str::to_string);
     if let Some(ref br_name) = non_main_branch {
-        let br_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+        let br_tenant = resolve_branch_tenant_scope(db, None, active_role)?
             .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
         let _ = db.branches.get_branch(br_name, &br_tenant)?;
     }
@@ -32534,7 +32758,7 @@ fn execute_select_leaf_inner(
     }
 
     if let Some(ref br_name) = non_main_branch {
-        let br_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+        let br_tenant = resolve_branch_tenant_scope(db, None, active_role)?
             .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
         let view = db.branches.resolve_branch_view(
             br_name,
@@ -33049,7 +33273,7 @@ fn execute_select_leaf_inner(
                     guard.eval_lsm.query_scores_filtered(&eff_filter)?
                 };
                 if let Some(ref br_name) = non_main_branch {
-                    let br_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                    let br_tenant = resolve_branch_tenant_scope(db, None, active_role)?
                         .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
                     let view = db.branches.resolve_branch_view(br_name, &br_tenant, &[], &scores)?;
                     scores = view.evals;
@@ -34329,6 +34553,7 @@ fn execute_select_leaf_inner(
                             apply_final,
                             fast_preds_slice,
                             &stmt,
+                            &ctx,
                             qctx,
                             start,
                         )? {
@@ -55222,6 +55447,7 @@ fn try_custom_table_fast_agg(
     apply_final: bool,
     ct_preds: &[CtColPred],
     stmt: &SelectStmt,
+    ctx: &EvalContext,
     qctx: &QueryExecutionContext,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
@@ -56421,6 +56647,11 @@ fn try_custom_table_fast_agg(
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
         let hav_ctx = EvalContext {
+            dictionaries: ctx.dictionaries.clone(),
+            caller_tenant: ctx.caller_tenant.clone(),
+            is_admin: ctx.is_admin,
+            db: ctx.db.clone(),
+            active_role: ctx.active_role.clone(),
             normalize_otel_trace_id: false,
             extras: hav_extras,
             ..EvalContext::default()
@@ -56501,6 +56732,11 @@ fn try_custom_table_fast_agg(
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
         let proj_ctx = EvalContext {
+            dictionaries: ctx.dictionaries.clone(),
+            caller_tenant: ctx.caller_tenant.clone(),
+            is_admin: ctx.is_admin,
+            db: ctx.db.clone(),
+            active_role: ctx.active_role.clone(),
             normalize_otel_trace_id: false,
             extras: proj_extras,
             ..EvalContext::default()
@@ -100686,6 +100922,31 @@ fn ensure_stateless_session_no_tx_control(session_id: &str, stmt: &Statement) ->
         ));
     }
     Ok(())
+}
+
+/// Refuse `SET ROLE` and `RESET ROLE` on protocols where the authenticated credential determines
+/// the session principal and thread-local role changes do not persist across statements (ClickHouse
+/// Native TCP, ClickHouse HTTP, stateless HTTP `/api/v1/query`, MCP, and transaction-less Flight).
+#[inline(never)]
+fn ensure_set_role_supported(
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    stmt: &Statement,
+) -> Result<()> {
+    match stmt {
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => ensure_set_role_supported(session_id, qctx, inner),
+        Statement::SetRole { .. }
+            if qctx.clickhouse_dialect
+                || session_id.starts_with(crate::engine::STATELESS_TX_SESSION_PREFIX) =>
+        {
+            Err(DbError::InvalidArgument(
+                "SQLSTATE 0A000: feature not supported — SET ROLE and RESET ROLE are not supported on this listener; authenticate with a credential bound to the target role".into(),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Out-of-line read-only transaction guard (`BEGIN READ ONLY` / `START TRANSACTION READ ONLY`).

@@ -15,6 +15,8 @@ mod audit_upgrade;
 mod clickhouse_http_readonly_enforcement;
 #[path = "e2e_gdpr_vacuum_purge_visibility.rs"]
 mod e2e_gdpr_vacuum_purge_visibility;
+#[path = "e2e_role_rls_branch_blob_scoping.rs"]
+mod e2e_role_rls_branch_blob_scoping;
 #[cfg(feature = "full")]
 #[path = "e2e_perf_compliance_sdk_regressions.rs"]
 mod e2e_perf_compliance_sdk_regressions;

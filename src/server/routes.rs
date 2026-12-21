@@ -629,6 +629,73 @@ fn is_route_fence_read_post(path: &str) -> bool {
     )
 }
 
+/// Returns `true` only for a superuser or an admin role that is not bound by any row-level
+/// security policy. Whole-store routes that are not filtered by RLS must require this predicate.
+fn principal_is_unscoped_admin(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<bool> {
+    if !principal.is_admin {
+        return Ok(false);
+    }
+    if principal.is_superuser {
+        return Ok(true);
+    }
+    match principal.resolved_role.as_deref() {
+        Some(role) => Ok(!db.role_is_rls_bound(role)?),
+        None => Ok(false),
+    }
+}
+
+/// Resolve span row-level security predicates for read-side trace routes without requiring write
+/// grants, failing closed for RLS-bound roles that lack span policies.
+fn resolve_trace_read_rls_predicates(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<Vec<(String, String)>, (u16, String)> {
+    let Some(role_name) = principal.resolved_role.as_deref() else {
+        return Err((
+            403,
+            "forbidden: trace lookup requires an unscoped admin role or span RLS ownership".into(),
+        ));
+    };
+    let mut preds = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    {
+        let Ok(guard) = db.inner.read() else {
+            return Err((500, "database lock poisoned".into()));
+        };
+        let all_pols = guard
+            .all_policies_effective()
+            .map_err(|e| (e.http_status(), e.to_string()))?;
+        for p in &all_pols {
+            if p.role_name.eq_ignore_ascii_case(role_name)
+                && matches!(p.table_name.as_str(), "*" | "spans" | "observations" | "traces")
+            {
+                let col = p.filter_column.trim().to_ascii_lowercase();
+                let val = p.filter_value.trim().to_string();
+                if !col.is_empty() && !val.is_empty() && seen.insert((col.clone(), val.clone())) {
+                    preds.push((col, val));
+                }
+            }
+        }
+    }
+    if preds.is_empty() {
+        for (col, val) in extract_principal_rls_predicates(principal) {
+            if seen.insert((col.clone(), val.clone())) {
+                preds.push((col, val));
+            }
+        }
+    }
+    if preds.is_empty() {
+        return Err((
+            403,
+            "forbidden: RLS-bound role lacks span ownership scope for trace lookup".into(),
+        ));
+    }
+    Ok(preds)
+}
+
 /// Dispatch an HTTP request using an already-verified [`AuthenticatedPrincipal`].
 /// Called both by [`handle_request`] (after external listener guards) and directly by
 /// Multi-Raft deterministic state-machine apply (`MultiRaftCmd::ApplyLocalHttpWrite`, `TRA-15`).
@@ -669,21 +736,30 @@ pub fn handle_request_with_principal(
         return HttpResponse::error_json(403, "forbidden: superuser privilege required");
     }
 
-    // Privileged admin, audit & raw WAL replication endpoints strictly require superuser/admin privilege!
-    if (req.path.starts_with("/api/v1/admin/")
+    // Privileged whole-store admin, audit & raw WAL replication endpoints strictly require a
+    // superuser or an unscoped admin role (not bound by row-level security policies).
+    if req.path.starts_with("/api/v1/admin/")
         || req.path == "/api/v1/replication/wal"
-        || req.path.starts_with("/api/v1/audit/"))
-        && !principal.is_admin
+        || req.path.starts_with("/api/v1/audit/")
     {
-        let _ = db.audit_logger().log_event(
-            &principal.actor,
-            principal.resolved_role.as_deref().unwrap_or("none"),
-            principal.tenant_label(),
-            "auth.denied",
-            format!("{} {}", req.method, req.path),
-            "deny",
-        );
-        return HttpResponse::error_json(403, "forbidden: admin/superuser privilege required");
+        let allowed = match principal_is_unscoped_admin(db, &principal) {
+            Ok(ok) => ok,
+            Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+        };
+        if !allowed {
+            let _ = db.audit_logger().log_event(
+                &principal.actor,
+                principal.resolved_role.as_deref().unwrap_or("none"),
+                principal.tenant_label(),
+                "auth.denied",
+                format!("{} {}", req.method, req.path),
+                "deny",
+            );
+            return HttpResponse::error_json(
+                403,
+                "forbidden: whole-store admin, audit, and replication endpoints require a superuser or an admin role without row-level security policies",
+            );
+        }
     }
     let resolved_role = principal.resolved_role.clone();
 
@@ -1265,6 +1341,16 @@ fn dispatch_http_route(
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
             }
+            match principal_is_unscoped_admin(db, principal) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return HttpResponse::error_json(
+                        403,
+                        "forbidden: the span export is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+                    );
+                }
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+            }
             let offset = parse_query_param(&req.query, "offset")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
@@ -1330,6 +1416,16 @@ fn dispatch_http_route(
         ("POST", "/api/v1/internal/shard/prune_traces") => {
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
+            }
+            match principal_is_unscoped_admin(db, principal) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return HttpResponse::error_json(
+                        403,
+                        "forbidden: shard trace pruning is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+                    );
+                }
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
             }
             let Ok(s) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::error_json(400, "invalid utf8");
@@ -1425,6 +1521,16 @@ fn dispatch_http_route(
         ("POST", "/api/v1/internal/shard/import") => {
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
+            }
+            match principal_is_unscoped_admin(db, principal) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return HttpResponse::error_json(
+                        403,
+                        "forbidden: shard import is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+                    );
+                }
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
             }
             handle_ingest_spans_impl(db, req, principal, true, true, None)
         }
@@ -1575,7 +1681,14 @@ fn dispatch_http_route(
         },
 
         // Live Real-Time CDC / SSE Stream (`GET /api/v1/stream?channel=...&since_seq=0`)
-        ("GET", "/api/v1/stream") => handle_cdc_stream(db, req),
+        ("GET", "/api/v1/stream") => match principal_is_unscoped_admin(db, principal) {
+            Ok(true) => handle_cdc_stream(db, req),
+            Ok(false) => HttpResponse::error_json(
+                403,
+                "forbidden: the real-time event stream is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+            ),
+            Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+        },
         // Live Primary -> Follower Async WAL Shipping (`GET /api/v1/replication/wal?from_lsn=0`)
         ("GET", "/api/v1/replication/wal") => handle_wal_replication(db, req),
 
@@ -1942,7 +2055,11 @@ fn handle_dynamic_routes(
         if tid.is_zero() {
             return refuse(400, "invalid trace_id");
         }
-        if !principal.is_admin {
+        let unscoped_admin = match principal_is_unscoped_admin(db, principal) {
+            Ok(ok) => ok,
+            Err(e) => return refuse(e.http_status(), &e.to_string()),
+        };
+        if !unscoped_admin {
             let preds = match resolve_ingest_rls_predicates(db, principal, "spans") {
                 Ok(p) => p,
                 Err((st, msg)) => return refuse(st, &msg),
@@ -1970,6 +2087,19 @@ fn handle_dynamic_routes(
         if tid.is_zero() {
             return HttpResponse::error_json(400, "invalid trace_id");
         }
+        let unscoped_admin = match principal_is_unscoped_admin(db, principal) {
+            Ok(ok) => ok,
+            Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+        };
+        if !unscoped_admin {
+            let preds = match resolve_trace_read_rls_predicates(db, principal) {
+                Ok(p) => p,
+                Err((st, msg)) => return HttpResponse::error_json(st, &msg),
+            };
+            if let Err((st, msg)) = validate_trace_write_ownership(db, tid, &preds, "spans") {
+                return HttpResponse::error_json(st, &msg);
+            }
+        }
         let branch_opt = resolve_request_branch_opt(req, None);
         let spans_res = if let Some(ref br) = branch_opt
             && br != crate::storage::branching::MAIN_BRANCH
@@ -1977,7 +2107,7 @@ fn handle_dynamic_routes(
             let req_tenant = parse_query_param(&req.query, "tenant")
                 .or_else(|| parse_query_param(&req.query, "tenant_id"));
             let (role_opt, extra_rls) = principal_read_rls_args(principal);
-            match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+            match resolve_branch_tenant_required(db, principal, req_tenant.as_deref()) {
                 Ok(t) => db.get_trace_spans_hydrated_on_branch_for_role(
                     &tid, br, &t, role_opt, &extra_rls,
                 ),
@@ -2026,6 +2156,19 @@ fn handle_dynamic_routes(
         if tid.is_zero() {
             return HttpResponse::error_json(400, "invalid trace_id");
         }
+        let unscoped_admin = match principal_is_unscoped_admin(db, principal) {
+            Ok(ok) => ok,
+            Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+        };
+        if !unscoped_admin {
+            let preds = match resolve_trace_read_rls_predicates(db, principal) {
+                Ok(p) => p,
+                Err((st, msg)) => return HttpResponse::error_json(st, &msg),
+            };
+            if let Err((st, msg)) = validate_trace_write_ownership(db, tid, &preds, "spans") {
+                return HttpResponse::error_json(st, &msg);
+            }
+        }
         let branch_opt = resolve_request_branch_opt(req, None);
         let non_main_branch = branch_opt
             .as_deref()
@@ -2033,7 +2176,7 @@ fn handle_dynamic_routes(
         let branch_tenant = if non_main_branch.is_some() {
             let req_tenant = parse_query_param(&req.query, "tenant")
                 .or_else(|| parse_query_param(&req.query, "tenant_id"));
-            match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+            match resolve_branch_tenant_required(db, principal, req_tenant.as_deref()) {
                 Ok(t) => Some(t),
                 Err(e) => return db_err_to_http_resp(e),
             }
@@ -2285,7 +2428,7 @@ fn handle_dynamic_routes(
         {
             let req_tenant = parse_query_param(&req.query, "tenant")
                 .or_else(|| parse_query_param(&req.query, "tenant_id"));
-            let eff_tenant = match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+            let eff_tenant = match resolve_branch_tenant_required(db, principal, req_tenant.as_deref()) {
                 Ok(t) => t,
                 Err(e) => return db_err_to_http_resp(e),
             };
@@ -2404,9 +2547,14 @@ fn handle_put_blob_fastcdc(
     match db.put_blob_fastcdc(&raw_bytes) {
         Ok(info) => {
             let hash_hex = info.blob_hash.to_hex();
-            // Check prior ownership BEFORE recording caller ACL to close cross-tenant dedup oracle (P1-2).
+            let unscoped_admin = match principal_is_unscoped_admin(db, principal) {
+                Ok(ok) => ok,
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
+            // Check prior ownership BEFORE recording caller ACL so each tenant's first upload
+            // reports storage metrics independently of other tenants' uploads.
             let already_owned =
-                principal.is_admin || db.can_read_media_for_principal(&hash_hex, principal);
+                unscoped_admin || db.can_read_media_for_principal(&hash_hex, principal);
             if let Err(e) = db.record_media_owner_for_principal(&hash_hex, principal) {
                 return HttpResponse::error_json(500, &format!("failed persisting blob ACL: {e}"));
             }
@@ -2418,24 +2566,38 @@ fn handle_put_blob_fastcdc(
                 &hash_hex,
                 "allow",
             );
-            let (reported_stored_bytes, reported_deduped_chunks, compression_ratio) =
-                if already_owned {
-                    let ratio = if info.stored_bytes > 0 {
-                        (info.raw_bytes as f64) / (info.stored_bytes as f64)
-                    } else if info.raw_bytes == 0 {
-                        1.0
-                    } else {
-                        info.raw_bytes as f64
-                    };
-                    (info.stored_bytes as i64, info.deduped_chunks as i64, ratio)
+            let (
+                reported_stored_bytes,
+                reported_chunk_count,
+                reported_deduped_chunks,
+                compression_ratio,
+            ) = if already_owned {
+                let ratio = if info.stored_bytes > 0 {
+                    (info.raw_bytes as f64) / (info.stored_bytes as f64)
+                } else if info.raw_bytes == 0 {
+                    1.0
                 } else {
-                    (raw_bytes.len() as i64, 0i64, 1.0)
+                    info.raw_bytes as f64
                 };
+                (
+                    info.stored_bytes as i64,
+                    info.chunk_count as i64,
+                    info.deduped_chunks as i64,
+                    ratio,
+                )
+            } else {
+                (
+                    raw_bytes.len() as i64,
+                    crate::storage::merkle_dag::fastcdc_chunk_count(&raw_bytes) as i64,
+                    0i64,
+                    1.0,
+                )
+            };
             let mut m = BTreeMap::new();
             m.insert("blob_hash".into(), JsonValue::String(hash_hex));
             m.insert("raw_bytes".into(), JsonValue::Int(info.raw_bytes as i64));
             m.insert("stored_bytes".into(), JsonValue::Int(reported_stored_bytes));
-            m.insert("chunk_count".into(), JsonValue::Int(info.chunk_count as i64));
+            m.insert("chunk_count".into(), JsonValue::Int(reported_chunk_count));
             m.insert("deduped_chunks".into(), JsonValue::Int(reported_deduped_chunks));
             m.insert("media_format".into(), JsonValue::String(info.media_format.into()));
             m.insert("compression_ratio".into(), JsonValue::Float(compression_ratio));
@@ -4156,7 +4318,7 @@ fn handle_otlp_traces(
         }
         let req_tenant = parse_query_param(&req.query, "tenant")
             .or_else(|| parse_query_param(&req.query, "tenant_id"));
-        match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+        match resolve_branch_tenant_required(db, principal, req_tenant.as_deref()) {
             Ok(eff_tenant) => {
                 let role_opt = if principal.is_superuser {
                     None
@@ -4855,7 +5017,7 @@ fn handle_ingest_spans_impl(
         let body_tenant = json_opt_tenant(&val).ok().flatten();
         let q_tenant = parse_query_param(&req.query, "tenant")
             .or_else(|| parse_query_param(&req.query, "tenant_id"));
-        match resolve_v190_tenant_required(db, principal, body_tenant.as_deref().or(q_tenant.as_deref())) {
+        match resolve_branch_tenant_required(db, principal, body_tenant.as_deref().or(q_tenant.as_deref())) {
             Ok(t) => {
                 branch_tenant_out = Some(t.clone());
                 db.write_spans_to_branch_as_role(br, &t, spans, effective_role)
@@ -16384,6 +16546,10 @@ fn handle_edge_sync_manifest(
         guard.merkle.read_handle()
     };
 
+    let unscoped_admin = match principal_is_unscoped_admin(db, principal) {
+        Ok(ok) => ok,
+        Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+    };
     let mut present_hashes = Vec::new();
     let mut missing_hashes = Vec::new();
     for (h, canonical_hex) in parsed_hashes {
@@ -16391,9 +16557,9 @@ fn handle_edge_sync_manifest(
             Ok(b) => b,
             Err(e) => return HttpResponse::error_json(500, &e.to_string()),
         };
-        // Enforce tenant isolation: non-admin callers only observe chunks owned by their scope
+        // Enforce tenant isolation: tenant-scoped callers only observe chunks owned by their scope
         let visible = on_disk
-            && (principal.is_admin || db.can_read_media_for_principal(&canonical_hex, principal));
+            && (unscoped_admin || db.can_read_media_for_principal(&canonical_hex, principal));
         if visible {
             present_hashes.push(JsonValue::String(canonical_hex));
         } else {
@@ -16862,6 +17028,10 @@ fn handle_edge_sync_push(
             };
             guard.merkle.read_handle()
         };
+        let unscoped_admin = match principal_is_unscoped_admin(db, principal) {
+            Ok(ok) => ok,
+            Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+        };
         let mut seen_in_batch = std::collections::HashSet::with_capacity(verified_chunks.len());
         for (h, raw) in verified_chunks {
             let hex = h.to_hex();
@@ -16870,11 +17040,10 @@ fn handle_edge_sync_push(
                 Err(e) => return HttpResponse::error_json(500, &e.to_string()),
             };
             let first_in_batch = seen_in_batch.insert(h);
-            // Close cross-tenant chunk existence oracle: only count as deduped if caller already
-            // owns/can read the chunk (or duplicated within this same request), while still
-            // deduplicating physical storage internally and granting caller ACL ownership.
+            // Only count a chunk as deduplicated when the caller already owns/can read it (or
+            // duplicated it within this same request), while still deduplicating storage internally.
             let already_owned = (on_disk
-                && (principal.is_admin || db.can_read_media_for_principal(&hex, principal)))
+                && (unscoped_admin || db.can_read_media_for_principal(&hex, principal)))
                 || !first_in_batch;
             if already_owned {
                 deduped_chunks += 1;
@@ -17148,6 +17317,89 @@ fn resolve_v190_tenant_required(
 ) -> crate::error::Result<String> {
     Ok(
         resolve_v190_tenant_filter(db, principal, requested_tenant)?
+            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string()),
+    )
+}
+
+/// Resolve the branch catalog tenant namespace for REST and MCP branch handlers, keeping the
+/// RLS column name paired with its value so different RLS columns never share a branch scope
+/// and an RLS-scoped role can never resolve to the unscoped admin `default` scope.
+fn resolve_branch_tenant_filter(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    requested_tenant: Option<&str>,
+) -> crate::error::Result<Option<String>> {
+    let req_clean: Option<String> = match requested_tenant {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() || t.len() > 256 {
+                return Err(crate::error::DbError::InvalidArgument(
+                    "tenant_id must be a non-empty string <= 256 bytes".into(),
+                ));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+
+    if principal.is_superuser {
+        return Ok(req_clean);
+    }
+
+    if req_clean.as_deref() == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE) {
+        return Err(crate::error::DbError::PermissionDenied(
+            "wildcard tenant '*' requires SUPERUSER privileges".into(),
+        ));
+    }
+
+    let resolved = crate::query::executor::resolve_branch_tenant_scope(
+        db,
+        req_clean.as_deref(),
+        principal.resolved_role.as_deref(),
+    )?;
+
+    if resolved.is_some() {
+        return Ok(resolved);
+    }
+
+    if !principal.tenant_scopes.iter().any(|s| s == "*") {
+        let mut pairs = extract_principal_rls_predicates(principal);
+        pairs.sort();
+        pairs.dedup();
+        if !pairs.is_empty() {
+            let canonical = pairs
+                .iter()
+                .map(|(col, val)| format!("{col}={val}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            if let Some(ref req) = req_clean {
+                let allowed = req == &canonical || (pairs.len() == 1 && req == &pairs[0].1);
+                if !allowed {
+                    return Err(crate::error::DbError::PermissionDenied(format!(
+                        "forbidden: tenant '{req}' is outside caller RLS scope"
+                    )));
+                }
+            }
+            return Ok(Some(canonical));
+        }
+        if !principal.is_admin && !principal.unscoped_single_tenant {
+            return Err(crate::error::DbError::PermissionDenied(
+                "forbidden: caller lacks an authorized tenant RLS scope in a multi-tenant deployment"
+                    .into(),
+            ));
+        }
+    }
+
+    Ok(req_clean)
+}
+
+fn resolve_branch_tenant_required(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    requested_tenant: Option<&str>,
+) -> crate::error::Result<String> {
+    Ok(
+        resolve_branch_tenant_filter(db, principal, requested_tenant)?
             .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string()),
     )
 }
@@ -17682,7 +17934,7 @@ fn exec_create_branch_json(
         ));
     }
     let req_tenant = json_opt_tenant(val)?;
-    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+    let eff_tenant = resolve_branch_tenant_required(db, principal, req_tenant.as_deref())?;
     let meta = db.create_branch(name, parent, &eff_tenant, description)?;
     Ok(meta.to_json())
 }
@@ -17692,7 +17944,7 @@ fn exec_list_branches_json(
     req_tenant: Option<&str>,
     principal: &AuthenticatedPrincipal,
 ) -> crate::error::Result<JsonValue> {
-    let eff_tenant = resolve_v190_tenant_filter(db, principal, req_tenant)?;
+    let eff_tenant = resolve_branch_tenant_filter(db, principal, req_tenant)?;
     let branches = db.list_branches(eff_tenant.as_deref());
     let mut out = BTreeMap::new();
     out.insert("count".into(), JsonValue::Int(branches.len() as i64));
@@ -17716,7 +17968,7 @@ fn exec_diff_branches_json(
     let base = json_req_str(val, &["base", "base_branch"], "base")?;
     let target = json_req_str(val, &["target", "target_branch"], "target")?;
     let req_tenant = json_opt_tenant(val)?;
-    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+    let eff_tenant = resolve_branch_tenant_required(db, principal, req_tenant.as_deref())?;
     let diff = db.diff_branches(base, target, &eff_tenant)?;
     Ok(diff.to_json())
 }
@@ -17735,7 +17987,7 @@ fn exec_merge_branch_json(
     let target = json_req_str(val, &["target", "target_branch"], "target")?;
     let policy = parse_merge_policy_json(val)?;
     let req_tenant = json_opt_tenant(val)?;
-    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+    let eff_tenant = resolve_branch_tenant_required(db, principal, req_tenant.as_deref())?;
     let rep = db.merge_branch(source, target, &eff_tenant, policy)?;
     Ok(rep.to_json())
 }
@@ -17758,7 +18010,7 @@ fn exec_drop_branch_json(
             "missing required branch 'name'".into(),
         ));
     }
-    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant)?;
+    let eff_tenant = resolve_branch_tenant_required(db, principal, req_tenant)?;
     match db.drop_branch(clean_name, &eff_tenant) {
         Ok(rep) => {
             let mut jv = rep.to_json();
@@ -17917,7 +18169,7 @@ fn exec_manage_branch_json(
             }
             let branch = json_req_str(args, &["branch", "name", "branch_name"], "branch")?;
             let req_tenant = json_opt_tenant(args)?;
-            let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+            let eff_tenant = resolve_branch_tenant_required(db, principal, req_tenant.as_deref())?;
             let mut spans = Vec::new();
             if let Some(arr) = args.get("spans").and_then(|v| v.as_array()) {
                 for item in arr {
@@ -17955,7 +18207,7 @@ fn exec_manage_branch_json(
         "spans" => {
             let branch = json_req_str(args, &["branch", "name", "branch_name"], "branch")?;
             let req_tenant = json_opt_tenant(args)?;
-            let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+            let eff_tenant = resolve_branch_tenant_required(db, principal, req_tenant.as_deref())?;
             let trace_opt = match args.get("trace_id").and_then(|v| v.as_str()) {
                 Some(raw) if !raw.trim().is_empty() => Some(TraceId::parse_flexible(raw)?),
                 _ => None,
@@ -18012,7 +18264,7 @@ fn handle_list_branch_spans(
 ) -> HttpResponse {
     let req_tenant = parse_query_param(&req.query, "tenant")
         .or_else(|| parse_query_param(&req.query, "tenant_id"));
-    let eff_tenant = match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+    let eff_tenant = match resolve_branch_tenant_required(db, principal, req_tenant.as_deref()) {
         Ok(t) => t,
         Err(e) => return db_err_to_http_resp(e),
     };

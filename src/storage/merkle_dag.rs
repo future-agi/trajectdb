@@ -92,6 +92,18 @@ const FASTCDC_LARGE_MIN_CHUNK: usize = 16384;
 const FASTCDC_LARGE_AVG_CHUNK: usize = 65536;
 const FASTCDC_LARGE_MAX_CHUNK: usize = 262144;
 
+/// Compute the deterministic FastCDC chunk count for `data` under the standard chunking
+/// parameters without inspecting persisted chunk state.
+pub fn fastcdc_chunk_count(data: &[u8]) -> usize {
+    if data.is_empty() {
+        0
+    } else if data.len() <= FASTCDC_AVG_CHUNK {
+        1
+    } else {
+        fastcdc_split(data, FASTCDC_MIN_CHUNK, FASTCDC_AVG_CHUNK, FASTCDC_MAX_CHUNK).len()
+    }
+}
+
 /// Sentinel 32-byte header marker identifying a solid-block Zstd pack entry inside `pack_*.pak`.
 /// Combines global content-addressed BLAKE3 deduplication with multi-megabyte cross-chunk Zstd
 /// compression (25×–35× compression on real LLM JSON telemetry while preserving O(1) dedup!).

@@ -216,6 +216,9 @@ pub struct DbConfig {
     pub enable_query_cache: bool,
     pub query_cache_capacity: usize,
     pub api_keys: Vec<String>,
+    /// First bare CLI key bound to the CLI-managed `admin` role for PGwire superuser-alias
+    /// SCRAM authentication while that superuser role remains active in the role catalog.
+    pub cli_bare_admin_keys: Vec<String>,
     pub max_query_ms: Option<u64>,
     /// Per-query memory budget in bytes (default 256 MiB); queries exceeding this cap abort cleanly!
     pub max_query_memory_bytes: usize,
@@ -365,6 +368,7 @@ impl DbConfig {
             enable_query_cache: true,
             query_cache_capacity: 128,
             api_keys: Vec::new(),
+            cli_bare_admin_keys: Vec::new(),
             max_query_ms: Some(30_000),
             max_query_memory_bytes: 256 * 1024 * 1024,
             query_spill_threshold_bytes: None,
@@ -2134,9 +2138,9 @@ const SCORE_WRITE_ALIASES: &[&str] = &["scores", "eval_results", "annotations"];
 impl CachedRoleInfo {
     fn from_role(role: &GrantedRole, policies: Vec<RlsPolicy>, has_policies: bool) -> Self {
         role.warn_if_legacy_writer();
-        let admin = role.is_superuser || role.can_admin;
+        let unscoped_admin = role.is_superuser || (role.can_admin && policies.is_empty());
         let (tenant_scopes, unscoped_single_tenant) =
-            derive_role_tenant_scopes(&role.role_name, admin, &policies, has_policies);
+            derive_role_tenant_scopes(&role.role_name, unscoped_admin, &policies, has_policies);
         Self {
             role_name: role.role_name.clone(),
             is_superuser: role.is_superuser,
@@ -18009,10 +18013,11 @@ impl TrajectDb {
                 .and_then(|r| r.scram_verifier().map(|v| (v, r.definition.role_name)))
         });
         let raw_keys = db.config.api_keys.clone();
+        let bare_alias_keys = db.config.cli_bare_admin_keys.clone();
         drop(db);
         let admin_keys = self
             .with_auth_cache(|cache| {
-                raw_keys
+                let mut out: Vec<String> = raw_keys
                     .iter()
                     .filter(|k| {
                         if k.is_empty() {
@@ -18026,7 +18031,19 @@ impl TrajectDb {
                         }
                     })
                     .cloned()
-                    .collect::<Vec<String>>()
+                    .collect();
+                for k in &bare_alias_keys {
+                    if k.is_empty() {
+                        continue;
+                    }
+                    let kh = stored_api_key_b3_bytes(k);
+                    if cache.key_to_role.get(&kh).is_some_and(|r| r.is_superuser)
+                        && !out.iter().any(|existing| existing == k)
+                    {
+                        out.push(k.clone());
+                    }
+                }
+                out
             })
             .unwrap_or_default();
         (role_ver, admin_keys)
@@ -18267,7 +18284,9 @@ impl TrajectDb {
         media_hash: &str,
         principal: &AuthenticatedPrincipal,
     ) -> bool {
-        if principal.is_admin {
+        if principal.is_superuser
+            || (principal.is_admin && principal.tenant_scopes.iter().any(|s| s == "scope:admin"))
+        {
             return true;
         }
         if self
@@ -35050,6 +35069,37 @@ fn attr_contains_forged_cdc_prefix(v: &JsonValue) -> bool {
     }
 }
 
+/// Match a span against either a bare tenant identifier or a column-qualified branch tenant
+/// scope (`col=val` or `;`-separated `col1=val1;col2=val2`).
+fn span_matches_tenant_filter(sp: &Span, target_t: &str) -> bool {
+    if !target_t.contains('=') {
+        return span_tenant_id(sp) == target_t;
+    }
+    let pols: Vec<RlsPolicy> = target_t
+        .split(';')
+        .filter_map(|part| {
+            let (col, val) = part.split_once('=')?;
+            let col = col.trim();
+            let val = val.trim();
+            if col.is_empty() || val.is_empty() {
+                return None;
+            }
+            Some(RlsPolicy {
+                policy_name: String::new(),
+                table_name: "spans".into(),
+                role_name: String::new(),
+                filter_column: col.to_ascii_lowercase(),
+                filter_value: val.to_string(),
+                created_ns: 0,
+            })
+        })
+        .collect();
+    if pols.is_empty() {
+        return span_tenant_id(sp) == target_t;
+    }
+    crate::query::executor::span_satisfies_rls_policies(sp, &pols)
+}
+
 fn segment_may_contain_tenant(
     zm: &crate::storage::columnar_seg::SegmentZoneMap,
     tenant_id: &str,
@@ -35059,6 +35109,35 @@ fn segment_may_contain_tenant(
         || tenant_id == crate::storage::branching::DEFAULT_TENANT_ID
     {
         return true;
+    }
+    if tenant_id.contains('=') {
+        return tenant_id.split(';').all(|part| {
+            let Some((col, val)) = part.split_once('=') else {
+                return true;
+            };
+            let col_low = col.trim().to_ascii_lowercase();
+            let val = val.trim();
+            if val.is_empty() {
+                return true;
+            }
+            match col_low.as_str() {
+                "project_id" => {
+                    let project_match =
+                        if zm.exact_projects.is_some() || zm.project_bloom.is_some() {
+                            zm.may_match_project(val)
+                        } else {
+                            false
+                        };
+                    project_match
+                        || (zm.unique_attr_keys > 0 && zm.may_match_attr_value("project_id", val))
+                }
+                "user_id" => {
+                    zm.may_match_user(val)
+                        || (zm.unique_attr_keys > 0 && zm.may_match_attr_value("user_id", val))
+                }
+                other => zm.unique_attr_keys > 0 && zm.may_match_attr_value(other, val),
+            }
+        });
     }
     let project_match = if zm.exact_projects.is_some() || zm.project_bloom.is_some() {
         zm.may_match_project(tenant_id)
@@ -36685,7 +36764,7 @@ impl TrajectDb {
             let mut retained = crate::query::executor::QueryScratch::new(qctx);
             let segments = s3_eng.list_active_segments()?;
             s3_eng.visit_query_spans(&segments, (None, None), qctx, |sp| {
-                if tenant_filter.is_none_or(|target| span_tenant_id(&sp) == target) {
+                if tenant_filter.is_none_or(|target| span_matches_tenant_filter(&sp, target)) {
                     let bytes = crate::storage::stateless_ingest::span_memory_bytes(&sp);
                     retained.reserve(bytes.saturating_add(160))?;
                     accept(sp);
@@ -36729,7 +36808,7 @@ impl TrajectDb {
                     return None;
                 }
                 if let Some(target_t) = tenant_filter
-                    && span_tenant_id(&sp) != target_t
+                    && !span_matches_tenant_filter(&sp, target_t)
                 {
                     return None;
                 }
@@ -37789,7 +37868,7 @@ impl TrajectDb {
             Some(tid) => {
                 let mut ts = self.get_trace_spans_hydrated(tid)?;
                 if let Some(target_t) = base_tenant_filter {
-                    ts.retain(|sp| span_tenant_id(sp) == target_t);
+                    ts.retain(|sp| span_matches_tenant_filter(sp, target_t));
                 }
                 ts
             }
@@ -38009,7 +38088,7 @@ impl TrajectDb {
             for tid in &touched_traces {
                 let ts = self.get_trace_spans_hydrated(tid)?;
                 for sp in ts {
-                    if base_tenant_filter.is_none_or(|t| span_tenant_id(&sp) == t) {
+                    if base_tenant_filter.is_none_or(|t| span_matches_tenant_filter(&sp, t)) {
                         spans.push(sp);
                     }
                 }
@@ -38133,7 +38212,7 @@ impl TrajectDb {
                                             && existing.raw_span_id().map(str::to_string) == raw_sid
                                             && existing.raw_trace_id().map(str::to_string) == raw_tid
                                             && base_tenant_filter.is_none_or(|target_t| {
-                                                span_tenant_id(existing) == target_t
+                                                span_matches_tenant_filter(existing, target_t)
                                                     || existing.routing_tenant().as_ref() == target_t
                                                     || existing.lww_tenant_scope() == target_t
                                             })
