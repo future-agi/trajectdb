@@ -49860,7 +49860,17 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// Parse an ISO-8601 / RFC 3339 / ClickHouse date or datetime string into signed Unix epoch
 /// nanoseconds (supporting pre-1970 dates, `Z`, `±HH:MM`, `±HHMM`, `±HH`, and basic ISO).
 pub(crate) fn parse_iso_str_to_unix_ns_signed(raw: &str) -> Option<i64> {
-    let legacy = legacy_dml_temporal_apply();
+    parse_iso_str_to_unix_ns_signed_inner(raw, legacy_dml_temporal_apply())
+}
+
+/// Level-2 variant of [`parse_iso_str_to_unix_ns_signed`] independent of the caller's current
+/// apply-level scope (used when validating whether a string temporal block can safely carry
+/// `TemporalZmMode::CanonicalNs` bounds for level-2 pruning).
+pub(crate) fn parse_iso_str_to_unix_ns_signed_v2(raw: &str) -> Option<i64> {
+    parse_iso_str_to_unix_ns_signed_inner(raw, false)
+}
+
+fn parse_iso_str_to_unix_ns_signed_inner(raw: &str, legacy: bool) -> Option<i64> {
     let t = raw.trim();
     if t.len() < 10 || !t.is_ascii() {
         return None;

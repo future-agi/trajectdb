@@ -14578,7 +14578,7 @@ impl CustomTableStore {
                                 if is_temporal {
                                     if all_ts_ok {
                                         if let Some(ns) = parse_temporal_str_ns_for_zm(s) {
-                                            if !is_canonical_calendar_temporal_str(s) {
+                                            if !is_canonical_calendar_temporal_str_with_ns(s, ns) {
                                                 all_canonical_ts = false;
                                             }
                                             min_ts_ns =
@@ -14604,7 +14604,7 @@ impl CustomTableStore {
                         if is_temporal {
                             for s in values {
                                 if let Some(ns) = parse_temporal_str_ns_for_zm(s) {
-                                    if !is_canonical_calendar_temporal_str(s) {
+                                    if !is_canonical_calendar_temporal_str_with_ns(s, ns) {
                                         all_canonical_ts = false;
                                     }
                                     min_ts_ns = Some(min_ts_ns.map_or(ns, |cur| cur.min(ns)));
@@ -29643,7 +29643,7 @@ impl CustomTableStore {
                             all_ok = false;
                             break;
                         };
-                        if !is_canonical_calendar_temporal_str(s) {
+                        if !is_canonical_calendar_temporal_str_with_ns(s, ns) {
                             all_canonical_ts = false;
                         }
                         min_ns = Some(min_ns.map_or(ns, |cur| cur.min(ns)));
@@ -34751,18 +34751,21 @@ fn compute_zone_map(
                         continue;
                     }
                     let ns_opt = if let Some(s) = v.as_str() {
-                        if !is_canonical_calendar_temporal_str(s) {
-                            all_canonical_ts = false;
-                        }
-                        parse_temporal_str_ns_for_zm(s).or_else(|| {
-                            all_canonical_ts = false;
-                            v.as_i64()
-                                .and_then(epoch_i64_to_ns)
-                                .filter(|&ns| {
-                                    ns >= 10_000_000_000_000_000 && ns <= i64::MAX as u64
-                                })
-                                .map(|ns| ns as i64)
-                        })
+                        parse_temporal_str_ns_for_zm(s)
+                            .inspect(|&ns| {
+                                if !is_canonical_calendar_temporal_str_with_ns(s, ns) {
+                                    all_canonical_ts = false;
+                                }
+                            })
+                            .or_else(|| {
+                                all_canonical_ts = false;
+                                v.as_i64()
+                                    .and_then(epoch_i64_to_ns)
+                                    .filter(|&ns| {
+                                        ns >= 10_000_000_000_000_000 && ns <= i64::MAX as u64
+                                    })
+                                    .map(|ns| ns as i64)
+                            })
                     } else {
                         all_canonical_ts = false;
                         v.as_i64()
@@ -44879,7 +44882,7 @@ fn encode_parsed_chunks_to_ctseg_blocks(
                                     if let Ok(s) = std::str::from_utf8(b)
                                         && let Some(ns) = parse_temporal_str_ns_for_zm(s)
                                     {
-                                        if !is_canonical_calendar_temporal_str(s) {
+                                        if !is_canonical_calendar_temporal_str_with_ns(s, ns) {
                                             all_canonical_ts = false;
                                         }
                                         min_ts_ns = Some(min_ts_ns.map_or(ns, |cur| cur.min(ns)));
@@ -44907,7 +44910,7 @@ fn encode_parsed_chunks_to_ctseg_blocks(
                                         if let Ok(s) = std::str::from_utf8(b)
                                             && let Some(ns) = parse_temporal_str_ns_for_zm(s)
                                         {
-                                            if !is_canonical_calendar_temporal_str(s) {
+                                            if !is_canonical_calendar_temporal_str_with_ns(s, ns) {
                                                 all_canonical_ts = false;
                                             }
                                             min_ts_ns =
@@ -48478,7 +48481,8 @@ impl CtTemporalKind {
         {
             return self.i64_to_ns_u64_exact(i);
         }
-        parse_timestamp_str_to_ns(t)
+        crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
+            .and_then(|ns| u64::try_from(ns).ok())
     }
 
     #[inline]
@@ -48785,12 +48789,32 @@ fn temporal_uint_ns_bounds(min: u64, max: u64) -> Option<(u64, u64)> {
     if lo <= hi { Some((lo, hi)) } else { None }
 }
 
-/// Returns `true` when `s` is a canonical calendar/ISO temporal string (not a purely numeric
-/// epoch string whose unit depends on column precision vs legacy band scaling).
+/// Returns `true` when `s` is a canonical calendar/ISO temporal string whose level-2 parser
+/// (`parse_iso_str_to_unix_ns_signed_v2`) produces the exact same nanosecond instant `zm_ns`
+/// as `parse_temporal_str_ns_for_zm(s)`. Rejects purely numeric / signed-numeric / dotted epoch
+/// strings and malformed offsets (such as `++1`, `++1:00`, `+01:+5`) that `i64::parse` accepts
+/// in `parse_timestamp_str_to_ns` but `parse_iso_str_to_unix_ns_signed` rejects.
+#[inline]
+fn is_canonical_calendar_temporal_str_with_ns(s: &str, zm_ns: i64) -> bool {
+    let t = s.trim();
+    if t.is_empty()
+        || t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || (t.starts_with('-') && t.len() > 1 && t[1..].bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    crate::query::executor::parse_iso_str_to_unix_ns_signed_v2(t) == Some(zm_ns)
+}
+
+/// Returns `true` when `s` is a canonical calendar/ISO temporal string that parses identically
+/// under both `parse_temporal_str_ns_for_zm` and level-2 `parse_iso_str_to_unix_ns_signed_v2`.
+#[cfg(test)]
 #[inline]
 fn is_canonical_calendar_temporal_str(s: &str) -> bool {
-    let t = s.trim();
-    !t.is_empty() && !t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    let Some(zm_ns) = parse_temporal_str_ns_for_zm(s) else {
+        return false;
+    };
+    is_canonical_calendar_temporal_str_with_ns(s, zm_ns)
 }
 
 /// Parse a temporal string into unambiguous UTC nanoseconds for chronological `ZoneMapRange::Int`.
@@ -100096,15 +100120,7 @@ impl TopKKey {
             ZoneMapRange::Float { min, max } => {
                 let v = if desc { *max } else { *min };
                 if temporal_v2 {
-                    if !min.is_finite() || !max.is_finite() || *min < 0.0 || *max < *min {
-                        return None;
-                    }
-                    let lo = i64::try_from(tkind.f64_to_ns_u64(*min)?).ok()?;
-                    let hi = i64::try_from(tkind.f64_to_ns_u64(*max)?).ok()?;
-                    if lo > hi {
-                        return None;
-                    }
-                    Some(TopKKey::Temporal(Some(if desc { hi } else { lo }), None))
+                    None
                 } else if is_temporal {
                     if !min.is_finite() || !max.is_finite() || *min < 0.0 || *max < *min {
                         return None;
@@ -119020,7 +119036,24 @@ mod scan_perf_tests {
         // `CanonicalNs`), while canonical ISO/ClickHouse strings emit `TemporalZmMode::CanonicalNs`.
         assert!(!is_canonical_calendar_temporal_str("1767225600000"));
         assert!(!is_canonical_calendar_temporal_str("1767225600.5"));
+        assert!(!is_canonical_calendar_temporal_str("2025-01-01 00:00:00++1"));
+        assert!(!is_canonical_calendar_temporal_str("2025-01-01 00:00:00++1:00"));
+        assert!(!is_canonical_calendar_temporal_str("2025-01-01 00:00:00+01:+5"));
         assert!(is_canonical_calendar_temporal_str("2026-01-01 00:00:00.000000000"));
+        for bad_off in [
+            "2025-01-01 00:00:00++1",
+            "2025-01-01 00:00:00++1:00",
+            "2025-01-01 00:00:00+01:+5",
+        ] {
+            let v_bad = JsonValue::String(bad_off.into());
+            let (_zm_bad, _, mode_bad) =
+                compute_zone_map(&[&v_bad], &CustomColType::DateTime64(3));
+            assert_eq!(
+                mode_bad,
+                TemporalZmMode::Legacy,
+                "malformed offset '{bad_off}' must not be classified as CanonicalNs"
+            );
+        }
         assert_eq!(parse_temporal_str_ns_for_zm("1767225600000"), Some(ns_2026));
         assert_eq!(
             parse_temporal_str_ns_for_zm("2026-01-01 00:00:00.000000000"),

@@ -2589,3 +2589,110 @@ fn datetime64_storage_topk_zonemap_pruning_and_group_by_temporal_limit() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn datetime64_storage_topk_malformed_offset_does_not_false_prune() {
+    use trajectdb::cluster::apply_level::{
+        ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+    };
+
+    let dir = temp_dir("dt64_topk_malformed_offset");
+    let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+
+    for (idx, bad_ts) in [
+        "2025-01-01 00:00:00++1",
+        "2025-01-01 00:00:00++1:00",
+        "2025-01-01 00:00:00+01:+5",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tbl = format!("topk_bad_off_{idx}");
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, ts DateTime64(3)) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+
+        // Unflushed (memtable/executor) baseline: unparseable offset sorts before parsed instants.
+        db.query(&format!("INSERT INTO {tbl} VALUES (1, '2024-01-01 00:00:00')"))
+            .unwrap();
+        db.query(&format!("INSERT INTO {tbl} VALUES (2, '{bad_ts}')"))
+            .unwrap();
+
+        let mem_asc_all = db
+            .query(&format!("SELECT id FROM {tbl} ORDER BY ts"))
+            .unwrap()
+            .rows;
+        let mem_asc_1 = db
+            .query(&format!("SELECT id FROM {tbl} ORDER BY ts LIMIT 1"))
+            .unwrap()
+            .rows;
+        let mem_desc_1 = db
+            .query(&format!("SELECT id FROM {tbl} ORDER BY ts DESC LIMIT 1"))
+            .unwrap()
+            .rows;
+        assert_eq!(mem_asc_all.len(), 2);
+        assert_eq!(
+            mem_asc_1[0][0].as_i64(),
+            Some(2),
+            "unflushed ORDER BY ts LIMIT 1 for '{bad_ts}' must return unparseable row 2"
+        );
+        assert_eq!(mem_asc_1, mem_asc_all[..1].to_vec());
+        assert_eq!(mem_desc_1[0][0].as_i64(), Some(1));
+
+        // Now recreate in two separate flushed segments so storage Top-K zone-map pruning runs:
+        // Segment A = (1, '2024-01-01 00:00:00'), Segment B = (2, bad_ts).
+        let tbl_f = format!("topk_bad_off_flushed_{idx}");
+        db.query(&format!(
+            "CREATE TABLE {tbl_f} (id Int64, ts DateTime64(3)) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!(
+            "INSERT INTO {tbl_f} VALUES (1, '2024-01-01 00:00:00')"
+        ))
+        .unwrap();
+        db.custom_tables().flush_table(&tbl_f).unwrap();
+        db.query(&format!("INSERT INTO {tbl_f} VALUES (2, '{bad_ts}')"))
+            .unwrap();
+        db.custom_tables().flush_table(&tbl_f).unwrap();
+
+        // Direct query must match memtable/executor identically.
+        let disk_asc_all = db
+            .query(&format!("SELECT id FROM {tbl_f} ORDER BY ts"))
+            .unwrap()
+            .rows;
+        let disk_asc_1 = db
+            .query(&format!("SELECT id FROM {tbl_f} ORDER BY ts LIMIT 1"))
+            .unwrap()
+            .rows;
+        let disk_desc_1 = db
+            .query(&format!("SELECT id FROM {tbl_f} ORDER BY ts DESC LIMIT 1"))
+            .unwrap()
+            .rows;
+        assert_eq!(disk_asc_all, mem_asc_all);
+        assert_eq!(
+            disk_asc_1, mem_asc_1,
+            "flushed direct ORDER BY ts LIMIT 1 must not false-prune segment with '{bad_ts}'"
+        );
+        assert_eq!(disk_desc_1, mem_desc_1);
+
+        // Explicit level-2 replicated apply scope must also match memtable/executor identically.
+        let _l2 = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+        let l2_asc_1 = db
+            .query(&format!("SELECT id FROM {tbl_f} ORDER BY ts LIMIT 1"))
+            .unwrap()
+            .rows;
+        let l2_desc_1 = db
+            .query(&format!("SELECT id FROM {tbl_f} ORDER BY ts DESC LIMIT 1"))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_asc_1, mem_asc_1,
+            "flushed level-2 ORDER BY ts LIMIT 1 must not false-prune segment with '{bad_ts}'"
+        );
+        assert_eq!(l2_desc_1, mem_desc_1);
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
