@@ -1578,21 +1578,27 @@ fn tiv2_without_tv01_compaction_reports_needs_rebuild_after_restart_cosine_and_l
 
 #[test]
 fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
+    const TOTAL_VECS: usize = 8_000;
+    const DIM: usize = 128;
+    const NLIST: usize = 64;
+
     let tmp = TempDirGuard::new("ivf_erasure_lock");
     let mut cfg = DbConfig::new(tmp.path());
-    cfg.vector_dim = 32;
+    cfg.vector_dim = DIM;
     cfg.auto_sketch_embeddings = false;
     cfg.async_secondary_indexing = false;
+    cfg.span_memtable_flush_rows = 1_000_000;
     let db = Arc::new(TrajectDb::open(cfg).unwrap());
 
     let victim_trace = TraceId::new_random();
-    let mut spans = Vec::with_capacity(4_000);
-    let mut items = Vec::with_capacity(4_000);
+    let mut spans = Vec::with_capacity(TOTAL_VECS);
+    let mut items = Vec::with_capacity(TOTAL_VECS);
     let mut victim_sids = Vec::new();
-    for i in 0..4_000usize {
-        let mut v = vec![0.0f32; 32];
-        v[i % 32] = 1.0;
-        v[(i * 7 + 3) % 32] += 0.3;
+    for i in 0..TOTAL_VECS {
+        let mut v = vec![0.0f32; DIM];
+        v[i % DIM] = 1.0;
+        v[(i * 7 + 3) % DIM] += 0.3;
+        v[(i * 13 + 11) % DIM] += 0.15;
         let (tid, uid) = if i < 100 {
             (victim_trace, "other")
         } else if i < 200 {
@@ -1628,24 +1634,30 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
     db.build_ivf_vector_index(
         &items,
         &IvfBuildConfig {
-            dim: 32,
+            dim: DIM,
             metric: DistanceMetric::Cosine,
-            nlist: 16,
+            nlist: NLIST,
             store_exact_f32: true,
             ..IvfBuildConfig::default()
         },
     )
     .unwrap();
 
+    let t_base = Instant::now();
+    let writer_ready = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
+    let samples: Arc<std::sync::Mutex<Vec<(Duration, Duration)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let ready_w = writer_ready.clone();
     let stop_w = stop.clone();
+    let samples_w = samples.clone();
     let db_w = db.clone();
     let writer = std::thread::spawn(move || {
-        let mut max_wait = Duration::ZERO;
         let mut n = 0u64;
         while !stop_w.load(Ordering::Acquire) {
-            let t0 = Instant::now();
-            let _ = db_w.ingest_spans(vec![mk_span(
+            let s_start = t_base.elapsed();
+            db_w.ingest_spans(vec![mk_span(
                 TraceId::new_random(),
                 SpanId::new_random(),
                 "concurrent",
@@ -1654,43 +1666,97 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
                 50_000 + n,
                 None,
                 None,
-            )]);
-            let d = t0.elapsed();
-            if d > max_wait {
-                max_wait = d;
+            )])
+            .unwrap();
+            let s_end = t_base.elapsed();
+            samples_w.lock().unwrap().push((s_start, s_end));
+            if n == 0 {
+                ready_w.store(true, Ordering::Release);
             }
             n += 1;
+            std::thread::sleep(Duration::from_millis(2));
         }
-        max_wait
     });
 
+    while !writer_ready.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let op1_start = t_base.elapsed();
     db.purge_trace(&victim_trace).unwrap();
+    let op1_end = t_base.elapsed();
+
+    let op2_start = t_base.elapsed();
     db.delete_user_data("victim_user").unwrap();
+    let op2_end = t_base.elapsed();
+
+    let op3_start = t_base.elapsed();
     db.query("DELETE FROM spans WHERE user_id = 'sql_victim_user'")
         .unwrap();
+    let op3_end = t_base.elapsed();
+
     stop.store(true, Ordering::Release);
-    let max_wait = writer.join().unwrap();
-    assert!(
-        max_wait < Duration::from_secs(1),
-        "concurrent 1-span ingest waited {max_wait:?} during IVF erasure"
-    );
+    writer.join().unwrap();
+
+    let recorded = samples.lock().unwrap();
+    for (label, op_start, op_end) in [
+        ("PURGE TRACE", op1_start, op1_end),
+        ("DELETE USER", op2_start, op2_end),
+        ("SQL DELETE FROM spans", op3_start, op3_end),
+    ] {
+        let op_dur = op_end.saturating_sub(op_start);
+        let mut op_max_wait = Duration::ZERO;
+        let mut strictly_inside = 0usize;
+        for &(s_start, s_end) in recorded.iter() {
+            if s_end > op_start && s_start < op_end {
+                let d = s_end.saturating_sub(s_start);
+                if d > op_max_wait {
+                    op_max_wait = d;
+                }
+            }
+            if s_start >= op_start && s_end <= op_end {
+                strictly_inside += 1;
+            }
+        }
+        assert!(
+            op_dur >= Duration::from_millis(50),
+            "{label}: expected measurable IVF compaction duration (>= 50ms), got {op_dur:?}"
+        );
+        assert!(
+            op_max_wait < Duration::from_secs(1),
+            "{label}: concurrent 1-span ingest waited {op_max_wait:?} during IVF erasure (op_dur={op_dur:?})"
+        );
+        // Machine-speed-independent lock-freedom check: if IVF compaction ran under
+        // `inner.write()`, a concurrent writer would stall for ~100% of `op_dur` and complete
+        // zero ingests while the erasure was in flight.
+        assert!(
+            op_max_wait.saturating_mul(3) < op_dur,
+            "{label}: concurrent ingest max wait {op_max_wait:?} must be < 1/3 of erasure duration {op_dur:?} (IVF compaction must run off inner.write())"
+        );
+        assert!(
+            strictly_inside >= 3,
+            "{label}: expected >= 3 concurrent 1-span ingests to complete strictly during IVF erasure ({op_dur:?}), got {strictly_inside}"
+        );
+    }
+    drop(recorded);
 
     let (st_sum, txt_sum, sum_j) = get_json(&db, "/api/v1/vectors/summary");
     assert_eq!(st_sum, 200, "{txt_sum}");
     // Off-lock local IVF compaction physically removes all 300 erased vectors across PURGE TRACE,
     // DELETE USER, and SQL DELETE FROM spans without blocking concurrent ingest on the engine
-    // write lock, leaving 3,700 live vectors and 0 masked immediately (before VACUUM).
+    // write lock, leaving TOTAL_VECS - 300 live vectors and 0 masked immediately (before VACUUM).
+    let expected_surviving = (TOTAL_VECS - 300) as i64;
     assert_eq!(
         sum_j.get("total_vectors").and_then(|v| v.as_i64()),
-        Some(3_700),
-        "local IVF must be compacted off-lock to 3,700 surviving vectors: {txt_sum}"
+        Some(expected_surviving),
+        "local IVF must be compacted off-lock to {expected_surviving} surviving vectors: {txt_sum}"
     );
     assert_eq!(
         sum_j.get("masked_vectors").and_then(|v| v.as_i64()),
         Some(0),
         "local IVF must have 0 masked vectors after off-lock compaction: {txt_sum}"
     );
-    let mut q = [0.0f32; 32];
+    let mut q = [0.0f32; DIM];
     q[0] = 1.0;
     let q_body = format!(
         r#"{{"vector":{},"k":100,"require_index":"ivf"}}"#,
@@ -1707,6 +1773,7 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
     let (st_sum2, txt_sum2, sum_j2) = get_json(&db, "/api/v1/vectors/summary");
     assert_eq!(st_sum2, 200, "{txt_sum2}");
     assert_eq!(sum_j2.get("masked_vectors").and_then(|v| v.as_i64()), Some(0), "{txt_sum2}");
+    drop(db);
 }
 
 #[test]

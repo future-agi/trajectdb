@@ -47024,4 +47024,176 @@ mod tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn erasure_ivf_compaction_runs_with_engine_write_lock_free() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ClearHookGuard;
+        impl Drop for ClearHookGuard {
+            fn drop(&mut self) {
+                crate::storage::ivf_vector::set_ivf_compact_test_hook(None);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ivf_erasure_lock_free_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.vector_dim = 32;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = 100_000;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+        let victim_trace = TraceId::new_random();
+        let rebalance_trace = TraceId::new_random();
+        let mut spans = Vec::with_capacity(120);
+        let mut items = Vec::with_capacity(120);
+        let mut sample_erased_pairs: Vec<(TraceId, SpanId)> = Vec::new();
+        for i in 0..120usize {
+            let mut v = vec![0.0f32; 32];
+            v[i % 32] = 1.0;
+            v[(i * 7 + 3) % 32] += 0.3;
+            let (tid, uid) = if i < 20 {
+                (victim_trace, "trace_other")
+            } else if i < 40 {
+                (TraceId::new_random(), "victim_user")
+            } else if i < 60 {
+                (TraceId::new_random(), "sql_victim_user")
+            } else if i < 80 {
+                (rebalance_trace, "rebalance_other")
+            } else {
+                (TraceId::new_random(), "live_user")
+            };
+            let sid = SpanId::new_random();
+            if matches!(i, 0 | 20 | 40 | 60) {
+                sample_erased_pairs.push((tid, sid));
+            }
+            spans.push(Span {
+                trace_id: tid,
+                span_id: sid,
+                user_id: uid.to_string(),
+                name: format!("ivf_span_{i}"),
+                start_ns: 1_000 + i as u64,
+                end_ns: 1_010 + i as u64,
+                embedding: Some(v.clone()),
+                ..Span::default()
+            });
+            items.push(crate::storage::ivf_vector::IvfVectorItem {
+                trace_id: tid,
+                span_id: sid,
+                tenant_id: String::new(),
+                vector: v,
+            });
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &items,
+            &crate::storage::ivf_vector::IvfBuildConfig {
+                dim: 32,
+                metric: crate::storage::vector::DistanceMetric::Cosine,
+                nlist: 8,
+                store_exact_f32: true,
+                ..crate::storage::ivf_vector::IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_cb = hook_calls.clone();
+        let db_cb = db.clone();
+        let _hook_guard = ClearHookGuard;
+        crate::storage::ivf_vector::set_ivf_compact_test_hook(Some(Box::new(move || {
+            let call_idx = hook_calls_cb.fetch_add(1, Ordering::AcqRel) + 1;
+            {
+                let guard = db_cb.inner.try_write().expect(
+                    "inner.write() must NOT be held while local IVF compaction runs",
+                );
+                drop(guard);
+            }
+            {
+                let flush_guard = db_cb.memtable_flush_gate.try_read().expect(
+                    "memtable_flush_gate must NOT be exclusively held during local IVF compaction",
+                );
+                drop(flush_guard);
+            }
+            {
+                let (expected_tid, expected_sid) = sample_erased_pairs[call_idx - 1];
+                let inner = db_cb.inner.read().unwrap();
+                let idx = inner.indexes.read().unwrap();
+                let ivf = idx
+                    .ivf_vector
+                    .as_ref()
+                    .expect("local IVF index must stay attached during off-lock compaction");
+                assert!(
+                    ivf.is_deleted(expected_tid, expected_sid),
+                    "erased vector must already be masked on attached IVF while off-lock compaction runs (call {call_idx})"
+                );
+            }
+            // Prove a separate thread can concurrently acquire the engine write lock and ingest
+            // while `compact_excluding_ids_and_traces` is mid-flight.
+            let db_worker = db_cb.clone();
+            std::thread::spawn(move || {
+                db_worker
+                    .ingest_spans(vec![Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        user_id: "mid_compact_writer".to_string(),
+                        name: format!("mid_compact_{call_idx}"),
+                        start_ns: 90_000 + call_idx as u64,
+                        end_ns: 90_010 + call_idx as u64,
+                        ..Span::default()
+                    }])
+                    .expect("concurrent ingest during off-lock IVF compaction must succeed");
+            })
+            .join()
+            .expect("concurrent writer thread must not panic");
+        })));
+
+        let assert_ivf_state = |expected_total: u64, expected_calls: usize, label: &str| {
+            assert_eq!(
+                hook_calls.load(Ordering::Acquire),
+                expected_calls,
+                "{label}: compact_excluding_ids_and_traces hook must have fired"
+            );
+            let inner = db.inner.read().unwrap();
+            let idx = inner.indexes.read().unwrap();
+            let summary = idx.ivf_vector.as_ref().unwrap().summary();
+            assert_eq!(
+                summary.total_vectors, expected_total,
+                "{label}: total_vectors mismatch"
+            );
+            assert_eq!(
+                summary.masked_vectors, 0,
+                "{label}: masked_vectors must be 0 after off-lock compaction"
+            );
+        };
+
+        db.purge_trace(&victim_trace).unwrap();
+        assert_ivf_state(100, 1, "purge_trace");
+
+        db.delete_user_data("victim_user").unwrap();
+        assert_ivf_state(80, 2, "delete_user_data");
+
+        db.query("DELETE FROM spans WHERE user_id = 'sql_victim_user'")
+            .unwrap();
+        assert_ivf_state(60, 3, "DELETE FROM spans");
+
+        db.purge_trace_spans_only(&rebalance_trace).unwrap();
+        assert_ivf_state(40, 4, "purge_trace_spans_only");
+
+        drop(_hook_guard);
+        let qr = db
+            .query("SELECT COUNT(*) FROM spans WHERE user_id = 'mid_compact_writer'")
+            .unwrap();
+        assert_eq!(qr.rows[0][0].as_i64().unwrap(), 4);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

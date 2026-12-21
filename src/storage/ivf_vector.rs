@@ -46,6 +46,35 @@ use crate::storage::object_store::{
 };
 use crate::storage::vector::{l2_normalize, DistanceMetric, VectorHit};
 
+#[cfg(test)]
+type CompactTestHook = Box<dyn FnMut()>;
+
+#[cfg(test)]
+thread_local! {
+    static IVF_COMPACT_TEST_HOOK: std::cell::RefCell<Option<CompactTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_ivf_compact_test_hook(hook: Option<CompactTestHook>) {
+    IVF_COMPACT_TEST_HOOK.with(|h| {
+        *h.borrow_mut() = hook;
+    });
+}
+
+#[cfg(test)]
+fn run_ivf_compact_test_hook() {
+    IVF_COMPACT_TEST_HOOK.with(|h| {
+        if let Some(cb) = h.borrow_mut().as_mut() {
+            cb();
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline]
+fn run_ivf_compact_test_hook() {}
+
 pub const TIVF_MAGIC: &[u8; 4] = b"TIV1";
 pub const TIVF_MAGIC_V2: &[u8; 4] = b"TIV2";
 pub const TIVF_VERSION: u32 = 1;
@@ -1976,6 +2005,8 @@ impl IvfVectorIndex {
             }
             return Ok(None);
         }
+
+        run_ivf_compact_test_hook();
 
         // Pass 2: rebuild centroids and postings strictly from surviving vectors whenever exact
         // `TV01` or `SQ8` data is present so NO erased vector or its centroid contribution can
