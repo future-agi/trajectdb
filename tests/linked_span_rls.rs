@@ -869,3 +869,75 @@ fn incremental_materialized_view_enforces_spans_and_scores_rls() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn tenant_owner_can_read_own_aggregated_snapshot_mv_while_other_tenants_fail_closed() -> Result<()>
+{
+    use trajectdb::error::DbError;
+    use trajectdb::model::ids::SpanId;
+    use trajectdb::model::span::Span;
+
+    let tmp = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(tmp.0.join("db")))?;
+    db.query("CREATE ROLE tenant_a API_KEY 'ta_own_snap_key'")?;
+    db.query("CREATE ROLE tenant_b API_KEY 'tb_own_snap_key'")?;
+    db.query("GRANT WRITE ON * TO tenant_a")?;
+    db.query("GRANT SELECT ON spans TO tenant_a")?;
+    db.query("GRANT SELECT ON spans TO tenant_b")?;
+    db.query("CREATE POLICY pol_a ON spans FOR tenant_a USING (project_id = 'tenantA')")?;
+    db.query("CREATE POLICY pol_b ON spans FOR tenant_b USING (project_id = 'tenantB')")?;
+
+    let mut sp_a = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "a1".into(),
+        model: "gpt-4o".into(),
+        ..Span::default()
+    };
+    sp_a.attributes
+        .insert("project_id".into(), JsonValue::String("tenantA".into()));
+    let mut sp_b = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "b1".into(),
+        model: "gpt-4o".into(),
+        ..Span::default()
+    };
+    sp_b.attributes
+        .insert("project_id".into(), JsonValue::String("tenantB".into()));
+    db.ingest_spans(vec![sp_a, sp_b])?;
+
+    // Non-admin tenant creates an aggregated snapshot MV omitting `project_id`.
+    // Its stored rows are already filtered by tenant_a's RLS at CREATE/REFRESH time,
+    // so tenant_a (the owner) must continue to read it back cleanly.
+    db.query_as_role(
+        "CREATE MATERIALIZED VIEW my_models AS SELECT model, count(*) AS cnt FROM spans GROUP BY model",
+        Some("tenant_a"),
+    )?;
+    let own_rows = db
+        .query_as_role("SELECT model, cnt FROM my_models", Some("tenant_a"))?
+        .rows;
+    assert_eq!(
+        own_rows,
+        vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]]
+    );
+
+    // Refresh by admin preserves owner DEFINER RLS and owner readability.
+    db.query("REFRESH MATERIALIZED VIEW my_models")?;
+    let after_refresh = db
+        .query_as_role("SELECT model, cnt FROM my_models", Some("tenant_a"))?
+        .rows;
+    assert_eq!(
+        after_refresh,
+        vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]]
+    );
+
+    // Another tenant granted access still cannot bypass RLS on an aggregated snapshot MV.
+    db.query("GRANT SELECT ON my_models TO tenant_b")?;
+    let err_b = db
+        .query_as_role("SELECT model, cnt FROM my_models", Some("tenant_b"))
+        .expect_err("non-owner tenant_b must be denied reading aggregated snapshot MV");
+    assert!(matches!(err_b, DbError::PermissionDenied(_)), "got {err_b:?}");
+
+    Ok(())
+}

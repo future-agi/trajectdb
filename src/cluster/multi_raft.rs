@@ -2162,9 +2162,6 @@ struct LogCommandHead<'a> {
     /// Whether a key of [`POST_1_12_0_ENVELOPE_KEYS`] is present: the entry was proposed by a
     /// leader on a build after 1.12.0.
     post_1_12_0_envelope: bool,
-    /// Whether a post-1.12.0 semantics key (`semantics_level`, `strict_write_values`, or
-    /// `resolved_owner` — i.e. [`POST_1_12_0_ENVELOPE_KEYS`] excluding `apply_level`) is present.
-    has_post_1_12_0_semantics_key: bool,
     /// Apply level stamped at the top level, or `APPLY_LEVEL_UNSTAMPED` when absent.
     apply_level: u32,
 }
@@ -2192,7 +2189,6 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
     i = skip_json_ws(bytes, i + 1);
     let mut op: Option<&str> = None;
     let mut post_1_12_0_envelope = false;
-    let mut has_post_1_12_0_semantics_key = false;
     let mut apply_level = crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED;
     loop {
         let key_end = skip_json_string(bytes, i)?;
@@ -2219,13 +2215,9 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
         if key == crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.as_bytes() {
             let raw = std::str::from_utf8(&bytes[i..value_end]).ok()?;
             apply_level = raw.parse::<u32>().ok()?;
+        }
+        if POST_1_12_0_ENVELOPE_KEYS.iter().any(|k| key == k.as_bytes()) {
             post_1_12_0_envelope = true;
-        } else if POST_1_12_0_ENVELOPE_KEYS
-            .iter()
-            .any(|k| key == k.as_bytes())
-        {
-            post_1_12_0_envelope = true;
-            has_post_1_12_0_semantics_key = true;
         }
         i = skip_json_ws(bytes, value_end);
         match bytes.get(i)? {
@@ -2234,7 +2226,6 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
                 return op.map(|op| LogCommandHead {
                     op,
                     post_1_12_0_envelope,
-                    has_post_1_12_0_semantics_key,
                     apply_level,
                 });
             }
@@ -6981,15 +6972,12 @@ impl ShardRaftGroup {
 
     /// Cap `raw_commit` for an `AppendEntries` sent on the legacy action (`append_entries`) so a
     /// peer that ran this release and was rolled back in place to 1.12.0 can never receive a
-    /// `leader_commit` that commits stored apply-level-above-1 entries, `adopt_apply_level`, or
-    /// entries stamped with post-1.12.0 apply-semantics keys (`semantics_level`,
-    /// `strict_write_values`, `resolved_owner`) in its log.
+    /// `leader_commit` that commits stored routed-only or apply-level-above-1 entries in its log.
     ///
-    /// Plain level-1 entries carrying only `apply_level: 1` (including
-    /// [`ROUTED_REPLICATION_BARRIER_OP`] and plain level-1 `apply_local_http_write`) do not
-    /// trigger this cap: a 1.12.0 replica either halts at the barrier or applies the level-1 entry
-    /// identically, while later legacy entries remain committable after a level-1 rollback. If the
-    /// leader's snapshot already covers a compacted apply-level-above-1 state (no
+    /// A committed [`ROUTED_REPLICATION_BARRIER_OP`] still passes [`log_entry_goes_on_legacy_action`]
+    /// so a 1.12.0 follower that has not applied the barrier still commits and halts on it; the
+    /// cap stops strictly before the first entry in `rt.node.log` that does not go on the legacy
+    /// action. If the leader's snapshot already covers a compacted apply-level-above-1 state (no
     /// `adopt_apply_level` entry remains in the in-memory log) or the request is a snapshot-point
     /// probe (`is_snapshot_probe`), return `0` so the probe never advances the peer's commit index.
     fn legacy_safe_commit_index_locked(
@@ -7017,15 +7005,7 @@ impl ShardRaftGroup {
             if entry.index > raw_commit {
                 break;
             }
-            let unsafe_for_legacy_commit = match log_command_head(&entry.command) {
-                None => true,
-                Some(head) => {
-                    head.apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
-                        || head.op == ADOPT_APPLY_LEVEL_OP
-                        || head.has_post_1_12_0_semantics_key
-                }
-            };
-            if unsafe_for_legacy_commit {
+            if !log_entry_goes_on_legacy_action(entry, raw_commit) {
                 return raw_commit.min(entry.index.saturating_sub(1));
             }
         }
@@ -10664,11 +10644,8 @@ impl ShardRaftGroup {
                             }
                             AlterTableAction::RenameColumn {
                                 old_name, new_name, ..
-                            } if !old_name.eq_ignore_ascii_case(new_name)
-                                && schema
-                                    .columns
-                                    .iter()
-                                    .any(|c| c.name.eq_ignore_ascii_case(old_name)) =>
+                            } if old_name != new_name
+                                && schema.columns.iter().any(|c| c.name == *old_name) =>
                             {
                                 let deps = self
                                     .db
@@ -10685,12 +10662,14 @@ impl ShardRaftGroup {
                             _ => {}
                         }
                     }
-                } else if eff_db.eq_ignore_ascii_case("default")
-                    && (crate::query::executor::normalize_builtin_extensible_table(table).is_some()
-                        || has_legacy_user_table(table)?)
+                } else if !eff_db.eq_ignore_ascii_case("default") {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if crate::query::executor::normalize_builtin_extensible_table(table)
+                    .is_some()
+                    || has_legacy_user_table(table)?
                 {
                     // Built-in extensible tables (`spans`/`scores` aliases) and legacy user tables.
-                } else if eff_db.eq_ignore_ascii_case("default") && is_known_builtin_or_mv(table)? {
+                } else if is_known_builtin_or_mv(table)? {
                     return Err(DbError::InvalidArgument(format!(
                         "ALTER TABLE is not supported on table '{table}'"
                     )));
@@ -10729,25 +10708,16 @@ impl ShardRaftGroup {
                         .is_ok()
                     && self.leader_ready_for_catalog_check()?
                     && self.db.custom_tables().describe_table(name).is_err()
+                    && !has_legacy_user_table(name)?
+                    && !is_known_builtin_or_mv(name)?
                 {
                     // Refuse before the log: apply would treat a missing table as an already
-                    // applied DROP and report success, or fail deterministically on an unsupported
-                    // built-in table/view. The check reads the catalog only once this leader has
-                    // applied every entry that may change it, including all entries of earlier
-                    // terms (`leader_ready_for_catalog_check`). A leader that has not refuses the
-                    // write with a retryable error; a node that does not lead leaves it to the
-                    // append, which answers `NotLeader`.
-                    if eff_db.eq_ignore_ascii_case("default") && has_legacy_user_table(name)? {
-                        // Legacy relational user table.
-                    } else if eff_db.eq_ignore_ascii_case("default")
-                        && is_known_builtin_or_mv(name)?
-                    {
-                        return Err(DbError::InvalidArgument(format!(
-                            "DROP TABLE is not supported on table '{name}'"
-                        )));
-                    } else {
-                        return Err(DbError::NotFound(format!("table '{name}' does not exist")));
-                    }
+                    // applied DROP and report success. The check reads the catalog only once
+                    // this leader has applied every entry that may change it, including all
+                    // entries of earlier terms (`leader_ready_for_catalog_check`). A leader that
+                    // has not refuses the write with a retryable error; a node that does not
+                    // lead leaves it to the append, which answers `NotLeader`.
+                    return Err(DbError::NotFound(format!("table '{name}' does not exist")));
                 }
             }
             Statement::DropDatabase {
@@ -10843,11 +10813,11 @@ impl ShardRaftGroup {
                         Err(e) => return Err(e),
                     }
                 } else if !*if_exists {
-                    if eff_db.eq_ignore_ascii_case("default") && has_legacy_user_table(name)? {
+                    if !eff_db.eq_ignore_ascii_case("default") {
+                        self.db.custom_tables().check_table_database(name, eff_db)?;
+                    } else if has_legacy_user_table(name)? {
                         // Legacy relational user table.
-                    } else if eff_db.eq_ignore_ascii_case("default")
-                        && is_known_builtin_or_mv(name)?
-                    {
+                    } else if is_known_builtin_or_mv(name)? {
                         return Err(DbError::InvalidArgument(format!(
                             "TRUNCATE TABLE is not supported on table '{name}'"
                         )));
@@ -10891,13 +10861,13 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if self.db.custom_tables().resolve_table_name(table).is_some() {
-                    self.db.custom_tables().check_table_database(table, eff_db)?;
-                } else if eff_db.eq_ignore_ascii_case("default")
-                    && (table.eq_ignore_ascii_case("spans") || has_legacy_user_table(table)?)
+                if self.db.custom_tables().resolve_table_name(table).is_some()
+                    || !eff_db.eq_ignore_ascii_case("default")
                 {
-                    // `DELETE FROM spans` and legacy user tables are supported.
-                } else if eff_db.eq_ignore_ascii_case("default") && is_known_builtin_or_mv(table)? {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if table.eq_ignore_ascii_case("spans") || has_legacy_user_table(table)? {
+                    // `DELETE FROM spans` and legacy user tables in `default`.
+                } else if is_known_builtin_or_mv(table)? {
                     return Err(DbError::InvalidArgument(format!(
                         "DELETE FROM is not supported on table '{table}'; use the table-specific API or /api/v1/admin/delete-by-filter"
                     )));
@@ -10914,11 +10884,13 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                if self.db.custom_tables().resolve_table_name(table).is_some()
+                    || !eff_db.eq_ignore_ascii_case("default")
+                {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
-                } else if eff_db.eq_ignore_ascii_case("default") && has_legacy_user_table(table)? {
+                } else if has_legacy_user_table(table)? {
                     // Legacy relational user table.
-                } else if eff_db.eq_ignore_ascii_case("default") && is_known_builtin_or_mv(table)? {
+                } else if is_known_builtin_or_mv(table)? {
                     return Err(DbError::InvalidArgument(format!(
                         "UPDATE is not supported on table '{table}'"
                     )));
@@ -10935,9 +10907,11 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                if self.db.custom_tables().resolve_table_name(table).is_some()
+                    || !eff_db.eq_ignore_ascii_case("default")
+                {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
-                } else if eff_db.eq_ignore_ascii_case("default") {
+                } else {
                     let is_spans_insert = table.eq_ignore_ascii_case("spans")
                         || table.eq_ignore_ascii_case("observations")
                         || table.eq_ignore_ascii_case("tracer_observation_span");
@@ -10958,10 +10932,6 @@ impl ShardRaftGroup {
                             "table '{table}' does not exist"
                         )));
                     }
-                } else {
-                    return Err(DbError::NotFound(format!(
-                        "table '{table}' does not exist"
-                    )));
                 }
             }
             _ => {}
@@ -40101,149 +40071,6 @@ mod tests {
         drop(follower);
         drop(leader);
         let _ = fs::remove_dir_all(&fdir);
-        let _ = fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[test]
-    fn level1_rollback_preserves_commit_past_plain_http_write_and_caps_semantics_keys()
-    -> Result<()> {
-        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
-        let dir = temp_dir("level1_rollback_commit_cap");
-        let _ = fs::remove_dir_all(&dir);
-        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
-        let mut peers = HashMap::new();
-        peers.insert(2u64, "127.0.0.1:19996".to_string());
-        peers.insert(3u64, "127.0.0.1:19997".to_string());
-        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:19995", peers, dir.join("raft"), db);
-        cfg.preserve_downgrade = true;
-        let leader = ShardRaftGroup::open(cfg)?;
-
-        let http_write = MultiRaftCmd::ApplyLocalHttpWrite {
-            fencing_term: 2,
-            method: "POST".into(),
-            path: "/api/v1/query".into(),
-            query: String::new(),
-            body_b64: String::new(),
-            headers: BTreeMap::new(),
-            auth_token: None,
-            principal: None,
-        };
-
-        let (term, barrier_idx, http_idx, legacy_idx) = {
-            let mut rt = leader.runtime.lock().unwrap();
-            assert_eq!(rt.active_apply_level, APPLY_LEVEL_MIN);
-            rt.node.role = RaftRole::Leader;
-            rt.node.current_term = 2;
-            let barrier_idx = rt
-                .node
-                .propose(MultiRaftCmd::RoutedReplicationBarrier.to_log_bytes(APPLY_LEVEL_MIN))?;
-            let http_idx = rt.node.propose(http_write.to_log_bytes(APPLY_LEVEL_MIN))?;
-            let legacy_idx = rt
-                .node
-                .propose(MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MIN))?;
-            rt.node.commit_index = legacy_idx;
-            (rt.node.current_term, barrier_idx, http_idx, legacy_idx)
-        };
-        assert!(barrier_idx < http_idx && http_idx < legacy_idx);
-
-        // Plain level-1 `apply_local_http_write` still stays off the legacy AppendEntries batch
-        // path (`log_entry_goes_on_legacy_action` is unchanged).
-        {
-            let rt = leader.runtime.lock().unwrap();
-            let http_entry = rt.node.log.iter().find(|e| e.index == http_idx).unwrap();
-            assert!(!log_entry_goes_on_legacy_action(http_entry, legacy_idx));
-        }
-
-        // Peer 2 was rolled back to 1.12.0 (`!peer_takes_routed_replication(2)`): an empty
-        // heartbeat on the legacy action preserves `leader_commit == legacy_idx` across
-        // `[barrier, plain level-1 apply_local_http_write, legacy entry]`.
-        leader.record_peer_ops(2, None);
-        assert!(!leader.peer_takes_routed_replication(2));
-        let hb_after_legacy = AppendEntriesReq {
-            term,
-            leader_id: 1,
-            prev_log_index: legacy_idx,
-            prev_log_term: term,
-            entries: Vec::new(),
-            leader_commit: legacy_idx,
-        };
-        let (out, routed) = prepare_append_for_peer(&leader, 2, hb_after_legacy);
-        assert!(!routed);
-        assert_eq!(out.leader_commit, legacy_idx);
-
-        // Appending an entry stamped with `strict_write_values` caps `leader_commit` strictly
-        // before it (`legacy_idx`).
-        let strict_idx = {
-            let mut rt = leader.runtime.lock().unwrap();
-            let idx = rt
-                .node
-                .propose(http_write.to_log_bytes_marking_owner(true, false))?;
-            rt.node.commit_index = idx;
-            idx
-        };
-        let (strict_out, strict_routed) = prepare_append_for_peer(
-            &leader,
-            2,
-            AppendEntriesReq {
-                term,
-                leader_id: 1,
-                prev_log_index: strict_idx,
-                prev_log_term: term,
-                entries: Vec::new(),
-                leader_commit: strict_idx,
-            },
-        );
-        assert!(!strict_routed);
-        assert_eq!(strict_out.leader_commit, legacy_idx);
-        assert!(strict_out.leader_commit < strict_idx);
-
-        // Replace that tail entry with one carrying `resolved_owner`: still capped at `legacy_idx`.
-        {
-            let mut rt = leader.runtime.lock().unwrap();
-            rt.node.log.last_mut().unwrap().command =
-                http_write.to_log_bytes_marking_owner(false, true);
-        }
-        let (owner_out, owner_routed) = prepare_append_for_peer(
-            &leader,
-            2,
-            AppendEntriesReq {
-                term,
-                leader_id: 1,
-                prev_log_index: strict_idx,
-                prev_log_term: term,
-                entries: Vec::new(),
-                leader_commit: strict_idx,
-            },
-        );
-        assert!(!owner_routed);
-        assert_eq!(owner_out.leader_commit, legacy_idx);
-        assert!(owner_out.leader_commit < strict_idx);
-
-        // Replace that tail entry with one stamped at `apply_level = 2`: still capped at
-        // `legacy_idx`.
-        {
-            let mut rt = leader.runtime.lock().unwrap();
-            rt.node.log.last_mut().unwrap().command =
-                MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MAX);
-        }
-        let (l2_out, l2_routed) = prepare_append_for_peer(
-            &leader,
-            2,
-            AppendEntriesReq {
-                term,
-                leader_id: 1,
-                prev_log_index: strict_idx,
-                prev_log_term: term,
-                entries: Vec::new(),
-                leader_commit: strict_idx,
-            },
-        );
-        assert!(!l2_routed);
-        assert_eq!(l2_out.leader_commit, legacy_idx);
-        assert!(l2_out.leader_commit < strict_idx);
-
-        drop(leader);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

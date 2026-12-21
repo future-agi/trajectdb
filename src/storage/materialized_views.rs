@@ -761,7 +761,8 @@ pub struct MaterializedViewDef {
 
 impl MaterializedViewDef {
     /// Return `true` if any group key, `WHERE` filter, aggregate expression/condition, or
-    /// RLS filter of this view reads source column `col_name` (case-insensitive).
+    /// RLS filter of this view reads source column `col_name` (exact case, matching custom-table
+    /// column lookup and `ALTER TABLE ... RENAME COLUMN`).
     pub fn references_column(&self, col_name: &str) -> bool {
         let target = col_name.trim().trim_matches('`');
         if target.is_empty() {
@@ -775,17 +776,23 @@ impl MaterializedViewDef {
         for gk in &self.group_by_keys {
             match gk {
                 MvGroupKey::Column(c) => {
-                    if mv_expr_references_column(c, target, &ignored) {
+                    let clean = c.trim().trim_matches('`');
+                    let col = clean.rsplit('.').next().unwrap_or(clean).trim_matches('`');
+                    if !ignored.contains(&col) && col == target {
                         return true;
                     }
                 }
                 MvGroupKey::TimeBucket { column, .. } => {
-                    if mv_expr_references_column(column, target, &ignored) {
+                    let clean = column.trim().trim_matches('`');
+                    let col = clean.rsplit('.').next().unwrap_or(clean).trim_matches('`');
+                    if (!ignored.contains(&col) && col == target)
+                        || mv_expr_references_column(column, target, &ignored)
+                    {
                         return true;
                     }
                 }
                 MvGroupKey::Attribute { key, .. } => {
-                    if key.eq_ignore_ascii_case(target) {
+                    if key == target {
                         return true;
                     }
                 }
@@ -819,9 +826,7 @@ impl MaterializedViewDef {
                 _ => {}
             }
         }
-        self.rls_filters
-            .iter()
-            .any(|(col, _)| col.eq_ignore_ascii_case(target))
+        self.rls_filters.iter().any(|(col, _)| col == target)
     }
 
     pub fn new(
@@ -5483,7 +5488,7 @@ impl MaterializedViewCatalog {
             .views
             .values()
             .filter(|m| {
-                matches!(&m.def.source_table, MvSourceTable::Custom(src) if src.eq_ignore_ascii_case(table_name))
+                matches!(&m.def.source_table, MvSourceTable::Custom(src) if src == table_name)
                     && m.def.references_column(col_name)
             })
             .map(|m| m.def.name.clone())
@@ -7287,10 +7292,20 @@ fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool
     let bytes = expr.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    // Track `INTERVAL <number>` so only the immediately following interval unit keyword is
+    // skipped, while real columns named `day`, `hour`, `month`, `year`, etc. are still detected.
+    let mut saw_interval = false;
+    let mut after_interval_num = false;
     while i < len {
         let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
         // Skip single- and double-quoted string literals.
         if b == b'\'' || b == b'"' {
+            saw_interval = false;
+            after_interval_num = false;
             let q = b;
             i += 1;
             while i < len {
@@ -7310,8 +7325,19 @@ fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool
             }
             continue;
         }
+        // Numeric literal (for `INTERVAL <n> <unit>`).
+        if b.is_ascii_digit() {
+            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            after_interval_num = saw_interval;
+            saw_interval = false;
+            continue;
+        }
         // Backtick-quoted identifier (possibly qualified: `tbl`.`col` or tbl.`col`).
         if b == b'`' {
+            saw_interval = false;
+            after_interval_num = false;
             let start = i + 1;
             i += 1;
             while i < len && bytes[i] != b'`' {
@@ -7330,9 +7356,7 @@ fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool
                 continue;
             }
             let col = ident.rsplit('.').next().unwrap_or(ident);
-            if !ignored.iter().any(|a| a.eq_ignore_ascii_case(col))
-                && col.eq_ignore_ascii_case(target)
-            {
+            if !ignored.contains(&col) && col == target {
                 return true;
             }
             continue;
@@ -7352,35 +7376,49 @@ fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool
             while look < len && bytes[look].is_ascii_whitespace() {
                 look += 1;
             }
-            if look < len && (bytes[look] == b'(' || (raw_ident.ends_with('.') && bytes[look] == b'`')) {
+            if look < len
+                && (bytes[look] == b'(' || (raw_ident.ends_with('.') && bytes[look] == b'`'))
+            {
+                saw_interval = false;
+                after_interval_num = false;
                 continue;
             }
+            let upper = raw_ident.to_ascii_uppercase();
+            if upper == "INTERVAL" {
+                saw_interval = true;
+                after_interval_num = false;
+                continue;
+            }
+            if after_interval_num
+                && matches!(
+                    upper.as_str(),
+                    "SECOND"
+                        | "SECONDS"
+                        | "MINUTE"
+                        | "MINUTES"
+                        | "HOUR"
+                        | "HOURS"
+                        | "DAY"
+                        | "DAYS"
+                        | "WEEK"
+                        | "WEEKS"
+                        | "MONTH"
+                        | "MONTHS"
+                        | "QUARTER"
+                        | "QUARTERS"
+                        | "YEAR"
+                        | "YEARS"
+                )
+            {
+                saw_interval = false;
+                after_interval_num = false;
+                continue;
+            }
+            saw_interval = false;
+            after_interval_num = false;
             if matches!(
-                raw_ident.to_ascii_uppercase().as_str(),
-                "AND"
-                    | "OR"
-                    | "NOT"
-                    | "IS"
-                    | "NULL"
-                    | "TRUE"
-                    | "FALSE"
-                    | "INTERVAL"
-                    | "SECOND"
-                    | "SECONDS"
-                    | "MINUTE"
-                    | "MINUTES"
-                    | "HOUR"
-                    | "HOURS"
-                    | "DAY"
-                    | "DAYS"
-                    | "WEEK"
-                    | "WEEKS"
-                    | "MONTH"
-                    | "MONTHS"
-                    | "QUARTER"
-                    | "QUARTERS"
-                    | "YEAR"
-                    | "YEARS"
+                upper.as_str(),
+                "AND" | "OR" | "NOT" | "IS" | "NULL" | "TRUE" | "FALSE"
             ) {
                 continue;
             }
@@ -7389,14 +7427,13 @@ fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool
                 .rsplit('.')
                 .next()
                 .unwrap_or(raw_ident);
-            if !col.is_empty()
-                && !ignored.iter().any(|a| a.eq_ignore_ascii_case(col))
-                && col.eq_ignore_ascii_case(target)
-            {
+            if !col.is_empty() && !ignored.contains(&col) && col == target {
                 return true;
             }
             continue;
         }
+        saw_interval = false;
+        after_interval_num = false;
         i += 1;
     }
     false

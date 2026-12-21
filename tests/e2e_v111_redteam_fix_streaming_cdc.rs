@@ -1215,9 +1215,9 @@ fn test_rt3_p0_7_kafka_atomic_ingest_and_staged_checkpoint_rollback() {
         .expect_err("failed broker OffsetCommit must return Err");
     assert!(matches!(err, DbError::Http(_)));
     let failed_commit_calls = commit_calls.load(Ordering::SeqCst);
-    assert!(
-        failed_commit_calls >= 1,
-        "expected broker OffsetCommit to be attempted"
+    assert_eq!(
+        failed_commit_calls, 5,
+        "expected broker OffsetCommit to be attempted exactly KAFKA_COORDINATOR_MAX_ATTEMPTS (5) times on retryable error 15"
     );
     assert_eq!(
         cat.checkpoints().next_offset("k1", 0),

@@ -16,13 +16,13 @@
 //!   deduplication savings with strict fail-closed cross-tenant isolation.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hkdf::Hkdf;
@@ -9929,192 +9929,10 @@ fn lock_audit_writer(path: &Path, anchor_path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Maximum number of concurrent audit records coalesced into one ledger write and checkpoint.
-const MAX_AUDIT_GROUP_COMMIT_BATCH: usize = 512;
-
-#[allow(clippy::large_enum_variant)]
-enum AuditWaiterState {
-    Pending,
-    PromoteToLeader,
-    Done(Result<AuditEvent>),
-}
-
-#[allow(clippy::large_enum_variant)]
-enum AuditWaitOutcome {
-    BecameLeader,
-    Done(Result<AuditEvent>),
-}
-
-struct AuditWriteWaiter {
-    state: Mutex<AuditWaiterState>,
-    ready: Condvar,
-}
-
-impl AuditWriteWaiter {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(AuditWaiterState::Pending),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn complete(&self, res: Result<AuditEvent>) {
-        let mut slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = AuditWaiterState::Done(res);
-        drop(slot);
-        self.ready.notify_one();
-    }
-
-    fn promote(&self) {
-        let mut slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*slot, AuditWaiterState::Pending) {
-            *slot = AuditWaiterState::PromoteToLeader;
-            drop(slot);
-            self.ready.notify_one();
-        }
-    }
-
-    fn wait_for_turn_or_result(&self) -> AuditWaitOutcome {
-        let mut slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match std::mem::replace(&mut *slot, AuditWaiterState::Pending) {
-                AuditWaiterState::Pending => {
-                    slot = self.ready.wait(slot).unwrap_or_else(|e| e.into_inner());
-                }
-                AuditWaiterState::PromoteToLeader => {
-                    return AuditWaitOutcome::BecameLeader;
-                }
-                AuditWaiterState::Done(res) => {
-                    return AuditWaitOutcome::Done(res);
-                }
-            }
-        }
-    }
-
-    fn take_result(&self) -> Result<AuditEvent> {
-        let mut slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match std::mem::replace(&mut *slot, AuditWaiterState::Pending) {
-                AuditWaiterState::Done(res) => return res,
-                other => {
-                    *slot = other;
-                    slot = self.ready.wait(slot).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-        }
-    }
-}
-
-struct PendingAuditWrite {
-    actor: String,
-    role: String,
-    tenant: String,
-    action: String,
-    resource: String,
-    outcome: String,
-    allow_fsync: bool,
-    migration: bool,
-    waiter: Arc<AuditWriteWaiter>,
-}
-
-struct StagedAuditWrite {
-    waiter: Arc<AuditWriteWaiter>,
-    event: AuditEvent,
-    migration: bool,
-}
-
-struct CompletedAuditWrite {
-    waiter: Arc<AuditWriteWaiter>,
-    result: Result<AuditEvent>,
-}
-
-struct PendingBatch(Vec<PendingAuditWrite>);
-
-impl Drop for PendingBatch {
-    fn drop(&mut self) {
-        for entry in self.0.drain(..) {
-            entry.waiter.complete(Err(DbError::LockPoisoned(
-                "audit group commit leader exited unexpectedly".into(),
-            )));
-        }
-    }
-}
-
-struct StagedBatch(Vec<StagedAuditWrite>);
-
-impl Drop for StagedBatch {
-    fn drop(&mut self) {
-        for staged in self.0.drain(..) {
-            staged.waiter.complete(Err(DbError::LockPoisoned(
-                "audit group commit leader exited unexpectedly".into(),
-            )));
-        }
-    }
-}
-
-struct CompletionBatch(Vec<CompletedAuditWrite>);
-
-impl CompletionBatch {
-    fn push(&mut self, waiter: Arc<AuditWriteWaiter>, result: Result<AuditEvent>) {
-        self.0.push(CompletedAuditWrite { waiter, result });
-    }
-
-    fn complete_all(mut self) {
-        for item in self.0.drain(..) {
-            item.waiter.complete(item.result);
-        }
-    }
-}
-
-impl Drop for CompletionBatch {
-    fn drop(&mut self) {
-        for item in self.0.drain(..) {
-            item.waiter.complete(item.result);
-        }
-    }
-}
-
-#[derive(Default)]
-struct AuditGroupCommitQueue {
-    leader_active: bool,
-    pending: VecDeque<PendingAuditWrite>,
-}
-
-/// Process-wide shared ledger state plus its lightweight group-commit queue.
-/// Lock hierarchy: `inner` never acquires `queue`; `queue` is held only to enqueue,
-/// drain a batch, or hand off leadership, and never while performing disk I/O.
-struct SharedAuditLedger {
-    inner: Mutex<AuditLoggerInner>,
-    queue: Mutex<AuditGroupCommitQueue>,
-}
-
-struct LeaderGuard<'a> {
-    ledger: &'a SharedAuditLedger,
-}
-
-impl Drop for LeaderGuard<'_> {
-    fn drop(&mut self) {
-        let next_waiter = {
-            let mut q = self.ledger.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(front) = q.pending.front() {
-                // Keep `leader_active = true` and promote the oldest queued writer.
-                Some(Arc::clone(&front.waiter))
-            } else {
-                q.leader_active = false;
-                None
-            }
-        };
-        if let Some(waiter) = next_waiter {
-            waiter.promote();
-        }
-    }
-}
-
 struct AuditLoggerInner {
     /// Keep the OS lock through the last handle, including during checkpoints.
     _writer_lock: File,
     append_failures: u64,
-    checkpoints_written: u64,
     path: PathBuf,
     anchor_path: PathBuf,
     mac_key: [u8; 32],
@@ -10126,32 +9944,6 @@ struct AuditLoggerInner {
     anchored_head: String,
     checkpoint_problem: Option<String>,
     transient_problem: bool,
-}
-
-impl AuditLoggerInner {
-    fn record_append_failure(&mut self, err: &DbError) {
-        self.append_failures = self.append_failures.saturating_add(1);
-        if self.append_failures.is_power_of_two() {
-            eprintln!(
-                "[trajectdb] audit append failures so far: {} ({err})",
-                self.append_failures
-            );
-        }
-    }
-}
-
-fn fail_pending_batch(
-    g: &mut AuditLoggerInner,
-    batch: &mut PendingBatch,
-    completions: &mut CompletionBatch,
-    err: &DbError,
-) {
-    for entry in batch.0.drain(..) {
-        if !entry.migration {
-            g.record_append_failure(err);
-        }
-        completions.push(entry.waiter, Err(err.clone_class()));
-    }
 }
 
 /// What an authenticated HTTP request does when its `auth.success` record cannot be appended to
@@ -10206,17 +9998,17 @@ impl AuditFailurePolicy {
     }
 }
 
-/// SIEM audit logger with a local authenticated checkpoint and leader-follower group commit.
+/// SIEM audit logger with a local authenticated checkpoint.
 pub struct AuditLogger {
-    ledger: Arc<SharedAuditLedger>,
+    inner: Arc<Mutex<AuditLoggerInner>>,
     /// [`AuditFailurePolicy`] of this handle, stored as its `to_u8` code.
     failure_policy: std::sync::atomic::AtomicU8,
 }
 
 impl AuditLogger {
-    fn from_ledger(ledger: Arc<SharedAuditLedger>) -> Self {
+    fn from_ledger(inner: Arc<Mutex<AuditLoggerInner>>) -> Self {
         Self {
-            ledger,
+            inner,
             failure_policy: std::sync::atomic::AtomicU8::new(
                 AuditFailurePolicy::FailOperation.to_u8(),
             ),
@@ -10282,8 +10074,8 @@ impl AuditLogger {
         database: bool,
     ) -> Result<Self> {
         use std::sync::{OnceLock, Weak};
-        static LEDGERS: OnceLock<Mutex<HashMap<PathBuf, Weak<SharedAuditLedger>>>> =
-            OnceLock::new();
+        type Ledger = Mutex<AuditLoggerInner>;
+        static LEDGERS: OnceLock<Mutex<HashMap<PathBuf, Weak<Ledger>>>> = OnceLock::new();
 
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -10334,9 +10126,8 @@ impl AuditLogger {
             load_or_create_audit_mac_key(&key_path, anchored)?
         };
 
-        if let Some(ledger) = existing {
-            let mut state = ledger
-                .inner
+        if let Some(inner) = existing {
+            let mut state = inner
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if !ct_bytes_eq(&state.mac_key, &mac_key) {
@@ -10346,7 +10137,7 @@ impl AuditLogger {
             }
             state.fsync |= fsync;
             drop(state);
-            return Ok(Self::from_ledger(ledger));
+            return Ok(Self::from_ledger(inner));
         }
 
         let recovered = if anchored {
@@ -10389,32 +10180,27 @@ impl AuditLogger {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => return Err(e.into()),
         };
-        let ledger = Arc::new(SharedAuditLedger {
-            inner: Mutex::new(AuditLoggerInner {
-                committed_bytes,
-                _writer_lock: writer_lock.expect("new audit ledger owns a writer lock"),
-                path: path.clone(),
-                append_failures: 0,
-                checkpoints_written: 0,
-                anchor_path,
-                mac_key,
-                fsync,
-                next_seq: anchored_count + 1,
-                anchored_count,
-                anchored_head: head_hash.clone(),
-                head_hash,
-                checkpoint_problem,
-                transient_problem: false,
-            }),
-            queue: Mutex::new(AuditGroupCommitQueue::default()),
-        });
-        registry.insert(path, Arc::downgrade(&ledger));
-        Ok(Self::from_ledger(ledger))
+        let inner = Arc::new(Mutex::new(AuditLoggerInner {
+            committed_bytes,
+            _writer_lock: writer_lock.expect("new audit ledger owns a writer lock"),
+            path: path.clone(),
+            append_failures: 0,
+            anchor_path,
+            mac_key,
+            fsync,
+            next_seq: anchored_count + 1,
+            anchored_count,
+            anchored_head: head_hash.clone(),
+            head_hash,
+            checkpoint_problem,
+            transient_problem: false,
+        }));
+        registry.insert(path, Arc::downgrade(&inner));
+        Ok(Self::from_ledger(inner))
     }
 
     pub fn path(&self) -> PathBuf {
-        self.ledger
-            .inner
+        self.inner
             .lock()
             .map(|g| g.path.clone())
             .unwrap_or_default()
@@ -10423,8 +10209,7 @@ impl AuditLogger {
     /// Sanitized startup or interrupted-write diagnostic. Excludes key
     /// bytes, event payloads and checkpoint contents.
     pub fn checkpoint_problem(&self) -> Option<String> {
-        self.ledger
-            .inner
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .checkpoint_problem
@@ -10434,7 +10219,7 @@ impl AuditLogger {
     /// Returns `true` if the audit ledger is currently degraded due to a transient I/O
     /// error that can be recovered automatically once the underlying storage fault clears.
     pub fn is_transient_degraded(&self) -> bool {
-        let g = self.ledger.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.checkpoint_problem.is_some() && g.transient_problem
     }
 
@@ -10445,7 +10230,6 @@ impl AuditLogger {
     /// Permanent corruption/tampering remains latched and is never cleared.
     pub fn try_recover_transient(&self) -> Result<bool> {
         let mut g = self
-            .ledger
             .inner
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -10502,7 +10286,6 @@ impl AuditLogger {
     /// Intended for clean server shutdown so no trailing buffered suffix remains unanchored.
     pub fn flush_checkpoint(&self) -> Result<()> {
         let mut g = self
-            .ledger
             .inner
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -10518,20 +10301,21 @@ impl AuditLogger {
 
     /// Count append errors observed since the current ledger handle was opened.
     pub fn append_failures(&self) -> u64 {
-        self.ledger
-            .inner
+        self.inner
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .append_failures
     }
 
-    /// Count authenticated checkpoint writes completed since the current ledger handle was opened.
-    pub fn checkpoints_written(&self) -> u64 {
-        self.ledger
-            .inner
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .checkpoints_written
+    fn report_append_failure(&self, err: &DbError) {
+        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        state.append_failures = state.append_failures.saturating_add(1);
+        if state.append_failures.is_power_of_two() {
+            eprintln!(
+                "[trajectdb] audit append failures so far: {} ({err})",
+                state.append_failures
+            );
+        }
     }
 
     /// Write an event with configured synchronization. An intent always
@@ -10555,6 +10339,7 @@ impl AuditLogger {
             true,
             false,
         )
+        .inspect_err(|err| self.report_append_failure(err))
     }
 
     /// Buffer successful read-only outcomes. A durable empty checkpoint
@@ -10578,6 +10363,7 @@ impl AuditLogger {
             false,
             false,
         )
+        .inspect_err(|err| self.report_append_failure(err))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10592,257 +10378,97 @@ impl AuditLogger {
         allow_fsync: bool,
         migration: bool,
     ) -> Result<AuditEvent> {
-        let waiter = Arc::new(AuditWriteWaiter::new());
-        let mut is_leader = {
-            let mut q = self
-                .ledger
-                .queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            q.pending.push_back(PendingAuditWrite {
-                actor,
-                role,
-                tenant,
-                action,
-                resource,
-                outcome,
-                allow_fsync,
-                migration,
-                waiter: Arc::clone(&waiter),
-            });
-            if !q.leader_active {
-                q.leader_active = true;
-                true
-            } else {
-                false
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let recovering_transient = if let Some(reason) = &g.checkpoint_problem {
+            if !g.transient_problem {
+                return Err(DbError::Storage(format!(
+                    "audit checkpoint unavailable: {reason}"
+                )));
+            }
+            if let Err(reconcile_err) = audit_recovery::verify_committed_prefix(
+                &g.path,
+                &g.anchor_path,
+                &g.mac_key,
+                g.committed_bytes,
+                g.next_seq.saturating_sub(1),
+                &g.head_hash,
+                g.anchored_count,
+                &g.anchored_head,
+            ) {
+                if matches!(reconcile_err, DbError::Corruption(_)) {
+                    g.checkpoint_problem = Some(reconcile_err.to_string());
+                    g.transient_problem = false;
+                }
+                return Err(reconcile_err);
+            }
+            true
+        } else {
+            false
+        };
+        if action == audit_upgrade::MARKER && (!migration || g.next_seq != 1) {
+            return Err(DbError::InvalidArgument(
+                "audit migration requires a fresh ledger".into(),
+            ));
+        }
+        let seq = g.next_seq;
+        let ts_ns = now_unix_nanos();
+        let prev_hash = g.head_hash.clone();
+        let entry_hash = compute_audit_entry_hash_keyed(
+            &g.mac_key, seq, ts_ns, &prev_hash, &actor, &role, &tenant, &action, &resource, &outcome,
+        );
+        let ev = AuditEvent {
+            seq,
+            ts_ns,
+            actor,
+            role,
+            tenant,
+            action,
+            resource,
+            outcome,
+            prev_hash,
+            entry_hash: entry_hash.clone(),
+        };
+        let mut line = ev.to_json().to_canonical_string();
+        line.push('\n');
+        let mut file = match OpenOptions::new()
+            .create(seq == 1)
+            .append(true)
+            .open(&g.path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                g.checkpoint_problem = Some(format!("transient audit I/O failure: {e}"));
+                g.transient_problem = true;
+                return Err(DbError::Io(e));
             }
         };
-
-        loop {
-            if is_leader {
-                self.run_leader_batch();
-                return waiter.take_result();
+        let file_len = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                g.checkpoint_problem = Some(format!("transient audit I/O failure: {e}"));
+                g.transient_problem = true;
+                return Err(DbError::Io(e));
             }
-            match waiter.wait_for_turn_or_result() {
-                AuditWaitOutcome::Done(res) => return res,
-                AuditWaitOutcome::BecameLeader => {
-                    is_leader = true;
-                }
-            }
-        }
-    }
-
-    fn run_leader_batch(&self) {
-        let leader_guard = LeaderGuard {
-            ledger: &self.ledger,
         };
-        let mut completions = CompletionBatch(Vec::new());
-        let mut batch = PendingBatch({
-            let mut q = self
-                .ledger
-                .queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let count = q.pending.len().min(MAX_AUDIT_GROUP_COMMIT_BATCH);
-            q.pending.drain(..count).collect::<Vec<_>>()
-        });
-        if batch.0.is_empty() {
-            return;
+        if file_len != g.committed_bytes {
+            g.checkpoint_problem = Some("audit ledger length changed".into());
+            g.transient_problem = false;
+            return Err(DbError::Corruption("audit ledger length changed".into()));
         }
-        let mut valid_entries = PendingBatch(Vec::with_capacity(batch.0.len()));
-        let mut staged = StagedBatch(Vec::with_capacity(batch.0.len()));
-
-        'commit: {
-            let mut g = match self.ledger.inner.lock() {
-                Ok(g) => g,
-                Err(poison) => {
-                    let err = DbError::LockPoisoned(poison.to_string());
-                    let mut guard = poison.into_inner();
-                    fail_pending_batch(&mut guard, &mut batch, &mut completions, &err);
-                    break 'commit;
-                }
-            };
-
-            let recovering_transient = if let Some(reason) = g.checkpoint_problem.clone() {
-                if !g.transient_problem {
-                    let err = DbError::Storage(format!("audit checkpoint unavailable: {reason}"));
-                    fail_pending_batch(&mut g, &mut batch, &mut completions, &err);
-                    break 'commit;
-                }
-                if let Err(reconcile_err) = audit_recovery::verify_committed_prefix(
-                    &g.path,
-                    &g.anchor_path,
-                    &g.mac_key,
-                    g.committed_bytes,
-                    g.next_seq.saturating_sub(1),
-                    &g.head_hash,
-                    g.anchored_count,
-                    &g.anchored_head,
-                ) {
-                    if matches!(reconcile_err, DbError::Corruption(_)) {
-                        g.checkpoint_problem = Some(reconcile_err.to_string());
-                        g.transient_problem = false;
-                    }
-                    fail_pending_batch(&mut g, &mut batch, &mut completions, &reconcile_err);
-                    break 'commit;
-                }
-                true
-            } else {
-                false
-            };
-
-            // Validate each queued entry individually before assigning sequence numbers or
-            // chaining HMACs so an invalid request never taints valid peers in the same batch.
-            let mut prospective_seq = g.next_seq;
-            for entry in batch.0.drain(..) {
-                if entry.action == audit_upgrade::MARKER
-                    && (!entry.migration || prospective_seq != 1)
-                {
-                    let err = DbError::InvalidArgument(
-                        "audit migration requires a fresh ledger".into(),
-                    );
-                    if !entry.migration {
-                        g.record_append_failure(&err);
-                    }
-                    completions.push(entry.waiter, Err(err));
-                    continue;
-                }
-                prospective_seq += 1;
-                valid_entries.0.push(entry);
-            }
-            if valid_entries.0.is_empty() {
-                break 'commit;
-            }
-
-            let mut file = match OpenOptions::new()
-                .create(g.next_seq == 1)
-                .append(true)
-                .open(&g.path)
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    g.checkpoint_problem = Some(format!("transient audit I/O failure: {e}"));
-                    g.transient_problem = true;
-                    let err = DbError::Io(e);
-                    fail_pending_batch(&mut g, &mut valid_entries, &mut completions, &err);
-                    break 'commit;
-                }
-            };
-            let file_len = match file.metadata() {
-                Ok(m) => m.len(),
-                Err(e) => {
-                    g.checkpoint_problem = Some(format!("transient audit I/O failure: {e}"));
-                    g.transient_problem = true;
-                    let err = DbError::Io(e);
-                    fail_pending_batch(&mut g, &mut valid_entries, &mut completions, &err);
-                    break 'commit;
-                }
-            };
-            if file_len != g.committed_bytes {
-                g.checkpoint_problem = Some("audit ledger length changed".into());
-                g.transient_problem = false;
-                let err = DbError::Corruption("audit ledger length changed".into());
-                fail_pending_batch(&mut g, &mut valid_entries, &mut completions, &err);
-                break 'commit;
-            }
-            if g.next_seq == 1 {
-                // Establish a durable empty prefix before even a buffered first
-                // record. Reopening a nonempty, unanchored ledger remains unsafe.
-                let init_res = (|| -> Result<()> {
-                    file.sync_all()?;
-                    audit_recovery::sync_parent(&g.path)?;
-                    g.checkpoint(&file)?;
-                    Ok(())
-                })();
-                if let Err(err) = init_res {
-                    if matches!(err, DbError::Io(_)) {
-                        g.checkpoint_problem = Some(format!("transient audit I/O failure: {err}"));
-                        g.transient_problem = true;
-                    } else {
-                        g.checkpoint_problem =
-                            Some("interrupted audit write; reopen for reconciliation".into());
-                        g.transient_problem = false;
-                    }
-                    fail_pending_batch(&mut g, &mut valid_entries, &mut completions, &err);
-                    break 'commit;
-                }
-            }
-
-            let prev_committed_bytes = g.committed_bytes;
-            let prev_next_seq = g.next_seq;
-            let prev_head_hash = g.head_hash.clone();
-
-            let mut seq = prev_next_seq;
-            let mut prev_hash = prev_head_hash.clone();
-            let mut batch_buf = Vec::with_capacity(valid_entries.0.len() * 256);
-            let mut batch_needs_sync = recovering_transient;
-            let fsync_enabled = g.fsync;
-
-            for entry in valid_entries.0.drain(..) {
-                let ts_ns = now_unix_nanos();
-                let entry_hash = compute_audit_entry_hash_keyed(
-                    &g.mac_key,
-                    seq,
-                    ts_ns,
-                    &prev_hash,
-                    &entry.actor,
-                    &entry.role,
-                    &entry.tenant,
-                    &entry.action,
-                    &entry.resource,
-                    &entry.outcome,
-                );
-                if entry.allow_fsync && (fsync_enabled || entry.action == "mutation.intent") {
-                    batch_needs_sync = true;
-                }
-                let ev = AuditEvent {
-                    seq,
-                    ts_ns,
-                    actor: entry.actor,
-                    role: entry.role,
-                    tenant: entry.tenant,
-                    action: entry.action,
-                    resource: entry.resource,
-                    outcome: entry.outcome,
-                    prev_hash,
-                    entry_hash: entry_hash.clone(),
-                };
-                let line = ev.to_json().to_canonical_string();
-                batch_buf.extend_from_slice(line.as_bytes());
-                batch_buf.push(b'\n');
-                prev_hash = entry_hash;
-                seq += 1;
-                staged.0.push(StagedAuditWrite {
-                    waiter: entry.waiter,
-                    event: ev,
-                    migration: entry.migration,
-                });
-            }
-
-            let last_seq = seq - 1;
-            let final_head_hash = prev_hash;
-
-            let append = (|| -> Result<()> {
-                file.write_all(&batch_buf)?;
-                file.flush()?;
-                g.committed_bytes = file.stream_position()?;
-                g.next_seq = seq;
-                g.head_hash = final_head_hash;
-                // Never publish a checkpoint ahead of its synchronized data.
-                // Bound the unsynced suffix for buffered read outcomes.
-                if batch_needs_sync || last_seq.saturating_sub(g.anchored_count) >= 256 {
-                    g.checkpoint(&file)?;
-                }
+        if seq == 1 {
+            // Establish a durable empty prefix before even a buffered first
+            // record. Reopening a nonempty, unanchored ledger remains unsafe.
+            let init_res = (|| -> Result<()> {
+                file.sync_all()?;
+                audit_recovery::sync_parent(&g.path)?;
+                g.checkpoint(&file)?;
                 Ok(())
             })();
-
-            if let Err(err) = append {
+            if let Err(err) = init_res {
                 if matches!(err, DbError::Io(_)) {
-                    g.committed_bytes = prev_committed_bytes;
-                    g.next_seq = prev_next_seq;
-                    g.head_hash = prev_head_hash;
-                    let _ = file.set_len(prev_committed_bytes);
-                    let _ = file.sync_data();
                     g.checkpoint_problem = Some(format!("transient audit I/O failure: {err}"));
                     g.transient_problem = true;
                 } else {
@@ -10850,34 +10476,55 @@ impl AuditLogger {
                         Some("interrupted audit write; reopen for reconciliation".into());
                     g.transient_problem = false;
                 }
-                for item in staged.0.drain(..) {
-                    if !item.migration {
-                        g.record_append_failure(&err);
-                    }
-                    completions.push(item.waiter, Err(err.clone_class()));
-                }
-                break 'commit;
-            }
-
-            if recovering_transient {
-                g.checkpoint_problem = None;
-                g.transient_problem = false;
-            }
-            for item in staged.0.drain(..) {
-                completions.push(item.waiter, Ok(item.event));
+                return Err(err);
             }
         }
-
-        // Release leadership before waking followers so the next queued batch starts promptly.
-        drop(leader_guard);
-        completions.complete_all();
+        let prev_committed_bytes = g.committed_bytes;
+        let prev_next_seq = g.next_seq;
+        let prev_head_hash = g.head_hash.clone();
+        let append = (|| -> Result<()> {
+            file.write_all(line.as_bytes())?;
+            file.flush()?;
+            g.committed_bytes = file.stream_position()?;
+            g.next_seq = seq + 1;
+            g.head_hash = entry_hash;
+            // Never publish a checkpoint ahead of its synchronized data.
+            // Bound the unsynced suffix for buffered read outcomes.
+            if recovering_transient
+                || (allow_fsync && (g.fsync || ev.action == "mutation.intent"))
+                || seq - g.anchored_count >= 256
+            {
+                g.checkpoint(&file)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = append {
+            if matches!(err, DbError::Io(_)) {
+                g.committed_bytes = prev_committed_bytes;
+                g.next_seq = prev_next_seq;
+                g.head_hash = prev_head_hash;
+                let _ = file.set_len(prev_committed_bytes);
+                let _ = file.sync_data();
+                g.checkpoint_problem = Some(format!("transient audit I/O failure: {err}"));
+                g.transient_problem = true;
+            } else {
+                g.checkpoint_problem =
+                    Some("interrupted audit write; reopen for reconciliation".into());
+                g.transient_problem = false;
+            }
+            return Err(err);
+        }
+        if recovering_transient {
+            g.checkpoint_problem = None;
+            g.transient_problem = false;
+        }
+        Ok(ev)
     }
 
     /// Serialize online backup pinning with audit appends so `siem_audit.jsonl` and its
     /// authenticated checkpoint always represent the exact same consistent prefix.
     pub(crate) fn with_snapshot_lock<R>(&self, f: impl FnOnce() -> Result<R>) -> Result<R> {
         let mut g = self
-            .ledger
             .inner
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -10907,7 +10554,6 @@ impl AuditLogger {
         found: &mut bool,
     ) -> Result<AuditVerifyReport> {
         let g = self
-            .ledger
             .inner
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -11070,7 +10716,6 @@ impl AuditLogger {
     ) -> Result<Vec<AuditEvent>> {
         let (path, mut end, next_seq) = {
             let g = self
-                .ledger
                 .inner
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -12072,231 +11717,6 @@ mod tests {
         assert!(al.checkpoint_problem().is_none());
         assert!(al.verify_chain().unwrap().valid);
 
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_audit_group_commit_batches_shared_handles_and_isolates_invalid_peer() {
-        let dir = std::env::temp_dir().join(format!(
-            "trajectdb_audit_gc_batch_{}",
-            SpanId::new_random().to_hex()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let audit_path = dir.join("siem_audit.jsonl");
-
-        let al_primary = Arc::new(AuditLogger::open(&audit_path, true).unwrap());
-        let al_secondary = Arc::new(AuditLogger::open(&audit_path, true).unwrap());
-
-        let first = al_primary
-            .log_event("admin", "admin", "*", "setup", "ledger", "allow")
-            .unwrap();
-        assert_eq!(first.seq, 1);
-        let ckpt_before = al_primary.checkpoints_written();
-
-        // Hold the inner ledger lock so the first writer claims leadership and blocks on `inner`,
-        // while the remaining writers queue deterministically into the next group-commit batch.
-        let hold = al_primary.ledger.inner.lock().unwrap();
-        let mut handles = Vec::new();
-        {
-            let logger = Arc::clone(&al_primary);
-            handles.push(std::thread::spawn(move || {
-                logger.log_event("w0", "admin", "*", "mutation.intent", "INSERT t0", "requested")
-            }));
-        }
-        // Wait until the first writer has claimed leadership and drained itself out of `queue`
-        // (so it is now blocked on `inner` while subsequent writers collect in the next batch).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let q = al_primary.ledger.queue.lock().unwrap();
-            if q.leader_active && q.pending.is_empty() {
-                break;
-            }
-            drop(q);
-            assert!(Instant::now() < deadline, "leader did not drain initial batch");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        // Queue 7 valid writers via the second handle plus 1 invalid migration marker entry.
-        for i in 1..=7 {
-            let logger = Arc::clone(&al_secondary);
-            handles.push(std::thread::spawn(move || {
-                logger.log_event(
-                    format!("w{i}"),
-                    "admin",
-                    "*",
-                    "mutation.intent",
-                    format!("INSERT t{i}"),
-                    "requested",
-                )
-            }));
-        }
-        let invalid_handle = {
-            let logger = Arc::clone(&al_secondary);
-            std::thread::spawn(move || {
-                logger.log_event("bad", "admin", "*", audit_upgrade::MARKER, "bad", "allow")
-            })
-        };
-
-        while al_primary.ledger.queue.lock().unwrap().pending.len() < 8 {
-            assert!(Instant::now() < deadline, "followers did not enqueue");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        drop(hold);
-
-        let invalid_err = invalid_handle
-            .join()
-            .unwrap()
-            .expect_err("invalid migration marker must fail individually");
-        assert!(matches!(invalid_err, DbError::InvalidArgument(_)));
-
-        let mut seqs = Vec::with_capacity(handles.len());
-        for h in handles {
-            let ev = h
-                .join()
-                .unwrap()
-                .expect("valid batch peer must succeed despite invalid peer");
-            seqs.push(ev.seq);
-        }
-        seqs.sort_unstable();
-        assert_eq!(seqs, vec![2, 3, 4, 5, 6, 7, 8, 9]);
-
-        // 8 durable writes across 2 batches (1 leader + 7 coalesced followers) -> 2 checkpoints!
-        let ckpt_delta = al_primary.checkpoints_written() - ckpt_before;
-        assert_eq!(
-            ckpt_delta, 2,
-            "expected 2 shared checkpoints for 8 durable writes, got {ckpt_delta}"
-        );
-        assert_eq!(al_primary.append_failures(), 1);
-        let rep = al_primary.verify_chain().unwrap();
-        assert!(rep.valid);
-        assert_eq!(rep.total_entries, 9);
-
-        drop(al_secondary);
-        drop(al_primary);
-        let reopened = AuditLogger::open(&audit_path, true).unwrap();
-        let reopened_rep = reopened.verify_chain().unwrap();
-        assert!(reopened_rep.valid);
-        assert_eq!(reopened_rep.total_entries, 9);
-
-        drop(reopened);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_audit_group_commit_transient_io_rolls_back_multi_waiter_batch() {
-        let dir = std::env::temp_dir().join(format!(
-            "trajectdb_audit_gc_rollback_{}",
-            SpanId::new_random().to_hex()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let audit_path = dir.join("siem_audit.jsonl");
-        let (_, anchor_path) = audit_anchor_paths(&audit_path);
-        let anchor_tmp = anchor_path.with_extension("json.tmp");
-
-        let al = Arc::new(AuditLogger::open(&audit_path, true).unwrap());
-        let first = al
-            .log_event("admin", "admin", "*", "mutation.intent", "CREATE TABLE t0", "requested")
-            .unwrap();
-        assert_eq!(first.seq, 1);
-        let len_before = fs::metadata(&audit_path).unwrap().len();
-
-        // Force an I/O error during checkpoint creation (works under any uid).
-        fs::create_dir_all(&anchor_tmp).unwrap();
-
-        let hold = al.ledger.inner.lock().unwrap();
-        let mut handles = Vec::new();
-        {
-            let logger = Arc::clone(&al);
-            handles.push(std::thread::spawn(move || {
-                logger.log_event("f0", "admin", "*", "mutation.intent", "INSERT f0", "requested")
-            }));
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let q = al.ledger.queue.lock().unwrap();
-            if q.leader_active && q.pending.is_empty() {
-                break;
-            }
-            drop(q);
-            assert!(Instant::now() < deadline, "leader did not drain initial batch");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        for i in 1..=6 {
-            let logger = Arc::clone(&al);
-            handles.push(std::thread::spawn(move || {
-                logger.log_event(
-                    format!("f{i}"),
-                    "admin",
-                    "*",
-                    "mutation.intent",
-                    format!("INSERT f{i}"),
-                    "requested",
-                )
-            }));
-        }
-        while al.ledger.queue.lock().unwrap().pending.len() < 6 {
-            assert!(Instant::now() < deadline, "waiters did not enqueue");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        drop(hold);
-
-        for h in handles {
-            let err = h
-                .join()
-                .unwrap()
-                .expect_err("transient checkpoint I/O fault must fail every waiter in batch");
-            assert!(matches!(err, DbError::Io(_)));
-        }
-        assert_eq!(al.append_failures(), 7);
-        assert!(al.is_transient_degraded());
-        assert_eq!(
-            fs::metadata(&audit_path).unwrap().len(),
-            len_before,
-            "failed multi-waiter batch must truncate back to committed prefix"
-        );
-        assert_eq!(al.ledger.inner.lock().unwrap().next_seq, 2);
-
-        // Clear the fault and verify concurrent recovery + chain integrity.
-        fs::remove_dir(&anchor_tmp).unwrap();
-        let mut recover_handles = Vec::new();
-        for i in 1..=6 {
-            let logger = Arc::clone(&al);
-            recover_handles.push(std::thread::spawn(move || {
-                logger.log_event(
-                    format!("r{i}"),
-                    "admin",
-                    "*",
-                    "mutation.intent",
-                    format!("INSERT r{i}"),
-                    "requested",
-                )
-            }));
-        }
-        let mut recovered_events = Vec::with_capacity(6);
-        for h in recover_handles {
-            recovered_events.push(h.join().unwrap().expect("recovery batch must succeed"));
-        }
-        recovered_events.sort_by_key(|ev| ev.seq);
-        assert_eq!(
-            recovered_events.iter().map(|e| e.seq).collect::<Vec<_>>(),
-            vec![2, 3, 4, 5, 6, 7]
-        );
-        assert_eq!(recovered_events[0].prev_hash, first.entry_hash);
-        assert!(!al.is_transient_degraded());
-        assert!(al.checkpoint_problem().is_none());
-        let rep = al.verify_chain().unwrap();
-        assert!(rep.valid);
-        assert_eq!(rep.total_entries, 7);
-
-        drop(al);
-        let reopened = AuditLogger::open(&audit_path, true).unwrap();
-        let reopened_rep = reopened.verify_chain().unwrap();
-        assert!(reopened_rep.valid);
-        assert_eq!(reopened_rep.total_entries, 7);
-
-        drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 }

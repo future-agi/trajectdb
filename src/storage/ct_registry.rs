@@ -381,6 +381,14 @@ impl Drop for Maintenance<'_> {
         bump(&self.registry.writes);
         // Release the whole-store maintenance write gate before unlinking any retired files.
         drop(self._gate.take());
+        #[cfg(test)]
+        if !retired.is_empty() {
+            MAINTENANCE_DROP_BEFORE_UNLINK.with(|hook| {
+                if let Some(cb) = hook.borrow_mut().take() {
+                    cb();
+                }
+            });
+        }
         for p in retired {
             remove_ctseg_and_sidecars(&p);
         }
@@ -629,6 +637,12 @@ impl Drop for Edit<'_> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static MAINTENANCE_DROP_BEFORE_UNLINK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::{CustomColDef, CustomColType, CustomTableEngine, CustomTableSchema};
     use super::*;
@@ -797,12 +811,30 @@ mod tests {
 
         let mut initial = HashMap::new();
         initial.insert("t_a".to_string(), test_state("t_a"));
-        let registry = Registry::new(initial);
+        let registry = std::sync::Arc::new(Registry::new(initial));
+        let reg_in_hook = std::sync::Arc::clone(&registry);
+        let retired_in_hook = retired.clone();
+        let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_ran_c = std::sync::Arc::clone(&hook_ran);
+        MAINTENANCE_DROP_BEFORE_UNLINK.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                assert!(
+                    !reg_in_hook.maintenance_locked(),
+                    "whole-store maintenance gate must already be released before retired files are unlinked"
+                );
+                assert!(
+                    retired_in_hook.exists(),
+                    "retired file must still exist when the post-release pre-unlink hook fires"
+                );
+                hook_ran_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            })));
+        });
         {
             let mut maint = registry.write().unwrap();
             assert!(registry.maintenance_locked());
             maint.get_mut("t_a").unwrap().retired_files.push(retired.clone());
         }
+        assert!(hook_ran.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!registry.maintenance_locked());
         assert!(!retired.exists(), "retired segment must be removed on maintenance drop");
         let _ = std::fs::remove_dir_all(&dir);

@@ -771,3 +771,149 @@ fn lww_winning_delete_replicates_to_http_follower_without_views() {
     let _ = fs::remove_dir_all(&leader_dir);
     let _ = fs::remove_dir_all(&follower_dir);
 }
+
+#[test]
+fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn query_pairs(db: &TrajectDb, sql: &str) -> Vec<(String, String)> {
+        db.query(sql)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap_or("").to_string(),
+                    r[1].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    let root = make_temp_dir("seeds_101_follower_pitr");
+    let base_seed: u64 = 1_592_590_336;
+    for offset in 0u64..=100 {
+        let seed = base_seed + offset;
+        let mut rng = seed | 1;
+        let seed_dir = root.join(format!("s_{offset}"));
+        let leader_dir = seed_dir.join("leader");
+        let follower_dir = seed_dir.join("follower");
+        let pitr_dir = seed_dir.join("pitr");
+        fs::create_dir_all(&leader_dir).unwrap();
+        fs::create_dir_all(&follower_dir).unwrap();
+
+        let leader = TrajectDb::open(cfg(&leader_dir)).unwrap();
+        let follower = TrajectDb::open(cfg(&follower_dir)).unwrap();
+
+        let keys: Vec<(TraceId, SpanId, String)> = (0u8..10)
+            .map(|i| {
+                (
+                    TraceId::from_hex(&format!("{:032x}", (i as u128) + 1)).unwrap(),
+                    SpanId::from_hex(&format!("{:016x}", (i as u64) + 1)).unwrap(),
+                    format!("k{i:02}"),
+                )
+            })
+            .collect();
+
+        let mut ops: Vec<Span> = Vec::new();
+        for (idx, (tid, sid, kname)) in keys.iter().enumerate() {
+            let n_writes = 2 + (next_u64(&mut rng) % 4) as usize;
+            for _ in 0..n_writes {
+                let ver = 1 + (next_u64(&mut rng) % 25);
+                let is_del = next_u64(&mut rng).is_multiple_of(3);
+                let label = format!("{kname}_v{ver}");
+                let mut sp = lww_span(*tid, *sid, &label, ver, is_del);
+                sp.start_ns = 1_700_000_000_000_000_000 + (idx as u64) * 1_000 + ver;
+                sp.end_ns = sp.start_ns + 1;
+                ops.push(sp);
+            }
+        }
+        // Deterministic Fisher-Yates shuffle.
+        for i in (1..ops.len()).rev() {
+            let j = (next_u64(&mut rng) as usize) % (i + 1);
+            ops.swap(i, j);
+        }
+
+        // Ingest in shuffled batches of 1..=4, occasionally flushing mid-run on some seeds.
+        let mut pos = 0usize;
+        while pos < ops.len() {
+            let batch_len = (1 + (next_u64(&mut rng) % 4) as usize).min(ops.len() - pos);
+            leader
+                .ingest_spans_lww(ops[pos..pos + batch_len].to_vec())
+                .unwrap();
+            pos += batch_len;
+            if offset % 10 == 0 && pos == ops.len() / 2 {
+                leader.flush().unwrap();
+            }
+        }
+
+        let wal_entries = leader.wal_entries_since(0, 100_000).unwrap();
+        follower.apply_replicated_wal_entries(wal_entries).unwrap();
+
+        let target_lsn = leader.stats().unwrap().last_lsn;
+        TrajectDb::restore_point_in_time_with_keyring(&leader_dir, &pitr_dir, target_lsn, None)
+            .expect("PITR restore");
+        let restored = TrajectDb::open(cfg(&pitr_dir)).unwrap();
+
+        for sql in [
+            "SELECT span_id, name FROM spans ORDER BY span_id",
+            "SELECT span_id, name FROM spans ORDER BY span_id LIMIT 4",
+        ] {
+            let l_rows = query_pairs(&leader, sql);
+            let f_rows = query_pairs(&follower, sql);
+            let p_rows = query_pairs(&restored, sql);
+            assert_eq!(
+                f_rows, l_rows,
+                "seed {seed} follower mismatch for `{sql}`"
+            );
+            assert_eq!(
+                p_rows, l_rows,
+                "seed {seed} PITR mismatch for `{sql}`"
+            );
+        }
+
+        drop(restored);
+        drop(follower);
+        drop(leader);
+        let _ = fs::remove_dir_all(&seed_dir);
+    }
+
+    // Span MV + rollup view integration check: delete retracts cleanly and counts stay exact.
+    let mv_dir = root.join("span_mv_and_rollup");
+    {
+        let db = TrajectDb::open(cfg(&mv_dir)).unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_model_cnt ENGINE = AggregatingMergeTree ORDER BY model AS \
+             SELECT model, countState() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        let (t1, s1) = (TraceId::new_random(), SpanId::new_random());
+        let (t2, s2) = (TraceId::new_random(), SpanId::new_random());
+        let mut a = lww_span(t1, s1, "a_v1", 1, false);
+        a.model = "gpt-4o".into();
+        let mut b = lww_span(t2, s2, "b_v1", 1, false);
+        b.model = "gpt-4o".into();
+        db.ingest_spans_lww(vec![a, b]).unwrap();
+        let mut b_del = lww_span(t2, s2, "b_v2_del", 2, true);
+        b_del.model = "gpt-4o".into();
+        db.ingest_spans_lww(vec![b_del]).unwrap();
+        let mv_rows = db
+            .query("SELECT model, countMerge(cnt) FROM mv_model_cnt GROUP BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            mv_rows,
+            vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]],
+            "span MV must retract deleted span exactly once"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

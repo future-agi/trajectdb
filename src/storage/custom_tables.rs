@@ -10960,6 +10960,10 @@ pub struct CustomTableStore {
     mounted_epoch: AtomicU64,
     key_ring: RwLock<Option<KeyRing>>,
     key_ring_gen: AtomicU64,
+    /// Number of active `with_consistent_snapshot_lock` callbacks pinning immutable segments and
+    /// catalog snapshots. While non-zero, `insert_rows` skips optional auto-flush WAL truncation
+    /// so concurrent INSERTs complete immediately without truncating pinned WAL files.
+    backup_pin_count: AtomicUsize,
     require_master_for_named_keys: std::sync::atomic::AtomicBool,
     /// `true` on a Multi-Raft replica: a compaction run outside a Raft log entry (a migration
     /// file, an offline CLI command, a node-local publish) only merges and sorts segments, so it
@@ -11908,6 +11912,7 @@ impl CustomTableStore {
             mounted_epoch: AtomicU64::new(0),
             key_ring: RwLock::new(key_ring),
             key_ring_gen: AtomicU64::new(0),
+            backup_pin_count: AtomicUsize::new(0),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
             catalog_log,
@@ -12532,6 +12537,7 @@ impl CustomTableStore {
             mounted_epoch: AtomicU64::new(epoch),
             key_ring: RwLock::new(key_ring),
             key_ring_gen: AtomicU64::new(0),
+            backup_pin_count: AtomicUsize::new(0),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
             tables: ct_registry::Registry::new(tables),
@@ -13094,12 +13100,12 @@ impl CustomTableStore {
             self.root_dir
                 .join(format!(".populate-ct-tde-stage-{run_uid}.tmp")),
         );
-        let trash_cleanup = TempDirCleanup::new(
+        let mut trash_guard = RollbackSwapGuard::new(
             self.root_dir
                 .join(format!(".populate-ct-tde-trash-{run_uid}.tmp")),
         );
         fs::create_dir_all(stage_cleanup.path())?;
-        fs::create_dir_all(trash_cleanup.path())?;
+        fs::create_dir_all(trash_guard.trash_dir())?;
 
         let stage_table = |tname: &str,
                            state_base: &TableState,
@@ -13173,13 +13179,16 @@ impl CustomTableStore {
 
         // Phase 3: Atomically swap staged files and in-memory states under a brief `tables.write()`.
         // If a concurrent write advanced any table between releasing `ddl` and taking `tables.write()`,
-        // re-stage only the affected table(s) off-lock and retry.
+        // re-stage only the affected table(s) off-lock and retry. Under sustained continuous write
+        // load, fall back on the final attempt to re-staging the remaining dirty table(s) under the
+        // write guard so TDE upgrade always completes rather than failing with `Conflict`.
         let mut trash_idx = 0usize;
         let has_tables = {
-            const MAX_SWAP_ATTEMPTS: usize = 64;
+            const MAX_OPTIMISTIC_SWAP_ATTEMPTS: usize = 8;
             let mut attempt = 0usize;
             loop {
                 attempt += 1;
+                let final_fallback = attempt > MAX_OPTIMISTIC_SWAP_ATTEMPTS;
                 let mismatch: Option<(Vec<String>, Vec<String>)> = {
                     let mut guard = self
                         .tables
@@ -13210,34 +13219,52 @@ impl CustomTableStore {
                             to_drop.push(tname.clone());
                         }
                     }
+                    if final_fallback && (!to_restage.is_empty() || !to_drop.is_empty()) {
+                        for tname in to_drop.drain(..) {
+                            staged.remove(&tname);
+                            let _ = remove_dir_if_exists(&stage_cleanup.path().join(&tname));
+                            let _ = remove_file_if_exists(
+                                &stage_cleanup.path().join(format!("{tname}.wal")),
+                            );
+                        }
+                        for tname in to_restage.drain(..) {
+                            if let Some(cur) = guard.get(&tname) {
+                                let fresh_rows =
+                                    read_all_rows_evolved_locked(cur, true, old_kr.as_ref())?;
+                                let entry = stage_table(&tname, cur, &fresh_rows, cur.clean_deduped)?;
+                                staged.insert(tname, entry);
+                            }
+                        }
+                    }
                     if to_restage.is_empty() && to_drop.is_empty() {
                         let mut new_tables = HashMap::with_capacity(staged.len());
                         for (tname, item) in staged.drain() {
-                            move_path_aside_if_exists(
+                            trash_guard.move_aside(
                                 &self.snap_path(&tname),
-                                trash_cleanup.path(),
                                 &format!("old_{trash_idx}"),
                             )?;
                             trash_idx += 1;
-                            move_path_aside_if_exists(
+                            trash_guard.move_aside(
                                 &self.wal_path(&tname),
-                                trash_cleanup.path(),
                                 &format!("old_{trash_idx}"),
                             )?;
                             trash_idx += 1;
-                            move_path_aside_if_exists(
+                            trash_guard.move_aside(
                                 &self.table_dir(&tname),
-                                trash_cleanup.path(),
                                 &format!("old_{trash_idx}"),
                             )?;
                             trash_idx += 1;
-                            fs::rename(stage_cleanup.path().join(&tname), self.table_dir(&tname))?;
-                            fs::rename(
-                                stage_cleanup.path().join(format!("{tname}.wal")),
-                                self.wal_path(&tname),
+                            trash_guard.install_from(
+                                &stage_cleanup.path().join(&tname),
+                                &self.table_dir(&tname),
+                            )?;
+                            trash_guard.install_from(
+                                &stage_cleanup.path().join(format!("{tname}.wal")),
+                                &self.wal_path(&tname),
                             )?;
                             new_tables.insert(tname, item.state);
                         }
+                        trash_guard.commit();
                         self.block_cache.clear();
                         if let Ok(mut kr_guard) = self.key_ring.write() {
                             *kr_guard = Some(ring.clone());
@@ -13251,12 +13278,6 @@ impl CustomTableStore {
                     Some((to_restage, to_drop))
                 };
 
-                if attempt >= MAX_SWAP_ATTEMPTS {
-                    return Err(DbError::Conflict(
-                        "TDE upgrade could not quiesce concurrent table writes after repeated retries"
-                            .into(),
-                    ));
-                }
                 if let Some((to_restage, to_drop)) = mismatch {
                     for tname in to_drop {
                         staged.remove(&tname);
@@ -13292,7 +13313,7 @@ impl CustomTableStore {
         // Phase 4: Sync directory renames, remove moved-aside old files, and checkpoint the
         // encrypted catalog completely off `tables.write()`.
         sync_dir_entries(&self.root_dir)?;
-        drop(trash_cleanup);
+        drop(trash_guard);
         drop(stage_cleanup);
         if has_tables || self.root_dir.join("catalog.json").exists() {
             self.persist_catalog_under_ddl()?;
@@ -14065,9 +14086,10 @@ impl CustomTableStore {
                 state.wal_bytes = state.wal_bytes.saturating_add(written_bytes);
 
                 let memtable_max = self.memtable_max_rows.load(AtomicOrdering::Relaxed).max(1);
-                state.memtable.len() >= memtable_max
-                    || state.wal_frames >= DEFAULT_AUTO_FLUSH_WAL_FRAMES
-                    || state.wal_bytes >= DEFAULT_AUTO_FLUSH_WAL_BYTES
+                self.backup_pin_count.load(AtomicOrdering::Acquire) == 0
+                    && (state.memtable.len() >= memtable_max
+                        || state.wal_frames >= DEFAULT_AUTO_FLUSH_WAL_FRAMES
+                        || state.wal_bytes >= DEFAULT_AUTO_FLUSH_WAL_BYTES)
             },
             |state| self.flush_state_locked(&actual_table, state, true),
         )?;
@@ -15399,10 +15421,12 @@ impl CustomTableStore {
             self.checkpoint_catalog_after_flush_record()?;
         }
 
-        // Phase 2: Acquire `ddl` (`maintenance.read()` + DDL mutex) and per-table write locks
-        // in sorted order, flush any rows appended after Phase 1, pin every table's published
-        // state so retired segments stay live during `f`, checkpoint the catalog, and execute
-        // `f` while readers (`SELECT`) remain completely unblocked.
+        // Phase 2: Acquire `ddl` (`maintenance.read()` + DDL mutex) and pin `backup_pin_count`
+        // (deferring only optional auto-flush WAL truncation during `f`), briefly acquire
+        // per-table write locks in sorted order to flush any straggler memtable rows, pin every
+        // table's published state so retired `.ctseg` files stay live, checkpoint `catalog.json`,
+        // and release all per-table write locks before executing `f` so both `SELECT` and `INSERT`
+        // on any table remain unblocked during `f`.
         let ddl = self.tables.ddl()?;
         if self.has_interrupted_rename() {
             return Err(DbError::Corruption(
@@ -15410,25 +15434,40 @@ impl CustomTableStore {
                     .into(),
             ));
         }
+        struct BackupPinGuard<'a>(&'a AtomicUsize);
+        impl Drop for BackupPinGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, AtomicOrdering::AcqRel);
+            }
+        }
+        self.backup_pin_count.fetch_add(1, AtomicOrdering::AcqRel);
+        let _backup_pin = BackupPinGuard(&self.backup_pin_count);
         let slots = ddl.slots()?;
-        let mut locks = Vec::with_capacity(slots.len());
-        for (name, slot) in &slots {
-            locks.push((name.as_str(), slot, slot.lock(name)?));
-        }
-        for (name, slot, lock) in &locks {
-            if !slot.current()?.memtable.is_empty() {
-                slot.update_locked(lock, |state| self.flush_state_locked(name, state, true))?;
+        let pins = {
+            let mut locks = Vec::with_capacity(slots.len());
+            for (name, slot) in &slots {
+                locks.push((name.as_str(), slot, slot.lock(name)?));
             }
-        }
-        let mut pins = Vec::with_capacity(locks.len());
-        for (_, slot, _) in &locks {
-            if let Some(pin) = slot.snapshot()? {
-                pins.push(pin);
+            for (name, slot, lock) in &locks {
+                if !slot.current()?.memtable.is_empty() {
+                    slot.update_locked(lock, |state| self.flush_state_locked(name, state, true))?;
+                }
             }
-        }
-        let refs: Vec<&TableState> = pins.iter().map(|p| &**p).collect();
-        self.persist_catalog_from_refs(refs)?;
-        f()
+            let mut pins = Vec::with_capacity(locks.len());
+            for (_, slot, _) in &locks {
+                if let Some(pin) = slot.snapshot()? {
+                    pins.push(pin);
+                }
+            }
+            let refs: Vec<&TableState> = pins.iter().map(|p| &**p).collect();
+            self.persist_catalog_from_refs(refs)?;
+            pins
+        };
+        let res = f();
+        drop(pins);
+        drop(_backup_pin);
+        drop(ddl);
+        res
     }
 
     /// Zone-map pruned, column-projected scan across `.ctseg` segments + memtable.
@@ -27737,7 +27776,7 @@ impl CustomTableStore {
     fn clear_missing_dir_holds_for_reset_into(
         &self,
         op: &str,
-        trash_dir: &Path,
+        trash_guard: &mut RollbackSwapGuard,
         trash_idx: &mut usize,
     ) -> Result<()> {
         let mut unavail = self
@@ -27766,17 +27805,9 @@ impl CustomTableStore {
             names.push(name.to_string());
         }
         for name in &names {
-            move_path_aside_if_exists(
-                &self.wal_path(name),
-                trash_dir,
-                &format!("held_{}", *trash_idx),
-            )?;
+            trash_guard.move_aside(&self.wal_path(name), &format!("held_{}", *trash_idx))?;
             *trash_idx += 1;
-            move_path_aside_if_exists(
-                &self.snap_path(name),
-                trash_dir,
-                &format!("held_{}", *trash_idx),
-            )?;
+            trash_guard.move_aside(&self.snap_path(name), &format!("held_{}", *trash_idx))?;
             *trash_idx += 1;
         }
         unavail.clear();
@@ -30274,12 +30305,12 @@ impl CustomTableStore {
                 self.root_dir
                     .join(format!(".populate-ct-import-stage-{run_uid}.tmp")),
             );
-            let trash_cleanup = TempDirCleanup::new(
+            let mut trash_guard = RollbackSwapGuard::new(
                 self.root_dir
                     .join(format!(".populate-ct-import-trash-{run_uid}.tmp")),
             );
             fs::create_dir_all(stage_cleanup.path())?;
-            fs::create_dir_all(trash_cleanup.path())?;
+            fs::create_dir_all(trash_guard.trash_dir())?;
 
             // Stage all imported table directories, segments, manifests, and WALs off-lock.
             let mut new_tables = HashMap::with_capacity(imported.len());
@@ -30350,51 +30381,33 @@ impl CustomTableStore {
                     // WAL/snap files aside to unlink off-lock.
                     self.clear_missing_dir_holds_for_reset_into(
                         "import_state_bytes",
-                        trash_cleanup.path(),
+                        &mut trash_guard,
                         &mut trash_idx,
                     )?;
 
                     // Move files of previously existing tables aside via fast O(1) rename.
                     let old_names: Vec<String> = guard.keys().cloned().collect();
                     for old_name in &old_names {
-                        move_path_aside_if_exists(
-                            &self.snap_path(old_name),
-                            trash_cleanup.path(),
-                            &format!("old_{trash_idx}"),
-                        )?;
+                        trash_guard
+                            .move_aside(&self.snap_path(old_name), &format!("old_{trash_idx}"))?;
                         trash_idx += 1;
-                        move_path_aside_if_exists(
-                            &self.wal_path(old_name),
-                            trash_cleanup.path(),
-                            &format!("old_{trash_idx}"),
-                        )?;
+                        trash_guard
+                            .move_aside(&self.wal_path(old_name), &format!("old_{trash_idx}"))?;
                         trash_idx += 1;
-                        move_path_aside_if_exists(
-                            &self.table_dir(old_name),
-                            trash_cleanup.path(),
-                            &format!("old_{trash_idx}"),
-                        )?;
+                        trash_guard
+                            .move_aside(&self.table_dir(old_name), &format!("old_{trash_idx}"))?;
                         trash_idx += 1;
                     }
                     for name in new_tables.keys() {
                         if !guard.contains_key(name) {
-                            move_path_aside_if_exists(
-                                &self.table_dir(name),
-                                trash_cleanup.path(),
-                                &format!("old_{trash_idx}"),
-                            )?;
+                            trash_guard
+                                .move_aside(&self.table_dir(name), &format!("old_{trash_idx}"))?;
                             trash_idx += 1;
-                            move_path_aside_if_exists(
-                                &self.wal_path(name),
-                                trash_cleanup.path(),
-                                &format!("old_{trash_idx}"),
-                            )?;
+                            trash_guard
+                                .move_aside(&self.wal_path(name), &format!("old_{trash_idx}"))?;
                             trash_idx += 1;
-                            move_path_aside_if_exists(
-                                &self.snap_path(name),
-                                trash_cleanup.path(),
-                                &format!("old_{trash_idx}"),
-                            )?;
+                            trash_guard
+                                .move_aside(&self.snap_path(name), &format!("old_{trash_idx}"))?;
                             trash_idx += 1;
                         }
                     }
@@ -30402,12 +30415,16 @@ impl CustomTableStore {
                     crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
 
                     for name in new_tables.keys() {
-                        fs::rename(stage_cleanup.path().join(name), self.table_dir(name))?;
-                        fs::rename(
-                            stage_cleanup.path().join(format!("{name}.wal")),
-                            self.wal_path(name),
+                        trash_guard.install_from(
+                            &stage_cleanup.path().join(name),
+                            &self.table_dir(name),
+                        )?;
+                        trash_guard.install_from(
+                            &stage_cleanup.path().join(format!("{name}.wal")),
+                            &self.wal_path(name),
                         )?;
                     }
+                    trash_guard.commit();
 
                     *guard = new_tables;
                     self.block_cache.clear();
@@ -30417,7 +30434,7 @@ impl CustomTableStore {
 
             if swapped {
                 sync_dir_entries(&self.root_dir)?;
-                drop(trash_cleanup);
+                drop(trash_guard);
                 drop(stage_cleanup);
                 self.persist_catalog_under_ddl()?;
                 return Ok(());
@@ -30727,12 +30744,12 @@ impl CustomTableStore {
                     self.root_dir
                         .join(format!(".populate-ct-import-stage-{run_uid}.tmp")),
                 );
-                let trash_cleanup = TempDirCleanup::new(
+                let mut trash_guard = RollbackSwapGuard::new(
                     self.root_dir
                         .join(format!(".populate-ct-import-trash-{run_uid}.tmp")),
                 );
                 fs::create_dir_all(stage_cleanup.path())?;
-                fs::create_dir_all(trash_cleanup.path())?;
+                fs::create_dir_all(trash_guard.trash_dir())?;
 
                 // Pre-stage all new table directories, manifests, and WALs off-lock.
                 let mut new_tables = HashMap::with_capacity(new_schemas.len());
@@ -30783,47 +30800,41 @@ impl CustomTableStore {
                         // other than a missing directory.
                         self.clear_missing_dir_holds_for_reset_into(
                             "import_snapshot_chunk_bytes",
-                            trash_cleanup.path(),
+                            &mut trash_guard,
                             &mut trash_idx,
                         )?;
                         let old_names: Vec<String> = guard.keys().cloned().collect();
                         for old_name in &old_names {
-                            move_path_aside_if_exists(
+                            trash_guard.move_aside(
                                 &self.snap_path(old_name),
-                                trash_cleanup.path(),
                                 &format!("old_{trash_idx}"),
                             )?;
                             trash_idx += 1;
-                            move_path_aside_if_exists(
+                            trash_guard.move_aside(
                                 &self.wal_path(old_name),
-                                trash_cleanup.path(),
                                 &format!("old_{trash_idx}"),
                             )?;
                             trash_idx += 1;
-                            move_path_aside_if_exists(
+                            trash_guard.move_aside(
                                 &self.table_dir(old_name),
-                                trash_cleanup.path(),
                                 &format!("old_{trash_idx}"),
                             )?;
                             trash_idx += 1;
                         }
                         for name in new_tables.keys() {
                             if !guard.contains_key(name) {
-                                move_path_aside_if_exists(
+                                trash_guard.move_aside(
                                     &self.table_dir(name),
-                                    trash_cleanup.path(),
                                     &format!("old_{trash_idx}"),
                                 )?;
                                 trash_idx += 1;
-                                move_path_aside_if_exists(
+                                trash_guard.move_aside(
                                     &self.wal_path(name),
-                                    trash_cleanup.path(),
                                     &format!("old_{trash_idx}"),
                                 )?;
                                 trash_idx += 1;
-                                move_path_aside_if_exists(
+                                trash_guard.move_aside(
                                     &self.snap_path(name),
-                                    trash_cleanup.path(),
                                     &format!("old_{trash_idx}"),
                                 )?;
                                 trash_idx += 1;
@@ -30833,12 +30844,16 @@ impl CustomTableStore {
                         crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
 
                         for name in new_tables.keys() {
-                            fs::rename(stage_cleanup.path().join(name), self.table_dir(name))?;
-                            fs::rename(
-                                stage_cleanup.path().join(format!("{name}.wal")),
-                                self.wal_path(name),
+                            trash_guard.install_from(
+                                &stage_cleanup.path().join(name),
+                                &self.table_dir(name),
+                            )?;
+                            trash_guard.install_from(
+                                &stage_cleanup.path().join(format!("{name}.wal")),
+                                &self.wal_path(name),
                             )?;
                         }
+                        trash_guard.commit();
                         *guard = new_tables;
                         self.block_cache.clear();
                         true
@@ -30847,7 +30862,7 @@ impl CustomTableStore {
 
                 if swapped {
                     sync_dir_entries(&self.root_dir)?;
-                    drop(trash_cleanup);
+                    drop(trash_guard);
                     drop(stage_cleanup);
                     self.persist_catalog_under_ddl()?;
                     break;
@@ -31623,11 +31638,71 @@ impl Drop for TempDirCleanup {
     }
 }
 
-fn move_path_aside_if_exists(src: &Path, trash_dir: &Path, trash_name: &str) -> Result<()> {
-    match fs::rename(src, trash_dir.join(trash_name)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(DbError::Io(e)),
+/// Rollback-safe swap guard for staged directory/WAL replacements.
+///
+/// Tracks every moved-aside original path and every newly installed staged path. If `commit()` is
+/// called after all live renames succeed, `Drop` cleans up `trash_dir` off-lock. If any rename
+/// fails mid-swap and the guard drops uncommitted, `Drop` reverses every completed rename in
+/// reverse order and never recursively deletes `trash_dir`, preventing data loss on error.
+struct RollbackSwapGuard {
+    trash_dir: PathBuf,
+    moved_originals: Vec<(PathBuf, PathBuf)>,
+    installed_staged: Vec<(PathBuf, PathBuf)>,
+    committed: bool,
+}
+
+impl RollbackSwapGuard {
+    fn new(trash_dir: PathBuf) -> Self {
+        Self {
+            trash_dir,
+            moved_originals: Vec::new(),
+            installed_staged: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn trash_dir(&self) -> &Path {
+        &self.trash_dir
+    }
+
+    fn move_aside(&mut self, live: &Path, trash_name: &str) -> Result<()> {
+        let dst = self.trash_dir.join(trash_name);
+        match fs::rename(live, &dst) {
+            Ok(()) => {
+                self.moved_originals.push((live.to_path_buf(), dst));
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(DbError::Io(e)),
+        }
+    }
+
+    fn install_from(&mut self, stage: &Path, live: &Path) -> Result<()> {
+        fs::rename(stage, live)?;
+        self.installed_staged
+            .push((live.to_path_buf(), stage.to_path_buf()));
+        Ok(())
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RollbackSwapGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            let _ = remove_dir_if_exists(&self.trash_dir);
+            return;
+        }
+        for (live, stage) in self.installed_staged.drain(..).rev() {
+            let _ = fs::rename(&live, &stage);
+        }
+        for (live, trash) in self.moved_originals.drain(..).rev() {
+            let _ = fs::rename(&trash, &live);
+        }
+        // Only remove `trash_dir` if empty after rollback; never recursively delete un-restored originals.
+        let _ = fs::remove_dir(&self.trash_dir);
     }
 }
 
@@ -117688,7 +117763,8 @@ mod maintenance_io_concurrency_tests {
         release.send(()).unwrap();
         assert_eq!(snap_thread.join().unwrap(), 42);
 
-        // Also verify SELECT on any table completes while paused inside the snapshot callback itself.
+        // Also verify BOTH INSERT and SELECT on an unrelated table complete while paused inside
+        // the snapshot callback `f()` itself!
         let (cb_entered, cb_wait) = mpsc::channel();
         let (cb_release, cb_resume) = mpsc::channel();
         let s2 = Arc::clone(&store);
@@ -117701,24 +117777,85 @@ mod maintenance_io_concurrency_tests {
             .unwrap();
         });
         cb_wait.recv_timeout(HANG).unwrap();
-        assert!(!store.tables.maintenance_locked());
-        let reader_store = Arc::clone(&store);
-        let (read_tx, read_rx) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            read_tx
-                .send(reader_store.scan_rows("b", false).unwrap().len())
-                .unwrap();
-        });
-        assert_eq!(read_rx.recv_timeout(HANG), Ok(2));
+        let cb_rows = assert_unrelated_rw_completes(&store, "b", 12);
+        assert_eq!(cb_rows, 3);
         cb_release.send(()).unwrap();
-        reader.join().unwrap();
         cb_thread.join().unwrap();
 
         drop(store);
         let reopened = CustomTableStore::open(&dir).unwrap();
         assert_eq!(reopened.scan_rows("a", false).unwrap().len(), 2);
-        assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 2);
+        assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 3);
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_to_tde_key_ring_completes_under_continuous_write_load_without_conflict() {
+        let dir = scratch_dir("tde_upgrade_write_load");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("hot"), false).unwrap();
+        store.insert_rows("hot", vec![id_row(0)]).unwrap();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let s_w = Arc::clone(&store);
+        let writer = thread::spawn(move || {
+            let mut n = 1i64;
+            while !stop_w.load(AtomicOrdering::Relaxed) {
+                let _ = s_w.insert_rows("hot", vec![id_row(n)]);
+                n += 1;
+            }
+            n - 1
+        });
+        thread::sleep(Duration::from_millis(15));
+        let kr = KeyRing::new(1, [88u8; 32]);
+        let kr_c = kr.clone();
+        store
+            .upgrade_to_tde_key_ring(move || Ok(kr_c))
+            .expect("TDE upgrade must complete under continuous write load rather than returning Conflict");
+        stop.store(true, AtomicOrdering::Relaxed);
+        let written = writer.join().unwrap();
+        assert!(written >= 1);
+        assert!(!store.scan_rows("hot", false).unwrap().is_empty());
+        drop(store);
+        let reopened = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
+        assert!(!reopened.scan_rows("hot", false).unwrap().is_empty());
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_swap_guard_restores_originals_on_mid_swap_rename_error() {
+        let dir = scratch_dir("swap_rollback");
+        let live_a = dir.join("tbl_a");
+        let live_b = dir.join("tbl_b");
+        let stage_a = dir.join("stage_a");
+        let missing_stage_b = dir.join("stage_b_missing");
+        let trash_dir = dir.join("trash");
+        fs::create_dir_all(&live_a).unwrap();
+        fs::create_dir_all(&live_b).unwrap();
+        fs::create_dir_all(&stage_a).unwrap();
+        fs::create_dir_all(&trash_dir).unwrap();
+        fs::write(live_a.join("orig.txt"), b"original-a").unwrap();
+        fs::write(live_b.join("orig.txt"), b"original-b").unwrap();
+        fs::write(stage_a.join("new.txt"), b"staged-a").unwrap();
+
+        let err = (|| -> Result<()> {
+            let mut guard = RollbackSwapGuard::new(trash_dir.clone());
+            guard.move_aside(&live_a, "old_0")?;
+            guard.install_from(&stage_a, &live_a)?;
+            guard.move_aside(&live_b, "old_1")?;
+            // Fails because `missing_stage_b` does not exist; guard drops uncommitted and must roll back!
+            guard.install_from(&missing_stage_b, &live_b)?;
+            guard.commit();
+            Ok(())
+        })();
+        assert!(err.is_err());
+        assert_eq!(fs::read(live_a.join("orig.txt")).unwrap(), b"original-a");
+        assert!(!live_a.join("new.txt").exists());
+        assert_eq!(fs::read(live_b.join("orig.txt")).unwrap(), b"original-b");
+        assert_eq!(fs::read(stage_a.join("new.txt")).unwrap(), b"staged-a");
         let _ = fs::remove_dir_all(&dir);
     }
 

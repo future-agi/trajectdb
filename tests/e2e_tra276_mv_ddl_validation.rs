@@ -727,3 +727,53 @@ fn custom_table_mv_rename_column_guard_apply_level_parity() {
             .expect("level 1 must preserve legacy rename behavior");
     }
 }
+
+#[test]
+fn custom_table_mv_rename_column_guard_handles_case_only_and_temporal_column_names() {
+    use trajectdb::error::DbError;
+
+    let dir = TempDirGuard::new("tdb_mv_rename_case_and_day");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    // 1. Case-only rename (`category` -> `Category`) must be rejected while an MV reads `category`.
+    db.query(
+        "CREATE TABLE ev_case (category String, value Float64) \
+         ENGINE = MergeTree ORDER BY category",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_case_mv TO ev_case_target POPULATE AS \
+         SELECT category, sumState(value) AS total FROM ev_case GROUP BY category",
+    )
+    .unwrap();
+    let err_case = db
+        .query("ALTER TABLE ev_case RENAME COLUMN category TO Category")
+        .expect_err("case-only rename of MV-referenced column must fail");
+    assert!(
+        matches!(err_case, DbError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err_case:?}"
+    );
+    // `IF EXISTS` with mismatched case (`Category` when column is `category`) remains a v1.12.0 no-op.
+    db.query("ALTER TABLE ev_case RENAME COLUMN IF EXISTS Category TO c2")
+        .expect("IF EXISTS with mismatched case must remain a no-op");
+
+    // 2. Real column named `day` (a temporal keyword in INTERVAL expressions) must still be guarded.
+    db.query(
+        "CREATE TABLE ev_day (day String, value Float64) \
+         ENGINE = MergeTree ORDER BY day",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_day_mv TO ev_day_target POPULATE AS \
+         SELECT day, sumState(value) AS total FROM ev_day GROUP BY day",
+    )
+    .unwrap();
+    let err_day = db
+        .query("ALTER TABLE ev_day RENAME COLUMN day TO day2")
+        .expect_err("renaming column named `day` referenced by an MV must fail");
+    assert!(
+        matches!(err_day, DbError::InvalidArgument(_)),
+        "expected InvalidArgument for `day` column rename, got {err_day:?}"
+    );
+    assert!(err_day.to_string().contains("ev_day_mv"), "{err_day}");
+}

@@ -14625,9 +14625,15 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
                     return Err((499, "Query was cancelled".into()));
                 }
+                let ordered_eps = if is_read_only_select && state.multi_raft_router.is_some() {
+                    Some(leader_first_read_endpoints(state, shard_id, writer_eps))
+                } else {
+                    None
+                };
+                let target_eps = ordered_eps.as_deref().unwrap_or(writer_eps);
                 send_with_safe_failover_budgeted(
                     state,
-                    writer_eps,
+                    target_eps,
                     "POST",
                     shard_query_path,
                     &body,
@@ -14651,9 +14657,15 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 }));
             }
         } else {
+            let ordered_eps = if is_read_only_select && state.multi_raft_router.is_some() {
+                Some(leader_first_read_endpoints(state, shard_id, writer_eps))
+            } else {
+                None
+            };
+            let target_eps = ordered_eps.as_deref().unwrap_or(writer_eps);
             send_with_safe_failover_budgeted(
                 state,
-                writer_eps,
+                target_eps,
                 "POST",
                 shard_query_path,
                 &body,

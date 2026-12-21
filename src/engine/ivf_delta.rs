@@ -749,6 +749,87 @@ mod tests {
     }
 
     #[test]
+    fn production_partition_delta_note_retain_and_hits_cover_overflow_and_tenant_filter() {
+        let mut hnsw = HnswIndex::new(128, DistanceMetric::Cosine);
+        let mut parts: BTreeMap<usize, HnswIndex> = BTreeMap::new();
+        let mut p3 = HnswIndex::new(3, DistanceMetric::Cosine);
+        let (t1, s1) = id(21);
+        let (t2, s2) = id(22);
+        let (t3, s3) = id(23);
+        p3.insert(t1, s1, &[1.0, 0.0, 0.0]);
+        p3.insert(t2, s2, &[0.0, 1.0, 0.0]);
+        p3.insert(t3, s3, &[0.0, 0.0, 1.0]);
+        parts.insert(3, p3);
+        hnsw.insert(t1, s1, &[0.0f32; 128]);
+
+        let mut delta = HashSet::new();
+        let mut tenants = HashMap::new();
+        let mut tags_a = DeltaTenantHashes::default();
+        tags_a.push_str("tenant_a");
+        let mut tags_b = DeltaTenantHashes::default();
+        tags_b.push_str("tenant_b");
+
+        assert!(!note_indexed_for_dim(&mut delta, &mut tenants, 3, t1, s1, 3, tags_a));
+        assert!(!note_indexed_for_dim(&mut delta, &mut tenants, 3, t2, s2, 3, tags_b));
+        assert!(!note_indexed_for_dim(&mut delta, &mut tenants, 3, t3, s3, 3, tags_a));
+        // Wrong dim is ignored without overflowing.
+        assert!(!note_indexed_for_dim(&mut delta, &mut tenants, 3, id(24).0, id(24).1, 4, tags_a));
+        assert_eq!(delta.len(), 3);
+
+        // Tenant-filtered scoring through `hits_with_partitions`.
+        let hits_a = hits_with_partitions(
+            &delta,
+            &tenants,
+            &hnsw,
+            &parts,
+            3,
+            5,
+            Some("tenant_a"),
+            |v| Some((1.0 - v[0], v[0])),
+        );
+        assert_eq!(hits_a.len(), 2);
+        assert_eq!(hits_a[0].span_id, s1);
+        assert!(hits_a.iter().all(|h| h.span_id != s2));
+
+        // `retain_after_rebuild_with_partitions` drops erased ID/trace and keeps partition-backed live IDs.
+        let retained = retain_after_rebuild_with_partitions(
+            delta.clone(),
+            &HashSet::from([pack_ivf_id(t3, s3)]),
+            &HashSet::from([t2]),
+            None,
+            Some(3),
+            &hnsw,
+            &parts,
+            false,
+        );
+        assert_eq!(retained, HashSet::from([pack_ivf_id(t1, s1)]));
+
+        // Overflow detection at `MAX_IVF_DELTA_IDS`.
+        let mut full = HashSet::with_capacity(MAX_IVF_DELTA_IDS);
+        for n in 0..MAX_IVF_DELTA_IDS {
+            let mut key = [0u8; 24];
+            key[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            full.insert(key);
+        }
+        assert!(
+            note_indexed_for_dim(&mut full, &mut tenants, 3, t1, s1, 3, tags_a),
+            "exceeding MAX_IVF_DELTA_IDS must signal overflow"
+        );
+        // Existing tracked ID still updates without signaling overflow.
+        let existing_t = TraceId([0u8; 16]);
+        let existing_s = SpanId([0u8; 8]);
+        assert!(!note_indexed_for_dim(
+            &mut full,
+            &mut tenants,
+            3,
+            existing_t,
+            existing_s,
+            3,
+            tags_a
+        ));
+    }
+
+    #[test]
     fn forget_erased_drops_named_ids_and_erased_traces_only() {
         let mut delta: HashSet<[u8; 24]> = [1u8, 2, 3, 4]
             .iter()

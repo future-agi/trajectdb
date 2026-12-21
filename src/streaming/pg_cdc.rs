@@ -7407,6 +7407,12 @@ struct PgPublicationTableFilter {
     /// `Some(set)` when PostgreSQL 15+ `pg_publication_tables.attnames` lists published columns.
     /// `None` on PostgreSQL < 15, minimal mock servers, or when any publication entry is unfiltered.
     published_columns: Option<BTreeSet<String>>,
+    /// `true` only when every matching publication entry for this table declared an explicit
+    /// PostgreSQL 15+ column list (`pg_publication_rel.prattrs IS NOT NULL`). When `false`,
+    /// `pg_publication_tables.attnames` still omits generated columns on PostgreSQL 15–17 even
+    /// though the user published the whole table (`FOR TABLE t` / `FOR ALL TABLES`), so
+    /// unpublished generated columns must still fail closed.
+    has_explicit_column_list: bool,
     /// `Some(expr)` when PostgreSQL 15+ `pg_publication_tables.rowfilter` restricts published rows.
     /// Multiple non-null filters for the same table are combined with `OR`; if any publication entry
     /// has a `NULL` row filter, all rows are published (`None`).
@@ -7465,32 +7471,42 @@ fn parse_pg_pub_attnames(raw: &str) -> Result<BTreeSet<String>> {
     Ok(cols)
 }
 
+type PgPublicationTableRow = (String, String, Option<String>, Option<String>, Option<bool>);
+
 fn merge_pg_publication_table_rows(
-    rows: &[(String, String, Option<String>, Option<String>)],
+    rows: &[PgPublicationTableRow],
 ) -> Result<BTreeMap<String, PgPublicationTableFilter>> {
-    type PubRuleSpecs<'a> = Vec<(&'a Option<String>, &'a Option<String>)>;
+    type PubRuleSpecs<'a> = Vec<(&'a Option<String>, &'a Option<String>, Option<bool>)>;
     let mut grouped: BTreeMap<String, PubRuleSpecs<'_>> = BTreeMap::new();
-    for (schema, table, attnames, rowfilter) in rows {
+    for (schema, table, attnames, rowfilter, explicit_col_list) in rows {
         grouped
             .entry(format!("{schema}.{table}"))
             .or_default()
-            .push((attnames, rowfilter));
+            .push((attnames, rowfilter, *explicit_col_list));
     }
     let mut out = BTreeMap::new();
     for (key, entries) in grouped {
         let mut published_columns: Option<BTreeSet<String>> = Some(BTreeSet::new());
+        let mut has_explicit_column_list = true;
         let mut saw_unfiltered_rows = false;
         let mut row_filters: Vec<String> = Vec::new();
-        for (attnames_opt, rowfilter_opt) in entries {
+        for (attnames_opt, rowfilter_opt, explicit_opt) in entries {
             match attnames_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(raw) => {
                     let parsed = parse_pg_pub_attnames(raw)?;
                     if let Some(ref mut acc) = published_columns {
                         acc.extend(parsed);
                     }
+                    // When the server reported `prattrs IS NOT NULL`, honor it directly; when
+                    // absent (e.g. legacy 4-column mock rows), treat a supplied `attnames` list
+                    // as explicit so existing unit tests stay unchanged.
+                    if explicit_opt == Some(false) {
+                        has_explicit_column_list = false;
+                    }
                 }
                 None => {
                     published_columns = None;
+                    has_explicit_column_list = false;
                 }
             }
             match rowfilter_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -7521,6 +7537,7 @@ fn merge_pg_publication_table_rows(
             key,
             PgPublicationTableFilter {
                 published_columns,
+                has_explicit_column_list,
                 row_filter,
             },
         );
@@ -7586,6 +7603,9 @@ pub struct PgMirrorRunner {
     /// True when the connected PostgreSQL 18+ publication publishes stored generated columns
     /// (`pg_publication.pubgencols = 's'`).
     pub_publishes_stored_generated: AtomicBool,
+    /// True once `pub_publishes_stored_generated` has been queried for the active connection /
+    /// publication so repeated table introspections and live attnum lookups reuse the cached value.
+    pub_publishes_stored_generated_checked: AtomicBool,
     /// Tracks whether the DLQ table has already been created lazily.
     dlq_initialized: AtomicBool,
     /// True when the connected PostgreSQL server exposes full `pg_publication.oid` catalog columns
@@ -7715,6 +7735,7 @@ impl PgMirrorRunner {
             pub_filters_supported: AtomicBool::new(true),
             pub_table_filters: Mutex::new(BTreeMap::new()),
             pub_publishes_stored_generated: AtomicBool::new(false),
+            pub_publishes_stored_generated_checked: AtomicBool::new(false),
             dlq_initialized: AtomicBool::new(false),
             pg_catalog_available: AtomicBool::new(false),
             checkpoint_loaded: AtomicBool::new(checkpoint_loaded),
@@ -9329,8 +9350,14 @@ impl PgMirrorRunner {
             return Ok(BTreeMap::new());
         }
         let q = format!(
-            "SELECT schemaname, tablename, array_to_json(attnames)::text, rowfilter \
-             FROM pg_publication_tables WHERE pubname = '{}' ORDER BY schemaname, tablename",
+            "SELECT pt.schemaname, pt.tablename, array_to_json(pt.attnames)::text, pt.rowfilter, \
+             EXISTS (SELECT 1 FROM pg_publication p \
+                     JOIN pg_publication_rel pr ON pr.prpubid = p.oid \
+                     JOIN pg_class c ON (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid))) \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE p.pubname = pt.pubname AND n.nspname = pt.schemaname \
+                       AND c.relname = pt.tablename AND pr.prattrs IS NOT NULL)::text \
+             FROM pg_publication_tables pt WHERE pt.pubname = '{}' ORDER BY pt.schemaname, pt.tablename",
             self.cfg.publication_name
         );
         let res = match sql_conn.simple_query(&q) {
@@ -9344,7 +9371,7 @@ impl PgMirrorRunner {
             }
             Err(e) => return Err(e),
         };
-        let mut raw_rows: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        let mut raw_rows: Vec<PgPublicationTableRow> = Vec::new();
         if let Some(first) = res.first() {
             for row in &first.rows {
                 if let (Some(Some(s)), Some(Some(t))) = (row.first(), row.get(1)) {
@@ -9358,7 +9385,11 @@ impl PgMirrorRunner {
                     } else {
                         None
                     };
-                    raw_rows.push((s.clone(), t.clone(), attnames, rowfilter));
+                    let explicit_col_list = row
+                        .get(4)
+                        .and_then(|v| v.as_deref())
+                        .map(|raw| matches!(raw.trim(), "t" | "true" | "1"));
+                    raw_rows.push((s.clone(), t.clone(), attnames, rowfilter, explicit_col_list));
                 }
             }
         }
@@ -9405,6 +9436,8 @@ impl PgMirrorRunner {
         if sql_conn.server_version_num() < 180_000 {
             self.pub_publishes_stored_generated
                 .store(false, Ordering::Release);
+            self.pub_publishes_stored_generated_checked
+                .store(true, Ordering::Release);
             return false;
         }
         if !self.pg_catalog_available.load(Ordering::Acquire) {
@@ -9416,7 +9449,19 @@ impl PgMirrorRunner {
         );
         self.pub_publishes_stored_generated
             .store(publishes, Ordering::Release);
+        self.pub_publishes_stored_generated_checked
+            .store(true, Ordering::Release);
         publishes
+    }
+
+    fn ensure_publishes_stored_generated_on_conn(&self, sql_conn: &mut PgWireClient) -> bool {
+        if self
+            .pub_publishes_stored_generated_checked
+            .load(Ordering::Acquire)
+        {
+            return self.pub_publishes_stored_generated.load(Ordering::Acquire);
+        }
+        self.refresh_publishes_stored_generated_on_conn(sql_conn)
     }
 
     fn ensure_publication_and_resolve_tables(
@@ -9489,8 +9534,14 @@ impl PgMirrorRunner {
             out
         } else {
             let pg15_query = format!(
-                "SELECT schemaname, tablename, array_to_json(attnames)::text, rowfilter \
-                 FROM pg_publication_tables WHERE pubname = '{}' ORDER BY schemaname, tablename",
+                "SELECT pt.schemaname, pt.tablename, array_to_json(pt.attnames)::text, pt.rowfilter, \
+                 EXISTS (SELECT 1 FROM pg_publication p \
+                         JOIN pg_publication_rel pr ON pr.prpubid = p.oid \
+                         JOIN pg_class c ON (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid))) \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE p.pubname = pt.pubname AND n.nspname = pt.schemaname \
+                           AND c.relname = pt.tablename AND pr.prattrs IS NOT NULL)::text \
+                 FROM pg_publication_tables pt WHERE pt.pubname = '{}' ORDER BY pt.schemaname, pt.tablename",
                 self.cfg.publication_name
             );
             let pg14_query = format!(
@@ -9516,7 +9567,7 @@ impl PgMirrorRunner {
             };
             let mut out = Vec::new();
             let mut seen_tables: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut filter_rows: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+            let mut filter_rows: Vec<PgPublicationTableRow> = Vec::new();
             if let Some(first) = res.first() {
                 for row in &first.rows {
                     if let (Some(Some(s)), Some(Some(t))) = (row.first(), row.get(1)) {
@@ -9526,11 +9577,16 @@ impl PgMirrorRunner {
                             out.push((s.clone(), t.clone()));
                         }
                         if row.len() >= 4 {
+                            let explicit_col_list = row
+                                .get(4)
+                                .and_then(|v| v.as_deref())
+                                .map(|raw| matches!(raw.trim(), "t" | "true" | "1"));
                             filter_rows.push((
                                 s.clone(),
                                 t.clone(),
                                 row.get(2).and_then(|v| v.clone()),
                                 row.get(3).and_then(|v| v.clone()),
+                                explicit_col_list,
                             ));
                         }
                     }
@@ -9703,7 +9759,7 @@ impl PgMirrorRunner {
     ) -> Result<PgMirroredTableMeta> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
-        let publishes_stored_generated = self.refresh_publishes_stored_generated_on_conn(sql_conn);
+        let publishes_stored_generated = self.ensure_publishes_stored_generated_on_conn(sql_conn);
         let cols_q = pg_cdc_attribute_query(
             schema,
             pg_table,
@@ -9711,9 +9767,11 @@ impl PgMirrorRunner {
         );
         let cols_res = sql_conn.simple_query(&cols_q)?;
         let key = format!("{schema}.{pg_table}");
-        let published_cols = self
-            .cached_pub_table_filter(&key)
-            .and_then(|f| f.published_columns);
+        let pub_filter = self.cached_pub_table_filter(&key);
+        let published_cols = pub_filter.as_ref().and_then(|f| f.published_columns.clone());
+        let has_explicit_col_list = pub_filter
+            .as_ref()
+            .is_some_and(|f| f.has_explicit_column_list);
         let mut columns = Vec::new();
         let mut attribute_names = Vec::new();
         let mut unsupported_generated_cols = Vec::new();
@@ -9724,22 +9782,32 @@ impl PgMirrorRunner {
                     .first()
                     .and_then(|x| x.as_deref())
                     .ok_or_else(|| DbError::Storage("missing attname in pg_attribute".into()))?;
-                if let Some(ref allowed_cols) = published_cols
-                    && !allowed_cols.contains(name)
-                {
-                    continue;
-                }
-                attribute_names.push(name.to_string());
                 let attgenerated = row
                     .get(5)
                     .and_then(|x| x.as_deref())
                     .map(str::trim)
                     .unwrap_or("");
-                if !attgenerated.is_empty()
-                    && !(attgenerated == "s" && publishes_stored_generated)
-                {
-                    unsupported_generated_cols.push(name.to_string());
-                    continue;
+                let excluded_by_pub = published_cols
+                    .as_ref()
+                    .is_some_and(|allowed_cols| !allowed_cols.contains(name));
+                if !attgenerated.is_empty() {
+                    // On PostgreSQL 15–17, `pg_publication_tables.attnames` always omits generated
+                    // columns even when the publication has no column list (`FOR TABLE t` /
+                    // `FOR ALL TABLES`). Only skip a generated column when the publication
+                    // explicitly declared a column list (`prattrs IS NOT NULL`) that omits it.
+                    if has_explicit_col_list && excluded_by_pub {
+                        continue;
+                    }
+                    attribute_names.push(name.to_string());
+                    if !(attgenerated == "s" && publishes_stored_generated) {
+                        unsupported_generated_cols.push(name.to_string());
+                        continue;
+                    }
+                } else {
+                    if excluded_by_pub {
+                        continue;
+                    }
+                    attribute_names.push(name.to_string());
                 }
                 validate_pg_ident(name, "column")?;
                 let oid: u32 = row
@@ -12873,7 +12941,7 @@ impl PgMirrorRunner {
     ) -> Result<BTreeMap<String, i16>> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
-        let publishes_stored_generated = self.refresh_publishes_stored_generated_on_conn(sql_conn);
+        let publishes_stored_generated = self.ensure_publishes_stored_generated_on_conn(sql_conn);
         let q = pg_cdc_live_attnums_query(schema, pg_table, publishes_stored_generated);
         let sets = sql_conn.simple_query(&q)?;
         let mut out = BTreeMap::new();
@@ -20345,12 +20413,14 @@ mod tests {
                 "cl".to_string(),
                 Some("[\"id\",\"a\"]".to_string()),
                 None,
+                Some(true),
             ),
             (
                 "public".to_string(),
                 "rf".to_string(),
                 Some("[\"id\",\"region\",\"v\"]".to_string()),
                 Some("(region = 'eu'::text)".to_string()),
+                Some(true),
             ),
             // Multi-publication union: two distinct row filters combine with OR and column lists union.
             (
@@ -20358,12 +20428,14 @@ mod tests {
                 "multi_or".to_string(),
                 Some("[\"id\",\"a\"]".to_string()),
                 Some("(region = 'eu'::text)".to_string()),
+                Some(true),
             ),
             (
                 "public".to_string(),
                 "multi_or".to_string(),
                 Some("[\"id\",\"b\"]".to_string()),
                 Some("(region = 'apac'::text)".to_string()),
+                Some(true),
             ),
             // Multi-publication where one entry has NULL rowfilter: effective row_filter is None.
             (
@@ -20371,15 +20443,17 @@ mod tests {
                 "multi_unfiltered".to_string(),
                 Some("[\"id\",\"a\"]".to_string()),
                 Some("(region = 'eu'::text)".to_string()),
+                Some(true),
             ),
             (
                 "public".to_string(),
                 "multi_unfiltered".to_string(),
                 None,
                 None,
+                Some(false),
             ),
             // PG < 15 / mock fallback: both None.
-            ("public".to_string(), "pg14".to_string(), None, None),
+            ("public".to_string(), "pg14".to_string(), None, None, None),
         ];
 
         let merged = merge_pg_publication_table_rows(&rows).unwrap();
@@ -20788,6 +20862,7 @@ mod tests {
             "public.orders".to_string(),
             PgPublicationTableFilter {
                 published_columns: Some(BTreeSet::from(["id".to_string(), "a".to_string()])),
+                has_explicit_column_list: true,
                 row_filter: None,
             },
         );
@@ -21079,6 +21154,167 @@ mod tests {
             );
             assert!(sink.ddl.lock().unwrap().is_empty(), "{label}: no DDL");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pg17_unlisted_publication_attnames_still_rejects_stored_generated_column_and_caches_pubgencols()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_pg17_attnames_gen_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Real PG 15-17 behavior: `CREATE PUBLICATION p FOR TABLE public.t` (no column list,
+        // so `prattrs IS NOT NULL` is 'f') returns `attnames = ["id","a"]` omitting stored
+        // generated column `b`. Bootstrap MUST still fail closed naming `b`!
+        let sink = Arc::new(DdlRecordingSink::default());
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_pg17_gen",
+            "pub_pg17_gen",
+            dir.join("ck17_gen.pgcd"),
+        );
+        cfg.tables = vec!["public.t".to_string()];
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        runner.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn, srv) = spawn_mock_pg_sql_client(170_000, |sql| {
+            if sql.contains("FROM pg_publication_tables") {
+                MockSqlReply::Rows(vec![vec![
+                    Some("public".to_string()),
+                    Some("t".to_string()),
+                    Some("[\"id\",\"a\"]".to_string()),
+                    None,
+                    Some("f".to_string()),
+                ]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "23", "f", "-1", "1", ""),
+                    pg_attr_row("a", "23", "t", "-1", "2", ""),
+                    pg_attr_row("b", "23", "t", "-1", "3", "s"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let _ = runner.fetch_publication_table_filters(&mut conn).unwrap();
+        let err = runner
+            .introspect_and_create_table(&mut conn, "public", "t")
+            .expect_err("PG 17 FOR TABLE public.t with stored generated column b must fail closed even though attnames omits b");
+        conn.terminate();
+        srv.join().unwrap();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "got {err:?}");
+        assert!(err.to_string().contains("[b]"), "{err}");
+        assert!(sink.ddl.lock().unwrap().is_empty());
+
+        // 2. Explicit PG 15-17 column list (`FOR TABLE public.t (id, a)`, `prattrs IS NOT NULL` = 't')
+        // intentionally excludes `b` and succeeds cleanly without `b`.
+        let sink_ex = Arc::new(DdlRecordingSink::default());
+        let mut cfg_ex = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_pg17_ex",
+            "pub_pg17_ex",
+            dir.join("ck17_ex.pgcd"),
+        );
+        cfg_ex.tables = vec!["public.t".to_string()];
+        let runner_ex = PgMirrorRunner::new(cfg_ex, sink_ex.clone()).unwrap();
+        runner_ex.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn_ex, srv_ex) = spawn_mock_pg_sql_client(170_000, |sql| {
+            if sql.contains("FROM pg_publication_tables") {
+                MockSqlReply::Rows(vec![vec![
+                    Some("public".to_string()),
+                    Some("t".to_string()),
+                    Some("[\"id\",\"a\"]".to_string()),
+                    None,
+                    Some("t".to_string()),
+                ]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "23", "f", "-1", "1", ""),
+                    pg_attr_row("a", "23", "t", "-1", "2", ""),
+                    pg_attr_row("b", "23", "t", "-1", "3", "s"),
+                ])
+            } else if sql.contains("indisprimary") {
+                MockSqlReply::Rows(vec![vec![Some("id".to_string())]])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let _ = runner_ex.fetch_publication_table_filters(&mut conn_ex).unwrap();
+        let meta = runner_ex
+            .introspect_and_create_table(&mut conn_ex, "public", "t")
+            .expect("explicit column list excluding generated column b must succeed");
+        conn_ex.terminate();
+        srv_ex.join().unwrap();
+        assert_eq!(
+            meta.columns.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            vec!["id", "a"]
+        );
+
+        // 3. Verify `pubgencols` is queried once per connection/publication and cached across
+        // repeated introspections and live attnum lookups on PG 18.
+        let sink_18 = Arc::new(DdlRecordingSink::default());
+        let cfg_18 = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_pg18_cache",
+            "pub_pg18_cache",
+            dir.join("ck18_cache.pgcd"),
+        );
+        let runner_18 = PgMirrorRunner::new(cfg_18, sink_18.clone()).unwrap();
+        runner_18.pg_catalog_available.store(true, Ordering::Release);
+        let pubgencols_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let q_cnt = Arc::clone(&pubgencols_queries);
+        let (mut conn_18, srv_18) = spawn_mock_pg_sql_client(180_000, move |sql| {
+            if sql.contains("pubgencols") {
+                q_cnt.fetch_add(1, Ordering::SeqCst);
+                MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+            } else if sql.contains("SELECT a.attname, a.attnum::bigint") {
+                MockSqlReply::Rows(vec![
+                    vec![Some("id".to_string()), Some("1".to_string())],
+                    vec![Some("b".to_string()), Some("2".to_string())],
+                ])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "23", "f", "-1", "1", ""),
+                    pg_attr_row("b", "23", "t", "-1", "2", "s"),
+                ])
+            } else if sql.contains("indisprimary") {
+                MockSqlReply::Rows(vec![vec![Some("id".to_string())]])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let _ = runner_18
+            .introspect_and_create_table(&mut conn_18, "public", "t1")
+            .unwrap();
+        let _ = runner_18
+            .introspect_and_create_table(&mut conn_18, "public", "t2")
+            .unwrap();
+        let _ = runner_18
+            .fetch_live_pg_column_attnums_on_conn(&mut conn_18, "public", "t1")
+            .unwrap();
+        conn_18.terminate();
+        srv_18.join().unwrap();
+        assert_eq!(
+            pubgencols_queries.load(Ordering::SeqCst),
+            1,
+            "pubgencols must be queried once per connection/publication and cached across calls"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

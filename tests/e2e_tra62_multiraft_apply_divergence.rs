@@ -605,7 +605,6 @@ fn test_unsupported_builtin_sql_mutation_rejected_before_log_without_halting_rep
         "INSERT INTO memories (memory_id) VALUES ('x')",
         "ALTER TABLE memories ADD COLUMN extra String",
         "TRUNCATE TABLE memories",
-        "DROP TABLE memories",
         "RENAME TABLE memories TO memories_renamed",
     ] {
         let t0 = Instant::now();
@@ -762,6 +761,78 @@ fn test_leader_not_found_proposed_at_most_once() {
         assert!(!db.is_multi_raft_apply_halted(), "replica {i} halted");
         assert_eq!(query_count(db, "t_nf"), 2, "replica {i} row count");
     }
+
+    // Built-in / namespace parity: `DELETE FROM spans` in `default` succeeds, `DELETE FROM spans`
+    // in a non-default database is rejected before the log with `NotFound` (matching single-node
+    // namespace binding without halting followers), and `DROP TABLE <builtin>` keeps v1.12.0 no-op.
+    let def_spans_receipt = router
+        .propose_ddl_quorum(
+            0,
+            "DELETE FROM spans WHERE name = 'nonexistent_span'".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("DELETE FROM spans in default database must succeed");
+    wait_all_replicas_applied(&nodes, def_spans_receipt.index, Duration::from_secs(5));
+    let create_db_receipt = router
+        .propose_ddl_quorum(0, "CREATE DATABASE alt_db".into(), None, Duration::from_secs(5))
+        .expect("create alt_db");
+    wait_all_replicas_applied(&nodes, create_db_receipt.index, Duration::from_secs(5));
+    let alt_spans_err = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/query".into(),
+            "database=alt_db".into(),
+            br#"{"query":"DELETE FROM spans WHERE name = 'nonexistent_span'"}"#,
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect_err("DELETE FROM spans in alt_db must match single-node NotFound");
+    assert!(
+        matches!(alt_spans_err, DbError::NotFound(_)),
+        "expected NotFound for alt_db.spans, got {alt_spans_err:?}"
+    );
+    let drop_mem_receipt = router
+        .propose_ddl_quorum(0, "DROP TABLE memories".into(), None, Duration::from_secs(5))
+        .expect("DROP TABLE memories admin no-op must preserve v1.12.0 behavior");
+    wait_all_replicas_applied(&nodes, drop_mem_receipt.index, Duration::from_secs(5));
+
+    // Non-vacuous AC3: a statement whose target exists (so leader pre-check admits it)
+    // but whose referenced source table is missing fails with `NotFound` AT APPLY TIME on
+    // the leader. Verify it enters the Raft log ONCE (`commit_index` grows by exactly 1)
+    // and the router returns `NotFound` immediately without re-proposing.
+    let (leader_idx, pre_apply_nf_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let before_apply_nf_commit = pre_apply_nf_st.commit_index;
+    let apply_nf_start = Instant::now();
+    let apply_nf_err = router
+        .propose_ddl_quorum(
+            0,
+            "DELETE FROM t_nf WHERE id IN (SELECT missing_col FROM missing_source_tbl_ac3)".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect_err("apply-time missing subquery source must return NotFound");
+    assert!(
+        apply_nf_start.elapsed() < Duration::from_secs(5),
+        "apply-time NotFound took too long: {:?}",
+        apply_nf_start.elapsed()
+    );
+    assert!(
+        matches!(apply_nf_err, DbError::NotFound(_)),
+        "expected apply-time NotFound, got {apply_nf_err:?}"
+    );
+    let after_apply_nf_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    assert_eq!(
+        after_apply_nf_commit,
+        before_apply_nf_commit + 1,
+        "apply-time NotFound must be proposed into the Raft log exactly once (not 0 and not retried): before={before_apply_nf_commit} after={after_apply_nf_commit}"
+    );
+    assert!(
+        !dbs[leader_idx].is_multi_raft_apply_halted(),
+        "leader must record locally proposed apply-time NotFound without halting"
+    );
 
     for n in &nodes {
         n.stop();

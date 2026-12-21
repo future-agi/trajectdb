@@ -6477,7 +6477,7 @@ pub(crate) fn execute_statement_inner(
                             old_name,
                             new_name,
                         } => {
-                            if !old_name.eq_ignore_ascii_case(&new_name)
+                            if old_name != new_name
                                 && !crate::cluster::apply_level::replicated_apply_below(
                                     crate::cluster::apply_level::LEVEL_MV_RENAME_COLUMN_GUARD,
                                 )
@@ -6488,11 +6488,7 @@ pub(crate) fn execute_statement_inner(
                                     caller.is_admin,
                                     caller.tenant_scope.as_deref(),
                                 )?;
-                                if schema
-                                    .columns
-                                    .iter()
-                                    .any(|c| c.name.eq_ignore_ascii_case(&old_name))
-                                {
+                                if schema.columns.iter().any(|c| c.name == old_name) {
                                     let deps = db
                                         .mv_catalog()
                                         .views_referencing_custom_column(&actual_name, &old_name)?;
@@ -7284,22 +7280,6 @@ pub(crate) fn execute_statement_inner(
                     return Ok(ok_status_res(&format!("DROP TABLE {name}"), 0, start));
                 }
                 return Err(DbError::NotFound(format!("table '{database}.{name}' not found")));
-            }
-            if !if_exists
-                && builtin_unsupported_dml_invalid_arg_enabled()
-                && {
-                    let guard = db
-                        .inner
-                        .read()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                    load_effective_table_in(&guard, session_id, &name.to_ascii_lowercase())?
-                        .is_none()
-                }
-                && is_known_builtin_or_mv(db, &name)?
-            {
-                return Err(DbError::InvalidArgument(format!(
-                    "DROP TABLE is not supported on table '{name}'"
-                )));
             }
             if !caller.is_admin {
                 return Err(DbError::PermissionDenied(format!(
@@ -35565,11 +35545,26 @@ fn execute_select_leaf_inner(
                         }
                     }
                     for pol in required_mv_policies {
-                        let already_enforced = !pol.filter_value.eq_ignore_ascii_case("NULL")
-                            && mv_def.rls_filters.iter().any(|(col, val)| {
-                                col.eq_ignore_ascii_case(&pol.filter_column)
-                                    && val == &pol.filter_value
-                            });
+                        let is_tenant_scope_col = matches!(
+                            pol.filter_column.to_ascii_lowercase().as_str(),
+                            "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                        );
+                        let enforced_by_scope = mv_scoped_to_caller
+                            && is_tenant_scope_col
+                            && matches!(
+                                mv_def.source_table,
+                                MvSourceTable::Spans | MvSourceTable::Scores
+                            )
+                            && mv_def
+                                .tenant_scope
+                                .as_deref()
+                                .is_some_and(|mt| mt.eq_ignore_ascii_case(&pol.filter_value));
+                        let already_enforced = enforced_by_scope
+                            || (!pol.filter_value.eq_ignore_ascii_case("NULL")
+                                && mv_def.rls_filters.iter().any(|(col, val)| {
+                                    col.eq_ignore_ascii_case(&pol.filter_column)
+                                        && val == &pol.filter_value
+                                }));
                         if already_enforced {
                             continue;
                         }
@@ -36984,7 +36979,13 @@ fn execute_select_leaf_inner(
                 } else {
                     let cols = mv.columns.clone();
                     let mut mv_rows = mv.rows;
+                    let is_mv_owner = active_role.is_some_and(|role_name| {
+                        mv.owner_role
+                            .as_deref()
+                            .is_some_and(|owner| owner.eq_ignore_ascii_case(role_name))
+                    });
                     if !caller_is_admin
+                        && !is_mv_owner
                         && !crate::cluster::apply_level::replicated_apply_below(
                             crate::cluster::apply_level::LEVEL_MV_SNAPSHOT_RLS,
                         )

@@ -432,6 +432,7 @@ impl TrajectDb {
                     vector: rebuilt.vector,
                     vector_partitions: rebuilt.vector_partitions,
                     vector_partition_dims: rebuilt.vector_partition_dims,
+                    skipped_explicit_dims: HashSet::new(),
                     compression_profile: db.config.compression_profile,
                     remote_ivf_dim: remote_dim,
                     ivf_vector: next_ivf,
