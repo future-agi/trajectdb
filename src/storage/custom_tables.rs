@@ -5139,7 +5139,9 @@ impl CustomColType {
             ));
         }
         if let Some(inner) = strip_wrapper(s, "Tuple") {
-            let parts = split_top_level_comma(inner);
+            let allow_quoted_fields =
+                !crate::cluster::apply_level::legacy_quoted_tuple_fields_active();
+            let parts = split_top_level_comma_mode(inner, allow_quoted_fields);
             if parts.is_empty() || (parts.len() == 1 && parts[0].is_empty()) {
                 return Err(DbError::InvalidArgument(format!(
                     "Tuple requires at least 1 element type: '{s}'"
@@ -5152,12 +5154,18 @@ impl CustomColType {
                         "empty Tuple element in '{s}'"
                     )));
                 }
-                // Support both unnamed `Tuple(Int64, String)` and named `Tuple(a Int64, b String)`
+                // Support unnamed `Tuple(Int64, String)` and named `Tuple(a Int64, b String)`
+                // (with quoted field names gated under apply level during replicated apply).
                 match Self::parse_ch_type_depth(part, depth + 1) {
                     Ok(ty) => elems.push(ty),
                     Err(_) => {
-                        if let Some((_name, rest)) = part.split_once(char::is_whitespace) {
-                            elems.push(Self::parse_ch_type_depth(rest.trim(), depth + 1)?);
+                        let rest = if allow_quoted_fields {
+                            strip_named_tuple_field(part)
+                        } else {
+                            part.split_once(char::is_whitespace).map(|(_, r)| r.trim())
+                        };
+                        if let Some(ty_part) = rest {
+                            elems.push(Self::parse_ch_type_depth(ty_part, depth + 1)?);
                         } else {
                             return Err(DbError::InvalidArgument(format!(
                                 "invalid Tuple element '{part}' in '{s}'"
@@ -6147,38 +6155,85 @@ pub(crate) fn strip_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn split_top_level_comma(s: &str) -> Vec<&str> {
+    split_top_level_comma_mode(s, false)
+}
+
+fn split_top_level_comma_mode(s: &str, allow_ident_quotes: bool) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
-    let mut in_quote = false;
+    let mut quote: Option<u8> = None;
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\\' && in_quote && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        match b {
-            b'\'' => {
-                if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
                     i += 2;
                     continue;
                 }
-                in_quote = !in_quote;
+                quote = None;
             }
-            b'(' if !in_quote => depth += 1,
-            b')' if !in_quote => depth = depth.saturating_sub(1),
-            b',' if !in_quote && depth == 0 => {
-                parts.push(s[start..i].trim());
-                start = i + 1;
+        } else {
+            match b {
+                b'\'' => quote = Some(b),
+                b'"' | b'`' if allow_ident_quotes => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(s[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
             }
-            _ => {}
         }
         i += 1;
     }
     parts.push(s[start..].trim());
     parts
+}
+
+fn strip_named_tuple_field(part: &str) -> Option<&str> {
+    let s = part.trim();
+    let bytes = s.as_bytes();
+    if let Some(&first) = bytes.first()
+        && (first == b'`' || first == b'"')
+    {
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == first {
+                if i + 1 < bytes.len() && bytes[i + 1] == first {
+                    i += 2;
+                    continue;
+                }
+                let rest = s[i + 1..].trim();
+                return (!rest.is_empty() && !rest.starts_with('(') && !rest.starts_with('='))
+                    .then_some(rest);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let (lead, rest) = s.split_once(char::is_whitespace)?;
+    let rest = rest.trim();
+    (!lead.is_empty()
+        && !lead.contains('(')
+        && !lead.contains(')')
+        && !lead.contains('\'')
+        && !lead.contains(',')
+        && !rest.is_empty()
+        && !rest.starts_with('(')
+        && !rest.starts_with('='))
+    .then_some(rest)
 }
 
 /// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
