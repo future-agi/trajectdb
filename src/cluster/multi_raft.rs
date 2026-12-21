@@ -448,6 +448,35 @@ type HaltReasonsByDb = HashMap<usize, BTreeMap<u32, &'static str>>;
 static HALTED_SHARD_REASONS_BY_DB: std::sync::LazyLock<Mutex<HaltReasonsByDb>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+type ShardApplyLevelsByDb = HashMap<usize, BTreeMap<u32, u32>>;
+static SHARD_APPLY_LEVELS_BY_DB: std::sync::LazyLock<Mutex<ShardApplyLevelsByDb>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn set_db_shard_active_apply_level(db: &TrajectDb, shard_id: u32, level: Option<u32>) {
+    let key = halt_reasons_key(db);
+    let min_level = if let Ok(mut map) = SHARD_APPLY_LEVELS_BY_DB.lock() {
+        match level {
+            Some(lvl) => {
+                map.entry(key).or_default().insert(shard_id, lvl);
+            }
+            None => {
+                if let Some(shards) = map.get_mut(&key) {
+                    shards.remove(&shard_id);
+                    if shards.is_empty() {
+                        map.remove(&key);
+                    }
+                }
+            }
+        }
+        map.get(&key)
+            .and_then(|shards| shards.values().copied().min())
+            .unwrap_or(0)
+    } else {
+        level.unwrap_or(0)
+    };
+    db.set_multi_raft_active_apply_level(min_level);
+}
+
 fn halt_reasons_key(db: &TrajectDb) -> usize {
     Arc::as_ptr(&db.multi_raft_apply_halted_flag()) as usize
 }
@@ -6200,6 +6229,7 @@ pub type MultiRaftGroup = ShardRaftGroup;
 impl Drop for ShardRaftGroup {
     fn drop(&mut self) {
         set_db_shard_apply_halted(&self.db, self.shard_id, false);
+        set_db_shard_active_apply_level(&self.db, self.shard_id, None);
     }
 }
 
@@ -6425,6 +6455,7 @@ impl ShardRaftGroup {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
             .eval_lsm
             .retain_raft_tombstones = true;
+        set_db_shard_active_apply_level(&cfg.db, cfg.shard_id, Some(active_apply_level));
 
         Ok(Arc::new(Self {
             shard_id: cfg.shard_id,
@@ -7958,6 +7989,11 @@ impl ShardRaftGroup {
                 let ok = resp.success;
                 let persisted_owned = if ok {
                     rt.active_apply_level = rt.active_apply_level.max(snap_apply_level);
+                    set_db_shard_active_apply_level(
+                        &self.db,
+                        self.shard_id,
+                        Some(rt.active_apply_level),
+                    );
                     rt.persisted_applied_index =
                         rt.persisted_applied_index.max(req.last_included_index);
                     rt.applied_terms
@@ -8360,6 +8396,11 @@ impl ShardRaftGroup {
             let mut features_to_persist = None;
             if ok {
                 rt.active_apply_level = rt.active_apply_level.max(session.apply_level);
+                set_db_shard_active_apply_level(
+                    &self.db,
+                    self.shard_id,
+                    Some(rt.active_apply_level),
+                );
                 rt.persisted_applied_index =
                     rt.persisted_applied_index.max(req.last_included_index);
                 rt.applied_terms
@@ -9572,6 +9613,7 @@ impl ShardRaftGroup {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         if level > rt.active_apply_level {
             rt.active_apply_level = level;
+            set_db_shard_active_apply_level(&self.db, self.shard_id, Some(level));
         }
         Ok(())
     }

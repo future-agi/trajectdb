@@ -17442,13 +17442,12 @@ fn resolve_branch_tenant_filter_scoped(
     principal: &AuthenticatedPrincipal,
     requested_tenant: Option<&str>,
 ) -> crate::error::Result<Option<crate::engine::BranchTenantScope>> {
-    if crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_BRANCH_QUALIFIED_TENANT,
-    ) {
+    if db.use_legacy_branch_tenant_keys() {
         return Ok(
             resolve_v190_tenant_filter(db, principal, requested_tenant)?.map(|t| {
                 crate::engine::BranchTenantScope {
-                    canonical: t,
+                    canonical: t.clone(),
+                    filter_spec: t,
                     legacy_bare: None,
                 }
             }),
@@ -17470,7 +17469,8 @@ fn resolve_branch_tenant_filter_scoped(
 
     if principal.is_superuser {
         return Ok(req_clean.map(|c| crate::engine::BranchTenantScope {
-            canonical: c,
+            canonical: c.clone(),
+            filter_spec: c,
             legacy_bare: None,
         }));
     }
@@ -17496,13 +17496,15 @@ fn resolve_branch_tenant_filter_scoped(
         pairs.sort();
         pairs.dedup();
         if !pairs.is_empty() {
-            let canonical = pairs
+            let raw_canonical = pairs
                 .iter()
                 .map(|(col, val)| format!("{col}={val}"))
                 .collect::<Vec<_>>()
                 .join(";");
+            let canonical = crate::engine::canonical_branch_tenant_key(&raw_canonical);
             if let Some(ref req) = req_clean {
                 let allowed = req == &canonical
+                    || req == &raw_canonical
                     || pairs.iter().any(|(_, val)| val == req)
                     || pairs.iter().any(|(col, val)| req == &format!("{col}={val}"));
                 if !allowed {
@@ -17511,27 +17513,22 @@ fn resolve_branch_tenant_filter_scoped(
                     )));
                 }
             }
-            let all_policies = {
+            let durable_policies = {
                 let guard = db
                     .inner
                     .read()
                     .map_err(|e| crate::error::DbError::LockPoisoned(e.to_string()))?;
-                guard.all_policies_effective()?
+                guard.eval_lsm.all_policies()?
             };
-            let oidc_col = db
-                .oidc_verifier()
-                .config_snapshot()
-                .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
             let legacy_bare = crate::query::executor::legacy_bare_branch_tenant_if_unambiguous(
-                &all_policies,
-                oidc_col.as_deref(),
-                &canonical,
+                &durable_policies,
+                &raw_canonical,
                 &pairs,
                 req_clean.as_deref(),
             );
             return Ok(Some(crate::engine::BranchTenantScope {
                 canonical,
+                filter_spec: raw_canonical,
                 legacy_bare,
             }));
         }
@@ -17544,7 +17541,8 @@ fn resolve_branch_tenant_filter_scoped(
     }
 
     Ok(req_clean.map(|c| crate::engine::BranchTenantScope {
-        canonical: c,
+        canonical: c.clone(),
+        filter_spec: c,
         legacy_bare: None,
     }))
 }
@@ -17558,6 +17556,7 @@ fn resolve_branch_tenant_required_scoped(
         resolve_branch_tenant_filter_scoped(db, principal, requested_tenant)?.unwrap_or_else(
             || crate::engine::BranchTenantScope {
                 canonical: crate::storage::branching::DEFAULT_TENANT_ID.to_string(),
+                filter_spec: crate::storage::branching::DEFAULT_TENANT_ID.to_string(),
                 legacy_bare: None,
             },
         ),

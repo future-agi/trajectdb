@@ -9029,20 +9029,32 @@ pub(crate) fn execute_statement_inner(
             Ok(ok_status_res(&format!("PREPARE {name}"), 1, start))
         }
         Statement::ExecutePrepared { name, params } => {
-            let dialect = if qctx.clickhouse_dialect {
-                crate::query::lexer::SqlDialect::ClickHouse
+            if crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT,
+            ) {
+                db.execute_prepared_in_database(
+                    &name,
+                    &params,
+                    active_role,
+                    session_id,
+                    qctx.active_database.as_deref(),
+                )
             } else {
-                crate::query::lexer::SqlDialect::Standard
-            };
-            db.execute_prepared_in_database_with_dialect(
-                &name,
-                &params,
-                active_role,
-                session_id,
-                qctx.active_database.as_deref(),
-                dialect,
-                qctx.pg_dialect,
-            )
+                let dialect = if qctx.clickhouse_dialect {
+                    crate::query::lexer::SqlDialect::ClickHouse
+                } else {
+                    crate::query::lexer::SqlDialect::Standard
+                };
+                db.execute_prepared_in_database_with_dialect(
+                    &name,
+                    &params,
+                    active_role,
+                    session_id,
+                    qctx.active_database.as_deref(),
+                    dialect,
+                    qctx.pg_dialect,
+                )
+            }
         }
         Statement::DeallocatePrepared { name } => {
             db.deallocate_prepared_as_role(&name, active_role)?;
@@ -10999,6 +11011,16 @@ pub(crate) fn execute_statement_inner(
                     return Err(DbError::PermissionDenied(format!(
                         "permission denied: role '{rn}' is bound by row-level security and lacks span ownership scope for PURGE TRACE"
                     )));
+                }
+                if db.has_pending_cold_segments()? {
+                    let msg = "cannot complete trace purge while cold segment(s) are detached; attach cold object store first".to_string();
+                    let is_replicated = crate::engine::in_replicated_apply()
+                        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+                    return Err(if is_replicated {
+                        DbError::Storage(msg)
+                    } else {
+                        DbError::InvalidArgument(msg)
+                    });
                 }
                 let spans = db.get_trace_spans(&tid)?;
                 if spans.is_empty()
@@ -15218,15 +15240,16 @@ pub(crate) fn resolve_merkle_tenant_scope(
 
 /// Return the caller's pre-upgrade bare branch tenant key if and only if:
 /// 1. It is not the reserved unscoped admin `"default"` namespace and contains no `'='`, AND
-/// 2. No role with a different canonical RLS scope in `all_policies` uses that bare value on
-///    `spans` / `*`.
+/// 2. No durable replicated RBAC role (excluding node-local `oidc_*` / `ephemeral_policies`)
+///    with a different canonical RLS scope uses that bare value on `spans` / `*`.
 ///
 /// This keeps existing single-column and admin-created bare branches reachable across upgrade
-/// while guaranteeing roles on different RLS columns (or `project_id = 'default'`) never collide.
+/// while guaranteeing roles on different RLS columns (or `project_id = 'default'`) never collide
+/// and every Multi-Raft replica makes the exact same deterministic decision without consulting
+/// node-local OIDC state.
 pub(crate) fn legacy_bare_branch_tenant_if_unambiguous(
-    all_policies: &[RlsPolicy],
-    oidc_col: Option<&str>,
-    canonical: &str,
+    durable_policies: &[RlsPolicy],
+    raw_canonical: &str,
     pairs: &[(String, String)],
     requested_bare: Option<&str>,
 ) -> Option<String> {
@@ -15246,7 +15269,6 @@ pub(crate) fn legacy_bare_branch_tenant_if_unambiguous(
                 "workspace_id" => Some(3),
                 "customer_id" => Some(4),
                 "user_id" => Some(5),
-                c if oidc_col == Some(c) => Some(6),
                 _ => None,
             };
             if let Some(p) = prio {
@@ -15271,13 +15293,17 @@ pub(crate) fn legacy_bare_branch_tenant_if_unambiguous(
     if candidate.is_empty()
         || candidate == crate::storage::branching::DEFAULT_TENANT_ID
         || candidate.contains('=')
-        || candidate == canonical
+        || candidate == raw_canonical
+        || candidate.len() > crate::storage::branching::MAX_TENANT_ID_LEN
     {
         return None;
     }
 
     let mut by_role: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    for p in all_policies {
+    for p in durable_policies {
+        if p.policy_name.starts_with("oidc_rls_") || p.role_name.starts_with("oidc_") {
+            continue;
+        }
         if p.table_name == "spans" || p.table_name == "*" {
             let col_low = p.filter_column.trim().to_ascii_lowercase();
             let val = p.filter_value.trim().to_string();
@@ -15297,7 +15323,7 @@ pub(crate) fn legacy_bare_branch_tenant_if_unambiguous(
             .map(|(c, v)| format!("{c}={v}"))
             .collect::<Vec<_>>()
             .join(";");
-        if other_canonical != canonical && rpairs.iter().any(|(_, v)| v == &candidate) {
+        if other_canonical != raw_canonical && rpairs.iter().any(|(_, v)| v == &candidate) {
             return None;
         }
     }
@@ -15308,20 +15334,20 @@ pub(crate) fn legacy_bare_branch_tenant_if_unambiguous(
 /// Resolve the branch catalog tenant namespace (canonical column-qualified key plus optional
 /// unambiguous legacy bare-value fallback) for a SQL or REST branch operation.
 ///
-/// Below [`crate::cluster::apply_level::LEVEL_BRANCH_QUALIFIED_TENANT`] during replicated apply,
-/// preserves the level-1 bare-value resolver for mixed-version Raft parity.
+/// Below [`crate::cluster::apply_level::LEVEL_BRANCH_QUALIFIED_TENANT`] during replicated apply
+/// (or on direct reads against a Multi-Raft shard held below level 2), preserves the level-1
+/// bare-value resolver for mixed-version Raft parity.
 pub(crate) fn resolve_branch_tenant_scope_full(
     db: &TrajectDb,
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
 ) -> Result<Option<crate::engine::BranchTenantScope>> {
-    if crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_BRANCH_QUALIFIED_TENANT,
-    ) {
+    if db.use_legacy_branch_tenant_keys() {
         return Ok(
             resolve_merkle_tenant_scope(db, requested_tenant, active_role)?.map(|t| {
                 crate::engine::BranchTenantScope {
-                    canonical: t,
+                    canonical: t.clone(),
+                    filter_spec: t,
                     legacy_bare: None,
                 }
             }),
@@ -15343,7 +15369,8 @@ pub(crate) fn resolve_branch_tenant_scope_full(
 
     let Some(role_name) = active_role else {
         return Ok(req_clean.map(|c| crate::engine::BranchTenantScope {
-            canonical: c,
+            canonical: c.clone(),
+            filter_spec: c,
             legacy_bare: None,
         }));
     };
@@ -15359,7 +15386,8 @@ pub(crate) fn resolve_branch_tenant_scope_full(
     };
     if role.is_superuser {
         return Ok(req_clean.map(|c| crate::engine::BranchTenantScope {
-            canonical: c,
+            canonical: c.clone(),
+            filter_spec: c,
             legacy_bare: None,
         }));
     }
@@ -15372,6 +15400,7 @@ pub(crate) fn resolve_branch_tenant_scope_full(
     }
 
     let all_policies = guard.all_policies_effective()?;
+    let durable_policies = guard.eval_lsm.all_policies()?;
     let mut pairs: Vec<(String, String)> = Vec::new();
     for p in &all_policies {
         if p.role_name.eq_ignore_ascii_case(role_name)
@@ -15388,13 +15417,15 @@ pub(crate) fn resolve_branch_tenant_scope_full(
     pairs.dedup();
 
     if !pairs.is_empty() {
-        let canonical = pairs
+        let raw_canonical = pairs
             .iter()
             .map(|(col, val)| format!("{col}={val}"))
             .collect::<Vec<_>>()
             .join(";");
+        let canonical = crate::engine::canonical_branch_tenant_key(&raw_canonical);
         if let Some(ref req) = req_clean {
             let allowed = req == &canonical
+                || req == &raw_canonical
                 || pairs.iter().any(|(_, val)| val == req)
                 || pairs.iter().any(|(col, val)| req == &format!("{col}={val}"));
             if !allowed {
@@ -15404,20 +15435,15 @@ pub(crate) fn resolve_branch_tenant_scope_full(
                 )));
             }
         }
-        let oidc_col = db
-            .oidc_verifier()
-            .config_snapshot()
-            .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
         let legacy_bare = legacy_bare_branch_tenant_if_unambiguous(
-            &all_policies,
-            oidc_col.as_deref(),
-            &canonical,
+            &durable_policies,
+            &raw_canonical,
             &pairs,
             req_clean.as_deref(),
         );
         return Ok(Some(crate::engine::BranchTenantScope {
             canonical,
+            filter_spec: raw_canonical,
             legacy_bare,
         }));
     }
@@ -15430,7 +15456,8 @@ pub(crate) fn resolve_branch_tenant_scope_full(
     }
 
     Ok(req_clean.map(|c| crate::engine::BranchTenantScope {
-        canonical: c,
+        canonical: c.clone(),
+        filter_spec: c,
         legacy_bare: None,
     }))
 }
@@ -15444,6 +15471,7 @@ fn resolve_branch_tenant_scope_required(
         resolve_branch_tenant_scope_full(db, requested_tenant, active_role)?.unwrap_or_else(|| {
             crate::engine::BranchTenantScope {
                 canonical: crate::storage::branching::DEFAULT_TENANT_ID.to_string(),
+                filter_spec: crate::storage::branching::DEFAULT_TENANT_ID.to_string(),
                 legacy_bare: None,
             }
         }),
@@ -105649,6 +105677,11 @@ fn ensure_set_role_supported(
     qctx: &QueryExecutionContext,
     stmt: &Statement,
 ) -> Result<()> {
+    if crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT,
+    ) {
+        return Ok(());
+    }
     let unsupported_listener = qctx.clickhouse_dialect
         || session_id.starts_with(crate::engine::STATELESS_TX_SESSION_PREFIX)
         || session_id.starts_with("chtcp-");

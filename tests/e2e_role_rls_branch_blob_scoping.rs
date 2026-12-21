@@ -35,9 +35,12 @@ use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::codec::protobuf::ProtoWriter;
 use trajectdb::crypto::blake3::{hmac_sha256, sha256};
 use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::error::DbError;
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
 use trajectdb::security::{pbkdf2_hmac_sha256, RlsPolicy, RoleDef};
+use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+use trajectdb::storage::tiering::RetentionPolicy;
 use trajectdb::server::clickhouse_tcp::{
     read_ch_string, read_varint, write_ch_string, write_varint, CH_ERR_ACCESS_DENIED,
     CH_ERR_AUTHENTICATION_FAILED,
@@ -2220,4 +2223,603 @@ fn apply_level_gates_and_multiraft_follower_deterministic_403() {
         !follower_db.is_multi_raft_apply_halted(),
         "follower apply must not halt on deterministic level-2 RLS-bound admin 403"
     );
+}
+
+// =============================================================================
+// 9. Branch apply-level-1 literal '=', shard read visibility, OIDC determinism,
+//    and >256-byte canonical RLS branch keys
+// =============================================================================
+
+#[test]
+fn branch_level1_literal_equals_shard_visibility_oidc_determinism_and_long_keys() {
+    // (a) Level-1 literal tenant string containing '=' preserves bare equality in
+    //     segment pruning and base-span branch scans instead of parsing `col=val`.
+    {
+        let dir = DirGuard::new("br_lvl1_eq");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let literal_eq_tenant = "tenant_id=other";
+        db.create_role(RoleDef {
+            role_name: "r_eq".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("eq-key-0123456789".into()),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_eq".into(),
+            table_name: "spans".into(),
+            role_name: "r_eq".into(),
+            filter_column: "project_id".into(),
+            filter_value: literal_eq_tenant.into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        let tid = TraceId::new_random();
+        let sp = make_span(tid, literal_eq_tenant, "eq_span", None);
+        db.ingest_spans(vec![sp]).unwrap();
+        db.flush().unwrap();
+
+        let _lvl1 = ApplyLevelScope::enter(1);
+        let meta = db.query_as_role("CREATE BRANCH b_eq", Some("r_eq")).unwrap();
+        assert_eq!(
+            meta.rows[0].get(1),
+            Some(&JsonValue::String(literal_eq_tenant.into())),
+            "level-1 branch key must preserve bare literal 'tenant_id=other': {:?}",
+            meta.rows
+        );
+        // Base-span scan on b_eq under level 1 must match bare tenant_id == "tenant_id=other"
+        // (whereas parsing '=' as `tenant_id = 'other'` would yield 0 spans).
+        let base_spans = db
+            .list_branch_spans("b_eq", literal_eq_tenant, None)
+            .unwrap();
+        assert_eq!(
+            base_spans.len(),
+            1,
+            "level-1 base-span scan must match literal '=' tenant without parsing col=val"
+        );
+        assert_eq!(base_spans[0].trace_id, tid);
+        let diff = db.diff_branches("main", "b_eq", literal_eq_tenant).unwrap();
+        assert!(diff.added_spans.is_empty());
+        assert!(diff.deleted_spans.is_empty());
+    }
+
+    // (b) Node-local OIDC policy does not suppress level-2 legacy_bare fallback for durable
+    //     RBAC roles, whereas a conflicting durable RBAC role on another column does.
+    {
+        let dir = DirGuard::new("br_oidc_det");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.create_role(RoleDef {
+            role_name: "ta".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("oidc-det-ta-0123456789".into()),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_ta".into(),
+            table_name: "spans".into(),
+            role_name: "ta".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        // Pre-upgrade bare branch owned by "acme".
+        db.create_branch("legacy_acme", None, "acme", "pre-upgrade")
+            .unwrap();
+
+        // Simulate a node-local OIDC policy on another column with the same value "acme".
+        db.create_policy(RlsPolicy {
+            policy_name: "oidc_rls_local1".into(),
+            table_name: "spans".into(),
+            role_name: "oidc_user_local1".into(),
+            filter_column: "org_id".into(),
+            filter_value: "acme".into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+
+        let show = db.query_as_role("SHOW BRANCHES", Some("ta")).unwrap();
+        assert!(
+            show.rows
+                .iter()
+                .any(|r| r.first() == Some(&JsonValue::String("legacy_acme".into()))),
+            "node-local oidc_rls_* policy must not hide ta's unambiguous legacy bare branch: {:?}",
+            show.rows
+        );
+
+        // Adding a durable replicated RBAC policy on org_id='acme' makes bare 'acme' ambiguous.
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_tc".into(),
+            table_name: "spans".into(),
+            role_name: "tc".into(),
+            filter_column: "org_id".into(),
+            filter_value: "acme".into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        let show_after = db.query_as_role("SHOW BRANCHES", Some("ta")).unwrap();
+        assert!(
+            !show_after
+                .rows
+                .iter()
+                .any(|r| r.first() == Some(&JsonValue::String("legacy_acme".into()))),
+            "durable cross-column RBAC collision must suppress legacy bare fallback: {:?}",
+            show_after.rows
+        );
+    }
+
+    // (c) Multi-Raft shard held at apply level 1 keeps direct reads aligned with level-1 writes
+    //     even when two roles share the same bare value on different RLS columns, then switches
+    //     to column-qualified isolation after AdoptApplyLevel(2).
+    {
+        let dir = DirGuard::new("br_shard_lvl1_vis");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+        let ta_key = "sh1-ta-key-0123456789";
+        let tc_key = "sh1-tc-key-0123456789";
+        db.create_role(RoleDef {
+            role_name: "ta".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(ta_key.into()),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_ta".into(),
+            table_name: "spans".into(),
+            role_name: "ta".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_role(RoleDef {
+            role_name: "tc".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(tc_key.into()),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_tc".into(),
+            table_name: "spans".into(),
+            role_name: "tc".into(),
+            filter_column: "org_id".into(),
+            filter_value: "acme".into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+
+        let shard = ShardRaftGroup::open(ShardRaftConfig::new(
+            11,
+            1,
+            "127.0.0.1:0",
+            HashMap::from([(2, "127.0.0.1:1".into())]),
+            dir.0.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+
+        // Level-1 write creates branch under bare tenant key "acme".
+        {
+            let _lvl1 = ApplyLevelScope::enter(1);
+            let meta = db.query_as_role("CREATE BRANCH b_l1", Some("ta")).unwrap();
+            assert_eq!(meta.rows[0].get(1), Some(&JsonValue::String("acme".into())));
+        }
+
+        // Direct SQL + REST reads on this level-1 shard see b_l1 even though tc has org_id='acme'.
+        let show = db.query_as_role("SHOW BRANCHES", Some("ta")).unwrap();
+        assert!(
+            show.rows
+                .iter()
+                .any(|r| r.first() == Some(&JsonValue::String("b_l1".into()))),
+            "level-1 shard direct SHOW BRANCHES must see ta's level-1 branch b_l1: {:?}",
+            show.rows
+        );
+        let sel = db
+            .query_as_role("SELECT trace_id FROM spans BRANCH b_l1", Some("ta"))
+            .unwrap();
+        assert_eq!(sel.columns, vec!["trace_id".to_string()]);
+
+        let ta_principal = authenticate_http_request(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/branches".into(),
+                query: String::new(),
+                headers: HashMap::from([("authorization".into(), format!("Bearer {ta_key}"))]),
+                body: Vec::new(),
+            },
+        )
+        .unwrap();
+        let rest_list = handle_request_with_principal(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/branches".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+            ta_principal,
+        );
+        assert_eq!(rest_list.status, 200);
+        assert!(
+            String::from_utf8_lossy(&rest_list.body).contains("b_l1"),
+            "level-1 shard REST GET /api/v1/branches must see b_l1: {}",
+            String::from_utf8_lossy(&rest_list.body)
+        );
+
+        // Adopt level 2 on the shard; subsequent writes/reads isolate ta vs tc by column.
+        let mut adopt_json = json::parse(
+            &String::from_utf8(MultiRaftCmd::AdoptApplyLevel { level: 2 }.to_bytes()).unwrap(),
+        )
+        .unwrap();
+        if let JsonValue::Object(ref mut m) = adopt_json {
+            m.insert("apply_level".into(), JsonValue::Int(2));
+        }
+        let adopt_cmd = adopt_json.to_canonical_string().into_bytes();
+        let resp = shard
+            .handle_append_entries(&AppendEntriesReq {
+                term: 1,
+                leader_id: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: adopt_cmd,
+                }],
+                leader_commit: 1,
+            })
+            .unwrap();
+        assert!(resp.success);
+        assert_eq!(shard.last_applied_index(), 1);
+
+        let m_ta = db.query_as_role("CREATE BRANCH b_l2", Some("ta")).unwrap();
+        assert_eq!(
+            m_ta.rows[0].get(1),
+            Some(&JsonValue::String("project_id=acme".into()))
+        );
+        let m_tc = db.query_as_role("CREATE BRANCH b_l2", Some("tc")).unwrap();
+        assert_eq!(
+            m_tc.rows[0].get(1),
+            Some(&JsonValue::String("org_id=acme".into()))
+        );
+        drop(shard);
+    }
+
+    // (d) 250-byte bare policy value (valid in v1.12.0; >256 bytes once column-qualified)
+    //     succeeds across CREATE/SHOW/DIFF/MERGE/DROP and stays isolated across columns.
+    {
+        let dir = DirGuard::new("br_long_key");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let long_val = "p".repeat(250);
+        db.create_role(RoleDef {
+            role_name: "r_long_p".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("long-p-key-0123456789".into()),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_long_p".into(),
+            table_name: "spans".into(),
+            role_name: "r_long_p".into(),
+            filter_column: "project_id".into(),
+            filter_value: long_val.clone(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_role(RoleDef {
+            role_name: "r_long_o".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("long-o-key-0123456789".into()),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_long_o".into(),
+            table_name: "spans".into(),
+            role_name: "r_long_o".into(),
+            filter_column: "org_id".into(),
+            filter_value: long_val.clone(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+
+        let created = db
+            .query_as_role("CREATE BRANCH long_b", Some("r_long_p"))
+            .unwrap();
+        let stored_key = created.rows[0]
+            .get(1)
+            .and_then(|v| v.as_str())
+            .expect("branch tenant_id");
+        assert!(
+            stored_key.len() <= 256 && stored_key.starts_with("__rls_b3:"),
+            "over-256-byte canonical scope must compact deterministically: {stored_key}"
+        );
+
+        let show_p = db
+            .query_as_role(&format!("SHOW BRANCHES TENANT '{long_val}'"), Some("r_long_p"))
+            .unwrap();
+        assert!(
+            show_p
+                .rows
+                .iter()
+                .any(|r| r.first() == Some(&JsonValue::String("long_b".into()))),
+            "r_long_p must see long_b with explicit 250-byte TENANT: {:?}",
+            show_p.rows
+        );
+
+        // r_long_o (org_id = same 250-byte value) must not see r_long_p's long_b and can create
+        // its own independent long_b.
+        let show_o = db.query_as_role("SHOW BRANCHES", Some("r_long_o")).unwrap();
+        assert!(
+            !show_o
+                .rows
+                .iter()
+                .any(|r| r.first() == Some(&JsonValue::String("long_b".into()))),
+            "r_long_o must not see r_long_p's long_b: {:?}",
+            show_o.rows
+        );
+        let created_o = db
+            .query_as_role("CREATE BRANCH long_b", Some("r_long_o"))
+            .unwrap();
+        assert_ne!(
+            created.rows[0].get(1),
+            created_o.rows[0].get(1),
+            "distinct columns with identical 250-byte values must hash to distinct keys"
+        );
+
+        assert!(db
+            .query_as_role("DIFF BRANCH main VS long_b", Some("r_long_p"))
+            .is_ok());
+        assert!(db
+            .query_as_role("MERGE BRANCH long_b INTO main", Some("r_long_p"))
+            .is_ok());
+        assert!(db
+            .query_as_role("DROP BRANCH long_b", Some("r_long_p"))
+            .is_ok());
+    }
+}
+
+// =============================================================================
+// 10. Level-2 PURGE TRACE halts Multi-Raft follower when cold segments detached
+// =============================================================================
+
+#[test]
+fn level2_purge_trace_halts_follower_when_cold_segments_detached() {
+    let dir = DirGuard::new("purge_cold_detached");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let base_ns: u64 = 1_760_000_000_000_000_000;
+    let tid_cold = TraceId::new_random();
+    let tadmin_key = "cold-tadmin-key-0123456789";
+
+    {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.cold_store = Some(Arc::clone(&store));
+        let db = TrajectDb::open(cfg).unwrap();
+        db.create_role(RoleDef {
+            role_name: "tadmin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(tadmin_key.into()),
+            created_ns: base_ns,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_tadmin_cold".into(),
+            table_name: "spans".into(),
+            role_name: "tadmin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "A".into(),
+            created_ns: base_ns,
+        })
+        .unwrap();
+        let mut sp = make_span(tid_cold, "A", "cold_span", None);
+        sp.start_ns = base_ns;
+        sp.end_ns = base_ns + 1_000_000;
+        db.ingest_spans(vec![sp]).unwrap();
+        db.flush().unwrap();
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold_purge_test".into(),
+            warm_after_secs: Some(60),
+            cold_after_secs: Some(3_600),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: base_ns,
+        })
+        .unwrap();
+        let ret = db
+            .apply_retention(None, None, Some(base_ns + 7_200 * 1_000_000_000))
+            .unwrap();
+        assert_eq!(
+            ret.get("moved_cold").and_then(|v| v.as_i64()),
+            Some(1),
+            "segment must move to cold store: {ret:?}"
+        );
+    }
+
+    // Reopen without cold_store so cold segments are detached and local get_trace_spans is empty.
+    let follower_db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+    assert!(follower_db.get_trace_spans(&tid_cold).unwrap().is_empty());
+
+    // Direct non-replicated PURGE TRACE as RLS-bound tadmin must fail with InvalidArgument, not
+    // return a 0-row no-op.
+    let direct_err = follower_db
+        .query_as_role(&format!("PURGE TRACE '{}'", tid_cold.to_hex()), Some("tadmin"))
+        .expect_err("direct PURGE TRACE with detached cold segments must refuse");
+    assert!(
+        matches!(direct_err, DbError::InvalidArgument(ref m) if m.contains("cold segment")),
+        "expected InvalidArgument mentioning cold segment, got: {direct_err:?}"
+    );
+
+    // Replicated Multi-Raft level-2 PURGE TRACE as RLS-bound tadmin must HALT follower apply.
+    let tadmin_principal = authenticate_http_request(
+        &follower_db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".into(), format!("Bearer {tadmin_key}"))]),
+            body: Vec::new(),
+        },
+    )
+    .unwrap();
+    let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+        12,
+        2,
+        "127.0.0.1:0",
+        HashMap::from([(1, "127.0.0.1:1".into())]),
+        dir.0.join("raft"),
+        follower_db.clone(),
+    ))
+    .unwrap();
+    let body_json = format!(r#"{{"sql":"PURGE TRACE '{}'"}}"#, tid_cold.to_hex());
+    let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 1,
+        method: "POST".into(),
+        path: "/api/v1/query".into(),
+        query: String::new(),
+        body_b64: base64_encode(body_json.as_bytes()),
+        headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+        auth_token: None,
+        principal: Some(ReplicatedPrincipal::from_principal(&tadmin_principal)),
+    };
+    let mut cmd_json = json::parse(&String::from_utf8(cmd.to_bytes()).unwrap()).unwrap();
+    if let JsonValue::Object(ref mut m) = cmd_json {
+        m.insert("apply_level".into(), JsonValue::Int(2));
+    }
+    let _ = follower.handle_append_entries(&AppendEntriesReq {
+        term: 1,
+        leader_id: 1,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: vec![RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: cmd_json.to_canonical_string().into_bytes(),
+        }],
+        leader_commit: 1,
+    });
+    assert!(
+        follower_db.is_multi_raft_apply_halted(),
+        "follower must halt on level-2 PURGE TRACE when cold segments are detached"
+    );
+    assert_eq!(
+        follower.last_applied_index(),
+        0,
+        "halted follower must not advance past unapplied cold-detached PURGE TRACE"
+    );
+}
+
+// =============================================================================
+// 11. Apply-level parity for PREPARE SET ROLE refusal & EXECUTE dialect flag
+// =============================================================================
+
+#[test]
+fn apply_level_gates_prepared_set_role_and_execute_dialect() {
+    let dir = DirGuard::new("prep_exec_lvl_gate");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.create_role(RoleDef {
+        role_name: "admin".into(),
+        is_superuser: true,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("pe-admin-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_role(RoleDef {
+        role_name: "tenant_a".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("pe-ta-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // PREPARE ... AS SET ROLE on ClickHouse dialect: allowed at level 1 (dev parity), refused at
+    // level 2.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        assert!(
+            db.query_in_session_clickhouse_dialect(
+                "PREPARE p_sr_l1 AS SET ROLE tenant_a",
+                Some("admin"),
+                "chtcp-lvl1",
+            )
+            .is_ok(),
+            "level-1 PREPARE AS SET ROLE must preserve dev behavior"
+        );
+    }
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let err = db
+            .query_in_session_clickhouse_dialect(
+                "PREPARE p_sr_l2 AS SET ROLE tenant_a",
+                Some("admin"),
+                "chtcp-lvl2",
+            )
+            .expect_err("level-2 PREPARE AS SET ROLE on ClickHouse dialect must be refused");
+        assert!(
+            err.to_string().contains("SET ROLE"),
+            "unexpected level-2 error: {err}"
+        );
+    }
+
+    // EXECUTE dialect propagation: prepare a statement with ClickHouse backslash string escape
+    // `'a\'b'` (invalid under SqlDialect::Standard, valid under SqlDialect::ClickHouse).
+    db.query_in_session_clickhouse_dialect(
+        r"PREPARE p_ch_esc AS SELECT 'a\'b' AS s",
+        Some("admin"),
+        "chtcp-dial",
+    )
+    .unwrap();
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        assert!(
+            db.query_in_session_clickhouse_dialect("EXECUTE p_ch_esc", Some("admin"), "chtcp-dial")
+                .is_err(),
+            "level-1 EXECUTE must keep dev's SqlDialect::Standard reparsing"
+        );
+    }
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let res = db
+            .query_in_session_clickhouse_dialect("EXECUTE p_ch_esc", Some("admin"), "chtcp-dial")
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            vec![vec![JsonValue::String("a'b".into())]],
+            "level-2 EXECUTE must propagate SqlDialect::ClickHouse: {:?}",
+            res.rows
+        );
+    }
 }

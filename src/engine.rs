@@ -3357,6 +3357,9 @@ pub struct TrajectDb {
     /// True when Multi-Raft state-machine apply has halted (e.g., unknown or malformed committed
     /// log entry) so `/readyz` reports `503` until upgraded/recovered (`TRA-325`).
     multi_raft_apply_halted: Arc<AtomicBool>,
+    /// Minimum active Multi-Raft apply level across shard groups hosted on this database (`0` when
+    /// no Multi-Raft shard group is attached, i.e., standalone single-node mode).
+    multi_raft_active_apply_level: Arc<std::sync::atomic::AtomicU32>,
     /// One group per guarded writer prefix. On a reader this tracks the installed manifest only.
     raft_checkpoint: Arc<OnceLock<RaftCheckpointState>>,
     /// Latest mounted remote `ObjectStoreManifest` epoch (0 when local-only or empty).
@@ -6541,6 +6544,7 @@ impl TrajectDb {
             wal_sync_faulted: Arc::new(AtomicBool::new(false)),
             multi_raft_replica_guard: Arc::new(AtomicBool::new(false)),
             multi_raft_apply_halted: Arc::new(AtomicBool::new(false)),
+            multi_raft_active_apply_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             raft_checkpoint: Arc::new(raft_checkpoint),
             reader_manifest_epoch,
             full_refresh_manifest_epoch,
@@ -9946,6 +9950,38 @@ impl TrajectDb {
     #[inline]
     pub fn multi_raft_apply_halted_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.multi_raft_apply_halted)
+    }
+
+    /// Record the minimum active apply level across Multi-Raft shard groups attached to this
+    /// database (`0` when detached / standalone).
+    #[inline]
+    pub(crate) fn set_multi_raft_active_apply_level(&self, level: u32) {
+        self.multi_raft_active_apply_level
+            .store(level, Ordering::Release);
+    }
+
+    /// Return `true` when this database backs a Multi-Raft shard currently active below `level`.
+    #[inline]
+    pub(crate) fn multi_raft_apply_level_below(&self, level: u32) -> bool {
+        let cur = self.multi_raft_active_apply_level.load(Ordering::Acquire);
+        cur > 0 && cur < level
+    }
+
+    /// Return `true` when branch tenant resolution must keep level-1 bare keys: inside a
+    /// replicated apply entry below `LEVEL_BRANCH_QUALIFIED_TENANT`, inside a standalone
+    /// replicated migration, or on direct reads against a Multi-Raft shard held below level 2.
+    #[inline]
+    pub(crate) fn use_legacy_branch_tenant_keys(&self) -> bool {
+        if crate::cluster::apply_level::in_scoped_apply_level() {
+            crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_BRANCH_QUALIFIED_TENANT,
+            )
+        } else {
+            in_replicated_apply()
+                || self.multi_raft_apply_level_below(
+                    crate::cluster::apply_level::LEVEL_BRANCH_QUALIFIED_TENANT,
+                )
+        }
     }
 
     /// Invalidate all cached rebalance export snapshots so concurrent deletes/purges can NEVER
@@ -36085,17 +36121,43 @@ fn attr_contains_forged_cdc_prefix(v: &JsonValue) -> bool {
     }
 }
 
-/// Resolved branch catalog tenant scope pairing a role's canonical namespace with an optional
-/// unambiguous pre-upgrade bare-value namespace (`legacy_bare` is never `"default"`).
+/// Resolved branch catalog tenant scope pairing a role's canonical catalog key (`<= 256` bytes),
+/// its raw `col=val` filter specification for span/zonemap matching, and an optional unambiguous
+/// pre-upgrade bare-value namespace (`legacy_bare` is never `"default"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BranchTenantScope {
     pub(crate) canonical: String,
+    pub(crate) filter_spec: String,
     pub(crate) legacy_bare: Option<String>,
 }
 
-/// Match a span against either a bare tenant identifier or a column-qualified branch tenant
-/// scope (`col=val` or `;`-separated `col1=val1;col2=val2`).
-fn span_matches_tenant_filter(sp: &Span, target_t: &str) -> bool {
+/// Deterministic prefix for canonical branch tenant keys whose raw `col=val;...` form exceeds
+/// `MAX_TENANT_ID_LEN` (256 bytes).
+pub(crate) const HASHED_RLS_BRANCH_TENANT_PREFIX: &str = "__rls_b3:";
+
+/// Derive a `BranchCatalog`-safe canonical tenant key (`<= MAX_TENANT_ID_LEN` bytes) from a
+/// normalized `col=val` (or `;`-joined) RLS scope string.
+pub(crate) fn canonical_branch_tenant_key(raw_canonical: &str) -> String {
+    if raw_canonical.len() <= crate::storage::branching::MAX_TENANT_ID_LEN {
+        raw_canonical.to_string()
+    } else {
+        let digest = crate::crypto::blake3::hash(raw_canonical.as_bytes());
+        format!(
+            "{HASHED_RLS_BRANCH_TENANT_PREFIX}{}",
+            crate::codec::base64::hex_encode(&digest)
+        )
+    }
+}
+
+/// Match a span against either a bare tenant identifier or (when `allow_qualified` is true) a
+/// column-qualified branch tenant scope (`col=val` or `;`-separated `col1=val1;col2=val2`).
+fn span_matches_tenant_filter(sp: &Span, target_t: &str, allow_qualified: bool) -> bool {
+    if !allow_qualified {
+        return span_tenant_id(sp) == target_t;
+    }
+    if target_t.starts_with(HASHED_RLS_BRANCH_TENANT_PREFIX) {
+        return true;
+    }
     if !target_t.contains('=') {
         return span_tenant_id(sp) == target_t;
     }
@@ -36127,14 +36189,16 @@ fn span_matches_tenant_filter(sp: &Span, target_t: &str) -> bool {
 fn segment_may_contain_tenant(
     zm: &crate::storage::columnar_seg::SegmentZoneMap,
     tenant_id: &str,
+    allow_qualified: bool,
 ) -> bool {
     if tenant_id.is_empty()
         || tenant_id == GLOBAL_TENANT_SCOPE
         || tenant_id == crate::storage::branching::DEFAULT_TENANT_ID
+        || tenant_id.starts_with(HASHED_RLS_BRANCH_TENANT_PREFIX)
     {
         return true;
     }
-    if tenant_id.contains('=') {
+    if allow_qualified && tenant_id.contains('=') {
         return tenant_id.split(';').all(|part| {
             let Some((col, val)) = part.split_once('=') else {
                 return true;
@@ -37786,9 +37850,12 @@ impl TrajectDb {
             // The scan's charge is released when it returns, as it was with a private context,
             // so a statement that scans twice is not billed twice.
             let mut retained = crate::query::executor::QueryScratch::new(qctx);
+            let allow_qualified = !self.use_legacy_branch_tenant_keys();
             let segments = s3_eng.list_active_segments()?;
             s3_eng.visit_query_spans(&segments, (None, None), qctx, |sp| {
-                if tenant_filter.is_none_or(|target| span_matches_tenant_filter(&sp, target)) {
+                if tenant_filter
+                    .is_none_or(|target| span_matches_tenant_filter(&sp, target, allow_qualified))
+                {
                     let bytes = crate::storage::stateless_ingest::span_memory_bytes(&sp);
                     retained.reserve(bytes.saturating_add(160))?;
                     accept(sp);
@@ -37825,6 +37892,7 @@ impl TrajectDb {
             tombstones
         };
 
+        let allow_qualified = !self.use_legacy_branch_tenant_keys();
         let mut out: Vec<Span> = map
             .into_iter()
             .filter_map(|(k, (ver, del, sp))| {
@@ -37832,7 +37900,7 @@ impl TrajectDb {
                     return None;
                 }
                 if let Some(target_t) = tenant_filter
-                    && !span_matches_tenant_filter(&sp, target_t)
+                    && !span_matches_tenant_filter(&sp, target_t, allow_qualified)
                 {
                     return None;
                 }
@@ -38723,7 +38791,14 @@ impl TrajectDb {
         tenant_id: &str,
         description: &str,
     ) -> Result<BranchMeta> {
-        self.create_branch_with_parent_tenant(name, parent, tenant_id, tenant_id, description)
+        self.create_branch_with_parent_tenant(
+            name,
+            parent,
+            tenant_id,
+            tenant_id,
+            tenant_id,
+            description,
+        )
     }
 
     pub(crate) fn create_branch_scoped(
@@ -38749,6 +38824,7 @@ impl TrajectDb {
             parent,
             &scope.canonical,
             &parent_tenant,
+            &scope.filter_spec,
             description,
         )
     }
@@ -38759,6 +38835,7 @@ impl TrajectDb {
         parent: Option<&str>,
         tenant_id: &str,
         parent_tenant_id: &str,
+        segment_filter_spec: &str,
         description: &str,
     ) -> Result<BranchMeta> {
         self.ensure_writable()?;
@@ -38766,11 +38843,12 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let allow_qualified = !self.use_legacy_branch_tenant_keys();
         let mut seg_ids: Vec<u64> = db
             .columnar
             .segments
             .iter()
-            .filter(|s| segment_may_contain_tenant(&s.zonemap, tenant_id))
+            .filter(|s| segment_may_contain_tenant(&s.zonemap, segment_filter_spec, allow_qualified))
             .map(|s| s.zonemap.segment_id)
             .collect();
         seg_ids.sort_unstable();
@@ -38958,11 +39036,12 @@ impl TrajectDb {
     ) -> Result<Vec<Span>> {
         let read_policies = self.resolve_span_read_rls_policies(role, extra_rls)?;
         let base_tenant_filter = self.branch_base_tenant_filter(tenant_id)?;
+        let allow_qualified = !self.use_legacy_branch_tenant_keys();
         let mut base_spans = match trace_id {
             Some(tid) => {
                 let mut ts = self.get_trace_spans_hydrated(tid)?;
                 if let Some(target_t) = base_tenant_filter {
-                    ts.retain(|sp| span_matches_tenant_filter(sp, target_t));
+                    ts.retain(|sp| span_matches_tenant_filter(sp, target_t, allow_qualified));
                 }
                 ts
             }
@@ -39196,7 +39275,7 @@ impl TrajectDb {
     /// Compute the exact structural + eval metric diff between `base` and `target` within `tenant_id`
     /// against live base spans and evaluation scores on `main`.
     pub fn diff_branches(&self, base: &str, target: &str, tenant_id: &str) -> Result<BranchDiff> {
-        self.diff_branches_with_tenants(base, tenant_id, target, tenant_id, tenant_id)
+        self.diff_branches_with_tenants(base, tenant_id, target, tenant_id, tenant_id, tenant_id)
     }
 
     pub(crate) fn diff_branches_scoped(
@@ -39213,9 +39292,11 @@ impl TrajectDb {
             target,
             &target_tenant,
             &scope.canonical,
+            &scope.filter_spec,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn diff_branches_with_tenants(
         &self,
         base: &str,
@@ -39223,8 +39304,9 @@ impl TrajectDb {
         target: &str,
         target_tenant_id: &str,
         report_tenant_id: &str,
+        span_filter_spec: &str,
     ) -> Result<BranchDiff> {
-        let base_tenant_filter = self.branch_base_tenant_filter(report_tenant_id)?;
+        let base_tenant_filter = self.branch_base_tenant_filter(span_filter_spec)?;
         let (touched_traces, needs_full_scan) = self.branches.diff_touched_trace_ids_tenants(
             base,
             base_tenant_id,
@@ -39237,10 +39319,13 @@ impl TrajectDb {
             Vec::new()
         } else {
             let mut spans = Vec::new();
+            let allow_qualified = !self.use_legacy_branch_tenant_keys();
             for tid in &touched_traces {
                 let ts = self.get_trace_spans_hydrated(tid)?;
                 for sp in ts {
-                    if base_tenant_filter.is_none_or(|t| span_matches_tenant_filter(&sp, t)) {
+                    if base_tenant_filter
+                        .is_none_or(|t| span_matches_tenant_filter(&sp, t, allow_qualified))
+                    {
                         spans.push(sp);
                     }
                 }
@@ -39286,7 +39371,9 @@ impl TrajectDb {
         tenant_id: &str,
         policy: MergeConflictPolicy,
     ) -> Result<MergeReport> {
-        self.merge_branch_with_tenants(source, tenant_id, target, tenant_id, tenant_id, policy)
+        self.merge_branch_with_tenants(
+            source, tenant_id, target, tenant_id, tenant_id, tenant_id, policy,
+        )
     }
 
     pub(crate) fn merge_branch_scoped(
@@ -39304,10 +39391,12 @@ impl TrajectDb {
             target,
             &target_tenant,
             &scope.canonical,
+            &scope.filter_spec,
             policy,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merge_branch_with_tenants(
         &self,
         source: &str,
@@ -39315,6 +39404,7 @@ impl TrajectDb {
         target: &str,
         target_tenant_id: &str,
         tenant_id: &str,
+        span_filter_spec: &str,
         policy: MergeConflictPolicy,
     ) -> Result<MergeReport> {
         self.ensure_writable()?;
@@ -39384,7 +39474,8 @@ impl TrajectDb {
                 existing_versions.insert(key, next_ver);
                 lww_spans.push(sp);
             }
-            let base_tenant_filter = self.branch_base_tenant_filter(tenant_id)?;
+            let allow_qualified = !self.use_legacy_branch_tenant_keys();
+            let base_tenant_filter = self.branch_base_tenant_filter(span_filter_spec)?;
             for tkey in applied.tombstoned_span_keys {
                 if let Some((tid_str, sid_str)) = decode_span_overlay_key(&tkey) {
                     let (tid, raw_tid) = TraceId::parse_lossless(&tid_str);
@@ -39406,7 +39497,11 @@ impl TrajectDb {
                                             && existing.raw_span_id().map(str::to_string) == raw_sid
                                             && existing.raw_trace_id().map(str::to_string) == raw_tid
                                             && base_tenant_filter.is_none_or(|target_t| {
-                                                span_matches_tenant_filter(existing, target_t)
+                                                span_matches_tenant_filter(
+                                                    existing,
+                                                    target_t,
+                                                    allow_qualified,
+                                                )
                                                     || existing.routing_tenant().as_ref() == target_t
                                                     || existing.lww_tenant_scope() == target_t
                                             })
