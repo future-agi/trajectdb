@@ -5529,13 +5529,15 @@ impl TrajectDb {
             // Only exclude `(trace_id, span_id)` when (a) the replayed update arrived strictly
             // AFTER `vectors.tivf` was built (`wal_lsn > ivf_built_lsn`), so rebuilding `.tivf`
             // with the newer v2 vector before flush never drops v2 on reopen, AND (b) an actual
-            // live row in a flushed segment holds the exact same `(trace_id, span_id)` with a
-            // strictly lower `_version` (eliminating Bloom false positives).
+            // live row in a flushed segment holds the exact same `(trace_id, span_id)` superseded
+            // under the database's replay apply level (strict `<` below level 2; equal-version
+            // replacement at level 2+ or standalone).
             replayed_ivf_excluded_ids.extend(replayed_lww_superseded_ids(
                 &span_memtable,
                 &replay_span_lsn,
                 &columnar,
                 ivf_built_lsn,
+                allow_replay_eqver,
             ));
 
             let journal_pending = (!ivf_journal.excluded_ids.is_empty()
@@ -5594,6 +5596,7 @@ impl TrajectDb {
                     &replay_span_lsn,
                     &columnar,
                     0,
+                    allow_replay_eqver,
                 ));
                 for k in lww_tombstones.keys() {
                     ids.insert(pack_ivf_id(k.trace_id, k.span_id));
@@ -30447,12 +30450,20 @@ pub(crate) struct EqualVersionConflict {
 
 /// Determine the Multi-Raft apply level to use during open-time WAL replay by reading
 /// `raft_apply_level.state` and (if present) any `multi_raft/shard_*/apply_level.state` files,
-/// taking the lowest level found. Returns `None` for standalone databases.
+/// taking the lowest level found. Returns `None` for standalone databases (when neither file
+/// exists; read/decode errors fall back conservatively to `APPLY_LEVEL_UNSTAMPED`).
 fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
     let mut level: Option<u32> = None;
     let direct_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
-    if let Ok(Some(l)) = crate::cluster::apply_level::load_apply_level_state(&direct_path) {
-        level = Some(level.map_or(l, |cur| cur.min(l)));
+    match crate::cluster::apply_level::load_apply_level_state(&direct_path) {
+        Ok(Some(l)) => {
+            level = Some(level.map_or(l, |cur| cur.min(l)));
+        }
+        Ok(None) => {}
+        Err(_) => {
+            let fallback = crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED;
+            level = Some(level.map_or(fallback, |cur| cur.min(fallback)));
+        }
     }
     let mr_dir = storage_root.join("multi_raft");
     if let Ok(rd) = fs::read_dir(&mr_dir) {
@@ -32245,14 +32256,16 @@ fn clear_remote_ivf_descriptor(data_dir: &Path) -> Result<()> {
 }
 
 /// Ids of spans that the WAL replay put in `span_memtable` with an LWW `_version`, that were
-/// replayed after `built_lsn`, and whose `(trace_id, span_id)` has a deleted row or a row with a
-/// lower `_version` in a flushed segment: the vectors an IVF index may still hold for them are
-/// superseded.
+/// replayed after `built_lsn`, and whose `(trace_id, span_id)` has a deleted row or a row
+/// superseded in a flushed segment: the vectors an IVF index may still hold for them are
+/// superseded. When `allow_equal_ver_replace` is false (Multi-Raft replay below
+/// `LEVEL_EQUAL_VERSION_SPAN_REPLACE`), preserves strict `<` parity with earlier builds.
 fn replayed_lww_superseded_ids(
     span_memtable: &[Arc<Span>],
     replay_span_lsn: &HashMap<(TraceId, SpanId), u64>,
     columnar: &ColumnarStore,
     built_lsn: u64,
+    allow_equal_ver_replace: bool,
 ) -> HashSet<[u8; 24]> {
     let mut out = HashSet::new();
     let mut id_cm = crate::storage::columnar_seg::ColMask::default();
@@ -32295,14 +32308,18 @@ fn replayed_lww_superseded_ids(
                             .ok()
                             .flatten()
                             .is_some_and(|old_sp| {
-                                crate::model::span::lww_winner_replaces(
-                                    span_lww_version(&old_sp),
-                                    span_is_deleted(&old_sp),
-                                    0,
-                                    sp_ver,
-                                    false,
-                                    1,
-                                )
+                                if allow_equal_ver_replace {
+                                    crate::model::span::lww_winner_replaces(
+                                        span_lww_version(&old_sp),
+                                        span_is_deleted(&old_sp),
+                                        0,
+                                        sp_ver,
+                                        false,
+                                        1,
+                                    )
+                                } else {
+                                    span_lww_version(&old_sp) < sp_ver
+                                }
                             });
                     if is_older_in_seg {
                         superseded_in_seg = true;

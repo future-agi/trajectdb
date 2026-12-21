@@ -34788,6 +34788,169 @@ mod tests {
         Ok(())
     }
 
+    /// Regression test for open-time IVF replay parity across apply levels:
+    /// At apply level 1 (and when `raft_apply_level.state` cannot be decoded, falling back to
+    /// `APPLY_LEVEL_UNSTAMPED`), a flushed segment span's IVF vector MUST remain returned after
+    /// restart even when an equal-`_version` live duplicate sits in the WAL (strict `<` parity).
+    /// At apply level 2, the later equal-`_version` WAL replacement supersedes the segment's IVF
+    /// vector on reopen.
+    #[test]
+    fn level1_open_time_ivf_replay_keeps_equal_version_vector_and_level2_supersedes() -> Result<()>
+    {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, APPLY_LEVEL_UNSTAMPED,
+            LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+        };
+        use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+        let run_case = |tag: &str, level: u32, corrupt_direct_state: bool| -> Result<bool> {
+            let dir = temp_dir(tag);
+            let db_path = dir.join("db");
+            let raft_dir = dir.join("raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )?;
+
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let target_vec = vec![1.0f32, 0.0, 0.0, 0.0];
+            {
+                let mut db_cfg = DbConfig::new(&db_path);
+                db_cfg.auto_sketch_embeddings = false;
+                db_cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(db_cfg)?);
+                let mut scfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir.clone(),
+                    Arc::clone(&db),
+                );
+                scfg.preserve_downgrade = true;
+                let group = ShardRaftGroup::open(scfg)?;
+                let _ = group.trigger_election()?;
+                group.apply_committed()?;
+                assert_eq!(group.apply_level(), level);
+
+                // Seed target span + filler spans, flush to segment, and build `vectors.tivf`.
+                let mut seed_spans = Vec::new();
+                let mut ivf_items = Vec::new();
+                let mut target_sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: "ivf_v7_first".into(),
+                    start_ns: 1_770_000_000_000_000_000,
+                    end_ns: 1_770_000_000_001_000_000,
+                    embedding: Some(target_vec.clone()),
+                    ..Span::default()
+                };
+                target_sp.attributes.insert("_version".into(), JsonValue::Int(7));
+                seed_spans.push(target_sp);
+                ivf_items.push(IvfVectorItem {
+                    trace_id: tid,
+                    span_id: sid,
+                    vector: target_vec.clone(),
+                    tenant_id: String::new(),
+                });
+                for i in 0..8usize {
+                    let ft = TraceId::new_random();
+                    let fs_id = SpanId::new_random();
+                    let fvec = vec![0.0, 0.0, 1.0, ((i + 1) as f32) * 0.05];
+                    let mut fsp = Span {
+                        trace_id: ft,
+                        span_id: fs_id,
+                        name: format!("filler_{i}"),
+                        start_ns: 1_770_000_000_000_000_000 + (i as u64),
+                        end_ns: 1_770_000_000_001_000_000 + (i as u64),
+                        embedding: Some(fvec.clone()),
+                        ..Span::default()
+                    };
+                    fsp.attributes.insert("_version".into(), JsonValue::Int(1));
+                    seed_spans.push(fsp);
+                    ivf_items.push(IvfVectorItem {
+                        trace_id: ft,
+                        span_id: fs_id,
+                        vector: fvec,
+                        tenant_id: String::new(),
+                    });
+                }
+                db.ingest_spans_lww(seed_spans)?;
+                db.flush()?;
+                let ivf_cfg = IvfBuildConfig {
+                    dim: 4,
+                    nlist: 4,
+                    ..IvfBuildConfig::default()
+                };
+                db.build_ivf_vector_index(&ivf_items, &ivf_cfg)?;
+                let (before_hits, _) = db.search_vector_ivf(&target_vec, 10, 4, None)?;
+                assert!(
+                    before_hits.iter().any(|h| h.span_id == sid),
+                    "{tag}: target vector must be indexed before equal-version WAL write"
+                );
+
+                // Append an equal-`_version` live duplicate (without embedding) into the WAL via
+                // plain REST append (unflushed).
+                let dup_body = format!(
+                    r#"[{{"trace_id":"{}","span_id":"{}","name":"ivf_v7_dup","start_ns":1770000000000000000,"end_ns":1770000000001000000,"_version":7}}]"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                );
+                let (idx, _, _) = group
+                    .propose_cmd_local(
+                        MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 0,
+                            method: "POST".into(),
+                            path: "/api/v1/spans/batch".into(),
+                            query: String::new(),
+                            body_b64: crate::codec::base64::base64_encode(dup_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: None,
+                        },
+                        None,
+                    )?
+                    .expect("plain REST append commits");
+                assert_eq!(group.last_applied_index(), idx);
+                drop(group);
+                drop(db);
+            }
+
+            if corrupt_direct_state {
+                // Corrupt `raft_apply_level.state`: `load_replay_apply_level` must fall back to
+                // `APPLY_LEVEL_UNSTAMPED` (level 1), not `None` (level 2).
+                fs::write(db_path.join("raft_apply_level.state"), b"corrupt_level_state")?;
+            }
+
+            let mut reopen_cfg = DbConfig::new(&db_path);
+            reopen_cfg.auto_sketch_embeddings = false;
+            reopen_cfg.async_secondary_indexing = false;
+            let reopened = TrajectDb::open(reopen_cfg)?;
+            let (after_hits, _) = reopened.search_vector_ivf(&target_vec, 10, 4, None)?;
+            let found = after_hits.iter().any(|h| h.span_id == sid);
+            drop(reopened);
+            let _ = fs::remove_dir_all(dir);
+            Ok(found)
+        };
+
+        assert!(
+            run_case("l1_ivf_eqver_replay", APPLY_LEVEL_UNSTAMPED, false)?,
+            "level-1 open-time IVF replay must keep equal-version live segment vector (dev parity)"
+        );
+        assert!(
+            run_case("corrupt_state_ivf_eqver_replay", LEVEL_EQUAL_VERSION_SPAN_REPLACE, true)?,
+            "corrupt raft_apply_level.state must fall back to level 1 (not None/level 2)"
+        );
+        assert!(
+            !run_case("l2_ivf_eqver_replay", LEVEL_EQUAL_VERSION_SPAN_REPLACE, false)?,
+            "level-2 open-time IVF replay must supersede equal-version live segment vector"
+        );
+        Ok(())
+    }
+
     /// Regression test for deterministic WAL replay across the apply-level-1 -> apply-level-2
     /// adoption boundary:
     /// Write `v7` then `v8` at the same `(trace_id, span_id)` above the MV/rollup watermark while
