@@ -61,7 +61,7 @@ use crate::engine::TrajectDb;
 use crate::error::{DbError, Result};
 use crate::model::ids::{
     now_unix_nanos, SpanId, TraceId, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
-    ATTR_RLS_TENANT_SCOPE,
+    ATTR_RLS_TENANT_SCOPE, ATTR_WAN_TENANT_PROVENANCE,
 };
 use crate::model::span::{Span, SpanLwwKey};
 use crate::query::executor::QueryResult;
@@ -531,6 +531,7 @@ fn is_internal_geo_or_raw_attr_key(col: &str) -> bool {
         || col.eq_ignore_ascii_case(ATTR_RAW_SPAN_ID)
         || col.eq_ignore_ascii_case(ATTR_RAW_PARENT_SPAN_ID)
         || col.eq_ignore_ascii_case(ATTR_RLS_TENANT_SCOPE)
+        || col.eq_ignore_ascii_case(ATTR_WAN_TENANT_PROVENANCE)
 }
 
 /// Extract an optional auxiliary tenant identifier from the configured OIDC `tenant_rls_column`
@@ -676,6 +677,58 @@ fn wire_declared_custom_oidc_col(span: &Span) -> Option<&str> {
             .get(ATTR_GEO_TENANT_COL)
             .and_then(|v| v.as_str()),
     )
+}
+
+/// Recover the original extended WAN tenant identity stamped on a WAN-received span when
+/// stored locally, verifying that the span still carries the referenced attribute or `user_id`.
+/// Returns `(tenant_id, custom_oidc_col, include_user_id)`.
+fn extract_wan_tenant_provenance<'a>(
+    span: &'a Span,
+    oidc_tenant_col: Option<&'a str>,
+) -> Option<(String, Option<&'a str>, bool)> {
+    let prov = span
+        .attributes
+        .get(ATTR_WAN_TENANT_PROVENANCE)
+        .and_then(|v| v.as_str())?;
+    if let Some(rest) = prov.strip_prefix("col:") {
+        let (raw_col, raw_tenant) = rest.rsplit_once('=')?;
+        let col = custom_oidc_tenant_col_name(Some(raw_col))?;
+        let tenant = validate_tenant_id(raw_tenant).ok()?;
+        if matches!(
+            extract_aux_oidc_tenant(span, Some(col)),
+            Ok(Some(ref t)) if t == &tenant
+        ) {
+            return Some((tenant, Some(col), false));
+        }
+        return None;
+    }
+    if let Some(raw_tenant) = prov.strip_prefix("user_id=") {
+        let tenant = validate_tenant_id(raw_tenant).ok()?;
+        if !span.user_id.trim().is_empty()
+            && validate_tenant_id(&span.user_id).ok().as_deref() == Some(tenant.as_str())
+        {
+            return Some((tenant, None, true));
+        }
+        return None;
+    }
+    if let Some(raw_tenant) = prov.strip_prefix("tenant=") {
+        let tenant = validate_tenant_id(raw_tenant).ok()?;
+        if let Some(col) = custom_oidc_tenant_col_name(oidc_tenant_col)
+            && matches!(
+                extract_aux_oidc_tenant(span, Some(col)),
+                Ok(Some(ref t)) if t == &tenant
+            )
+        {
+            return Some((tenant, Some(col), false));
+        }
+        if !span.user_id.trim().is_empty()
+            && validate_tenant_id(&span.user_id).ok().as_deref() == Some(tenant.as_str())
+        {
+            return Some((tenant, None, true));
+        }
+        return None;
+    }
+    None
 }
 
 /// Returns `true` when `span` has no standard tenant attribute (`project_id | tenant_id |
@@ -2557,22 +2610,29 @@ impl WanSpanDeleteTarget {
     ) -> Option<Self> {
         match extract_optional_std_span_tenant(span) {
             Ok(Some(std_t)) => Self::build_std_target(span, std_t),
-            Ok(None) => match extract_aux_oidc_tenant(span, oidc_tenant_col) {
-                Ok(Some(aux_t)) => {
-                    let custom_col = custom_oidc_tenant_col_name(oidc_tenant_col);
-                    let use_user_id = oidc_tenant_col
-                        .map(str::trim)
-                        .is_some_and(|c| c.eq_ignore_ascii_case("user_id"));
-                    Self::build_extended_target(span, aux_t, custom_col, use_user_id)
+            Ok(None) => {
+                if let Some((prov_t, prov_col, prov_uid)) =
+                    extract_wan_tenant_provenance(span, oidc_tenant_col)
+                {
+                    return Self::build_extended_target(span, prov_t, prov_col, prov_uid);
                 }
-                Ok(None) => Self::build_extended_target(
-                    span,
-                    DEFAULT_UNSCOPED_WAN_TENANT.to_string(),
-                    None,
-                    false,
-                ),
-                Err(_) => None,
-            },
+                match extract_aux_oidc_tenant(span, oidc_tenant_col) {
+                    Ok(Some(aux_t)) => {
+                        let custom_col = custom_oidc_tenant_col_name(oidc_tenant_col);
+                        let use_user_id = oidc_tenant_col
+                            .map(str::trim)
+                            .is_some_and(|c| c.eq_ignore_ascii_case("user_id"));
+                        Self::build_extended_target(span, aux_t, custom_col, use_user_id)
+                    }
+                    Ok(None) => Self::build_extended_target(
+                        span,
+                        DEFAULT_UNSCOPED_WAN_TENANT.to_string(),
+                        None,
+                        false,
+                    ),
+                    Err(_) => None,
+                }
+            }
             Err(_) => None,
         }
     }
@@ -2589,7 +2649,11 @@ impl WanSpanDeleteTarget {
         match extract_optional_std_span_tenant(span) {
             Ok(Some(_)) => Self::build_std_target(span, tenant_id),
             Ok(None) => {
+                let prov_col = extract_wan_tenant_provenance(span, oidc_tenant_col)
+                    .and_then(|(t, col, _)| (t == tenant_id).then_some(col))
+                    .flatten();
                 let custom_col = wire_declared_custom_oidc_col(span)
+                    .or(prov_col)
                     .or_else(|| custom_oidc_tenant_col_name(oidc_tenant_col));
                 let use_user_id = !span.user_id.trim().is_empty()
                     && validate_tenant_id(&span.user_id).ok().as_deref()
@@ -5865,6 +5929,7 @@ impl WanReplicationStream {
             }
             let mut span = raw_span.clone();
             span.attributes.remove(ATTR_GEO_TENANT_COL);
+            span.attributes.remove(ATTR_WAN_TENANT_PROVENANCE);
             if is_custom_oidc_only
                 && let Some(custom_col) = custom_oidc_tenant_col_name(oidc_col.as_deref())
             {
@@ -6620,6 +6685,7 @@ impl WanReplicationStream {
         }
 
         span.attributes.remove(ATTR_GEO_TENANT_COL);
+        span.attributes.remove(ATTR_WAN_TENANT_PROVENANCE);
         if is_custom_oidc_only
             && let Some(custom_col) = custom_oidc_tenant_col_name(oidc_col.as_deref())
         {
@@ -8424,7 +8490,32 @@ fn resolve_and_prepare_span_staged(
     match &rec.op {
         WanRecordOp::SpanUpsert { span } => {
             let mut sp = (**span).clone();
+            let wire_col = wire_declared_custom_oidc_col(&sp).map(str::to_string);
             sp.attributes.remove(ATTR_GEO_TENANT_COL);
+            sp.attributes.remove(ATTR_WAN_TENANT_PROVENANCE);
+            if !rec.stamp.is_deleted
+                && matches!(extract_optional_std_span_tenant(&sp), Ok(None))
+                && let Ok(canon_tenant) = validate_tenant_id(&rec.tenant_id)
+                && canon_tenant != DEFAULT_UNSCOPED_WAN_TENANT
+            {
+                let prov = if let Some(col) = wire_col.as_deref().filter(|col| {
+                    matches!(
+                        extract_aux_oidc_tenant(&sp, Some(col)),
+                        Ok(Some(ref t)) if t == &canon_tenant
+                    )
+                }) {
+                    format!("col:{col}={canon_tenant}")
+                } else if !sp.user_id.trim().is_empty()
+                    && validate_tenant_id(&sp.user_id).ok().as_deref()
+                        == Some(canon_tenant.as_str())
+                {
+                    format!("user_id={canon_tenant}")
+                } else {
+                    format!("tenant={canon_tenant}")
+                };
+                sp.attributes
+                    .insert(ATTR_WAN_TENANT_PROVENANCE.into(), JsonValue::String(prov));
+            }
             apply_geo_attrs_to_span(&mut sp, &rec.stamp);
             sp.attributes.insert(
                 "_version".into(),

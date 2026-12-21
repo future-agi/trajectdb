@@ -11231,7 +11231,7 @@ impl TrajectDb {
                         let visible_attr_count = sp
                             .attributes
                             .keys()
-                            .filter(|k| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+                            .filter(|k| !crate::model::ids::is_internal_raw_id_attr(k))
                             .count();
                         if visible_attr_count > MAX_SPAN_JSON_PATHS
                             || (jp_budget == 0 && visible_attr_count > 0)
@@ -11243,9 +11243,7 @@ impl TrajectDb {
                             for (k, v) in sp
                                 .attributes
                                 .iter()
-                                .filter(|(k, _)| {
-                                    k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE
-                                })
+                                .filter(|(k, _)| !crate::model::ids::is_internal_raw_id_attr(k))
                                 .take(MAX_SPAN_JSON_PATHS)
                             {
                                 if span_jp_bytes >= MAX_SECONDARY_TEXT_BYTES_PER_SPAN

@@ -3560,3 +3560,288 @@ fn wan_geo_erasure_scrubs_held_twlh_store_and_prevents_resurrection() {
         mesh_b.shutdown();
     }
 }
+
+#[test]
+fn wan_geo_receiver_initiated_erasure_propagates_to_origin_across_mismatched_and_unset_oidc() {
+    let dir = TempDirGuard::new("wan_geo_rx_erasure");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let make_oidc = |col: &str| OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: col.into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    };
+
+    // Part 1: Two-way mesh under `default_deny = true`: Origin uses `_tenant`, EU uses a
+    // DIFFERENT column `org_unit`, `acme-eu` is `active_active` in [us, eu]. Ingest on Origin ->
+    // replicate to EU -> erase (`delete_user_data` and `purge_trace`) ON EU -> tombstones must
+    // reach Origin and delete Origin's copies while survivor remains intact on both regions!
+    {
+        let mut cfg_us = DbConfig::new(dir.0.join("p1_us")).with_region_id("us-east-1");
+        cfg_us.oidc_config = Some(make_oidc("_tenant"));
+        let mut cfg_eu = DbConfig::new(dir.0.join("p1_eu")).with_region_id("eu-west-1");
+        cfg_eu.oidc_config = Some(make_oidc("org_unit"));
+        let db_us = Arc::new(TrajectDb::open(cfg_us).unwrap());
+        let db_eu = Arc::new(TrajectDb::open(cfg_eu).unwrap());
+
+        let aa =
+            GeoResidencyPolicy::active_active("acme-eu", us.clone(), vec![eu.clone()]).unwrap();
+        for db in [&db_us, &db_eu] {
+            db.set_geo_residency_policy(aa.clone()).unwrap();
+            db.set_geo_default_deny_unregistered(true).unwrap();
+        }
+
+        let mesh_us = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_us),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_eu = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_eu),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_us
+            .add_peer(
+                eu.clone(),
+                mesh_eu.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        mesh_eu
+            .add_peer(
+                us.clone(),
+                mesh_us.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_us.attach_wan_mesh(Arc::clone(&mesh_us)).unwrap();
+        db_eu.attach_wan_mesh(Arc::clone(&mesh_eu)).unwrap();
+
+        let mut bg_us = mesh_us
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+        let mut bg_eu = mesh_eu
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+
+        // Span 1: custom `_tenant = acme-eu` + unrelated `org_unit = decoy-unit`, erased by user on EU.
+        let mut sp_user = make_span(None, "rx_erase_user", 1);
+        sp_user.user_id = "alice_rx".into();
+        sp_user
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+        sp_user
+            .attributes
+            .insert("org_unit".into(), JsonValue::String("decoy-unit".into()));
+
+        // Span 2: custom `_tenant = acme-eu`, erased by `purge_trace` on EU.
+        let mut sp_trace = make_span(None, "rx_erase_trace", 2);
+        let trace_to_purge = sp_trace.trace_id;
+        sp_trace
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+
+        // Span 3: survivor on both regions.
+        let mut sp_keep = make_span(None, "rx_keep_survivor", 3);
+        sp_keep.user_id = "bob_keep".into();
+        sp_keep
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+
+        db_us
+            .ingest_spans(vec![sp_user, sp_trace, sp_keep])
+            .unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "all 3 custom-OIDC spans replicate from US origin to mismatched-OIDC EU receiver",
+            || {
+                db_eu
+                    .query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(3)
+            },
+        );
+
+        // Verify internal provenance attribute is hidden from public JSON serialization.
+        let stored_eu = db_eu.get_trace_spans(&trace_to_purge).unwrap();
+        assert_eq!(stored_eu.len(), 1);
+        let pub_json = stored_eu[0].to_json().to_canonical_string();
+        assert!(
+            !pub_json.contains("__trajectdb_wan_tenant"),
+            "internal WAN provenance attribute must never leak into public JSON: {pub_json}"
+        );
+        assert!(
+            !stored_eu[0].attributes.contains_key("_geo_tenant_col"),
+            "wire _geo_tenant_col must remain stripped before storage"
+        );
+
+        // Erase BOTH sp_user (by user_id) and sp_trace (by trace_id) ON THE RECEIVER (EU)!
+        db_eu.delete_user_data("alice_rx").unwrap();
+        db_eu.purge_trace(&trace_to_purge).unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "EU-initiated erasures propagate back to US origin and delete origin copies",
+            || {
+                let us_cnt = db_us
+                    .query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()));
+                let eu_cnt = db_eu
+                    .query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()));
+                us_cnt == Some(1) && eu_cnt == Some(1)
+            },
+        );
+        assert_eq!(
+            db_us
+                .query("SELECT name FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_str(),
+            Some("rx_keep_survivor")
+        );
+        assert_eq!(
+            mesh_us.stream().inbound_records_quarantined(),
+            0,
+            "origin must not quarantine EU-originated extended-tenant tombstones"
+        );
+
+        bg_us.stop();
+        bg_eu.stop();
+        mesh_us.shutdown();
+        mesh_eu.shutdown();
+    }
+
+    // Part 2: Two-way mesh under `default_deny = true`: Origin uses `tenant_rls_column = user_id`,
+    // EU has NO OIDC config (`None`), `u-alice` is `active_active` in [us, eu]. Ingest on Origin ->
+    // replicate to EU -> erase ON EU -> tombstone must reach Origin and delete Origin's copy!
+    {
+        let mut cfg_us = DbConfig::new(dir.0.join("p2_us")).with_region_id("us-east-1");
+        cfg_us.oidc_config = Some(make_oidc("user_id"));
+        let cfg_eu = DbConfig::new(dir.0.join("p2_eu")).with_region_id("eu-west-1");
+        let db_us = Arc::new(TrajectDb::open(cfg_us).unwrap());
+        let db_eu = Arc::new(TrajectDb::open(cfg_eu).unwrap());
+
+        let aa =
+            GeoResidencyPolicy::active_active("u-alice", us.clone(), vec![eu.clone()]).unwrap();
+        for db in [&db_us, &db_eu] {
+            db.set_geo_residency_policy(aa.clone()).unwrap();
+            db.set_geo_default_deny_unregistered(true).unwrap();
+        }
+
+        let mesh_us = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_us),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_eu = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_eu),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_us
+            .add_peer(
+                eu.clone(),
+                mesh_eu.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        mesh_eu
+            .add_peer(
+                us.clone(),
+                mesh_us.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_us.attach_wan_mesh(Arc::clone(&mesh_us)).unwrap();
+        db_eu.attach_wan_mesh(Arc::clone(&mesh_eu)).unwrap();
+
+        let mut bg_us = mesh_us
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+        let mut bg_eu = mesh_eu
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+
+        let mut sp_uid = make_span(None, "rx_uid_erase_me", 1);
+        sp_uid.user_id = "u-alice".into();
+        db_us.ingest_spans(vec![sp_uid]).unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "user_id-fallback span replicates from US origin to non-OIDC EU receiver",
+            || {
+                db_eu
+                    .query("SELECT COUNT(*) FROM spans WHERE name = 'rx_uid_erase_me'")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1)
+            },
+        );
+
+        // Erase ON EU (which has NO `tenant_rls_column` configured)!
+        db_eu.delete_user_data("u-alice").unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "EU-initiated user_id-fallback erasure propagates back to US origin",
+            || {
+                let us_cnt = db_us
+                    .query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()));
+                let eu_cnt = db_eu
+                    .query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()));
+                us_cnt == Some(0) && eu_cnt == Some(0)
+            },
+        );
+        assert_eq!(
+            mesh_us.stream().inbound_records_quarantined(),
+            0,
+            "origin must not quarantine EU-originated user_id-fallback tombstones"
+        );
+
+        bg_us.stop();
+        bg_eu.stop();
+        mesh_us.shutdown();
+        mesh_eu.shutdown();
+    }
+}
