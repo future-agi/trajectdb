@@ -677,6 +677,7 @@ impl TraceLeafEntry {
 ///
 /// Sorts `spans` by `(start_ns, span_id, step_index)` so the commitment is independent of physical
 /// segment/memtable order and preserves deterministic `step_index` tiebreaking.
+#[cfg(feature = "full")]
 pub(crate) fn compute_trace_leaf_commitment(
     spans: &mut [&crate::model::span::Span],
 ) -> (u64, [u8; 32], u64) {
