@@ -4543,18 +4543,27 @@ pub(crate) fn extract_span_partition_key(sp: &Span) -> String {
     span_partition_key(tid.as_deref(), pid).unwrap_or_else(|| TraceId::new_random().to_hex())
 }
 
+#[derive(Clone, Copy)]
+struct ShardReadRoutePolicy {
+    use_readers: bool,
+    allow_writer_fallback: bool,
+    reader_staleness_bound_ms: u64,
+}
+
 fn shard_has_physical_custom_table(
     state: &CoordinatorState,
+    shard_id: u32,
     shard_eps: &[String],
     table_lower: &str,
     fwd_hdrs: &[(String, String)],
-) -> bool {
+    route_policy: ShardReadRoutePolicy,
+) -> std::result::Result<bool, (u16, String)> {
     if table_lower.is_empty()
         || !table_lower
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
-        return false;
+        return Ok(false);
     }
     let mut payload = BTreeMap::new();
     payload.insert(
@@ -4566,56 +4575,92 @@ fn shard_has_physical_custom_table(
     let body = JsonValue::Object(payload).to_canonical_string();
     let mut hdrs = fwd_hdrs.to_vec();
     hdrs.push(("Content-Type".into(), "application/json".into()));
-    if let Ok((200, resp_bytes)) = send_with_safe_failover(
+    match dispatch_shard_read_with_policy(
         state,
+        shard_id,
         shard_eps,
         "POST",
         "/api/v1/query",
         body.as_bytes(),
         &hdrs,
-        true,
+        table_lower,
+        route_policy.use_readers,
+        route_policy.allow_writer_fallback,
+        route_policy.reader_staleness_bound_ms,
         64 * 1024,
-    ) && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
-        && let Ok(v) = json::parse(resp_str)
-        && let Some(rows) = v.get("rows").and_then(|r| r.as_array())
-    {
-        return !rows.is_empty();
+        None,
+        None,
+        None,
+    ) {
+        Ok((200, resp_bytes)) => {
+            if let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
+                && let Ok(v) = json::parse(resp_str)
+                && let Some(rows) = v.get("rows").and_then(|r| r.as_array())
+            {
+                return Ok(!rows.is_empty());
+            }
+            Ok(false)
+        }
+        Ok(_) => Ok(false),
+        Err(e) if route_policy.use_readers && !route_policy.allow_writer_fallback => Err(e),
+        Err(_) => Ok(false),
     }
-    false
 }
 
 fn physical_entity_alias(
     state: &CoordinatorState,
+    shard_id: u32,
     shard_eps: &[String],
     name: &str,
     fwd_hdrs: &[(String, String)],
-) -> bool {
-    ["trace_sessions", "end_users"].iter().any(|alias| {
-        name.eq_ignore_ascii_case(alias)
-            && shard_has_physical_custom_table(state, shard_eps, alias, fwd_hdrs)
-    })
+    route_policy: ShardReadRoutePolicy,
+) -> std::result::Result<bool, (u16, String)> {
+    for alias in ["trace_sessions", "end_users"] {
+        if name.eq_ignore_ascii_case(alias)
+            && shard_has_physical_custom_table(
+                state,
+                shard_id,
+                shard_eps,
+                alias,
+                fwd_hdrs,
+                route_policy,
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // Entity accumulators are virtual default objects. Other namespaces must go
 // through shard SQL binding, as must the physical versions of these aliases.
 fn can_shuffle_virtual_entity(
     state: &CoordinatorState,
+    shard_id: u32,
     shard_eps: &[String],
     sel: &crate::query::ast::SelectStmt,
     fwd_hdrs: &[(String, String)],
-) -> bool {
+    route_policy: ShardReadRoutePolicy,
+) -> std::result::Result<bool, (u16, String)> {
     use crate::query::ast::TableRef;
     if !sel.joins.is_empty() || !matches!(sel.from, TableRef::Users | TableRef::Conversations)
         || select_has_any_subquery(sel)
     {
-        return false;
+        return Ok(false);
     }
     let active = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
     let (database, name) = crate::query::namespace::split_name(
         sel.from_raw_name.as_deref().unwrap_or_default(), active,
     );
-    database.eq_ignore_ascii_case("default")
-        && !physical_entity_alias(state, shard_eps, name, fwd_hdrs)
+    Ok(database.eq_ignore_ascii_case("default")
+        && !physical_entity_alias(
+            state,
+            shard_id,
+            shard_eps,
+            name,
+            fwd_hdrs,
+            route_policy,
+        )?)
 }
 
 fn custom_table_row_shard_key(target_lower: &str, row: &JsonValue) -> Option<String> {
@@ -9124,33 +9169,49 @@ fn forward_to_key_shard(
                 .trim_end_matches('/')
                 == "/api/v1/memories/recall");
     if is_read {
-        let endpoints = {
+        let (shard_id, endpoints) = {
             let Ok(ring) = state.ring.read() else {
                 return HttpResponse::error_json(500, "shard ring lock poisoned");
             };
             match ring.route(key) {
-                Some(sg) => sg.endpoints.clone(),
+                Some(sg) => (sg.shard_id, sg.endpoints.clone()),
                 None => return HttpResponse::error_json(500, "empty shard ring"),
             }
         };
-        return match send_with_safe_failover(
+        let (use_readers, allow_writer_fallback) =
+            resolve_read_split_mode(state, true, fwd_hdrs);
+        let reader_staleness_bound_ms = if use_readers && state.multi_raft_router.is_some() {
+            match effective_reader_staleness_bound_ms(
+                state.reader_max_staleness_ms,
+                extract_header_value(fwd_hdrs, "x-trajectdb-max-staleness"),
+            ) {
+                Ok(bound) => bound,
+                Err(msg) => return HttpResponse::error_json(400, &msg),
+            }
+        } else {
+            0
+        };
+        return match dispatch_shard_read_with_policy(
             state,
+            shard_id,
             &endpoints,
             method,
             path,
             body,
             fwd_hdrs,
-            true,
+            key,
+            use_readers,
+            allow_writer_fallback,
+            reader_staleness_bound_ms,
             state.max_fanin_bytes,
+            None,
+            None,
+            None,
         ) {
             Ok((status, resp_body)) => {
                 HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body)
             }
-            Err(e) => {
-                let msg = e.to_string();
-                let code = if msg.contains("413") { 413 } else { 502 };
-                HttpResponse::error_json(code, &msg)
-            }
+            Err((code, msg)) => HttpResponse::error_json(code, &msg),
         };
     }
 
@@ -13097,6 +13158,279 @@ fn reader_leader_commit_index(state: &CoordinatorState, shard_id: u32, bound_ms:
     index
 }
 
+/// Dispatch one read-only shard HTTP request under the active read-routing policy:
+/// when `use_readers` is true, tries BLAKE3 HRW stateless reader candidates first with
+/// `X-TrajectDB-Target-Shard`, validates `X-TrajectDB-Served-Shard` + Multi-Raft checkpoint
+/// freshness (`reader_staleness_bound_ms`), records routing/staleness metrics, and either falls
+/// back to `writer_eps` (`allow_writer_fallback == true`) or fails closed with HTTP 503
+/// (`ReadRoutingPolicy::ReadersOnly`).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_shard_read_with_policy(
+    state: &CoordinatorState,
+    shard_id: u32,
+    writer_eps: &[String],
+    method: &str,
+    path: &str,
+    body: &[u8],
+    eff_hdrs: &[(String, String)],
+    hrw_affinity_scope: &str,
+    use_readers: bool,
+    allow_writer_fallback: bool,
+    reader_staleness_bound_ms: u64,
+    per_shard_cap: usize,
+    fanin_budget: Option<(&AtomicU64, u64)>,
+    cancelled: Option<&AtomicBool>,
+    used_cold_reader: Option<&AtomicBool>,
+) -> std::result::Result<(u16, Vec<u8>), (u16, String)> {
+    if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err((499, "Query was cancelled".into()));
+    }
+    if !use_readers {
+        return send_with_safe_failover_budgeted(
+            state,
+            writer_eps,
+            method,
+            path,
+            body,
+            eff_hdrs,
+            true,
+            per_shard_cap,
+            fanin_budget,
+        )
+        .map_err(|e| {
+            let msg = e.to_string();
+            let st = if msg.contains("413") { 413 } else { 502 };
+            (st, msg)
+        });
+    }
+
+    let hrw_key = format!("shard:{shard_id}:{hrw_affinity_scope}");
+    let reader_cands = state.resolve_reader_candidates(shard_id, &hrw_key);
+    let mut reader_hdrs: Vec<(String, String)> = eff_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-target-shard"))
+        .cloned()
+        .collect();
+    reader_hdrs.push(("x-trajectdb-target-shard".into(), shard_id.to_string()));
+    let mut reader_hit: Option<(u16, Vec<u8>)> = None;
+    let mut last_reader_err: Option<(u16, String)> = None;
+
+    let release = |rb: Vec<u8>| {
+        if let Some((fb, _)) = fanin_budget {
+            release_fanin(fb, rb);
+        }
+    };
+
+    for rep in &reader_cands {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err((499, "Query was cancelled".into()));
+        }
+        if state.health.is_ejected(rep) {
+            continue;
+        }
+        match http_call_pooled_with_headers(
+            state,
+            rep,
+            method,
+            path,
+            body,
+            &reader_hdrs,
+            per_shard_cap,
+            fanin_budget,
+            true,
+            state.effective_client_tls(),
+        ) {
+            Ok((c, resp_hdrs, rb))
+                if (200..300).contains(&c)
+                    || (matches!(c, 400 | 404)
+                        && resp_hdrs
+                            .get("x-trajectdb-served-shard")
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                            == Some(shard_id)) =>
+            {
+                // Legacy readers can echo the logical target while serving a physical
+                // ordinal. Require the mounted writer's group and a numeric checkpoint.
+                // This checks ownership, not freshness: even index zero can be published.
+                let served = resp_hdrs.get("x-trajectdb-served-shard");
+                if state.multi_raft_router.is_some()
+                    && (served.is_none()
+                        || resp_hdrs
+                            .get("x-trajectdb-raft-index")
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .is_none())
+                {
+                    last_reader_err = Some((
+                        503,
+                        format!("reader has no published Raft checkpoint for shard {shard_id}"),
+                    ));
+                    // A discarded reply must not keep its bytes in the shared fan-in
+                    // budget, or the next reader or the writer fallback can hit 413.
+                    release(rb);
+                    continue;
+                }
+                if let Some(served_raw) = served
+                    && served_raw.trim().parse::<u32>().ok() != Some(shard_id)
+                {
+                    last_reader_err = Some((
+                        503,
+                        format!(
+                            "reader pod misrouted target shard {shard_id} (served '{served_raw}')"
+                        ),
+                    ));
+                    release(rb);
+                    continue;
+                }
+                // Checkpoint age the reader reports for a Multi-Raft writer, observed in
+                // `trajectdb_reader_checkpoint_age_seconds` whether or not a bound is set.
+                let age_ms = if state.multi_raft_router.is_some() {
+                    resp_hdrs
+                        .get("x-trajectdb-checkpoint-age-ms")
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                } else {
+                    None
+                };
+                // Bounded staleness: a reply older than the bound is discarded unless
+                // the reader has caught up with the shard leader's commit index.
+                if reader_staleness_bound_ms > 0 {
+                    let reader_index = resp_hdrs
+                        .get("x-trajectdb-raft-index")
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    // A checkpoint at index 0 was published before its writer applied any
+                    // entry, so neither its age nor the leader's commit index shows that
+                    // the reply holds the shard's committed writes.
+                    let index_zero = reader_index == 0;
+                    if index_zero
+                        || !reader_reply_within_staleness(
+                            reader_staleness_bound_ms,
+                            age_ms,
+                            reader_index,
+                            || {
+                                reader_leader_commit_index(
+                                    state,
+                                    shard_id,
+                                    reader_staleness_bound_ms,
+                                )
+                            },
+                        )
+                    {
+                        state.reader_stale_replies.fetch_add(1, Ordering::Relaxed);
+                        if let Some(age) = age_ms {
+                            state.reader_checkpoint_age_discarded.observe_ms(age);
+                        }
+                        let age = age_ms
+                            .map_or_else(|| "unknown".to_string(), |a| format!("{a} ms"));
+                        let msg = if index_zero {
+                            format!(
+                                "reader reply for shard {shard_id} is at raft index 0, which cannot meet the {reader_staleness_bound_ms} ms staleness bound (checkpoint age {age})"
+                            )
+                        } else {
+                            format!(
+                                "reader reply for shard {shard_id} exceeds the {reader_staleness_bound_ms} ms staleness bound (raft index {reader_index}, checkpoint age {age})"
+                            )
+                        };
+                        last_reader_err = Some((503, msg));
+                        release(rb);
+                        continue;
+                    }
+                }
+                if let Some(age) = age_ms {
+                    state.reader_checkpoint_age_served.observe_ms(age);
+                }
+                state.health.record_success(rep);
+                state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
+                if let Some(flag) = used_cold_reader {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                reader_hit = Some((c, rb));
+                break;
+            }
+            Ok((400 | 404, _resp_hdrs, rb)) => {
+                // Fail-closed multi-shard reader miss (e.g., shard not mounted on this
+                // reader): try next reader, fall back to owning shard writer if allowed,
+                // or return 503 under ReadRoutingPolicy::ReadersOnly!
+                last_reader_err = Some((
+                    503,
+                    format!(
+                        "reader pod does not serve target shard {shard_id}: {}",
+                        String::from_utf8_lossy(&rb)
+                    ),
+                ));
+                release(rb);
+            }
+            Ok((503, resp_hdrs, rb)) => {
+                // A busy reader that refused the request before running it stays in
+                // rotation; the next reader is tried as for any 503.
+                if !is_overload_503(&resp_hdrs) {
+                    state.health.record_failure(rep, true);
+                }
+                last_reader_err = Some((
+                    503,
+                    format!(
+                        "reader pod unavailable (HTTP 503): {}",
+                        String::from_utf8_lossy(&rb)
+                    ),
+                ));
+                release(rb);
+            }
+            Ok((c, _resp_hdrs, rb)) => {
+                // Auth/application error (e.g. 401/403): propagate immediately!
+                state.health.record_success(rep);
+                state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
+                if let Some(flag) = used_cold_reader {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                reader_hit = Some((c, rb));
+                break;
+            }
+            Err(ShardCallError::PayloadTooLarge(e)) => {
+                return Err((413, e.to_string()));
+            }
+            Err(ShardCallError::ConnectFailed(e)) => {
+                state.health.record_failure(rep, true);
+                last_reader_err = Some((503, e.to_string()));
+            }
+            Err(ShardCallError::InFlightFailed(e)) => {
+                state.health.record_failure(rep, false);
+                last_reader_err = Some((502, e.to_string()));
+            }
+        }
+    }
+
+    if let Some(hit) = reader_hit {
+        Ok(hit)
+    } else if allow_writer_fallback {
+        state.reader_fallback_queries.fetch_add(1, Ordering::Relaxed);
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err((499, "Query was cancelled".into()));
+        }
+        send_with_safe_failover_budgeted(
+            state,
+            writer_eps,
+            method,
+            path,
+            body,
+            eff_hdrs,
+            true,
+            per_shard_cap,
+            fanin_budget,
+        )
+        .map_err(|e| {
+            let msg = e.to_string();
+            let st = if msg.contains("413") { 413 } else { 502 };
+            (st, msg)
+        })
+    } else {
+        Err(last_reader_err.unwrap_or_else(|| {
+            (
+                503,
+                "no healthy stateless reader pods available under ReadRoutingPolicy::ReadersOnly"
+                    .into(),
+            )
+        }))
+    }
+}
+
 fn execute_scatter_gather_sql(
     state: &CoordinatorState,
     sql_text: &str,
@@ -13451,9 +13785,21 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 && !select_has_any_subquery(sel)
                 && !select_has_unmergeable_cross_shard_ops(sel)
                 && (!has_agg_or_gb || build_dremel_plan_with_dialect(sql_text, sel, sql_dialect).is_some());
+            let route_policy = ShardReadRoutePolicy {
+                use_readers,
+                allow_writer_fallback,
+                reader_staleness_bound_ms,
+            };
             let can_shuffle_join =
                 !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(sel);
-            let can_shuffle_entity = can_shuffle_virtual_entity(state, &shards[0].1, sel, fwd_hdrs);
+            let can_shuffle_entity = can_shuffle_virtual_entity(
+                state,
+                shards[0].0,
+                &shards[0].1,
+                sel,
+                fwd_hdrs,
+                route_policy,
+            )?;
             if can_shuffle_join || can_shuffle_entity {
                 let shard_eps: Vec<Vec<String>> =
                     shards.iter().map(|(_, eps)| eps.clone()).collect();
@@ -13484,27 +13830,104 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     .with_broadcast_dimension_tables(state.broadcast_dimension_tables.clone())
                     .with_per_shard_exclude_headers(per_shard_exclude)
                     .with_fwd_headers(fwd_hdrs.to_vec());
+                let shuffle_fetcher = |shard_idx: usize,
+                                       req_body: &[u8],
+                                       exclude_hdr: Option<&str>,
+                                       fanin_bytes: &AtomicU64,
+                                       max_fanin: u64|
+                 -> std::result::Result<Vec<u8>, (u16, String)> {
+                    let (shard_id, writer_eps) = &shards[shard_idx];
+                    let mut req_hdrs: Vec<(String, String)> = fwd_hdrs
+                        .iter()
+                        .filter(|(k, _)| {
+                            !k.eq_ignore_ascii_case("content-type")
+                                && !k.eq_ignore_ascii_case("content-length")
+                                && !k.eq_ignore_ascii_case("connection")
+                                && !k.eq_ignore_ascii_case("accept")
+                                && !k.eq_ignore_ascii_case("x-trajectdb-exclude-migrated-to")
+                                && !k.eq_ignore_ascii_case("x-trajectdb-target-shard")
+                        })
+                        .cloned()
+                        .collect();
+                    req_hdrs.push(("Content-Type".into(), "application/json".into()));
+                    req_hdrs.push(("Accept".into(), "application/vnd.apache.arrow.stream".into()));
+                    if let Some(ex) = exclude_hdr {
+                        req_hdrs.push(("X-TrajectDB-Exclude-Migrated-To".into(), ex.to_string()));
+                    }
+                    let (code, body) = dispatch_shard_read_with_policy(
+                        state,
+                        *shard_id,
+                        writer_eps,
+                        "POST",
+                        "/api/v1/internal/shuffle",
+                        req_body,
+                        &req_hdrs,
+                        &hrw_affinity_scope,
+                        use_readers,
+                        allow_writer_fallback,
+                        reader_staleness_bound_ms,
+                        state.max_fanin_bytes,
+                        Some((fanin_bytes, max_fanin)),
+                        cancelled,
+                        None,
+                    )?;
+                    if (200..=299).contains(&code) {
+                        Ok(body)
+                    } else {
+                        Err((
+                            code,
+                            format!(
+                                "shard shuffle HTTP {code}: {}",
+                                String::from_utf8_lossy(&body)
+                            ),
+                        ))
+                    }
+                };
                 let qr = if can_shuffle_join {
                     // Use the physical name as the merge key as well as the scan
                     // target, rather than collapsing an alias into users/sessions.
-                    let resolve_entity = |table: &mut crate::query::ast::TableRef, raw: Option<&str>| {
+                    let resolve_entity = |table: &mut crate::query::ast::TableRef,
+                                          raw: Option<&str>|
+                     -> std::result::Result<(), (u16, String)> {
                         use crate::query::ast::TableRef;
                         if matches!(table, TableRef::Users | TableRef::Conversations)
                             && let Some(raw) = raw
                         {
                             let (db, name) = crate::query::namespace::split_name(raw, "default");
                             if !db.eq_ignore_ascii_case("default")
-                                || physical_entity_alias(state, &shards[0].1, name, fwd_hdrs)
+                                || physical_entity_alias(
+                                    state,
+                                    shards[0].0,
+                                    &shards[0].1,
+                                    name,
+                                    fwd_hdrs,
+                                    route_policy,
+                                )?
                             {
                                 *table = TableRef::MaterializedView(name.to_string());
                             }
                         }
+                        Ok(())
                     };
-                    resolve_entity(&mut sel.from, sel.from_raw_name.as_deref());
+                    resolve_entity(&mut sel.from, sel.from_raw_name.as_deref())?;
                     for join in &mut sel.joins {
-                        resolve_entity(&mut join.table, join.table_raw_name.as_deref());
+                        resolve_entity(&mut join.table, join.table_raw_name.as_deref())?;
                     }
-                    exchange.execute_join_shuffle_query(sel, start)?
+                    if use_readers {
+                        exchange.execute_join_shuffle_query_with_fetcher(
+                            sel,
+                            start,
+                            &shuffle_fetcher,
+                        )?
+                    } else {
+                        exchange.execute_join_shuffle_query(sel, start)?
+                    }
+                } else if use_readers {
+                    exchange.execute_entity_shuffle_query_with_fetcher(
+                        sel,
+                        start,
+                        &shuffle_fetcher,
+                    )?
                 } else {
                     exchange.execute_entity_shuffle_query(sel, start)?
                 };
@@ -13883,215 +14306,24 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 let st = if msg.contains("413") { 413 } else { 503 };
                 (st, msg)
             })?
-        } else if use_readers {
-            let hrw_key = format!("shard:{shard_id}:{hrw_affinity_scope}");
-            let reader_cands = state.resolve_reader_candidates(shard_id, &hrw_key);
-            let mut reader_hdrs = eff_hdrs.clone();
-            reader_hdrs.push(("x-trajectdb-target-shard".into(), shard_id.to_string()));
-            let mut reader_hit: Option<(u16, Vec<u8>)> = None;
-            let mut last_reader_err: Option<(u16, String)> = None;
-            for rep in &reader_cands {
-                if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err((499, "Query was cancelled".into()));
-                }
-                if state.health.is_ejected(rep) {
-                    continue;
-                }
-                match http_call_pooled_with_headers(
-                    state,
-                    rep,
-                    "POST",
-                    "/api/v1/query",
-                    &body,
-                    &reader_hdrs,
-                    per_shard_cap,
-                    Some((&fanin_bytes, max_fanin)),
-                    true,
-                    state.effective_client_tls(),
-                ) {
-                    Ok((c, resp_hdrs, rb)) if (200..300).contains(&c) => {
-                        // Legacy readers can echo the logical target while serving a physical
-                        // ordinal. Require the mounted writer's group and a numeric checkpoint.
-                        // This checks ownership, not freshness: even index zero can be published.
-                        let served = resp_hdrs.get("x-trajectdb-served-shard");
-                        if state.multi_raft_router.is_some()
-                            && (served.is_none() || resp_hdrs.get("x-trajectdb-raft-index")
-                                .and_then(|s| s.trim().parse::<u64>().ok()).is_none())
-                        {
-                            last_reader_err = Some((503, format!(
-                                "reader has no published Raft checkpoint for shard {shard_id}"
-                            )));
-                            // A discarded reply must not keep its bytes in the shared fan-in
-                            // budget, or the next reader or the writer fallback can hit 413.
-                            release_fanin(&fanin_bytes, rb);
-                            continue;
-                        }
-                        if let Some(served_raw) = served
-                            && served_raw.trim().parse::<u32>().ok() != Some(shard_id)
-                        {
-                            last_reader_err = Some((
-                                503,
-                                format!(
-                                    "reader pod misrouted target shard {shard_id} (served '{served_raw}')"
-                                ),
-                            ));
-                            release_fanin(&fanin_bytes, rb);
-                            continue;
-                        }
-                        // Checkpoint age the reader reports for a Multi-Raft writer, observed in
-                        // `trajectdb_reader_checkpoint_age_seconds` whether or not a bound is set.
-                        let age_ms = if state.multi_raft_router.is_some() {
-                            resp_hdrs
-                                .get("x-trajectdb-checkpoint-age-ms")
-                                .and_then(|s| s.trim().parse::<u64>().ok())
-                        } else {
-                            None
-                        };
-                        // Bounded staleness: a reply older than the bound is discarded unless
-                        // the reader has caught up with the shard leader's commit index.
-                        if reader_staleness_bound_ms > 0 {
-                            let reader_index = resp_hdrs
-                                .get("x-trajectdb-raft-index")
-                                .and_then(|s| s.trim().parse::<u64>().ok())
-                                .unwrap_or(0);
-                            // A checkpoint at index 0 was published before its writer applied any
-                            // entry, so neither its age nor the leader's commit index shows that
-                            // the reply holds the shard's committed writes.
-                            let index_zero = reader_index == 0;
-                            if index_zero
-                                || !reader_reply_within_staleness(
-                                    reader_staleness_bound_ms,
-                                    age_ms,
-                                    reader_index,
-                                    || reader_leader_commit_index(state, shard_id, reader_staleness_bound_ms),
-                                )
-                            {
-                                state.reader_stale_replies.fetch_add(1, Ordering::Relaxed);
-                                if let Some(age) = age_ms {
-                                    state.reader_checkpoint_age_discarded.observe_ms(age);
-                                }
-                                let age = age_ms.map_or_else(|| "unknown".to_string(), |a| format!("{a} ms"));
-                                let msg = if index_zero {
-                                    format!(
-                                        "reader reply for shard {shard_id} is at raft index 0, which cannot meet the {reader_staleness_bound_ms} ms staleness bound (checkpoint age {age})"
-                                    )
-                                } else {
-                                    format!(
-                                        "reader reply for shard {shard_id} exceeds the {reader_staleness_bound_ms} ms staleness bound (raft index {reader_index}, checkpoint age {age})"
-                                    )
-                                };
-                                last_reader_err = Some((503, msg));
-                                release_fanin(&fanin_bytes, rb);
-                                continue;
-                            }
-                        }
-                        if let Some(age) = age_ms {
-                            state.reader_checkpoint_age_served.observe_ms(age);
-                        }
-                        state.health.record_success(rep);
-                        state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
-                        used_cold_reader.store(true, Ordering::Relaxed);
-                        reader_hit = Some((c, rb));
-                        break;
-                    }
-                    Ok((400 | 404, _resp_hdrs, rb)) => {
-                        // Fail-closed multi-shard reader miss (e.g., shard not mounted on this
-                        // reader): try next reader, fall back to owning shard writer if allowed,
-                        // or return 503 under ReadRoutingPolicy::ReadersOnly!
-                        last_reader_err = Some((
-                            503,
-                            format!(
-                                "reader pod does not serve target shard {shard_id}: {}",
-                                String::from_utf8_lossy(&rb)
-                            ),
-                        ));
-                        release_fanin(&fanin_bytes, rb);
-                    }
-                    Ok((503, resp_hdrs, rb)) => {
-                        // A busy reader that refused the request before running it stays in
-                        // rotation; the next reader is tried as for any 503.
-                        if !is_overload_503(&resp_hdrs) {
-                            state.health.record_failure(rep, true);
-                        }
-                        last_reader_err = Some((
-                            503,
-                            format!(
-                                "reader pod unavailable (HTTP 503): {}",
-                                String::from_utf8_lossy(&rb)
-                            ),
-                        ));
-                        release_fanin(&fanin_bytes, rb);
-                    }
-                    Ok((c, _resp_hdrs, rb)) => {
-                        // Auth/application error (e.g. 401/403): propagate immediately!
-                        state.health.record_success(rep);
-                        state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
-                        used_cold_reader.store(true, Ordering::Relaxed);
-                        reader_hit = Some((c, rb));
-                        break;
-                    }
-                    Err(ShardCallError::PayloadTooLarge(e)) => {
-                        return Err((413, e.to_string()));
-                    }
-                    Err(ShardCallError::ConnectFailed(e)) => {
-                        state.health.record_failure(rep, true);
-                        last_reader_err = Some((503, e.to_string()));
-                    }
-                    Err(ShardCallError::InFlightFailed(e)) => {
-                        state.health.record_failure(rep, false);
-                        last_reader_err = Some((502, e.to_string()));
-                    }
-                }
-            }
-            if let Some(hit) = reader_hit {
-                hit
-            } else if allow_writer_fallback {
-                state.reader_fallback_queries.fetch_add(1, Ordering::Relaxed);
-                if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err((499, "Query was cancelled".into()));
-                }
-                send_with_safe_failover_budgeted(
-                    state,
-                    writer_eps,
-                    "POST",
-                    "/api/v1/query",
-                    &body,
-                    &eff_hdrs,
-                    is_read_only_select,
-                    per_shard_cap,
-                    Some((&fanin_bytes, max_fanin)),
-                )
-                .map_err(|e| {
-                    let msg = e.to_string();
-                    let st = if msg.contains("413") { 413 } else { 502 };
-                    (st, msg)
-                })?
-            } else {
-                return Err(last_reader_err.unwrap_or_else(|| {
-                    (
-                        503,
-                        "no healthy stateless reader pods available under ReadRoutingPolicy::ReadersOnly"
-                            .into(),
-                    )
-                }));
-            }
         } else {
-            send_with_safe_failover_budgeted(
+            dispatch_shard_read_with_policy(
                 state,
+                shard_id,
                 writer_eps,
                 "POST",
                 "/api/v1/query",
                 &body,
                 &eff_hdrs,
-                is_read_only_select,
+                &hrw_affinity_scope,
+                use_readers,
+                allow_writer_fallback,
+                reader_staleness_bound_ms,
                 per_shard_cap,
                 Some((&fanin_bytes, max_fanin)),
-            )
-            .map_err(|e| {
-                let msg = e.to_string();
-                let st = if msg.contains("413") { 413 } else { 502 };
-                (st, msg)
-            })?
+                cancelled,
+                Some(&used_cold_reader),
+            )?
         };
         if !(200..300).contains(&code) {
             return Err((
@@ -15334,6 +15566,20 @@ fn scatter_gather_flight_query(
         }
     };
 
+    let (arrow_use_readers, arrow_allow_writer_fallback) =
+        resolve_read_split_mode(state, true, fwd_hdrs);
+    let arrow_staleness_bound_ms = if arrow_use_readers && state.multi_raft_router.is_some() {
+        match effective_reader_staleness_bound_ms(
+            state.reader_max_staleness_ms,
+            extract_header_value(fwd_hdrs, "x-trajectdb-max-staleness"),
+        ) {
+            Ok(bound) => bound,
+            Err(msg) => return HttpResponse::error_json(400, &msg),
+        }
+    } else {
+        0
+    };
+
     let needs_two_phase_merge = force_coord_merge
         || if shards.len() > 1
             && let Some(ref sel) = parsed_sel
@@ -15355,7 +15601,21 @@ fn scatter_gather_flight_query(
                     && (!has_agg_or_gb || build_dremel_plan(&sql_text, sel).is_some());
                 let can_shuffle_join =
                     !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(sel);
-                let can_shuffle_entity = can_shuffle_virtual_entity(state, &shards[0].1, sel, fwd_hdrs);
+                let can_shuffle_entity = match can_shuffle_virtual_entity(
+                    state,
+                    shards[0].0,
+                    &shards[0].1,
+                    sel,
+                    fwd_hdrs,
+                    ShardReadRoutePolicy {
+                        use_readers: arrow_use_readers,
+                        allow_writer_fallback: arrow_allow_writer_fallback,
+                        reader_staleness_bound_ms: arrow_staleness_bound_ms,
+                    },
+                ) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+                };
                 if !can_shuffle_join
                     && !can_shuffle_entity
                     && select_has_unmergeable_cross_shard_ops(sel)
@@ -15402,32 +15662,36 @@ fn scatter_gather_flight_query(
     state.scatter_queries.fetch_add(1, Ordering::Relaxed);
     let max_fanin = state.max_fanin_bytes as u64;
     let total_bytes = AtomicU64::new(0);
+    let sql_scope = sql_text.as_str();
     let shard_streams: Vec<std::result::Result<Vec<u8>, (u16, String)>> = thread::scope(|scope| {
         let handles: Vec<_> = shards
             .iter()
             .map(|(sid, eps)| {
                 let tb = &total_bytes;
                 let ex_hdr = exclude_by_shard.get(sid).cloned();
+                let shard_id = *sid;
                 scope.spawn(move || {
                     let mut sh_hdrs = fwd_hdrs.to_vec();
                     if let Some(ex) = ex_hdr {
                         sh_hdrs.push(("X-TrajectDB-Exclude-Migrated-To".into(), ex));
                     }
-                    let (code, body) = send_with_safe_failover_budgeted(
+                    let (code, body) = dispatch_shard_read_with_policy(
                         state,
+                        shard_id,
                         eps,
                         "POST",
                         "/api/v1/flight/query",
                         &req.body,
                         &sh_hdrs,
-                        true,
+                        sql_scope,
+                        arrow_use_readers,
+                        arrow_allow_writer_fallback,
+                        arrow_staleness_bound_ms,
                         state.max_fanin_bytes,
                         Some((tb, max_fanin)),
-                    )
-                    .map_err(|e| {
-                        let msg = e.to_string();
-                        (if msg.contains("413") { 413 } else { 502 }, msg)
-                    })?;
+                        None,
+                        None,
+                    )?;
                     if !(200..300).contains(&code) {
                         return Err((code, String::from_utf8_lossy(&body).to_string()));
                     }
@@ -15656,7 +15920,19 @@ fn route_clickhouse_jsoneachrow_insert(
     let is_score_target = is_core_score_target
         || (is_legacy_score_alias
             && ring.all_shards().first().is_none_or(|sg| {
-                !shard_has_physical_custom_table(state, &sg.endpoints, &target, fwd_hdrs)
+                !shard_has_physical_custom_table(
+                    state,
+                    sg.shard_id,
+                    &sg.endpoints,
+                    &target,
+                    fwd_hdrs,
+                    ShardReadRoutePolicy {
+                        use_readers: false,
+                        allow_writer_fallback: true,
+                        reader_staleness_bound_ms: 0,
+                    },
+                )
+                .unwrap_or(false)
             }));
     if count == 0 && is_score_target {
         return HttpResponse::bytes(200, "text/plain; charset=utf-8", b"OK 0\n".to_vec());

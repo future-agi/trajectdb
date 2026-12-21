@@ -9745,6 +9745,29 @@ fn find_outer_select_offset(sql: &str) -> Option<usize> {
     find_top_level_sql_keyword(sql, "SELECT")
 }
 
+/// Resolve the PostgreSQL OID of an arithmetic operand. Integer literals that fit in `i32`
+/// behave as `int4` inside arithmetic (matching PostgreSQL, where `4::int4 + 1` yields `int4`,
+/// while `4::int4 + 3000000000` widens to `int8`).
+fn arithmetic_operand_oid(
+    expr: &crate::query::ast::Expr,
+    columns: &HashMap<String, PgResultType>,
+) -> Option<u32> {
+    use crate::query::ast::{Expr, Literal};
+    match expr {
+        Expr::Literal(Literal::Int(n)) => {
+            Some(if i32::try_from(*n).is_ok() { OID_INT4 } else { OID_INT8 })
+        }
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Int(n)) => {
+                let fits_i32 = n.checked_neg().is_some_and(|v| i32::try_from(v).is_ok());
+                Some(if fits_i32 { OID_INT4 } else { OID_INT8 })
+            }
+            _ => arithmetic_operand_oid(inner, columns),
+        },
+        _ => projected_pg_type(expr, columns).map(|ty| ty.oid),
+    }
+}
+
 /// Resolve computed projection types without executing the SELECT. In particular,
 /// aggregate aliases carry the type of the argument, not the spelling of the alias.
 fn projected_pg_type(expr: &crate::query::ast::Expr, columns: &HashMap<String, PgResultType>) -> Option<PgResultType> {
@@ -9766,12 +9789,23 @@ fn projected_pg_type(expr: &crate::query::ast::Expr, columns: &HashMap<String, P
         Expr::Binary { op, left, right } => Some(match op {
             BinOp::Div => OID_FLOAT8,
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                let lhs = projected_pg_type(left, columns)?;
-                let rhs = projected_pg_type(right, columns)?;
-                if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
-                    && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
+                let lhs = arithmetic_operand_oid(left, columns)?;
+                let rhs = arithmetic_operand_oid(right, columns)?;
+                let is_int = |oid: u32| matches!(oid, OID_INT2 | OID_INT4 | OID_INT8);
+                if is_int(lhs) && is_int(rhs) {
+                    if lhs == OID_INT8 || rhs == OID_INT8 {
+                        OID_INT8
+                    } else if lhs == OID_INT4 || rhs == OID_INT4 {
+                        OID_INT4
+                    } else {
+                        OID_INT2
+                    }
+                } else if (lhs == OID_NUMERIC && (rhs == OID_NUMERIC || is_int(rhs)))
+                    || (rhs == OID_NUMERIC && is_int(lhs))
                 {
-                    OID_INT8
+                    OID_NUMERIC
+                } else if lhs == OID_FLOAT4 && rhs == OID_FLOAT4 {
+                    OID_FLOAT4
                 } else {
                     OID_FLOAT8
                 }
@@ -10051,7 +10085,21 @@ fn describe_statement_columns(
             };
             (select.projections, join_star)
         }
-        _ => (Vec::new(), None),
+        _ => match parse_select_with_null_only_params(trimmed) {
+            // Parameterized statements such as `SELECT $1::int4 + 1` do not lex directly,
+            // so parse them with `$n` replaced by `NULL` to recover typed projection ASTs
+            // (never substituting `1` here, so untyped `$n` does not look like an integer literal).
+            Some(select) => {
+                has_join = !select.joins.is_empty();
+                let join_star = if expand_join_star {
+                    describe_join_star_columns(db, &select, &catalog_access)
+                } else {
+                    None
+                };
+                (select.projections, join_star)
+            }
+            None => (Vec::new(), None),
+        },
     };
     let has_star = items.iter().any(|item| {
         let it = item.trim();
@@ -10247,6 +10295,18 @@ fn describe_statement_columns(
         Some((vec!["result".into()], vec![OID_TEXT.into()]))
     } else {
         Some((out_cols, out_oids))
+    }
+}
+
+/// Parse a parameterized `SELECT` by replacing every `$n` placeholder with `NULL` only.
+/// Unlike [`parse_select_with_null_params`], this never substitutes `1`, so an untyped `$n`
+/// cannot masquerade as an integer literal during projection type inference.
+fn parse_select_with_null_only_params(sql: &str) -> Option<crate::query::ast::SelectStmt> {
+    let count = count_sql_placeholders(sql).ok().filter(|count| *count > 0)?;
+    let bound = substitute_pg_params(sql, &vec!["NULL".to_string(); count]).ok()?;
+    match crate::query::parser::parse_query(&bound) {
+        Ok(crate::query::ast::Statement::Select(select)) => Some(select),
+        _ => None,
     }
 }
 

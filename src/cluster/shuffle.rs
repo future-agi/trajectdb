@@ -540,6 +540,12 @@ pub fn hash_partition_rows(
     parts
 }
 
+/// Scoped per-shard Arrow IPC fetcher callback invoked by [`ShuffleExchange`] in place of raw
+/// writer HTTP calls (for example, coordinator stateless-reader routing with staleness enforcement
+/// and fail-closed `ReadRoutingPolicy::ReadersOnly`).
+pub type ShuffleShardFetcher<'a> = &'a (dyn Fn(usize, &[u8], Option<&str>, &AtomicU64, u64) -> std::result::Result<Vec<u8>, (u16, String)>
+          + Sync);
+
 /// Distributed Arrow IPC Shuffle Exchange coordinator engine.
 #[derive(Clone)]
 pub struct ShuffleExchange {
@@ -704,6 +710,25 @@ impl ShuffleExchange {
         sel: &SelectStmt,
         start: Instant,
     ) -> std::result::Result<QueryResult, (u16, String)> {
+        self.execute_entity_shuffle_query_inner(sel, start, None)
+    }
+
+    /// Variant of [`Self::execute_entity_shuffle_query`] using a custom per-shard IPC fetcher.
+    pub fn execute_entity_shuffle_query_with_fetcher(
+        &self,
+        sel: &SelectStmt,
+        start: Instant,
+        fetcher: ShuffleShardFetcher<'_>,
+    ) -> std::result::Result<QueryResult, (u16, String)> {
+        self.execute_entity_shuffle_query_inner(sel, start, Some(fetcher))
+    }
+
+    fn execute_entity_shuffle_query_inner(
+        &self,
+        sel: &SelectStmt,
+        start: Instant,
+        fetcher: Option<ShuffleShardFetcher<'_>>,
+    ) -> std::result::Result<QueryResult, (u16, String)> {
         let entity = match sel.from {
             TableRef::Users => "users",
             TableRef::Conversations => "conversations",
@@ -717,7 +742,7 @@ impl ShuffleExchange {
         let mut needed_attrs = Vec::new();
         collect_stmt_attr_keys(sel, &mut needed_attrs);
 
-        let (cols, rows) = self.fetch_and_merge_entity_rows(entity, &needed_attrs)?;
+        let (cols, rows) = self.fetch_and_merge_entity_rows_with(entity, &needed_attrs, fetcher)?;
         let mut tables: ShuffleTableMap = HashMap::new();
         tables.insert(entity.to_string(), (cols, rows));
         let qctx = self.build_query_ctx();
@@ -735,6 +760,25 @@ impl ShuffleExchange {
         &self,
         sel: &SelectStmt,
         start: Instant,
+    ) -> std::result::Result<QueryResult, (u16, String)> {
+        self.execute_join_shuffle_query_inner(sel, start, None)
+    }
+
+    /// Variant of [`Self::execute_join_shuffle_query`] using a custom per-shard IPC fetcher.
+    pub fn execute_join_shuffle_query_with_fetcher(
+        &self,
+        sel: &SelectStmt,
+        start: Instant,
+        fetcher: ShuffleShardFetcher<'_>,
+    ) -> std::result::Result<QueryResult, (u16, String)> {
+        self.execute_join_shuffle_query_inner(sel, start, Some(fetcher))
+    }
+
+    fn execute_join_shuffle_query_inner(
+        &self,
+        sel: &SelectStmt,
+        start: Instant,
+        fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<QueryResult, (u16, String)> {
         let active = self.fwd_headers.iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("x-clickhouse-database"))
@@ -766,7 +810,7 @@ impl ShuffleExchange {
             let fetched = if is_default && (tbl == "users" || tbl == "conversations")
                 && !self.is_broadcast_dimension_table(&tbl)
             {
-                self.fetch_and_merge_entity_rows(&tbl, &needed_attrs)?
+                self.fetch_and_merge_entity_rows_with(&tbl, &needed_attrs, fetcher)?
             } else {
                 // Preserve primary-key deduplication columns alongside query-referenced columns
                 // so live-rebalance duplicate elimination stays 100% lossless!
@@ -803,10 +847,10 @@ impl ShuffleExchange {
                 // The merge map uses canonical keys, but shards need the original
                 // physical target to bind a non-default source before scanning.
                 if is_default {
-                    self.fetch_table_from_shards(&tbl, req_cols.as_deref())?
+                    self.fetch_table_from_shards_with(&tbl, req_cols.as_deref(), fetcher)?
                 } else {
                     let target = format!("{database}.{}", bare.unwrap_or(&tbl));
-                    self.fetch_table_from_shards(&target, req_cols.as_deref())?
+                    self.fetch_table_from_shards_with(&target, req_cols.as_deref(), fetcher)?
                 }
             };
             tables.insert(tbl, fetched);
@@ -825,6 +869,15 @@ impl ShuffleExchange {
         table_name: &str,
         requested_cols: Option<&[String]>,
     ) -> std::result::Result<ShuffleTableData, (u16, String)> {
+        self.fetch_table_from_shards_with(table_name, requested_cols, None)
+    }
+
+    fn fetch_table_from_shards_with(
+        &self,
+        table_name: &str,
+        requested_cols: Option<&[String]>,
+        fetcher: Option<ShuffleShardFetcher<'_>>,
+    ) -> std::result::Result<ShuffleTableData, (u16, String)> {
         let mut req_map = BTreeMap::new();
         req_map.insert("mode".into(), JsonValue::String("table_scan".into()));
         req_map.insert("table".into(), JsonValue::String(table_name.to_string()));
@@ -841,9 +894,9 @@ impl ShuffleExchange {
             .into_bytes();
 
         let shard_blobs = if self.is_broadcast_dimension_table(table_name) {
-            self.fetch_one_healthy_shard_ipc(&body)?
+            self.fetch_one_healthy_shard_ipc_with(&body, fetcher)?
         } else {
-            self.fetch_all_shards_ipc(&body)?
+            self.fetch_all_shards_ipc_with(&body, fetcher)?
         };
         let mut merged_cols: Vec<String> = Vec::new();
         let mut all_row_maps: Vec<BTreeMap<String, JsonValue>> = Vec::new();
@@ -922,6 +975,15 @@ impl ShuffleExchange {
         entity: &str,
         needed_attrs: &[String],
     ) -> std::result::Result<ShuffleTableData, (u16, String)> {
+        self.fetch_and_merge_entity_rows_with(entity, needed_attrs, None)
+    }
+
+    fn fetch_and_merge_entity_rows_with(
+        &self,
+        entity: &str,
+        needed_attrs: &[String],
+        fetcher: Option<ShuffleShardFetcher<'_>>,
+    ) -> std::result::Result<ShuffleTableData, (u16, String)> {
         let is_users = entity.eq_ignore_ascii_case("users")
             || entity.eq_ignore_ascii_case("end_users");
         let canonical = if is_users { "users" } else { "conversations" };
@@ -948,7 +1010,7 @@ impl ShuffleExchange {
             .to_canonical_string()
             .into_bytes();
 
-        let shard_blobs = self.fetch_all_shards_ipc(&body)?;
+        let shard_blobs = self.fetch_all_shards_ipc_with(&body, fetcher)?;
         let mut all_entity_rows: Vec<Vec<JsonValue>> = Vec::new();
         let mut col_index: HashMap<String, usize> = HashMap::new();
         let mut orphan_scores: Vec<(String, f64, u64, u64, u64)> = Vec::new();
@@ -1051,7 +1113,7 @@ impl ShuffleExchange {
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            let owner_map = self.resolve_trace_owners(&unique_tids)?;
+            let owner_map = self.resolve_trace_owners_with(&unique_tids, fetcher)?;
             for (tid, ssum, scnt, pcnt, ptot) in orphan_scores {
                 if let Some((uid, cid)) = owner_map.get(&tid) {
                     let target_key = if is_users { uid } else { cid };
@@ -1202,9 +1264,10 @@ impl ShuffleExchange {
         Ok((default_cols, out_rows))
     }
 
-    fn resolve_trace_owners(
+    fn resolve_trace_owners_with(
         &self,
         trace_ids: &[String],
+        fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<HashMap<String, (String, String)>, (u16, String)> {
         let mut req_map = BTreeMap::new();
         req_map.insert(
@@ -1219,7 +1282,7 @@ impl ShuffleExchange {
             .to_canonical_string()
             .into_bytes();
 
-        let blobs = self.fetch_all_shards_ipc(&body)?;
+        let blobs = self.fetch_all_shards_ipc_with(&body, fetcher)?;
         let mut owners: HashMap<String, (String, String)> = HashMap::new();
         for raw in blobs {
             let (cols, rows) =
@@ -1250,9 +1313,10 @@ impl ShuffleExchange {
         Ok(owners)
     }
 
-    fn fetch_all_shards_ipc(
+    fn fetch_all_shards_ipc_with(
         &self,
         req_body: &[u8],
+        fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<Vec<Vec<u8>>, (u16, String)> {
         if self.shard_endpoints.is_empty() {
             return Err((503, "shuffle exchange has no shards configured".into()));
@@ -1263,12 +1327,13 @@ impl ShuffleExchange {
         let next_idx = AtomicUsize::new(0);
 
         let shard_results: Vec<ShardIpcResult> = if worker_count == 1 {
-            vec![self.fetch_single_shard_with_failover(
-                &self.shard_endpoints[0],
+            vec![self.fetch_shard_by_index(
+                0,
                 req_body,
                 self.per_shard_exclude_headers.get(&0).map(String::as_str),
                 &fanin_bytes,
                 max_fanin,
+                fetcher,
             )]
         } else {
             let batches: Vec<Vec<ShardIpcResult>> = thread::scope(|scope| {
@@ -1283,12 +1348,13 @@ impl ShuffleExchange {
                                     if idx >= self.shard_endpoints.len() {
                                         break;
                                     }
-                                    let res = self.fetch_single_shard_with_failover(
-                                        &self.shard_endpoints[idx],
+                                    let res = self.fetch_shard_by_index(
+                                        idx,
                                         req_body,
                                         self.per_shard_exclude_headers.get(&idx).map(String::as_str),
                                         fb,
                                         max_fanin,
+                                        fetcher,
                                     );
                                     local.push(res);
                                 }
@@ -1317,9 +1383,10 @@ impl ShuffleExchange {
 
     /// Fetch Arrow IPC table scan payload from ONE healthy shard only (used for
     /// broadcast-replicated dimension tables so cross-shard JOINs never multiply rows by `S×`!).
-    fn fetch_one_healthy_shard_ipc(
+    fn fetch_one_healthy_shard_ipc_with(
         &self,
         req_body: &[u8],
+        fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<Vec<Vec<u8>>, (u16, String)> {
         if self.shard_endpoints.is_empty() {
             return Err((503, "no shards configured for shuffle exchange".into()));
@@ -1327,14 +1394,15 @@ impl ShuffleExchange {
         let max_fanin = self.max_fanin_bytes as u64;
         let mut last_err: (u16, String) =
             (503, "no healthy shard available for broadcast dimension table scan".into());
-        for replicas in &self.shard_endpoints {
+        for shard_idx in 0..self.shard_endpoints.len() {
             let fanin_bytes = AtomicU64::new(0);
-            match self.fetch_single_shard_with_failover(
-                replicas,
+            match self.fetch_shard_by_index(
+                shard_idx,
                 req_body,
                 None,
                 &fanin_bytes,
                 max_fanin,
+                fetcher,
             ) {
                 Ok(blob) => return Ok(vec![blob]),
                 Err((code, msg)) if (400..500).contains(&code) => return Err((code, msg)),
@@ -1342,6 +1410,27 @@ impl ShuffleExchange {
             }
         }
         Err(last_err)
+    }
+
+    fn fetch_shard_by_index(
+        &self,
+        shard_idx: usize,
+        req_body: &[u8],
+        exclude_hdr: Option<&str>,
+        fanin_bytes: &AtomicU64,
+        max_fanin: u64,
+        fetcher: Option<ShuffleShardFetcher<'_>>,
+    ) -> std::result::Result<Vec<u8>, (u16, String)> {
+        if let Some(f) = fetcher {
+            return f(shard_idx, req_body, exclude_hdr, fanin_bytes, max_fanin);
+        }
+        self.fetch_single_shard_with_failover(
+            &self.shard_endpoints[shard_idx],
+            req_body,
+            exclude_hdr,
+            fanin_bytes,
+            max_fanin,
+        )
     }
 
     fn fetch_single_shard_with_failover(
