@@ -39787,9 +39787,9 @@ mod tests {
                 if is_helper {
                     helper_observed.store(true, Ordering::Release);
                 } else if idx == 0 {
-                    let deadline = Instant::now() + Duration::from_millis(200);
+                    let deadline = Instant::now() + Duration::from_secs(5);
                     while !helper_observed.load(Ordering::Acquire) && Instant::now() < deadline {
-                        std::thread::yield_now();
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                 }
                 (

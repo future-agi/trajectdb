@@ -4173,8 +4173,8 @@ pub trait PgCdcSink: Send + Sync {
         Ok(None)
     }
 
-    /// Return whether `column_name` in `target_table` is declared `Nullable(...)`, if the sink
-    /// can inspect local table metadata without a network round-trip.
+    /// Return whether `column_name` in `target_table` is declared `Nullable(...)` in the
+    /// destination schema, if the sink can inspect destination metadata.
     fn column_is_nullable(&self, _target_table: &str, _column_name: &str) -> Option<bool> {
         None
     }
@@ -4395,6 +4395,9 @@ pub struct RemoteHttpTrajectDbSink {
     pub timeout: Duration,
     pub max_retries: usize,
     keepalive_conn: Arc<Mutex<Option<MaybeTlsStream>>>,
+    /// Cached destination column nullability (`target_table -> (column_name -> is_nullable)`),
+    /// populated lazily via `DESCRIBE TABLE` and invalidated on DDL or write failures.
+    schema_nullable_cache: Arc<Mutex<HashMap<String, HashMap<String, bool>>>>,
 }
 
 impl RemoteHttpTrajectDbSink {
@@ -4434,6 +4437,7 @@ impl RemoteHttpTrajectDbSink {
             timeout: Duration::from_secs(30),
             max_retries: 4,
             keepalive_conn: Arc::new(Mutex::new(None)),
+            schema_nullable_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -4980,8 +4984,57 @@ fn url_encode_query(s: &str) -> String {
 }
 
 impl PgCdcSink for RemoteHttpTrajectDbSink {
+    fn column_is_nullable(&self, target_table: &str, column_name: &str) -> Option<bool> {
+        if let Ok(cache) = self.schema_nullable_cache.lock()
+            && let Some(nullable) = cache
+                .get(target_table)
+                .and_then(|cols| cols.get(column_name))
+                .copied()
+        {
+            return Some(nullable);
+        }
+        if validate_pg_ident(target_table, "target_table").is_err() {
+            return Some(false);
+        }
+        let sql = format!("DESCRIBE TABLE `{target_table}` FORMAT JSONEachRow");
+        let Ok((_, body)) = self.http_post("/", sql.as_bytes(), false, None, true) else {
+            // Fail closed to non-nullable (`0.0` tombstone placeholder) when the remote
+            // destination schema cannot be fetched so DELETE tombstones never stall the mirror.
+            return Some(false);
+        };
+        let mut cols: HashMap<String, bool> = HashMap::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = json::parse(trimmed)
+                && let (Some(name), Some(ty)) = (
+                    v.get("name").and_then(|x| x.as_str()),
+                    v.get("type").and_then(|x| x.as_str()),
+                )
+            {
+                let nullable = crate::storage::custom_tables::CustomColType::parse_ch_type(ty)
+                    .map(|ct| ct.is_nullable())
+                    .unwrap_or(false);
+                cols.insert(name.to_string(), nullable);
+            }
+        }
+        if cols.is_empty() {
+            return Some(false);
+        }
+        let res = cols.get(column_name).copied().unwrap_or(false);
+        if let Ok(mut cache) = self.schema_nullable_cache.lock() {
+            cache.insert(target_table.to_string(), cols);
+        }
+        Some(res)
+    }
+
     fn execute_ddl(&self, sql: &str) -> Result<()> {
         let _ = self.http_post("/", sql.as_bytes(), false, None, false)?;
+        if let Ok(mut cache) = self.schema_nullable_cache.lock() {
+            cache.clear();
+        }
         Ok(())
     }
 
@@ -5020,7 +5073,12 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
                 } else {
                     format!("{idempotency_key}-c{chunk_idx}")
                 };
-                let _ = self.http_post(&path, ndjson.as_bytes(), true, Some(&ik), false)?;
+                if let Err(err) = self.http_post(&path, ndjson.as_bytes(), true, Some(&ik), false) {
+                    if let Ok(mut cache) = self.schema_nullable_cache.lock() {
+                        cache.remove(target_table);
+                    }
+                    return Err(err);
+                }
                 ndjson.clear();
                 chunk_idx += 1;
             }
@@ -5033,7 +5091,12 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
             } else {
                 format!("{idempotency_key}-c{chunk_idx}")
             };
-            let _ = self.http_post(&path, ndjson.as_bytes(), true, Some(&ik), false)?;
+            if let Err(err) = self.http_post(&path, ndjson.as_bytes(), true, Some(&ik), false) {
+                if let Ok(mut cache) = self.schema_nullable_cache.lock() {
+                    cache.remove(target_table);
+                }
+                return Err(err);
+            }
         }
         Ok(count)
     }
@@ -13432,10 +13495,11 @@ impl PgMirrorRunner {
 
     /// Return whether `col_name` in the destination table for `rel` is declared `Nullable(...)`.
     ///
-    /// Checks the destination sink's actual table schema first so shared destinations
-    /// (`table_route_overrides`) and pre-existing tables always match what destination
-    /// validation enforces. When the sink does not expose local schema metadata (for example
-    /// `RemoteHttpTrajectDbSink`), falls back to PostgreSQL catalog/checkpoint metadata across
+    /// Checks the destination sink's actual table schema first (`LocalTrajectDbSink` via
+    /// `describe_table`, `RemoteHttpTrajectDbSink` via cached `DESCRIBE TABLE`) so shared
+    /// destinations (`table_route_overrides`), pre-existing tables, and PG nullability drift
+    /// always match what destination validation enforces. When a custom sink does not expose
+    /// schema metadata (`None`), falls back to PostgreSQL catalog/checkpoint metadata across
     /// `rel` and every sibling source routed to the same destination table, returning `false`
     /// whenever any source for that destination has a non-nullable or unknown column so a
     /// DELETE tombstone never stalls on a non-Nullable destination column.
@@ -19947,7 +20011,7 @@ mod tests {
 
     #[test]
     fn pg_mirror_shared_destination_delete_tombstone_follows_destination_schema() {
-        /// Wrapper sink simulating `RemoteHttpTrajectDbSink` (`column_is_nullable` returns `None`).
+        /// Wrapper sink simulating a custom `PgCdcSink` whose `column_is_nullable` returns `None`.
         struct OpaqueSchemaSink(LocalTrajectDbSink);
         impl PgCdcSink for OpaqueSchemaSink {
             fn execute_ddl(&self, sql: &str) -> Result<()> {
@@ -20145,7 +20209,7 @@ mod tests {
             "tombstoned shared-destination row must disappear under FINAL"
         );
 
-        // 1b. OpaqueSchemaSink (modeling RemoteHttpTrajectDbSink where column_is_nullable is None):
+        // 1b. OpaqueSchemaSink (custom sink where column_is_nullable returns None):
         //     sibling a.orders is non-nullable so b.orders DELETE still emits 0.0 safely.
         let remote_runner = PgMirrorRunner::new(
             make_cfg("slot_shared_remote", "ck_remote.pgcd", "shared_orders"),
@@ -20230,6 +20294,238 @@ mod tests {
         db.custom_tables()
             .insert_rows("shared_orders_nullable", vec![tomb_rev])
             .expect("DELETE tombstone into Nullable shared destination must succeed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pg_mirror_remote_http_sink_delete_tombstone_follows_destination_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_pg_mirror_remote_http_nf_del_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap();
+
+        // Pre-existing destination table with non-Nullable `score`/`weight` and Nullable
+        // `opt_score`/`opt_weight`, while PostgreSQL metadata reports ALL four as nullable
+        // (matching either a pre-existing destination table or PG `DROP NOT NULL` drift).
+        let ddl = build_create_mirror_table_ddl(
+            "preexisting_orders",
+            &[
+                ("id".into(), 20, false),
+                ("score".into(), 701, false),
+                ("weight".into(), 700, false),
+                ("opt_score".into(), 701, true),
+                ("opt_weight".into(), 700, true),
+            ],
+            &["id".into()],
+            PgCdcCompatColumns::default(),
+        )
+        .unwrap();
+        db.query(&ddl).unwrap();
+
+        let srv = crate::server::http::spawn_server(db, "127.0.0.1:0", 2)
+            .expect("spawn TrajectDB HTTP server for RemoteHttpTrajectDbSink test");
+        let allow_private = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        let remote_sink = Arc::new(
+            RemoteHttpTrajectDbSink::from_url(
+                &format!("http://{}", srv.addr),
+                None,
+                None,
+                None,
+                allow_private,
+            )
+            .unwrap(),
+        );
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            1,
+            "postgres",
+            "u",
+            "p",
+            "slot_remote_nf",
+            "pub_remote_nf",
+            dir.join("ck_remote_http.pgcd"),
+        );
+        cfg.network_policy = allow_private;
+        let runner = PgMirrorRunner::new(cfg, remote_sink.clone()).unwrap();
+
+        // Seed PG introspected cache + checkpoint with all four float columns marked nullable.
+        let mut pg_state = PgTableColumnDdlState::default();
+        pg_state.nullable_columns.insert("score".into(), true);
+        pg_state.nullable_columns.insert("weight".into(), true);
+        pg_state.nullable_columns.insert("opt_score".into(), true);
+        pg_state.nullable_columns.insert("opt_weight".into(), true);
+        {
+            let mut cache = runner.introspected_ddl_cache.lock().unwrap();
+            cache.insert("public.preexisting_orders".into(), pg_state.clone());
+        }
+        {
+            let mut ck = runner.checkpoint.lock().unwrap();
+            ck.table_column_ddl
+                .insert("public.preexisting_orders".into(), pg_state);
+        }
+
+        let rel = PgRelation {
+            rel_id: 5001,
+            namespace: "public".into(),
+            name: "preexisting_orders".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgRelationColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "score".into(),
+                    type_oid: 701,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "weight".into(),
+                    type_oid: 700,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "opt_score".into(),
+                    type_oid: 701,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "opt_weight".into(),
+                    type_oid: 700,
+                    type_mod: -1,
+                },
+            ],
+        };
+
+        let ver_col = PgCdcCompatColumns::default().version_col();
+        let del_col = PgCdcCompatColumns::default().is_deleted_col();
+        let mut live = runner
+            .build_row_from_tuple(
+                &rel,
+                &[
+                    PgTupleCol::Text("1".into()),
+                    PgTupleCol::Text("7.5".into()),
+                    PgTupleCol::Text("2.5".into()),
+                    PgTupleCol::Text("1.25".into()),
+                    PgTupleCol::Null,
+                ],
+                None,
+                false,
+            )
+            .unwrap();
+        live.insert(ver_col.into(), JsonValue::Int(1));
+        live.insert(del_col.into(), JsonValue::Int(0));
+        remote_sink
+            .insert_rows("preexisting_orders", vec![live], "ins-1")
+            .expect("live insert over RemoteHttpTrajectDbSink");
+        assert_eq!(
+            remote_sink
+                .count_live_rows("preexisting_orders", del_col)
+                .unwrap(),
+            1
+        );
+
+        // Key-only DELETE tombstone: RemoteHttpTrajectDbSink queries live DESCRIBE TABLE,
+        // so non-Nullable `score`/`weight` emit 0.0 despite PG metadata saying nullable, while
+        // Nullable `opt_score`/`opt_weight` keep NULL.
+        let mut tomb = runner
+            .build_tombstone_from_tuple(
+                &rel,
+                &[
+                    PgTupleCol::Text("1".into()),
+                    PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
+                    PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            tomb.get("score"),
+            Some(&JsonValue::Float(0.0)),
+            "RemoteHttpTrajectDbSink must emit 0.0 for non-Nullable destination Float64 even when PG metadata says nullable"
+        );
+        assert_eq!(
+            tomb.get("weight"),
+            Some(&JsonValue::Float(0.0)),
+            "RemoteHttpTrajectDbSink must emit 0.0 for non-Nullable destination Float32 even when PG metadata says nullable"
+        );
+        assert_eq!(
+            tomb.get("opt_score"),
+            Some(&JsonValue::Null),
+            "RemoteHttpTrajectDbSink must keep NULL for Nullable destination Float64"
+        );
+        assert_eq!(
+            tomb.get("opt_weight"),
+            Some(&JsonValue::Null),
+            "RemoteHttpTrajectDbSink must keep NULL for Nullable destination Float32"
+        );
+        tomb.insert(ver_col.into(), JsonValue::Int(2));
+        tomb.insert(del_col.into(), JsonValue::Int(1));
+        remote_sink
+            .insert_rows("preexisting_orders", vec![tomb], "del-1")
+            .expect("DELETE tombstone over RemoteHttpTrajectDbSink must succeed");
+        assert_eq!(
+            remote_sink
+                .count_live_rows("preexisting_orders", del_col)
+                .unwrap(),
+            0,
+            "tombstoned row must disappear under FINAL over RemoteHttpTrajectDbSink"
+        );
+
+        // DDL invalidates the cached remote schema: after replacing the table with Nullable
+        // `score`, `column_is_nullable` refreshes and reports `Some(true)`.
+        remote_sink
+            .execute_ddl("DROP TABLE preexisting_orders")
+            .unwrap();
+        let ddl_nullable = build_create_mirror_table_ddl(
+            "preexisting_orders",
+            &[
+                ("id".into(), 20, false),
+                ("score".into(), 701, true),
+                ("weight".into(), 700, true),
+            ],
+            &["id".into()],
+            PgCdcCompatColumns::default(),
+        )
+        .unwrap();
+        remote_sink.execute_ddl(&ddl_nullable).unwrap();
+        assert_eq!(
+            remote_sink.column_is_nullable("preexisting_orders", "score"),
+            Some(true),
+            "execute_ddl must invalidate schema_nullable_cache so refreshed Nullable schema is observed"
+        );
+
+        // Fail-closed when the remote destination cannot be described (stopped server).
+        let stopped_addr = srv.addr.clone();
+        srv.stop();
+        let mut unreachable_sink = RemoteHttpTrajectDbSink::from_url(
+            &format!("http://{stopped_addr}"),
+            None,
+            None,
+            None,
+            allow_private,
+        )
+        .unwrap();
+        unreachable_sink.max_retries = 0;
+        assert_eq!(
+            unreachable_sink.column_is_nullable("preexisting_orders", "score"),
+            Some(false),
+            "unreachable remote sink must fail closed to non-nullable (0.0 placeholder)"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
