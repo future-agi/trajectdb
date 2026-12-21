@@ -850,21 +850,15 @@ impl NumField {
 
     #[inline(always)]
     fn extract(&self, span: &Span) -> Option<f64> {
-        self.extract_with_zero_cost(span, false)
+        self.extract_with_cost_override(span, None)
     }
 
     #[inline(always)]
-    fn extract_with_zero_cost(&self, span: &Span, force_zero_cost: bool) -> Option<f64> {
+    fn extract_with_cost_override(&self, span: &Span, cost_override: Option<f64>) -> Option<f64> {
         let v = match self {
             Self::DurationMs => span.duration_ms(),
             Self::DurationNs => span.duration_ns() as f64,
-            Self::CostUsd => {
-                if force_zero_cost {
-                    0.0
-                } else {
-                    span.cost_usd
-                }
-            }
+            Self::CostUsd => cost_override.unwrap_or(span.cost_usd),
             Self::InputTokens => span.input_tokens as f64,
             Self::OutputTokens => span.output_tokens as f64,
             Self::TotalTokens => span.total_tokens() as f64,
@@ -980,11 +974,11 @@ impl CompiledFilter {
 
     #[inline(always)]
     fn matches(&self, span: &Span) -> bool {
-        self.matches_with_zero_cost(span, false)
+        self.matches_with_cost_override(span, None)
     }
 
     #[inline(always)]
-    fn matches_with_zero_cost(&self, span: &Span, force_zero_cost: bool) -> bool {
+    fn matches_with_cost_override(&self, span: &Span, cost_override: Option<f64>) -> bool {
         match self {
             Self::Eq(d, v) => d.extract(span).as_ref() == v.as_str(),
             Self::NotEq(d, v) => d.extract(span).as_ref() != v.as_str(),
@@ -992,10 +986,18 @@ impl CompiledFilter {
                 let extracted = d.extract(span);
                 vals.iter().any(|x| x.as_str() == extracted.as_ref())
             }
-            Self::Gt(n, v) => n.extract_with_zero_cost(span, force_zero_cost).is_some_and(|x| x > *v),
-            Self::Gte(n, v) => n.extract_with_zero_cost(span, force_zero_cost).is_some_and(|x| x >= *v),
-            Self::Lt(n, v) => n.extract_with_zero_cost(span, force_zero_cost).is_some_and(|x| x < *v),
-            Self::Lte(n, v) => n.extract_with_zero_cost(span, force_zero_cost).is_some_and(|x| x <= *v),
+            Self::Gt(n, v) => n
+                .extract_with_cost_override(span, cost_override)
+                .is_some_and(|x| x > *v),
+            Self::Gte(n, v) => n
+                .extract_with_cost_override(span, cost_override)
+                .is_some_and(|x| x >= *v),
+            Self::Lt(n, v) => n
+                .extract_with_cost_override(span, cost_override)
+                .is_some_and(|x| x < *v),
+            Self::Lte(n, v) => n
+                .extract_with_cost_override(span, cost_override)
+                .is_some_and(|x| x <= *v),
         }
     }
 }
@@ -1576,10 +1578,9 @@ struct RollupGroupEntry {
 struct RollupSeenRecord {
     version: u64,
     is_deleted: bool,
-    /// `true` when the recorded span's `cost_usd` was filled by node-local `auto_cost_estimation`
-    /// from an omitted (`0.0`) incoming cost (persisted via contrib tag `2` vs `1`, which older
-    /// builds decode identically as `Some(v)`).
-    cost_auto_estimated: bool,
+    /// Cost provenance of the recorded span (persisted via contrib tags `1..=4`, which older
+    /// builds all decode identically as `Some(v)`).
+    cost_provenance: crate::model::span::CostProvenance,
     bucket_start_ns: u64,
     group_key: Box<[u8]>,
     contribs: Vec<Option<f64>>,
@@ -1597,7 +1598,7 @@ impl RollupSeenRecord {
         Self {
             version,
             is_deleted,
-            cost_auto_estimated: false,
+            cost_provenance: crate::model::span::CostProvenance::Legacy,
             bucket_start_ns,
             group_key: Box::new([]),
             contribs: Vec::new(),
@@ -1613,7 +1614,7 @@ impl RollupSeenRecord {
         out.extend_from_slice(&(self.group_key.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.group_key);
         out.extend_from_slice(&(self.contribs.len() as u32).to_le_bytes());
-        let some_tag = if self.cost_auto_estimated { 2u8 } else { 1u8 };
+        let some_tag = self.cost_provenance.to_rollup_tag();
         for c in &self.contribs {
             match c {
                 Some(v) => {
@@ -1637,12 +1638,12 @@ impl RollupSeenRecord {
             )));
         }
         let mut contribs = Vec::with_capacity(n);
-        let mut cost_auto_estimated = false;
+        let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
         for _ in 0..n {
             let tag = read_u8(data, pos)?;
             if tag != 0 {
-                if tag == 2 {
-                    cost_auto_estimated = true;
+                if tag != 1 {
+                    cost_provenance = crate::model::span::CostProvenance::from_rollup_tag(tag);
                 }
                 contribs.push(Some(read_f64_le(data, pos)?));
             } else {
@@ -1652,7 +1653,7 @@ impl RollupSeenRecord {
         Ok(Self {
             version,
             is_deleted,
-            cost_auto_estimated,
+            cost_provenance,
             bucket_start_ns,
             group_key,
             contribs,
@@ -1833,12 +1834,12 @@ impl CompiledRollupView {
         bucket_start_ns: u64,
         prev: &RollupSeenRecord,
         key_scratch: &mut Vec<u8>,
-        force_zero_cost: bool,
+        cost_override: Option<f64>,
     ) -> bool {
         let filtered_out = self
             .filters
             .iter()
-            .any(|f| !f.matches_with_zero_cost(span, force_zero_cost))
+            .any(|f| !f.matches_with_cost_override(span, cost_override))
             || st
                 .retained_from_bucket_ns
                 .is_some_and(|rf| bucket_start_ns < rf);
@@ -1860,7 +1861,7 @@ impl CompiledRollupView {
                 | CompiledMetric::Max(f)
                 | CompiledMetric::Avg(f)
                 | CompiledMetric::QuantileDDSketch { field: f, .. } => {
-                    f.extract_with_zero_cost(span, force_zero_cost)
+                    f.extract_with_cost_override(span, cost_override)
                 }
                 CompiledMetric::UniqHll(field) => {
                     field.hash_span(span).map(|h| ((h >> 12) + 2) as f64)
@@ -1922,9 +1923,25 @@ impl CompiledRollupView {
             if in_ver == prev.version
                 && !in_del
                 && !prev.is_deleted
-                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch, false)
-                && (prev.cost_auto_estimated == span.cost_auto_estimated
-                    || self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch, true))
+                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch, None)
+                && (!crate::model::span::view_cost_provenance_needs_independence_check(
+                    prev.cost_provenance,
+                    span,
+                ) || (self.preview_matches_seen(
+                    st,
+                    span,
+                    bucket_start_ns,
+                    &prev,
+                    key_scratch,
+                    Some(0.0),
+                ) && self.preview_matches_seen(
+                    st,
+                    span,
+                    bucket_start_ns,
+                    &prev,
+                    key_scratch,
+                    Some(1.0),
+                )))
             {
                 return;
             }
@@ -2011,7 +2028,7 @@ impl CompiledRollupView {
                     RollupSeenRecord {
                         version: in_ver,
                         is_deleted: false,
-                        cost_auto_estimated: span.cost_auto_estimated,
+                        cost_provenance: span.cost_provenance,
                         bucket_start_ns,
                         group_key: key_scratch.as_slice().into(),
                         contribs,
@@ -2085,7 +2102,7 @@ impl CompiledRollupView {
                 RollupSeenRecord {
                     version: in_ver,
                     is_deleted: false,
-                    cost_auto_estimated: span.cost_auto_estimated,
+                    cost_provenance: span.cost_provenance,
                     bucket_start_ns,
                     group_key: key_box,
                     contribs,
@@ -3737,6 +3754,7 @@ impl IncrementalRollupEngine {
         for sp in spans {
             let lk = encode_rollup_lww_key(sp);
             if let Some(mut rec) = st.seen.get(&lk).cloned() {
+                rec.cost_provenance = crate::model::span::CostProvenance::Legacy;
                 for &slot in &hll_slots {
                     if rec.contribs.get(slot).is_some_and(Option::is_some) {
                         rec.contribs[slot] = Some(1.0);
@@ -4396,7 +4414,7 @@ impl IncrementalRollupEngine {
                     let group_key: Box<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
                     let c_cnt = read_u32_le(&raw, &mut pos)? as usize;
                     let mut contribs = Vec::with_capacity(c_cnt);
-                    let mut cost_auto_estimated = false;
+                    let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
                     for _ in 0..c_cnt {
                         if pos >= raw.len() {
                             return Err(DbError::Corruption("truncated RLWW01 contrib tag".into()));
@@ -4404,8 +4422,9 @@ impl IncrementalRollupEngine {
                         let tag = raw[pos];
                         pos += 1;
                         if tag != 0 {
-                            if tag == 2 {
-                                cost_auto_estimated = true;
+                            if tag != 1 {
+                                cost_provenance =
+                                    crate::model::span::CostProvenance::from_rollup_tag(tag);
                             }
                             if pos + 8 > raw.len() {
                                 return Err(DbError::Corruption("truncated RLWW01 contrib f64".into()));
@@ -4429,7 +4448,7 @@ impl IncrementalRollupEngine {
                         RollupSeenRecord {
                             version,
                             is_deleted,
-                            cost_auto_estimated,
+                            cost_provenance,
                             bucket_start_ns,
                             group_key,
                             contribs,
@@ -5049,7 +5068,7 @@ mod record_store_tests {
                     let group_key: Box<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
                     let c_cnt = read_u32_le(&raw, &mut pos)? as usize;
                     let mut contribs = Vec::with_capacity(c_cnt);
-                    let mut cost_auto_estimated = false;
+                    let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
                     for _ in 0..c_cnt {
                         if pos >= raw.len() {
                             return Err(DbError::Corruption("truncated RLWW01 contrib tag".into()));
@@ -5057,8 +5076,9 @@ mod record_store_tests {
                         let tag = raw[pos];
                         pos += 1;
                         if tag != 0 {
-                            if tag == 2 {
-                                cost_auto_estimated = true;
+                            if tag != 1 {
+                                cost_provenance =
+                                    crate::model::span::CostProvenance::from_rollup_tag(tag);
                             }
                             if pos + 8 > raw.len() {
                                 return Err(DbError::Corruption("truncated RLWW01 contrib f64".into()));
@@ -5075,7 +5095,7 @@ mod record_store_tests {
                         RollupSeenRecord {
                             version,
                             is_deleted,
-                            cost_auto_estimated,
+                            cost_provenance,
                             bucket_start_ns,
                             group_key,
                             contribs,

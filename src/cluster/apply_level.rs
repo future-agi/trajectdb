@@ -185,10 +185,11 @@ pub const LEVEL_PER_MODEL_PRICING: u32 = 2;
 /// First level at which Multi-Raft apply replaces an earlier live span on an equal-`_version`
 /// live write with a changed payload (later-write-wins via `lww_winner_replaces`, while keeping
 /// identical retries as strict no-ops) across span storage, incremental materialized views, and
-/// streaming rollups, and records `cost_auto_estimated` (`CAE1`) provenance when filling omitted
-/// costs. Below it, an equal-`_version` live write keeps the earlier live row and never sets
-/// `cost_auto_estimated` so mixed-build replicas store identical unflagged rows during rolling
-/// upgrades. Outside Multi-Raft apply, later-write-wins and provenance tracking always apply.
+/// streaming rollups, and records `CostProvenance` (`CAE1`/`CEV2`/`COM2`) markers on
+/// auto-priceable spans. Below it, an equal-`_version` live write keeps the earlier live row and
+/// keeps `CostProvenance::Legacy` so mixed-build replicas store identical unflagged rows during
+/// rolling upgrades. Outside Multi-Raft apply, later-write-wins and provenance tracking always
+/// apply.
 pub const LEVEL_EQUAL_VERSION_SPAN_REPLACE: u32 = 2;
 
 /// First level at which Multi-Raft apply retracts prior contributions from a global (no

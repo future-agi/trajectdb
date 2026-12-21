@@ -2233,9 +2233,9 @@ struct SeenSpanRecord {
     /// aggregate variants (encoded in `flags` bit 1; pre-upgrade `dev` builds wrote bit 1 = 0 and
     /// left non-retractable `Min`/`Max`/`Uniq`/`Quantile`/`ArgMin`/`ArgMax` slots as `None`).
     has_full_contribs: bool,
-    /// `true` when the span's `cost_usd` was filled by node-local `auto_cost_estimation` from an
-    /// omitted (`0.0`) incoming cost (encoded in `flags` bit 2).
-    cost_auto_estimated: bool,
+    /// Provenance of the span's `cost_usd` (encoded in `flags` bits 2..=3; 0 extra bytes, ignored
+    /// by older builds).
+    cost_provenance: crate::model::span::CostProvenance,
     group_key: String,
     /// Per-aggregate contribution (`Some(val)` for Sum/Avg/Quantile, `Some(1.0)` for Count, or
     /// deterministic 52-bit fingerprint for Min/Max/Uniq/ArgMin/ArgMax).
@@ -2260,7 +2260,7 @@ impl SeenSpanRecord {
             version,
             is_deleted,
             has_full_contribs: false,
-            cost_auto_estimated: false,
+            cost_provenance: crate::model::span::CostProvenance::Legacy,
             group_key,
             contribs,
         })
@@ -2270,7 +2270,7 @@ impl SeenSpanRecord {
         out.extend_from_slice(&self.version.to_le_bytes());
         let flags = u8::from(self.is_deleted)
             | if self.has_full_contribs { 2 } else { 0 }
-            | if self.cost_auto_estimated { 4 } else { 0 };
+            | self.cost_provenance.to_mv_flags_bits();
         out.push(flags);
         let gk = self.group_key.as_bytes();
         out.extend_from_slice(&(gk.len() as u32).to_le_bytes());
@@ -2305,7 +2305,7 @@ impl SeenSpanRecord {
         let flags = take(1, pos)?[0];
         let is_deleted = (flags & 1) != 0;
         let has_full_contribs = (flags & 2) != 0;
-        let cost_auto_estimated = (flags & 4) != 0;
+        let cost_provenance = crate::model::span::CostProvenance::from_mv_flags(flags);
         let gk_len = u32::from_le_bytes(take(4, pos)?.try_into().unwrap()) as usize;
         let gk_bytes = take(gk_len, pos)?;
         let group_key = std::str::from_utf8(gk_bytes)
@@ -2326,7 +2326,7 @@ impl SeenSpanRecord {
             version,
             is_deleted,
             has_full_contribs,
-            cost_auto_estimated,
+            cost_provenance,
             group_key,
             contribs,
         })
@@ -3634,16 +3634,19 @@ impl LoadedMv {
                 && !incoming_del
                 && !prev.is_deleted
                 && self.preview_matches_seen(accessor, &prev)
-                && (prev.cost_auto_estimated == span.cost_auto_estimated
-                    || self.preview_matches_seen(&ZeroCostRowAccessor(accessor), &prev))
+                && (!crate::model::span::view_cost_provenance_needs_independence_check(
+                    prev.cost_provenance,
+                    span,
+                ) || (self.preview_matches_seen(&CostOverrideRowAccessor(accessor, 0.0), &prev)
+                    && self.preview_matches_seen(&CostOverrideRowAccessor(accessor, 1.0), &prev)))
             {
                 // Identical live retry at equal version with identical group & aggregate inputs
                 // -> strictly idempotent no-op (avoids redundant WAL deltas, never double-counts
                 // non-retractable aggregates, and preserves `has_retraction == false`).
-                // When one side's `cost_usd` was auto-estimated and the other's was explicit,
-                // also verify that evaluating `cost_usd = 0.0` yields the exact same preview so
-                // `auto_cost_estimation=true` and `auto_cost_estimation=false` replicas agree on
-                // retraction and `has_retraction`.
+                // When the stored and incoming cost provenances can correspond to a `cost_usd`
+                // transition on a peer with a different `auto_cost_estimation` setting, require
+                // the preview to be completely independent of `cost_usd` (matches for both `0.0`
+                // and `1.0`) so all replicas agree identically on retraction and `has_retraction`.
                 return false;
             }
             // Winning higher version, equal-version rewrite, or tombstone: retract prior
@@ -3664,7 +3667,7 @@ impl LoadedMv {
                     version: incoming_ver,
                     is_deleted: true,
                     has_full_contribs: true,
-                    cost_auto_estimated: false,
+                    cost_provenance: crate::model::span::CostProvenance::Legacy,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3682,7 +3685,7 @@ impl LoadedMv {
                     version: incoming_ver,
                     is_deleted: false,
                     has_full_contribs: true,
-                    cost_auto_estimated: span.cost_auto_estimated,
+                    cost_provenance: span.cost_provenance,
                     group_key: canon_key,
                     contribs,
                 };
@@ -3697,7 +3700,7 @@ impl LoadedMv {
                     version: incoming_ver,
                     is_deleted: false,
                     has_full_contribs: true,
-                    cost_auto_estimated: span.cost_auto_estimated,
+                    cost_provenance: span.cost_provenance,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3750,7 +3753,7 @@ impl LoadedMv {
                 version: incoming_ver,
                 is_deleted: false,
                 has_full_contribs: true,
-                cost_auto_estimated: false,
+                cost_provenance: crate::model::span::CostProvenance::Legacy,
                 group_key: canon_key,
                 contribs,
             };
@@ -3762,7 +3765,7 @@ impl LoadedMv {
                 version: incoming_ver,
                 is_deleted: false,
                 has_full_contribs: true,
-                cost_auto_estimated: false,
+                cost_provenance: crate::model::span::CostProvenance::Legacy,
                 group_key: String::new(),
                 contribs: Vec::new(),
             };
@@ -3800,7 +3803,7 @@ impl LoadedMv {
             version: version_ns,
             is_deleted: true,
             has_full_contribs: true,
-            cost_auto_estimated: false,
+            cost_provenance: crate::model::span::CostProvenance::Legacy,
             group_key: String::new(),
             contribs: Vec::new(),
         };
@@ -6422,6 +6425,7 @@ impl MaterializedViewCatalog {
             let mut n = 0usize;
             for rec in mv.seen_store.mem.values_mut() {
                 rec.has_full_contribs = false;
+                rec.cost_provenance = crate::model::span::CostProvenance::Legacy;
                 for (slot, &is_nr) in rec.contribs.iter_mut().zip(non_retractable.iter()) {
                     if is_nr {
                         *slot = None;
@@ -7309,16 +7313,16 @@ impl RowAccessor for BoundRowAccessor<'_> {
     }
 }
 
-struct ZeroCostRowAccessor<'a>(&'a dyn RowAccessor);
+struct CostOverrideRowAccessor<'a>(&'a dyn RowAccessor, f64);
 
-impl RowAccessor for ZeroCostRowAccessor<'_> {
+impl RowAccessor for CostOverrideRowAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
         self.0.matches_mv_scope(def)
     }
 
     fn get_value(&self, field: &str) -> Option<JsonValue> {
         if matches!(field, "cost" | "cost_usd") {
-            return Some(JsonValue::Float(0.0));
+            return Some(JsonValue::Float(self.1));
         }
         self.0.get_value(field)
     }

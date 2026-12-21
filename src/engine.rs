@@ -1880,43 +1880,54 @@ impl SpanWriteSource {
         use_v1: bool,
         mark_auto_estimated: bool,
     ) {
+        use crate::model::span::{span_is_auto_priceable, CostProvenance};
         if !mark_auto_estimated {
             // Below `LEVEL_EQUAL_VERSION_SPAN_REPLACE` (level-1 Multi-Raft apply during rolling
-            // upgrades), earlier builds never write or read `CAE1` / `_tdb_cost_auto`. Keep
-            // `cost_auto_estimated` false on every replica so level-1 storage, MV, and rollup
+            // upgrades), earlier builds never write or read provenance trailers. Keep
+            // `cost_provenance = Legacy` on every replica so level-1 storage, MV, and rollup
             // records stay bit-identical across old and new binaries.
-            span.cost_auto_estimated = false;
+            span.cost_provenance = CostProvenance::Legacy;
         }
-        if self != Self::StoredRow
-            && flags.auto_cost_estimation
-            && span.cost_usd == 0.0
-            && !span.model.is_empty()
-            && !span.is_lww_deleted()
-        {
-            let est = if use_v1 {
-                estimate_cost_usd_v1(
-                    &span.model,
-                    span.input_tokens,
-                    span.output_tokens,
-                    span.cache_read_tokens,
-                    span.cache_write_tokens,
-                    span.reasoning_tokens,
-                )
-            } else {
-                estimate_cost_usd(
-                    &span.model,
-                    span.input_tokens,
-                    span.output_tokens,
-                    span.cache_read_tokens,
-                    span.cache_write_tokens,
-                    span.reasoning_tokens,
-                )
-            };
-            if est != 0.0 {
-                span.cost_usd = est;
-                if mark_auto_estimated {
-                    span.cost_auto_estimated = true;
+        if self != Self::StoredRow && !span.is_lww_deleted() {
+            if span.cost_usd == 0.0 {
+                let mut estimated = false;
+                if flags.auto_cost_estimation && !span.model.is_empty() {
+                    let est = if use_v1 {
+                        estimate_cost_usd_v1(
+                            &span.model,
+                            span.input_tokens,
+                            span.output_tokens,
+                            span.cache_read_tokens,
+                            span.cache_write_tokens,
+                            span.reasoning_tokens,
+                        )
+                    } else {
+                        estimate_cost_usd(
+                            &span.model,
+                            span.input_tokens,
+                            span.output_tokens,
+                            span.cache_read_tokens,
+                            span.cache_write_tokens,
+                            span.reasoning_tokens,
+                        )
+                    };
+                    if est != 0.0 {
+                        span.cost_usd = est;
+                        estimated = true;
+                    }
                 }
+                if mark_auto_estimated && span_is_auto_priceable(span) {
+                    span.cost_provenance = if estimated {
+                        CostProvenance::AutoEstimated
+                    } else {
+                        CostProvenance::OmittedLevel2
+                    };
+                }
+            } else if mark_auto_estimated
+                && span_is_auto_priceable(span)
+                && span.cost_provenance != CostProvenance::AutoEstimated
+            {
+                span.cost_provenance = CostProvenance::ExplicitLevel2;
             }
         }
     }
@@ -11860,8 +11871,15 @@ impl TrajectDb {
         {
             self.identical_live_retry_indices_for_views(&prepared_spans, source)?
         } else {
-            HashSet::new()
+            HashMap::new()
         };
+        // Keep storage `cost_usd` and `cost_provenance` in lockstep with views on skipped
+        // identical Append retries (e.g. an omitted-cost resend against a pre-level-2 span across
+        // a v1 -> v2 pricing-table change).
+        for (&idx, &(ex_cost, ex_prov)) in &skip_identical_view_retries {
+            prepared_spans[idx].cost_usd = ex_cost;
+            prepared_spans[idx].cost_provenance = ex_prov;
+        }
         let mvs_need_payloads = has_spans_mvs
             && (self.mv_catalog.spans_mvs_need_payloads()
                 || batch_needs_raw_attributes(&prepared_spans, &self.mv_catalog));
@@ -11959,7 +11977,7 @@ impl TrajectDb {
                 if let Some(spans_vec) = feed.as_mut() {
                     let mut idx = 0usize;
                     spans_vec.retain(|_| {
-                        let keep = !skip_identical_view_retries.contains(&idx);
+                        let keep = !skip_identical_view_retries.contains_key(&idx);
                         idx += 1;
                         keep
                     });
@@ -28311,10 +28329,10 @@ impl TrajectDb {
         &self,
         spans: &[Span],
         source: SpanWriteSource,
-    ) -> Result<HashSet<usize>> {
+    ) -> Result<HashMap<usize, (f64, crate::model::span::CostProvenance)>> {
         use crate::storage::columnar_seg::ColMask;
 
-        let mut skip = HashSet::new();
+        let mut skip = HashMap::new();
         if spans.is_empty() || self.stateless_s3.is_some() {
             return Ok(skip);
         }
@@ -28478,12 +28496,11 @@ impl TrajectDb {
             if mutated_in_batch.contains(&key) {
                 continue;
             }
-            let is_identical = if let Some(ex) = existing_state.get(&key)
+            let matched_cost = if let Some(ex) = existing_state.get(&key)
                 && !ex.max_ver_has_tombstone
                 && in_ver == ex.max_ver
                 && let Some(ex_sp) = ex.max_ver_span.as_ref()
-            {
-                spans_logically_equal(
+                && spans_logically_equal(
                     ex_sp,
                     &spans[idx],
                     &merkle_handle,
@@ -28491,11 +28508,13 @@ impl TrajectDb {
                     self.ingest_flags,
                     cost_mode,
                 )?
+            {
+                Some((ex_sp.cost_usd, ex_sp.cost_provenance))
             } else {
-                false
+                None
             };
-            if is_identical {
-                skip.insert(idx);
+            if let Some(ex_cost_prov) = matched_cost {
+                skip.insert(idx, ex_cost_prov);
             } else {
                 mutated_in_batch.insert(key);
             }
@@ -42691,8 +42710,9 @@ enum CostCompareMode {
     ///     explicit->omitted LWW resend keeps the stored explicit cost consistently on every
     ///     replica).
     ///   - Explicit non-zero incoming `cost_usd` against an omitted/auto-estimated existing row
-    ///     (`existing.cost_auto_estimated || existing.cost_usd == 0.0`) returns `Ok(false)` so
-    ///     every replica replaces deterministically regardless of `auto_cost_estimation`.
+    ///     (`AutoEstimated`, `OmittedLevel2`, or `Legacy` with `0.0` / `estimate_cost_usd_v1`)
+    ///     returns `Ok(false)` so every replica replaces deterministically regardless of
+    ///     `auto_cost_estimation`.
     ///   - Explicit non-zero incoming `cost_usd` against an explicit existing row (including
     ///     pre-upgrade rows) is compared bit-exactly: `10.0 -> 10.0` stays a strict no-op (never
     ///     setting MV `has_retraction` or invalidating legacy HLL rollups) while `10.0 -> 25.0`
@@ -42701,8 +42721,9 @@ enum CostCompareMode {
     /// Multi-Raft replicated Append view-dedup (post-`estimate_missing_cost` `prepared_spans`),
     /// stored-vs-stored `max_ver_all_identical` checks, and replicated open-time WAL replay:
     /// both `existing` and `incoming` have already passed through `estimate_missing_cost`, so
-    /// `cost_auto_estimated || cost_usd == 0.0` identifies omitted-cost writes identically across
-    /// `auto_cost_estimation=true` and `auto_cost_estimation=false` replicas.
+    /// `CostProvenance` (`AutoEstimated`/`OmittedLevel2` or `Legacy` `0.0`/`estimate_cost_usd_v1`)
+    /// identifies omitted-cost writes identically across `auto_cost_estimation=true` and
+    /// `auto_cost_estimation=false` replicas.
     /// - On non-auto-priceable spans, compare `cost_usd` bit-exactly.
     /// - On auto-priceable spans:
     ///   - `omitted -> omitted` returns `Ok(true)` (identical on `auto_on` and `auto_off`).
@@ -42792,13 +42813,24 @@ fn spans_logically_equal(
         return Ok(false);
     }
 
-    let span_has_tokens = incoming.input_tokens > 0
-        || incoming.output_tokens > 0
-        || incoming.cache_read_tokens > 0
-        || incoming.cache_write_tokens > 0
-        || incoming.reasoning_tokens > 0;
-    let auto_priceable =
-        !incoming.model.is_empty() && span_has_tokens && !incoming.is_lww_deleted();
+    let auto_priceable = crate::model::span::span_is_auto_priceable(incoming);
+    let existing_was_omitted = |ex: &Span| -> bool {
+        use crate::model::span::CostProvenance;
+        match ex.cost_provenance {
+            CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2 => true,
+            CostProvenance::ExplicitLevel2 => false,
+            CostProvenance::Legacy => {
+                ex.cost_usd == 0.0 || crate::model::span::span_cost_matches_v1_estimate(ex)
+            }
+        }
+    };
+    let incoming_was_omitted = |inc: &Span| -> bool {
+        use crate::model::span::CostProvenance;
+        matches!(
+            inc.cost_provenance,
+            CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2
+        ) || inc.cost_usd == 0.0
+    };
     match cost_mode {
         CostCompareMode::Standalone => {
             let mut inc_c = incoming.cost_usd;
@@ -42823,15 +42855,11 @@ fn spans_logically_equal(
         }
         CostCompareMode::LeaderPrePropose | CostCompareMode::ReplicatedLwwApply => {
             if auto_priceable {
-                let incoming_omits = incoming.cost_auto_estimated || incoming.cost_usd == 0.0;
-                if !incoming_omits {
-                    let existing_was_omitted =
-                        existing.cost_auto_estimated || existing.cost_usd == 0.0;
-                    if existing_was_omitted
-                        || !f64_bit_equal(existing.cost_usd, incoming.cost_usd)
-                    {
-                        return Ok(false);
-                    }
+                if !incoming_was_omitted(incoming)
+                    && (existing_was_omitted(existing)
+                        || !f64_bit_equal(existing.cost_usd, incoming.cost_usd))
+                {
+                    return Ok(false);
                 }
             } else if !f64_bit_equal(existing.cost_usd, incoming.cost_usd) {
                 return Ok(false);
@@ -42839,16 +42867,12 @@ fn spans_logically_equal(
         }
         CostCompareMode::ReplicatedAppendOrReplay => {
             if auto_priceable {
-                let existing_was_omitted =
-                    existing.cost_auto_estimated || existing.cost_usd == 0.0;
-                let incoming_was_omitted =
-                    incoming.cost_auto_estimated || incoming.cost_usd == 0.0;
-                if existing_was_omitted != incoming_was_omitted {
+                let ex_omitted = existing_was_omitted(existing);
+                let inc_omitted = incoming_was_omitted(incoming);
+                if ex_omitted != inc_omitted {
                     return Ok(false);
                 }
-                if !existing_was_omitted
-                    && !f64_bit_equal(existing.cost_usd, incoming.cost_usd)
-                {
+                if !ex_omitted && !f64_bit_equal(existing.cost_usd, incoming.cost_usd) {
                     return Ok(false);
                 }
             } else if !f64_bit_equal(existing.cost_usd, incoming.cost_usd) {

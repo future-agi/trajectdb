@@ -502,11 +502,171 @@ const INLINE_MESSAGES: &[u8; 4] = b"MSG1";
 // Older readers ignore suffixes after the last MSG1 message. Append a sparse
 // parts table only when necessary, leaving every flat row byte-identical.
 const INLINE_PARTS: &[u8; 4] = b"PRT1";
-// Optional trailing 4-byte marker appended after `embedding` (and any `MSG1`/`PRT1` suffix)
-// ONLY when `cost_usd` was filled by node-local `auto_cost_estimation` from an omitted (`0.0`)
-// incoming cost. Older readers ignore trailing suffixes, leaving non-auto-estimated rows
-// byte-identical.
+// Optional trailing 4-byte provenance markers appended after `embedding` (and any `MSG1`/`PRT1`
+// suffix) ONLY for auto-priceable spans written at apply level >= 2 (or standalone):
+// - `CAE1`: omitted incoming `0.0` filled by `auto_cost_estimation` (`CostProvenance::AutoEstimated`).
+// - `CEV2`: explicit non-zero `cost_usd` supplied by caller (`CostProvenance::ExplicitLevel2`).
+// - `COM2`: omitted incoming `0.0` kept as `0.0` (`CostProvenance::OmittedLevel2`).
+// Pre-level-2 / level-1 / non-auto-priceable rows (`CostProvenance::Legacy`) write NO trailer,
+// staying byte-identical to earlier builds; earlier decoders ignore trailing suffixes.
 const COST_AUTO_MARKER: &[u8; 4] = b"CAE1";
+const COST_EXPLICIT_L2_MARKER: &[u8; 4] = b"CEV2";
+const COST_OMITTED_L2_MARKER: &[u8; 4] = b"COM2";
+
+/// Internal provenance of [`Span::cost_usd`] used for deterministic replicated equal-`_version`
+/// comparisons at apply level 2 and above. Never exposed in public JSON/SQL responses or accepted
+/// from untrusted input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CostProvenance {
+    /// Pre-level-2 / legacy row (written by earlier builds, at apply level 1, or on a
+    /// non-auto-priceable span): no binary trailer is written.
+    #[default]
+    Legacy,
+    /// Auto-priceable span written at apply level >= 2 (or standalone) whose omitted (`0.0`)
+    /// incoming cost was filled by `auto_cost_estimation` (`CAE1` trailer).
+    AutoEstimated,
+    /// Auto-priceable span written at apply level >= 2 (or standalone) whose non-zero `cost_usd`
+    /// was explicitly supplied by the caller (`CEV2` trailer).
+    ExplicitLevel2,
+    /// Auto-priceable span written at apply level >= 2 (or standalone) whose omitted (`0.0`)
+    /// incoming cost remained `0.0` (`COM2` trailer).
+    OmittedLevel2,
+}
+
+impl CostProvenance {
+    /// Encode as 2-bit MV `SeenSpanRecord` flags value (bits 2..=3; `0` = Legacy).
+    #[inline]
+    pub const fn to_mv_flags_bits(self) -> u8 {
+        match self {
+            Self::Legacy => 0,
+            Self::AutoEstimated => 4,
+            Self::ExplicitLevel2 => 8,
+            Self::OmittedLevel2 => 12,
+        }
+    }
+
+    /// Decode from MV `SeenSpanRecord` flags byte (bits 2..=3).
+    #[inline]
+    pub const fn from_mv_flags(flags: u8) -> Self {
+        match (flags >> 2) & 0x3 {
+            1 => Self::AutoEstimated,
+            2 => Self::ExplicitLevel2,
+            3 => Self::OmittedLevel2,
+            _ => Self::Legacy,
+        }
+    }
+
+    /// Encode as `RollupSeenRecord` non-`None` contribution tag (`1..=4`, all decoded as `Some`
+    /// by older builds).
+    #[inline]
+    pub const fn to_rollup_tag(self) -> u8 {
+        match self {
+            Self::Legacy => 1,
+            Self::AutoEstimated => 2,
+            Self::ExplicitLevel2 => 3,
+            Self::OmittedLevel2 => 4,
+        }
+    }
+
+    /// Decode from `RollupSeenRecord` contribution tag (`1..=4`).
+    #[inline]
+    pub const fn from_rollup_tag(tag: u8) -> Self {
+        match tag {
+            2 => Self::AutoEstimated,
+            3 => Self::ExplicitLevel2,
+            4 => Self::OmittedLevel2,
+            _ => Self::Legacy,
+        }
+    }
+}
+
+/// Returns `true` when `span` is a live span eligible for `auto_cost_estimation` (non-empty
+/// `model` and at least one non-zero token counter).
+#[inline]
+pub fn span_is_auto_priceable(span: &Span) -> bool {
+    !span.model.is_empty()
+        && !span.is_lww_deleted()
+        && (span.input_tokens > 0
+            || span.output_tokens > 0
+            || span.cache_read_tokens > 0
+            || span.cache_write_tokens > 0
+            || span.reasoning_tokens > 0)
+}
+
+#[inline]
+fn f64_cost_bit_equal(a: f64, b: f64) -> bool {
+    (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits()
+}
+
+/// Returns `true` when `span` is auto-priceable and `span.cost_usd` matches the pure deterministic
+/// level-1 / pre-upgrade auto-estimated price (`estimate_cost_usd_v1`) for its `(model, tokens)`.
+pub fn span_cost_matches_v1_estimate(span: &Span) -> bool {
+    if !span_is_auto_priceable(span) || span.cost_usd == 0.0 {
+        return false;
+    }
+    let v1 = crate::model::pricing::estimate_cost_usd_v1(
+        &span.model,
+        span.input_tokens,
+        span.output_tokens,
+        span.cache_read_tokens,
+        span.cache_write_tokens,
+        span.reasoning_tokens,
+    );
+    v1 > 0.0 && f64_cost_bit_equal(span.cost_usd, v1)
+}
+
+/// Returns `true` when an equal-`_version` MV/rollup update with matching preview still requires a
+/// cost-independence check (evaluating both `cost_usd = 0.0` and `cost_usd = 1.0`) so replicas
+/// with different `auto_cost_estimation` settings reach identical `has_retraction` and HLL rollup
+/// outcomes on both post-level-2 and pre-level-2 rows.
+pub fn view_cost_provenance_needs_independence_check(prev: CostProvenance, span: &Span) -> bool {
+    let cur = span.cost_provenance;
+    if prev == cur {
+        return false;
+    }
+    match (prev, cur) {
+        (CostProvenance::AutoEstimated, CostProvenance::OmittedLevel2)
+        | (CostProvenance::OmittedLevel2, CostProvenance::AutoEstimated)
+        | (
+            CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2,
+            CostProvenance::ExplicitLevel2,
+        )
+        | (
+            CostProvenance::ExplicitLevel2,
+            CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2,
+        ) => true,
+        (CostProvenance::Legacy, CostProvenance::ExplicitLevel2) => {
+            span_cost_matches_v1_estimate(span)
+        }
+        (
+            CostProvenance::Legacy,
+            CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2,
+        ) => {
+            if !span_is_auto_priceable(span) {
+                return false;
+            }
+            let v1 = crate::model::pricing::estimate_cost_usd_v1(
+                &span.model,
+                span.input_tokens,
+                span.output_tokens,
+                span.cache_read_tokens,
+                span.cache_write_tokens,
+                span.reasoning_tokens,
+            );
+            let v2 = crate::model::pricing::estimate_cost_usd(
+                &span.model,
+                span.input_tokens,
+                span.output_tokens,
+                span.cache_read_tokens,
+                span.cache_write_tokens,
+                span.reasoning_tokens,
+            );
+            !f64_cost_bit_equal(v1, v2)
+        }
+        (_, CostProvenance::Legacy) => true,
+        _ => false,
+    }
+}
 
 fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
     out.extend_from_slice(INLINE_MESSAGES);
@@ -652,11 +812,10 @@ pub struct Span {
     pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
     pub cost_usd: f64,
-    /// Internal marker set when `cost_usd` was filled by node-local `auto_cost_estimation` from
-    /// an omitted (`0.0`) incoming cost rather than supplied explicitly. Never exposed in public
-    /// JSON/SQL responses or accepted from untrusted input; persisted via an optional `CAE1`
-    /// trailer in [`Self::encode_bin`].
-    pub cost_auto_estimated: bool,
+    /// Internal provenance of `cost_usd` for deterministic replicated equal-`_version` semantics
+    /// at apply level >= 2. Never exposed in public JSON/SQL responses or accepted from untrusted
+    /// input; persisted via optional 4-byte trailers (`CAE1`/`CEV2`/`COM2`) in [`Self::encode_bin`].
+    pub cost_provenance: CostProvenance,
     pub step_index: u32,
     pub tool_name: String,
     pub mcp_method: String,
@@ -715,7 +874,7 @@ impl Default for Span {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             cost_usd: 0.0,
-            cost_auto_estimated: false,
+            cost_provenance: CostProvenance::Legacy,
             step_index: 0,
             tool_name: String::new(),
             mcp_method: String::new(),
@@ -1159,8 +1318,11 @@ impl Span {
         if !self.input_messages.is_empty() {
             write_inline_messages(&self.input_messages, &mut out);
         }
-        if self.cost_auto_estimated {
-            out.extend_from_slice(COST_AUTO_MARKER);
+        match self.cost_provenance {
+            CostProvenance::Legacy => {}
+            CostProvenance::AutoEstimated => out.extend_from_slice(COST_AUTO_MARKER),
+            CostProvenance::ExplicitLevel2 => out.extend_from_slice(COST_EXPLICIT_L2_MARKER),
+            CostProvenance::OmittedLevel2 => out.extend_from_slice(COST_OMITTED_L2_MARKER),
         }
         out
     }
@@ -1283,7 +1445,15 @@ impl Span {
         } else {
             Vec::new()
         };
-        let cost_auto_estimated = data[pos..].starts_with(COST_AUTO_MARKER);
+        let cost_provenance = if data[pos..].starts_with(COST_AUTO_MARKER) {
+            CostProvenance::AutoEstimated
+        } else if data[pos..].starts_with(COST_EXPLICIT_L2_MARKER) {
+            CostProvenance::ExplicitLevel2
+        } else if data[pos..].starts_with(COST_OMITTED_L2_MARKER) {
+            CostProvenance::OmittedLevel2
+        } else {
+            CostProvenance::Legacy
+        };
 
         Ok(Self {
             trace_id: TraceId(tid),
@@ -1313,7 +1483,7 @@ impl Span {
             cache_write_tokens,
             reasoning_tokens,
             cost_usd,
-            cost_auto_estimated,
+            cost_provenance,
             step_index,
             tool_name,
             mcp_method,
@@ -1506,15 +1676,24 @@ impl Span {
                     }
                 }
             }
-            if self.cost_auto_estimated {
-                m.insert("_tdb_cost_auto".into(), JsonValue::Bool(true));
+            match self.cost_provenance {
+                CostProvenance::Legacy => {}
+                CostProvenance::AutoEstimated => {
+                    m.insert("_tdb_cost_auto".into(), JsonValue::Bool(true));
+                }
+                CostProvenance::ExplicitLevel2 => {
+                    m.insert("_tdb_cost_prov".into(), JsonValue::String("explicit_l2".into()));
+                }
+                CostProvenance::OmittedLevel2 => {
+                    m.insert("_tdb_cost_prov".into(), JsonValue::String("omitted_l2".into()));
+                }
             }
         }
         val
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] and internal auto-estimated cost metadata while public
+    /// [`ATTR_RLS_TENANT_SCOPE`] and internal cost provenance metadata while public
     /// [`Self::from_json`] continues to strip them (`TRA-13`).
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
@@ -1524,17 +1703,24 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let cost_auto = v
-            .get("_tdb_cost_auto")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
+        let cost_provenance = match v.get("_tdb_cost_prov").and_then(|x| x.as_str()) {
+            Some("explicit_l2") => CostProvenance::ExplicitLevel2,
+            Some("omitted_l2") => CostProvenance::OmittedLevel2,
+            Some("auto") => CostProvenance::AutoEstimated,
+            _ if v
+                .get("_tdb_cost_auto")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false) =>
+            {
+                CostProvenance::AutoEstimated
+            }
+            _ => CostProvenance::Legacy,
+        };
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
         }
-        if cost_auto {
-            sp.cost_auto_estimated = true;
-        }
+        sp.cost_provenance = cost_provenance;
         Ok(sp)
     }
 
@@ -2587,7 +2773,7 @@ mod cost_auto_tests {
 
     #[test]
     fn cost_auto_estimated_binary_trailer_and_json_isolation() -> Result<()> {
-        // 1. Plain row with `cost_auto_estimated == false` writes no `CAE1` trailer.
+        // 1. Plain row with `CostProvenance::Legacy` writes no trailer.
         let mut plain = Span {
             trace_id: TraceId::new_random(),
             span_id: SpanId::new_random(),
@@ -2597,18 +2783,27 @@ mod cost_auto_tests {
         };
         let plain_bin = plain.encode_bin();
         assert!(!plain_bin.ends_with(COST_AUTO_MARKER));
+        assert!(!plain_bin.ends_with(COST_EXPLICIT_L2_MARKER));
+        assert!(!plain_bin.ends_with(COST_OMITTED_L2_MARKER));
         let plain_dec = Span::decode_bin(&plain_bin)?;
-        assert!(!plain_dec.cost_auto_estimated);
+        assert_eq!(plain_dec.cost_provenance, CostProvenance::Legacy);
 
-        // 2. Empty `input_messages` + `cost_auto_estimated == true`.
-        plain.cost_auto_estimated = true;
-        let auto_bin = plain.encode_bin();
-        assert!(auto_bin.ends_with(COST_AUTO_MARKER));
-        let auto_dec = Span::decode_bin(&auto_bin)?;
-        assert!(auto_dec.cost_auto_estimated);
-        assert!(auto_dec.input_messages.is_empty());
+        // 2. Empty `input_messages` + `AutoEstimated`, `ExplicitLevel2`, and `OmittedLevel2`.
+        for (prov, marker) in [
+            (CostProvenance::AutoEstimated, COST_AUTO_MARKER),
+            (CostProvenance::ExplicitLevel2, COST_EXPLICIT_L2_MARKER),
+            (CostProvenance::OmittedLevel2, COST_OMITTED_L2_MARKER),
+        ] {
+            plain.cost_provenance = prov;
+            let bin = plain.encode_bin();
+            assert!(bin.ends_with(marker));
+            let dec = Span::decode_bin(&bin)?;
+            assert_eq!(dec.cost_provenance, prov);
+            assert!(dec.input_messages.is_empty());
+        }
 
-        // 3. Inline `MSG1` messages + `cost_auto_estimated == true`.
+        // 3. Inline `MSG1` messages + `AutoEstimated`.
+        plain.cost_provenance = CostProvenance::AutoEstimated;
         let mut with_msgs = plain.clone();
         with_msgs.input_messages.push(ChatMessage {
             role: "user".into(),
@@ -2619,28 +2814,37 @@ mod cost_auto_tests {
             tool_calls: Vec::new(),
         });
         let msg_dec = Span::decode_bin(&with_msgs.encode_bin())?;
-        assert!(msg_dec.cost_auto_estimated);
+        assert_eq!(msg_dec.cost_provenance, CostProvenance::AutoEstimated);
         assert_eq!(msg_dec.input_messages.len(), 1);
         assert_eq!(msg_dec.input_messages[0].content, "hello");
 
-        // 4. Inline `MSG1` + `PRT1` parts + `cost_auto_estimated == true`.
+        // 4. Inline `MSG1` + `PRT1` parts + `ExplicitLevel2`.
         let mut with_parts = with_msgs.clone();
+        with_parts.cost_provenance = CostProvenance::ExplicitLevel2;
         with_parts.input_messages[0].parts = Some(Arc::from(vec![JsonValue::String("p1".into())]));
         let parts_dec = Span::decode_bin(&with_parts.encode_bin())?;
-        assert!(parts_dec.cost_auto_estimated);
+        assert_eq!(parts_dec.cost_provenance, CostProvenance::ExplicitLevel2);
         assert_eq!(parts_dec.input_messages[0].parts.as_ref().map(|p| p.len()), Some(1));
 
-        // 5. Public JSON hides and strips `_tdb_cost_auto`; internal JSON preserves it.
-        let pub_json = plain.to_json();
-        assert!(pub_json.get("_tdb_cost_auto").is_none());
-        let mut spoofed = pub_json.clone();
-        if let JsonValue::Object(ref mut m) = spoofed {
-            m.insert("_tdb_cost_auto".into(), JsonValue::Bool(true));
+        // 5. Public JSON hides and strips `_tdb_cost_auto` and `_tdb_cost_prov`; internal JSON preserves all variants.
+        for prov in [
+            CostProvenance::AutoEstimated,
+            CostProvenance::ExplicitLevel2,
+            CostProvenance::OmittedLevel2,
+        ] {
+            plain.cost_provenance = prov;
+            let pub_json = plain.to_json();
+            assert!(pub_json.get("_tdb_cost_auto").is_none());
+            assert!(pub_json.get("_tdb_cost_prov").is_none());
+            let mut spoofed = pub_json.clone();
+            if let JsonValue::Object(ref mut m) = spoofed {
+                m.insert("_tdb_cost_auto".into(), JsonValue::Bool(true));
+                m.insert("_tdb_cost_prov".into(), JsonValue::String("explicit_l2".into()));
+            }
+            assert_eq!(Span::from_json(&spoofed)?.cost_provenance, CostProvenance::Legacy);
+            let int_json = plain.to_internal_json();
+            assert_eq!(Span::from_internal_json(&int_json)?.cost_provenance, prov);
         }
-        assert!(!Span::from_json(&spoofed)?.cost_auto_estimated);
-        let int_json = plain.to_internal_json();
-        assert_eq!(int_json.get("_tdb_cost_auto"), Some(&JsonValue::Bool(true)));
-        assert!(Span::from_internal_json(&int_json)?.cost_auto_estimated);
         Ok(())
     }
 }

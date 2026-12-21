@@ -35620,20 +35620,33 @@ mod tests {
         };
 
         // 1. Initial write omits `cost_usd` (`0.0`) with known model + tokens.
-        //    `auto_on` stores estimated cost (> 0.0) with `cost_auto_estimated == true`;
-        //    `auto_off` stores `0.0` with `cost_auto_estimated == false`.
+        //    `auto_on` stores estimated cost (> 0.0) with `CostProvenance::AutoEstimated`;
+        //    `auto_off` stores `0.0` with `CostProvenance::OmittedLevel2`.
         apply_both(1, make_span(0.0, "u1"))?;
         let est_price = db_auto_on.get_trace_spans(&tid)?[0].cost_usd;
         assert!(est_price > 0.0);
-        assert!(db_auto_on.get_trace_spans(&tid)?[0].cost_auto_estimated);
+        assert_eq!(
+            db_auto_on.get_trace_spans(&tid)?[0].cost_provenance,
+            crate::model::span::CostProvenance::AutoEstimated
+        );
         assert_eq!(db_auto_off.get_trace_spans(&tid)?[0].cost_usd, 0.0);
-        assert!(!db_auto_off.get_trace_spans(&tid)?[0].cost_auto_estimated);
+        assert_eq!(
+            db_auto_off.get_trace_spans(&tid)?[0].cost_provenance,
+            crate::model::span::CostProvenance::OmittedLevel2
+        );
 
-        // Flush to `.tseg` on both replicas so `cost_auto_estimated` (`CAE1`) round-trips
+        // Flush to `.tseg` on both replicas so `CostProvenance` (`CAE1`/`COM2`) round-trips
         // through columnar segments before subsequent equal-`_version` writes.
         db_auto_on.flush()?;
         db_auto_off.flush()?;
-        assert!(db_auto_on.get_trace_spans(&tid)?[0].cost_auto_estimated);
+        assert_eq!(
+            db_auto_on.get_trace_spans(&tid)?[0].cost_provenance,
+            crate::model::span::CostProvenance::AutoEstimated
+        );
+        assert_eq!(
+            db_auto_off.get_trace_spans(&tid)?[0].cost_provenance,
+            crate::model::span::CostProvenance::OmittedLevel2
+        );
 
         // 2. Identical equal-`_version` retry omitting `cost_usd`: BOTH replicas MUST treat it as
         //    a strict no-op (zero retraction on both MVs, HLL rollup remains readable on BOTH).
@@ -35681,8 +35694,10 @@ mod tests {
         for (label, db) in [("auto_on", &db_auto_on), ("auto_off", &db_auto_off)] {
             let stored = &db.get_trace_spans(&tid)?[0];
             assert!(
-                (stored.cost_usd - est_price).abs() < 1e-12 && !stored.cost_auto_estimated,
-                "{label}: explicit est_price must be stored as explicit cost"
+                (stored.cost_usd - est_price).abs() < 1e-12
+                    && stored.cost_provenance
+                        == crate::model::span::CostProvenance::ExplicitLevel2,
+                "{label}: explicit est_price must be stored as ExplicitLevel2"
             );
             assert!(
                 db.mv_catalog().mv_has_retraction("mv_cost_det"),
@@ -35737,8 +35752,10 @@ mod tests {
         for (label, db) in [("auto_on", &db_auto_on), ("auto_off", &db_auto_off)] {
             let stored = &db.get_trace_spans(&tid)?[0];
             assert!(
-                (stored.cost_usd - est_price).abs() < 1e-12 && !stored.cost_auto_estimated,
-                "{label}: Step 4 must preserve stored explicit est_price and cost_auto_estimated == false"
+                (stored.cost_usd - est_price).abs() < 1e-12
+                    && stored.cost_provenance
+                        == crate::model::span::CostProvenance::ExplicitLevel2,
+                "{label}: Step 4 must preserve stored ExplicitLevel2 est_price"
             );
             assert!(
                 !db.mv_catalog().mv_has_retraction("mv_no_cost"),
@@ -35804,8 +35821,10 @@ mod tests {
             );
             let stored = &db.get_trace_spans(&tid)?[0];
             assert!(
-                (stored.cost_usd - 42.0).abs() < 1e-9 && !stored.cost_auto_estimated,
-                "{label}: stored cost_usd must be explicit 42.0"
+                (stored.cost_usd - 42.0).abs() < 1e-9
+                    && stored.cost_provenance
+                        == crate::model::span::CostProvenance::ExplicitLevel2,
+                "{label}: stored cost_usd must be ExplicitLevel2 42.0"
             );
         }
 
@@ -37018,23 +37037,25 @@ mod tests {
         assert!(grp_new.apply_single_entry(&l1_par_entry, false)?.apply_error.is_none());
 
         // Flush to `.tseg` and verify EVERY level-1 span has `cost_usd == est_v1` and
-        // `cost_auto_estimated == false` on BOTH replicas (zero `CAE1` trailer at level 1!).
+        // `cost_provenance == Legacy` on BOTH replicas (zero trailer at level 1!).
         for (label, db) in [("old_bin", &db_old), ("new_bin", &db_new)] {
             db.flush()?;
             for (tag, tid) in [("lww", tid_lww), ("app", tid_app)] {
                 let sp = &db.get_trace_spans(&tid)?[0];
                 assert!(
-                    (sp.cost_usd - est_v1).abs() < 1e-12 && !sp.cost_auto_estimated,
-                    "{label}/{tag}: level-1 span must store est_v1 without cost_auto_estimated"
+                    (sp.cost_usd - est_v1).abs() < 1e-12
+                        && sp.cost_provenance == crate::model::span::CostProvenance::Legacy,
+                    "{label}/{tag}: level-1 span must store est_v1 with Legacy provenance"
                 );
             }
             let par_stored = db.get_trace_spans(&tid_par)?;
             assert_eq!(par_stored.len(), 128);
             assert!(
-                par_stored
-                    .iter()
-                    .all(|sp| (sp.cost_usd - est_v1).abs() < 1e-12 && !sp.cost_auto_estimated),
-                "{label}/par: all 128 level-1 parallel-prep spans must have cost_auto_estimated == false"
+                par_stored.iter().all(|sp| {
+                    (sp.cost_usd - est_v1).abs() < 1e-12
+                        && sp.cost_provenance == crate::model::span::CostProvenance::Legacy
+                }),
+                "{label}/par: all 128 level-1 parallel-prep spans must have Legacy provenance"
             );
         }
 
@@ -37052,63 +37073,50 @@ mod tests {
         assert_eq!(grp_old.apply_level(), LEVEL_EQUAL_VERSION_SPAN_REPLACE);
         assert_eq!(grp_new.apply_level(), LEVEL_EQUAL_VERSION_SPAN_REPLACE);
 
-        // (a) Level-2 omitted-cost LWW retry AND explicit-`est_v1` LWW retry on level-1 `ru_lww`:
-        //     BOTH replicas must treat both as strict no-ops (zero MV retraction, HLL readable).
-        for (idx, retry_cost) in [(5u64, 0.0), (6u64, est_v1)] {
-            let entry = RaftLogEntry {
-                index: idx,
-                term: 1,
-                command: MultiRaftCmd::from_spans(
-                    1,
-                    &[make_span(tid_lww, sid_lww, "ru_lww", retry_cost)],
-                )
+        // (a) Level-2 omitted-cost LWW retry on level-1 `ru_lww` MUST stay a strict no-op on BOTH
+        //     replicas (zero MV retraction, HLL readable).
+        let l2_lww_omit_retry = RaftLogEntry {
+            index: 5,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[make_span(tid_lww, sid_lww, "ru_lww", 0.0)])
                 .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
-            };
-            assert!(grp_old.apply_single_entry(&entry, false)?.apply_error.is_none());
-            assert!(grp_new.apply_single_entry(&entry, false)?.apply_error.is_none());
-            for (label, db) in [("old_bin", &db_old), ("new_bin", &db_new)] {
-                assert!(
-                    !db.mv_catalog().mv_has_retraction("mv_ru_cost"),
-                    "{label}/idx={idx}: level-2 retry of level-1 span must not retract cost MV"
-                );
-                assert!(
-                    !db.mv_catalog().mv_has_retraction("mv_ru_no_cost"),
-                    "{label}/idx={idx}: level-2 retry of level-1 span must not retract non-cost MV"
-                );
-                assert!(
-                    db.query_rollup_view("rv_ru_hll", "", None, None).is_ok(),
-                    "{label}/idx={idx}: HLL rollup must remain readable"
-                );
-            }
+        };
+        assert!(grp_old.apply_single_entry(&l2_lww_omit_retry, false)?.apply_error.is_none());
+        assert!(grp_new.apply_single_entry(&l2_lww_omit_retry, false)?.apply_error.is_none());
+        for (label, db) in [("old_bin", &db_old), ("new_bin", &db_new)] {
+            assert!(
+                !db.mv_catalog().mv_has_retraction("mv_ru_cost"),
+                "{label}: level-2 omitted LWW retry of level-1 span must not retract cost MV"
+            );
+            assert!(
+                !db.mv_catalog().mv_has_retraction("mv_ru_no_cost"),
+                "{label}: level-2 omitted LWW retry must not retract non-cost MV"
+            );
+            assert!(
+                db.query_rollup_view("rv_ru_hll", "", None, None).is_ok(),
+                "{label}: HLL rollup must remain readable"
+            );
         }
 
-        // (b) Level-2 omitted-cost Append resend on level-1 `ru_app`: BOTH replicas MUST reach
-        //     identical MV `has_retraction`, MV `sum(cost_usd)` == storage `SUM(cost_usd)`, and
-        //     identical HLL rollup readability (no rolling-upgrade divergence!).
-        let l2_app_resend = make_append_entry(7, LEVEL_EQUAL_VERSION_SPAN_REPLACE, 0.0);
+        // (b) Level-2 omitted-cost Append resend on level-1 `ru_app`: BOTH replicas classify
+        //     `Legacy(est_v1)` as omitted -> strict view no-op on BOTH (`!mv_has_retraction`,
+        //     HLL readable, `sql_sum == mv_sum == est_v1`).
+        let l2_app_resend = make_append_entry(6, LEVEL_EQUAL_VERSION_SPAN_REPLACE, 0.0);
         assert!(grp_old.apply_single_entry(&l2_app_resend, false)?.apply_error.is_none());
         assert!(grp_new.apply_single_entry(&l2_app_resend, false)?.apply_error.is_none());
-
-        assert_eq!(
-            db_old.mv_catalog().mv_has_retraction("mv_ru_cost"),
-            db_new.mv_catalog().mv_has_retraction("mv_ru_cost"),
-            "old_bin and new_bin must agree on mv_ru_cost has_retraction after level-2 Append resend"
-        );
-        assert_eq!(
-            db_old.mv_catalog().mv_has_retraction("mv_ru_no_cost"),
-            db_new.mv_catalog().mv_has_retraction("mv_ru_no_cost"),
-            "old_bin and new_bin must agree on mv_ru_no_cost has_retraction"
-        );
-        assert!(
-            !db_old.mv_catalog().mv_has_retraction("mv_ru_no_cost"),
-            "non-cost MV must keep has_retraction == false"
-        );
-        assert_eq!(
-            db_old.query_rollup_view("rv_ru_hll", "", None, None).is_ok(),
-            db_new.query_rollup_view("rv_ru_hll", "", None, None).is_ok(),
-            "old_bin and new_bin must agree on HLL rollup readability after level-2 Append resend"
-        );
         for (label, db) in [("old_bin", &db_old), ("new_bin", &db_new)] {
+            assert!(
+                !db.mv_catalog().mv_has_retraction("mv_ru_cost"),
+                "{label}: level-2 omitted Append resend of level-1 span must stay a view no-op"
+            );
+            assert!(
+                !db.mv_catalog().mv_has_retraction("mv_ru_no_cost"),
+                "{label}: non-cost MV must keep has_retraction == false"
+            );
+            assert!(
+                db.query_rollup_view("rv_ru_hll", "", None, None).is_ok(),
+                "{label}: HLL rollup must remain readable after omitted Append resend"
+            );
             let sql_sum = db
                 .query("SELECT SUM(cost_usd) FROM spans WHERE name = 'ru_app'")?
                 .rows[0][0]
@@ -37120,34 +37128,64 @@ mod tests {
                 .as_f64()
                 .unwrap();
             assert!(
-                (sql_sum - mv_sum).abs() < 1e-12,
-                "{label}: MV sum {mv_sum} drifted from storage sum {sql_sum}"
+                (sql_sum - est_v1).abs() < 1e-12 && (mv_sum - est_v1).abs() < 1e-12,
+                "{label}: storage {sql_sum} and MV {mv_sum} must stay at est_v1 {est_v1}"
+            );
+        }
+
+        // (c) Level-2 explicit-`est_v1` LWW write replacing level-1 omitted `ru_lww` MUST behave
+        //     identically across BOTH replicas (promoting to `ExplicitLevel2`, retracting
+        //     `mv_ru_cost`, preserving `!mv_ru_no_cost`, invalidating `rv_ru_hll`), and a
+        //     subsequent identical explicit-`est_v1` retry MUST stay a strict no-op on BOTH.
+        let l2_exp_est = RaftLogEntry {
+            index: 7,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[make_span(tid_lww, sid_lww, "ru_lww", est_v1)])
+                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+        };
+        assert!(grp_old.apply_single_entry(&l2_exp_est, false)?.apply_error.is_none());
+        assert!(grp_new.apply_single_entry(&l2_exp_est, false)?.apply_error.is_none());
+        for (label, db) in [("old_bin", &db_old), ("new_bin", &db_new)] {
+            let sp = &db.get_trace_spans(&tid_lww)?[0];
+            assert!(
+                (sp.cost_usd - est_v1).abs() < 1e-12
+                    && sp.cost_provenance == crate::model::span::CostProvenance::ExplicitLevel2,
+                "{label}: explicit est_v1 write must promote provenance to ExplicitLevel2"
             );
             assert!(
-                db.get_trace_spans(&tid_app)?
-                    .iter()
-                    .any(|sp| sp.cost_auto_estimated),
-                "{label}: level-2 Append resend must stamp cost_auto_estimated == true"
+                db.mv_catalog().mv_has_retraction("mv_ru_cost"),
+                "{label}: explicit est_v1 write must retract cost MV identically"
+            );
+            assert!(
+                !db.mv_catalog().mv_has_retraction("mv_ru_no_cost"),
+                "{label}: non-cost MV must keep has_retraction == false"
+            );
+            assert!(
+                db.query_rollup_view("rv_ru_hll", "", None, None).is_err(),
+                "{label}: explicit est_v1 write must invalidate cost+HLL rollup identically"
             );
             db.query(
-                "CREATE MATERIALIZED VIEW mv_ru_app_after7 ENGINE = AggregatingMergeTree() \
+                "CREATE MATERIALIZED VIEW mv_ru_after_exp ENGINE = AggregatingMergeTree() \
                  ORDER BY name AS SELECT name, countState() AS cnt FROM spans GROUP BY name",
             )?;
         }
 
-        // Subsequent level-2 omitted-cost Append resend on `ru_app` is now a strict view no-op
-        // on BOTH replicas (`mv_ru_app_after7` remains empty on both).
-        let l2_app_resend2 = make_append_entry(8, LEVEL_EQUAL_VERSION_SPAN_REPLACE, 0.0);
-        assert!(grp_old.apply_single_entry(&l2_app_resend2, false)?.apply_error.is_none());
-        assert!(grp_new.apply_single_entry(&l2_app_resend2, false)?.apply_error.is_none());
+        let l2_exp_est_retry = RaftLogEntry {
+            index: 8,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[make_span(tid_lww, sid_lww, "ru_lww", est_v1)])
+                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+        };
+        assert!(grp_old.apply_single_entry(&l2_exp_est_retry, false)?.apply_error.is_none());
+        assert!(grp_new.apply_single_entry(&l2_exp_est_retry, false)?.apply_error.is_none());
         for (label, db) in [("old_bin", &db_old), ("new_bin", &db_new)] {
             assert!(
-                db.mv_catalog().query_mv_rows("mv_ru_app_after7")?.is_empty(),
-                "{label}: subsequent level-2 omitted-cost Append resend must be skipped by views"
+                db.mv_catalog().query_mv_rows("mv_ru_after_exp")?.is_empty(),
+                "{label}: subsequent identical ExplicitLevel2 est_v1 retry must be a strict no-op"
             );
         }
 
-        // (c) Level-2 explicit `25.0` LWW replacement on level-1 `ru_lww` replaces identically.
+        // (d) Level-2 explicit `25.0` LWW replacement on `ru_lww` replaces identically.
         let l2_replace = RaftLogEntry {
             index: 9,
             term: 1,
@@ -37159,12 +37197,13 @@ mod tests {
         for (label, db) in [("old_bin", &db_old), ("new_bin", &db_new)] {
             let sp = &db.get_trace_spans(&tid_lww)?[0];
             assert!(
-                (sp.cost_usd - 25.0).abs() < 1e-9 && !sp.cost_auto_estimated,
+                (sp.cost_usd - 25.0).abs() < 1e-9
+                    && sp.cost_provenance == crate::model::span::CostProvenance::ExplicitLevel2,
                 "{label}: explicit 25.0 LWW replacement must update stored row identically"
             );
         }
 
-        // Phase 3: Fresh omitted-cost span written at level 2 records `cost_auto_estimated == true`
+        // Phase 3: Fresh omitted-cost span written at level 2 records `AutoEstimated` (`CAE1`)
         // and survives `.tseg` flush on BOTH replicas.
         let l2_fresh = RaftLogEntry {
             index: 10,
@@ -37178,8 +37217,9 @@ mod tests {
             db.flush()?;
             let sp = &db.get_trace_spans(&tid_l2)?[0];
             assert!(
-                sp.cost_usd > 0.0 && sp.cost_auto_estimated,
-                "{label}: post-level-2 omitted-cost span must record cost_auto_estimated == true"
+                sp.cost_usd > 0.0
+                    && sp.cost_provenance == crate::model::span::CostProvenance::AutoEstimated,
+                "{label}: post-level-2 omitted-cost span must record AutoEstimated provenance"
             );
         }
 
@@ -37187,6 +37227,451 @@ mod tests {
         drop(grp_new);
         drop(db_old);
         drop(db_new);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Regression test for mixed `auto_cost_estimation` (`auto_on` vs `auto_off`) on pre-level-2
+    /// rows (written at level 1 without any provenance trailer, then promoted to level 2):
+    /// covers BOTH `gpt-4o` (`E_v1 == E_v2`) and `o3` (`E_v1 != E_v2`) across:
+    /// (a) level-2 omitted-cost LWW retry -> strict no-op on BOTH replicas;
+    /// (b) level-2 omitted-cost Append resend -> strict view no-op on BOTH replicas with zero
+    ///     storage-vs-MV drift even when `E_v1 != E_v2`;
+    /// (c) level-2 explicit-`E_v1` LWW write -> replaces to `ExplicitLevel2` identically on BOTH
+    ///     replicas (cost MV sets `has_retraction == true`, non-cost MV stays `false`, cost+HLL
+    ///     rollup invalidates on BOTH), followed by a strict no-op on a subsequent explicit-`E_v1`
+    ///     retry (verified on fresh views);
+    /// (d) level-2 unrelated-field (`name`) change while still omitting `cost_usd = 0.0` ->
+    ///     identical MV `has_retraction` and HLL readability on BOTH replicas (non-retracting
+    ///     when `E_v1 == E_v2`, retracting cost views identically when `E_v1 != E_v2`);
+    /// (e) pre-level-2 explicit `10.0` row -> explicit `10.0` LWW/Append retries and unrelated-field
+    ///     updates preserve `!mv_has_retraction` and HLL readability on BOTH replicas.
+    #[test]
+    fn multiraft_level2_pre_upgrade_mixed_auto_cost_parity() -> Result<()> {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_UNSTAMPED, LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+        };
+        use crate::model::span::CostProvenance;
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        let dir = temp_dir("mr_l2_preupg_mixed_auto_cost_parity");
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        for (tag, model, expect_v1_eq_v2) in [
+            ("gpt4o_same_v1_v2", "gpt-4o", true),
+            ("o3_diff_v1_v2", "o3", false),
+        ] {
+            let est_v1 = crate::model::pricing::estimate_cost_usd_v1(
+                model, 1_000, 500, 0, 0, 0,
+            );
+            let est_v2 = crate::model::pricing::estimate_cost_usd(
+                model, 1_000, 500, 0, 0, 0,
+            );
+            assert!(est_v1 > 0.0 && est_v2 > 0.0);
+            assert_eq!((est_v1 - est_v2).abs() < 1e-12, expect_v1_eq_v2);
+
+            type ReplicaHandle = (Arc<TrajectDb>, Arc<ShardRaftGroup>);
+            let open_pair = |case: &str| -> Result<(ReplicaHandle, ReplicaHandle)> {
+                let open_one = |side: &str, auto_cost: bool| -> Result<ReplicaHandle> {
+                        let base = dir.join(format!("{tag}_{case}_{side}"));
+                        let mut cfg = DbConfig::new(base.join("db"));
+                        cfg.auto_cost_estimation = auto_cost;
+                        cfg.auto_sketch_embeddings = false;
+                        cfg.async_secondary_indexing = false;
+                        let db = Arc::new(TrajectDb::open(cfg)?);
+                        let mut rcfg = ShardRaftConfig::new(
+                            0,
+                            1,
+                            "127.0.0.1:0",
+                            HashMap::new(),
+                            base.join("raft"),
+                            Arc::clone(&db),
+                        );
+                        rcfg.preserve_downgrade = true;
+                        let grp = ShardRaftGroup::open(rcfg)?;
+                        db.query(
+                            "CREATE MATERIALIZED VIEW mv_mix_cost ENGINE = AggregatingMergeTree() \
+                             ORDER BY model AS SELECT model, countState() AS cnt, \
+                             minState(cost_usd) AS min_c, sumState(cost_usd) AS sum_c \
+                             FROM spans GROUP BY model",
+                        )?;
+                        db.query(
+                            "CREATE MATERIALIZED VIEW mv_mix_no_cost ENGINE = AggregatingMergeTree() \
+                             ORDER BY model AS SELECT model, countState() AS cnt, \
+                             uniqState(user_id) AS u FROM spans GROUP BY model",
+                        )?;
+                        db.create_rollup_view(RollupViewDef {
+                            name: "rv_mix_hll".into(),
+                            tenant_id: String::new(),
+                            time_bucket_ns: 60_000_000_000,
+                            group_by_fields: vec!["model".into()],
+                            where_filters: Vec::new(),
+                            metrics: vec![
+                                RollupMetricSpec::count(),
+                                RollupMetricSpec::sum("cost_usd"),
+                                RollupMetricSpec::uniq_hll("user_id"),
+                            ],
+                            max_groups_per_view: 100,
+                            created_ns: 0,
+                        })?;
+                        Ok((db, grp))
+                    };
+                Ok((open_one("auto_on", true)?, open_one("auto_off", false)?))
+            };
+
+            let make_sp = |tid: TraceId, sid: SpanId, name: &str, cost_usd: f64| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: name.into(),
+                    model: model.into(),
+                    user_id: "u1".into(),
+                    input_tokens: 1_000,
+                    output_tokens: 500,
+                    cost_usd,
+                    start_ns: 1_770_000_000_000_000_000,
+                    end_ns: 1_770_000_000_001_000_000,
+                    ..Span::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(7));
+                sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+                sp
+            };
+
+            let make_append = |idx: u64, level: u32, tid: TraceId, sid: SpanId, cost: f64| {
+                let body = format!(
+                    r#"[{{"trace_id":"{}","span_id":"{}","name":"mix_app","model":"{}","user_id":"u1","input_tokens":1000,"output_tokens":500,"cost_usd":{},"start_ns":1770000000000000000,"end_ns":1770000000001000000,"_version":7,"is_deleted":0}}]"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    model,
+                    cost,
+                );
+                RaftLogEntry {
+                    index: idx,
+                    term: 1,
+                    command: MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 1,
+                        method: "POST".into(),
+                        path: "/api/v1/spans".into(),
+                        query: String::new(),
+                        body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                        headers: BTreeMap::new(),
+                        auth_token: None,
+                        principal: Some(admin.clone()),
+                    }
+                    .to_log_bytes(level),
+                }
+            };
+
+            let apply_pair =
+                |g1: &ShardRaftGroup, g2: &ShardRaftGroup, entry: &RaftLogEntry| -> Result<()> {
+                    assert!(g1.apply_single_entry(entry, false)?.apply_error.is_none());
+                    assert!(g2.apply_single_entry(entry, false)?.apply_error.is_none());
+                    Ok(())
+                };
+
+            // Subcase 1: Pre-level-2 omitted row -> (a) omitted LWW retry, (b) omitted Append
+            // resend, (c) explicit-E_v1 LWW write + subsequent explicit-E_v1 no-op retry.
+            {
+                let ((db_on, grp_on), (db_off, grp_off)) = open_pair("omitted_lww_app_exp")?;
+                let tid_lww = TraceId::new_random();
+                let sid_lww = SpanId::new_random();
+                let tid_app = TraceId::new_random();
+                let sid_app = SpanId::new_random();
+
+                // Write at level 1: auto_on stores (est_v1, Legacy); auto_off stores (0.0, Legacy).
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(
+                            1,
+                            &[make_sp(tid_lww, sid_lww, "mix_lww", 0.0)],
+                        )
+                        .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                    },
+                )?;
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &make_append(2, APPLY_LEVEL_UNSTAMPED, tid_app, sid_app, 0.0),
+                )?;
+                db_on.flush()?;
+                db_off.flush()?;
+                assert_eq!(db_on.get_trace_spans(&tid_lww)?[0].cost_provenance, CostProvenance::Legacy);
+                assert!((db_on.get_trace_spans(&tid_lww)?[0].cost_usd - est_v1).abs() < 1e-12);
+                assert_eq!(db_off.get_trace_spans(&tid_lww)?[0].cost_provenance, CostProvenance::Legacy);
+                assert_eq!(db_off.get_trace_spans(&tid_lww)?[0].cost_usd, 0.0);
+
+                // Adopt level 2 on both replicas.
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::AdoptApplyLevel {
+                            level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                        }
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                )?;
+
+                // (a) Level-2 omitted LWW retry -> strict no-op on BOTH.
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(
+                            1,
+                            &[make_sp(tid_lww, sid_lww, "mix_lww", 0.0)],
+                        )
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                )?;
+                // (b) Level-2 omitted Append resend -> strict view no-op on BOTH, zero storage drift.
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &make_append(5, LEVEL_EQUAL_VERSION_SPAN_REPLACE, tid_app, sid_app, 0.0),
+                )?;
+                for (label, db, expected_total) in [
+                    ("auto_on", &db_on, 2.0 * est_v1),
+                    ("auto_off", &db_off, 0.0),
+                ] {
+                    assert!(
+                        !db.mv_catalog().mv_has_retraction("mv_mix_cost"),
+                        "{tag}/{label}: omitted LWW/Append retries must not retract cost MV"
+                    );
+                    assert!(
+                        !db.mv_catalog().mv_has_retraction("mv_mix_no_cost"),
+                        "{tag}/{label}: non-cost MV must not retract"
+                    );
+                    assert!(
+                        db.query_rollup_view("rv_mix_hll", "", None, None).is_ok(),
+                        "{tag}/{label}: HLL rollup must stay readable"
+                    );
+                    let sql_sum = db.query("SELECT SUM(cost_usd) FROM spans")?.rows[0][0]
+                        .as_f64()
+                        .unwrap();
+                    let mv_sum = db.query("SELECT sumMerge(sum_c) FROM mv_mix_cost")?.rows[0][0]
+                        .as_f64()
+                        .unwrap();
+                    assert!(
+                        (sql_sum - expected_total).abs() < 1e-12
+                            && (mv_sum - expected_total).abs() < 1e-12,
+                        "{tag}/{label}: storage {sql_sum} and MV {mv_sum} must match {expected_total}"
+                    );
+                }
+
+                // (c) Level-2 explicit-`est_v1` LWW write -> replaces identically on BOTH replicas!
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 6,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(
+                            1,
+                            &[make_sp(tid_lww, sid_lww, "mix_lww", est_v1)],
+                        )
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                )?;
+                for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                    let stored = &db.get_trace_spans(&tid_lww)?[0];
+                    assert!(
+                        (stored.cost_usd - est_v1).abs() < 1e-12
+                            && stored.cost_provenance == CostProvenance::ExplicitLevel2,
+                        "{tag}/{label}: explicit est_v1 must store ExplicitLevel2"
+                    );
+                    assert!(
+                        db.mv_catalog().mv_has_retraction("mv_mix_cost"),
+                        "{tag}/{label}: explicit est_v1 on pre-L2 omitted row must retract cost MV on BOTH"
+                    );
+                    assert!(
+                        !db.mv_catalog().mv_has_retraction("mv_mix_no_cost"),
+                        "{tag}/{label}: non-cost MV must keep has_retraction == false on BOTH"
+                    );
+                    assert!(
+                        db.query_rollup_view("rv_mix_hll", "", None, None).is_err(),
+                        "{tag}/{label}: explicit est_v1 must invalidate cost+HLL rollup on BOTH"
+                    );
+                    db.query(
+                        "CREATE MATERIALIZED VIEW mv_mix_post_c ENGINE = AggregatingMergeTree() \
+                         ORDER BY model AS SELECT model, countState() AS cnt FROM spans GROUP BY model",
+                    )?;
+                }
+
+                // Subsequent explicit-`est_v1` LWW retry is now a strict no-op on BOTH.
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 7,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(
+                            1,
+                            &[make_sp(tid_lww, sid_lww, "mix_lww", est_v1)],
+                        )
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                )?;
+                for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                    assert!(
+                        db.mv_catalog().query_mv_rows("mv_mix_post_c")?.is_empty(),
+                        "{tag}/{label}: subsequent ExplicitLevel2 est_v1 retry must be a strict no-op"
+                    );
+                }
+
+                drop(grp_on);
+                drop(grp_off);
+                drop(db_on);
+                drop(db_off);
+            }
+
+            // Subcase 2: Pre-level-2 omitted row + level-2 unrelated-field (`name`) LWW change
+            // keeping `cost_usd = 0.0` -> BOTH replicas agree on MV `has_retraction` and HLL!
+            {
+                let ((db_on, grp_on), (db_off, grp_off)) = open_pair("omitted_name_change")?;
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_sp(tid, sid, "name_v1", 0.0)])
+                            .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                    },
+                )?;
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::AdoptApplyLevel {
+                            level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                        }
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                )?;
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_sp(tid, sid, "name_v2", 0.0)])
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                )?;
+                assert_eq!(
+                    db_on.mv_catalog().mv_has_retraction("mv_mix_cost"),
+                    !expect_v1_eq_v2,
+                    "{tag}/auto_on: mv_mix_cost retraction mismatch"
+                );
+                assert_eq!(
+                    db_off.mv_catalog().mv_has_retraction("mv_mix_cost"),
+                    !expect_v1_eq_v2,
+                    "{tag}/auto_off: mv_mix_cost retraction must match auto_on"
+                );
+                assert!(!db_on.mv_catalog().mv_has_retraction("mv_mix_no_cost"));
+                assert!(!db_off.mv_catalog().mv_has_retraction("mv_mix_no_cost"));
+                assert_eq!(
+                    db_on.query_rollup_view("rv_mix_hll", "", None, None).is_ok(),
+                    expect_v1_eq_v2
+                );
+                assert_eq!(
+                    db_off.query_rollup_view("rv_mix_hll", "", None, None).is_ok(),
+                    expect_v1_eq_v2
+                );
+                drop(grp_on);
+                drop(grp_off);
+                drop(db_on);
+                drop(db_off);
+            }
+
+            // Subcase 3: Pre-level-2 explicit `10.0` row -> explicit `10.0` LWW/Append retries
+            // and unrelated-field (`name`) update keep `!has_retraction` and HLL readable on BOTH.
+            {
+                let ((db_on, grp_on), (db_off, grp_off)) = open_pair("explicit_10_noop")?;
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_sp(tid, sid, "exp_v1", 10.0)])
+                            .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                    },
+                )?;
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::AdoptApplyLevel {
+                            level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                        }
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                )?;
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_sp(tid, sid, "exp_v1", 10.0)])
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                )?;
+                apply_pair(
+                    &grp_on,
+                    &grp_off,
+                    &RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_sp(tid, sid, "exp_v2", 10.0)])
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    },
+                )?;
+                for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                    assert!(
+                        !db.mv_catalog().mv_has_retraction("mv_mix_cost"),
+                        "{tag}/{label}: pre-L2 explicit 10.0 retry/name-only update must not retract cost MV"
+                    );
+                    assert!(
+                        db.query_rollup_view("rv_mix_hll", "", None, None).is_ok(),
+                        "{tag}/{label}: pre-L2 explicit 10.0 retry/name-only update must keep HLL readable"
+                    );
+                }
+                drop(grp_on);
+                drop(grp_off);
+                drop(db_on);
+                drop(db_off);
+            }
+        }
+
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }
