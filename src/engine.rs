@@ -10906,6 +10906,12 @@ impl TrajectDb {
         let skip_ft = self.indexer.fulltext_full.load(Ordering::Relaxed);
         let skip_vec_sketch = self.indexer.vector_full.load(Ordering::Relaxed);
         let clear_epoch = self.span_clear_epoch.load(Ordering::Acquire);
+        // On level-2+ `StoredRow` imports (streamed snapshot install before catalog chunks set
+        // `span_clear_epoch`, and shard rebalance backfill), any positive integer
+        // `__trajectdb_write_epoch` is a server stamp and must not enter fulltext/BM25.
+        // Captured here on the caller thread so `prep_one` workers read no thread-local state.
+        let skip_stored_positive_epoch = source == SpanWriteSource::StoredRow
+            && !crate::cluster::apply_level::legacy_spans_clear_epoch_active();
         let now_ns_batch = now_unix_nanos();
 
         const MAX_BATCH_JSON_PATHS: usize = 16_384;
@@ -11018,9 +11024,11 @@ impl TrajectDb {
                     if !skip_ft {
                         let skip_attr = |k: &str, v: &JsonValue| -> bool {
                             k == crate::model::span::ATTR_RLS_TENANT_SCOPE
-                                || (clear_epoch > 0
-                                    && k == crate::model::ids::ATTR_WRITE_EPOCH
-                                    && v.as_u64().is_some_and(|e| e > 0 && e <= clear_epoch))
+                                || (k == crate::model::ids::ATTR_WRITE_EPOCH
+                                    && v.as_u64().is_some_and(|e| {
+                                        e > 0
+                                            && (skip_stored_positive_epoch || e <= clear_epoch)
+                                    }))
                         };
                         let visible_attr_count = sp
                             .attributes
@@ -48090,82 +48098,171 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let dir_live = base.join("live");
         let dir_snap = base.join("snap");
+        let dir_l1 = base.join("l1");
 
+        // 1. Leader DB (`db_live`) at epoch 1 ingests two documents of different lengths so BM25
+        //    length normalization (`dl / avgdl`) is strictly discriminating across docs.
         let db_live = TrajectDb::open(DbConfig::new(&dir_live)).unwrap();
-        let db_snap = TrajectDb::open(DbConfig::new(&dir_snap)).unwrap();
-        for db in [&db_live, &db_snap] {
+        {
             let mut ext = BuiltinColumnExtension::new("cc", CustomColType::Int64);
             ext.default_value = Some(JsonValue::Int(7));
-            db.alter_builtin_add_column("spans", ext, false, None)
+            db_live
+                .alter_builtin_add_column("spans", ext, false, None)
                 .unwrap();
-            db.alter_builtin_clear_column("spans", "cc", false, None)
+            db_live
+                .alter_builtin_clear_column("spans", "cc", false, None)
                 .unwrap();
         }
         assert_eq!(db_live.span_clear_epoch.load(Ordering::Acquire), 1);
-        assert_eq!(db_snap.span_clear_epoch.load(Ordering::Acquire), 1);
 
         let tid = TraceId::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-        let sid = SpanId::from_hex("bbbbbbbbbbbbbbbb").unwrap();
+        let sid_short = SpanId::from_hex("bbbbbbbbbbbbbbbb").unwrap();
+        let sid_long = SpanId::from_hex("cccccccccccccccc").unwrap();
         let t0 = now_unix_nanos().saturating_sub(5_000_000_000);
-        let mut sp = Span {
+        let mut sp_short = Span {
             trace_id: tid,
-            span_id: sid,
+            span_id: sid_short,
             name: "alpha".into(),
             kind: SpanKind::Agent,
             start_ns: t0,
             end_ns: t0 + 2_000,
             step_index: 0,
-            output_text: "hello world".into(),
+            output_text: "hello".into(),
             ..Default::default()
         };
-        sp.attributes
+        sp_short
+            .attributes
             .insert("tag".into(), JsonValue::String("beta".into()));
 
-        // Normal ingest stamps `__trajectdb_write_epoch = 1` after `prep_one`.
-        db_live.ingest_spans(vec![sp]).unwrap();
+        let mut sp_long = Span {
+            trace_id: tid,
+            span_id: sid_long,
+            name: "gamma".into(),
+            kind: SpanKind::Agent,
+            start_ns: t0 + 4_000,
+            end_ns: t0 + 6_000,
+            step_index: 0,
+            output_text: "hello delta epsilon zeta eta theta iota kappa".into(),
+            ..Default::default()
+        };
+        sp_long
+            .attributes
+            .insert("tag".into(), JsonValue::String("omega".into()));
+
+        db_live.ingest_spans(vec![sp_short, sp_long]).unwrap();
         let stored = db_live.get_trace_spans_hydrated(&tid).unwrap();
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].write_epoch(), 1);
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().all(|s| s.write_epoch() == 1));
+        let ext_json = db_live.export_builtin_schema_extensions_json().unwrap();
 
-        // Simulate snapshot install / rebalance backfill via `to_internal_json` ->
-        // `from_internal_json` -> `import_stored_spans` (`SpanWriteSource::StoredRow`).
-        let wire = stored[0].to_internal_json();
-        let imported = Span::from_internal_json(&wire).unwrap();
-        assert_eq!(imported.write_epoch(), 1);
-        db_snap.import_stored_spans(vec![imported]).unwrap();
+        let imported: Vec<Span> = stored
+            .iter()
+            .map(|s| {
+                let wire = s.to_internal_json();
+                let sp = Span::from_internal_json(&wire).unwrap();
+                assert_eq!(sp.write_epoch(), 1);
+                sp
+            })
+            .collect();
 
-        // 1. Neither replica indexes the stamped epoch `'1'`.
-        assert_eq!(db_live.search_fulltext("1", 10).unwrap().len(), 0);
-        assert_eq!(
-            db_snap.search_fulltext("1", 10).unwrap().len(),
-            0,
-            "import_stored_spans must not index stamped __trajectdb_write_epoch into fulltext"
-        );
-        let snap_matches_1 = db_snap
-            .query("SELECT count() FROM spans WHERE name = 'alpha' AND MATCHES '1'")
-            .unwrap()
-            .rows[0][0]
-            .as_i64()
-            .unwrap();
-        assert_eq!(
-            snap_matches_1, 0,
-            "MATCHES '1' after import_stored_spans must return 0 rows"
-        );
+        // 2. Real streamed-snapshot / rebalance install order: receiver `db_snap` starts at
+        //    `span_clear_epoch == 0`, imports stamped spans BEFORE extension state is installed!
+        {
+            let db_snap = TrajectDb::open(DbConfig::new(&dir_snap)).unwrap();
+            assert_eq!(
+                db_snap.span_clear_epoch.load(Ordering::Acquire),
+                0,
+                "receiver must start at span_clear_epoch == 0 before import_stored_spans"
+            );
+            {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                db_snap.import_stored_spans(imported.clone()).unwrap();
+            }
 
-        // 2. BM25 score and document length on a real query must match the log-applied replica.
-        let live_hits = db_live.search_fulltext("hello", 10).unwrap();
-        let snap_hits = db_snap.search_fulltext("hello", 10).unwrap();
-        assert_eq!(live_hits.len(), 1);
-        assert_eq!(snap_hits.len(), 1);
-        assert!(
-            (live_hits[0].score - snap_hits[0].score).abs() < 1e-12,
-            "BM25 score after import_stored_spans ({}) must match log-applied replica ({})",
-            snap_hits[0].score,
-            live_hits[0].score
-        );
+            // Before `replace_builtin_schema_extensions_bytes` (streamed data phase & rebalance):
+            assert_eq!(db_live.search_fulltext("1", 10).unwrap().len(), 0);
+            assert_eq!(
+                db_snap.search_fulltext("1", 10).unwrap().len(),
+                0,
+                "level-2 import_stored_spans at epoch 0 must not index stamped __trajectdb_write_epoch"
+            );
+            let snap_matches_1 = db_snap
+                .query("SELECT count() FROM spans WHERE MATCHES '1'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                snap_matches_1, 0,
+                "MATCHES '1' after import_stored_spans must return 0 rows"
+            );
+
+            // Multi-document BM25 check (differing lengths => non-vacuous dl/avgdl check):
+            let live_hits = db_live.search_fulltext("hello", 10).unwrap();
+            let snap_hits = db_snap.search_fulltext("hello", 10).unwrap();
+            assert_eq!(live_hits.len(), 2);
+            assert_eq!(snap_hits.len(), 2);
+            assert!(
+                live_hits[0].score > live_hits[1].score + 1e-6,
+                "short doc ({}) must outscore long doc ({}) so BM25 length check is non-vacuous",
+                live_hits[0].score,
+                live_hits[1].score
+            );
+            for (lh, sh) in live_hits.iter().zip(snap_hits.iter()) {
+                assert_eq!(lh.doc_ref.span_id, sh.doc_ref.span_id);
+                assert!(
+                    (lh.score - sh.score).abs() < 1e-12,
+                    "BM25 score after import_stored_spans ({}) must match log-applied replica ({})",
+                    sh.score,
+                    lh.score
+                );
+            }
+
+            // Install extension state AFTER spans (matching streamed snapshot catalog phase).
+            db_snap
+                .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())
+                .unwrap();
+            assert_eq!(db_snap.span_clear_epoch.load(Ordering::Acquire), 1);
+        }
+
+        // 3. Reopen `db_snap`: post-restart secondary rebuild must keep identical 0 hits on '1'
+        //    and identical multi-doc BM25 scores on 'hello'.
+        {
+            let db_snap_reopened = TrajectDb::open(DbConfig::new(&dir_snap)).unwrap();
+            assert_eq!(db_snap_reopened.span_clear_epoch.load(Ordering::Acquire), 1);
+            assert_eq!(db_snap_reopened.search_fulltext("1", 10).unwrap().len(), 0);
+            let live_hits = db_live.search_fulltext("hello", 10).unwrap();
+            let reopened_hits = db_snap_reopened.search_fulltext("hello", 10).unwrap();
+            assert_eq!(reopened_hits.len(), 2);
+            for (lh, rh) in live_hits.iter().zip(reopened_hits.iter()) {
+                assert_eq!(lh.doc_ref.span_id, rh.doc_ref.span_id);
+                assert!(
+                    (lh.score - rh.score).abs() < 1e-12,
+                    "post-restart BM25 score ({}) must match log-applied replica ({})",
+                    rh.score,
+                    lh.score
+                );
+            }
+        }
+
+        // 4. Level-1 snapshot install (ApplyLevelScope::enter(1)) must still index a user-supplied
+        //    `__trajectdb_write_epoch = 1` attribute identically to v1.12.0.
+        {
+            let db_l1 = TrajectDb::open(DbConfig::new(&dir_l1)).unwrap();
+            {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                db_l1
+                    .import_stored_spans(vec![imported[0].clone()])
+                    .unwrap();
+            }
+            assert_eq!(
+                db_l1.search_fulltext("1", 10).unwrap().len(),
+                1,
+                "level-1 snapshot import must keep user-supplied __trajectdb_write_epoch indexed"
+            );
+        }
 
         drop(db_live);
-        drop(db_snap);
         let _ = fs::remove_dir_all(&base);
     }
 }

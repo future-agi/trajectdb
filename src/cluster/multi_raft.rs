@@ -7918,7 +7918,10 @@ impl ShardRaftGroup {
                 // 3. Reconcile ONLY this shard's owned traces in local TrajectDb atomically under
                 // both locks BEFORE committing Raft snapshot metadata (if DB install fails, Raft
                 // state remains untouched; other shard groups sharing `self.db` are NEVER touched!).
-                let next_owned = self.install_snapshot_into_db(&parsed, &rt.owned_traces)?;
+                let next_owned = {
+                    let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(snap_apply_level);
+                    self.install_snapshot_into_db(&parsed, &rt.owned_traces)?
+                };
                 let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
                 if req.term >= rt.node.current_term {
                     rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
@@ -8275,14 +8278,22 @@ impl ShardRaftGroup {
             }
 
             // Spans and scores replay after the purge, so the surviving spans of a partially
-            // deleted trace come back with the rest of the snapshot.
-            for &seq in &session.data_chunks {
-                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                if !part.spans.is_empty() {
-                    self.db.import_stored_spans(part.spans)?;
-                }
-                if !part.scores.is_empty() {
-                    self.db.put_scores(part.scores)?;
+            // deleted trace come back with the rest of the snapshot. Run under the snapshot's
+            // apply level so level-2 `StoredRow` imports skip server-stamped write epochs in
+            // fulltext prep even before catalog chunks install `span_clear_epoch`, while level-1
+            // snapshots keep user-supplied attributes indexed identically to earlier releases.
+            {
+                let _lvl =
+                    crate::cluster::apply_level::ApplyLevelScope::enter(session.apply_level);
+                for &seq in &session.data_chunks {
+                    let part =
+                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                    if !part.spans.is_empty() {
+                        self.db.import_stored_spans(part.spans)?;
+                    }
+                    if !part.scores.is_empty() {
+                        self.db.put_scores(part.scores)?;
+                    }
                 }
             }
 
@@ -8589,6 +8600,12 @@ impl ShardRaftGroup {
             }
         }
 
+        // Install built-in schema extensions (including `span_clear_epoch`) before importing
+        // spans so `import_stored_spans` sees the snapshot's exact clear epoch.
+        if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
+            self.db
+                .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
+        }
         // Insert spans missing locally PLUS surviving spans from any purged partial-delete trace!
         let to_insert: Vec<Span> = snap
             .spans
@@ -8609,10 +8626,6 @@ impl ShardRaftGroup {
         if let Some(ref ct_json) = snap.custom_tables_json {
             self.db.custom_tables().import_state_bytes(ct_json.as_bytes())?;
             self.db.bump_data_generation();
-        }
-        if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
-            self.db
-                .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
         }
         if let Some(ref db_json) = snap.databases_json {
             self.db.replace_databases_bytes(db_json.as_bytes())?;
