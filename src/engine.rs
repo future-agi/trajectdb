@@ -11013,31 +11013,34 @@ impl TrajectDb {
                 work_items: Vec<IndexWorkItem>,
                 pii_redactions: u64,
             }
+            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let chunk_results: Vec<PrepChunkOut> = std::thread::scope(|s| {
                 let handles: Vec<_> = slots
                     .into_iter()
                     .map(|chunk| {
                         s.spawn(move || {
-                            let mut c_spans = Vec::with_capacity(chunk.len());
-                            let mut c_ids = Vec::with_capacity(chunk.len());
-                            let mut c_wis =
-                                Vec::with_capacity(if is_stateless { 0 } else { chunk.len() });
-                            let mut c_pii = 0u64;
-                            for sp in chunk {
-                                let (psp, ids, wi, pii) = prep_one(sp, per_span_jp);
-                                c_pii += pii;
-                                if let Some(item) = wi {
-                                    c_wis.push(item);
+                            crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                                let mut c_spans = Vec::with_capacity(chunk.len());
+                                let mut c_ids = Vec::with_capacity(chunk.len());
+                                let mut c_wis =
+                                    Vec::with_capacity(if is_stateless { 0 } else { chunk.len() });
+                                let mut c_pii = 0u64;
+                                for sp in chunk {
+                                    let (psp, ids, wi, pii) = prep_one(sp, per_span_jp);
+                                    c_pii += pii;
+                                    if let Some(item) = wi {
+                                        c_wis.push(item);
+                                    }
+                                    c_ids.push(ids);
+                                    c_spans.push(psp);
                                 }
-                                c_ids.push(ids);
-                                c_spans.push(psp);
-                            }
-                            PrepChunkOut {
-                                spans: c_spans,
-                                ids: c_ids,
-                                work_items: c_wis,
-                                pii_redactions: c_pii,
-                            }
+                                PrepChunkOut {
+                                    spans: c_spans,
+                                    ids: c_ids,
+                                    work_items: c_wis,
+                                    pii_redactions: c_pii,
+                                }
+                            })
                         })
                     })
                     .collect();
@@ -26003,6 +26006,7 @@ impl TrajectDb {
             out
         } else {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let per_worker: Vec<Result<Vec<SegRebuildRow>>> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(seg_workers);
                 for _ in 0..seg_workers {
@@ -26010,15 +26014,17 @@ impl TrajectDb {
                     let next_ref = &next_idx;
                     let f_ref = &rebuild_one;
                     handles.push(scope.spawn(move || -> Result<Vec<SegRebuildRow>> {
-                        let mut local = Vec::new();
-                        loop {
-                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if i >= segs_ref.len() {
-                                break;
+                        crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if i >= segs_ref.len() {
+                                    break;
+                                }
+                                local.push(f_ref(&segs_ref[i])?);
                             }
-                            local.push(f_ref(&segs_ref[i])?);
-                        }
-                        Ok(local)
+                            Ok(local)
+                        })
                     }));
                 }
                 handles

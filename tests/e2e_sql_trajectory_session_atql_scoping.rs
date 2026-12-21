@@ -1976,3 +1976,238 @@ fn test_replicated_level1_vs_level2_join_extension_and_write_epoch_attr() {
         "level-2 ClickHouse HTTP custom-table insert must strip reserved __trajectdb_write_epoch"
     );
 }
+
+#[test]
+fn test_level1_parallel_workers_and_internal_json_preserve_write_epoch_attr() {
+    // Part A: `to_internal_json` / `from_internal_json` round-trip outside any apply scope
+    // must preserve any stored `__trajectdb_write_epoch` value verbatim (non-numeric, 0,
+    // negative, and positive), while public `to_json` / `from_json` hide and strip it.
+    let rt_tid = TraceId::new_random();
+    let rt_t0 = now_unix_nanos().saturating_sub(5_000_000_000);
+    for expected in [
+        JsonValue::String("x".into()),
+        JsonValue::Int(0),
+        JsonValue::Int(-5),
+        JsonValue::Int(42),
+    ] {
+        let mut sp = mk_span(rt_tid, 0, rt_t0, SpanKind::Agent);
+        sp.attributes
+            .insert(ATTR_WRITE_EPOCH.into(), expected.clone());
+
+        let public_json = sp.to_json();
+        assert!(
+            public_json
+                .get("attributes")
+                .and_then(|a| a.get(ATTR_WRITE_EPOCH))
+                .is_none(),
+            "public to_json must hide __trajectdb_write_epoch for {expected:?}"
+        );
+
+        let internal_json = sp.to_internal_json();
+        assert_eq!(
+            internal_json
+                .get("attributes")
+                .and_then(|a| a.get(ATTR_WRITE_EPOCH)),
+            Some(&expected),
+            "to_internal_json must preserve __trajectdb_write_epoch verbatim for {expected:?}"
+        );
+
+        let rt = Span::from_internal_json(&internal_json).unwrap();
+        assert_eq!(
+            rt.attributes.get(ATTR_WRITE_EPOCH),
+            Some(&expected),
+            "from_internal_json must preserve __trajectdb_write_epoch verbatim for {expected:?}"
+        );
+
+        let public_parsed = Span::from_json(&internal_json).unwrap();
+        assert!(
+            !public_parsed.attributes.contains_key(ATTR_WRITE_EPOCH),
+            "public from_json must strip __trajectdb_write_epoch for {expected:?}"
+        );
+    }
+
+    // Part B: >=128 spans AND >=128 KiB NDJSON body with PII redaction enabled exercises BOTH
+    // `routes.rs` parallel JSONEachRow parse workers (spans + custom table) AND
+    // `ingest_spans_internal`'s parallel `prep_one` workers.
+    let dir = TempDirGuard::new("apply_level_parallel_workers_write_epoch");
+    let run_parallel = |level: u32| -> (Option<JsonValue>, Vec<Option<JsonValue>>, i64, i64) {
+        let sub = dir.0.join(format!("l{level}"));
+        let mut db_cfg = DbConfig::new(sub.join("db"));
+        db_cfg.enable_pii_redaction = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+        let rdir = sub.join("raft");
+        if level >= 2 {
+            let shard_dir = rdir.join("multi_raft").join("shard_0");
+            std::fs::create_dir_all(&shard_dir).unwrap();
+            std::fs::write(
+                shard_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+        }
+        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &rdir, db.clone());
+        if level == 1 {
+            cfg.apply_level_max_override = Some(1);
+        }
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        assert!(group.trigger_election().unwrap().is_none());
+
+        let propose = |cmd: MultiRaftCmd| {
+            let (idx, term, n) = group
+                .propose_cmd_local(cmd, None)
+                .unwrap()
+                .expect("leader must accept proposal");
+            group
+                .wait_for_commit(idx, term, n, Duration::from_secs(10))
+                .unwrap();
+        };
+
+        let admin_p = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "local_open".into(),
+        };
+
+        let t0 = now_unix_nanos().saturating_sub(10_000_000_000);
+        let pad = "p".repeat(900);
+
+        // 1-span single-thread baseline batch
+        let single_tid = TraceId::new_random();
+        let single_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"single-span","start_ns":{},"end_ns":{},"attributes":{{"__trajectdb_write_epoch":"alice@example.com","pad":"{}"}}}}"#,
+            single_tid.to_hex(),
+            SpanId::new_random().to_hex(),
+            t0,
+            t0 + 1_000,
+            pad
+        );
+        propose(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+            body_b64: base64_encode(single_body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_p.clone()),
+        });
+
+        // 160-span parallel batch (>128 spans AND >128 KiB NDJSON)
+        let batch_tid = TraceId::new_random();
+        let mut span_lines = String::with_capacity(160 * 1100);
+        for i in 0..160u64 {
+            span_lines.push_str(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"par-span-{}","start_ns":{},"end_ns":{},"attributes":{{"__trajectdb_write_epoch":"alice@example.com","pad":"{}"}}}}"#,
+                batch_tid.to_hex(),
+                SpanId::new_random().to_hex(),
+                i,
+                t0 + (i + 1) * 1_000,
+                t0 + (i + 1) * 1_000 + 500,
+                pad
+            ));
+            span_lines.push('\n');
+        }
+        assert!(
+            span_lines.len() >= 128 * 1024,
+            "span NDJSON payload must trigger routes.rs parallel parser"
+        );
+        propose(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+            body_b64: base64_encode(span_lines.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_p.clone()),
+        });
+
+        // 160-row custom-table parallel batch (>128 KiB NDJSON)
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "CREATE TABLE ep_custom_par (id String, pad String, __trajectdb_write_epoch Int64 DEFAULT 0)".into(),
+            None,
+        ));
+        let mut custom_lines = String::with_capacity(160 * 1000);
+        for i in 0..160u64 {
+            custom_lines.push_str(&format!(
+                r#"{{"id":"r{}","pad":"{}","__trajectdb_write_epoch":999}}"#,
+                i, pad
+            ));
+            custom_lines.push('\n');
+        }
+        assert!(
+            custom_lines.len() >= 128 * 1024,
+            "custom-table NDJSON payload must trigger routes.rs parallel parser"
+        );
+        propose(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20ep_custom_par%20FORMAT%20JSONEachRow".into(),
+            body_b64: base64_encode(custom_lines.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_p),
+        });
+
+        let single_spans = db.get_trace_spans_hydrated(&single_tid).unwrap();
+        assert_eq!(single_spans.len(), 1);
+        let single_attr = single_spans[0].attributes.get(ATTR_WRITE_EPOCH).cloned();
+
+        let batch_spans = db.get_trace_spans_hydrated(&batch_tid).unwrap();
+        assert_eq!(batch_spans.len(), 160);
+        let batch_attrs: Vec<Option<JsonValue>> = batch_spans
+            .iter()
+            .map(|sp| sp.attributes.get(ATTR_WRITE_EPOCH).cloned())
+            .collect();
+
+        let custom_999 = query_count(
+            &db,
+            "SELECT count() FROM ep_custom_par WHERE __trajectdb_write_epoch = 999",
+        );
+        let custom_0 = query_count(
+            &db,
+            "SELECT count() FROM ep_custom_par WHERE __trajectdb_write_epoch = 0",
+        );
+
+        drop(group);
+        (single_attr, batch_attrs, custom_999, custom_0)
+    };
+
+    let (l1_single, l1_batch, l1_c999, l1_c0) = run_parallel(1);
+    let expected_redacted = Some(JsonValue::String("[REDACTED_EMAIL]".into()));
+    assert_eq!(
+        l1_single, expected_redacted,
+        "level-1 single-span ingest with PII redaction must keep and redact __trajectdb_write_epoch"
+    );
+    assert!(
+        l1_batch.iter().all(|v| v == &expected_redacted),
+        "level-1 160-span parallel ingest must forward apply context so every span matches single-span PII redaction"
+    );
+    assert_eq!(
+        l1_c999, 160,
+        "level-1 parallel custom-table JSONEachRow must keep __trajectdb_write_epoch = 999 on all 160 rows"
+    );
+    assert_eq!(l1_c0, 0);
+
+    let (l2_single, l2_batch, l2_c999, l2_c0) = run_parallel(2);
+    assert_eq!(
+        l2_single, None,
+        "level-2 single-span ingest must strip client-supplied __trajectdb_write_epoch"
+    );
+    assert!(
+        l2_batch.iter().all(|v| v.is_none()),
+        "level-2 160-span parallel ingest must strip client-supplied __trajectdb_write_epoch on all 160 spans"
+    );
+    assert_eq!(l2_c999, 0);
+    assert_eq!(
+        l2_c0, 160,
+        "level-2 parallel custom-table JSONEachRow must strip __trajectdb_write_epoch to DEFAULT 0 on all 160 rows"
+    );
+}

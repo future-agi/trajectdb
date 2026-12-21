@@ -1485,13 +1485,15 @@ impl Span {
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
     /// export/import, geo-replication), preserving server-stamped internal attributes
-    /// (`ATTR_RLS_TENANT_SCOPE`, `ATTR_WRITE_EPOCH`) that [`Self::to_json`] intentionally hides
-    /// from public API responses.
+    /// (`ATTR_RLS_TENANT_SCOPE`) and any stored `ATTR_WRITE_EPOCH` attribute verbatim (independent
+    /// of the current thread's apply-level state, so level-1 user-supplied values survive snapshot
+    /// transfer, rebalance, and geo-replication intact) while [`Self::to_json`] continues hiding
+    /// internal attributes from public API responses.
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
         let rls_scope = self.rls_tenant_scope();
-        let write_epoch = self.write_epoch();
-        if (rls_scope.is_some() || write_epoch > 0)
+        let write_epoch_val = self.attributes.get(ATTR_WRITE_EPOCH);
+        if (rls_scope.is_some() || write_epoch_val.is_some())
             && let JsonValue::Object(ref mut m) = val
         {
             let mut insert_attr = |k: &str, v: JsonValue| match m.get_mut("attributes") {
@@ -1507,15 +1509,17 @@ impl Span {
             if let Some(scope) = rls_scope {
                 insert_attr(ATTR_RLS_TENANT_SCOPE, JsonValue::String(scope.to_string()));
             }
-            if write_epoch > 0 {
-                insert_attr(ATTR_WRITE_EPOCH, JsonValue::Int(write_epoch as i64));
+            if let Some(epoch_val) = write_epoch_val {
+                insert_attr(ATTR_WRITE_EPOCH, epoch_val.clone());
             }
         }
         val
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// internal attributes while public [`Self::from_json`] continues to strip them.
+    /// internal attributes and any stored `ATTR_WRITE_EPOCH` value verbatim (independent of the
+    /// current thread's apply-level state) while public [`Self::from_json`] continues to strip
+    /// them.
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1524,17 +1528,16 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let write_epoch = v
+        let write_epoch_val = v
             .get("attributes")
             .and_then(|a| a.get(ATTR_WRITE_EPOCH))
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
+            .cloned();
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
         }
-        if write_epoch > 0 {
-            sp.stamp_write_epoch(write_epoch);
+        if let Some(epoch_val) = write_epoch_val {
+            sp.attributes.insert(ATTR_WRITE_EPOCH.into(), epoch_val);
         }
         Ok(sp)
     }
