@@ -529,45 +529,46 @@ pub(crate) fn parse_otlp_json_value_with_id_flags(root: JsonValue) -> Result<Vec
                                      camel: &str,
                                      snake: &str|
                  -> Result<Option<u64>> {
+                    if !enforce_ts_bound {
+                        // Level-1 replicated apply preserves exact legacy camelCase-first
+                        // `take_json_field` semantics without upper-bound rejection.
+                        return Ok(take_json_field(map, camel, snake).and_then(|v| v.as_u64()));
+                    }
                     let v1 = map.remove(camel);
                     let v2 = map.remove(snake);
-                    let mut chosen: Option<u64> = None;
-                    for (fname, opt_v) in [(camel, v1), (snake, v2)] {
+                    for (fname, opt_v) in [(camel, &v1), (snake, &v2)] {
                         let Some(val) = opt_v else { continue };
                         if matches!(val, JsonValue::Null) {
                             continue;
                         }
-                        if enforce_ts_bound {
-                            let exceeds = match &val {
-                                JsonValue::Float(f) => {
-                                    !f.is_finite() || *f < 0.0 || *f >= 9223372036854775808.0
-                                }
-                                JsonValue::String(s) => {
-                                    let t = s.trim();
-                                    if t.bytes().all(|b| b.is_ascii_digit()) && !t.is_empty() {
-                                        t.parse::<u64>().map_or(true, |u| u > i64::MAX as u64)
-                                    } else {
-                                        false
-                                    }
-                                }
-                                _ => false,
-                            };
-                            if exceeds {
-                                return Err(DbError::InvalidArgument(format!(
-                                    "invalid {fname}: OTLP timestamp exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
-                                )));
+                        let exceeds = match val {
+                            JsonValue::Float(f) => {
+                                !f.is_finite() || *f < 0.0 || *f >= 9223372036854775808.0
                             }
+                            JsonValue::String(s) => {
+                                let t = s.trim();
+                                if t.bytes().all(|b| b.is_ascii_digit()) && !t.is_empty() {
+                                    t.parse::<u64>().map_or(true, |u| u > i64::MAX as u64)
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if exceeds {
+                            return Err(DbError::InvalidArgument(format!(
+                                "invalid {fname}: OTLP timestamp exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                            )));
                         }
-                        if let Some(u) = val.as_u64() {
-                            if enforce_ts_bound && u > i64::MAX as u64 {
-                                return Err(DbError::InvalidArgument(format!(
-                                    "invalid {fname}: OTLP timestamp {u} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
-                                )));
-                            }
-                            chosen.get_or_insert(u);
+                        if let Some(u) = val.as_u64()
+                            && u > i64::MAX as u64
+                        {
+                            return Err(DbError::InvalidArgument(format!(
+                                "invalid {fname}: OTLP timestamp {u} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                            )));
                         }
                     }
-                    Ok(chosen)
+                    Ok(v1.or(v2).and_then(|v| v.as_u64()))
                 };
 
                 let start_ns =

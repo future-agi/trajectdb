@@ -1001,6 +1001,7 @@ struct SearchScratch {
     b4_l2_q_hi: Vec<i8>,
     all_centroids: Vec<CentroidCand>,
     probe_cids: Vec<u32>,
+    all_probed_cids: Vec<u32>,
     stage1: Vec<Stage1Cand>,
     needed_cids: Vec<u32>,
     stage15: Vec<Stage15Cand>,
@@ -3559,6 +3560,7 @@ impl IvfVectorIndex {
         id_filter: &EvalPrefilter<'_>,
         scratch: &mut SearchScratch,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+        scratch.all_probed_cids.clear();
         let (mut hits, stats) = self.search_with_scratch_filtered_inner(
             query_vec,
             k,
@@ -3569,7 +3571,7 @@ impl IvfVectorIndex {
             scratch,
         )?;
         if !self.raw_id_dir.is_empty() && !hits.is_empty() {
-            self.attach_raw_ids_to_hits(&mut hits, &scratch.probe_cids)?;
+            self.attach_raw_ids_to_hits(&mut hits, &scratch.all_probed_cids)?;
         }
         Ok((hits, stats))
     }
@@ -3925,6 +3927,7 @@ impl IvfVectorIndex {
                     .iter()
                     .map(|c| c.cluster_id),
             );
+            scratch.all_probed_cids.extend_from_slice(&scratch.probe_cids);
             let round_start = probed;
             probed = target_probe;
             stats.clusters_probed = probed;
@@ -4980,6 +4983,7 @@ impl IvfVectorIndex {
                     .iter()
                     .map(|c| c.cluster_id),
             );
+            scratch.all_probed_cids.extend_from_slice(&scratch.probe_cids);
             let round_start = probed;
             probed = target_probe;
             stats.clusters_probed = probed;

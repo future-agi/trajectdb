@@ -1,28 +1,34 @@
 //! End-to-end compatibility regression tests covering PGwire, ClickHouse HTTP,
 //! OTLP/timestamp bounds, arbitrary trace/span ID preservation, and Arrow/Parquet typing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, RecordBatchReader};
+use arrow_array::{Array, RecordBatch, RecordBatchReader};
 use arrow_ipc::reader::StreamReader as ArrowIpcStreamReader;
-use arrow_schema::{DataType, TimeUnit};
+use arrow_ipc::writer::{write_message, EncodedData, IpcWriteOptions};
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use trajectdb::cluster::apply_level::{ApplyLevelScope, APPLY_LEVEL_MAX};
 use trajectdb::codec::json::{self, JsonValue};
-use trajectdb::codec::protobuf::ProtoWriter;
-use trajectdb::model::ids::{SpanId, TraceId};
-use trajectdb::model::span::Span;
+use trajectdb::codec::protobuf::{ProtoReader, ProtoWriter, WireType};
+use trajectdb::model::eval::{EvalScore, ScoreSource};
+use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
+use trajectdb::security::{RlsPolicy, RoleDef};
 use trajectdb::server::clickhouse_tcp::{
-    decode_clickhouse_compressed_frame, read_ch_string, read_varint,
+    decode_clickhouse_compressed_frame, read_ch_string, read_varint, spawn_clickhouse_tcp_server,
+    write_ch_string, write_varint, SERVER_TCP_PROTOCOL_VERSION,
+};
+use trajectdb::server::grpc::{
+    spawn_grpc_server, GrpcServerConfig, FLIGHT_HEADER_PARTITIONS, FLIGHT_SQL_CMD_STATEMENT_QUERY,
 };
 use trajectdb::server::http::{spawn_server_with_config, HttpRequest, HttpServerConfig};
-use trajectdb::server::pgwire::{spawn_pgwire_server_with_config, PgWireConfig};
+use trajectdb::server::pgwire::{spawn_pgwire_server_with_config, PgAuthMode, PgWireConfig};
 use trajectdb::server::routes::handle_request;
 use trajectdb::{DbConfig, TrajectDb};
 
@@ -70,13 +76,17 @@ fn pg_read_msg(stream: &mut TcpStream) -> (u8, Vec<u8>) {
 }
 
 fn pg_connect(addr: &str) -> TcpStream {
+    pg_connect_as(addr, "trajectdb", None)
+}
+
+fn pg_connect_as(addr: &str, user: &str, password: Option<&str>) -> TcpStream {
     let mut s = TcpStream::connect(addr).expect("connect pgwire");
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
 
     let mut payload = Vec::new();
     payload.extend_from_slice(&196608u32.to_be_bytes());
-    for (k, v) in [("user", "trajectdb"), ("database", "trajectdb")] {
+    for (k, v) in [("user", user), ("database", "trajectdb")] {
         payload.extend_from_slice(k.as_bytes());
         payload.push(0);
         payload.extend_from_slice(v.as_bytes());
@@ -91,7 +101,19 @@ fn pg_connect(addr: &str) -> TcpStream {
     loop {
         let (tag, body) = pg_read_msg(&mut s);
         match tag {
-            b'R' | b'S' | b'K' => {}
+            b'R' => {
+                if body.len() >= 4 {
+                    let auth_type = u32::from_be_bytes(body[0..4].try_into().unwrap());
+                    if auth_type == 3 {
+                        let pw = password.unwrap_or("");
+                        let mut p = pw.as_bytes().to_vec();
+                        p.push(0);
+                        pg_write_msg(&mut s, b'p', &p);
+                        s.flush().unwrap();
+                    }
+                }
+            }
+            b'S' | b'K' => {}
             b'Z' => break,
             b'E' => panic!("PG startup error: {}", String::from_utf8_lossy(&body)),
             _ => {}
@@ -477,11 +499,127 @@ fn pgwire_copy_from_stdin_simple_extended_and_fail() {
     assert_eq!(qr.rows[3][0], JsonValue::Int(4));
     assert_eq!(qr.rows[3][1], JsonValue::String("quoted,label".into()));
 
-    // Server-side file COPY FROM path remains restricted
+    // Server-side file COPY FROM path remains restricted by explicit allowlist
     let blocked = pg_simple(&mut s, "COPY copy_items FROM '/etc/passwd'");
     assert!(blocked.error_code.is_some(), "server-side arbitrary file COPY must still be rejected");
+    let blocked_msg = blocked.error_msg.as_deref().unwrap_or("").to_ascii_lowercase();
+    assert!(
+        blocked_msg.contains("allow") || blocked_msg.contains("permit") || blocked_msg.contains("forbidden") || blocked_msg.contains("outside") || blocked_msg.contains("disabled"),
+        "expected allowlist/path restriction error for COPY FROM '/etc/passwd', got: {blocked_msg:?}"
+    );
+
+    // Legacy relational table (`CREATE TABLE copy_repro (id INT PRIMARY KEY, label TEXT)`) COPY FROM STDIN
+    let cr = pg_simple(&mut s, "CREATE TABLE copy_repro (id INT PRIMARY KEY, label TEXT)");
+    assert!(cr.error_code.is_none(), "CREATE TABLE copy_repro failed: {:?}", cr.error_msg);
+    let ins = pg_simple(&mut s, "INSERT INTO copy_repro VALUES (99, 'positive-control')");
+    assert!(ins.error_code.is_none(), "INSERT copy_repro failed: {:?}", ins.error_msg);
+    let mut q_leg = b"COPY copy_repro FROM STDIN;".to_vec();
+    q_leg.push(0);
+    pg_write_msg(&mut s, b'Q', &q_leg);
+    s.flush().unwrap();
+    assert_eq!(pg_read_msg(&mut s).0, b'G', "legacy table must enter CopyIn");
+    pg_write_msg(&mut s, b'd', b"1\tone\n2\ttwo\n");
+    pg_write_msg(&mut s, b'c', &[]);
+    s.flush().unwrap();
+    let mut leg_tag = String::new();
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        match t {
+            b'C' => leg_tag = String::from_utf8_lossy(b.strip_suffix(&[0]).unwrap_or(&b)).to_string(),
+            b'E' => panic!("legacy COPY failed: {}", String::from_utf8_lossy(&b)),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(leg_tag, "COPY 2");
+    let after_leg = pg_simple(&mut s, "SELECT count(*), min(id), max(id) FROM copy_repro");
+    assert!(after_leg.error_code.is_none());
+    assert_eq!(pg_cell_str(&after_leg.rows[0][0]).as_deref(), Some("3"));
+    assert_eq!(pg_cell_str(&after_leg.rows[0][1]).as_deref(), Some("1"));
+    assert_eq!(pg_cell_str(&after_leg.rows[0][2]).as_deref(), Some("99"));
+
+    // Session `default_transaction_read_only = on` in autocommit must refuse COPY FROM STDIN with 25006
+    let set_ro = pg_simple(&mut s, "SET default_transaction_read_only = on");
+    assert!(set_ro.error_code.is_none(), "SET default_transaction_read_only failed: {:?}", set_ro.error_msg);
+    let ro_copy = pg_simple(&mut s, "COPY copy_repro FROM STDIN");
+    assert_eq!(ro_copy.error_code.as_deref(), Some("25006"), "read-only session must refuse COPY FROM STDIN: {:?}", ro_copy.error_msg);
+    let _ = pg_simple(&mut s, "SET default_transaction_read_only = off");
 
     drop(srv);
+
+    // RBAC security checks on COPY FROM STDIN: write_exceptions (REVOKE WRITE), legacy RLS, custom-table ownership
+    let dir_sec = TempDir::new("pg_copy_sec");
+    let db_sec = TrajectDb::open(DbConfig::new(&dir_sec.0)).unwrap();
+    db_sec.set_api_key(vec!["adm_copy_sec_key".into()]).unwrap();
+    db_sec.query("CREATE TABLE leg_rls (id INT PRIMARY KEY, tenant_id TEXT)").unwrap();
+    let make_writer = |name: &str, pw: &str| RoleDef {
+        role_name: name.into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(pw.into()),
+        created_ns: now_unix_nanos(),
+    };
+    db_sec.create_role(make_writer("writer_a", "pw_a")).unwrap();
+    db_sec
+        .create_policy(RlsPolicy {
+            policy_name: "p_tenant_a".into(),
+            table_name: "leg_rls".into(),
+            role_name: "writer_a".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    db_sec.create_role(make_writer("writer_revoked", "pw_r")).unwrap();
+    db_sec.query("REVOKE WRITE ON leg_rls FROM writer_revoked").unwrap();
+    db_sec.create_role(make_writer("owner_a", "pw_oa")).unwrap();
+    db_sec.create_role(make_writer("owner_b", "pw_ob")).unwrap();
+    db_sec
+        .query_as_role(
+            "CREATE TABLE owned_ct (id Int64, v String) ENGINE = MergeTree() ORDER BY id",
+            Some("owner_a"),
+        )
+        .unwrap();
+
+    let mut cfg_sec = PgWireConfig::new("127.0.0.1:0");
+    cfg_sec.auth_mode = PgAuthMode::Cleartext;
+    let srv_sec = spawn_pgwire_server_with_config(db_sec.clone(), cfg_sec).unwrap();
+    // 1. REVOKE WRITE (write_exceptions) must be refused with 42501 BEFORE CopyIn
+    let mut s_rev = pg_connect_as(&srv_sec.addr, "writer_revoked", Some("pw_r"));
+    let rev_resp = pg_simple(&mut s_rev, "COPY leg_rls FROM STDIN");
+    assert_eq!(rev_resp.error_code.as_deref(), Some("42501"), "revoked write must fail 42501: {:?}", rev_resp.error_msg);
+
+    // 2. Legacy table RLS must reject rows violating tenant_id = 'a'
+    let mut s_rls = pg_connect_as(&srv_sec.addr, "writer_a", Some("pw_a"));
+    let mut q_rls = b"COPY leg_rls FROM STDIN".to_vec();
+    q_rls.push(0);
+    pg_write_msg(&mut s_rls, b'Q', &q_rls);
+    s_rls.flush().unwrap();
+    assert_eq!(pg_read_msg(&mut s_rls).0, b'G');
+    pg_write_msg(&mut s_rls, b'd', b"1\tb\n");
+    pg_write_msg(&mut s_rls, b'c', &[]);
+    s_rls.flush().unwrap();
+    let mut rls_err_code = None;
+    loop {
+        let (t, b) = pg_read_msg(&mut s_rls);
+        if t == b'E' {
+            rls_err_code = Some(pg_extract_err_field(&b, b'C'));
+        }
+        if t == b'Z' {
+            break;
+        }
+    }
+    assert_eq!(rls_err_code.as_deref(), Some("42501"), "RLS violation on legacy COPY must fail 42501");
+    assert_eq!(db_sec.query("SELECT count(*) FROM leg_rls").unwrap().rows[0][0], JsonValue::Int(0));
+
+    // 3. Custom table owner check must refuse another non-admin role with 42501
+    let mut s_ob = pg_connect_as(&srv_sec.addr, "owner_b", Some("pw_ob"));
+    let own_resp = pg_simple(&mut s_ob, "COPY owned_ct FROM STDIN");
+    assert_eq!(own_resp.error_code.as_deref(), Some("42501"), "non-owner COPY on owned custom table must fail 42501: {:?}", own_resp.error_msg);
+
+    drop(srv_sec);
 }
 
 // ============================================================================
@@ -497,74 +635,155 @@ fn pgwire_catalog_reflection_hstore_qualified_oids_and_pgjdbc_get_columns() {
     let srv = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
     let mut s = pg_connect(&srv.addr);
 
-    // SQLAlchemy 2 hstore reflection lookup must not return 35 duplicate pg_type rows.
-    let hstore = pg_simple(
+    // Single-table psycopg TypeInfo hstore lookup using to_regtype(...) and ::regtype
+    // (on base this fell through eval_catalog_where_tri and returned 35 duplicate rows).
+    let to_regtype_hstore = pg_simple(
         &mut s,
-        "SELECT t.oid, t.typname FROM pg_catalog.pg_type t \
-         JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
-         WHERE t.typname = 'hstore' AND n.nspname = ANY (current_schemas(false))",
+        "SELECT t.typname, t.oid FROM pg_type t WHERE t.oid = to_regtype('hstore') ORDER BY t.oid",
     );
-    assert!(hstore.error_code.is_none(), "hstore query error: {:?}", hstore.error_msg);
-    assert!(hstore.rows.is_empty(), "expected 0 rows for absent hstore, got {}", hstore.rows.len());
+    assert!(
+        to_regtype_hstore.error_code.is_none(),
+        "to_regtype('hstore') error: {:?}",
+        to_regtype_hstore.error_msg
+    );
+    assert!(
+        to_regtype_hstore.rows.is_empty(),
+        "to_regtype('hstore') must return 0 rows, got {}",
+        to_regtype_hstore.rows.len()
+    );
 
-    // Exact single-row lookup for built-in int8 type
-    let int8_row = pg_simple(
+    let cast_regtype_hstore = pg_simple(
         &mut s,
-        "SELECT t.oid, t.typname FROM pg_catalog.pg_type t \
-         JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
-         WHERE t.typname = 'int8'",
+        "SELECT t.typname, t.oid FROM pg_catalog.pg_type t WHERE t.oid = 'hstore'::regtype ORDER BY t.oid",
     );
-    assert!(int8_row.error_code.is_none(), "int8 query error: {:?}", int8_row.error_msg);
-    assert_eq!(int8_row.rows.len(), 1);
-    assert_eq!(pg_cell_str(&int8_row.rows[0][0]).as_deref(), Some("20"));
+    assert!(cast_regtype_hstore.error_code.is_none(), "cast regtype error: {:?}", cast_regtype_hstore.error_msg);
+    assert!(cast_regtype_hstore.rows.is_empty());
 
-    // Unqualified pg_class OID vs 4-way qualified pg_catalog JOIN OIDs
-    let rel_oid_resp = pg_simple(
+    let to_regtype_int8 = pg_simple(
         &mut s,
-        "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'orders'",
+        "SELECT t.typname, t.oid FROM pg_type t WHERE t.oid = to_regtype('int8') ORDER BY t.oid",
     );
-    assert!(rel_oid_resp.error_code.is_none(), "pg_class oid error: {:?}", rel_oid_resp.error_msg);
-    assert_eq!(rel_oid_resp.rows.len(), 1);
-    let expected_oid = pg_cell_str(&rel_oid_resp.rows[0][0]).expect("non-null pg_class.oid");
-    assert_ne!(expected_oid, "0");
+    assert!(to_regtype_int8.error_code.is_none(), "to_regtype('int8') error: {:?}", to_regtype_int8.error_msg);
+    assert_eq!(to_regtype_int8.rows.len(), 1);
+    assert_eq!(pg_cell_str(&to_regtype_int8.rows[0][0]).as_deref(), Some("int8"));
+    assert_eq!(pg_cell_str(&to_regtype_int8.rows[0][1]).as_deref(), Some("20"));
 
-    let join_resp = pg_simple(
-        &mut s,
-        "SELECT c.oid, c.relname, a.attname, a.atttypid, t.oid AS type_oid, t.typname \
-         FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
-         JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
-         WHERE n.nspname = 'public' AND c.relname = 'orders' AND a.attnum > 0 \
-         ORDER BY a.attnum",
-    );
-    assert!(join_resp.error_code.is_none(), "qualified catalog JOIN error: {:?}", join_resp.error_msg);
-    assert_eq!(join_resp.rows.len(), 3, "expected 3 columns for orders");
-    for row in &join_resp.rows {
-        assert_eq!(pg_cell_str(&row[0]).as_deref(), Some(expected_oid.as_str()), "c.oid must not be NULL");
-        let atttypid = pg_cell_str(&row[3]).expect("non-null a.atttypid");
-        let type_oid = pg_cell_str(&row[4]).expect("non-null t.oid");
-        assert_eq!(atttypid, type_oid, "t.oid must match a.atttypid");
+    // User tables and CTEs with bare `pg_*` names must NEVER be shadowed by virtual catalogs!
+    db.query("CREATE TABLE pg_user (id Int64, uname String) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO pg_user VALUES (1, 'alice')").unwrap();
+    let user_tbl_sql = db.query("SELECT id, uname FROM pg_user").unwrap();
+    assert_eq!(user_tbl_sql.rows, vec![vec![JsonValue::Int(1), JsonValue::String("alice".into())]]);
+    let user_tbl_pg = pg_simple(&mut s, "SELECT id, uname FROM pg_user");
+    assert!(user_tbl_pg.error_code.is_none(), "bare user table pg_user error: {:?}", user_tbl_pg.error_msg);
+    assert_eq!(user_tbl_pg.rows.len(), 1);
+    assert_eq!(pg_cell_str(&user_tbl_pg.rows[0][1]).as_deref(), Some("alice"));
+    let cte_pg = db.query("WITH pg_type AS (SELECT 42 AS custom_col) SELECT custom_col FROM pg_type").unwrap();
+    assert_eq!(cte_pg.rows, vec![vec![JsonValue::Int(42)]]);
+
+    // Qualified catalog JOIN OIDs on both legacy `oid_focus` table and built-in `spans` table
+    db.query("CREATE TABLE oid_focus (id INT PRIMARY KEY, label TEXT)").unwrap();
+    db.query("INSERT INTO oid_focus VALUES (1, 'ok')").unwrap();
+    for (rel_name, expected_cols) in [
+        ("oid_focus", vec![("id", "int8"), ("label", "text")]),
+        ("spans", vec![("trace_id", "text"), ("span_id", "text")]),
+    ] {
+        let rel_oid_resp = pg_simple(
+            &mut s,
+            &format!("SELECT oid FROM pg_catalog.pg_class WHERE relname = '{rel_name}'"),
+        );
+        assert!(rel_oid_resp.error_code.is_none(), "pg_class oid error for {rel_name}: {:?}", rel_oid_resp.error_msg);
+        assert_eq!(rel_oid_resp.rows.len(), 1);
+        let expected_oid = pg_cell_str(&rel_oid_resp.rows[0][0]).expect("non-null pg_class.oid");
+        assert_ne!(expected_oid, "0");
+
+        let join_resp = pg_simple(
+            &mut s,
+            &format!(
+                "SELECT c.oid, n.nspname, c.relname, a.attrelid, a.attname, a.attnum, \
+                        t.oid AS type_oid, t.typname \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
+                 JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
+                 WHERE c.relname = '{rel_name}' AND a.attnum > 0 \
+                 ORDER BY a.attnum"
+            ),
+        );
+        assert!(join_resp.error_code.is_none(), "qualified JOIN error for {rel_name}: {:?}", join_resp.error_msg);
+        assert!(join_resp.rows.len() >= expected_cols.len(), "expected columns for {rel_name}");
+        for row in &join_resp.rows {
+            assert_eq!(pg_cell_str(&row[0]).as_deref(), Some(expected_oid.as_str()), "c.oid must match unqualified oid for {rel_name}");
+            assert_eq!(pg_cell_str(&row[3]).as_deref(), Some(expected_oid.as_str()), "a.attrelid must match oid for {rel_name}");
+            let type_oid = pg_cell_str(&row[6]).expect("non-null t.oid");
+            assert!(!type_oid.is_empty() && type_oid != "0");
+            assert!(pg_cell_str(&row[7]).is_some_and(|tn| !tn.is_empty()), "t.typname must be populated");
+        }
+        for (col_name, exp_typ) in expected_cols {
+            let found = join_resp.rows.iter().find(|r| pg_cell_str(&r[4]).as_deref() == Some(col_name));
+            let row = found.unwrap_or_else(|| panic!("missing column {col_name} in {rel_name} catalog join"));
+            assert_eq!(pg_cell_str(&row[7]).as_deref(), Some(exp_typ), "typname mismatch for {rel_name}.{col_name}");
+        }
     }
 
-    // pgjdbc DatabaseMetaData.getColumns query referencing ad.adsrc + pg_get_expr
-    let pgjdbc_resp = pg_simple(
+    // Exact nested pgjdbc DatabaseMetaData.getColumns query + getTables ::regclass control
+    db.query("CREATE TABLE bi_orders (id Int64, code String, amount Float64, active Bool) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    let pgjdbc_nested = pg_simple(
         &mut s,
-        "SELECT n.nspname, c.relname, a.attname, a.atttypid, a.attnotnull, a.attnum, \
-                t.typname, ad.adsrc, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS ad_expr \
-         FROM pg_catalog.pg_namespace n \
-         JOIN pg_catalog.pg_class c ON (c.relnamespace = n.oid) \
-         JOIN pg_catalog.pg_attribute a ON (a.attrelid = c.oid) \
-         JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) \
-         LEFT JOIN pg_catalog.pg_attrdef ad ON (a.attrelid = ad.adrelid AND a.attnum = ad.adnum) \
-         WHERE n.nspname = 'public' AND c.relname = 'orders' AND a.attnum > 0 AND NOT a.attisdropped \
-         ORDER BY a.attnum",
+        "SELECT * FROM (\
+            SELECT n.nspname, c.relname, a.attname, a.atttypid, \
+                   a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull, \
+                   a.atttypmod, a.attlen, t.typtypmod, \
+                   row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum) AS attnum, \
+                   nullif(a.attidentity, '') AS attidentity, \
+                   nullif(a.attgenerated, '') AS attgenerated, \
+                   pg_catalog.pg_get_expr(def.adbin, def.adrelid) AS adsrc, \
+                   dsc.description, t.typbasetype, t.typtype \
+            FROM pg_catalog.pg_namespace n \
+            JOIN pg_catalog.pg_class c ON (c.relnamespace = n.oid) \
+            JOIN pg_catalog.pg_attribute a ON (a.attrelid = c.oid) \
+            JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) \
+            LEFT JOIN pg_catalog.pg_attrdef def ON (a.attrelid = def.adrelid AND a.attnum = def.adnum) \
+            LEFT JOIN pg_catalog.pg_description dsc ON (c.oid = dsc.objoid AND a.attnum = dsc.objsubid AND dsc.classoid = 'pg_catalog.pg_class'::regclass) \
+            WHERE n.nspname LIKE 'public' AND c.relname LIKE 'bi_orders'\
+         ) c WHERE true AND attname LIKE '%' ORDER BY nspname, c.relname, attnum",
     );
-    assert!(pgjdbc_resp.error_code.is_none(), "pgjdbc getColumns error: {:?}", pgjdbc_resp.error_msg);
-    assert_eq!(pgjdbc_resp.rows.len(), 3);
-    assert_eq!(pg_cell_str(&pgjdbc_resp.rows[0][2]).as_deref(), Some("id"));
-    assert_eq!(pg_cell_str(&pgjdbc_resp.rows[1][2]).as_deref(), Some("amount"));
-    assert_eq!(pg_cell_str(&pgjdbc_resp.rows[2][2]).as_deref(), Some("note"));
+    assert!(
+        pgjdbc_nested.error_code.is_none(),
+        "nested pgjdbc getColumns failed: {:?}",
+        pgjdbc_nested.error_msg
+    );
+    assert!(
+        pgjdbc_nested.cols.iter().any(|(n, _, _)| n.eq_ignore_ascii_case("adsrc")),
+        "pgjdbc getColumns must include adsrc column, got cols: {:?}",
+        pgjdbc_nested.cols
+    );
+    assert_eq!(pgjdbc_nested.rows.len(), 4);
+    let att_idx = pgjdbc_nested
+        .cols
+        .iter()
+        .position(|(n, _, _)| n.eq_ignore_ascii_case("attname"))
+        .unwrap();
+    let attnames: Vec<_> = pgjdbc_nested
+        .rows
+        .iter()
+        .map(|r| pg_cell_str(&r[att_idx]).unwrap())
+        .collect();
+    assert_eq!(attnames, vec!["id", "code", "amount", "active"]);
+
+    // JDBC getTables control with ::regclass cast
+    let pgjdbc_tables = pg_simple(
+        &mut s,
+        "SELECT c.relname, n.nspname, d.description \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_description d ON (c.oid = d.objoid AND d.objsubid = 0 AND d.classoid = 'pg_catalog.pg_class'::regclass) \
+         WHERE n.nspname = 'public' AND c.relname = 'bi_orders'",
+    );
+    assert!(pgjdbc_tables.error_code.is_none(), "pgjdbc getTables error: {:?}", pgjdbc_tables.error_msg);
+    assert_eq!(pgjdbc_tables.rows.len(), 1);
+    assert_eq!(pg_cell_str(&pgjdbc_tables.rows[0][0]).as_deref(), Some("bi_orders"));
 
     drop(srv);
 }
@@ -619,6 +838,16 @@ fn pgwire_datetime64_ns_text_wire_truncates_to_microseconds() {
     }
     // Nanosecond projection remains exact
     assert_eq!(pg_cell_str(&resp.rows[1][2]).as_deref(), Some("123456000"));
+
+    // Integer-stored DateTime64 cells must NOT be misinterpreted as seconds/dates in text mode
+    db.query("INSERT INTO ts_events VALUES (4, -876543211)").unwrap();
+    let int_ts = pg_simple(&mut s, "SELECT ts FROM ts_events WHERE id = 4");
+    assert!(int_ts.error_code.is_none(), "int dt64 query error: {:?}", int_ts.error_msg);
+    assert_eq!(
+        pg_cell_str(&int_ts.rows[0][0]).as_deref(),
+        Some("-876543211"),
+        "integer DateTime64 cell must stay raw integer text in default text mode"
+    );
 
     drop(srv);
 }
@@ -695,6 +924,53 @@ fn pgwire_array_params_quantified_any_and_typed_describe() {
     let lit_cast = pg_simple(&mut s, "SELECT '{1,2}'::int8[]");
     assert!(lit_cast.error_code.is_none(), "literal array cast error: {:?}", lit_cast.error_msg);
     assert_eq!(lit_cast.rows.len(), 1);
+
+    // Execute $1::int4[], $1::text[], and id + $1 (not just Describe!)
+    let exec_int4_arr = pg_exec_one_param(&mut s, "st_cast_arr", 0, Some(b"{10,20}"));
+    assert!(exec_int4_arr.error_code.is_none(), "exec $1::int4[] error: {:?}", exec_int4_arr.error_msg);
+    assert_eq!(pg_cell_str(&exec_int4_arr.rows[0][0]).as_deref(), Some("{10,20}"));
+
+    let exec_text_arr = pg_exec_one_param(&mut s, "st_pgcat_arr", 0, Some(b"{alpha,beta}"));
+    assert!(exec_text_arr.error_code.is_none(), "exec $1::text[] error: {:?}", exec_text_arr.error_msg);
+    assert_eq!(pg_cell_str(&exec_text_arr.rows[0][0]).as_deref(), Some("{\"alpha\",\"beta\"}"));
+
+    let exec_arith = pg_exec_one_param(&mut s, "st_arith", 0, Some(b"10"));
+    assert!(exec_arith.error_code.is_none(), "exec id + $1 error: {:?}", exec_arith.error_msg);
+    let mut plus_vals: Vec<i64> = exec_arith
+        .rows
+        .iter()
+        .map(|r| pg_cell_str(&r[0]).unwrap().parse::<i64>().unwrap())
+        .collect();
+    plus_vals.sort();
+    assert_eq!(plus_vals, vec![11, 12, 13]);
+
+    // Float64 column comparison with arithmetic (`WHERE score > $1 * 2`) preserves float8 OID (701)
+    db.query("CREATE TABLE scores_f (id Int32, score Float64) ENGINE = MergeTree() ORDER BY id").unwrap();
+    db.query("INSERT INTO scores_f VALUES (1, 1.5), (2, 3.5)").unwrap();
+    let (p_flt, _) = pg_describe_stmt(&mut s, "st_flt_mul", "SELECT id FROM scores_f WHERE score > $1 * 2");
+    assert_eq!(p_flt, vec![701], "WHERE score > $1 * 2 must preserve float8 OID 701");
+    let exec_flt = pg_exec_one_param(&mut s, "st_flt_mul", 0, Some(b"1.0"));
+    assert!(exec_flt.error_code.is_none(), "exec float8 mul error: {:?}", exec_flt.error_msg);
+    assert_eq!(exec_flt.rows.len(), 1);
+    assert_eq!(pg_cell_str(&exec_flt.rows[0][0]).as_deref(), Some("2"));
+
+    // ClickHouse aggregate `<op> any(expr)` is NOT hijacked as quantified comparison
+    db.query("CREATE TABLE re_pats_chk (hay String, pat String) ENGINE = MergeTree() ORDER BY hay").unwrap();
+    db.query("INSERT INTO re_pats_chk VALUES ('foo', E'\\\\bfoo')").unwrap();
+    let agg_err = db
+        .query("SELECT any(hay) ~ any(pat) FROM re_pats_chk")
+        .expect_err("ClickHouse any(hay) ~ any(pat) must evaluate as aggregate ~ and fail invalid escape");
+    assert!(
+        agg_err.to_string().contains("unsupported regex escape"),
+        "unexpected aggregate any() error: {agg_err}"
+    );
+
+    // Level-1 replicated apply preserves legacy CAST('{1,2}' AS Array(Int64)) behavior
+    let l1_arr = {
+        let _scope = ApplyLevelScope::enter(1);
+        db.query("SELECT CAST('{1,2}' AS Array(Int64))").unwrap()
+    };
+    assert_eq!(l1_arr.rows[0][0], JsonValue::Array(vec![JsonValue::String("{1,2}".into())]));
 
     drop(srv);
 }
@@ -840,6 +1116,360 @@ fn clickhouse_http_json_each_row_preserves_uint64_max() {
     assert_ne!(bad_s, 200, "out-of-range UInt64 must be rejected");
 
     drop(srv);
+
+    // ClickHouse Native TCP wire-protocol UInt64 max (`18446744073709551615`), i64::MAX, and 0
+    let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
+    let (mut stream, rev) = ch_native_connect(tcp_srv.addr());
+
+    // Insert 3 rows via Native TCP Data block into a fresh UInt64 table
+    db.query("CREATE TABLE u64_native (id UInt64, big UInt64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    ch_native_insert_u64_pairs(
+        &mut stream,
+        rev,
+        "u64_native",
+        &[
+            (1, u64::MAX),
+            (2, i64::MAX as u64),
+            (3, 0),
+        ],
+    );
+    // Read back via SQL AND via ClickHouse Native TCP SELECT
+    let sql_nat = db
+        .query("SELECT id, toString(big) FROM u64_native ORDER BY id")
+        .unwrap();
+    assert_eq!(sql_nat.rows.len(), 3);
+    assert_eq!(sql_nat.rows[0][1].as_str(), Some("18446744073709551615"));
+    assert_eq!(sql_nat.rows[1][1].as_str(), Some("9223372036854775807"));
+    assert_eq!(sql_nat.rows[2][1].as_str(), Some("0"));
+
+    let native_back = ch_native_select_u64_pairs(
+        &mut stream,
+        rev,
+        "SELECT id, big FROM u64_native ORDER BY id",
+    );
+    assert_eq!(
+        native_back,
+        vec![(1, u64::MAX), (2, i64::MAX as u64), (3, 0)]
+    );
+    tcp_srv.stop();
+}
+
+fn ch_native_connect(addr: SocketAddr) -> (TcpStream, u64) {
+    let mut stream = TcpStream::connect(addr).expect("connect ch native");
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut pkt = Vec::new();
+    write_varint(&mut pkt, 0).unwrap();
+    write_ch_string(&mut pkt, "compat-native-test").unwrap();
+    write_varint(&mut pkt, 24).unwrap();
+    write_varint(&mut pkt, 8).unwrap();
+    write_varint(&mut pkt, SERVER_TCP_PROTOCOL_VERSION).unwrap();
+    write_ch_string(&mut pkt, "default").unwrap();
+    write_ch_string(&mut pkt, "default").unwrap();
+    write_ch_string(&mut pkt, "").unwrap();
+    stream.write_all(&pkt).unwrap();
+    stream.flush().unwrap();
+    assert_eq!(read_varint(&mut stream).unwrap(), 0, "expected ServerHello");
+    let _sname = read_ch_string(&mut stream, 4096).unwrap();
+    let _maj = read_varint(&mut stream).unwrap();
+    let _min = read_varint(&mut stream).unwrap();
+    let rev = read_varint(&mut stream).unwrap();
+    if rev >= 54058 {
+        let _ = read_ch_string(&mut stream, 4096).unwrap();
+    }
+    if rev >= 54372 {
+        let _ = read_ch_string(&mut stream, 4096).unwrap();
+    }
+    if rev >= 54401 {
+        let _ = read_varint(&mut stream).unwrap();
+    }
+    if rev >= 54458 {
+        let mut add = Vec::new();
+        write_ch_string(&mut add, "").unwrap();
+        stream.write_all(&add).unwrap();
+        stream.flush().unwrap();
+    }
+    (stream, rev)
+}
+
+fn ch_native_skip_block(stream: &mut TcpStream, rev: u64) {
+    let _tbl = read_ch_string(stream, 4096).unwrap();
+    if rev >= 51903 {
+        loop {
+            let f = read_varint(stream).unwrap();
+            if f == 0 {
+                break;
+            } else if f == 1 {
+                let mut b = [0u8; 1];
+                stream.read_exact(&mut b).unwrap();
+            } else if f == 2 {
+                let mut b = [0u8; 4];
+                stream.read_exact(&mut b).unwrap();
+            }
+        }
+    }
+    let ncols = read_varint(stream).unwrap() as usize;
+    let nrows = read_varint(stream).unwrap() as usize;
+    for _ in 0..ncols {
+        let _cn = read_ch_string(stream, 4096).unwrap();
+        let ty = read_ch_string(stream, 4096).unwrap();
+        if rev >= 54454 {
+            let mut b = [0u8; 1];
+            stream.read_exact(&mut b).unwrap();
+        }
+        if nrows > 0 {
+            if ty == "UInt64" || ty == "Int64" {
+                let mut buf = vec![0u8; nrows * 8];
+                stream.read_exact(&mut buf).unwrap();
+            } else if ty == "DateTime" || ty == "UInt32" || ty == "Int32" {
+                let mut buf = vec![0u8; nrows * 4];
+                stream.read_exact(&mut buf).unwrap();
+            } else if ty.starts_with("Enum8") || ty == "UInt8" || ty == "Int8" {
+                let mut buf = vec![0u8; nrows];
+                stream.read_exact(&mut buf).unwrap();
+            } else if ty == "String" {
+                for _ in 0..nrows {
+                    let _ = read_ch_string(stream, 1024 * 1024).unwrap();
+                }
+            } else {
+                panic!("unexpected column type in skip_block: {ty}");
+            }
+        }
+    }
+}
+
+fn ch_native_insert_u64_pairs(
+    stream: &mut TcpStream,
+    rev: u64,
+    table: &str,
+    rows: &[(u64, u64)],
+) {
+    let mut q = Vec::new();
+    write_varint(&mut q, 1).unwrap(); // Client::Query
+    write_ch_string(&mut q, "q-u64-ins").unwrap();
+    q.push(0); // ClientInfo query_kind = 0
+    write_ch_string(&mut q, "").unwrap(); // settings end
+    if rev >= 54441 {
+        write_ch_string(&mut q, "").unwrap();
+    }
+    write_varint(&mut q, 2).unwrap(); // Complete
+    write_varint(&mut q, 0).unwrap(); // uncompressed
+    write_ch_string(&mut q, &format!("INSERT INTO {table} (id, big) VALUES")).unwrap();
+    if rev >= 54459 {
+        write_ch_string(&mut q, "").unwrap();
+    }
+    // Empty external-tables terminal block
+    write_varint(&mut q, 2).unwrap();
+    write_ch_string(&mut q, "").unwrap();
+    write_varint(&mut q, 0).unwrap();
+    write_varint(&mut q, 0).unwrap();
+    write_varint(&mut q, 0).unwrap();
+    stream.write_all(&q).unwrap();
+    stream.flush().unwrap();
+
+    // Receive sample header block (Server::Data = 1)
+    assert_eq!(read_varint(stream).unwrap(), 1, "expected Server::Data sample block");
+    ch_native_skip_block(stream, rev);
+
+    // Send Data block with (id UInt64, big UInt64) + empty terminal block
+    let mut d = Vec::new();
+    write_varint(&mut d, 2).unwrap();
+    write_ch_string(&mut d, "").unwrap();
+    write_varint(&mut d, 1).unwrap();
+    d.push(0);
+    write_varint(&mut d, 2).unwrap();
+    d.extend_from_slice(&(-1i32).to_le_bytes());
+    write_varint(&mut d, 0).unwrap();
+    write_varint(&mut d, 2).unwrap(); // 2 cols
+    write_varint(&mut d, rows.len() as u64).unwrap();
+    write_ch_string(&mut d, "id").unwrap();
+    write_ch_string(&mut d, "UInt64").unwrap();
+    if rev >= 54454 {
+        d.push(0);
+    }
+    for (id, _) in rows {
+        d.extend_from_slice(&id.to_le_bytes());
+    }
+    write_ch_string(&mut d, "big").unwrap();
+    write_ch_string(&mut d, "UInt64").unwrap();
+    if rev >= 54454 {
+        d.push(0);
+    }
+    for (_, big) in rows {
+        d.extend_from_slice(&big.to_le_bytes());
+    }
+    // Empty terminal block
+    write_varint(&mut d, 2).unwrap();
+    write_ch_string(&mut d, "").unwrap();
+    write_varint(&mut d, 0).unwrap();
+    write_varint(&mut d, 0).unwrap();
+    write_varint(&mut d, 0).unwrap();
+    stream.write_all(&d).unwrap();
+    stream.flush().unwrap();
+
+    loop {
+        let ptype = read_varint(stream).unwrap();
+        match ptype {
+            5 => break, // EndOfStream
+            3 => {
+                // Server::Progress
+                let _ = read_varint(stream).unwrap(); // rows
+                let _ = read_varint(stream).unwrap(); // bytes
+                if rev >= 51554 {
+                    let _ = read_varint(stream).unwrap(); // total_rows
+                }
+                if rev >= 54420 {
+                    let _ = read_varint(stream).unwrap(); // written_rows
+                    let _ = read_varint(stream).unwrap(); // written_bytes
+                }
+                if rev >= 54460 {
+                    let _ = read_varint(stream).unwrap(); // elapsed_ns
+                }
+            }
+            6 => {
+                // Server::ProfileInfo
+                let _ = read_varint(stream).unwrap();
+                let _ = read_varint(stream).unwrap();
+                let _ = read_varint(stream).unwrap();
+                let mut b = [0u8; 1];
+                stream.read_exact(&mut b).unwrap();
+                let _ = read_varint(stream).unwrap();
+                stream.read_exact(&mut b).unwrap();
+            }
+            1 | 7 | 14 => ch_native_skip_block(stream, rev),
+            2 => {
+                let code = {
+                    let mut b = [0u8; 4];
+                    stream.read_exact(&mut b).unwrap();
+                    i32::from_le_bytes(b)
+                };
+                let name = read_ch_string(stream, 4096).unwrap();
+                let msg = read_ch_string(stream, 16384).unwrap();
+                panic!("Native TCP INSERT failed: code={code} {name}: {msg}");
+            }
+            other => panic!("unexpected packet type during INSERT: {other}"),
+        }
+    }
+}
+
+fn ch_native_select_u64_pairs(
+    stream: &mut TcpStream,
+    rev: u64,
+    sql: &str,
+) -> Vec<(u64, u64)> {
+    let mut q = Vec::new();
+    write_varint(&mut q, 1).unwrap();
+    write_ch_string(&mut q, "q-u64-sel").unwrap();
+    q.push(0);
+    write_ch_string(&mut q, "").unwrap();
+    if rev >= 54441 {
+        write_ch_string(&mut q, "").unwrap();
+    }
+    write_varint(&mut q, 2).unwrap();
+    write_varint(&mut q, 0).unwrap();
+    write_ch_string(&mut q, sql).unwrap();
+    if rev >= 54459 {
+        write_ch_string(&mut q, "").unwrap();
+    }
+    write_varint(&mut q, 2).unwrap();
+    write_ch_string(&mut q, "").unwrap();
+    write_varint(&mut q, 0).unwrap();
+    write_varint(&mut q, 0).unwrap();
+    write_varint(&mut q, 0).unwrap();
+    stream.write_all(&q).unwrap();
+    stream.flush().unwrap();
+
+    let mut out = Vec::new();
+    loop {
+        let ptype = read_varint(stream).unwrap();
+        match ptype {
+            5 => break,
+            3 => {
+                let _ = read_varint(stream).unwrap();
+                let _ = read_varint(stream).unwrap();
+                if rev >= 51554 {
+                    let _ = read_varint(stream).unwrap();
+                }
+                if rev >= 54420 {
+                    let _ = read_varint(stream).unwrap();
+                    let _ = read_varint(stream).unwrap();
+                }
+                if rev >= 54460 {
+                    let _ = read_varint(stream).unwrap();
+                }
+            }
+            6 => {
+                let _ = read_varint(stream).unwrap();
+                let _ = read_varint(stream).unwrap();
+                let _ = read_varint(stream).unwrap();
+                let mut b = [0u8; 1];
+                stream.read_exact(&mut b).unwrap();
+                let _ = read_varint(stream).unwrap();
+                stream.read_exact(&mut b).unwrap();
+            }
+            7 | 14 => ch_native_skip_block(stream, rev),
+            1 => {
+                let _tbl = read_ch_string(stream, 4096).unwrap();
+                if rev >= 51903 {
+                    loop {
+                        let f = read_varint(stream).unwrap();
+                        if f == 0 {
+                            break;
+                        } else if f == 1 {
+                            let mut b = [0u8; 1];
+                            stream.read_exact(&mut b).unwrap();
+                        } else if f == 2 {
+                            let mut b = [0u8; 4];
+                            stream.read_exact(&mut b).unwrap();
+                        }
+                    }
+                }
+                let ncols = read_varint(stream).unwrap() as usize;
+                let nrows = read_varint(stream).unwrap() as usize;
+                if ncols == 0 {
+                    continue;
+                }
+                assert_eq!(ncols, 2);
+                let mut col0 = Vec::with_capacity(nrows);
+                let mut col1 = Vec::with_capacity(nrows);
+                for ci in 0..2 {
+                    let _cn = read_ch_string(stream, 4096).unwrap();
+                    let ty = read_ch_string(stream, 4096).unwrap();
+                    assert_eq!(ty, "UInt64", "expected UInt64 native column type");
+                    if rev >= 54454 {
+                        let mut b = [0u8; 1];
+                        stream.read_exact(&mut b).unwrap();
+                    }
+                    for _ in 0..nrows {
+                        let mut b = [0u8; 8];
+                        stream.read_exact(&mut b).unwrap();
+                        let v = u64::from_le_bytes(b);
+                        if ci == 0 {
+                            col0.push(v);
+                        } else {
+                            col1.push(v);
+                        }
+                    }
+                }
+                for (a, b) in col0.into_iter().zip(col1) {
+                    out.push((a, b));
+                }
+            }
+            2 => {
+                let code = {
+                    let mut b = [0u8; 4];
+                    stream.read_exact(&mut b).unwrap();
+                    i32::from_le_bytes(b)
+                };
+                let name = read_ch_string(stream, 4096).unwrap();
+                let msg = read_ch_string(stream, 16384).unwrap();
+                panic!("Native TCP SELECT failed: code={code} {name}: {msg}");
+            }
+            other => panic!("unexpected packet type during SELECT: {other}"),
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -854,65 +1484,186 @@ fn otlp_and_span_uint64_timestamps_reject_above_i64_max_but_preserve_trusted_rep
     let over_i64 = (i64::MAX as u64) + 1; // 9223372036854775808
     let max_i64 = i64::MAX as u64;
 
-    // OTLP JSON > i64::MAX rejected
+    // 1. OTLP/HTTP JSON: start_ns > i64::MAX, end_ns-only > i64::MAX, and event timestamp > i64::MAX rejected
     let bad_otlp_json = format!(
         r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
             "traceId":"{}","spanId":"{}","name":"bad-ts",
-            "startTimeUnixNano":"{over_i64}","endTimeUnixNano":"{over_i64}"
+            "startTimeUnixNano":"{over_i64}","endTimeUnixNano":"9223372036854775931"
         }}]}}]}}]}}"#,
         TraceId::new_random().to_hex(),
         SpanId::new_random().to_hex(),
     );
-    assert!(db.ingest_otlp_json(&bad_otlp_json).is_err(), "OTLP JSON > i64::MAX must fail");
+    let (st_bad_otlp, _) = call_inproc(&db, "POST", "/v1/traces", &bad_otlp_json);
+    assert_eq!(st_bad_otlp, 400, "OTLP/HTTP start > i64::MAX must return 400");
 
-    // OTLP JSON == i64::MAX accepted
+    let bad_otlp_end = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+            "traceId":"{}","spanId":"{}","name":"bad-end-only",
+            "startTimeUnixNano":"{max_i64}","endTimeUnixNano":"{over_i64}"
+        }}]}}]}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    let (st_bad_end, _) = call_inproc(&db, "POST", "/v1/traces", &bad_otlp_end);
+    assert_eq!(st_bad_end, 400, "OTLP/HTTP end-only > i64::MAX must return 400");
+
+    let bad_otlp_ev = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+            "traceId":"{}","spanId":"{}","name":"bad-ev",
+            "startTimeUnixNano":"1700000000000000001","endTimeUnixNano":"1700000000000000002",
+            "events":[{{"name":"ev-overflow","timeUnixNano":"9223372036854776264"}}]
+        }}]}}]}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    let (st_bad_ev, _) = call_inproc(&db, "POST", "/v1/traces", &bad_otlp_ev);
+    assert_eq!(st_bad_ev, 400, "OTLP/HTTP event timestamp > i64::MAX must return 400");
+
+    // 2. OTLP/HTTP JSON == i64::MAX control + event timestamp round-trip via SQL AND REST
+    let ok_tid = TraceId::new_random().to_hex();
+    let ok_sid = SpanId::new_random().to_hex();
     let ok_otlp_json = format!(
         r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
-            "traceId":"{}","spanId":"{}","name":"ok-ts",
-            "startTimeUnixNano":"{max_i64}","endTimeUnixNano":"{max_i64}"
+            "traceId":"{ok_tid}","spanId":"{ok_sid}","name":"ok-ts",
+            "startTimeUnixNano":"1700000000000000001","endTimeUnixNano":"{max_i64}",
+            "events":[{{"name":"ev-ok","timeUnixNano":"{max_i64}"}}]
         }}]}}]}}]}}"#,
-        TraceId::new_random().to_hex(),
-        SpanId::new_random().to_hex(),
     );
-    assert_eq!(db.ingest_otlp_json(&ok_otlp_json).unwrap(), 1);
+    let (st_ok_otlp, body_ok_otlp) = call_inproc(&db, "POST", "/v1/traces", &ok_otlp_json);
+    assert_eq!(st_ok_otlp, 200, "OTLP/HTTP i64::MAX control failed: {body_ok_otlp}");
+    let qr_otlp = db
+        .query(&format!("SELECT start_ns, end_ns, events FROM spans WHERE trace_id = '{ok_tid}'"))
+        .unwrap();
+    assert_eq!(qr_otlp.rows.len(), 1);
+    assert_eq!(qr_otlp.rows[0][0], JsonValue::Int(1_700_000_000_000_000_001));
+    assert_eq!(qr_otlp.rows[0][1], JsonValue::Int(i64::MAX));
+    let (st_rest_read, body_rest_read) = call_inproc(&db, "GET", &format!("/api/v1/traces/{ok_tid}"), "");
+    assert_eq!(st_rest_read, 200, "REST trace readback failed: {body_rest_read}");
+    assert!(body_rest_read.contains("9223372036854775807"), "REST readback missing i64::MAX: {body_rest_read}");
+    assert!(!body_rest_read.contains("-9223372036854775808"), "REST readback wrapped negative: {body_rest_read}");
 
-    // OTLP Protobuf > i64::MAX rejected
-    let mut sp = ProtoWriter::new();
-    sp.write_bytes(1, &TraceId::new_random().0);
-    sp.write_bytes(2, &SpanId::new_random().0);
-    sp.write_string(5, "bad-pb");
-    sp.write_fixed64(7, over_i64);
-    sp.write_fixed64(8, over_i64);
-    let mut scope = ProtoWriter::new();
-    scope.write_message(2, &sp.buf);
-    let mut res = ProtoWriter::new();
-    res.write_message(2, &scope.buf);
-    let mut req = ProtoWriter::new();
-    req.write_message(1, &res.buf);
-    assert!(db.ingest_otlp_protobuf(&req.buf).is_err(), "OTLP protobuf > i64::MAX must fail");
-
-    // REST /api/v1/spans > i64::MAX rejected
-    let rest_body = format!(
-        r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"rest-bad","start_ns":"{over_i64}","end_ns":"{over_i64}"}}]}}"#,
-        TraceId::new_random().to_hex(),
-        SpanId::new_random().to_hex(),
-    );
-    let (rest_status, _) = call_inproc(&db, "POST", "/api/v1/spans", &rest_body);
-    assert_eq!(rest_status, 400, "REST span > i64::MAX must return 400");
-
-    // Internal trusted round-trip preserves legacy spans > i64::MAX
-    let legacy = Span {
-        trace_id: TraceId::new_random(),
-        span_id: SpanId::new_random(),
-        name: "legacy-replicated".into(),
-        start_ns: over_i64,
-        end_ns: over_i64,
-        ..Span::default()
+    // 3. Official OTLP/gRPC TraceService/Export over HTTP/2 rejects > i64::MAX (span + event) and accepts i64::MAX
+    let grpc_srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+    let build_otlp_export = |tid: TraceId, sid: SpanId, name: &str, st: u64, en: u64, ev_ts: Option<u64>| {
+        let mut sp = ProtoWriter::new();
+        sp.write_bytes(1, &tid.0);
+        sp.write_bytes(2, &sid.0);
+        sp.write_string(5, name);
+        sp.write_fixed64(7, st);
+        sp.write_fixed64(8, en);
+        if let Some(et) = ev_ts {
+            let mut ev = ProtoWriter::new();
+            ev.write_fixed64(1, et);
+            ev.write_string(2, "pb-event");
+            sp.write_message(11, &ev.buf);
+        }
+        let mut scope = ProtoWriter::new();
+        scope.write_message(2, &sp.buf);
+        let mut res = ProtoWriter::new();
+        res.write_message(2, &scope.buf);
+        let mut req = ProtoWriter::new();
+        req.write_message(1, &res.buf);
+        req.into_bytes()
     };
-    let encoded = legacy.to_internal_json();
-    let decoded = Span::from_internal_json(&encoded).expect("internal JSON must decode legacy u64 > i64::MAX");
-    assert_eq!(decoded.start_ns, over_i64);
-    assert_eq!(decoded.end_ns, over_i64);
+    let bad_pb = build_otlp_export(TraceId::new_random(), SpanId::new_random(), "bad-pb", over_i64, over_i64 + 123, Some(over_i64 + 456));
+    let (gst_bad, _, _) = grpc_call_h2(
+        &grpc_srv.addr,
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+        &bad_pb,
+        &[],
+    );
+    assert_ne!(gst_bad, 0, "OTLP/gRPC Export > i64::MAX must fail");
+
+    let bad_pb_ev = build_otlp_export(TraceId::new_random(), SpanId::new_random(), "bad-pb-ev", 1_700_000_000_000_000_001, 1_700_000_000_000_000_002, Some(over_i64 + 456));
+    let (gst_bad_ev, _, _) = grpc_call_h2(
+        &grpc_srv.addr,
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+        &bad_pb_ev,
+        &[],
+    );
+    assert_ne!(gst_bad_ev, 0, "OTLP/gRPC Export event > i64::MAX must fail");
+
+    let pb_ok_tid = TraceId::new_random();
+    let ok_pb = build_otlp_export(pb_ok_tid, SpanId::new_random(), "ok-pb", 1_700_000_000_000_000_001, max_i64, Some(max_i64));
+    let (gst_ok, gmsg_ok, _) = grpc_call_h2(
+        &grpc_srv.addr,
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+        &ok_pb,
+        &[],
+    );
+    assert_eq!(gst_ok, 0, "OTLP/gRPC Export i64::MAX control failed: {gmsg_ok}");
+    let qr_pb = db
+        .query(&format!("SELECT start_ns, end_ns FROM spans WHERE trace_id = '{}'", pb_ok_tid.to_hex()))
+        .unwrap();
+    assert_eq!(qr_pb.rows, vec![vec![JsonValue::Int(1_700_000_000_000_000_001), JsonValue::Int(i64::MAX)]]);
+    drop(grpc_srv);
+
+    // 4. REST /api/v1/spans end_ns-only > i64::MAX rejected, i64::MAX control round-trips
+    let rest_bad_end = format!(
+        r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"rest-bad-end","start_ns":{max_i64},"end_ns":"{over_i64}"}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    let (rest_status, _) = call_inproc(&db, "POST", "/api/v1/spans", &rest_bad_end);
+    assert_eq!(rest_status, 400, "REST span end_ns > i64::MAX must return 400");
+
+    let rest_ok_tid = TraceId::new_random().to_hex();
+    let rest_ok_body = format!(
+        r#"{{"spans":[{{"trace_id":"{rest_ok_tid}","span_id":"{}","name":"rest-ok-max","start_ns":{max_i64},"end_ns":{max_i64}}}]}}"#,
+        SpanId::new_random().to_hex(),
+    );
+    let (st_rok, _) = call_inproc(&db, "POST", "/api/v1/spans", &rest_ok_body);
+    assert!(st_rok == 200 || st_rok == 201);
+    let qr_rok = db
+        .query(&format!("SELECT start_ns, end_ns FROM spans WHERE trace_id = '{rest_ok_tid}'"))
+        .unwrap();
+    assert_eq!(qr_rok.rows, vec![vec![JsonValue::Int(i64::MAX), JsonValue::Int(i64::MAX)]]);
+
+    // 5. Level-1 replicated apply parity: negative native start_ns rejected, camelCase OTLP precedence
+    // preserved, and >= 128 KiB parallel JSONEachRow inherits level-1 apply scope.
+    {
+        let _scope = ApplyLevelScope::enter(1);
+        let neg_body = format!(
+            r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"neg","start_ns":-5,"end_ns":10}}]}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        );
+        let (st_neg, _) = call_inproc(&db, "POST", "/api/v1/spans", &neg_body);
+        assert_eq!(st_neg, 400, "level-1 replay must still reject negative native start_ns like dev");
+
+        let camel_tid = TraceId::new_random().to_hex();
+        let camel_null_otlp = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+                "traceId":"{camel_tid}","spanId":"{}","name":"camel-null",
+                "startTimeUnixNano":"100","endTimeUnixNano":null,"end_time_unix_nano":"500"
+            }}]}}]}}]}}"#,
+            SpanId::new_random().to_hex(),
+        );
+        assert_eq!(db.ingest_otlp_json(&camel_null_otlp).unwrap(), 1);
+        let qr_c = db
+            .query(&format!("SELECT start_ns, end_ns FROM spans WHERE trace_id = '{camel_tid}'"))
+            .unwrap();
+        assert_eq!(qr_c.rows[0][1], JsonValue::Int(100), "level-1 OTLP camelCase null must match dev");
+
+        // >= 128 KiB parallel JSONEachRow spans with > i64::MAX must still apply at level 1
+        let pad = "x".repeat(4096);
+        let mut ndjson = String::with_capacity(140 * 1024);
+        for i in 0..36 {
+            ndjson.push_str(&format!(
+                "{{\"trace_id\":\"{:032x}\",\"span_id\":\"{:016x}\",\"name\":\"p{i}\",\"start_ns\":\"{over_i64}\",\"end_ns\":\"{over_i64}\",\"input_text\":\"{pad}\"}}\n",
+                1000 + i,
+                2000 + i
+            ));
+        }
+        assert!(ndjson.len() >= 128 * 1024);
+        let (st_par, body_par) = call_inproc(
+            &db,
+            "POST",
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &ndjson,
+        );
+        assert_eq!(st_par, 200, "level-1 parallel >=128 KiB JSONEachRow must apply: {body_par}");
+    }
 }
 
 // ============================================================================
@@ -926,29 +1677,50 @@ fn datetime64_rejects_post_2262_overflow_at_level2_and_preserves_level1() {
     db.query("CREATE TABLE dt_bounds (id Int64, ts DateTime64(9)) ENGINE = MergeTree() ORDER BY id")
         .unwrap();
 
-    // Valid extremes accepted
+    // Valid extremes accepted; display text and toUnixTimestamp64Nano must agree
     db.query("INSERT INTO dt_bounds VALUES (1, '2262-04-11 23:47:16.854775807'), (2, '1969-12-31 23:59:59.999999999')")
         .unwrap();
-    let qr = db.query("SELECT id, toUnixTimestamp64Nano(ts) FROM dt_bounds ORDER BY id").unwrap();
-    assert_eq!(qr.rows[0][1], JsonValue::Int(i64::MAX));
-    assert_eq!(qr.rows[1][1], JsonValue::Int(-1));
+    let qr = db.query("SELECT id, ts, toUnixTimestamp64Nano(ts) FROM dt_bounds ORDER BY id").unwrap();
+    assert_eq!(qr.rows.len(), 2);
+    assert_eq!(qr.rows[0][1].as_str(), Some("2262-04-11 23:47:16.854775807"));
+    assert_eq!(qr.rows[0][2], JsonValue::Int(i64::MAX));
+    assert_eq!(qr.rows[1][1].as_str(), Some("1969-12-31 23:59:59.999999999"));
+    assert_eq!(qr.rows[1][2], JsonValue::Int(-1));
 
-    // Past-2262 overflow rejected on INSERT and UPDATE at level 2
+    // Past-2262 overflow rejected with a clear range error (no row added) on INSERT and UPDATE
+    let ins_err = db
+        .query("INSERT INTO dt_bounds VALUES (3, '2262-04-11 23:47:16.854775808')")
+        .expect_err("post-2262 DateTime64(9) INSERT must fail at level 2");
     assert!(
-        db.query("INSERT INTO dt_bounds VALUES (3, '2262-04-11 23:47:16.854775808')").is_err(),
-        "post-2262 DateTime64(9) INSERT must fail at level 2"
+        ins_err.to_string().to_ascii_lowercase().contains("range"),
+        "expected range error, got: {ins_err}"
     );
+    assert_eq!(db.query("SELECT count(*) FROM dt_bounds").unwrap().rows[0][0], JsonValue::Int(2));
+    let upd_err = db
+        .query("UPDATE dt_bounds SET ts = '2262-04-11 23:47:16.854775808' WHERE id = 1")
+        .expect_err("post-2262 DateTime64(9) UPDATE must fail at level 2");
+    assert!(upd_err.to_string().to_ascii_lowercase().contains("range"));
+
+    // Malformed TZ suffix containing transient-error keywords must be rejected WITHOUT echoing user input
+    let tz_err = db
+        .query("INSERT INTO dt_bounds VALUES (9, '2263-01-01 00:00:00+00:read-only replica')")
+        .expect_err("malformed TZ offset must fail");
     assert!(
-        db.query("UPDATE dt_bounds SET ts = '2262-04-11 23:47:16.854775808' WHERE id = 1").is_err(),
-        "post-2262 DateTime64(9) UPDATE must fail at level 2"
+        !tz_err.to_string().contains("read-only replica"),
+        "error must never echo raw user input: {tz_err}"
     );
 
-    // Level-1 replicated apply retains legacy behavior for rolling-upgrade parity
+    // Level-1 replicated apply retains legacy behavior (both write and saturating value_to_unix_ns)
     let level1_res = {
         let _scope = ApplyLevelScope::enter(1);
         db.query("INSERT INTO dt_bounds VALUES (4, '2262-04-11 23:47:16.854775808')")
     };
     assert!(level1_res.is_ok(), "level-1 replay must keep legacy parity: {:?}", level1_res.err());
+    let l1_num = {
+        let _scope = ApplyLevelScope::enter(1);
+        db.query("SELECT toUnixTimestamp64Nano('2262-04-11 23:47:16.854775808')").unwrap()
+    };
+    assert_eq!(l1_num.rows[0][0], JsonValue::Int(i64::MAX), "level-1 value_to_unix_ns must saturate like dev");
 }
 
 // ============================================================================
@@ -1004,13 +1776,54 @@ fn arbitrary_trace_and_span_ids_preserved_across_annotations_hybrid_and_vectors(
     assert_eq!(rat, "clean note");
     assert!(!rat.contains("__meta__"));
 
-    // SQL query on annotations returns exact raw IDs
+    // SQL query on annotations returns exact raw IDs, and JOIN spans->annotations matches!
     let sql_ann = db
         .query(&format!("SELECT trace_id, span_id FROM annotations WHERE trace_id = '{raw_trace}'"))
         .unwrap();
     assert_eq!(sql_ann.rows.len(), 1);
     assert_eq!(sql_ann.rows[0][0].as_str(), Some(raw_trace));
     assert_eq!(sql_ann.rows[0][1].as_str(), Some(raw_span_a));
+
+    let sql_join = db
+        .query("SELECT s.trace_id, a.name FROM spans s JOIN annotations a ON s.trace_id = a.trace_id ORDER BY s.span_id")
+        .unwrap();
+    assert!(!sql_join.rows.is_empty(), "JOIN spans to annotations by raw trace_id must return rows");
+    assert_eq!(sql_join.rows[0][0].as_str(), Some(raw_trace));
+    assert_eq!(sql_join.rows[0][1].as_str(), Some("quality"));
+
+    // Legacy annotation stored without raw_trace_id metadata must still be returned by GET ?trace_id=<raw>
+    let legacy_raw_trace = "legacy-run-99-trace";
+    let (legacy_tid, _) = TraceId::parse_lossless(legacy_raw_trace);
+    let legacy_score = EvalScore {
+        score_id: "sc-legacy-no-raw-meta".into(),
+        trace_id: legacy_tid,
+        span_id: None,
+        name: "legacy_label".into(),
+        value_num: Some(1.0),
+        value_cat: Some("good".into()),
+        value_bool: None,
+        source: ScoreSource::Human,
+        evaluator_version: "tester".into(),
+        rationale: "legacy plain rationale".into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 1_700_000_005_000_000_000,
+        version_ns: 1_700_000_005_000_000_000,
+    };
+    db.ingest_scores_as_role(vec![legacy_score], None).unwrap();
+    let (st_leg_get, body_leg_get) = call_inproc(
+        &db,
+        "GET",
+        &format!("/api/v1/annotations?trace_id={legacy_raw_trace}"),
+        "",
+    );
+    assert_eq!(st_leg_get, 200, "legacy annotation GET failed: {body_leg_get}");
+    let leg_arr = json::parse(&body_leg_get).unwrap();
+    assert_eq!(
+        leg_arr.as_array().map(<[_]>::len),
+        Some(1),
+        "legacy annotation without raw metadata must still match GET ?trace_id={legacy_raw_trace}: {body_leg_get}"
+    );
 
     // Hybrid search preserves exact raw trace_id & span_id
     let (st_hyb, body_hyb) = call_inproc(
@@ -1064,6 +1877,42 @@ fn arbitrary_trace_and_span_ids_preserved_across_annotations_hybrid_and_vectors(
     let vhits2 = vs2.get("hits").and_then(|v| v.as_array()).unwrap();
     assert_eq!(vhits2[0].get("trace_id").and_then(|v| v.as_str()), Some(raw_trace));
     assert_eq!(vhits2[0].get("span_id").and_then(|v| v.as_str()), Some(raw_span_a));
+
+    // Multi-round IVF probe test (no spans in DB; tenant-filtered search forces probe expansion
+    // across multiple clusters — first-round hits must STILL retain their exact raw trace/span IDs!)
+    let dir_ivf = TempDir::new("ivf_multi_round_raw_ids");
+    let db_ivf = TrajectDb::open(DbConfig::new(&dir_ivf.0)).unwrap();
+    let mut items = Vec::new();
+    // 1 target item in tenant "t-rare" at [1,0,0,0] + 40 items in tenant "t-other" spread across quadrants
+    items.push(
+        r#"{"trace_id":"rare-raw-trace","span_id":"rare-raw-span","tenant_id":"t-rare","vector":[1.0,0.0,0.0,0.0]}"#
+            .to_string(),
+    );
+    for i in 0..40 {
+        let angle = (i as f32) * 0.15;
+        items.push(format!(
+            r#"{{"trace_id":"other-trace-{i}","span_id":"other-span-{i}","tenant_id":"t-other","vector":[{:.4},{:.4},{:.4},0.1]}}"#,
+            angle.cos(),
+            angle.sin(),
+            ((i % 5) as f32) * 0.2
+        ));
+    }
+    let multi_build = format!(r#"{{"items":[{}],"nlist":8}}"#, items.join(","));
+    let (st_mb, body_mb) = call_inproc(&db_ivf, "POST", "/api/v1/vectors/build", &multi_build);
+    assert_eq!(st_mb, 200, "multi-cluster IVF build failed: {body_mb}");
+    // Request k=3 with tenant_id="t-rare" (only 1 item exists in "t-rare", forcing full probe expansion!)
+    let (st_ms, body_ms) = call_inproc(
+        &db_ivf,
+        "POST",
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":3,"nprobe":1,"tenant_id":"t-rare"}"#,
+    );
+    assert_eq!(st_ms, 200, "multi-round IVF search failed: {body_ms}");
+    let ms = json::parse(&body_ms).unwrap();
+    let mhits = ms.get("hits").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(mhits.len(), 1);
+    assert_eq!(mhits[0].get("trace_id").and_then(|v| v.as_str()), Some("rare-raw-trace"));
+    assert_eq!(mhits[0].get("span_id").and_then(|v| v.as_str()), Some("rare-raw-span"));
 }
 
 // ============================================================================
@@ -1155,5 +2004,396 @@ fn arrow_ipc_and_parquet_export_typed_map_tuple_and_all_null_columns() {
     assert_eq!(hints_a[0].as_deref(), Some("Int64"));
     assert_eq!(hints_b[0].as_deref(), Some("Map(String, Int64)"));
 
+    // Nested DateTime64(3) inside Array, Map, and Tuple must scale integer millisecond ticks with
+    // precision 3 (NOT precision 9 / nanoseconds!)
+    db.query(
+        "CREATE TABLE nested_dt (\
+            id Int64, \
+            arr_ts Array(DateTime64(3)), \
+            map_ts Map(String, DateTime64(3)), \
+            tup_ts Tuple(Int64, DateTime64(3))\
+         ) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO nested_dt VALUES (1, [1700000000123], map('t', 1700000000456), tuple(7, 1700000000789))",
+    )
+    .unwrap();
+    let (st_ndt, _, ndt_ipc) = send_http(
+        &addr,
+        "POST",
+        "/api/v1/arrow/query",
+        br#"{"sql":"SELECT id, arr_ts, map_ts, tup_ts FROM nested_dt"}"#,
+    );
+    assert_eq!(st_ndt, 200, "nested DateTime64 Arrow IPC failed: {}", String::from_utf8_lossy(&ndt_ipc));
+    let ndt_reader = ArrowIpcStreamReader::try_new(Cursor::new(ndt_ipc), None).unwrap();
+    let ndt_batches: Vec<_> = ndt_reader.map(|b| b.unwrap()).collect();
+    assert_eq!(ndt_batches.len(), 1);
+    let list_arr = ndt_batches[0].column(1).as_list::<i32>();
+    let list_ts = list_arr
+        .values()
+        .as_primitive::<arrow_array::types::TimestampMillisecondType>();
+    assert_eq!(list_ts.value(0), 1_700_000_000_123, "Array(DateTime64(3)) tick scaled wrongly");
+    let map_arr = ndt_batches[0].column(2).as_map();
+    let map_ts = map_arr
+        .values()
+        .as_primitive::<arrow_array::types::TimestampMillisecondType>();
+    assert_eq!(map_ts.value(0), 1_700_000_000_456, "Map(String, DateTime64(3)) tick scaled wrongly");
+    let struct_arr = ndt_batches[0].column(3).as_struct();
+    let tup_ts = struct_arr
+        .column(1)
+        .as_primitive::<arrow_array::types::TimestampMillisecondType>();
+    assert_eq!(tup_ts.value(0), 1_700_000_000_789, "Tuple(Int64, DateTime64(3)) tick scaled wrongly");
+
+    // Arrow Flight SQL (gRPC): typed Map/Tuple/all-NULL + duplicate column labels + partition snapshot contract
+    let grpc_srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+    let run_flight_query = |sql: &str, extra_hdrs: &[(&str, &str)]| {
+        let mut qmsg = ProtoWriter::new();
+        qmsg.write_string(1, sql);
+        let any = pb_any_msg(FLIGHT_SQL_CMD_STATEMENT_QUERY, &qmsg.into_bytes());
+        let desc = pb_descriptor_cmd_msg(&any);
+        let (st_fi, msg_fi, msgs_fi) = grpc_call_h2(
+            &grpc_srv.addr,
+            "/arrow.flight.protocol.FlightService/GetFlightInfo",
+            &desc,
+            extra_hdrs,
+        );
+        assert_eq!(st_fi, 0, "Flight GetFlightInfo failed for `{sql}`: {msg_fi}");
+        let tickets = decode_flight_info_tickets(&msgs_fi[0]);
+        assert!(!tickets.is_empty());
+        let mut tk = ProtoWriter::new();
+        tk.write_bytes(1, &tickets[0]);
+        let (st_dg, msg_dg, msgs_dg) = grpc_call_h2(
+            &grpc_srv.addr,
+            "/arrow.flight.protocol.FlightService/DoGet",
+            &tk.into_bytes(),
+            &[],
+        );
+        (st_dg, msg_dg, msgs_dg, tickets)
+    };
+
+    // Flight SQL Map/Tuple/all-NULL typed schema
+    let (st_f1, msg_f1, msgs_f1, _) = run_flight_query(
+        "SELECT id, tags, pair, opt_num, opt_ts, opt_map FROM typed_export",
+        &[],
+    );
+    assert_eq!(st_f1, 0, "Flight SQL typed_export DoGet failed: {msg_f1}");
+    let (fschema, fbatches) = decode_flight_stream(&msgs_f1);
+    assert!(matches!(fschema.field(1).data_type(), DataType::Map(_, _)));
+    assert!(matches!(fschema.field(2).data_type(), DataType::Struct(_)));
+    assert_eq!(fschema.field(3).data_type(), &DataType::Int64);
+    assert!(matches!(fschema.field(4).data_type(), DataType::Timestamp(TimeUnit::Millisecond, _)));
+    assert!(matches!(fschema.field(5).data_type(), DataType::Map(_, _)));
+    assert_eq!(fbatches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+
+    // Flight SQL duplicate column labels (`SELECT a.id, b.id ...`) remain accepted like v1.12.0
+    let (st_dup, msg_dup, msgs_dup, _) = run_flight_query(
+        "SELECT a.id, b.id FROM typed_export a JOIN typed_export b ON a.id = b.id",
+        &[],
+    );
+    assert_eq!(st_dup, 0, "Flight SQL duplicate column labels must succeed: {msg_dup}");
+    let (dup_schema, dup_batches) = decode_flight_stream(&msgs_dup);
+    assert_eq!(dup_schema.fields().len(), 2);
+    assert_eq!(dup_batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+
+    // Flight SQL unpartitioned & x-trajectdb-partitions: 1 live re-execution vs x-trajectdb-partitions: 2 snapshot ABORTED
+    db.query("CREATE TABLE fl_snap (id Int64) ENGINE = MergeTree() ORDER BY id").unwrap();
+    db.query("INSERT INTO fl_snap VALUES (1)").unwrap();
+    let plan_flight = |hdrs: &[(&str, &str)]| {
+        let mut qmsg = ProtoWriter::new();
+        qmsg.write_string(1, "SELECT count(*) AS n FROM fl_snap");
+        let any = pb_any_msg(FLIGHT_SQL_CMD_STATEMENT_QUERY, &qmsg.into_bytes());
+        let desc = pb_descriptor_cmd_msg(&any);
+        let (st_fi, msg_fi, msgs_fi) = grpc_call_h2(
+            &grpc_srv.addr,
+            "/arrow.flight.protocol.FlightService/GetFlightInfo",
+            &desc,
+            hdrs,
+        );
+        assert_eq!(st_fi, 0, "plan_flight failed: {msg_fi}");
+        decode_flight_info_tickets(&msgs_fi[0])
+    };
+    let unpart_tickets = plan_flight(&[]);
+    let p1_tickets = plan_flight(&[(FLIGHT_HEADER_PARTITIONS, "1")]);
+    let p2_tickets = plan_flight(&[(FLIGHT_HEADER_PARTITIONS, "2")]);
+    assert_eq!(p2_tickets.len(), 2);
+    // Mutate table between GetFlightInfo and DoGet
+    db.query("INSERT INTO fl_snap VALUES (2)").unwrap();
+
+    // Unpartitioned and header=1 re-run live and return count=2 (v1.12.0 compat)
+    for tk_bytes in [&unpart_tickets[0], &p1_tickets[0]] {
+        let mut tk = ProtoWriter::new();
+        tk.write_bytes(1, tk_bytes);
+        let (st_dg, msg_dg, msgs_dg) = grpc_call_h2(
+            &grpc_srv.addr,
+            "/arrow.flight.protocol.FlightService/DoGet",
+            &tk.into_bytes(),
+            &[],
+        );
+        assert_eq!(st_dg, 0, "unpartitioned/header=1 DoGet must re-run live: {msg_dg}");
+        let (_, bs) = decode_flight_stream(&msgs_dg);
+        let cnt = bs[0].column(0).as_primitive::<arrow_array::types::Int64Type>().value(0);
+        assert_eq!(cnt, 2, "live DoGet must observe post-write row count 2");
+    }
+    // Partitioned (N=2) is snapshot-bound and fails with ABORTED (10) after mutation
+    let mut tk2 = ProtoWriter::new();
+    tk2.write_bytes(1, &p2_tickets[0]);
+    let (st_p2, _, _) = grpc_call_h2(
+        &grpc_srv.addr,
+        "/arrow.flight.protocol.FlightService/DoGet",
+        &tk2.into_bytes(),
+        &[],
+    );
+    assert_eq!(st_p2, 10, "partitioned N=2 DoGet after write must return ABORTED (10)");
+
+    drop(grpc_srv);
     drop(srv);
+}
+
+// ============================================================================
+// Minimal HTTP/2 + gRPC helpers for OTLP/gRPC & Flight SQL tests
+// ============================================================================
+
+const H2_PREF: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+fn write_h2(s: &mut TcpStream, ftype: u8, flags: u8, sid: u32, payload: &[u8]) {
+    let len = payload.len();
+    let hdr = [
+        ((len >> 16) & 0xff) as u8,
+        ((len >> 8) & 0xff) as u8,
+        (len & 0xff) as u8,
+        ftype,
+        flags,
+        ((sid >> 24) & 0x7f) as u8,
+        ((sid >> 16) & 0xff) as u8,
+        ((sid >> 8) & 0xff) as u8,
+        (sid & 0xff) as u8,
+    ];
+    s.write_all(&hdr).unwrap();
+    if !payload.is_empty() {
+        s.write_all(payload).unwrap();
+    }
+}
+
+fn read_h2(s: &mut TcpStream) -> Option<(u8, u8, u32, Vec<u8>)> {
+    let mut hdr = [0u8; 9];
+    s.read_exact(&mut hdr).ok()?;
+    let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        s.read_exact(&mut body).ok()?;
+    }
+    let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+    Some((hdr[3], hdr[4], sid, body))
+}
+
+fn hpack_int(out: &mut Vec<u8>, bits: u8, mask: u8, mut v: usize) {
+    let maxp = (1usize << bits) - 1;
+    if v < maxp {
+        out.push(mask | (v as u8));
+    } else {
+        out.push(mask | (maxp as u8));
+        v -= maxp;
+        while v >= 128 {
+            out.push(((v & 0x7f) as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+}
+
+fn hpack_lit(out: &mut Vec<u8>, k: &str, v: &str) {
+    out.push(0x00);
+    hpack_int(out, 7, 0x00, k.len());
+    out.extend_from_slice(k.as_bytes());
+    hpack_int(out, 7, 0x00, v.len());
+    out.extend_from_slice(v.as_bytes());
+}
+
+fn hpack_dec_int(d: &[u8], pos: &mut usize, bits: u8) -> Option<usize> {
+    let mask = ((1u16 << bits) - 1) as u8;
+    let mut v = (d.get(*pos)? & mask) as usize;
+    *pos += 1;
+    if v < mask as usize {
+        return Some(v);
+    }
+    let mut shift = 0u32;
+    loop {
+        let b = *d.get(*pos)?;
+        *pos += 1;
+        v += ((b & 0x7f) as usize) << shift;
+        if (b & 0x80) == 0 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+}
+
+fn hpack_dec_str(d: &[u8], pos: &mut usize) -> Option<String> {
+    let len = hpack_dec_int(d, pos, 7)?;
+    let s = String::from_utf8(d.get(*pos..*pos + len)?.to_vec()).ok()?;
+    *pos += len;
+    Some(s)
+}
+
+fn decode_h2_hdrs(d: &[u8], out: &mut HashMap<String, String>) {
+    let mut pos = 0usize;
+    while pos < d.len() {
+        let b = d[pos];
+        if (b & 0x80) != 0 {
+            let _ = hpack_dec_int(d, &mut pos, 7);
+        } else if (b & 0x40) != 0 {
+            let idx = hpack_dec_int(d, &mut pos, 6).unwrap_or(0);
+            let k = if idx == 0 { hpack_dec_str(d, &mut pos).unwrap_or_default() } else { String::new() };
+            let v = hpack_dec_str(d, &mut pos).unwrap_or_default();
+            if !k.is_empty() {
+                out.insert(k.to_ascii_lowercase(), v);
+            }
+        } else if (b & 0x20) != 0 {
+            let _ = hpack_dec_int(d, &mut pos, 5);
+        } else {
+            let idx = hpack_dec_int(d, &mut pos, 4).unwrap_or(0);
+            let k = if idx == 0 { hpack_dec_str(d, &mut pos).unwrap_or_default() } else { String::new() };
+            let v = hpack_dec_str(d, &mut pos).unwrap_or_default();
+            if !k.is_empty() {
+                out.insert(k.to_ascii_lowercase(), v);
+            }
+        }
+    }
+}
+
+fn grpc_call_h2(
+    addr: &str,
+    path: &str,
+    proto: &[u8],
+    extra_hdrs: &[(&str, &str)],
+) -> (u32, String, Vec<Vec<u8>>) {
+    let mut s = TcpStream::connect(addr).expect("connect grpc");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(H2_PREF).unwrap();
+    write_h2(&mut s, 0x4, 0, 0, &[]);
+    let mut hdrs = Vec::new();
+    hpack_lit(&mut hdrs, ":method", "POST");
+    hpack_lit(&mut hdrs, ":scheme", "http");
+    hpack_lit(&mut hdrs, ":path", path);
+    hpack_lit(&mut hdrs, "content-type", "application/grpc");
+    for (k, v) in extra_hdrs {
+        hpack_lit(&mut hdrs, k, v);
+    }
+    write_h2(&mut s, 0x1, 0x4, 1, &hdrs);
+    let mut packed = Vec::with_capacity(5 + proto.len());
+    packed.push(0);
+    packed.extend_from_slice(&(proto.len() as u32).to_be_bytes());
+    packed.extend_from_slice(proto);
+    write_h2(&mut s, 0x0, 0x1, 1, &packed);
+    s.flush().unwrap();
+
+    let mut rh = HashMap::new();
+    let mut rdata = Vec::new();
+    while let Some((ft, fl, sid, body)) = read_h2(&mut s) {
+        if ft == 0x4 && (fl & 0x1) == 0 {
+            write_h2(&mut s, 0x4, 0x1, 0, &[]);
+            let _ = s.flush();
+        } else if sid == 1 && ft == 0x1 {
+            decode_h2_hdrs(&body, &mut rh);
+            if (fl & 0x1) != 0 {
+                break;
+            }
+        } else if sid == 1 && ft == 0x0 {
+            rdata.extend_from_slice(&body);
+            if (fl & 0x1) != 0 {
+                break;
+            }
+        }
+    }
+    let st = rh.get("grpc-status").and_then(|v| v.parse().ok()).unwrap_or(99);
+    let msg = rh.get("grpc-message").cloned().unwrap_or_default();
+    let mut msgs = Vec::new();
+    let mut pos = 0usize;
+    while pos + 5 <= rdata.len() {
+        let mlen = u32::from_be_bytes(rdata[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        if pos + 5 + mlen > rdata.len() {
+            break;
+        }
+        msgs.push(rdata[pos + 5..pos + 5 + mlen].to_vec());
+        pos += 5 + mlen;
+    }
+    (st, msg, msgs)
+}
+
+fn pb_any_msg(type_url: &str, value: &[u8]) -> Vec<u8> {
+    let mut pw = ProtoWriter::new();
+    pw.write_string(1, type_url);
+    if !value.is_empty() {
+        pw.write_bytes(2, value);
+    }
+    pw.into_bytes()
+}
+
+fn pb_descriptor_cmd_msg(cmd: &[u8]) -> Vec<u8> {
+    let mut pw = ProtoWriter::new();
+    pw.write_varint(1, 2);
+    pw.write_bytes(2, cmd);
+    pw.into_bytes()
+}
+
+fn decode_flight_info_tickets(info_msg: &[u8]) -> Vec<Vec<u8>> {
+    let mut r = ProtoReader::new(info_msg);
+    let mut tickets = Vec::new();
+    while let Some((f, w)) = r.read_tag().unwrap() {
+        if f == 3 && w == WireType::LengthDelimited {
+            let ep = r.read_bytes().unwrap();
+            let mut er = ProtoReader::new(ep);
+            while let Some((ef, ew)) = er.read_tag().unwrap() {
+                if ef == 1 && ew == WireType::LengthDelimited {
+                    let tb = er.read_bytes().unwrap();
+                    let mut tr = ProtoReader::new(tb);
+                    while let Some((tf, tw)) = tr.read_tag().unwrap() {
+                        if tf == 1 && tw == WireType::LengthDelimited {
+                            tickets.push(tr.read_bytes().unwrap().to_vec());
+                        } else {
+                            tr.skip(tw).unwrap();
+                        }
+                    }
+                } else {
+                    er.skip(ew).unwrap();
+                }
+            }
+        } else {
+            r.skip(w).unwrap();
+        }
+    }
+    tickets
+}
+
+fn decode_flight_stream(flight_msgs: &[Vec<u8>]) -> (SchemaRef, Vec<RecordBatch>) {
+    let opts = IpcWriteOptions::default();
+    let mut ipc = Vec::new();
+    for msg in flight_msgs {
+        let mut r = ProtoReader::new(msg);
+        let mut data_header = Vec::new();
+        let mut data_body = Vec::new();
+        while let Some((f, w)) = r.read_tag().unwrap() {
+            match (f, w) {
+                (2, WireType::LengthDelimited) => data_header = r.read_bytes().unwrap().to_vec(),
+                (1000, WireType::LengthDelimited) => data_body = r.read_bytes().unwrap().to_vec(),
+                _ => r.skip(w).unwrap(),
+            }
+        }
+        write_message(
+            &mut ipc,
+            EncodedData {
+                ipc_message: data_header,
+                arrow_data: data_body,
+            },
+            &opts,
+        )
+        .unwrap();
+    }
+    ipc.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+    let reader = ArrowIpcStreamReader::try_new(Cursor::new(ipc), None).unwrap();
+    let schema = reader.schema();
+    let batches = reader.map(|b| b.unwrap()).collect();
+    (schema, batches)
 }

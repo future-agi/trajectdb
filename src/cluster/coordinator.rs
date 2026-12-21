@@ -39,7 +39,8 @@ use crate::cluster::shuffle::{
     RelationStats, ShuffleExchange, ShuffleJoinKind, DEFAULT_BROADCAST_THRESHOLD_BYTES,
 };
 use crate::codec::arrow_parquet::{
-    stream_arrow_ipc_chunks, stream_merged_arrow_ipc, stream_zstd_parquet_chunks,
+    stream_arrow_ipc_chunks_with_types, stream_merged_arrow_ipc,
+    stream_zstd_parquet_chunks_with_types,
 };
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::aead::KeyRing;
@@ -16034,8 +16035,11 @@ fn scatter_gather_flight_query(
             Ok(m) => m,
             Err((code, msg)) => return HttpResponse::error_json(code, &msg),
         };
+        let type_hints =
+            resolve_coordinator_arrow_type_hints(state, &merged.columns, &sql_text, fwd_hdrs);
         let rows_pos = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
-        return match stream_arrow_ipc_chunks(merged.columns, rows_pos, 4096) {
+        return match stream_arrow_ipc_chunks_with_types(merged.columns, type_hints, rows_pos, 4096)
+        {
             Ok(stream) => {
                 HttpResponse::chunked(200, "application/vnd.apache.arrow.stream", stream)
             }
@@ -16197,11 +16201,31 @@ fn scatter_gather_parquet_export(
         Ok(m) => m,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
+    let type_hints =
+        resolve_coordinator_arrow_type_hints(state, &merged.columns, &sql_text, fwd_hdrs);
     let rows_pos = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
-    match stream_zstd_parquet_chunks(merged.columns, rows_pos) {
+    match stream_zstd_parquet_chunks_with_types(merged.columns, type_hints, rows_pos) {
         Ok(stream) => HttpResponse::chunked(200, "application/vnd.apache.parquet", stream),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
+}
+
+fn resolve_coordinator_arrow_type_hints(
+    state: &CoordinatorState,
+    columns: &[String],
+    sql_text: &str,
+    fwd_hdrs: &[(String, String)],
+) -> Vec<Option<String>> {
+    let (table_hint, _) =
+        crate::query::executor::extract_sql_column_type_hints_pub(Some(sql_text));
+    let schema_cols = table_hint
+        .as_deref()
+        .and_then(|tbl| describe_custom_table_schema(state, tbl, fwd_hdrs));
+    crate::query::executor::declared_arrow_type_hints_for_columns(
+        columns,
+        Some(sql_text),
+        table_hint.as_deref().zip(schema_cols.as_deref()),
+    )
 }
 
 fn is_cdc_delete_tombstone(row: &JsonValue) -> bool {

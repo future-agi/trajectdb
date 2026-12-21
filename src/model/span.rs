@@ -601,10 +601,24 @@ impl SpanEvent {
     }
 
     pub fn from_json(v: &JsonValue) -> Option<Self> {
-        Self::from_json_checked(v, false).ok().flatten()
+        let name = v.get("name").and_then(|x| x.as_str())?.to_string();
+        let timestamp_ns = v.get("timestamp_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+        let attributes = v
+            .get("attributes")
+            .and_then(|x| x.as_object())
+            .cloned()
+            .unwrap_or_default();
+        Some(Self {
+            name,
+            timestamp_ns,
+            attributes,
+        })
     }
 
     pub(crate) fn from_json_checked(v: &JsonValue, enforce_i64_max: bool) -> Result<Option<Self>> {
+        if !enforce_i64_max {
+            return Ok(Self::from_json(v));
+        }
         let Some(name) = v.get("name").and_then(|x| x.as_str()).map(str::to_string) else {
             return Ok(None);
         };
@@ -615,21 +629,13 @@ impl SpanEvent {
             if matches!(raw, JsonValue::Null) {
                 continue;
             }
-            if enforce_i64_max {
-                let ts = parse_raw_ns_or_timestamp_bounded(raw, true).ok_or_else(|| {
-                    DbError::InvalidArgument(format!(
-                        "invalid event {field}: expected timestamp in signed 64-bit nanosecond range (0..=i64::MAX)"
-                    ))
-                })?;
-                if !chosen {
-                    timestamp_ns = ts;
-                    chosen = true;
-                }
-            } else if !chosen {
-                timestamp_ns = match raw {
-                    JsonValue::Int(i) if *i < 0 => *i as u64,
-                    other => other.as_u64().unwrap_or(0),
-                };
+            let ts = parse_raw_ns_or_timestamp_bounded(raw, true).ok_or_else(|| {
+                DbError::InvalidArgument(format!(
+                    "invalid event {field}: expected timestamp in signed 64-bit nanosecond range (0..=i64::MAX)"
+                ))
+            })?;
+            if !chosen {
+                timestamp_ns = ts;
                 chosen = true;
             }
         }
@@ -2265,7 +2271,6 @@ pub fn parse_timestamp_str_to_ns(raw: &str) -> Option<u64> {
 fn parse_raw_ns_or_timestamp_bounded(val: &JsonValue, enforce_i64_max: bool) -> Option<u64> {
     let parsed = match val {
         JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
-        JsonValue::Int(i) if !enforce_i64_max => Some(*i as u64),
         JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => {
             if enforce_i64_max && *f >= 9223372036854775808.0 {
                 return None;

@@ -110,6 +110,7 @@ fn parse_query_inner(
         pos: 0,
         depth: 0,
         expr_nodes: 0,
+        in_where_or_on: false,
     };
     let stmt = p.parse_statement()?;
     if matches!(p.peek(), Token::Semicolon) {
@@ -350,9 +351,17 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     expr_nodes: usize,
+    in_where_or_on: bool,
 }
 
 impl Parser<'_> {
+    fn parse_expr_in_where_or_on(&mut self) -> Result<Expr> {
+        let prev = self.in_where_or_on;
+        self.in_where_or_on = true;
+        let res = self.parse_expr();
+        self.in_where_or_on = prev;
+        res
+    }
     fn bump_expr_node(&mut self) -> Result<()> {
         self.expr_nodes += 1;
         if self.expr_nodes > MAX_EXPR_NODES {
@@ -1112,7 +1121,7 @@ impl Parser<'_> {
                 }
             }
             let where_clause = if self.eat_kw("WHERE") {
-                Some(self.parse_expr()?)
+                Some(self.parse_expr_in_where_or_on()?)
             } else {
                 None
             };
@@ -1762,7 +1771,7 @@ impl Parser<'_> {
             if self.eat_kw("FROM") {
                 let (database, table) = self.parse_db_and_table_ident()?;
                 let where_clause = if self.eat_kw("WHERE") {
-                    Some(self.parse_expr()?)
+                    Some(self.parse_expr_in_where_or_on()?)
                 } else {
                     None
                 };
@@ -3113,7 +3122,7 @@ impl Parser<'_> {
                 jfinal = true;
             }
             let (on, using_cols) = if self.eat_kw("ON") {
-                (Some(self.parse_expr()?), Vec::new())
+                (Some(self.parse_expr_in_where_or_on()?), Vec::new())
             } else if self.eat_kw("USING") {
                 if !matches!(self.advance(), Token::LParen) {
                     return Err(DbError::QueryParse(
@@ -3188,7 +3197,7 @@ impl Parser<'_> {
         };
 
         let raw_where = if self.eat_kw("WHERE") {
-            Some(self.parse_expr()?)
+            Some(self.parse_expr_in_where_or_on()?)
         } else {
             None
         };
@@ -4283,7 +4292,11 @@ impl Parser<'_> {
         const MAX_TYPE_DEPTH: usize = 32;
         let mut out = self.expect_str_or_ident()?;
         // Support schema-qualified PostgreSQL type names such as `pg_catalog.int4` or `pg_catalog.regclass`.
-        if out.eq_ignore_ascii_case("pg_catalog") && matches!(self.peek(), Token::Dot) {
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_PG_ARRAY_CAST_AND_QUANTIFIED,
+        ) && out.eq_ignore_ascii_case("pg_catalog")
+            && matches!(self.peek(), Token::Dot)
+        {
             self.advance();
             out = self.expect_str_or_ident()?;
         }
@@ -6277,44 +6290,6 @@ impl Parser<'_> {
                 return Ok((TableRef::MaterializedView(raw_info.clone()), Some(raw_info)));
             }
         }
-        if !name.contains('.') {
-            let low_bare = name.to_ascii_lowercase();
-            if matches!(
-                low_bare.as_str(),
-                "pg_class"
-                    | "pg_namespace"
-                    | "pg_attribute"
-                    | "pg_type"
-                    | "pg_attrdef"
-                    | "pg_description"
-                    | "pg_index"
-                    | "pg_constraint"
-                    | "pg_enum"
-                    | "pg_range"
-                    | "pg_inherits"
-                    | "pg_am"
-                    | "pg_tablespace"
-                    | "pg_roles"
-                    | "pg_authid"
-                    | "pg_user"
-                    | "pg_database"
-                    | "pg_settings"
-                    | "pg_tables"
-                    | "pg_views"
-                    | "pg_matviews"
-                    | "pg_proc"
-                    | "pg_trigger"
-                    | "pg_depend"
-                    | "pg_shdepend"
-                    | "pg_rewrite"
-                    | "pg_collation"
-                    | "pg_extension"
-                    | "pg_sequence"
-            ) {
-                let raw_pg = format!("pg_catalog.{low_bare}");
-                return Ok((TableRef::MaterializedView(raw_pg.clone()), Some(raw_pg)));
-            }
-        }
         let bare_name = name
             .rsplit_once('.')
             .map(|(_, tbl)| tbl.to_string())
@@ -6875,15 +6850,23 @@ impl Parser<'_> {
     }
 
     fn try_parse_quantified_rhs(&mut self, left: Expr, op_tag: &str) -> Result<Option<Expr>> {
-        let fn_name = if (self.peek_kw("ANY") || self.peek_kw("SOME"))
-            && matches!(self.peek_at(1), Token::LParen)
+        if crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_PG_ARRAY_CAST_AND_QUANTIFIED,
+        ) {
+            return Ok(None);
+        }
+        let (fn_name, is_any_kw) = if self.peek_kw("ANY") && matches!(self.peek_at(1), Token::LParen)
         {
-            "__QUANTIFIED_ANY__"
+            ("__QUANTIFIED_ANY__", true)
+        } else if self.peek_kw("SOME") && matches!(self.peek_at(1), Token::LParen) {
+            ("__QUANTIFIED_ANY__", false)
         } else if self.peek_kw("ALL") && matches!(self.peek_at(1), Token::LParen) {
-            "__QUANTIFIED_ALL__"
+            ("__QUANTIFIED_ALL__", false)
         } else {
             return Ok(None);
         };
+        let saved_pos = self.pos;
+        let saved_nodes = self.expr_nodes;
         self.advance(); // ANY / SOME / ALL
         self.advance(); // '('
         let right = self.parse_expr()?;
@@ -6891,6 +6874,35 @@ impl Parser<'_> {
             return Err(DbError::QueryParse(
                 "expected ')' closing ANY/SOME/ALL comparison".into(),
             ));
+        }
+        // Disambiguate ClickHouse's `any(expr)` aggregate (e.g. `SELECT any(hay) ~ any(pat) FROM t`)
+        // from PostgreSQL's quantified array comparison (`col = ANY($1)` / `ANY(ARRAY[...])`):
+        // outside `WHERE`/`ON`, `ANY(expr)` is parsed as quantified only when `expr` is an array,
+        // cast, subquery, parameter, or array-returning function (never a bare scalar column).
+        if is_any_kw && !self.in_where_or_on {
+            let is_pg_quantified_operand = match &right {
+                Expr::ScalarSubquery(_) | Expr::Cast { .. } => true,
+                Expr::Column(c) => {
+                    c.starts_with('$') || c.starts_with("__tdb_pg_param_")
+                }
+                Expr::Function { name, .. } => matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "ARRAY"
+                        | "ARRAY_AGG"
+                        | "GROUPARRAY"
+                        | "CURRENT_SCHEMAS"
+                        | "STRING_TO_ARRAY"
+                        | "SPLITBYCHAR"
+                        | "SPLITBYSTRING"
+                        | "TOKENS"
+                ),
+                _ => false,
+            };
+            if !is_pg_quantified_operand {
+                self.pos = saved_pos;
+                self.expr_nodes = saved_nodes;
+                return Ok(None);
+            }
         }
         Ok(Some(Expr::Function {
             name: fn_name.into(),
@@ -8707,6 +8719,7 @@ pub(crate) fn parse_table_ref_str(raw: &str) -> Result<(TableRef, Option<String>
         pos: 0,
         depth: 0,
         expr_nodes: 0,
+        in_where_or_on: false,
     };
     let res = p.parse_table_ref_with_raw()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8733,6 +8746,7 @@ pub(crate) fn parse_expr_str(raw: &str) -> Result<Expr> {
         pos: 0,
         depth: 0,
         expr_nodes: 0,
+        in_where_or_on: false,
     };
     let expr = p.parse_expr()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8759,6 +8773,7 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
         pos: 0,
         depth: 0,
         expr_nodes: 0,
+        in_where_or_on: false,
     };
     let item = p.parse_single_order_by_item()?;
     if !matches!(p.peek(), Token::Eof) {

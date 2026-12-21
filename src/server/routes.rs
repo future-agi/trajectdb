@@ -9905,6 +9905,8 @@ fn handle_clickhouse_http(
                                 let next_ref = &next_idx;
                                 let failed_ref = &failed;
                                 let parse_ref = &parse_one;
+                                let worker_apply_ctx =
+                                    crate::cluster::apply_level::capture_worker_apply_context();
                                 std::thread::scope(|scope| {
                                     let mut handles = Vec::with_capacity(workers);
                                     for _ in 0..workers {
@@ -9913,30 +9915,35 @@ fn handle_clickhouse_http(
                                                 Vec<(usize, Span)>,
                                                 (u16, i32, String),
                                             > {
-                                                let mut local = Vec::new();
-                                                while !failed_ref
-                                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                                {
-                                                    let idx = next_ref.fetch_add(
-                                                        1,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                    if idx >= lines_ref.len() {
-                                                        break;
-                                                    }
-                                                    let (lineno, l) = lines_ref[idx];
-                                                    match parse_ref(lineno, l) {
-                                                        Ok(sp) => local.push((idx, sp)),
-                                                        Err(e) => {
-                                                            failed_ref.store(
-                                                                true,
+                                                crate::cluster::apply_level::with_worker_apply_context(
+                                                    worker_apply_ctx,
+                                                    || {
+                                                        let mut local = Vec::new();
+                                                        while !failed_ref
+                                                            .load(std::sync::atomic::Ordering::Relaxed)
+                                                        {
+                                                            let idx = next_ref.fetch_add(
+                                                                1,
                                                                 std::sync::atomic::Ordering::Relaxed,
                                                             );
-                                                            return Err(e);
+                                                            if idx >= lines_ref.len() {
+                                                                break;
+                                                            }
+                                                            let (lineno, l) = lines_ref[idx];
+                                                            match parse_ref(lineno, l) {
+                                                                Ok(sp) => local.push((idx, sp)),
+                                                                Err(e) => {
+                                                                    failed_ref.store(
+                                                                        true,
+                                                                        std::sync::atomic::Ordering::Relaxed,
+                                                                    );
+                                                                    return Err(e);
+                                                                }
+                                                            }
                                                         }
-                                                    }
-                                                }
-                                                Ok(local)
+                                                        Ok(local)
+                                                    },
+                                                )
                                             },
                                         ));
                                     }
@@ -10141,10 +10148,17 @@ fn handle_clickhouse_http(
                                 .clamp(2, 8)
                                 .min(count / 2);
                             let chunk_sz = count.div_ceil(workers);
+                            let worker_apply_ctx =
+                                crate::cluster::apply_level::capture_worker_apply_context();
                             std::thread::scope(|scope| {
                                 let mut handles = Vec::with_capacity(workers);
                                 for ch in non_empty_lines.chunks(chunk_sz) {
-                                    handles.push(scope.spawn(|| parse_custom_slice(ch)));
+                                    handles.push(scope.spawn(move || {
+                                        crate::cluster::apply_level::with_worker_apply_context(
+                                            worker_apply_ctx,
+                                            || parse_custom_slice(ch),
+                                        )
+                                    }));
                                 }
                                 let mut all = Vec::with_capacity(count);
                                 for h in handles {

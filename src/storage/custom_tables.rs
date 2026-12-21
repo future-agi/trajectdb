@@ -8667,7 +8667,7 @@ fn validate_datetime64_value(col_name: &str, prec: u8, value: &JsonValue) -> Res
             if is_int_str {
                 if t.parse::<i64>().is_err() {
                     return Err(DbError::InvalidArgument(format!(
-                        "column '{col_name}' DateTime64({prec}) value '{t}' exceeds signed 64-bit range"
+                        "column '{col_name}' DateTime64({prec}) value exceeds signed 64-bit range"
                     )));
                 }
                 return Ok(());
@@ -8686,7 +8686,12 @@ fn validate_datetime64_value(col_name: &str, prec: u8, value: &JsonValue) -> Res
 fn validate_datetime64_iso_range(col_name: &str, prec: u8, t: &str) -> Result<()> {
     let err = || {
         DbError::InvalidArgument(format!(
-            "column '{col_name}' DateTime64({prec}) timestamp '{t}' is out of signed 64-bit representable range"
+            "column '{col_name}' DateTime64({prec}) timestamp is out of signed 64-bit representable range"
+        ))
+    };
+    let tz_err = || {
+        DbError::InvalidArgument(format!(
+            "column '{col_name}' DateTime64({prec}) timestamp has invalid timezone offset"
         ))
     };
     let Ok(y) = t[0..4].parse::<i64>() else {
@@ -8781,12 +8786,14 @@ fn validate_datetime64_iso_range(col_name: &str, prec: u8, t: &str) -> Result<()
                 return Ok(());
             };
             if hh.len() == 2 && mm.len() == 2 {
-                let tzh: i64 = hh.parse().map_err(|_| err())?;
-                let tzm: i64 = mm.parse().map_err(|_| err())?;
+                let tzh: i64 = hh.parse().map_err(|_| tz_err())?;
+                let tzm: i64 = mm.parse().map_err(|_| tz_err())?;
                 if !(0..=23).contains(&tzh) || !(0..=59).contains(&tzm) {
-                    return Err(err());
+                    return Err(tz_err());
                 }
                 tz_offset_sec = sign * (tzh * 3600 + tzm * 60);
+            } else {
+                return Err(tz_err());
             }
         }
     }

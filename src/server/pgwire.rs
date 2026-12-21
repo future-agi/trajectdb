@@ -1200,6 +1200,7 @@ fn handle_pg_session(
                                 role_name.as_deref(),
                                 &session_guard.session_id,
                                 &database_name,
+                                &session_params,
                                 &mut tx_state,
                                 msg_deadline,
                                 &shutdown,
@@ -1559,6 +1560,7 @@ fn handle_pg_session(
                             role_name.as_deref(),
                             &session_guard.session_id,
                             &database_name,
+                            &session_params,
                             &mut tx_state,
                             msg_deadline,
                             &shutdown,
@@ -2401,7 +2403,77 @@ fn infer_pg_param_oids_from_ast(
         }
     }
 
-    // Pass 2: Contextual inference for any still-untyped parameter.
+    // Helper: iteratively collect any untyped parameter indices nested inside arithmetic
+    // expressions (e.g. `$1 * 2`, `-$1 + 10`) so a comparison or UPDATE target column OID
+    // (such as `float8`) propagates before falling back to integer-literal inference.
+    let assign_arith_params = |root: &Expr, target_oid: u32, oids: &mut [u32]| {
+        if target_oid == 0 {
+            return;
+        }
+        let mut stack = vec![root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            if steps >= 64 {
+                break;
+            }
+            steps += 1;
+            if let Some(n) = synthetic_pg_param_index(cur, param_count) {
+                if oids[n] == 0 {
+                    oids[n] = target_oid;
+                }
+                continue;
+            }
+            match cur {
+                Expr::UnaryNeg(inner) => stack.push(inner),
+                Expr::Binary {
+                    left,
+                    op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+                    right,
+                } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // Pass 2a: Target-column context (`UPDATE t SET col = $1 * 100` and `col <cmp> $1 * 2`)
+    // preserves column OIDs (e.g. `float8`) over integer-literal subexpression operands.
+    if let Statement::UpdateTable { assignments, .. } = &stmt {
+        for (col_name, val_expr) in assignments {
+            let low = col_name.to_ascii_lowercase();
+            if let Some(&col_oid) = cols
+                .get(&low)
+                .or_else(|| cols.get(low.rsplit('.').next().unwrap_or(&low)))
+                && col_oid != 0
+            {
+                assign_arith_params(val_expr, col_oid, oids);
+            }
+        }
+    }
+    for &e in &all_exprs {
+        if let Expr::Binary { left, op, right } = e
+            && matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            )
+        {
+            if let Expr::Column(col_name) = left.as_ref()
+                && !col_name.starts_with("__tdb_pg_param_")
+                && let Some(col_oid) = infer_ast_expr_pg_oid_shallow(left, cols)
+            {
+                assign_arith_params(right, col_oid, oids);
+            } else if let Expr::Column(col_name) = right.as_ref()
+                && !col_name.starts_with("__tdb_pg_param_")
+                && let Some(col_oid) = infer_ast_expr_pg_oid_shallow(right, cols)
+            {
+                assign_arith_params(left, col_oid, oids);
+            }
+        }
+    }
+
+    // Pass 2b: Contextual inference for any still-untyped parameter.
     for &e in &all_exprs {
         match e {
             Expr::Function { name, args }
@@ -3149,6 +3221,7 @@ fn decode_pg_binary_array_to_sql_literal(
     if let Some(exp) = expected_elem_oid
         && exp != 0
         && elem_oid != exp
+        && !(is_pg_array_oid(elem_oid) && pg_array_elem_oid(elem_oid) == exp)
         && !(matches!(exp, OID_TEXT | OID_VARCHAR | OID_BPCHAR)
             && matches!(elem_oid, OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME))
     {
@@ -4712,6 +4785,7 @@ fn handle_pg_copy_from_stdin(
     role: Option<&str>,
     session_id: &str,
     database_name: &str,
+    session_params: &HashMap<String, String>,
     tx_state: &mut PgTxState,
     msg_deadline: Instant,
     shutdown: &Arc<AtomicBool>,
@@ -4735,7 +4809,15 @@ fn handle_pg_copy_from_stdin(
             "multi-raft replica rejects direct external writes; route writes through the coordinator / Raft leader".into(),
         ));
     }
-    if db.is_read_only() || db.is_tx_read_only_in(session_id) {
+    let default_read_only = db.is_read_only()
+        || session_params
+            .get("default_transaction_read_only")
+            .is_some_and(|v| pg_read_only(v));
+    let engine_in_tx = db.in_transaction_in(session_id);
+    let tx_is_read_only = db.is_tx_read_only_in(session_id);
+    let read_only_request =
+        default_read_only && (*tx_state == PgTxState::Idle || !engine_in_tx);
+    if db.is_read_only() || tx_is_read_only || read_only_request {
         fail_tx(tx_state);
         return Err((
             "25006".into(),
@@ -4760,25 +4842,36 @@ fn handle_pg_copy_from_stdin(
         .as_deref()
         .unwrap_or_else(|| if database_name.eq_ignore_ascii_case("trajectdb") { "default" } else { database_name });
 
-    // RBAC write & table grant check BEFORE entering CopyIn mode.
-    if let Some(rname) = role {
-        let access = PgCatalogAccess::resolve(db, Some(rname));
-        let role_can_write = db
+    // Resolve effective caller role & enforce per-table write grants (`allows_write`, including
+    // `write_exceptions`) BEFORE entering CopyIn mode.
+    let caller_role = if let Some(rname) = role {
+        let Some(eff_role) = db
             .inner
             .read()
             .ok()
             .and_then(|g| g.get_role_effective(rname).ok().flatten())
-            .is_some_and(|r| r.is_superuser || r.can_admin || r.can_write);
-        let table_allowed =
-            access.allows_table(&bare_table) || access.allows_table(&format!("{eff_db}.{bare_table}"));
-        if !role_can_write || !table_allowed {
+        else {
+            fail_tx(tx_state);
+            return Err((
+                "42501".into(),
+                format!("permission denied: unknown role '{rname}'"),
+            ));
+        };
+        let bare_low = bare_table.to_ascii_lowercase();
+        let qual_low = format!("{}.{bare_low}", eff_db.to_ascii_lowercase());
+        let allowed_write = eff_role.is_superuser
+            || (eff_role.allows_write(&bare_low) && eff_role.allows_write(&qual_low));
+        if !allowed_write {
             fail_tx(tx_state);
             return Err((
                 "42501".into(),
                 format!("permission denied for COPY into table \"{}\"", spec.table),
             ));
         }
-    }
+        Some(eff_role)
+    } else {
+        None
+    };
 
     // Resolve target table schema (legacy relational UserTable, custom MergeTree table, or spans).
     let target = if bare_table.eq_ignore_ascii_case("spans") && explicit_db.is_none() {
@@ -4797,6 +4890,16 @@ fn handle_pg_copy_from_stdin(
         .find(|(n, _)| n.eq_ignore_ascii_case(&bare_table))
     {
         let (actual_name, all_cols) = user_cols;
+        if let Some(ref eff_role) = caller_role
+            && !eff_role.is_superuser
+            && !eff_role.allows_write(&actual_name.to_ascii_lowercase())
+        {
+            fail_tx(tx_state);
+            return Err((
+                "42501".into(),
+                format!("permission denied for COPY into table \"{}\"", actual_name),
+            ));
+        }
         let selected = if let Some(ref wanted) = spec.columns {
             let mut out = Vec::with_capacity(wanted.len());
             for w in wanted {
@@ -4827,6 +4930,28 @@ fn handle_pg_copy_from_stdin(
                     || (eff_db.eq_ignore_ascii_case("default") && t.database.is_empty()))
         })
     }) {
+        if let Some(ref eff_role) = caller_role {
+            let is_admin = eff_role.is_superuser || eff_role.can_admin;
+            if !is_admin && !eff_role.allows_write(&ct_schema.name.to_ascii_lowercase()) {
+                fail_tx(tx_state);
+                return Err((
+                    "42501".into(),
+                    format!("permission denied for COPY into table \"{}\"", ct_schema.name),
+                ));
+            }
+            if !is_admin && (ct_schema.owner_role.is_some() || ct_schema.tenant_scope.is_some()) {
+                let access = PgCatalogAccess::resolve(db, Some(eff_role.role_name.as_str()));
+                let caller_tenant = access.pick_tenant(ct_schema.tenant_scope.as_deref());
+                if let Err(e) = ct_schema.check_owner_access(
+                    Some(eff_role.role_name.as_str()),
+                    is_admin,
+                    caller_tenant,
+                ) {
+                    fail_tx(tx_state);
+                    return Err(("42501".into(), e.to_string()));
+                }
+            }
+        }
         let selected = if let Some(ref wanted) = spec.columns {
             let mut out = Vec::with_capacity(wanted.len());
             for w in wanted {
@@ -5067,6 +5192,12 @@ fn handle_pg_copy_from_stdin(
                     m.insert(cname.clone(), jv);
                 }
                 batch.push(m);
+            }
+            if let Err(e) =
+                crate::query::executor::check_dml_table_and_rls_rows(db, role, &table_name, &batch)
+            {
+                fail_tx(tx_state);
+                return Err((pg_sqlstate(&e, false).into(), e.to_string()));
             }
             let n = batch.len();
             if let Err(e) = db.insert_into_table_in(session_id, &table_name, batch) {
@@ -10060,6 +10191,25 @@ fn try_handle_pg_catalog_query(
     // `information_schema.*` tables so every client (SQLAlchemy 2, pgjdbc, psql, BI tools) gets
     // full SQL join, OID projection, alias, ordering, and expression semantics from ONE engine.
     let from_tail_trimmed = trimmed.get(fp + 4..).map(str::trim_start).unwrap_or("");
+    // If the query references a bare (unqualified) `pg_*` name and a user relation (custom table,
+    // legacy table, or materialized view) exists with that exact name, never hijack it to the
+    // virtual catalog.
+    if from_tables.len() == 1 && !from_tables[0].contains('.') {
+        let bare = &from_tables[0];
+        let has_user_rel = db
+            .custom_tables()
+            .list_tables()
+            .ok()
+            .is_some_and(|ts| ts.iter().any(|t| t.name.eq_ignore_ascii_case(bare)))
+            || db
+                .list_user_table_schemas()
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(bare))
+            || db.mv_catalog().get_mv(bare).ok().flatten().is_some();
+        if has_user_rel {
+            return None;
+        }
+    }
     if from_tables.len() > 1
         || from_tail_trimmed.starts_with('(')
         || upper.contains(" JOIN ")
@@ -10074,6 +10224,12 @@ fn try_handle_pg_catalog_query(
         || upper.contains(" ALL(")
         || upper.contains(" ALL (")
         || upper.contains(" UNION ")
+        || upper.contains("TO_REGTYPE")
+        || upper.contains("::REGTYPE")
+        || upper.contains("::REGCLASS")
+        || upper.contains("PG_GET_EXPR")
+        || upper.contains("FORMAT_TYPE")
+        || upper.contains("CAST(")
     {
         return None;
     }
@@ -11211,6 +11367,100 @@ fn collect_pg_catalog_relations(
     }
 
     rels
+}
+
+/// Resolve a PostgreSQL type name (e.g. `int8`, `pg_catalog.int4`, `text[]`, `hstore`) to its
+/// catalog OID, returning `None` when the type does not exist (matching PostgreSQL `to_regtype`).
+pub(crate) fn resolve_pg_type_oid_by_name(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("pg_catalog.")
+        .or_else(|| trimmed.strip_prefix("PG_CATALOG."))
+        .unwrap_or(trimmed);
+    let low = stripped.trim().trim_matches('"').to_ascii_lowercase();
+    let oid = match low.as_str() {
+        "bool" | "boolean" => OID_BOOL,
+        "bytea" => OID_BYTEA,
+        "char" => OID_CHAR,
+        "name" => OID_NAME,
+        "int8" | "bigint" => OID_INT8,
+        "int2" | "smallint" => OID_INT2,
+        "int4" | "int" | "integer" => OID_INT4,
+        "regproc" => OID_REGPROC,
+        "text" => OID_TEXT,
+        "oid" => OID_OID,
+        "json" => OID_JSON,
+        "float4" | "real" => OID_FLOAT4,
+        "float8" | "double precision" => OID_FLOAT8,
+        "bpchar" | "character" => OID_BPCHAR,
+        "varchar" | "character varying" => OID_VARCHAR,
+        "date" => OID_DATE,
+        "time" | "time without time zone" => OID_TIME,
+        "timestamp" | "timestamp without time zone" => OID_TIMESTAMP,
+        "timestamptz" | "timestamp with time zone" => OID_TIMESTAMPTZ,
+        "numeric" | "decimal" => OID_NUMERIC,
+        "regclass" => OID_REGCLASS,
+        "regtype" => 2206,
+        "uuid" => OID_UUID,
+        "jsonb" => OID_JSONB,
+        "_bool" | "bool[]" | "boolean[]" => OID_BOOL_ARRAY,
+        "_int2" | "int2[]" | "smallint[]" => OID_INT2_ARRAY,
+        "_int4" | "int4[]" | "int[]" | "integer[]" => OID_INT4_ARRAY,
+        "_int8" | "int8[]" | "bigint[]" => OID_INT8_ARRAY,
+        "_text" | "text[]" => OID_TEXT_ARRAY,
+        "_varchar" | "varchar[]" | "character varying[]" => OID_VARCHAR_ARRAY,
+        "_float4" | "float4[]" | "real[]" => OID_FLOAT4_ARRAY,
+        "_float8" | "float8[]" | "double precision[]" => OID_FLOAT8_ARRAY,
+        "_oid" | "oid[]" => OID_OID_ARRAY,
+        "_uuid" | "uuid[]" => OID_UUID_ARRAY,
+        "_jsonb" | "jsonb[]" => OID_JSONB_ARRAY,
+        _ => return None,
+    };
+    Some(oid as i64)
+}
+
+/// Resolve a PostgreSQL relation name (e.g. `pg_catalog.pg_class`, `pg_class`, `public.spans`)
+/// to its `pg_class.oid` for `::regclass` casts used by JDBC / SQLAlchemy / `psql`.
+pub(crate) fn resolve_pg_class_oid_by_name(db: Option<&TrajectDb>, raw: &str) -> Option<i64> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed
+        .rsplit_once('.')
+        .map(|(_, t)| t)
+        .unwrap_or(trimmed)
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    let sys_oid = match bare.as_str() {
+        "pg_type" => Some(1247),
+        "pg_attribute" => Some(1249),
+        "pg_proc" => Some(1255),
+        "pg_class" => Some(1259),
+        "pg_attrdef" => Some(2604),
+        "pg_constraint" => Some(2606),
+        "pg_description" => Some(2609),
+        "pg_index" => Some(2610),
+        "pg_namespace" => Some(2615),
+        "pg_enum" => Some(3501),
+        "pg_range" => Some(3541),
+        _ => None,
+    };
+    if let Some(oid) = sys_oid {
+        return Some(oid);
+    }
+    if let Some(db) = db {
+        let access = PgCatalogAccess::resolve(db, None);
+        for rel in collect_pg_catalog_relations(db, &access) {
+            if rel.name.eq_ignore_ascii_case(&bare) {
+                return Some(rel.oid);
+            }
+        }
+    }
+    None
 }
 
 /// Format a PostgreSQL type OID as a human-readable SQL type name for `pg_catalog.format_type(oid, typmod)`.
@@ -12662,18 +12912,32 @@ fn projected_pg_type(
             match op {
                 BinOp::Div => OID_FLOAT8,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                    let lhs = projected_pg_type(left, columns)?;
-                    let rhs = projected_pg_type(right, columns)?;
-                    if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
-                        && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
-                    {
-                        OID_INT8
-                    } else if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
-                        && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
-                    {
-                        OID_NUMERIC
-                    } else {
-                        OID_FLOAT8
+                    let lhs = projected_pg_type(left, columns);
+                    let rhs = projected_pg_type(right, columns);
+                    match (lhs, rhs) {
+                        (Some(l), Some(r)) => {
+                            if matches!(l.oid, OID_INT2 | OID_INT4 | OID_INT8)
+                                && matches!(r.oid, OID_INT2 | OID_INT4 | OID_INT8)
+                            {
+                                OID_INT8
+                            } else if matches!(l.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
+                                && matches!(r.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
+                            {
+                                OID_NUMERIC
+                            } else {
+                                OID_FLOAT8
+                            }
+                        }
+                        // When one side is an untyped placeholder (normalized to NULL in the
+                        // Describe AST), preserve the known numeric operand's type so drivers
+                        // like asyncpg decode `col + $1` as int/float rather than text.
+                        (Some(known), None) | (None, Some(known)) => match known.oid {
+                            OID_INT2 | OID_INT4 | OID_INT8 => OID_INT8,
+                            OID_NUMERIC => OID_NUMERIC,
+                            OID_FLOAT4 | OID_FLOAT8 => OID_FLOAT8,
+                            _ => return None,
+                        },
+                        (None, None) => return None,
                     }
                 }
                 BinOp::Concat => OID_TEXT,

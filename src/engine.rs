@@ -24758,13 +24758,13 @@ impl TrajectDb {
                 (tid, raw.to_string(), raw_opt)
             });
         if let Some((tid, ref raw_str, ref raw_opt)) = parsed_tid {
-            let filter_val = if raw_opt.is_some() {
-                raw_str.as_str()
+            let hex = tid.to_hex();
+            if raw_opt.is_some() {
+                let safe_raw = raw_str.replace('\'', "''");
+                clauses.push(format!("(trace_id = '{safe_raw}' OR trace_id = '{hex}')"));
             } else {
-                &tid.to_hex()
-            };
-            let safe = filter_val.replace('\'', "''");
-            clauses.push(format!("trace_id = '{safe}'"));
+                clauses.push(format!("trace_id = '{hex}'"));
+            }
         }
         if let Some(ann) = annotator {
             let safe = ann.replace('\'', "''");
@@ -24801,15 +24801,12 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let mut filter = crate::storage::eval_lsm::EvalScoreFilter {
+            let filter = crate::storage::eval_lsm::EvalScoreFilter {
                 trace_id: Some(tid),
                 source: Some(crate::model::eval::ScoreSource::Human),
                 annotator: annotator.map(|s| s.to_string()),
                 ..Default::default()
             };
-            if let Some((_, ref raw_str, _)) = parsed_tid {
-                filter = filter.with_trace_id_str(raw_str);
-            }
             let trace_scores = db.eval_lsm.query_scores_filtered(&filter)?;
             drop(db);
             for s in trace_scores {

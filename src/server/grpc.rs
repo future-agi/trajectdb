@@ -9962,13 +9962,8 @@ fn dispatch_grpc_stream(
                         cmd,
                         FlightCommand::RlvrStream { grpo: None, .. } | FlightCommand::VlaStream { .. }
                     ));
-            let use_partition_snapshot =
-                partitionable && can_cache && requested_partitions.is_some();
-            let num_partitions = if use_partition_snapshot {
-                requested_partitions.unwrap_or(1)
-            } else {
-                1
-            };
+            let num_partitions = requested_partitions.unwrap_or(1);
+            let use_partition_snapshot = partitionable && can_cache && num_partitions > 1;
 
             let info_bytes = if use_partition_snapshot {
                 let total_rows = exec_res.total_records.max(0) as usize;

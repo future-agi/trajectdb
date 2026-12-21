@@ -1675,6 +1675,8 @@ mod tests {
             trajectdb::storage::vector::VectorHit {
                 trace_id,
                 span_id,
+                raw_trace_id: None,
+                raw_span_id: None,
                 node_id: 0,
                 distance: 0.0,
                 similarity: 1.0,

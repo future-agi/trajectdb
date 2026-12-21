@@ -557,6 +557,38 @@ pub fn replicated_apply_below(level: u32) -> bool {
     }
 }
 
+/// Snapshot of the calling thread's replicated-apply context for forwarding into scoped worker
+/// threads (such as parallel HTTP `JSONEachRow` parsing) so apply-level gating never depends on
+/// payload size or worker thread scheduling.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorkerApplyContext {
+    scoped_level: Option<u32>,
+    in_replicated_apply: bool,
+}
+
+pub(crate) fn capture_worker_apply_context() -> WorkerApplyContext {
+    WorkerApplyContext {
+        scoped_level: scoped_apply_level(),
+        in_replicated_apply: crate::engine::in_replicated_apply(),
+    }
+}
+
+pub(crate) fn with_worker_apply_context<R>(ctx: WorkerApplyContext, f: impl FnOnce() -> R) -> R {
+    let eff_level = match ctx.scoped_level {
+        Some(l) => Some(l),
+        None if ctx.in_replicated_apply => Some(APPLY_LEVEL_UNSTAMPED),
+        None => None,
+    };
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT_APPLY_LEVEL.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CURRENT_APPLY_LEVEL.with(|c| c.replace(eff_level)));
+    f()
+}
+
 /// Refuse `level` unless this build supports it: it must lie between [`APPLY_LEVEL_MIN`] and
 /// [`supported_apply_level_max`]. `what` names the entry, snapshot or shard directory that
 /// carries the level.

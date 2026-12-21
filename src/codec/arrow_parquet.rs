@@ -544,12 +544,79 @@ impl Write for ChannelChunkWriter {
 
 pub type ChunkStreamIter = Box<dyn Iterator<Item = Result<Vec<u8>>> + Send>;
 
+/// Recursive `DateTime64(p)` precision metadata mirroring nested Arrow `List` / `Map` / `Struct`
+/// schemas so integer ticks inside composite columns scale with their exact declared precision `p`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArrowDt64Meta {
+    None,
+    Prec(u8),
+    List(Box<ArrowDt64Meta>),
+    Map(Box<ArrowDt64Meta>, Box<ArrowDt64Meta>),
+    Struct(Vec<ArrowDt64Meta>),
+}
+
+impl ArrowDt64Meta {
+    fn from_custom_type(ty: &crate::storage::custom_tables::CustomColType) -> Self {
+        use crate::storage::custom_tables::CustomColType;
+        match ty {
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                Self::from_custom_type(inner)
+            }
+            CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => Self::Prec(*p),
+            CustomColType::Array(inner) => Self::List(Box::new(Self::from_custom_type(inner))),
+            CustomColType::Map(k, v) => Self::Map(
+                Box::new(Self::from_custom_type(k)),
+                Box::new(Self::from_custom_type(v)),
+            ),
+            CustomColType::Tuple(elems) => {
+                Self::Struct(elems.iter().map(Self::from_custom_type).collect())
+            }
+            _ => Self::None,
+        }
+    }
+
+    fn prec(&self) -> Option<u8> {
+        match self {
+            Self::Prec(p) => Some(*p),
+            _ => None,
+        }
+    }
+
+    fn list_item(&self) -> &Self {
+        match self {
+            Self::List(inner) => inner,
+            _ => &Self::None,
+        }
+    }
+
+    fn map_key(&self) -> &Self {
+        match self {
+            Self::Map(k, _) => k,
+            _ => &Self::None,
+        }
+    }
+
+    fn map_val(&self) -> &Self {
+        match self {
+            Self::Map(_, v) => v,
+            _ => &Self::None,
+        }
+    }
+
+    fn struct_field(&self, idx: usize) -> &Self {
+        match self {
+            Self::Struct(fields) => fields.get(idx).unwrap_or(&Self::None),
+            _ => &Self::None,
+        }
+    }
+}
+
 /// Resolved per-column Arrow output specification shared across HTTP Arrow IPC, Parquet v2, and
 /// Arrow Flight SQL so every export and Flight surface maps declared schema types identically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedArrowCol {
     pub data_type: DataType,
-    pub dt64_prec: Option<u8>,
+    pub dt64_meta: ArrowDt64Meta,
 }
 
 /// Canonical mapping from a declared TrajectDB / ClickHouse [`CustomColType`] to an Arrow
@@ -645,17 +712,6 @@ fn dt64_prec_to_time_unit(prec: u8) -> TimeUnit {
     }
 }
 
-fn unwrap_dt64_prec(ty: &crate::storage::custom_tables::CustomColType) -> Option<u8> {
-    use crate::storage::custom_tables::CustomColType;
-    match ty {
-        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-            unwrap_dt64_prec(inner)
-        }
-        CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => Some(*p),
-        _ => None,
-    }
-}
-
 fn arrow_col_kind_to_datatype(kind: ArrowColKind) -> DataType {
     match kind {
         ArrowColKind::Int64 => DataType::Int64,
@@ -674,7 +730,11 @@ fn arrow_col_kind_to_datatype(kind: ArrowColKind) -> DataType {
     }
 }
 
-fn value_fits_declared_arrow_type(val: &JsonValue, dt: &DataType, dt64_prec: Option<u8>) -> bool {
+fn value_fits_declared_arrow_type(
+    val: &JsonValue,
+    dt: &DataType,
+    dt64_meta: &ArrowDt64Meta,
+) -> bool {
     match val {
         JsonValue::Null => true,
         _ => match dt {
@@ -691,17 +751,22 @@ fn value_fits_declared_arrow_type(val: &JsonValue, dt: &DataType, dt64_prec: Opt
             },
             DataType::Boolean => matches!(val, JsonValue::Bool(_) | JsonValue::Int(_)),
             DataType::Timestamp(unit, _) => {
-                json_value_to_arrow_timestamp(val, *unit, dt64_prec).is_some()
+                json_value_to_arrow_timestamp(val, *unit, dt64_meta.prec()).is_some()
             }
-            DataType::List(item_field) => match val {
-                JsonValue::Array(elems) => elems
-                    .iter()
-                    .all(|e| value_fits_declared_arrow_type(e, item_field.data_type(), None)),
-                JsonValue::String(s) => crate::codec::json::parse(s.trim()).ok().is_some_and(
-                    |parsed| matches!(parsed, JsonValue::Array(ref elems) if elems.iter().all(|e| value_fits_declared_arrow_type(e, item_field.data_type(), None))),
-                ),
-                _ => false,
-            },
+            DataType::List(item_field) => {
+                let item_meta = dt64_meta.list_item();
+                match val {
+                    JsonValue::Array(elems) => elems.iter().all(|e| {
+                        value_fits_declared_arrow_type(e, item_field.data_type(), item_meta)
+                    }),
+                    JsonValue::String(s) => crate::codec::json::parse(s.trim()).ok().is_some_and(
+                        |parsed| {
+                            matches!(parsed, JsonValue::Array(ref elems) if elems.iter().all(|e| value_fits_declared_arrow_type(e, item_field.data_type(), item_meta)))
+                        },
+                    ),
+                    _ => false,
+                }
+            }
             DataType::Map(entries_field, _) => {
                 let DataType::Struct(fields) = entries_field.data_type() else {
                     return false;
@@ -709,13 +774,15 @@ fn value_fits_declared_arrow_type(val: &JsonValue, dt: &DataType, dt64_prec: Opt
                 let (Some(kf), Some(vf)) = (fields.first(), fields.get(1)) else {
                     return false;
                 };
+                let key_meta = dt64_meta.map_key();
+                let val_meta = dt64_meta.map_val();
                 let check_map = |m: &std::collections::BTreeMap<String, JsonValue>| {
                     m.iter().all(|(k, v)| {
                         value_fits_declared_arrow_type(
                             &JsonValue::String(k.clone()),
                             kf.data_type(),
-                            None,
-                        ) && value_fits_declared_arrow_type(v, vf.data_type(), None)
+                            key_meta,
+                        ) && value_fits_declared_arrow_type(v, vf.data_type(), val_meta)
                     })
                 };
                 match val {
@@ -729,22 +796,35 @@ fn value_fits_declared_arrow_type(val: &JsonValue, dt: &DataType, dt64_prec: Opt
             DataType::Struct(fields) => {
                 let check_arr = |elems: &[JsonValue]| {
                     elems.len() == fields.len()
-                        && elems.iter().zip(fields.iter()).all(|(e, f)| {
-                            value_fits_declared_arrow_type(e, f.data_type(), None)
+                        && elems.iter().enumerate().zip(fields.iter()).all(|((fi, e), f)| {
+                            value_fits_declared_arrow_type(
+                                e,
+                                f.data_type(),
+                                dt64_meta.struct_field(fi),
+                            )
                         })
                 };
                 match val {
                     JsonValue::Array(elems) => check_arr(elems),
-                    JsonValue::Object(m) => fields.iter().all(|f| {
-                        m.get(f.name())
-                            .is_none_or(|v| value_fits_declared_arrow_type(v, f.data_type(), None))
+                    JsonValue::Object(m) => fields.iter().enumerate().all(|(fi, f)| {
+                        m.get(f.name()).is_none_or(|v| {
+                            value_fits_declared_arrow_type(
+                                v,
+                                f.data_type(),
+                                dt64_meta.struct_field(fi),
+                            )
+                        })
                     }),
                     JsonValue::String(s) => crate::codec::json::parse(s.trim()).ok().is_some_and(
                         |p| match p {
                             JsonValue::Array(ref elems) => check_arr(elems),
-                            JsonValue::Object(ref m) => fields.iter().all(|f| {
+                            JsonValue::Object(ref m) => fields.iter().enumerate().all(|(fi, f)| {
                                 m.get(f.name()).is_none_or(|v| {
-                                    value_fits_declared_arrow_type(v, f.data_type(), None)
+                                    value_fits_declared_arrow_type(
+                                        v,
+                                        f.data_type(),
+                                        dt64_meta.struct_field(fi),
+                                    )
                                 })
                             }),
                             _ => false,
@@ -806,35 +886,37 @@ pub(crate) fn resolve_arrow_schema_and_cols(
     let mut resolved = Vec::with_capacity(columns.len());
 
     for (ci, name) in columns.iter().enumerate() {
-        if name.is_empty() {
-            return Err(DbError::InvalidArgument(
-                "Arrow/Parquet column name cannot be empty".into(),
-            ));
-        }
-        if !seen.insert(name.as_str()) {
-            return Err(DbError::InvalidArgument(format!(
-                "duplicate Arrow/Parquet column name '{name}'"
-            )));
+        if !flight_name_heuristics {
+            if name.is_empty() {
+                return Err(DbError::InvalidArgument(
+                    "Arrow/Parquet column name cannot be empty".into(),
+                ));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(DbError::InvalidArgument(format!(
+                    "duplicate Arrow/Parquet column name '{name}'"
+                )));
+            }
         }
         let hint_opt = type_hints.get(ci).and_then(|h| h.as_deref());
         let col_spec = if let Some(hint) = hint_opt
             && let Ok(parsed_ty) = crate::storage::custom_tables::CustomColType::parse_ch_type(hint)
         {
             let dt = custom_col_type_to_arrow_datatype(&parsed_ty);
-            let dt64_prec = unwrap_dt64_prec(&parsed_ty);
+            let dt64_meta = ArrowDt64Meta::from_custom_type(&parsed_ty);
             let all_fit = rows.iter().all(|r| {
                 r.get(ci)
-                    .is_none_or(|v| value_fits_declared_arrow_type(v, &dt, dt64_prec))
+                    .is_none_or(|v| value_fits_declared_arrow_type(v, &dt, &dt64_meta))
             });
             if all_fit {
                 ResolvedArrowCol {
                     data_type: dt,
-                    dt64_prec,
+                    dt64_meta,
                 }
             } else {
                 ResolvedArrowCol {
                     data_type: DataType::Utf8,
-                    dt64_prec: None,
+                    dt64_meta: ArrowDt64Meta::None,
                 }
             }
         } else {
@@ -848,7 +930,7 @@ pub(crate) fn resolve_arrow_schema_and_cols(
             };
             ResolvedArrowCol {
                 data_type: dt,
-                dt64_prec: None,
+                dt64_meta: ArrowDt64Meta::None,
             }
         };
         fields.push(Field::new(name, col_spec.data_type.clone(), true));
@@ -1027,7 +1109,7 @@ fn sanitize_json_for_arrow(v: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
 fn build_arrow_array_from_values(
     dt: &DataType,
     vals: &[JsonValue],
-    dt64_prec: Option<u8>,
+    dt64_meta: &ArrowDt64Meta,
     sanitize: bool,
 ) -> Result<ArrayRef> {
     match dt {
@@ -1086,7 +1168,7 @@ fn build_arrow_array_from_values(
                 if matches!(v, JsonValue::Null) {
                     raw.push(None);
                 } else {
-                    raw.push(json_value_to_arrow_timestamp(v, *unit, dt64_prec));
+                    raw.push(json_value_to_arrow_timestamp(v, *unit, dt64_meta.prec()));
                 }
             }
             let arr: ArrayRef = match unit {
@@ -1134,8 +1216,12 @@ fn build_arrow_array_from_values(
                     nb.append(false);
                 }
             }
-            let child =
-                build_arrow_array_from_values(item_field.data_type(), &flat, None, sanitize)?;
+            let child = build_arrow_array_from_values(
+                item_field.data_type(),
+                &flat,
+                dt64_meta.list_item(),
+                sanitize,
+            )?;
             let (_, offsets, _, _) = dummy_offsets.finish().into_parts();
             let list = ListArray::try_new(item_field.clone(), offsets, child, nb.finish())
                 .map_err(|e| DbError::Storage(format!("Arrow ListArray build error: {e}")))?;
@@ -1187,10 +1273,18 @@ fn build_arrow_array_from_values(
                     nb.append(false);
                 }
             }
-            let key_arr =
-                build_arrow_array_from_values(key_field.data_type(), &flat_keys, None, sanitize)?;
-            let val_arr =
-                build_arrow_array_from_values(val_field.data_type(), &flat_vals, None, sanitize)?;
+            let key_arr = build_arrow_array_from_values(
+                key_field.data_type(),
+                &flat_keys,
+                dt64_meta.map_key(),
+                sanitize,
+            )?;
+            let val_arr = build_arrow_array_from_values(
+                val_field.data_type(),
+                &flat_vals,
+                dt64_meta.map_val(),
+                sanitize,
+            )?;
             let entries = StructArray::try_new(entry_fields.clone(), vec![key_arr, val_arr], None)
                 .map_err(|e| DbError::Storage(format!("Arrow Map entries build error: {e}")))?;
             let (_, offsets, _, _) = dummy_offsets.finish().into_parts();
@@ -1244,7 +1338,7 @@ fn build_arrow_array_from_values(
                 child_arrays.push(build_arrow_array_from_values(
                     f.data_type(),
                     &per_field[fi],
-                    None,
+                    dt64_meta.struct_field(fi),
                     sanitize,
                 )?);
             }
@@ -1307,7 +1401,7 @@ pub(crate) fn build_typed_record_batch(
         arrays.push(build_arrow_array_from_values(
             &spec.data_type,
             &col_vals,
-            spec.dt64_prec,
+            &spec.dt64_meta,
             sanitize,
         )?);
     }
