@@ -6115,9 +6115,7 @@ fn contains_ieee_float_col(ty: &CustomColType) -> bool {
         CustomColType::Map(kty, vty) => {
             contains_ieee_float_col(kty) || contains_ieee_float_col(vty)
         }
-        CustomColType::Tuple(elems) | CustomColType::Variant(elems) => {
-            elems.iter().any(contains_ieee_float_col)
-        }
+        CustomColType::Tuple(elems) => elems.iter().any(contains_ieee_float_col),
         CustomColType::Float32 | CustomColType::Float64 => true,
         _ => false,
     }
@@ -6147,16 +6145,13 @@ fn val_has_string_in_ieee_float_leaf(ty: &CustomColType, val: &JsonValue) -> boo
             .values()
             .any(|v| val_has_string_in_ieee_float_leaf(vty, v)),
         (CustomColType::Map(_, _), JsonValue::String(_)) => true,
-        (CustomColType::Variant(types), v) => types
-            .iter()
-            .any(|t| val_has_string_in_ieee_float_leaf(t, v)),
         _ => false,
     }
 }
 
 /// Coerce ONLY `JsonValue::String` values at `Float32`/`Float64` leaves (top-level or nested
-/// inside `Array`/`Map`/`Tuple`/`Variant`) under level-2 IEEE special rules, leaving all other
-/// leaves (such as exact `Decimal` strings) untouched.
+/// inside `Array`/`Map`/`Tuple`) under level-2 IEEE special rules, leaving all other leaves
+/// (such as exact `Decimal` strings and `Variant` string members) untouched.
 fn coerce_ieee_float_strings_only(ty: &CustomColType, val: JsonValue) -> JsonValue {
     match (ty, val) {
         (_, JsonValue::Null) => JsonValue::Null,
@@ -6243,14 +6238,6 @@ fn coerce_ieee_float_strings_only(ty: &CustomColType, val: JsonValue) -> JsonVal
             }
             v
         }
-        (CustomColType::Variant(types), v) => {
-            for t in types {
-                if val_has_string_in_ieee_float_leaf(t, &v) {
-                    return coerce_ieee_float_strings_only(t, v);
-                }
-            }
-            v
-        }
         (_, other) => other,
     }
 }
@@ -6284,7 +6271,7 @@ fn coerce_segment_read_value(
         && val_has_string_in_ieee_float_leaf(col_type, &raw_val)
     {
         // Level-2 read-time coercion of legacy String("NaN"/"Infinity"/"-Infinity") baked into
-        // non-evolved Float32/Float64 columns (including nested Array/Map/Tuple/Variant leaves)
+        // non-evolved Float32/Float64 columns (including nested Array/Map/Tuple leaves)
         // by earlier builds or level-1 rewrites/snapshots/inserts.
         coerce_ieee_float_strings_only(col_type, raw_val)
     } else {
@@ -58892,7 +58879,17 @@ fn memtable_row_resolve_target<'a>(
             if cleared {
                 std::borrow::Cow::Owned(col_def.materialize_default())
             } else if let Some(val) = mr.data.get(&col_def.name) {
-                std::borrow::Cow::Borrowed(val)
+                if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+                    && contains_ieee_float_col(&col_def.col_type)
+                    && val_has_string_in_ieee_float_leaf(&col_def.col_type, val)
+                {
+                    std::borrow::Cow::Owned(coerce_ieee_float_strings_only(
+                        &col_def.col_type,
+                        val.clone(),
+                    ))
+                } else {
+                    std::borrow::Cow::Borrowed(val)
+                }
             } else {
                 std::borrow::Cow::Owned(col_def.materialize_default())
             }
@@ -118073,6 +118070,187 @@ mod scan_perf_tests {
                 )
                 .unwrap();
             assert_eq!(by_num.len(), 1);
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variant_string_members_and_memtable_predicate_pushdown_match_flushed_segments() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_variant_and_memtable_pred_{}",
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CustomTableStore::open(&dir).unwrap();
+
+        // 1. `Variant(String, Float64)` holding String("123") and String("NaN"):
+        //    MUST stay String before flush AND after flush at both level 1 and level 2 (and direct).
+        let v_schema = CustomTableSchema::new(
+            "var_str_f64",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new(
+                    "v",
+                    CustomColType::Variant(vec![CustomColType::String, CustomColType::Float64]),
+                ),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(v_schema, false).unwrap();
+        let mk_v = |id: i64, val: JsonValue| -> CustomRow {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::Int(id));
+            m.insert("v".into(), val);
+            m
+        };
+        store
+            .insert_rows(
+                "var_str_f64",
+                vec![
+                    mk_v(1, JsonValue::String("123".into())),
+                    mk_v(2, JsonValue::String("NaN".into())),
+                    mk_v(3, JsonValue::Float(4.5)),
+                ],
+            )
+            .unwrap();
+
+        let assert_variant_strings = |stage: &str| {
+            let check = |label: &str| {
+                let mut rows = store
+                    .read_rows_filtered("var_str_f64", &[], None, None)
+                    .unwrap();
+                rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+                assert_eq!(rows.len(), 3, "{stage} ({label})");
+                assert_eq!(
+                    rows[0].get("v"),
+                    Some(&JsonValue::String("123".into())),
+                    "{stage} ({label}): Variant String('123') must stay String"
+                );
+                assert_eq!(
+                    rows[1].get("v"),
+                    Some(&JsonValue::String("NaN".into())),
+                    "{stage} ({label}): Variant String('NaN') must stay String"
+                );
+                assert_eq!(
+                    rows[2].get("v"),
+                    Some(&JsonValue::Float(4.5)),
+                    "{stage} ({label})"
+                );
+            };
+            check("direct");
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 210, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                check("level-1");
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 211, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                check("level-2");
+            });
+        };
+        assert_variant_strings("before flush (memtable)");
+        store.flush_table("var_str_f64").unwrap();
+        assert_variant_strings("after flush (.ctseg)");
+
+        // 2. Level-2 predicate pushdown parity between unflushed memtable and flushed `.ctseg`
+        //    for padded (`' Infinity '`, `' -Infinity '`, `' NaN '`) AND unpadded (`'NaN'`,
+        //    `'infinity'`) legacy strings written into `Float64` at level 1.
+        let mk_f_table = |name: &str| {
+            let schema = CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("raw", CustomColType::Float64),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 212, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                let rows = [
+                    (1, " NaN "),
+                    (2, " Infinity "),
+                    (3, " -Infinity "),
+                    (4, "NaN"),
+                    (5, "infinity"),
+                ]
+                .into_iter()
+                .map(|(id, s)| {
+                    let mut m = BTreeMap::new();
+                    m.insert("id".into(), JsonValue::Int(id));
+                    m.insert("raw".into(), JsonValue::String(s.into()));
+                    m
+                })
+                .collect();
+                store.insert_rows(name, rows).unwrap();
+            });
+        };
+        mk_f_table("pred_memtable");
+        mk_f_table("pred_flushed");
+        store.flush_table("pred_flushed").unwrap();
+
+        let ids_matching = |tbl: &str, preds: &[CtColPred]| -> Vec<i64> {
+            let mut ids: Vec<i64> = store
+                .read_rows_filtered(tbl, preds, None, None)
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| r.get("id").and_then(JsonValue::as_i64))
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        // At level 2: unflushed memtable and flushed `.ctseg` MUST return identical row IDs for
+        // GtNum, LtNum, IsNotNull, EqStr("NaN"), EqStr("infinity"), and NotEqStr("NaN").
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 213, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let cases: &[(&str, Vec<CtColPred>, Vec<i64>)] = &[
+                ("GtNum(0)", vec![CtColPred::GtNum("raw".into(), 0.0)], vec![2, 5]),
+                ("LtNum(0)", vec![CtColPred::LtNum("raw".into(), 0.0)], vec![3]),
+                (
+                    "IsNotNull",
+                    vec![CtColPred::IsNotNull("raw".into())],
+                    vec![1, 2, 3, 4, 5],
+                ),
+                (
+                    "EqStr(NaN)",
+                    vec![CtColPred::EqStr("raw".into(), "NaN".into())],
+                    vec![],
+                ),
+                (
+                    "EqStr(infinity)",
+                    vec![CtColPred::EqStr("raw".into(), "infinity".into())],
+                    vec![2, 5],
+                ),
+                (
+                    "NotEqStr(NaN)",
+                    vec![CtColPred::NotEqStr("raw".into(), "NaN".into())],
+                    vec![1, 2, 3, 4, 5],
+                ),
+            ];
+            for (label, preds, expected) in cases {
+                let got_mem = ids_matching("pred_memtable", preds);
+                let got_seg = ids_matching("pred_flushed", preds);
+                assert_eq!(
+                    got_mem, *expected,
+                    "level-2 memtable predicate {label} mismatch"
+                );
+                assert_eq!(
+                    got_seg, *expected,
+                    "level-2 flushed predicate {label} mismatch"
+                );
+                assert_eq!(
+                    got_mem, got_seg,
+                    "level-2 memtable vs flushed mismatch on {label}"
+                );
+            }
         });
 
         drop(store);
