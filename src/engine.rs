@@ -810,9 +810,13 @@ pub(crate) struct SecondaryIndexes {
     pub vector_partition_dims: HashMap<(TraceId, SpanId), usize>,
     /// Explicit embedding dimensions whose spans were skipped because the width exceeded
     /// [`MAX_EXPLICIT_VECTOR_DIM`] or the store reached [`MAX_EXPLICIT_PARTITION_DIMS`].
-    /// REST searches for any skipped dimension fail closed with `InvalidArgument` (HTTP 400)
-    /// rather than returning HTTP 200 with empty hits.
+    /// Persisted in `indexes/skipped_explicit_dims.json` so REST searches for any skipped
+    /// dimension fail closed with `InvalidArgument` (HTTP 400) across restarts and rebuilds.
     pub skipped_explicit_dims: HashSet<usize>,
+    /// Span identities `(trace_id, span_id)` holding a linked multimodal vector (voice turn,
+    /// media asset, or computer action) in `vector`. Preserved when an embedding-less span is
+    /// re-ingested under the same identity.
+    pub linked_vector_ids: HashSet<(TraceId, SpanId)>,
     pub compression_profile: crate::codec::compress::CompressionProfile,
     /// Dimension of a persisted remote `.tivf` descriptor when one exists on disk, so updates
     /// made while the remote index is detached stay tracked in `ivf_delta` across restarts and
@@ -838,8 +842,8 @@ pub(crate) struct SecondaryIndexes {
     /// 50,000-entry cap), used to pre-filter delta candidates before cutting top-`k`.
     pub ivf_delta_tenants: HashMap<[u8; 24], ivf_delta::DeltaTenantHashes>,
     /// Set to `true` when live IVF delta entries would exceed `MAX_IVF_DELTA_IDS`, causing IVF
-    /// searches to fall back to exact/partition scoring and emit a rebuild warning rather than
-    /// silently dropping updates.
+    /// searches to fall back to HNSW and emit a rebuild warning rather than silently dropping
+    /// updates.
     pub ivf_delta_overflowed: bool,
     /// Set whenever `ivf_delta` or `ivf_delta_overflowed` changed since the last `ivf_delta.bin` save.
     pub ivf_delta_dirty: bool,
@@ -888,6 +892,34 @@ impl SecondaryIndexes {
         }
         self.ivf_delta_tenants.remove(&packed);
         removed
+    }
+
+    /// Remove any prior span vector placement while preserving a linked multimodal vector
+    /// (voice turn, media asset, or computer action) stored in `self.vector` under `(trace_id, span_id)`.
+    pub(crate) fn remove_span_vector_identity_preserving_linked(
+        &mut self,
+        trace_id: TraceId,
+        span_id: SpanId,
+    ) -> bool {
+        if self.linked_vector_ids.contains(&(trace_id, span_id)) {
+            let mut removed = false;
+            if let Some(prev_dim) = self.vector_partition_dims.remove(&(trace_id, span_id)) {
+                if let Some(part) = self.vector_partitions.get_mut(&prev_dim) {
+                    let _ = part.remove(trace_id, span_id);
+                }
+                removed = true;
+            }
+            let key = pack_ivf_id(trace_id, span_id);
+            if self.ivf_delta.remove(&key) {
+                self.ivf_delta_tenants.remove(&key);
+                self.ivf_delta_dirty = true;
+            }
+            if removed {
+                self.dirty = true;
+            }
+            return removed;
+        }
+        self.remove_span_vector_identity(trace_id, span_id)
     }
 
     /// Unified explicit-embedding insertion: evicts any previous placement of `(trace_id, span_id)`
@@ -942,7 +974,10 @@ impl SecondaryIndexes {
             && target_dim == emb.len()
         {
             let should_note = match &self.ivf_vector {
-                Some(ivf) => ivf.is_deleted(trace_id, span_id) || !ivf.summary().is_remote,
+                Some(ivf) => {
+                    ivf.is_deleted(trace_id, span_id)
+                        || self.ivf_delta.contains(&pack_ivf_id(trace_id, span_id))
+                }
                 None => true,
             };
             if should_note {
@@ -958,7 +993,7 @@ impl SecondaryIndexes {
                 if overflowed {
                     if !self.ivf_delta_overflowed {
                         eprintln!(
-                            "[trajectdb] warning: IVF delta exceeded {} live updates; falling back to exact/partition scoring until the IVF index is rebuilt",
+                            "[trajectdb] warning: IVF delta exceeded {} live updates; falling back to HNSW until the IVF index is rebuilt",
                             ivf_delta::MAX_IVF_DELTA_IDS
                         );
                     }
@@ -1668,7 +1703,7 @@ fn apply_index_work_items(idx: &mut SecondaryIndexes, items: Vec<IndexWorkItem>)
             );
         } else if let Some(text) = &item.sketch_input {
             if !item.append_mode {
-                idx.remove_span_vector_identity(item.trace_id, item.span_id);
+                idx.remove_span_vector_identity_preserving_linked(item.trace_id, item.span_id);
             }
             if idx.vector.len() < MAX_AUTO_SKETCH_HNSW_NODES {
                 let sketch = embed_text_sketch(text, dim);
@@ -1676,7 +1711,7 @@ fn apply_index_work_items(idx: &mut SecondaryIndexes, items: Vec<IndexWorkItem>)
                 idx.dirty = true;
             }
         } else if !item.append_mode {
-            idx.remove_span_vector_identity(item.trace_id, item.span_id);
+            idx.remove_span_vector_identity_preserving_linked(item.trace_id, item.span_id);
         }
     }
 }
@@ -4854,6 +4889,8 @@ impl TrajectDb {
                 Ok((parts, dims)) => {
                     vector_partitions = parts;
                     vector_partition_dims = dims;
+                    skipped_explicit_dims =
+                        load_skipped_explicit_dims(&idx_dir, active_master_kr);
                 }
                 Err(err) => {
                     if active_master_kr.is_some() {
@@ -4892,6 +4929,7 @@ impl TrajectDb {
                 vector.set_compression_profile(config.compression_profile);
                 vector_partitions.clear();
                 vector_partition_dims.clear();
+                skipped_explicit_dims.clear();
                 idx_watermark_lsn = 0;
             }
             if need_full_rebuild
@@ -4935,6 +4973,9 @@ impl TrajectDb {
                         {
                             skipped_explicit_dims.insert(emb.len());
                         }
+                        // `seen_catchup_ids` already guarantees newest-first precedence within
+                        // this post-watermark scan, so pass `first_wins = false` to replace any
+                        // older persisted `.thnsw` placement from before `idx_watermark_lsn`.
                         let span_complete = index_span_with_handle_partitioned(
                             &sp,
                             &merkle.read_handle(),
@@ -4944,7 +4985,7 @@ impl TrajectDb {
                             &mut vector_partition_dims,
                             config.compression_profile,
                             config.auto_sketch_embeddings,
-                            true,
+                            false,
                         );
                         if !span_complete {
                             fulltext_complete = false;
@@ -6180,6 +6221,16 @@ impl TrajectDb {
 
         let cached_triggers = eval_lsm.all_triggers().unwrap_or_default();
         let tivf_path = idx_dir.join("vectors.tivf");
+        if !read_only {
+            // Repair any torn trailing frame left by a prior crash ONCE at open so runtime
+            // appends stay pure O(batch) without re-reading the log.
+            truncate_torn_ivf_exclusions_log_tail(&ivf_exclusions_log_path(&ivf_exclusions_path(
+                &storage_root,
+            )))?;
+            truncate_torn_ivf_exclusions_log_tail(&ivf_exclusions_log_path(
+                &ivf_remote_exclusions_path(&storage_root),
+            ))?;
+        }
         let ivf_journal = load_ivf_exclusions(&storage_root, active_kr)?;
         let remote_descriptor = load_remote_ivf_descriptor(&storage_root, active_kr);
         let remote_ivf_dim = remote_descriptor.as_ref().map(|d| d.dim);
@@ -6322,7 +6373,7 @@ impl TrajectDb {
         let mut ivf_delta_overflowed = loaded_delta.overflowed;
         if ivf_delta_overflowed {
             eprintln!(
-                "[trajectdb] warning: loaded IVF delta exceeded {} live updates; falling back to HNSW/exact scoring until the IVF index is rebuilt",
+                "[trajectdb] warning: loaded IVF delta exceeded {} live updates; falling back to HNSW until the IVF index is rebuilt",
                 ivf_delta::MAX_IVF_DELTA_IDS
             );
         }
@@ -6375,7 +6426,14 @@ impl TrajectDb {
                 let masked_in_ivf = ivf_vector
                     .as_ref()
                     .is_some_and(|v| v.is_deleted(sp.trace_id, sp.span_id));
-                if after_delta_wm || masked_in_ivf {
+                let already_in_delta =
+                    ivf_delta_set.contains(&pack_ivf_id(sp.trace_id, sp.span_id));
+                let should_note_at_open = if ivf_vector.is_some() {
+                    masked_in_ivf || already_in_delta
+                } else {
+                    after_delta_wm
+                };
+                if should_note_at_open {
                     let tags = extract_ivf_tenant_tags(sp);
                     let overflowed = ivf_delta::note_indexed_for_dim(
                         &mut ivf_delta_set,
@@ -6387,6 +6445,12 @@ impl TrajectDb {
                         tags,
                     );
                     if overflowed {
+                        if !ivf_delta_overflowed {
+                            eprintln!(
+                                "[trajectdb] warning: IVF delta exceeded {} live updates while folding WAL on open; falling back to HNSW until the IVF index is rebuilt",
+                                ivf_delta::MAX_IVF_DELTA_IDS
+                            );
+                        }
                         ivf_delta_overflowed = true;
                     }
                     ivf_delta_dirty = true;
@@ -6414,6 +6478,28 @@ impl TrajectDb {
         {
             ivf_delta_dirty = true;
         }
+        let mut linked_vector_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+        if let Ok(turns) = eval_lsm.all_voice_turns() {
+            for turn in turns {
+                if let Some(sid) = turn.span_id {
+                    linked_vector_ids.insert((turn.trace_id, sid));
+                }
+            }
+        }
+        if let Ok(assets) = eval_lsm.all_media_assets() {
+            for asset in assets {
+                if let Some(sid) = asset.span_id {
+                    linked_vector_ids.insert((asset.trace_id, sid));
+                }
+            }
+        }
+        if let Ok(actions) = eval_lsm.all_computer_actions() {
+            for action in actions {
+                if let Some(sid) = action.span_id {
+                    linked_vector_ids.insert((action.trace_id, sid));
+                }
+            }
+        }
         let indexes = Arc::new(RwLock::new(SecondaryIndexes {
             fulltext,
             fulltext_complete,
@@ -6421,6 +6507,7 @@ impl TrajectDb {
             vector_partitions,
             vector_partition_dims,
             skipped_explicit_dims,
+            linked_vector_ids,
             compression_profile: config.compression_profile,
             remote_ivf_dim,
             ivf_vector,
@@ -13331,24 +13418,36 @@ impl TrajectDb {
                                         } else {
                                             Ok(())
                                         };
-                                        // Persist `ivf_delta.bin` before background WAL pruning so
-                                        // updates checkpointed by background flushes survive crashes.
-                                        if db.config.stateless_s3.is_none()
-                                            && let Ok(mut idx) = db.indexes.write()
-                                            && (idx.ivf_delta_dirty
-                                                || !idx.ivf_delta.is_empty()
-                                                || idx.ivf_delta_overflowed)
-                                        {
-                                            let wm_lsn = db.columnar.flushed_lsn.max(job.target_lsn);
-                                            if save_ivf_delta_for_indexes(
-                                                &db.config.data_dir,
-                                                &idx,
-                                                wm_lsn,
-                                                kr.as_ref(),
-                                            )
-                                            .is_ok()
-                                            {
-                                                idx.ivf_delta_dirty = false;
+                                        // Drain queued async index items and persist
+                                        // `ivf_delta.bin` + `skipped_explicit_dims.json` before
+                                        // background WAL pruning so updates survive crashes.
+                                        if db.config.stateless_s3.is_none() {
+                                            db.indexer.sync_barrier();
+                                            if let Ok(mut idx) = db.indexes.write() {
+                                                if idx.ivf_delta_dirty
+                                                    || !idx.ivf_delta.is_empty()
+                                                    || idx.ivf_delta_overflowed
+                                                {
+                                                    let wm_lsn =
+                                                        db.columnar.flushed_lsn.max(job.target_lsn);
+                                                    if save_ivf_delta_for_indexes(
+                                                        &db.config.data_dir,
+                                                        &idx,
+                                                        wm_lsn,
+                                                        kr.as_ref(),
+                                                    )
+                                                    .is_ok()
+                                                    {
+                                                        idx.ivf_delta_dirty = false;
+                                                    }
+                                                }
+                                                if !idx.skipped_explicit_dims.is_empty() {
+                                                    let _ = save_skipped_explicit_dims(
+                                                        &db.config.data_dir.join("indexes"),
+                                                        &idx.skipped_explicit_dims,
+                                                        kr.as_ref(),
+                                                    );
+                                                }
                                             }
                                         }
                                         // Never prune archived history without a fresh PITR
@@ -15061,6 +15160,9 @@ impl TrajectDb {
                 if db.config.auto_sketch_embeddings {
                     let emb = embed_text_sketch(&search_txt, idx.vector.dim());
                     idx.vector.insert(asset.trace_id, sid, &emb);
+                    if asset.span_id.is_some() {
+                        idx.linked_vector_ids.insert((asset.trace_id, sid));
+                    }
                 }
                 idx.dirty = true;
             }
@@ -15234,6 +15336,9 @@ impl TrajectDb {
                 if db.config.auto_sketch_embeddings {
                     let emb = embed_text_sketch(&search_txt, idx.vector.dim());
                     idx.vector.insert(action.trace_id, sid, &emb);
+                    if action.span_id.is_some() {
+                        idx.linked_vector_ids.insert((action.trace_id, sid));
+                    }
                 }
                 idx.dirty = true;
             }
@@ -15335,11 +15440,17 @@ impl TrajectDb {
             if let Some(ref emb) = turn.embedding {
                 if emb.len() == idx.vector.dim() {
                     idx.vector.insert(turn.trace_id, sid, emb);
+                    if turn.span_id.is_some() {
+                        idx.linked_vector_ids.insert((turn.trace_id, sid));
+                    }
                     idx.dirty = true;
                 }
             } else if db.config.auto_sketch_embeddings && !search_txt.trim().is_empty() {
                 let emb = embed_text_sketch(&search_txt, idx.vector.dim());
                 idx.vector.insert(turn.trace_id, sid, &emb);
+                if turn.span_id.is_some() {
+                    idx.linked_vector_ids.insert((turn.trace_id, sid));
+                }
                 idx.dirty = true;
             }
         }
@@ -17328,7 +17439,22 @@ impl TrajectDb {
             self.query_as_role(query_sql, role)?
         };
         let now = now_unix_nanos();
-        let owner_role = if caller_is_admin { None } else { caller_low };
+        // Only superusers (or unauthenticated admin calls) omit `owner_role`; a non-superuser
+        // `can_admin` role still had its MV body filtered by its own RLS policies on SELECT, so
+        // recording its role as `owner_role` preserves owner readability and DEFINER refresh.
+        let caller_is_superuser = match role {
+            None => true,
+            Some(rname) => {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.eval_lsm
+                    .get_role(rname)?
+                    .is_some_and(|r| r.is_superuser)
+            }
+        };
+        let owner_role = if caller_is_superuser { None } else { caller_low };
         let mv = MaterializedView {
             name: name.to_string(),
             query_sql: query_sql.to_string(),
@@ -29512,6 +29638,12 @@ impl TrajectDb {
             } else {
                 false
             };
+            // Phase 5a already committed winning live rows into WAL + memtable; clear any
+            // superseded tombstone floors BEFORE a tombstone-hit flush writes `lww_tombstones.bin`
+            // so a crash after flush cannot leave a stale floor masking a committed live span.
+            for key in live_updates_to_prune.keys() {
+                db.lww_tombstones.remove(key);
+            }
             if mem_has_tombstone_hit {
                 flush_local_data_inner(&mut db, false)?;
             }
@@ -31238,6 +31370,9 @@ fn flush_local_data(
         )?;
     }
 
+    if db.config.stateless_s3.is_none() {
+        db.indexer.sync_barrier();
+    }
     if db.config.stateless_s3.is_none()
         && let Ok(mut idx) = db.indexes.write()
     {
@@ -31252,6 +31387,7 @@ fn flush_local_data(
             )?;
             save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
             save_secondary_vector_partitions(&idx.vector_partitions, &idx_dir, kr.as_ref())?;
+            save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
             if idx.sketches_current {
                 // Best effort: a missing or stale stamp only makes the next open rebuild the index.
                 let _ = write_sketch_input_stamp(
@@ -31262,6 +31398,8 @@ fn flush_local_data(
             let wm_final = idx_dir.join("watermark.lsn");
             write_watermark_atomic(&wm_final, &format!("{wm_lsn}\n"))?;
             idx.dirty = false;
+        } else if !idx.skipped_explicit_dims.is_empty() {
+            save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
         }
         // Always persist `ivf_delta.bin` before WAL checkpoint/pruning (including size-triggered
         // auto-flush and publisher flushes that pass `include_secondary_indexes = false`).
@@ -31709,6 +31847,74 @@ fn save_secondary_vector_partitions(
     }
     prune_stale_vector_partition_files(idx_dir, partitions);
     Ok(())
+}
+
+const SKIPPED_EXPLICIT_DIMS_FILE: &str = "skipped_explicit_dims.json";
+const SKIPPED_EXPLICIT_DIMS_AAD: &[u8] = b"trajectdb:skipped_explicit_dims:v1";
+
+pub(super) fn save_skipped_explicit_dims(
+    idx_dir: &Path,
+    dims: &HashSet<usize>,
+    key_ring: Option<&KeyRing>,
+) -> Result<()> {
+    let path = idx_dir.join(SKIPPED_EXPLICIT_DIMS_FILE);
+    if dims.is_empty() {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(idx_dir)?;
+    let mut sorted: Vec<usize> = dims.iter().copied().collect();
+    sorted.sort_unstable();
+    let json_arr = JsonValue::Array(sorted.into_iter().map(|d| JsonValue::Int(d as i64)).collect());
+    let plain = json_arr.to_canonical_string().into_bytes();
+    let disk_bytes = match key_ring {
+        Some(kr) if kr.has_master_key() => kr.encrypt(SKIPPED_EXPLICIT_DIMS_AAD, &plain)?,
+        _ => plain,
+    };
+    let tmp = idx_dir.join(format!(
+        ".{SKIPPED_EXPLICIT_DIMS_FILE}.{}.{}.tmp",
+        std::process::id(),
+        now_unix_nanos()
+    ));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&disk_bytes)?;
+        f.sync_data()?;
+    }
+    fs::rename(&tmp, &path)?;
+    let _ = crate::storage::kernel_io::sync_dir(idx_dir);
+    Ok(())
+}
+
+fn load_skipped_explicit_dims(idx_dir: &Path, key_ring: Option<&KeyRing>) -> HashSet<usize> {
+    let path = idx_dir.join(SKIPPED_EXPLICIT_DIMS_FILE);
+    let Ok(raw) = fs::read(&path) else {
+        return HashSet::new();
+    };
+    let plain = if crate::crypto::aead::is_aead_envelope(&raw) {
+        let Some(kr) = key_ring.filter(|k| k.has_master_key()) else {
+            return HashSet::new();
+        };
+        let Ok(dec) = kr.decrypt(SKIPPED_EXPLICIT_DIMS_AAD, &raw) else {
+            return HashSet::new();
+        };
+        dec
+    } else {
+        raw
+    };
+    let Ok(s) = std::str::from_utf8(&plain) else {
+        return HashSet::new();
+    };
+    let Ok(JsonValue::Array(items)) = crate::codec::json::parse(s) else {
+        return HashSet::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| v.as_i64().filter(|&n| n > 0).map(|n| n as usize))
+        .collect()
 }
 
 fn prune_stale_vector_partition_files(
@@ -33725,8 +33931,8 @@ fn load_ivf_remote_exclusions(
 }
 
 const IVF_EXCLUSIONS_LOG_FRAME_MAGIC: &[u8; 4] = b"TIVL";
-/// Compact the append-only exclusion delta log into the base `.bin` snapshot once the log
-/// exceeds this byte threshold, bounding both per-write cost and on-disk history growth.
+/// Minimum byte threshold before compacting the append-only exclusion delta log into the base
+/// `.bin` snapshot (the actual threshold is `max(64 KiB, bin_bytes)` for O(1) amortized write cost).
 const IVF_EXCLUSIONS_LOG_COMPACT_BYTES: u64 = 64 * 1024;
 
 fn ivf_exclusions_log_path(bin_path: &Path) -> PathBuf {
@@ -33866,9 +34072,10 @@ fn truncate_torn_ivf_exclusions_log_tail(log_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Append a single incremental delta frame to the companion `.log` file in O(batch) I/O,
-/// truncating any torn trailing frame first, and compacting back into the deduplicated `.bin`
-/// snapshot once the `.log` reaches `max(64 KiB, bin_bytes)` (O(1) amortized write cost).
+/// Append a single incremental delta frame to the companion `.log` file in O(batch) I/O
+/// (any torn trailing frame from a prior crash is truncated once at `TrajectDb::open`),
+/// compacting back into the deduplicated `.bin` snapshot once the `.log` reaches
+/// `max(64 KiB, bin_bytes)` for O(1) amortized write cost per exclusion.
 fn append_ivf_exclusions_delta_file(
     data_dir: &Path,
     bin_path: &Path,
@@ -33915,9 +34122,6 @@ fn append_ivf_exclusions_delta_file(
 
     let log_path = ivf_exclusions_log_path(bin_path);
     let existed = log_path.exists();
-    if existed {
-        truncate_torn_ivf_exclusions_log_tail(&log_path)?;
-    }
     {
         use std::io::Write;
         let mut f = fs::OpenOptions::new()
@@ -34148,15 +34352,53 @@ fn save_ivf_exclusions_file(
     Ok(())
 }
 
+enum IvfExclusionFileSnapshot {
+    Absent,
+    /// O(1) rollback handle when the upcoming write only appends a delta frame to `.log` without
+    /// triggering compaction: rolling back truncates the `.log` back to `prev_log_len`.
+    AppendLog {
+        log_path: PathBuf,
+        prev_log_len: u64,
+    },
+    Full(IvfExclusionJournal),
+}
+
+fn snapshot_one_ivf_exclusion_file(
+    bin_path: &Path,
+    aad: &[u8],
+    allow_append_log: bool,
+    est_frame_bytes: u64,
+    key_ring: Option<&KeyRing>,
+) -> Result<IvfExclusionFileSnapshot> {
+    if !bin_path.exists() {
+        return Ok(IvfExclusionFileSnapshot::Absent);
+    }
+    let bin_len = fs::metadata(bin_path).map(|m| m.len()).unwrap_or(0);
+    if allow_append_log && bin_len >= 1024 {
+        let log_path = ivf_exclusions_log_path(bin_path);
+        let prev_log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let compact_threshold = IVF_EXCLUSIONS_LOG_COMPACT_BYTES.max(bin_len);
+        if prev_log_len.saturating_add(est_frame_bytes) < compact_threshold {
+            return Ok(IvfExclusionFileSnapshot::AppendLog {
+                log_path,
+                prev_log_len,
+            });
+        }
+    }
+    Ok(IvfExclusionFileSnapshot::Full(load_ivf_exclusions_file(
+        bin_path, aad, key_ring,
+    )?))
+}
+
 /// State saved by `SpanDeletePlan::persist` before it journals one delete batch: the journal
-/// file, and the ids the batch is about to note in each in-flight admin `.tivf` build capture
-/// that the capture does not hold yet. A batch that fails before it removes any row rolls back
-/// both. Restoring only the file would let the build install mask those live vectors and
-/// journal them as pending, so the next rebuild or reopen would compact them out (`TRA-22`).
+/// rollback handles, and the ids the batch is about to note in each in-flight admin `.tivf` build
+/// capture that the capture does not hold yet. A batch that fails before it removes any row rolls
+/// back both. In append-only `.log` mode (without compaction), snapshotting inspects only file
+/// lengths (O(1), zero full-journal disk reads).
 struct IvfExclusionSnapshot {
-    journal: Option<IvfExclusionJournal>,
+    journal: IvfExclusionFileSnapshot,
     /// `ivf_exclusions_remote.bin`, which the batch appends to as well when it exists.
-    remote_journal: Option<IvfExclusionJournal>,
+    remote_journal: IvfExclusionFileSnapshot,
     capture_adds: Vec<(u64, HashSet<[u8; 24]>)>,
 }
 
@@ -34167,16 +34409,25 @@ fn snapshot_ivf_exclusions(
     add_ids: &HashSet<[u8; 24]>,
     key_ring: Option<&KeyRing>,
 ) -> Result<IvfExclusionSnapshot> {
-    let journal = if ivf_exclusions_path(data_dir).exists() {
-        Some(load_ivf_exclusions(data_dir, key_ring)?)
-    } else {
-        None
-    };
-    let remote_journal = if ivf_remote_exclusions_path(data_dir).exists() {
-        Some(load_ivf_remote_exclusions(data_dir, key_ring)?)
-    } else {
-        None
-    };
+    let tivf_exists = data_dir.join("indexes").join("vectors.tivf").exists();
+    // Conservative upper bound on the appended frame size (plain + AEAD envelope + framing).
+    let est_frame_bytes = (add_ids.len() as u64)
+        .saturating_mul(24)
+        .saturating_add(256);
+    let journal = snapshot_one_ivf_exclusion_file(
+        &ivf_exclusions_path(data_dir),
+        IVF_EXCLUSIONS_AAD,
+        !tivf_exists,
+        est_frame_bytes,
+        key_ring,
+    )?;
+    let remote_journal = snapshot_one_ivf_exclusion_file(
+        &ivf_remote_exclusions_path(data_dir),
+        IVF_REMOTE_EXCLUSIONS_AAD,
+        true,
+        est_frame_bytes,
+        key_ring,
+    )?;
     Ok(IvfExclusionSnapshot {
         journal,
         remote_journal,
@@ -34190,14 +34441,34 @@ fn restore_ivf_exclusions_snapshot(
     key_ring: Option<&KeyRing>,
 ) -> Result<()> {
     forget_ivf_build_exclusions(snap.capture_adds);
+    let restore_log = |log_path: PathBuf, prev_log_len: u64| -> Result<()> {
+        if prev_log_len == 0 {
+            if log_path.exists() {
+                fs::remove_file(&log_path)?;
+            }
+        } else if log_path.exists() {
+            let f = fs::OpenOptions::new().write(true).open(&log_path)?;
+            f.set_len(prev_log_len)?;
+            f.sync_data()?;
+        }
+        Ok(())
+    };
     // A delete batch appends to the remote journal only when it exists, never creating it.
     let remote_res = match snap.remote_journal {
-        Some(j) => save_ivf_remote_exclusions(data_dir, &j, key_ring),
-        None => Ok(()),
+        IvfExclusionFileSnapshot::Absent => Ok(()),
+        IvfExclusionFileSnapshot::AppendLog {
+            log_path,
+            prev_log_len,
+        } => restore_log(log_path, prev_log_len),
+        IvfExclusionFileSnapshot::Full(j) => save_ivf_remote_exclusions(data_dir, &j, key_ring),
     };
     let local_res = match snap.journal {
-        Some(j) => save_ivf_exclusions_atomic(data_dir, &j, key_ring),
-        None => clear_ivf_exclusions(data_dir),
+        IvfExclusionFileSnapshot::Absent => clear_ivf_exclusions(data_dir),
+        IvfExclusionFileSnapshot::AppendLog {
+            log_path,
+            prev_log_len,
+        } => restore_log(log_path, prev_log_len),
+        IvfExclusionFileSnapshot::Full(j) => save_ivf_exclusions_atomic(data_dir, &j, key_ring),
     };
     local_res.and(remote_res)
 }
@@ -34777,6 +35048,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         vector: mut new_vec,
         vector_partitions: new_parts,
         vector_partition_dims: new_part_dims,
+        skipped_explicit_dims: new_skipped_dims,
         excluded: mut ivf_excluded_ids,
     } = secondary_rebuild::Sources::capture(db).build()?;
     let existing_ivf = db
@@ -34900,6 +35172,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         idx.vector = new_vec;
         idx.vector_partitions = new_parts;
         idx.vector_partition_dims = new_part_dims;
+        idx.skipped_explicit_dims = new_skipped_dims;
         idx.sketches_current = true;
         idx.ivf_vector = match &ivf_res {
             Ok(v) => v.clone(),
@@ -34937,6 +35210,11 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
             carried_overflowed && (idx.ivf_vector.is_some() || remote_dim.is_some());
         if !db.config.read_only {
             let wm = db.columnar.flushed_lsn.max(db.wal.last_lsn());
+            let _ = save_skipped_explicit_dims(
+                &db.config.data_dir.join("indexes"),
+                &idx.skipped_explicit_dims,
+                active_kr.as_ref(),
+            );
             let _ = save_ivf_delta_for_indexes(&db.config.data_dir, &idx, wm, active_kr.as_ref());
             idx.ivf_delta_dirty = false;
         }
@@ -43242,7 +43520,7 @@ fn index_span_into_secondary_indexes(
         let tags = extract_ivf_tenant_tags(sp);
         idx.upsert_explicit_embedding(sp.trace_id, sp.span_id, emb, tags, false, track_ivf_delta);
     } else {
-        idx.remove_span_vector_identity(sp.trace_id, sp.span_id);
+        idx.remove_span_vector_identity_preserving_linked(sp.trace_id, sp.span_id);
     }
     let need_ft = idx.fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS;
     let need_sketch = !has_explicit_emb

@@ -13720,8 +13720,9 @@ impl PgMirrorRunner {
                     sql_conn.simple_query(
                         "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
                     )?;
-                    self.sink
-                        .execute_ddl(&format!("TRUNCATE TABLE IF EXISTS `{target_table}`"))?;
+                    // Defer `TRUNCATE TABLE` to `backfill_table_consistent` (after schema &
+                    // generated-column introspection succeeds) so a validation refusal never
+                    // empties the destination table.
                     let copied = self.backfill_table_consistent(
                         &mut sql_conn,
                         &effective_rel.namespace,

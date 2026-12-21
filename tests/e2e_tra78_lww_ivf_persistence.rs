@@ -1676,13 +1676,20 @@ fn rest_vectors_search_explicit_3d_sql_cosine_control_and_dim_cap_400() {
     );
 
     // 2. Dimensions exceeding the 64-partition cap fail closed with HTTP 400 (never silent 200 empty).
+    // Assign larger trace IDs to dims 5..=68 (64 dims) than 69..=70 so BOTH chronological live
+    // ingest AND newest-first (reverse-trace-order) maintenance rebuild deterministically skip dim 70.
     for extra_dim in 5usize..=70 {
         let mut emb = vec![0.0f32; extra_dim];
         emb[0] = 1.0;
-        let tid = TraceId::new_random();
-        let sid = SpanId::new_random();
-        db.ingest_spans(vec![mk_plain_emb_span(tid, sid, "cap", emb)])
-            .unwrap();
+        let tid_num: u128 = if extra_dim <= 68 {
+            0x2000 + extra_dim as u128
+        } else {
+            0x1000 + extra_dim as u128
+        };
+        let tid = TraceId::from_hex(&format!("{tid_num:032x}")).unwrap();
+        let sid = SpanId::from_hex(&format!("{:016x}", extra_dim as u64)).unwrap();
+        let sp = mk_plain_emb_span(tid, sid, "cap", emb);
+        db.ingest_spans(vec![sp]).unwrap();
     }
     let skipped_vec = vec![1.0f32; 70];
     let skipped_body = format!(
@@ -1702,7 +1709,7 @@ fn rest_vectors_search_explicit_3d_sql_cosine_control_and_dim_cap_400() {
             path: "/api/v1/vectors/search".into(),
             query: String::new(),
             headers: std::collections::HashMap::new(),
-            body: skipped_body.into_bytes(),
+            body: skipped_body.clone().into_bytes(),
         },
     );
     assert_eq!(
@@ -1712,21 +1719,120 @@ fn rest_vectors_search_explicit_3d_sql_cosine_control_and_dim_cap_400() {
         cap_resp.status,
         String::from_utf8_lossy(&cap_resp.body)
     );
+
+    // 3. Linked multimodal vector (voice turn under a span ID) must NOT be evicted when a span
+    //    without an explicit embedding is later re-ingested under that same `(trace_id, span_id)`.
+    let (t_voice, s_voice) = (TraceId::new_random(), SpanId::new_random());
+    let mut voice_emb = vec![0.0f32; 128];
+    voice_emb[7] = 1.0;
+    let vt = trajectdb::multimodal::voice::VoiceTurn {
+        turn_id: "turn_linked_1".into(),
+        session_id: "sess_1".into(),
+        trace_id: t_voice,
+        span_id: Some(s_voice),
+        turn_index: 1,
+        spoken_text: "hello linked voice".into(),
+        generated_text: String::new(),
+        embedding: Some(voice_emb.clone()),
+        ..Default::default()
+    };
+    db.put_voice_turn(vt).unwrap();
+    // Re-ingest a span with the same `(t_voice, s_voice)` and NO embedding.
+    let mut plain_sp = mk_plain_emb_span(t_voice, s_voice, "span_without_emb", vec![]);
+    plain_sp.embedding = None;
+    db.ingest_spans(vec![plain_sp]).unwrap();
+    let voice_out = db
+        .search_vector_index(&voice_emb, 3, 4, None, false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        voice_out.hits.iter().any(|h| h.span_id == s_voice && h.distance < 1e-4),
+        "linked voice-turn vector must survive embedding-less span ingest: {:?}",
+        voice_out.hits
+    );
+
+    // 4. HTTP 400 for skipped widths must survive flush, reopen, AND maintenance rebuild!
+    db.flush().unwrap();
+    drop(db);
+    let db_reopen = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let cap_reopen = handle_request(
+        &db_reopen,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/vectors/search".into(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: skipped_body.clone().into_bytes(),
+        },
+    );
+    assert_eq!(
+        cap_reopen.status,
+        400,
+        "skipped partition dimension must still return HTTP 400 after reopen, got {}: {}",
+        cap_reopen.status,
+        String::from_utf8_lossy(&cap_reopen.body)
+    );
+    db_reopen.rebuild_secondary_indexes().unwrap();
+    // Maintenance rebuild visits newer timestamps (67..=5, 3) first and skips 68..=70 again,
+    // persisting `skipped_explicit_dims.json` so dim 70 returns HTTP 400 both immediately after
+    // rebuild and after a subsequent reopen!
+    let cap_rebuilt = handle_request(
+        &db_reopen,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/vectors/search".into(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: skipped_body.clone().into_bytes(),
+        },
+    );
+    assert_eq!(
+        cap_rebuilt.status,
+        400,
+        "skipped partition dimension must still return HTTP 400 after maintenance rebuild, got {}: {}",
+        cap_rebuilt.status,
+        String::from_utf8_lossy(&cap_rebuilt.body)
+    );
+    drop(db_reopen);
+    let db_reopen2 = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let cap_reopen2 = handle_request(
+        &db_reopen2,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/vectors/search".into(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: skipped_body.into_bytes(),
+        },
+    );
+    assert_eq!(
+        cap_reopen2.status,
+        400,
+        "rebuilt skipped_explicit_dims must persist across reopen, got {}: {}",
+        cap_reopen2.status,
+        String::from_utf8_lossy(&cap_reopen2.body)
+    );
 }
 
 #[test]
 fn ivf_delta_auto_flush_trace_reuse_crash_newest_first_and_exclusions_log_torn_tail() {
     let dir = TempDirGuard::new("ivf_delta_autoflush_torn_log");
     let build_dir = dir.0.join("build_src");
-    let data_dir = dir.0.join("db");
+    let auto_dir = dir.0.join("db_auto");
+    let purge_dir = dir.0.join("db_purge");
+    let multi_dir = dir.0.join("db_multi");
+    let torn_dir = dir.0.join("db_torn");
+    let local_dir = dir.0.join("db_local");
     let obj_dir = dir.0.join("obj");
-    fs::create_dir_all(&build_dir).unwrap();
-    fs::create_dir_all(&data_dir).unwrap();
+    for d in [&build_dir, &auto_dir, &purge_dir, &multi_dir, &torn_dir, &local_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
     let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
 
     let (t_auto, s_auto) = (TraceId::new_random(), SpanId::new_random());
     let (t_purge, s_old) = (TraceId::new_random(), SpanId::new_random());
     let s_reused = SpanId::new_random();
+    let (t_torn, s_torn) = (TraceId::new_random(), SpanId::new_random());
     let (t_multi, s_multi) = (TraceId::new_random(), SpanId::new_random());
 
     let remote_bytes = {
@@ -1745,6 +1851,12 @@ fn ivf_delta_auto_flush_trace_reuse_crash_newest_first_and_exclusions_log_torn_t
                     tenant_id: String::new(),
                     vector: vec![0.0, 1.0, 0.0, 0.0],
                 },
+                IvfVectorItem {
+                    trace_id: t_torn,
+                    span_id: s_torn,
+                    tenant_id: String::new(),
+                    vector: vec![0.0, 0.0, 0.0, 1.0],
+                },
             ],
             &IvfBuildConfig {
                 dim: 4,
@@ -1762,20 +1874,27 @@ fn ivf_delta_auto_flush_trace_reuse_crash_newest_first_and_exclusions_log_torn_t
         .unwrap()
     };
 
-    // 1. Auto-flush persistence + purged-trace reuse across reopen without flush.
+    // 1. Auto-flush + crash with stale persisted `vectors_d4.thnsw` (NOT deleted, NO explicit flush
+    //    after v2!): persisted `.thnsw` holds v1 ([1,0,0,0]) while auto-flushed segment holds v2
+    //    ([0,0,1,0]). Open catch-up must replace v1 with v2 so delta scores v2, NOT v1!
     {
-        let mut cfg = DbConfig::new(&data_dir);
+        let mut cfg = DbConfig::new(&auto_dir);
         cfg.span_memtable_flush_rows = 2;
         let db = TrajectDb::open(cfg).unwrap();
-        db.ingest_spans_lww(vec![
-            mk_lww_emb_span(t_auto, s_auto, "a_v1", 1, Some(vec![1.0, 0.0, 0.0, 0.0]), 1_000),
-            mk_lww_emb_span(t_purge, s_old, "p_old", 1, Some(vec![0.0, 1.0, 0.0, 0.0]), 1_000),
-        ])
+        db.ingest_spans_lww(vec![mk_lww_emb_span(
+            t_auto,
+            s_auto,
+            "a_v1",
+            1,
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            1_000,
+        )])
         .unwrap();
+        db.flush().unwrap(); // Persists `vectors_d4.thnsw` containing v1 ([1,0,0,0])!
         db.attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store.clone())
             .unwrap();
-
-        // Update t_auto + ingest filler to trigger size-based auto-flush (NO explicit db.flush()!).
+        // Update s_auto to v2 ([0,0,1,0]) + filler -> triggers size-based auto-flush ONLY
+        // (saves `ivf_delta.bin` + segment, leaves `vectors_d4.thnsw` at v1). NO `db.flush()`!
         db.ingest_spans_lww(vec![
             mk_lww_emb_span(t_auto, s_auto, "a_v2", 2, Some(vec![0.0, 0.0, 1.0, 0.0]), 2_000),
             mk_lww_emb_span(
@@ -1783,14 +1902,50 @@ fn ivf_delta_auto_flush_trace_reuse_crash_newest_first_and_exclusions_log_torn_t
                 SpanId::new_random(),
                 "filler",
                 1,
-                Some(vec![0.0, 0.0, 0.0, 1.0]),
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
                 2_000,
             ),
         ])
         .unwrap();
+        // Drop immediately (simulate crash right after auto-flush).
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&auto_dir)).unwrap();
+        db.attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store.clone())
+            .unwrap();
+        let (h_v2, _) = db.search_vector_ivf(&[0.0, 0.0, 1.0, 0.0], 5, 4, None).unwrap();
+        assert_eq!(
+            h_v2.first().map(|h| h.span_id),
+            Some(s_auto),
+            "auto-flushed IVF delta update must be found at v2 vector after crash: {h_v2:?}"
+        );
+        assert!(
+            h_v2[0].distance < 1e-4,
+            "auto-flushed delta must score v2 ([0,0,1,0]), not stale v1: {:?}",
+            h_v2[0]
+        );
+        let (h_v1, _) = db.search_vector_ivf(&[1.0, 0.0, 0.0, 0.0], 5, 4, None).unwrap();
+        assert!(
+            !h_v1.iter().any(|h| h.span_id == s_auto && h.distance < 0.5),
+            "superseded v1 vector must not match at distance < 0.5: {h_v1:?}"
+        );
+    }
 
-        // Purge t_purge and immediately reuse it with s_reused, then reattach (saves delta at WAL head
-        // without columnar flush) and drop without calling db.flush()!
+    // 2. Pre-watermark WAL purge replay: purge t_purge, reuse with s_reused, save delta via
+    //    reattach WITHOUT flushing columnar past the purge, drop, reopen twice!
+    {
+        let db = TrajectDb::open(DbConfig::new(&purge_dir)).unwrap();
+        db.ingest_spans_lww(vec![mk_lww_emb_span(
+            t_purge,
+            s_old,
+            "p_old",
+            1,
+            Some(vec![0.0, 1.0, 0.0, 0.0]),
+            1_000,
+        )])
+        .unwrap();
+        db.attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store.clone())
+            .unwrap();
         db.purge_trace(&t_purge).unwrap();
         db.ingest_spans_lww(vec![mk_lww_emb_span(
             t_purge,
@@ -1801,10 +1956,27 @@ fn ivf_delta_auto_flush_trace_reuse_crash_newest_first_and_exclusions_log_torn_t
             3_000,
         )])
         .unwrap();
+        // Reattach saves `ivf_delta.bin` at WAL head while `purge_trace` remains replayable in WAL!
         db.attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store.clone())
             .unwrap();
+        // Drop WITHOUT `db.flush()`.
+    }
+    for round in 0..2 {
+        let db = TrajectDb::open(DbConfig::new(&purge_dir)).unwrap();
+        db.attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store.clone())
+            .unwrap();
+        let (h_reuse, _) = db.search_vector_ivf(&[0.0, 1.0, 0.0, 0.0], 5, 4, None).unwrap();
+        assert_eq!(
+            h_reuse.first().map(|h| h.span_id),
+            Some(s_reused),
+            "round {round}: purged-trace reuse must survive pre-watermark WAL purge replay: {h_reuse:?}"
+        );
+    }
 
-        // Newest-first check: write two plain versions of (t_multi, s_multi) into two segments.
+    // 3. Newest-first 2-segment rebuild (NO WAL shortcut): BOTH old_ver and new_ver flushed to
+    //    separate segments, `.thnsw` deleted so open rebuilds purely from segments!
+    {
+        let db = TrajectDb::open(DbConfig::new(&multi_dir)).unwrap();
         db.ingest_spans(vec![mk_plain_emb_span(
             t_multi,
             s_multi,
@@ -1812,7 +1984,7 @@ fn ivf_delta_auto_flush_trace_reuse_crash_newest_first_and_exclusions_log_torn_t
             vec![1.0, 0.0, 0.0],
         )])
         .unwrap();
-        db.flush().unwrap();
+        db.flush().unwrap(); // Segment 1: old_ver
         db.ingest_spans(vec![mk_plain_emb_span(
             t_multi,
             s_multi,
@@ -1820,48 +1992,32 @@ fn ivf_delta_auto_flush_trace_reuse_crash_newest_first_and_exclusions_log_torn_t
             vec![0.0, 0.0, 1.0],
         )])
         .unwrap();
-        // Do NOT call flush after the last write; also remove persisted HNSW to force full open catch-up.
+        db.flush().unwrap(); // Segment 2: new_ver (WAL now empty!)
     }
-    let _ = fs::remove_file(data_dir.join("indexes").join("vectors_d3.thnsw"));
-    let _ = fs::remove_file(data_dir.join("indexes").join("vectors.thnsw"));
-
-    // Reopen twice (second reopen simulates crash right after open-time delta save without flush).
-    for round in 0..2 {
-        let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
-        db.attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store.clone())
-            .unwrap();
-        let (h_auto, _) = db.search_vector_ivf(&[0.0, 0.0, 1.0, 0.0], 5, 4, None).unwrap();
-        assert_eq!(
-            h_auto.first().map(|h| h.span_id),
-            Some(s_auto),
-            "round {round}: auto-flushed IVF delta update must survive reopen"
-        );
-        let (h_reuse, _) = db.search_vector_ivf(&[0.0, 1.0, 0.0, 0.0], 5, 4, None).unwrap();
-        assert_eq!(
-            h_reuse.first().map(|h| h.span_id),
-            Some(s_reused),
-            "round {round}: purged-trace reuse must not be wiped by pre-watermark WAL purge replay"
-        );
-        // Newest-first rebuild must keep `new_ver` ([0,0,1]), NOT `old_ver` ([1,0,0]).
+    let _ = fs::remove_file(multi_dir.join("indexes").join("vectors_d3.thnsw"));
+    let _ = fs::remove_file(multi_dir.join("indexes").join("vectors.thnsw"));
+    {
+        let db = TrajectDb::open(DbConfig::new(&multi_dir)).unwrap();
         let out3 = db
             .search_vector_index(&[0.0, 0.0, 1.0], 3, 4, None, false)
             .unwrap()
             .unwrap();
-        assert_eq!(out3.hits[0].span_id, s_multi);
+        assert_eq!(out3.hits.first().map(|h| h.span_id), Some(s_multi));
         assert!(
             out3.hits[0].distance < 1e-5,
-            "round {round}: newest-first open rebuild must keep newest vector, got {:?}",
+            "newest-first 2-segment rebuild must keep segment-2 new_ver ([0,0,1]), got {:?}",
             out3.hits[0]
         );
     }
 
-    // 2. Exclusion journal `.log` creation (>1 KiB), torn trailing frame truncation before next
-    //    append, and reopen recovery.
+    // 4. Exclusion journal `.log` (>1 KiB), crash leaving a short torn trailing frame (len=16,
+    //    5 bytes written -> smaller than the next 44-byte frame so without truncation a subsequent
+    //    append WOULD corrupt the log!), open-time truncation, subsequent delete of `s_torn`, and
+    //    verification that `s_torn` IS journaled & masked on reopen!
     {
-        let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&torn_dir)).unwrap();
         db.attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store.clone())
             .unwrap();
-        // Exceed the 1 KiB threshold (~50 unique 24-byte IDs) so companion `ivf_exclusions.log` is created.
         let mut batch = Vec::new();
         for i in 0..80u64 {
             let tid = TraceId::from_hex(&format!("{:032x}", 0xA000 + i)).unwrap();
@@ -1869,36 +2025,87 @@ fn ivf_delta_auto_flush_trace_reuse_crash_newest_first_and_exclusions_log_torn_t
             batch.push(mk_lww_span(tid, sid, "ex", 2, Some(1), 10_000));
         }
         db.ingest_spans_lww(batch).unwrap();
-        // One more delete triggers append to `.log` now that `.bin >= 1 KiB`.
         let extra_t = TraceId::from_hex("0000000000000000000000000000f001").unwrap();
         let extra_s = SpanId::from_hex("000000000000f001").unwrap();
         db.ingest_spans_lww(vec![mk_lww_span(extra_t, extra_s, "ex_log", 2, Some(1), 10_001)])
             .unwrap();
-
-        let log_path = data_dir.join("ivf_exclusions.log");
         assert!(
-            log_path.exists(),
+            torn_dir.join("ivf_exclusions.log").exists(),
             "ivf_exclusions.log must be created once base .bin exceeds 1 KiB"
         );
-        // Simulate crash mid-append: write a torn trailing frame (magic + length 64 + only 5 bytes).
-        {
-            use std::io::Write;
-            let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
-            f.write_all(b"TIVL").unwrap();
-            f.write_all(&64u32.to_le_bytes()).unwrap();
-            f.write_all(&[1, 2, 3, 4, 5]).unwrap();
-            f.sync_data().unwrap();
-        }
-        // Next append must truncate the torn tail instead of writing after garbage.
-        let after_t = TraceId::from_hex("0000000000000000000000000000f002").unwrap();
-        let after_s = SpanId::from_hex("000000000000f002").unwrap();
-        db.ingest_spans_lww(vec![mk_lww_span(after_t, after_s, "after_torn", 2, Some(1), 10_002)])
+    }
+    // Simulate crash mid-append: write a torn frame whose declared length (16) is shorter than
+    // the next 44-byte frame so failing to truncate on open would cause a CRC/magic error!
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(torn_dir.join("ivf_exclusions.log"))
+            .unwrap();
+        f.write_all(b"TIVL").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&[1, 2, 3, 4, 5]).unwrap();
+        f.sync_data().unwrap();
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&torn_dir))
+            .expect("open must truncate torn ivf_exclusions.log tail cleanly");
+        db.attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store.clone())
+            .unwrap();
+        // Now delete `s_torn` (which exists in remote IVF at [0,0,0,1]) — appends after truncation.
+        db.ingest_spans_lww(vec![mk_lww_span(t_torn, s_torn, "del_torn", 2, Some(1), 10_002)])
             .unwrap();
     }
-    // Reopen MUST succeed cleanly (no Corruption error from torn frame + subsequent append!).
-    let db_after_torn = TrajectDb::open(DbConfig::new(&data_dir))
-        .expect("reopen after torn ivf_exclusions.log tail + subsequent append must succeed");
-    db_after_torn
-        .attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store)
+    {
+        let db = TrajectDb::open(DbConfig::new(&torn_dir))
+            .expect("reopen after post-truncation append must succeed without Corruption");
+        db.attach_remote_ivf_vector_index("remote/autoflush4d.tivf", remote_bytes, store)
+            .unwrap();
+        let (h_torn, _) = db.search_vector_ivf(&[0.0, 0.0, 0.0, 1.0], 5, 4, None).unwrap();
+        assert!(
+            !h_torn.iter().any(|h| h.span_id == s_torn),
+            "s_torn appended after torn-tail recovery must be journaled and masked: {h_torn:?}"
+        );
+    }
+
+    // 5. Local IVF ordinary post-build ingest must NOT enter `ivf_delta` or trip overflow,
+    //    keeping `require_ivf = true` answering from IVF.
+    {
+        let db = TrajectDb::open(DbConfig::new(&local_dir)).unwrap();
+        let (t0, s0) = (TraceId::new_random(), SpanId::new_random());
+        db.build_ivf_vector_index(
+            &[IvfVectorItem {
+                trace_id: t0,
+                span_id: s0,
+                tenant_id: String::new(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+            }],
+            &IvfBuildConfig {
+                dim: 4,
+                nlist: 1,
+                metric: trajectdb::storage::vector::DistanceMetric::Cosine,
+                ..Default::default()
+            },
+        )
         .unwrap();
+        let mut new_spans = Vec::new();
+        for i in 0..32u64 {
+            new_spans.push(mk_plain_emb_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                &format!("brand_new_{i}"),
+                vec![0.0, 1.0, 0.0, 0.0],
+            ));
+        }
+        db.ingest_spans(new_spans).unwrap();
+        let out = db
+            .search_vector_index(&[1.0, 0.0, 0.0, 0.0], 5, 4, None, true)
+            .unwrap()
+            .expect("require_ivf must stay served by local IVF after ordinary post-build inserts");
+        assert_eq!(out.index.as_str(), "ivf");
+        assert!(
+            !local_dir.join("indexes").join("ivf_delta.bin").exists(),
+            "ordinary post-build inserts on local IVF must not populate ivf_delta"
+        );
+    }
 }

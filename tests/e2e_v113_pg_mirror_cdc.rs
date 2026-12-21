@@ -1114,7 +1114,7 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
 
     // Setup tables testing:
     //  - NUMERIC(38, 12) lossless precision
-    //  - GENERATED ALWAYS AS (...) STORED skipped cleanly during snapshot & WAL
+    //  - GENERATED ALWAYS AS (...) STORED rejected when unpublished and excluded cleanly via a PG 15+ publication column list
     //  - SET STORAGE EXTERNAL 36 KiB TOAST for same-TX INSERT+UPDATE 'u' & PK-change + 'u' TOAST
     //  - Two-table mid-snapshot crash recovery (t_alpha + t_beta)
     //  - Keyless table & cross-schema collision fail-closed guards
@@ -1140,7 +1140,8 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
         CREATE TABLE s1.dup_tbl (id BIGINT PRIMARY KEY, v TEXT);
         CREATE TABLE s2.dup_tbl (id BIGINT PRIMARY KEY, v TEXT);
 
-        CREATE PUBLICATION rt_pub FOR TABLE rt_ledger, rt_alpha, rt_beta;
+        CREATE PUBLICATION rt_pub_gencol_unlisted FOR TABLE rt_ledger;
+        CREATE PUBLICATION rt_pub FOR TABLE rt_ledger (id, amount, status, big_blob), rt_alpha, rt_beta;
         "#,
     );
 
@@ -1181,6 +1182,24 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
         assert!(
             matches!(err, DbError::InvalidArgument(_)) && err.to_string().contains("no PRIMARY KEY"),
             "expected keyless table fail-closed InvalidArgument, got {err:?}"
+        );
+    }
+
+    // --- Guard 1b: Unpublished STORED generated column without column list MUST fail closed! ---
+    {
+        let cfg = make_cfg(
+            "rt_slot_gencol",
+            "rt_pub_gencol_unlisted",
+            vec![],
+            dir.join("gencol.pgcd"),
+        );
+        let r = PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap();
+        let err = r.run_single_session(&AtomicBool::new(false)).unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(_))
+                && err.to_string().contains("rt_ledger")
+                && err.to_string().contains("computed_tag"),
+            "expected unpublished generated column fail-closed InvalidArgument, got {err:?}"
         );
     }
 

@@ -972,22 +972,12 @@ fn is_known_builtin_table(table: &str) -> bool {
     )
 }
 
-/// Return `true` when `name` matches a built-in (virtual, system, or domain) table name or alias.
+/// Return `true` when `name` matches a built-in table name or alias refused by legacy `CREATE TABLE`.
 pub(crate) fn is_known_builtin_table_name(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
-    is_known_builtin_table(&low)
+    low.starts_with("system.")
         || crate::engine::is_builtin_table_name(&low)
-        || crate::storage::custom_tables::is_reserved_table_name(&low)
         || normalize_builtin_extensible_table(&low).is_some()
-        || matches!(
-            low.as_str(),
-            "media_chunks"
-                | "plan_graphs"
-                | "dictionaries"
-                | "alerts"
-                | "branches"
-                | "rollups"
-        )
 }
 
 /// Return `true` when `name` refers to a known built-in table or a materialized/live view
@@ -8122,7 +8112,7 @@ pub(crate) fn execute_statement_inner(
                             new_name,
                         } => {
                             if old_name != new_name
-                                && !crate::cluster::apply_level::replicated_apply_below(
+                                && crate::cluster::apply_level::apply_semantics_at_least(
                                     crate::cluster::apply_level::LEVEL_MV_RENAME_COLUMN_GUARD,
                                 )
                             {

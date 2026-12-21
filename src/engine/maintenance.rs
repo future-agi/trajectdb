@@ -424,6 +424,7 @@ impl TrajectDb {
             super::ivf_delta::prune_tenants(&mut ivf_delta_tenants, &ivf_delta);
             let ivf_delta_overflowed =
                 carried_overflowed && (next_ivf.is_some() || remote_dim.is_some());
+            let linked_vector_ids = std::mem::take(&mut indexes.linked_vector_ids);
             let old = std::mem::replace(
                 &mut *indexes,
                 SecondaryIndexes {
@@ -432,7 +433,8 @@ impl TrajectDb {
                     vector: rebuilt.vector,
                     vector_partitions: rebuilt.vector_partitions,
                     vector_partition_dims: rebuilt.vector_partition_dims,
-                    skipped_explicit_dims: HashSet::new(),
+                    skipped_explicit_dims: rebuilt.skipped_explicit_dims,
+                    linked_vector_ids,
                     compression_profile: db.config.compression_profile,
                     remote_ivf_dim: remote_dim,
                     ivf_vector: next_ivf,
@@ -451,6 +453,11 @@ impl TrajectDb {
                 fs::rename(stage.0.join(fname), dir.join(fname))?;
             }
             prune_stale_vector_partition_files(&dir, &indexes.vector_partitions);
+            let _ = save_skipped_explicit_dims(
+                &dir,
+                &indexes.skipped_explicit_dims,
+                keys.as_ref(),
+            );
             let _ = save_ivf_delta_for_indexes(
                 &root,
                 &indexes,

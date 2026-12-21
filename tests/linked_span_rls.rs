@@ -939,5 +939,35 @@ fn tenant_owner_can_read_own_aggregated_snapshot_mv_while_other_tenants_fail_clo
         .expect_err("non-owner tenant_b must be denied reading aggregated snapshot MV");
     assert!(matches!(err_b, DbError::PermissionDenied(_)), "got {err_b:?}");
 
+    // A non-superuser role with `can_admin = true` and a `spans` policy also retains ownership
+    // and readability of its own already-RLS-filtered aggregated snapshot MV, while another
+    // tenant granted SELECT still fails closed.
+    db.create_role(trajectdb::security::RoleDef {
+        role_name: "tenant_a_admin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+        api_key: Some("ta_admin_own_snap_key".into()),
+        created_ns: trajectdb::model::ids::now_unix_nanos(),
+    })?;
+    db.query("CREATE POLICY pol_a_admin ON spans FOR tenant_a_admin USING (project_id = 'tenantA')")?;
+    db.query_as_role(
+        "CREATE MATERIALIZED VIEW my_admin_models AS SELECT model, count(*) AS cnt FROM spans GROUP BY model",
+        Some("tenant_a_admin"),
+    )?;
+    let admin_own_rows = db
+        .query_as_role("SELECT model, cnt FROM my_admin_models", Some("tenant_a_admin"))?
+        .rows;
+    assert_eq!(
+        admin_own_rows,
+        vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]]
+    );
+    db.query("GRANT SELECT ON my_admin_models TO tenant_b")?;
+    let err_b_admin = db
+        .query_as_role("SELECT model, cnt FROM my_admin_models", Some("tenant_b"))
+        .expect_err("non-owner tenant_b must be denied reading tenant_a_admin aggregated snapshot MV");
+    assert!(matches!(err_b_admin, DbError::PermissionDenied(_)), "got {err_b_admin:?}");
+
     Ok(())
 }

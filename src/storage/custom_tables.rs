@@ -11019,6 +11019,12 @@ pub struct CustomTableStore {
     /// catalog snapshots. While non-zero, `insert_rows` skips optional auto-flush WAL truncation
     /// so concurrent INSERTs complete immediately without truncating pinned WAL files.
     backup_pin_count: AtomicUsize,
+    /// Shared/exclusive gate protecting `.ctseg` / `manifest.json` publication against concurrent
+    /// `with_consistent_snapshot_lock` (`BACKUP`) snapshots. Segment/manifest publishers take
+    /// `read()` before per-table locks (concurrent in normal operation), while `BACKUP` holds
+    /// `write()` across `f()` so no `OPTIMIZE`, compaction, flush, or bulk segment ingest can
+    /// publish a manifest referencing an uncopied segment while `INSERT` and `SELECT` stay live.
+    publish_gate: RwLock<()>,
     require_master_for_named_keys: std::sync::atomic::AtomicBool,
     /// `true` on a Multi-Raft replica: a compaction run outside a Raft log entry (a migration
     /// file, an offline CLI command, a node-local publish) only merges and sorts segments, so it
@@ -11968,6 +11974,7 @@ impl CustomTableStore {
             key_ring: RwLock::new(key_ring),
             key_ring_gen: AtomicU64::new(0),
             backup_pin_count: AtomicUsize::new(0),
+            publish_gate: RwLock::new(()),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
             catalog_log,
@@ -12105,6 +12112,10 @@ impl CustomTableStore {
     ) -> Result<PublishedSegmentMeta> {
         {
             let lease = self.tables.lease(table, false)?;
+            let _publish_guard = self
+                .publish_gate
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut guard = lease.edit(table)?;
             let state = &mut *guard;
             if !state.memtable.is_empty() {
@@ -12593,6 +12604,7 @@ impl CustomTableStore {
             key_ring: RwLock::new(key_ring),
             key_ring_gen: AtomicU64::new(0),
             backup_pin_count: AtomicUsize::new(0),
+            publish_gate: RwLock::new(()),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
             tables: ct_registry::Registry::new(tables),
@@ -14031,6 +14043,7 @@ impl CustomTableStore {
             if let Some((shard_id, raft_index, step)) =
                 crate::cluster::multi_raft::next_raft_apply_step()
                 && let Ok(lease) = self.tables.lease(table, false)
+                && let Ok(_publish_guard) = self.publish_gate.read()
                 && let Ok(mut guard) = lease.edit(table)
             {
                 let state = &mut *guard;
@@ -14146,7 +14159,13 @@ impl CustomTableStore {
                         || state.wal_frames >= DEFAULT_AUTO_FLUSH_WAL_FRAMES
                         || state.wal_bytes >= DEFAULT_AUTO_FLUSH_WAL_BYTES)
             },
-            |state| self.flush_state_locked(&actual_table, state, true),
+            |state| {
+                // Skip optional auto-flush if a backup snapshot acquired `publish_gate.write()`.
+                let Ok(_publish_guard) = self.publish_gate.try_read() else {
+                    return Ok(());
+                };
+                self.flush_state_locked(&actual_table, state, true)
+            },
         )?;
         Ok((count, false, coerced_out))
     }
@@ -14158,6 +14177,10 @@ impl CustomTableStore {
             return Ok(0);
         }
         let lease = self.tables.lease(table, true)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         let actual_table = state.schema.name.clone();
@@ -14233,6 +14256,10 @@ impl CustomTableStore {
         // (`TRA-37`), and reserve `(seg_id, write_seq)`.
         let (actual_table, schema, seg_id, start_seq, end_seq, table_dir, profile, col_map_indices) = {
             let lease = self.tables.lease(table, true)?;
+            let _publish_guard = self
+                .publish_gate
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut guard = lease.edit(table)?;
             let state = &mut *guard;
             let actual_table = state.schema.name.clone();
@@ -14887,6 +14914,10 @@ impl CustomTableStore {
 
         // Reacquire the same table incarnation before publishing the segment.
         let lease = self.tables.lease(&actual_table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(&actual_table)?;
         let state = &mut *guard;
         if state.schema.table_uuid != schema.table_uuid || state.schema.schema_version != schema.schema_version {
@@ -15075,6 +15106,10 @@ impl CustomTableStore {
                 return Ok(None);
             };
             let lease = self.tables.lease(&actual_table, false)?;
+            let _publish_guard = self
+                .publish_gate
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut guard = lease.edit(&actual_table)?;
             let state = &mut *guard;
             if state.schema.table_uuid != schema.table_uuid || state.schema.schema_version != schema.schema_version {
@@ -15397,6 +15432,10 @@ impl CustomTableStore {
         if slot.current()?.memtable.is_empty() {
             return Ok(false);
         }
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         slot.rewrite(
             table,
             |state| {
@@ -15497,6 +15536,14 @@ impl CustomTableStore {
         }
         self.backup_pin_count.fetch_add(1, AtomicOrdering::AcqRel);
         let _backup_pin = BackupPinGuard(&self.backup_pin_count);
+        // Hold `publish_gate.write()` across straggler flush and `f()` so no concurrent
+        // `OPTIMIZE`, compaction, flush, or bulk segment ingest can publish a new `.ctseg` or
+        // rewrite `manifest.json` during `capture_backup`, while per-table writer locks are
+        // released before `f()` so both `INSERT` and `SELECT` on any table remain unblocked.
+        let _publish_guard = self
+            .publish_gate
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let slots = ddl.slots()?;
         let pins = {
             let mut locks = Vec::with_capacity(slots.len());
@@ -15520,6 +15567,7 @@ impl CustomTableStore {
         };
         let res = f();
         drop(pins);
+        drop(_publish_guard);
         drop(_backup_pin);
         drop(ddl);
         res
@@ -26622,6 +26670,10 @@ impl CustomTableStore {
         }
         validate_col_encryption_key(&col, kr.as_ref())?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -26683,6 +26735,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -26803,6 +26859,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -26868,6 +26928,10 @@ impl CustomTableStore {
     ) -> Result<()> {
         validate_identifier(new_name)?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -26986,6 +27050,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -27114,6 +27182,10 @@ impl CustomTableStore {
         F: Fn(&mut CustomRow) -> Result<()>,
     {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         if !state.schema.matches_database(database) {
@@ -27362,6 +27434,10 @@ impl CustomTableStore {
         mut predicate: impl FnMut(&CustomRow) -> Result<bool>,
     ) -> Result<usize> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         if !state.schema.matches_database(database) {
@@ -27994,9 +28070,14 @@ impl CustomTableStore {
             opts
         };
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let report = lease.rewrite(table, |state| self.compact_snapshot(table, state, opts),
             || init_wal_file(&self.wal_path(table)))?;
         // A compaction to empty appends a catalog delta; checkpoint with no lease held.
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()?;
         Ok(report)
@@ -29647,6 +29728,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -29810,6 +29895,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -117834,8 +117923,24 @@ mod maintenance_io_concurrency_tests {
         cb_wait.recv_timeout(HANG).unwrap();
         let cb_rows = assert_unrelated_rw_completes(&store, "b", 12);
         assert_eq!(cb_rows, 3);
+        // Concurrent compaction must NOT publish new segments or rewrite `manifest.json` while
+        // the backup callback `f()` is paused, then completes once `f()` finishes.
+        let (comp_done_tx, comp_done_rx) = mpsc::channel();
+        let s3 = Arc::clone(&store);
+        let comp_thread = thread::spawn(move || {
+            s3.compact_table("a").unwrap();
+            let _ = comp_done_tx.send(());
+        });
+        assert!(
+            comp_done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "compact_table must wait until with_consistent_snapshot_lock finishes"
+        );
         cb_release.send(()).unwrap();
         cb_thread.join().unwrap();
+        comp_done_rx
+            .recv_timeout(HANG)
+            .expect("compact_table should finish after backup callback releases");
+        comp_thread.join().unwrap();
 
         drop(store);
         let reopened = CustomTableStore::open(&dir).unwrap();

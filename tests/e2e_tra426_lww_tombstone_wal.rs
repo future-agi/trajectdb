@@ -774,13 +774,12 @@ fn lww_winning_delete_replicates_to_http_follower_without_views() {
 
 #[test]
 fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
-    fn next_u64(state: &mut u64) -> u64 {
-        let mut x = *state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *state = x;
-        x
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
     fn query_pairs(db: &TrajectDb, sql: &str) -> Vec<(String, String)> {
@@ -799,9 +798,11 @@ fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
 
     let root = make_temp_dir("seeds_101_follower_pitr");
     let base_seed: u64 = 1_592_590_336;
+    let mut distinct_schedules: std::collections::HashSet<Vec<(usize, u64, bool)>> =
+        std::collections::HashSet::new();
     for offset in 0u64..=100 {
         let seed = base_seed + offset;
-        let mut rng = seed | 1;
+        let mut rng = seed;
         let seed_dir = root.join(format!("s_{offset}"));
         let leader_dir = seed_dir.join("leader");
         let follower_dir = seed_dir.join("follower");
@@ -822,35 +823,53 @@ fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
             })
             .collect();
 
-        let mut ops: Vec<Span> = Vec::new();
+        let mut ops: Vec<(usize, u64, bool, Span)> = Vec::new();
         for (idx, (tid, sid, kname)) in keys.iter().enumerate() {
-            let n_writes = 2 + (next_u64(&mut rng) % 4) as usize;
+            // Explicitly exercise the `k08` out-of-order tombstone sequence (v10 live, v20 delete,
+            // v18 delete, v19 live) on the named base seed.
+            if offset == 0 && idx == 8 {
+                for (ver, is_del) in [(10u64, false), (20, true), (18, true), (19, false)] {
+                    let label = format!("{kname}_v{ver}");
+                    let mut sp = lww_span(*tid, *sid, &label, ver, is_del);
+                    sp.start_ns = 1_700_000_000_000_000_000 + (idx as u64) * 1_000 + ver;
+                    sp.end_ns = sp.start_ns + 1;
+                    ops.push((idx, ver, is_del, sp));
+                }
+                continue;
+            }
+            let n_writes = 2 + (splitmix64(&mut rng) % 4) as usize;
             for _ in 0..n_writes {
-                let ver = 1 + (next_u64(&mut rng) % 25);
-                let is_del = next_u64(&mut rng).is_multiple_of(3);
+                let ver = 1 + (splitmix64(&mut rng) % 25);
+                let is_del = splitmix64(&mut rng).is_multiple_of(3);
                 let label = format!("{kname}_v{ver}");
                 let mut sp = lww_span(*tid, *sid, &label, ver, is_del);
                 sp.start_ns = 1_700_000_000_000_000_000 + (idx as u64) * 1_000 + ver;
                 sp.end_ns = sp.start_ns + 1;
-                ops.push(sp);
+                ops.push((idx, ver, is_del, sp));
             }
         }
         // Deterministic Fisher-Yates shuffle.
         for i in (1..ops.len()).rev() {
-            let j = (next_u64(&mut rng) as usize) % (i + 1);
+            let j = (splitmix64(&mut rng) as usize) % (i + 1);
             ops.swap(i, j);
         }
+        let sig: Vec<(usize, u64, bool)> = ops.iter().map(|&(i, v, d, _)| (i, v, d)).collect();
+        distinct_schedules.insert(sig);
 
         // Ingest in shuffled batches of 1..=4, occasionally flushing mid-run on some seeds.
         let mut pos = 0usize;
+        let mut flushed_mid = false;
         while pos < ops.len() {
-            let batch_len = (1 + (next_u64(&mut rng) % 4) as usize).min(ops.len() - pos);
-            leader
-                .ingest_spans_lww(ops[pos..pos + batch_len].to_vec())
-                .unwrap();
+            let batch_len = (1 + (splitmix64(&mut rng) % 4) as usize).min(ops.len() - pos);
+            let batch: Vec<Span> = ops[pos..pos + batch_len]
+                .iter()
+                .map(|(_, _, _, sp)| sp.clone())
+                .collect();
+            leader.ingest_spans_lww(batch).unwrap();
             pos += batch_len;
-            if offset % 10 == 0 && pos == ops.len() / 2 {
+            if offset % 10 == 0 && !flushed_mid && pos >= ops.len() / 2 {
                 leader.flush().unwrap();
+                flushed_mid = true;
             }
         }
 
@@ -878,12 +897,28 @@ fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
                 "seed {seed} PITR mismatch for `{sql}`"
             );
         }
+        if offset == 0 {
+            let k08_hex = keys[8].1.to_hex();
+            let k08_rows = query_pairs(
+                &leader,
+                &format!("SELECT span_id, name FROM spans WHERE span_id = '{k08_hex}'"),
+            );
+            assert!(
+                k08_rows.is_empty(),
+                "k08 (v10 live, v20 del, v18 del, v19 live) must stay deleted: {k08_rows:?}"
+            );
+        }
 
         drop(restored);
         drop(follower);
         drop(leader);
         let _ = fs::remove_dir_all(&seed_dir);
     }
+    assert_eq!(
+        distinct_schedules.len(),
+        101,
+        "all 101 seeds must produce distinct schedules"
+    );
 
     // Span MV + rollup view integration check: delete retracts cleanly and counts stay exact.
     let mv_dir = root.join("span_mv_and_rollup");
@@ -894,12 +929,18 @@ fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
              SELECT model, countState() AS cnt FROM spans GROUP BY model",
         )
         .unwrap();
+        db.query(
+            "CREATE ROLLUP VIEW rollup_model_cnt BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)",
+        )
+        .unwrap();
         let (t1, s1) = (TraceId::new_random(), SpanId::new_random());
         let (t2, s2) = (TraceId::new_random(), SpanId::new_random());
         let mut a = lww_span(t1, s1, "a_v1", 1, false);
         a.model = "gpt-4o".into();
+        a.cost_usd = 2.0;
         let mut b = lww_span(t2, s2, "b_v1", 1, false);
         b.model = "gpt-4o".into();
+        b.cost_usd = 3.0;
         db.ingest_spans_lww(vec![a, b]).unwrap();
         let mut b_del = lww_span(t2, s2, "b_v2_del", 2, true);
         b_del.model = "gpt-4o".into();
@@ -912,6 +953,12 @@ fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
             mv_rows,
             vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]],
             "span MV must retract deleted span exactly once"
+        );
+        let (rollup_cnt, rollup_sum) = query_rollup_count_sum(&db, "rollup_model_cnt");
+        assert_eq!(rollup_cnt, 1, "rollup view must retract deleted span count");
+        assert!(
+            (rollup_sum - 2.0).abs() < 1e-9,
+            "rollup view must retract deleted span cost_usd, got {rollup_sum}"
         );
     }
 

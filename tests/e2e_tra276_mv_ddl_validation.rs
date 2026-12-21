@@ -776,4 +776,25 @@ fn custom_table_mv_rename_column_guard_handles_case_only_and_temporal_column_nam
         "expected InvalidArgument for `day` column rename, got {err_day:?}"
     );
     assert!(err_day.to_string().contains("ev_day_mv"), "{err_day}");
+
+    // 3. Migration runner must enforce the same RENAME COLUMN guard (never bypass via
+    //    `in_replicated_apply()`).
+    let mig_dir = dir.0.join("migs_rename_guard");
+    fs::create_dir_all(&mig_dir).unwrap();
+    fs::write(
+        mig_dir.join("0001_rename_referenced.sql"),
+        "ALTER TABLE ev_case RENAME COLUMN category TO category_mig;\n",
+    )
+    .unwrap();
+    let err_mig = db
+        .apply_migrations_dir(&mig_dir, None)
+        .expect_err("migration renaming MV-referenced column must fail");
+    assert!(
+        err_mig.to_string().contains("ev_case_mv"),
+        "expected MV name in migration error, got {err_mig}"
+    );
+    assert!(
+        db.migrations().list_applied().unwrap().is_empty(),
+        "failed migration must not be recorded"
+    );
 }
