@@ -103379,15 +103379,21 @@ mod tests {
 
         db.query("CREATE TABLE nf_lvl1 (id INT PRIMARY KEY, x FLOAT)")
             .unwrap();
-        db.query("CREATE TABLE nf_mig (id INT PRIMARY KEY, x FLOAT)")
+        db.query("CREATE TABLE nf_unstamped (id INT PRIMARY KEY, x FLOAT)")
             .unwrap();
         db.query("CREATE TABLE nf_lvl2 (id INT PRIMARY KEY, x FLOAT)")
             .unwrap();
         db.query("CREATE TABLE nf_direct (id INT PRIMARY KEY, x FLOAT)")
             .unwrap();
 
-        // 1. Level-1 replicated apply: matches earlier releases (NaN/+inf/-inf persist as NULL).
+        // 1. Level-1 stamped and unstamped Multi-Raft apply: matches earlier releases
+        //    (NaN/+inf/-inf serialize as NULL).
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 53, || {
+            db.query(&format!(
+                "COPY nf_unstamped FROM '{}' (FORMAT CSV)",
+                nf_csv.display()
+            ))
+            .unwrap();
             let _below = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
             db.query(&format!(
                 "COPY nf_lvl1 FROM '{}' (FORMAT CSV)",
@@ -103395,46 +103401,29 @@ mod tests {
             ))
             .unwrap();
         });
-        assert_eq!(
-            db.query("SELECT id, x FROM nf_lvl1 ORDER BY id")
-                .unwrap()
-                .rows,
-            vec![
-                vec![JsonValue::Int(1), JsonValue::Null],
-                vec![JsonValue::Int(2), JsonValue::Null],
-                vec![JsonValue::Int(3), JsonValue::Null],
-                vec![JsonValue::Int(4), JsonValue::Float(1.5)],
-            ]
-        );
-        assert_eq!(
-            db.query("SELECT COUNT(*) FROM nf_lvl1 WHERE x IS NULL")
-                .unwrap()
-                .rows,
-            vec![vec![JsonValue::Int(3)]]
-        );
-
-        // 2. Migration replay guard: same legacy NULL behavior.
-        {
-            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
-            db.query(&format!(
-                "COPY nf_mig FROM '{}' (FORMAT CSV)",
-                nf_csv.display()
-            ))
-            .unwrap();
+        for tbl in ["nf_lvl1", "nf_unstamped"] {
+            assert_eq!(
+                db.query(&format!("SELECT id, x FROM {tbl} ORDER BY id"))
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Null],
+                    vec![JsonValue::Int(2), JsonValue::Null],
+                    vec![JsonValue::Int(3), JsonValue::Null],
+                    vec![JsonValue::Int(4), JsonValue::Float(1.5)],
+                ],
+                "{tbl}"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT COUNT(*) FROM {tbl} WHERE x IS NULL"))
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(3)]],
+                "{tbl}"
+            );
         }
-        assert_eq!(
-            db.query("SELECT id, x FROM nf_mig ORDER BY id")
-                .unwrap()
-                .rows,
-            vec![
-                vec![JsonValue::Int(1), JsonValue::Null],
-                vec![JsonValue::Int(2), JsonValue::Null],
-                vec![JsonValue::Int(3), JsonValue::Null],
-                vec![JsonValue::Int(4), JsonValue::Float(1.5)],
-            ]
-        );
 
-        // 3. Level-2 replicated apply and direct execution: preserve IEEE NaN/+Infinity/-Infinity.
+        // 2. Level-2 replicated apply and direct execution: preserve IEEE NaN/+Infinity/-Infinity.
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 54, || {
             let _adopted = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
             db.query(&format!(
@@ -103451,12 +103440,15 @@ mod tests {
 
         drop(db);
         let db = open_db();
-        assert_eq!(
-            db.query("SELECT COUNT(*) FROM nf_lvl1 WHERE x IS NULL")
-                .unwrap()
-                .rows,
-            vec![vec![JsonValue::Int(3)]]
-        );
+        for tbl in ["nf_lvl1", "nf_unstamped"] {
+            assert_eq!(
+                db.query(&format!("SELECT COUNT(*) FROM {tbl} WHERE x IS NULL"))
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(3)]],
+                "{tbl}"
+            );
+        }
         for tbl in ["nf_lvl2", "nf_direct"] {
             let rows = db
                 .query(&format!("SELECT id, x FROM {tbl} ORDER BY id"))
@@ -103475,6 +103467,67 @@ mod tests {
                 "{tbl}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_node_migration_preserves_stored_non_finite_floats() {
+        let dir = test_temp_dir("single_node_migration_non_finite");
+        let open_db = || TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let db = open_db();
+
+        db.query("CREATE TABLE nf_mig_keep (id INT PRIMARY KEY, x FLOAT NOT NULL)")
+            .unwrap();
+        db.query("INSERT INTO nf_mig_keep VALUES (1, 'NaN'), (2, 'Infinity')")
+            .unwrap();
+
+        // A single-node migration enters ReplicatedApplyGuard via query_in_session_replicated_apply.
+        // Reading and writing the table during a migration must preserve existing NaN/Infinity rows.
+        assert_eq!(
+            db.query_in_session_replicated_apply(
+                "SELECT COUNT(*) FROM nf_mig_keep WHERE x IS NULL",
+                None,
+                "mig_read",
+            )
+            .unwrap()
+            .rows,
+            vec![vec![JsonValue::Int(0)]]
+        );
+        db.query_in_session_replicated_apply(
+            "INSERT INTO nf_mig_keep VALUES (3, 1.0)",
+            None,
+            "mig_write",
+        )
+        .unwrap();
+
+        let check_rows = |db: &TrajectDb, stage: &str| {
+            let rows = db
+                .query("SELECT id, x FROM nf_mig_keep ORDER BY id")
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 3, "{stage}");
+            assert!(
+                matches!(rows[0][1], JsonValue::Float(f) if f.is_nan()),
+                "{stage}: expected NaN in row 1, got {:?}",
+                rows[0]
+            );
+            assert_eq!(rows[1][1], JsonValue::Float(f64::INFINITY), "{stage}");
+            assert_eq!(rows[2][1], JsonValue::Float(1.0), "{stage}");
+            assert_eq!(
+                db.query("SELECT COUNT(*) FROM nf_mig_keep WHERE x IS NULL")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(0)]],
+                "{stage}"
+            );
+        };
+        check_rows(&db, "after migration before reopen");
+
+        drop(db);
+        let db = open_db();
+        check_rows(&db, "after reopen");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

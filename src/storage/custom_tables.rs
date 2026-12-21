@@ -9771,8 +9771,8 @@ struct StoredRow {
 }
 
 impl StoredRow {
-    fn non_finite_persistence_enabled() -> bool {
-        !crate::cluster::apply_level::replicated_apply_below(
+    fn non_finite_encode_enabled() -> bool {
+        crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
         )
     }
@@ -9781,7 +9781,7 @@ impl StoredRow {
         let mut m = BTreeMap::new();
         m.insert("seq".into(), JsonValue::Int(self.write_seq as i64));
         let data_val = JsonValue::Object((*self.data).clone());
-        if Self::non_finite_persistence_enabled() {
+        if Self::non_finite_encode_enabled() {
             let non_finite = crate::codec::json::collect_non_finite_floats(&data_val);
             if !non_finite.is_empty() {
                 m.insert("non_finite_floats".into(), JsonValue::Array(non_finite));
@@ -9805,9 +9805,7 @@ impl StoredRow {
                 ));
             }
         };
-        if Self::non_finite_persistence_enabled()
-            && let Some(nf) = v.get("non_finite_floats").and_then(|x| x.as_array())
-        {
+        if let Some(nf) = v.get("non_finite_floats").and_then(|x| x.as_array()) {
             crate::codec::json::restore_non_finite_floats(&mut data_val, nf);
         }
         let JsonValue::Object(m) = data_val else {

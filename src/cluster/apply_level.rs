@@ -115,10 +115,12 @@ pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
 /// First level at which Multi-Raft apply coerces relational table column values to their declared
 /// types on INSERT and UPDATE (rejecting invalid strings and integer overflow), normalizes
-/// primary keys before uniqueness checks, and persists non-finite IEEE float values (`NaN`,
+/// primary keys before uniqueness checks, and encodes non-finite IEEE float values (`NaN`,
 /// `+/-Infinity`) through the `non_finite_floats` side list in `UserTable` and `StoredRow` JSON
-/// serialization. Below it, replicated apply keeps the earlier raw-JSON behaviour (including
-/// serializing non-finite floats as `null`) so mixed-version replicas never diverge.
+/// serialization. Below it, Multi-Raft apply keeps the earlier raw-JSON behaviour and omits the
+/// `non_finite_floats` side list on encode (serializing non-finite floats as `null`) so
+/// mixed-version replicas never diverge, while decode always restores any stored side list and
+/// single-node migrations preserve existing non-finite values.
 pub const LEVEL_RELATIONAL_TYPE_COERCION: u32 = 2;
 
 /// First level at which Multi-Raft apply uses schema-typed `COPY FROM` parsing (preserving

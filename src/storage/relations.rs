@@ -235,7 +235,7 @@ impl UserTable {
                 .map(|r| JsonValue::Object(r.clone()))
                 .collect(),
         );
-        if relational_type_coercion_enabled() {
+        if non_finite_float_encode_enabled() {
             let non_finite = json::collect_non_finite_floats(&rows_val);
             if !non_finite.is_empty() {
                 m.insert("non_finite_floats".into(), JsonValue::Array(non_finite));
@@ -264,9 +264,7 @@ impl UserTable {
             .get("rows")
             .cloned()
             .unwrap_or_else(|| JsonValue::Array(Vec::new()));
-        if relational_type_coercion_enabled()
-            && let Some(nf) = v.get("non_finite_floats").and_then(|x| x.as_array())
-        {
+        if let Some(nf) = v.get("non_finite_floats").and_then(|x| x.as_array()) {
             json::restore_non_finite_floats(&mut rows_val, nf);
         }
         let mut rows = Vec::new();
@@ -305,6 +303,12 @@ impl UserTable {
 
 pub(crate) fn relational_type_coercion_enabled() -> bool {
     !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+    )
+}
+
+fn non_finite_float_encode_enabled() -> bool {
+    crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
     )
 }
@@ -1001,11 +1005,20 @@ mod tests {
         assert_eq!(direct_reloaded.rows[2]["x"], JsonValue::Float(f64::NEG_INFINITY));
         assert_eq!(direct_reloaded.rows[3]["x"], JsonValue::Float(1.5));
 
-        // Inside Multi-Raft apply: level 1 omits and ignores the side list (matching earlier
-        // releases that serialize non-finite floats as JSON null), while level 2 preserves them.
+        // Inside Multi-Raft apply: unstamped and level-1 entries omit the side list on encode
+        // (matching earlier releases that serialize non-finite floats as JSON null), while
+        // level-2 entries write it. Decode always restores any side list present in stored bytes.
+        let mut unstamped_bytes = Vec::new();
         let mut lvl1_bytes = Vec::new();
         let mut lvl2_bytes = Vec::new();
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            unstamped_bytes = make_tbl().encode_bin();
+            assert!(
+                !std::str::from_utf8(&unstamped_bytes)
+                    .unwrap()
+                    .contains("non_finite_floats"),
+                "unstamped Multi-Raft encode_bin must omit non_finite_floats"
+            );
             {
                 let _below = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
                 lvl1_bytes = make_tbl().encode_bin();
@@ -1015,11 +1028,11 @@ mod tests {
                         .contains("non_finite_floats"),
                     "level-1 encode_bin must omit non_finite_floats"
                 );
-                // Even if given a level-2 blob, level-1 from_json must not restore the side list.
+                // Decode follows the stored bytes, never dropping an existing side list.
                 let from_direct_at_lvl1 = UserTable::decode_bin(&direct_bytes).unwrap();
-                assert_eq!(from_direct_at_lvl1.rows[0]["x"], JsonValue::Null);
-                assert_eq!(from_direct_at_lvl1.rows[1]["x"], JsonValue::Null);
-                assert_eq!(from_direct_at_lvl1.rows[2]["x"], JsonValue::Null);
+                assert!(matches!(from_direct_at_lvl1.rows[0]["x"], JsonValue::Float(f) if f.is_nan()));
+                assert_eq!(from_direct_at_lvl1.rows[1]["x"], JsonValue::Float(f64::INFINITY));
+                assert_eq!(from_direct_at_lvl1.rows[2]["x"], JsonValue::Float(f64::NEG_INFINITY));
                 assert_eq!(from_direct_at_lvl1.rows[3]["x"], JsonValue::Float(1.5));
             }
             {
@@ -1034,12 +1047,14 @@ mod tests {
             }
         });
 
-        // Subsequent direct reads see NULL for the level-1 bytes and IEEE specials for level-2.
-        let reloaded_lvl1 = UserTable::decode_bin(&lvl1_bytes).unwrap();
-        assert_eq!(reloaded_lvl1.rows[0]["x"], JsonValue::Null);
-        assert_eq!(reloaded_lvl1.rows[1]["x"], JsonValue::Null);
-        assert_eq!(reloaded_lvl1.rows[2]["x"], JsonValue::Null);
-        assert_eq!(reloaded_lvl1.rows[3]["x"], JsonValue::Float(1.5));
+        // Subsequent direct reads see NULL for unstamped/level-1 bytes and IEEE specials for level-2.
+        for bytes in [&unstamped_bytes, &lvl1_bytes] {
+            let reloaded = UserTable::decode_bin(bytes).unwrap();
+            assert_eq!(reloaded.rows[0]["x"], JsonValue::Null);
+            assert_eq!(reloaded.rows[1]["x"], JsonValue::Null);
+            assert_eq!(reloaded.rows[2]["x"], JsonValue::Null);
+            assert_eq!(reloaded.rows[3]["x"], JsonValue::Float(1.5));
+        }
 
         let reloaded_lvl2 = UserTable::decode_bin(&lvl2_bytes).unwrap();
         assert!(matches!(reloaded_lvl2.rows[0]["x"], JsonValue::Float(f) if f.is_nan()));
@@ -1047,15 +1062,20 @@ mod tests {
         assert_eq!(reloaded_lvl2.rows[2]["x"], JsonValue::Float(f64::NEG_INFINITY));
         assert_eq!(reloaded_lvl2.rows[3]["x"], JsonValue::Float(1.5));
 
-        // Migration replay guard also omits non_finite_floats.
+        // Single-node migration (ReplicatedApplyGuard outside Multi-Raft) preserves existing
+        // non-finite floats across both decode and encode.
         let mig_bytes = {
             let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
-            make_tbl().encode_bin()
+            let decoded = UserTable::decode_bin(&direct_bytes).unwrap();
+            assert!(matches!(decoded.rows[0]["x"], JsonValue::Float(f) if f.is_nan()));
+            assert_eq!(decoded.rows[1]["x"], JsonValue::Float(f64::INFINITY));
+            assert_eq!(decoded.rows[2]["x"], JsonValue::Float(f64::NEG_INFINITY));
+            decoded.encode_bin()
         };
         let reloaded_mig = UserTable::decode_bin(&mig_bytes).unwrap();
-        assert_eq!(reloaded_mig.rows[0]["x"], JsonValue::Null);
-        assert_eq!(reloaded_mig.rows[1]["x"], JsonValue::Null);
-        assert_eq!(reloaded_mig.rows[2]["x"], JsonValue::Null);
+        assert!(matches!(reloaded_mig.rows[0]["x"], JsonValue::Float(f) if f.is_nan()));
+        assert_eq!(reloaded_mig.rows[1]["x"], JsonValue::Float(f64::INFINITY));
+        assert_eq!(reloaded_mig.rows[2]["x"], JsonValue::Float(f64::NEG_INFINITY));
         assert_eq!(reloaded_mig.rows[3]["x"], JsonValue::Float(1.5));
     }
 
