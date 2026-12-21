@@ -5541,38 +5541,10 @@ impl CustomColType {
                 inner.coerce_value_inner(val, exact_decimal)
             }
             CustomColType::Dynamic => val.clone(),
-            CustomColType::Variant(types) => {
-                // Keep values matching a native variant type cleanly; coerce if needed.
-                for ty in types {
-                    match (ty, val) {
-                        (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
-                        | (CustomColType::Bool, JsonValue::Bool(_))
-                        | (
-                            CustomColType::Int8
-                            | CustomColType::Int16
-                            | CustomColType::Int32
-                            | CustomColType::Int64
-                            | CustomColType::UInt8
-                            | CustomColType::UInt16
-                            | CustomColType::UInt32
-                            | CustomColType::UInt64,
-                            JsonValue::Int(_),
-                        )
-                        | (
-                            CustomColType::Float32
-                            | CustomColType::Float64
-                            | CustomColType::Decimal { .. },
-                            JsonValue::Float(_),
-                        )
-                        | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
-                        | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_)) => {
-                            return ty.coerce_value_inner(val, exact_decimal);
-                        }
-                        _ => {}
-                    }
-                }
-                val.clone()
-            }
+            CustomColType::Variant(types) => match variant_matching_member(types, val) {
+                Some(ty) => ty.coerce_value_inner(val, exact_decimal),
+                None => val.clone(),
+            },
             CustomColType::Json => match val {
                 JsonValue::String(s) => {
                     let trimmed = s.trim();
@@ -6106,6 +6078,42 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
     }
 }
 
+/// Select the first `Variant` member that matches `val`'s native JSON kind.
+/// Shared by write-side `coerce_value_inner` and read-side level-2 float-string coercion
+/// so `Variant` container dispatch cannot diverge between memtables, predicates, and segments.
+#[inline]
+fn variant_matching_member<'a>(
+    types: &'a [CustomColType],
+    val: &JsonValue,
+) -> Option<&'a CustomColType> {
+    types.iter().find(|ty| {
+        matches!(
+            (ty, val),
+            (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
+                | (CustomColType::Bool, JsonValue::Bool(_))
+                | (
+                    CustomColType::Int8
+                        | CustomColType::Int16
+                        | CustomColType::Int32
+                        | CustomColType::Int64
+                        | CustomColType::UInt8
+                        | CustomColType::UInt16
+                        | CustomColType::UInt32
+                        | CustomColType::UInt64,
+                    JsonValue::Int(_),
+                )
+                | (
+                    CustomColType::Float32
+                        | CustomColType::Float64
+                        | CustomColType::Decimal { .. },
+                    JsonValue::Float(_),
+                )
+                | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
+                | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
+        )
+    })
+}
+
 #[inline]
 fn contains_ieee_float_col(ty: &CustomColType) -> bool {
     match ty {
@@ -6116,6 +6124,12 @@ fn contains_ieee_float_col(ty: &CustomColType) -> bool {
             contains_ieee_float_col(kty) || contains_ieee_float_col(vty)
         }
         CustomColType::Tuple(elems) => elems.iter().any(contains_ieee_float_col),
+        CustomColType::Variant(types) => types.iter().any(|t| {
+            matches!(
+                t,
+                CustomColType::Array(_) | CustomColType::Tuple(_) | CustomColType::Map(_, _)
+            ) && contains_ieee_float_col(t)
+        }),
         CustomColType::Float32 | CustomColType::Float64 => true,
         _ => false,
     }
@@ -6145,13 +6159,18 @@ fn val_has_string_in_ieee_float_leaf(ty: &CustomColType, val: &JsonValue) -> boo
             .values()
             .any(|v| val_has_string_in_ieee_float_leaf(vty, v)),
         (CustomColType::Map(_, _), JsonValue::String(_)) => true,
+        (CustomColType::Variant(types), v @ (JsonValue::Array(_) | JsonValue::Object(_))) => {
+            variant_matching_member(types, v)
+                .is_some_and(|member| val_has_string_in_ieee_float_leaf(member, v))
+        }
         _ => false,
     }
 }
 
-/// Coerce ONLY `JsonValue::String` values at `Float32`/`Float64` leaves (top-level or nested
-/// inside `Array`/`Map`/`Tuple`) under level-2 IEEE special rules, leaving all other leaves
-/// (such as exact `Decimal` strings and `Variant` string members) untouched.
+/// Coerce ONLY `JsonValue::String` values at `Float32`/`Float64` leaves (top-level, inside
+/// `Array`/`Map`/`Tuple`, or inside a `Variant`'s matched container member) under level-2 IEEE
+/// special rules, leaving all other leaves (such as exact `Decimal` strings and `Variant`
+/// `JsonValue::String` members) untouched.
 fn coerce_ieee_float_strings_only(ty: &CustomColType, val: JsonValue) -> JsonValue {
     match (ty, val) {
         (_, JsonValue::Null) => JsonValue::Null,
@@ -6237,6 +6256,12 @@ fn coerce_ieee_float_strings_only(ty: &CustomColType, val: JsonValue) -> JsonVal
                 }
             }
             v
+        }
+        (CustomColType::Variant(types), v @ (JsonValue::Array(_) | JsonValue::Object(_))) => {
+            match variant_matching_member(types, &v) {
+                Some(member) => coerce_ieee_float_strings_only(member, v),
+                None => v,
+            }
         }
         (_, other) => other,
     }
@@ -118250,6 +118275,336 @@ mod scan_perf_tests {
                     got_mem, got_seg,
                     "level-2 memtable vs flushed mismatch on {label}"
                 );
+            }
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variant_float_containers_match_across_memtable_projection_clear_and_flush() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_variant_containers_{}_{}",
+            std::process::id(),
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        let make_table = |name: &str, include_sibling_float: bool| {
+            let mut cols = vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("note", CustomColType::String),
+            ];
+            if include_sibling_float {
+                cols.push(CustomColDef::new("raw_f", CustomColType::Float64));
+            }
+            cols.extend(vec![
+                CustomColDef::new(
+                    "vs",
+                    CustomColType::Variant(vec![CustomColType::String, CustomColType::Float64]),
+                ),
+                CustomColDef::new(
+                    "va",
+                    CustomColType::Variant(vec![
+                        CustomColType::String,
+                        CustomColType::Array(Box::new(CustomColType::Float64)),
+                    ]),
+                ),
+                CustomColDef::new(
+                    "vt",
+                    CustomColType::Variant(vec![
+                        CustomColType::String,
+                        CustomColType::Tuple(vec![
+                            CustomColType::String,
+                            CustomColType::Float64,
+                        ]),
+                    ]),
+                ),
+                CustomColDef::new(
+                    "vm",
+                    CustomColType::Variant(vec![
+                        CustomColType::String,
+                        CustomColType::Map(
+                            Box::new(CustomColType::String),
+                            Box::new(CustomColType::Float64),
+                        ),
+                    ]),
+                ),
+                CustomColDef::new(
+                    "va_str_first",
+                    CustomColType::Variant(vec![
+                        CustomColType::Array(Box::new(CustomColType::String)),
+                        CustomColType::Array(Box::new(CustomColType::Float64)),
+                    ]),
+                ),
+                CustomColDef::new(
+                    "vm_json_first",
+                    CustomColType::Variant(vec![
+                        CustomColType::Json,
+                        CustomColType::Map(
+                            Box::new(CustomColType::String),
+                            Box::new(CustomColType::Float64),
+                        ),
+                    ]),
+                ),
+            ]);
+            let schema = CustomTableSchema::new(
+                name,
+                cols,
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 220, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                let mut r1 = BTreeMap::new();
+                r1.insert("id".into(), JsonValue::Int(1));
+                r1.insert("note".into(), JsonValue::String("keep".into()));
+                if include_sibling_float {
+                    r1.insert("raw_f".into(), JsonValue::String("NaN".into()));
+                }
+                r1.insert("vs".into(), JsonValue::String("NaN".into()));
+                r1.insert(
+                    "va".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::String("NaN".into()),
+                        JsonValue::String(" Infinity ".into()),
+                    ]),
+                );
+                r1.insert(
+                    "vt".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::String("123".into()),
+                        JsonValue::String(" -Infinity ".into()),
+                    ]),
+                );
+                let mut m1 = BTreeMap::new();
+                m1.insert("k".into(), JsonValue::String("-Infinity".into()));
+                r1.insert("vm".into(), JsonValue::Object(m1.clone()));
+                r1.insert(
+                    "va_str_first".into(),
+                    JsonValue::Array(vec![JsonValue::String("NaN".into())]),
+                );
+                r1.insert("vm_json_first".into(), JsonValue::Object(m1));
+
+                let mut r2 = BTreeMap::new();
+                r2.insert("id".into(), JsonValue::Int(2));
+                r2.insert("note".into(), JsonValue::String("keep2".into()));
+                if include_sibling_float {
+                    r2.insert("raw_f".into(), JsonValue::Float(1.5));
+                }
+                r2.insert("vs".into(), JsonValue::String("123".into()));
+                r2.insert("va".into(), JsonValue::String("[\"NaN\"]".into()));
+                r2.insert("vt".into(), JsonValue::String("[\"NaN\"]".into()));
+                r2.insert("vm".into(), JsonValue::String("{\"k\":\"NaN\"}".into()));
+                r2.insert(
+                    "va_str_first".into(),
+                    JsonValue::Array(vec![JsonValue::String("123".into())]),
+                );
+                let mut m2 = BTreeMap::new();
+                m2.insert("k".into(), JsonValue::String("NaN".into()));
+                r2.insert("vm_json_first".into(), JsonValue::Object(m2));
+
+                store.insert_rows(name, vec![r1, r2]).unwrap();
+            });
+        };
+
+        make_table("vc_only_mem", false);
+        make_table("vc_only_flushed", false);
+        store.flush_table("vc_only_flushed").unwrap();
+        make_table("vc_mem", true);
+        make_table("vc_mem_cleared", true);
+        store
+            .clear_column("vc_mem_cleared", "note", false, None, true, None)
+            .unwrap();
+        make_table("vc_flushed", true);
+        store.flush_table("vc_flushed").unwrap();
+
+        let proj: Vec<String> = vec![
+            "id".into(),
+            "vs".into(),
+            "va".into(),
+            "vt".into(),
+            "vm".into(),
+            "va_str_first".into(),
+            "vm_json_first".into(),
+        ];
+
+        let check_level1 = |tbl: &str, needed: Option<&[String]>, tag: &str| {
+            let mut rows = store.read_rows_filtered(tbl, &[], needed, None).unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert_eq!(rows.len(), 2, "{tag}");
+            assert_eq!(rows[0].get("vs"), Some(&JsonValue::String("NaN".into())), "{tag}");
+            assert_eq!(
+                rows[0].get("va"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String(" Infinity ".into()),
+                ])),
+                "{tag}"
+            );
+            assert_eq!(
+                rows[0].get("vt"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("123".into()),
+                    JsonValue::String(" -Infinity ".into()),
+                ])),
+                "{tag}"
+            );
+            let mut exp_m = BTreeMap::new();
+            exp_m.insert("k".into(), JsonValue::String("-Infinity".into()));
+            assert_eq!(rows[0].get("vm"), Some(&JsonValue::Object(exp_m.clone())), "{tag}");
+            assert_eq!(
+                rows[0].get("va_str_first"),
+                Some(&JsonValue::Array(vec![JsonValue::String("NaN".into())])),
+                "{tag}"
+            );
+            assert_eq!(rows[0].get("vm_json_first"), Some(&JsonValue::Object(exp_m)), "{tag}");
+            assert_eq!(rows[1].get("vs"), Some(&JsonValue::String("123".into())), "{tag}");
+            assert_eq!(rows[1].get("va"), Some(&JsonValue::String("[\"NaN\"]".into())), "{tag}");
+        };
+
+        let check_level2 = |tbl: &str, needed: Option<&[String]>, tag: &str| {
+            let mut rows = store.read_rows_filtered(tbl, &[], needed, None).unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert_eq!(rows.len(), 2, "{tag}");
+            assert_eq!(
+                rows[0].get("vs"),
+                Some(&JsonValue::String("NaN".into())),
+                "{tag}: Variant(String, Float64) must keep String('NaN')"
+            );
+            match rows[0].get("va") {
+                Some(JsonValue::Array(items)) => {
+                    assert_eq!(items.len(), 2, "{tag}");
+                    assert!(
+                        matches!(items[0], JsonValue::Float(f) if f.is_nan()),
+                        "{tag}: va[0] expected Float(NaN), got {:?}",
+                        items[0]
+                    );
+                    assert!(
+                        matches!(items[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_positive()),
+                        "{tag}: va[1] expected Float(+inf), got {:?}",
+                        items[1]
+                    );
+                }
+                other => panic!("{tag}: expected Array for va, got {other:?}"),
+            }
+            match rows[0].get("vt") {
+                Some(JsonValue::Array(items)) => {
+                    assert_eq!(items.len(), 2, "{tag}");
+                    assert_eq!(items[0], JsonValue::String("123".into()), "{tag}");
+                    assert!(
+                        matches!(items[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_negative()),
+                        "{tag}: vt[1] expected Float(-inf), got {:?}",
+                        items[1]
+                    );
+                }
+                other => panic!("{tag}: expected Array for vt, got {other:?}"),
+            }
+            match rows[0].get("vm") {
+                Some(JsonValue::Object(map)) => {
+                    assert!(
+                        matches!(map.get("k"), Some(JsonValue::Float(f)) if f.is_infinite() && f.is_sign_negative()),
+                        "{tag}: vm['k'] expected Float(-inf), got {:?}",
+                        map.get("k")
+                    );
+                }
+                other => panic!("{tag}: expected Object for vm, got {other:?}"),
+            }
+            assert_eq!(
+                rows[0].get("va_str_first"),
+                Some(&JsonValue::Array(vec![JsonValue::String("NaN".into())])),
+                "{tag}: Variant(Array(String), Array(Float64)) must pick Array(String)"
+            );
+            let mut exp_json = BTreeMap::new();
+            exp_json.insert("k".into(), JsonValue::String("-Infinity".into()));
+            assert_eq!(
+                rows[0].get("vm_json_first"),
+                Some(&JsonValue::Object(exp_json)),
+                "{tag}: Variant(Json, Map(String, Float64)) must pick Json"
+            );
+            assert_eq!(
+                rows[1].get("vs"),
+                Some(&JsonValue::String("123".into())),
+                "{tag}: Variant(String, Float64) row 2 must keep String('123')"
+            );
+            assert_eq!(
+                rows[1].get("va"),
+                Some(&JsonValue::String("[\"NaN\"]".into())),
+                "{tag}: Variant(String, Array(Float64)) String value must stay String"
+            );
+            assert_eq!(
+                rows[1].get("vt"),
+                Some(&JsonValue::String("[\"NaN\"]".into())),
+                "{tag}"
+            );
+            assert_eq!(
+                rows[1].get("vm"),
+                Some(&JsonValue::String("{\"k\":\"NaN\"}".into())),
+                "{tag}"
+            );
+        };
+
+        // Level 1: all paths return legacy strings identically.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 221, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            for tbl in [
+                "vc_only_mem",
+                "vc_only_flushed",
+                "vc_mem",
+                "vc_mem_cleared",
+                "vc_flushed",
+            ] {
+                check_level1(tbl, None, &format!("lvl1 {tbl} unprojected"));
+                check_level1(tbl, Some(&proj), &format!("lvl1 {tbl} projected"));
+            }
+        });
+
+        // Level 2: unprojected memtable (with and without sibling Float column), projected
+        // memtable, cleared-col memtable, flushed `.ctseg`, and predicate pushdown ALL agree 100%.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 222, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            for tbl in [
+                "vc_only_mem",
+                "vc_only_flushed",
+                "vc_mem",
+                "vc_mem_cleared",
+                "vc_flushed",
+            ] {
+                check_level2(tbl, None, &format!("lvl2 {tbl} unprojected"));
+                check_level2(tbl, Some(&proj), &format!("lvl2 {tbl} projected"));
+            }
+            // Predicate pushdown parity on Variant columns between memtable and flushed segment.
+            let ids_for = |tbl: &str, preds: &[CtColPred]| -> Vec<i64> {
+                let mut ids: Vec<i64> = store
+                    .read_rows_filtered(tbl, preds, None, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|r| r.get("id").and_then(JsonValue::as_i64))
+                    .collect();
+                ids.sort_unstable();
+                ids
+            };
+            for (label, preds, expected) in [
+                ("vs=NaN", vec![CtColPred::EqStr("vs".into(), "NaN".into())], vec![1]),
+                ("vs=123", vec![CtColPred::EqStr("vs".into(), "123".into())], vec![2]),
+                (
+                    "va=str_arr",
+                    vec![CtColPred::EqStr("va".into(), "[\"NaN\"]".into())],
+                    vec![2],
+                ),
+            ] {
+                let m = ids_for("vc_mem", &preds);
+                let mc = ids_for("vc_mem_cleared", &preds);
+                let f = ids_for("vc_flushed", &preds);
+                assert_eq!(m, expected, "lvl2 memtable predicate {label}");
+                assert_eq!(mc, expected, "lvl2 cleared memtable predicate {label}");
+                assert_eq!(f, expected, "lvl2 flushed predicate {label}");
             }
         });
 
