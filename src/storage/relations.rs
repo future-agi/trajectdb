@@ -302,9 +302,7 @@ impl UserTable {
 }
 
 pub(crate) fn relational_type_coercion_enabled() -> bool {
-    !crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
-    )
+    !crate::cluster::apply_level::legacy_relational_type_coercion_active()
 }
 
 fn non_finite_float_encode_enabled() -> bool {

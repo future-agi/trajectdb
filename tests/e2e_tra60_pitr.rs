@@ -672,6 +672,7 @@ fn detached_cold_delete_requires_store_at_recovery() -> Result<()> {
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
+        rules: Vec::new(),
         created_ns: start,
     })?;
     let moved = db.apply_retention(None, None, Some(start + 7_200_000_000_000))?;

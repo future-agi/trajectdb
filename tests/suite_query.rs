@@ -6,8 +6,12 @@ mod clickhouse_native;
 #[path = "support/require.rs"]
 mod require;
 
+#[path = "e2e_ivf_delta_tenant_isolation.rs"]
+mod e2e_ivf_delta_tenant_isolation;
 #[path = "e2e_pgwire_copy_relations_ndarrays_dates.rs"]
 mod e2e_pgwire_copy_relations_ndarrays_dates;
+#[path = "e2e_query_limits_cancel_and_arrayjoin_count.rs"]
+mod e2e_query_limits_cancel_and_arrayjoin_count;
 #[path = "e2e_tra07_clickhouse_native_utf8.rs"]
 mod e2e_tra07_clickhouse_native_utf8;
 #[path = "e2e_tra08_correlated_subquery_errors.rs"]
@@ -171,6 +175,8 @@ mod residual_join_filters;
 mod similar_to_filtered;
 #[path = "span_ingest_validation.rs"]
 mod span_ingest_validation;
+#[path = "sql_tuple_in_orderby_window_double_precision.rs"]
+mod sql_tuple_in_orderby_window_double_precision;
 #[path = "statement_function_validation.rs"]
 mod statement_function_validation;
 #[path = "tra195_create_retry.rs"]

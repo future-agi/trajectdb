@@ -1052,6 +1052,53 @@ impl SstMeta {
 
 /// Build eval SST replacements in a private directory off the engine write lock,
 /// then validate input identity and publish atomically under the write lock.
+static ACTIVE_SST_GUARDS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(PathBuf, String), usize>>,
+> = std::sync::OnceLock::new();
+
+fn active_sst_guards() -> &'static std::sync::Mutex<HashMap<(PathBuf, String), usize>> {
+    ACTIVE_SST_GUARDS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+struct ActiveSstGuard {
+    key: (PathBuf, String),
+}
+
+impl ActiveSstGuard {
+    fn new(dir: &Path, fname: &str) -> Self {
+        let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let key = (canon_dir, fname.to_string());
+        if let Ok(mut reg) = active_sst_guards().lock() {
+            *reg.entry(key.clone()).or_insert(0) += 1;
+        }
+        Self { key }
+    }
+}
+
+impl Drop for ActiveSstGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = active_sst_guards().lock()
+            && let Some(cnt) = reg.get_mut(&self.key)
+        {
+            if *cnt <= 1 {
+                reg.remove(&self.key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+/// Return `true` if `fname` in `dir` is currently owned by an in-flight `.tsst` flush,
+/// compaction rename, or pending-unlink cleanup in this process.
+pub(crate) fn is_active_sst_guard(dir: &Path, fname: &str) -> bool {
+    let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(reg) = active_sst_guards().lock() else {
+        return false;
+    };
+    reg.get(&(canon_dir, fname.to_string())).is_some_and(|&n| n > 0)
+}
+
 pub(crate) struct EvalMerge {
     staging: PathBuf,
     // Runs are separated by unselected L1 ranges. The complete identity
@@ -1062,6 +1109,7 @@ pub(crate) struct EvalMerge {
     keep_tombstones: bool,
     first_id: u64,
     outputs: Vec<SstMeta>,
+    guards: Vec<ActiveSstGuard>,
     committed: bool,
 }
 
@@ -1103,10 +1151,21 @@ impl EvalMerge {
             .filter(|s| s.remote_key.is_some() || !retired.contains(&s.id))
             .cloned()
             .collect();
+        // Guard every renamed output and retired input filename until `Drop` finishes unlinking
+        // retired files so concurrent `VERIFY INTEGRITY` / scrub never sees a false orphan `.tsst`.
+        for old in self.runs.iter().flatten() {
+            if let Some(fname) = old.path.file_name().and_then(|n| n.to_str()) {
+                self.guards.push(ActiveSstGuard::new(&live.dir, fname));
+            }
+        }
         // No file becomes visible via LSM_MANIFEST until all outputs
         // are present. WAL and active in-memory versions stay untouched.
         for output in &mut self.outputs {
-            let path = live.dir.join(output.path.file_name().unwrap());
+            let fname_os = output.path.file_name().unwrap();
+            if let Some(fname) = fname_os.to_str() {
+                self.guards.push(ActiveSstGuard::new(&live.dir, fname));
+            }
+            let path = live.dir.join(fname_os);
             fs::rename(&output.path, &path)?;
             output.path = path;
             combined.push(output.clone());
@@ -1594,6 +1653,15 @@ impl EvalLsmStore {
         flush_threshold_bytes: usize,
         key_ring: Option<KeyRing>,
     ) -> Result<Self> {
+        Self::open_with_keyring_mode(dir, flush_threshold_bytes, key_ring, false)
+    }
+
+    pub(crate) fn open_with_keyring_mode(
+        dir: impl AsRef<Path>,
+        flush_threshold_bytes: usize,
+        key_ring: Option<KeyRing>,
+        read_only: bool,
+    ) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
@@ -1602,67 +1670,48 @@ impl EvalLsmStore {
         let mut pending_remote_deletes: Vec<String> = Vec::new();
         let mut held_remote_deletes: Vec<String> = Vec::new();
         let mut next_sst_id = 1u64;
+        let mut manifest_has_checksum = false;
+        let mut tracked_fnames: HashSet<String> = HashSet::new();
         let manifest = dir.join("LSM_MANIFEST");
         if manifest.exists() {
             let text = fs::read_to_string(&manifest)?;
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("next_id=") {
-                    next_sst_id = rest.parse().unwrap_or(1);
-                } else if let Some(rest) = line.strip_prefix("sst=") {
-                    let parts: Vec<&str> = rest.split('|').collect();
-                    if parts.len() == 3 {
-                        let id: u64 = parts[0].parse().unwrap_or(0);
-                        let level: u8 = parts[1].parse().unwrap_or(0);
-                        let path = dir.join(parts[2]);
-                        if !path.exists() {
-                            return Err(DbError::Corruption(format!(
-                                "missing SSTable referenced in LSM_MANIFEST: {:?}",
-                                path
-                            )));
-                        }
-                        let active_kr = key_ring.as_ref().filter(|k| k.has_master_key());
-                        let meta = read_sst_meta(id, level, &path, active_kr)?;
-                        // Fail fast on open if key mismatch or plaintext downgrade on any existing SST!
-                        if !meta.blocks.is_empty() {
-                            let _ = read_sst_block(&meta, 0, active_kr)?;
-                        } else if active_kr.is_some() {
-                            return Err(DbError::Corruption(format!(
-                                "legacy plaintext .tsst {:?} rejected while encryption key_ring is configured",
-                                path
-                            )));
-                        }
-                        next_sst_id = next_sst_id.max(id + 1);
-                        ssts.push(meta);
-                    }
-                } else if let Some(rest) = line.strip_prefix("remote_sst=") {
-                    let parts: Vec<&str> = rest.split('|').collect();
-                    if parts.len() == 5
-                        && let (Ok(id), Ok(level), Ok(sz)) = (
-                            parts[0].parse::<u64>(),
-                            parts[1].parse::<u8>(),
-                            parts[4].parse::<u64>(),
-                        )
-                    {
-                        next_sst_id = next_sst_id.max(id + 1);
-                        pending_remote.push(ManifestEvalSstEntry {
-                            sst_id: id,
-                            level,
-                            filename: parts[2].to_string(),
-                            object_key: parts[3].to_string(),
-                            file_size_bytes: sz,
-                        });
-                    }
-                } else if let Some(rest) = line.strip_prefix("retired_remote_sst=")
-                    && !rest.is_empty()
-                {
-                    pending_remote_deletes.push(rest.to_string());
-                } else if let Some(rest) = line.strip_prefix("held_remote_sst=")
-                    && !rest.is_empty()
-                    && !held_remote_deletes.iter().any(|k| k == rest)
-                {
-                    held_remote_deletes.push(rest.to_string());
-                }
+            let parsed = parse_lsm_manifest_strict(&text)?;
+            next_sst_id = parsed.next_sst_id;
+            pending_remote = parsed.pending_remote;
+            pending_remote_deletes = parsed.pending_remote_deletes;
+            held_remote_deletes = parsed.held_remote_deletes;
+            manifest_has_checksum = parsed.has_valid_checksum;
+            for r in &pending_remote {
+                tracked_fnames.insert(r.filename.clone());
             }
+            for (id, level, fname) in parsed.local_ssts {
+                tracked_fnames.insert(fname.clone());
+                let path = dir.join(&fname);
+                if !path.exists() {
+                    return Err(DbError::Corruption(format!(
+                        "missing SSTable referenced in LSM_MANIFEST: {:?}",
+                        path
+                    )));
+                }
+                let active_kr = key_ring.as_ref().filter(|k| k.has_master_key());
+                let meta = read_sst_meta(id, level, &path, active_kr)?;
+                // Fail fast on open if key mismatch or plaintext downgrade on any existing SST!
+                if !meta.blocks.is_empty() {
+                    let _ = read_sst_block(&meta, 0, active_kr)?;
+                } else if active_kr.is_some() {
+                    return Err(DbError::Corruption(format!(
+                        "legacy plaintext .tsst {:?} rejected while encryption key_ring is configured",
+                        path
+                    )));
+                }
+                next_sst_id = next_sst_id.max(id + 1);
+                ssts.push(meta);
+            }
+        }
+        // Reclaim crash-leftover retired/staged `.tsst`, `.tmp`, and staging directories once a
+        // checksum-verified `LSM_MANIFEST` and every referenced SST opened cleanly.
+        if !read_only && manifest_has_checksum {
+            sweep_lsm_crash_leftovers(&dir, &tracked_fnames);
         }
         // A key whose delete has started is no longer held.
         held_remote_deletes.retain(|k| !pending_remote_deletes.contains(k));
@@ -1829,6 +1878,7 @@ impl EvalLsmStore {
         let mut created_paths = Vec::new();
         let mut remote_temp_paths = Vec::new();
         let mut old_paths = Vec::new();
+        let mut sst_guards: Vec<ActiveSstGuard> = Vec::new();
         // Sealed objects this call uploaded (deleted again if it fails before the commit), and
         // the plaintext objects they replace (deleted only after the caller's whole upgrade).
         let mut uploaded_keys: Vec<(Arc<dyn ObjectStore>, String)> = Vec::new();
@@ -1852,6 +1902,10 @@ impl EvalLsmStore {
                 }
                 let id = next_id;
                 next_id += 1;
+                sst_guards.push(ActiveSstGuard::new(
+                    &self.dir,
+                    &format!("L{}_{id:08}.tsst", sst.level),
+                ));
                 let mut meta = write_sst(&self.dir, id, sst.level, &map, Some(&ring))?;
                 created_paths.push(meta.path.clone());
                 if let Some(ref rkey) = sst.remote_key {
@@ -1892,6 +1946,9 @@ impl EvalLsmStore {
                     }
                 }
                 if had_local {
+                    if let Some(fname) = sst.path.file_name().and_then(|n| n.to_str()) {
+                        sst_guards.push(ActiveSstGuard::new(&self.dir, fname));
+                    }
                     old_paths.push(sst.path.clone());
                 }
                 changed = true;
@@ -2200,6 +2257,7 @@ impl EvalLsmStore {
             return Ok(());
         }
         let mut to_unlink = Vec::new();
+        let mut sst_guards = Vec::new();
         for (entry, local_path) in published {
             if let Some(sst) = self
                 .ssts
@@ -2209,6 +2267,9 @@ impl EvalLsmStore {
                 sst.remote_key = Some(entry.object_key.clone());
                 sst.remote_store = Some(store.clone());
                 sst.file_size_bytes = entry.file_size_bytes;
+                if let Some(fname) = local_path.file_name().and_then(|n| n.to_str()) {
+                    sst_guards.push(ActiveSstGuard::new(&self.dir, fname));
+                }
                 to_unlink.push(local_path.clone());
             }
         }
@@ -2218,6 +2279,7 @@ impl EvalLsmStore {
                 let _ = fs::remove_file(p);
             }
         }
+        drop(sst_guards);
         Ok(())
     }
 
@@ -2302,6 +2364,7 @@ impl EvalLsmStore {
         }
         let id = self.next_sst_id;
         self.next_sst_id += 1;
+        let sst_guard = ActiveSstGuard::new(&self.dir, &format!("L0_{id:08}.tsst"));
         let meta = write_sst(
             &self.dir,
             id,
@@ -2313,6 +2376,7 @@ impl EvalLsmStore {
         self.memtable.clear();
         self.memtable_bytes = 0;
         self.commit_manifest()?;
+        drop(sst_guard);
 
         // Auto-compact if local L0 has >= 4 tables
         let l0_count = self
@@ -2411,6 +2475,7 @@ impl EvalLsmStore {
             keep_tombstones: keep_tombstones || partial,
             first_id: self.next_sst_id,
             outputs: Vec::new(),
+            guards: Vec::new(),
             committed: false,
         })
     }
@@ -5292,6 +5357,7 @@ impl EvalLsmStore {
         for key in &self.held_remote_deletes {
             s.push_str(&format!("held_remote_sst={key}\n"));
         }
+        let s = crate::storage::columnar_seg::append_manifest_checksum(&s);
         let tmp = self.dir.join("LSM_MANIFEST.tmp");
         let dst = self.dir.join("LSM_MANIFEST");
         write_manifest_file(&tmp, &dst, &s).map_err(|error| ManifestCommitError {
@@ -5303,6 +5369,180 @@ impl EvalLsmStore {
             error,
         })
     }
+}
+
+fn sweep_lsm_crash_leftovers(dir: &Path, tracked_fnames: &HashSet<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut removed_any = false;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if p.is_dir() && fname.starts_with(".eval-merge-") && fname.ends_with(".tmp") {
+            let _ = fs::remove_dir_all(&p);
+            removed_any = true;
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        if fname.ends_with(".tmp") {
+            let _ = fs::remove_file(&p);
+            removed_any = true;
+            continue;
+        }
+        if fname.ends_with(".tsst")
+            && !tracked_fnames.contains(fname)
+            && !is_active_sst_guard(dir, fname)
+        {
+            let _ = fs::remove_file(&p);
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        let _ = crate::storage::kernel_io::sync_dir(dir);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ParsedLsmManifest {
+    pub next_sst_id: u64,
+    pub local_ssts: Vec<(u64, u8, String)>,
+    pub pending_remote: Vec<ManifestEvalSstEntry>,
+    pub pending_remote_deletes: Vec<String>,
+    pub held_remote_deletes: Vec<String>,
+    pub has_valid_checksum: bool,
+}
+
+/// Strictly parse `eval_lsm/LSM_MANIFEST` (verifying `checksum_blake3=` when present and
+/// rejecting ANY unknown or malformed non-empty line fail-closed with `DbError::Corruption`).
+pub(crate) fn parse_lsm_manifest_strict(text: &str) -> Result<ParsedLsmManifest> {
+    let (body, has_valid_checksum) =
+        crate::storage::columnar_seg::verify_and_strip_manifest_checksum(
+            text,
+            "eval_lsm/LSM_MANIFEST",
+        )?;
+    let mut parsed = ParsedLsmManifest {
+        next_sst_id: 1,
+        has_valid_checksum,
+        ..ParsedLsmManifest::default()
+    };
+    for (idx, raw_line) in body.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("next_id=") {
+            parsed.next_sst_id = rest.parse::<u64>().map_err(|e| {
+                DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: invalid next_id {rest:?}: {e}"
+                ))
+            })?;
+        } else if let Some(rest) = line.strip_prefix("sst=") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() != 3 {
+                return Err(DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: malformed sst entry {rest:?}"
+                )));
+            }
+            let id = parts[0].parse::<u64>().map_err(|e| {
+                DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: invalid sst id {:?}: {e}",
+                    parts[0]
+                ))
+            })?;
+            let level = parts[1].parse::<u8>().map_err(|e| {
+                DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: invalid sst level {:?}: {e}",
+                    parts[1]
+                ))
+            })?;
+            let fname = parts[2];
+            if fname.is_empty()
+                || fname.contains('/')
+                || fname.contains('\\')
+                || fname == "."
+                || fname == ".."
+            {
+                return Err(DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: invalid sst filename {fname:?}"
+                )));
+            }
+            parsed.next_sst_id = parsed.next_sst_id.max(id + 1);
+            parsed.local_ssts.push((id, level, fname.to_string()));
+        } else if let Some(rest) = line.strip_prefix("remote_sst=") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() != 5 {
+                return Err(DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: malformed remote_sst entry {rest:?}"
+                )));
+            }
+            let id = parts[0].parse::<u64>().map_err(|e| {
+                DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: invalid remote_sst id {:?}: {e}",
+                    parts[0]
+                ))
+            })?;
+            let level = parts[1].parse::<u8>().map_err(|e| {
+                DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: invalid remote_sst level {:?}: {e}",
+                    parts[1]
+                ))
+            })?;
+            let fname = parts[2];
+            let key = parts[3];
+            if fname.is_empty()
+                || fname.contains('/')
+                || fname.contains('\\')
+                || fname == "."
+                || fname == ".."
+                || key.is_empty()
+            {
+                return Err(DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: invalid remote_sst target {rest:?}"
+                )));
+            }
+            let sz = parts[4].parse::<u64>().map_err(|e| {
+                DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: invalid remote_sst size {:?}: {e}",
+                    parts[4]
+                ))
+            })?;
+            parsed.next_sst_id = parsed.next_sst_id.max(id + 1);
+            parsed.pending_remote.push(ManifestEvalSstEntry {
+                sst_id: id,
+                level,
+                filename: fname.to_string(),
+                object_key: key.to_string(),
+                file_size_bytes: sz,
+            });
+        } else if let Some(rest) = line.strip_prefix("retired_remote_sst=") {
+            if rest.is_empty() {
+                return Err(DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: empty retired_remote_sst key"
+                )));
+            }
+            parsed.pending_remote_deletes.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("held_remote_sst=") {
+            if rest.is_empty() {
+                return Err(DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: empty held_remote_sst key"
+                )));
+            }
+            if !parsed.held_remote_deletes.iter().any(|k| k == rest) {
+                parsed.held_remote_deletes.push(rest.to_string());
+            }
+        } else {
+            return Err(DbError::Corruption(format!(
+                "eval_lsm/LSM_MANIFEST line {line_no}: unrecognized or malformed entry {line:?}"
+            )));
+        }
+    }
+    Ok(parsed)
 }
 
 /// Write `contents` to `tmp`, sync it and rename it over `dst`.

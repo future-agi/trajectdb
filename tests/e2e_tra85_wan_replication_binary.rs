@@ -387,36 +387,45 @@ fn test_tra85_two_region_wan_replication_residency_and_rpo_lag() {
     let (ss, bs) = http_req(&http_a, "POST", "/v1/traces", Some(otlp_strict)).unwrap();
     assert_eq!(ss, 200, "ingest strict failed: {}", String::from_utf8_lossy(&bs));
 
-    // Verify global-saas replicates to B while us-strict NEVER reaches B
+    // Verify global-saas replicates to B while us-strict is scanned & filtered without reaching B
     wait_until(Duration::from_secs(10), "global-saas span reaches region B", || {
         query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_global_1'") == Some(1)
     });
+
+    // Wait for node A to scan/filter the strict record, receive region B's ACK, and drain
+    // pending_batches to 0 before asserting residency counters and zero replication on B.
+    wait_until(
+        Duration::from_secs(5),
+        "node A filters strict tenant record and drains pending_batches to 0 for eu-west-1",
+        || {
+            let Ok((200, body)) = http_req(&http_a, "GET", "/api/v1/cluster/geo/status", None) else {
+                return false;
+            };
+            let Ok(st) = json::parse(&String::from_utf8_lossy(&body)) else {
+                return false;
+            };
+            st.get("peers")
+                .and_then(|v| v.as_array())
+                .and_then(|peers| {
+                    peers
+                        .iter()
+                        .find(|p| p.get("peer_region").and_then(|r| r.as_str()) == Some("eu-west-1"))
+                })
+                .is_some_and(|p| {
+                    p.get("pending_batches").and_then(|v| v.as_u64()) == Some(0)
+                        && p.get("lag_ms").and_then(|v| v.as_u64()) == Some(0)
+                        && p.get("records_filtered_residency")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                            >= 1
+                })
+        },
+    );
     assert_eq!(
         query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_strict_only'"),
         Some(0),
         "STRICT us-east-1 tenant span MUST NEVER replicate to eu-west-1"
     );
-
-    // Wait for node A to receive region B's ACK and drain pending_batches to 0, then verify
-    // /api/v1/cluster/geo/status and SHOW REPLICATION STATUS report peer eu-west-1 with lag 0.
-    wait_until(Duration::from_secs(5), "node A drains pending_batches to 0 for eu-west-1", || {
-        let Ok((200, body)) = http_req(&http_a, "GET", "/api/v1/cluster/geo/status", None) else {
-            return false;
-        };
-        let Ok(st) = json::parse(&String::from_utf8_lossy(&body)) else {
-            return false;
-        };
-        st.get("peers")
-            .and_then(|v| v.as_array())
-            .and_then(|peers| {
-                peers
-                    .iter()
-                    .find(|p| p.get("peer_region").and_then(|r| r.as_str()) == Some("eu-west-1"))
-            })
-            .and_then(|p| p.get("pending_batches"))
-            .and_then(|v| v.as_u64())
-            == Some(0)
-    });
     let (st_code, st_body) = http_req(&http_a, "GET", "/api/v1/cluster/geo/status", None).unwrap();
     assert_eq!(st_code, 200);
     let st_json = json::parse(&String::from_utf8_lossy(&st_body)).unwrap();
