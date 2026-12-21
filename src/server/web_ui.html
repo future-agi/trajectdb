@@ -322,6 +322,7 @@ function jumpTrace(tid) {
 }
 
 const WF_DEFAULT_RENDER_LIMIT = 500;
+const WF_MAX_RENDER_LIMIT = 5000;
 const traceUiState = {
   tree: null,
   cache: null,
@@ -466,7 +467,7 @@ function renderSpanInspector(node, minStartNs) {
   const totalTokens = Number(sp.input_tokens || 0) + Number(sp.output_tokens || 0);
   const attrs = sp.attributes && typeof sp.attributes === 'object' ? Object.entries(sp.attributes) : [];
   const ioEntries = [];
-  for (const key of ['tool_name', 'tool_args', 'tool_result', 'input', 'output', 'status_message', 'finish_reason', 'messages']) {
+  for (const key of ['tool_name', 'tool_args', 'tool_result', 'input_messages', 'output_text', 'input', 'output', 'status_message', 'finish_reason', 'messages']) {
     const val = sp[key];
     if (val !== undefined && val !== null && val !== '' && !(Array.isArray(val) && val.length === 0)) {
       ioEntries.push([key, typeof val === 'string' ? val : safeJsonPretty(val)]);
@@ -624,7 +625,10 @@ function renderTraceView() {
   }
 
   const isTreeOnly = traceUiState.mode === 'tree';
-  const renderCount = Math.min(visible.length, traceUiState.renderLimit);
+  const prevRowsEl = container.querySelector('.wf-rows');
+  const prevScrollTop = prevRowsEl ? prevRowsEl.scrollTop : 0;
+  const effectiveLimit = Math.min(traceUiState.renderLimit, WF_MAX_RENDER_LIMIT);
+  const renderCount = Math.min(visible.length, effectiveLimit);
   const rowParts = [];
   for (let i = 0; i < renderCount; i++) {
     const n = visible[i];
@@ -675,13 +679,17 @@ function renderTraceView() {
     : '<div style="padding:16px;color:var(--muted);font-size:13px">No spans match the active filter.</div>';
 
   const moreHtml = visible.length > renderCount
-    ? `<div class="wf-more">
-        <span>Showing ${renderCount} of ${visible.length} visible spans</span>
+    ? (renderCount < WF_MAX_RENDER_LIMIT
+      ? `<div class="wf-more">
+        <span>Showing ${renderCount} of ${visible.length} visible spans (cap ${WF_MAX_RENDER_LIMIT})</span>
         <div class="wf-btn-group">
           <button type="button" class="wf-btn" data-wf-action="more">Show +${WF_DEFAULT_RENDER_LIMIT}</button>
-          <button type="button" class="wf-btn" data-wf-action="all">Show All</button>
+          <button type="button" class="wf-btn" data-wf-action="more2k">Show +2000</button>
         </div>
       </div>`
+      : `<div class="wf-more">
+        <span>Showing first ${renderCount} of ${visible.length} visible spans (DOM render cap ${WF_MAX_RENDER_LIMIT}; collapse branches or filter Critical Path to inspect deeper spans)</span>
+      </div>`)
     : '';
 
   const headerHtml = isTreeOnly
@@ -700,6 +708,10 @@ function renderTraceView() {
   </div>`;
 
   container.innerHTML = html;
+  const nextRowsEl = container.querySelector('.wf-rows');
+  if (nextRowsEl && prevScrollTop > 0) {
+    nextRowsEl.scrollTop = prevScrollTop;
+  }
 }
 
 async function inspectTrace() {
@@ -718,6 +730,7 @@ async function inspectTrace() {
     traceUiState.selectedSpanId = null;
     traceUiState.mode = 'waterfall';
     traceUiState.renderLimit = WF_DEFAULT_RENDER_LIMIT;
+    view.innerHTML = '';
     renderTraceView();
   } catch (e) {
     view.innerHTML = `<span class="err">Trace view failed: ${escapeHtml(e && e.message ? e.message : e)}</span>`;
@@ -843,10 +856,10 @@ document.getElementById('traceView').addEventListener('click', (e) => {
     else if (act === 'expand') expandAllTraceNodes();
     else if (act === 'collapse') collapseAllTraceNodes();
     else if (act === 'more') {
-      traceUiState.renderLimit += WF_DEFAULT_RENDER_LIMIT;
+      traceUiState.renderLimit = Math.min(traceUiState.renderLimit + WF_DEFAULT_RENDER_LIMIT, WF_MAX_RENDER_LIMIT);
       renderTraceView();
-    } else if (act === 'all') {
-      traceUiState.renderLimit = Number.MAX_SAFE_INTEGER;
+    } else if (act === 'more2k') {
+      traceUiState.renderLimit = Math.min(traceUiState.renderLimit + 2000, WF_MAX_RENDER_LIMIT);
       renderTraceView();
     }
     return;

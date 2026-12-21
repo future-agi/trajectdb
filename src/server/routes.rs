@@ -11259,15 +11259,27 @@ fn handle_promote_dataset(
         Ok(v) => v,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
-    // A committed Multi-Raft entry must replay identically across replicas, so ingress checks
-    // and selector evaluation run only outside replicated apply. The coordinator routes a promote
-    // by this exact `name` field (else "golden") and traces may live on another shard.
+    // A committed Multi-Raft entry must replay identically across replicas at every apply level,
+    // so replicated apply preserves the baseline `trace_ids` parsing behavior verbatim.
     let strict = crate::cluster::multi_raft::current_raft_apply_entry().is_none();
-    if strict && val.as_object().is_none() {
-        return HttpResponse::error_json(400, "request body must be a JSON object");
-    }
     let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("golden");
     let desc = val.get("description").and_then(|v| v.as_str()).unwrap_or("");
+    if !strict {
+        let tids = val
+            .get("trace_ids")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(JsonValue::as_str)
+            .map(TraceId::parse_lossless);
+        return match db.promote_dataset_with_ids(name, tids, desc) {
+            Ok(snap) => HttpResponse::json(201, snap.to_json().to_canonical_string()),
+            Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+        };
+    }
+    if val.as_object().is_none() {
+        return HttpResponse::error_json(400, "request body must be a JSON object");
+    }
 
     let selector_sql = val
         .get("filter")
@@ -11275,9 +11287,9 @@ fn handle_promote_dataset(
         .or_else(|| val.get("query"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| strict && !s.is_empty());
+        .filter(|s| !s.is_empty());
 
-    if strict && val.get("trace_ids").is_none() && selector_sql.is_none() {
+    if val.get("trace_ids").is_none() && selector_sql.is_none() {
         return HttpResponse::error_json(
             400,
             "either 'trace_ids' or a trace selector ('filter', 'where', or 'query') is required",
@@ -11298,23 +11310,21 @@ fn handle_promote_dataset(
                                 tids.push((tid, raw_tid));
                             }
                         }
-                        None if strict => {
+                        None => {
                             return HttpResponse::error_json(
                                 400,
                                 "every entry in 'trace_ids' must be a non-empty string",
                             );
                         }
-                        None => {}
                     }
                 }
             }
-            None if strict => {
+            None => {
                 return HttpResponse::error_json(
                     400,
                     "'trace_ids' must be an array of trace ID strings",
                 );
             }
-            None => {}
         }
     }
 
@@ -24528,6 +24538,10 @@ mod edge_sync_tests {
         assert!(WEB_UI_HTML.contains("data-wf-mode=\"json\""));
         assert!(WEB_UI_HTML.contains("data-wf-toggle="));
         assert!(WEB_UI_HTML.contains("data-wf-select="));
+        assert!(WEB_UI_HTML.contains("WF_MAX_RENDER_LIMIT"));
+        assert!(WEB_UI_HTML.contains("'input_messages'"));
+        assert!(WEB_UI_HTML.contains("'output_text'"));
+        assert!(!WEB_UI_HTML.contains("Number.MAX_SAFE_INTEGER"));
         assert!(!WEB_UI_HTML.contains("<h3>Execution Tree &amp; Critical Path</h3><pre>"));
         assert!(!WEB_UI_HTML.contains("Math.max(1, ...flat.map("));
         assert!(!WEB_UI_HTML.contains("onclick=\"toggleTraceNode"));

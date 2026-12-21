@@ -9182,6 +9182,9 @@ fn coordinator_promote_dataset(
         Ok(v) => v,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
+    if val.as_object().is_none() {
+        return HttpResponse::error_json(400, "request body must be a JSON object");
+    }
     // Route dataset promotion by the target dataset name so `GET /api/v1/datasets/<name>`
     // always finds promoted versions. The key is derived exactly as `handle_promote_dataset`
     // picks the dataset: the string `name` field as sent, else "golden" (`dataset_name` is
@@ -9197,17 +9200,132 @@ fn coordinator_promote_dataset(
         .get("description")
         .and_then(JsonValue::as_str)
         .unwrap_or("");
-    let raw_trace_ids: Vec<&str> = val
-        .get("trace_ids")
-        .and_then(JsonValue::as_array)
-        .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
-        .unwrap_or_default();
+    let selector_sql = val
+        .get("filter")
+        .or_else(|| val.get("where"))
+        .or_else(|| val.get("query"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if val.get("trace_ids").is_none() && selector_sql.is_none() {
+        return HttpResponse::error_json(
+            400,
+            "either 'trace_ids' or a trace selector ('filter', 'where', or 'query') is required",
+        );
+    }
+    let mut raw_trace_ids: Vec<String> = Vec::new();
+    if let Some(raw_arr) = val.get("trace_ids") {
+        let Some(arr) = raw_arr.as_array() else {
+            return HttpResponse::error_json(400, "'trace_ids' must be an array of trace ID strings");
+        };
+        for item in arr {
+            let Some(st) = item.as_str().filter(|x| !x.trim().is_empty()) else {
+                return HttpResponse::error_json(
+                    400,
+                    "every entry in 'trace_ids' must be a non-empty string",
+                );
+            };
+            raw_trace_ids.push(st.to_string());
+        }
+    }
 
     let read_hdrs: Vec<(String, String)> = fwd_hdrs
         .iter()
         .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
         .cloned()
         .collect();
+
+    if let Some(sel) = selector_sql {
+        let upper = sel.to_ascii_uppercase();
+        let sql = if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
+            sel.to_string()
+        } else {
+            let limit = val
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10_000)
+                .clamp(1, 100_000);
+            format!("SELECT DISTINCT trace_id FROM spans WHERE ({sel}) LIMIT {limit}")
+        };
+        match crate::query::parser::parse_query(&sql) {
+            Ok(ref stmt) if crate::query::executor::is_read_only_sql_stmt(stmt) => {}
+            Ok(_) => {
+                return HttpResponse::error_json(
+                    400,
+                    "promote selector must be a read-only SELECT query or WHERE filter expression",
+                );
+            }
+            Err(e) => {
+                return HttpResponse::error_json(400, &format!("invalid promote selector: {e}"));
+            }
+        }
+        let mut q_obj = BTreeMap::new();
+        q_obj.insert("query".into(), JsonValue::String(sql));
+        let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
+        let mut q_headers = HashMap::new();
+        for (k, v) in &read_hdrs {
+            q_headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        q_headers.insert("content-type".into(), "application/json".into());
+        q_headers.insert("x-trajectdb-read-only".into(), "1".into());
+        let mut ro_fwd_hdrs = read_hdrs.clone();
+        if !ro_fwd_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-read-only"))
+        {
+            ro_fwd_hdrs.push(("X-TrajectDB-Read-Only".into(), "1".into()));
+        }
+        let q_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: q_headers,
+            body: q_body,
+        };
+        let q_resp = scatter_gather_query(state, &q_req, &ro_fwd_hdrs);
+        if q_resp.status != 200 {
+            return q_resp;
+        }
+        let Ok(q_text) = std::str::from_utf8(&q_resp.body) else {
+            return HttpResponse::error_json(502, "invalid utf8 in selector query response");
+        };
+        let q_doc = match json::parse(q_text) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::error_json(
+                    502,
+                    &format!("invalid json in selector query response: {e}"),
+                );
+            }
+        };
+        let cols: Vec<&str> = q_doc
+            .get("columns")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(JsonValue::as_str).collect())
+            .unwrap_or_default();
+        let tid_idx = cols
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case("trace_id"))
+            .unwrap_or(0);
+        let tid_col_name = cols.get(tid_idx).copied().unwrap_or("trace_id");
+        let mut matched = 0usize;
+        if let Some(rows) = q_doc.get("rows").and_then(JsonValue::as_array) {
+            for row in rows {
+                let st = match row {
+                    JsonValue::Array(arr) => arr.get(tid_idx).and_then(JsonValue::as_str),
+                    JsonValue::Object(obj) => obj.get(tid_col_name).and_then(JsonValue::as_str),
+                    _ => None,
+                };
+                if let Some(tid_s) = st.filter(|x| !x.trim().is_empty()) {
+                    matched += 1;
+                    raw_trace_ids.push(tid_s.to_string());
+                }
+            }
+        }
+        if matched == 0 && raw_trace_ids.is_empty() {
+            return HttpResponse::error_json(404, "no matching traces found to promote");
+        }
+    }
     let get_ds_path = format!(
         "/api/v1/datasets/{}",
         percent_encode_path_segment(target_name)
@@ -9249,7 +9367,7 @@ fn coordinator_promote_dataset(
         .map(|p| p.items.iter().filter_map(|i| i.source_trace_id).collect())
         .unwrap_or_default();
     let mut resolved_traces: Vec<(TraceId, SpanId, BTreeMap<String, JsonValue>)> = Vec::new();
-    for raw_tid in raw_trace_ids {
+    for raw_tid in &raw_trace_ids {
         let (tid, raw_tid_opt) = TraceId::parse_lossless(raw_tid);
         if tid.is_zero() {
             return HttpResponse::error_json(400, "invalid trace_id");

@@ -6527,10 +6527,10 @@ pub(crate) fn execute_statement_inner(
                 } else {
                     columns.clone()
                 };
-                let raft_entry = if legacy_builtin_insert {
+                let raft_step = if legacy_builtin_insert {
                     None
                 } else {
-                    crate::cluster::multi_raft::current_raft_apply_entry()
+                    crate::cluster::multi_raft::next_raft_apply_step()
                 };
                 let mut spans = Vec::with_capacity(values.len());
                 let mut has_lww_cols = false;
@@ -6566,8 +6566,9 @@ pub(crate) fn execute_statement_inner(
                         return Err(err);
                     }
                     // Keep replicated Multi-Raft SQL span inserts deterministic when IDs or
-                    // timestamps are omitted so every replica stores identical rows.
-                    if let Some((shard_id, raft_index)) = raft_entry {
+                    // timestamps are omitted so every replica stores identical rows, including
+                    // across multiple statements in a single Raft entry.
+                    if let Some((shard_id, raft_index, step_ordinal)) = raft_step {
                         let has_tid = obj
                             .get("trace_id")
                             .and_then(|v| v.as_str())
@@ -6579,8 +6580,10 @@ pub(crate) fn execute_statement_inner(
                         });
                         if !has_tid {
                             let h = crate::crypto::blake3::hash(
-                                format!("raft-sql-span-tid:{shard_id}:{raft_index}:{row_idx}")
-                                    .as_bytes(),
+                                format!(
+                                    "raft-sql-span-tid:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
+                                )
+                                .as_bytes(),
                             );
                             let mut tid_bytes = [0u8; 16];
                             tid_bytes.copy_from_slice(&h[..16]);
@@ -6591,8 +6594,10 @@ pub(crate) fn execute_statement_inner(
                         }
                         if !has_sid {
                             let h = crate::crypto::blake3::hash(
-                                format!("raft-sql-span-sid:{shard_id}:{raft_index}:{row_idx}")
-                                    .as_bytes(),
+                                format!(
+                                    "raft-sql-span-sid:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
+                                )
+                                .as_bytes(),
                             );
                             let mut sid_bytes = [0u8; 8];
                             sid_bytes.copy_from_slice(&h[..8]);
@@ -6613,7 +6618,7 @@ pub(crate) fn execute_statement_inner(
                             obj.insert(
                                 "start_ns".into(),
                                 JsonValue::Int(
-                                    1_000_000_000i64.saturating_add(raft_index as i64),
+                                    crate::engine::replicated_apply_or_local_ns() as i64,
                                 ),
                             );
                         }
@@ -6654,9 +6659,9 @@ pub(crate) fn execute_statement_inner(
                 } else {
                     columns
                 };
-                let raft_entry = crate::cluster::multi_raft::current_raft_apply_entry();
+                let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
                 let mut scores = Vec::with_capacity(values.len());
-                for tuple in values {
+                for (row_idx, tuple) in values.into_iter().enumerate() {
                     if tuple.len() > target_cols.len() {
                         return Err(DbError::InvalidArgument(format!(
                             "INSERT INTO {table}: row has {} values for {} columns",
@@ -6679,7 +6684,46 @@ pub(crate) fn execute_statement_inner(
                             "new row violates row-level security policy for table '{table}'"
                         )));
                     }
-                    if let Some((_, raft_index)) = raft_entry {
+                    if let Some((shard_id, raft_index, step_ordinal)) = raft_step {
+                        let has_score_identity = [
+                            "score_id",
+                            "id",
+                            "idempotency_key",
+                            "dedup_key",
+                            "version_ns",
+                            "_version",
+                            "_peerdb_version",
+                            "updated_at",
+                            "evaluator_version",
+                            "custom_eval_config_id",
+                            "config_id",
+                            "annotator_id",
+                            "annotator",
+                            "version",
+                        ]
+                        .iter()
+                        .any(|k| match m.get(*k) {
+                            Some(JsonValue::String(s)) => !s.trim().is_empty(),
+                            Some(JsonValue::Null) | None => false,
+                            Some(_) => true,
+                        });
+                        if !has_score_identity {
+                            let h = crate::crypto::blake3::hash(
+                                format!(
+                                    "raft-sql-score-id:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
+                                )
+                                .as_bytes(),
+                            );
+                            let mut sid_bytes = [0u8; 8];
+                            sid_bytes.copy_from_slice(&h[..8]);
+                            m.insert(
+                                "score_id".into(),
+                                JsonValue::String(format!(
+                                    "sc_{}",
+                                    crate::model::ids::SpanId(sid_bytes).to_hex()
+                                )),
+                            );
+                        }
                         let has_time = ["created_ns", "created_at", "timestamp", "start_time"]
                             .iter()
                             .any(|k| m.get(*k).is_some_and(|v| !matches!(v, JsonValue::Null)));
@@ -6687,7 +6731,7 @@ pub(crate) fn execute_statement_inner(
                             m.insert(
                                 "created_ns".into(),
                                 JsonValue::Int(
-                                    1_000_000_000i64.saturating_add(raft_index as i64),
+                                    crate::engine::replicated_apply_or_local_ns() as i64,
                                 ),
                             );
                         }

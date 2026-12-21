@@ -373,6 +373,44 @@ async function testOpfsPersistence(runtime) {
     );
     s7Reopen.close();
 
+    // Session 7: after checkpoint() before saveToOpfs() finishes, a post-checkpoint write followed
+    // by pagehide or close() MUST NOT overwrite the previously saved pre-checkpoint WAL frames.
+    const ckptFile = "e2e-opfs-ckpt-guard.tedge";
+    const ckptWalFile = `${ckptFile}.wal`;
+    const s8 = await runtime.openFromOpfsWithWal(ckptFile, null);
+    ingest(s8, "ckpt_a");
+    ingest(s8, "ckpt_b");
+    assert.ok((await s8.saveWalToOpfs(ckptFile)) > 5);
+    const savedAB = committed(ckptWalFile);
+    assert.equal(s8.checkpoint().wal_frames_cleared, 2);
+    ingest(s8, "ckpt_c_after_checkpoint");
+    const opensBeforeGuard = opfs.counters.writablesOpened;
+    await firePageHide();
+    assert.equal(
+      opfs.counters.writablesOpened,
+      opensBeforeGuard,
+      "pagehide after checkpoint() before saveToOpfs() must not overwrite saved WAL"
+    );
+    assert.deepEqual(
+      committed(ckptWalFile),
+      savedAB,
+      "saved pre-checkpoint WAL [a,b] must remain intact after post-checkpoint write + pagehide"
+    );
+    assert.equal(s8.close(), undefined);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(
+      committed(ckptWalFile),
+      savedAB,
+      "close() after checkpoint() before saveToOpfs() must not overwrite saved pre-checkpoint WAL"
+    );
+    const s8Reopen = await runtime.openFromOpfsWithWal(ckptFile, null);
+    assert.deepEqual(
+      spanIds(s8Reopen),
+      ["ckpt_a", "ckpt_b"],
+      "reopen must still recover saved pre-checkpoint frames [a,b]"
+    );
+    s8Reopen.close();
+
     // An existing 0-byte snapshot, as left by a crash after getFileHandle({ create: true }).
     const emptyFile = "e2e-opfs-empty.tedge";
     opfs.files.set(emptyFile, new Uint8Array(0));

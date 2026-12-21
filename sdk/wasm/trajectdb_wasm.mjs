@@ -283,6 +283,9 @@ export class TrajectEdgeWasm {
   /**
    * Load a `.tedge` snapshot + replay any sibling `<filename>.wal` micro-WAL from Browser OPFS,
    * automatically healing any torn trailing WAL bytes and enabling WAL recording for new writes.
+   * Registers a best-effort `pagehide` WAL flush (disable with `{ autoFlushOnPageHide: false }`).
+   * For guaranteed reload durability, explicitly `await db.saveWalToOpfs(filename)` after writes
+   * (or `db.checkpoint()`, `await db.saveToOpfs(filename)`, then `await db.saveWalToOpfs(filename)`).
    */
   async openFromOpfsWithWal(filename = "trajectdb.tedge", options = {}) {
     const db = await this.openFromOpfs(filename, options);
@@ -303,13 +306,14 @@ export class TrajectEdgeWasm {
       db.enableWal(true);
       db._opfsWalFilename = filename;
       db._lastSavedWalBytes = null;
+      db._checkpointPendingSave = false;
       if (
         options?.autoFlushOnPageHide !== false &&
         typeof globalThis !== "undefined" &&
         typeof globalThis.addEventListener === "function"
       ) {
         const onPageHide = () => {
-          if (!db._handle || !db._opfsWalFilename) {
+          if (!db._handle || !db._opfsWalFilename || db._checkpointPendingSave) {
             return;
           }
           let walBytes;
@@ -532,6 +536,9 @@ export class TrajectEdgeInstance {
       await writable.abort().catch(() => {});
       throw err;
     }
+    if (this._opfsWalFilename === filename) {
+      this._checkpointPendingSave = false;
+    }
     return bytes.length;
   }
 
@@ -693,7 +700,9 @@ export class TrajectEdgeInstance {
    * Returns `{ ok, snapshot_bytes, wal_bytes_cleared, wal_frames_cleared, total_checkpoints }`.
    */
   checkpoint() {
-    return this.exec({ op: "checkpoint" });
+    const res = this.exec({ op: "checkpoint" });
+    this._checkpointPendingSave = true;
+    return res;
   }
 
   /** Persist only uncommitted micro-WAL bytes to Browser OPFS (`<filename>.wal`). */
@@ -702,6 +711,7 @@ export class TrajectEdgeInstance {
     const len = await this._writeWalBytesToOpfs(filename, walBytes);
     if (this._opfsWalFilename === filename) {
       this._lastSavedWalBytes = new Uint8Array(walBytes);
+      this._checkpointPendingSave = false;
     }
     return len;
   }
@@ -1224,13 +1234,17 @@ export class TrajectEdgeInstance {
     }
     if (this._handle && this._opfsWalFilename) {
       const filename = this._opfsWalFilename;
+      const pendingCheckpoint = Boolean(this._checkpointPendingSave);
       this._opfsWalFilename = null;
-      try {
-        const walBytes = this.exportWalBytes();
-        if (walBytes && walBytes.length > 0 && !this._walBytesMatchLastSaved(walBytes)) {
-          this._writeWalBytesToOpfs(filename, walBytes).catch(() => {});
-        }
-      } catch (_) {}
+      this._checkpointPendingSave = false;
+      if (!pendingCheckpoint) {
+        try {
+          const walBytes = this.exportWalBytes();
+          if (walBytes && walBytes.length > 0 && !this._walBytesMatchLastSaved(walBytes)) {
+            this._writeWalBytesToOpfs(filename, walBytes).catch(() => {});
+          }
+        } catch (_) {}
+      }
       this._lastSavedWalBytes = null;
     }
     if (this._handle) {

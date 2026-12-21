@@ -1923,7 +1923,7 @@ fn lww_tombstone_stamp_ns() -> u64 {
 /// Version for a tombstone whose write carries none. While a replicated log entry is applied it
 /// is the entry's leader timestamp (zero for an older entry without one), identical on every
 /// replica; otherwise it is the local clock.
-fn replicated_apply_or_local_ns() -> u64 {
+pub(crate) fn replicated_apply_or_local_ns() -> u64 {
     if in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some() {
         REPLICATED_PURGE_FLOOR.get().unwrap_or(0)
     } else {
@@ -3248,7 +3248,11 @@ pub struct TrajectDb {
     merges_paused: Arc<AtomicBool>,
     active_queries: Arc<Mutex<BTreeMap<String, ActiveQueryEntry>>>,
     started_at: Instant,
-    stateless_s3: Option<Arc<crate::storage::stateless_ingest::StatelessS3ServerEngine>>,
+    stateless_s3: Arc<OnceLock<Arc<crate::storage::stateless_ingest::StatelessS3ServerEngine>>>,
+    /// BLAKE3 digest of the last `rbac_state.json` loaded by a stateless-S3 reader.
+    last_stateless_rbac_hash: Arc<Mutex<Option<[u8; 32]>>>,
+    /// BLAKE3 digest of the last `scores_state.json` loaded by a stateless-S3 reader.
+    last_stateless_scores_hash: Arc<Mutex<Option<[u8; 32]>>>,
     /// Immutable `.seen.<seq>.sst` filenames already uploaded to stateless S3 (`mv_seen_sst/<name>`),
     /// the rollup run and page files already uploaded as content-addressed blobs
     /// (`state_blobs/<hash>`), and which of those blobs the published bundle lists or retired.
@@ -3581,7 +3585,8 @@ impl TrajectDb {
                 config.key_ring = Some(kr.clone());
                 key_ring = Some(kr);
             }
-            if let Some(ref boot) = bootstrap_s3
+            if !read_only
+                && let Some(ref boot) = bootstrap_s3
                 && env_path.exists()
             {
                 let bytes = fs::read(&env_path)?;
@@ -3917,9 +3922,11 @@ impl TrajectDb {
                 held.join(", ")
             );
         }
-        if let Some(ref s3_eng) = stateless_s3 {
-            restore_stateless_rbac_and_scores(s3_eng, &mut eval_lsm)?;
-        }
+        let initial_stateless_hashes = if let Some(ref s3_eng) = stateless_s3 {
+            restore_stateless_rbac_and_scores(s3_eng, &mut eval_lsm)?
+        } else {
+            StatelessStateHashes::default()
+        };
         columnar.set_merkle_handle(merkle.read_handle());
         // Segments mounted from a shared object-store manifest can come from another writer, so a
         // persisted `lww_reconciled` for this local root does not describe them (see the LWW
@@ -6051,7 +6058,15 @@ impl TrajectDb {
             merges_paused,
             active_queries,
             started_at,
-            stateless_s3,
+            stateless_s3: {
+                let cell = Arc::new(OnceLock::new());
+                if let Some(s3) = stateless_s3 {
+                    let _ = cell.set(s3);
+                }
+                cell
+            },
+            last_stateless_rbac_hash: Arc::new(Mutex::new(initial_stateless_hashes.rbac)),
+            last_stateless_scores_hash: Arc::new(Mutex::new(initial_stateless_hashes.scores)),
             uploaded_stateless_seen_ssts: Arc::new(Mutex::new(stateless_upload_record)),
             stateless_insert_publishes: Arc::default(),
             read_only,
@@ -6123,7 +6138,7 @@ impl TrajectDb {
         }
         // Stateless S3 mode has no write-ahead log: rollups catch up from the committed
         // segments their restored checkpoint does not hold.
-        if opened.stateless_s3.is_some() {
+        if opened.is_stateless_s3() {
             opened.recover_stateless_rollups_at_open();
         }
         if rebuild_stale_sketches_after_open {
@@ -6496,7 +6511,7 @@ impl TrajectDb {
                     rec.version
                 );
             }
-            if let Some(ref s3_eng) = self.stateless_s3 {
+            if let Some(s3_eng) = self.stateless_s3() {
                 let mig_bytes = self.migrations.export_state_bytes()?;
                 s3_eng.put_state_object("schema_migrations.json", &mig_bytes)?;
                 self.sync_stateless_catalog_state()?;
@@ -6556,7 +6571,7 @@ impl TrajectDb {
             guard.insert(clean);
             persist_databases_file(&self.storage_root, &guard)?
         };
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             s3_eng.put_state_object(DATABASES_FILE, &persisted_bytes)?;
             self.sync_stateless_catalog_state()?;
         }
@@ -6627,7 +6642,7 @@ impl TrajectDb {
                 }
             }
         };
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             s3_eng.put_state_object(DATABASES_FILE, &persisted_bytes)?;
             self.sync_stateless_catalog_state()?;
         }
@@ -7218,7 +7233,7 @@ impl TrajectDb {
     }
 
     fn sync_stateless_builtin_extensions_bytes(&self, bytes: &[u8]) -> Result<()> {
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             s3_eng.put_state_object(BUILTIN_SCHEMA_EXTENSIONS_FILE, bytes)?;
         }
         Ok(())
@@ -7659,7 +7674,7 @@ impl TrajectDb {
             *guard = next_dbs;
             persist_databases_file(&self.storage_root, &guard)?
         };
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             s3_eng.put_state_object(DATABASES_FILE, &persisted_bytes)?;
         }
         self.bump_data_generation();
@@ -7673,7 +7688,7 @@ impl TrajectDb {
         if self.read_only {
             return Ok(());
         }
-        let Some(ref s3_eng) = self.stateless_s3 else {
+        let Some(s3_eng) = self.stateless_s3() else {
             return Ok(());
         };
         self.custom_tables.flush_all()?;
@@ -7703,13 +7718,13 @@ impl TrajectDb {
     pub fn stateless_s3(
         &self,
     ) -> Option<&Arc<crate::storage::stateless_ingest::StatelessS3ServerEngine>> {
-        self.stateless_s3.as_ref()
+        self.stateless_s3.get()
     }
 
     /// Return `true` when this instance runs in Stateless S3 Server Mode (spans in object storage;
     /// WAL and evaluation store in per-process scratch).
     pub fn is_stateless_s3(&self) -> bool {
-        self.stateless_s3.is_some()
+        self.stateless_s3.get().is_some()
     }
 
     /// Attach a pre-constructed [`StatelessS3ServerEngine`] to route span ingest and reads
@@ -7720,11 +7735,16 @@ impl TrajectDb {
     ) {
         // The catalog bundle lists the rollup snapshot by the hash its saves record.
         self.rollup_engine.set_track_saved_hash(true);
-        self.stateless_s3 = Some(engine);
+        let cell = Arc::new(OnceLock::new());
+        let _ = cell.set(engine);
+        self.stateless_s3 = cell;
     }
 
     fn sync_stateless_rbac_state(&self) -> Result<()> {
-        let Some(ref s3_eng) = self.stateless_s3 else {
+        if self.read_only {
+            return Ok(());
+        }
+        let Some(s3_eng) = self.stateless_s3() else {
             return Ok(());
         };
         let (roles, policies) = {
@@ -7762,7 +7782,10 @@ impl TrajectDb {
     }
 
     fn sync_stateless_scores_state(&self) -> Result<()> {
-        let Some(ref s3_eng) = self.stateless_s3 else {
+        if self.read_only {
+            return Ok(());
+        }
+        let Some(s3_eng) = self.stateless_s3() else {
             return Ok(());
         };
         let scores = {
@@ -7787,7 +7810,10 @@ impl TrajectDb {
     }
 
     fn sync_stateless_kms_state(&self) -> Result<()> {
-        let Some(ref s3_eng) = self.stateless_s3 else {
+        if self.read_only {
+            return Ok(());
+        }
+        let Some(s3_eng) = self.stateless_s3() else {
             return Ok(());
         };
         let env_path = self.storage_root.join("kms").join("envelopes.json");
@@ -7809,7 +7835,7 @@ impl TrajectDb {
         if self.read_only {
             return Ok(false);
         }
-        let Some(ref s3_eng) = self.stateless_s3 else {
+        let Some(s3_eng) = self.stateless_s3() else {
             return Ok(false);
         };
         let published = self.publish_stateless_catalog_bundle()?;
@@ -7844,7 +7870,7 @@ impl TrajectDb {
         if self.read_only {
             return Ok(false);
         }
-        let Some(ref s3_eng) = self.stateless_s3 else {
+        let Some(s3_eng) = self.stateless_s3() else {
             return Ok(false);
         };
         // While an erasure rebuild is pending, keep the published span views and
@@ -8061,7 +8087,7 @@ impl TrajectDb {
         // never changes what that voter applies.
         let in_apply =
             in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
-        let publish = self.stateless_s3.is_some() && !in_apply && (inserted > 0 || replayed);
+        let publish = self.is_stateless_s3() && !in_apply && (inserted > 0 || replayed);
         if !replayed {
             if !coerced_rows.is_empty() {
                 self.mv_catalog
@@ -8324,7 +8350,7 @@ impl TrajectDb {
         key: Option<&str>,
         rows: &[crate::storage::custom_tables::CustomRow],
     ) -> Option<String> {
-        let key = key.filter(|k| !k.is_empty() && self.stateless_s3.is_some())?;
+        let key = key.filter(|k| !k.is_empty() && self.is_stateless_s3())?;
         let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
         hasher.update(b"trajectdb-custom-insert-op-v1\0");
         hasher.update(&(key.len() as u64).to_be_bytes());
@@ -9524,8 +9550,7 @@ impl TrajectDb {
         if self.wal_sync_fault_latched() {
             return Some(WAL_SYNC_FAULT_READ_ONLY.into());
         }
-        self.stateless_s3
-            .as_ref()
+        self.stateless_s3()
             .and_then(|s3| s3.ingestor().manifest_fault())
     }
 
@@ -9542,8 +9567,7 @@ impl TrajectDb {
         if self.wal_sync_fault_latched() {
             return Some("wal_sync_failed");
         }
-        self.stateless_s3
-            .as_ref()
+        self.stateless_s3()
             .filter(|s3| s3.ingestor().manifest_faulted_recheck_in_background())
             .map(|_| "manifest_corrupt")
     }
@@ -9656,33 +9680,144 @@ impl TrajectDb {
     ///   `MerkleDagStore` via `RemotePackRefreshGate`, and warms newly added Eval `.tsst` footers.
     /// - **Phase 2 (microsecond write lock):** atomically swaps segments, `CatalogV3`, Eval SSTs,
     ///   and epoch, bumps `data_generation`, and invalidates `query_cache`!
+    fn refresh_stateless_s3_manifest_and_state(
+        &self,
+        s3_eng: &crate::storage::stateless_ingest::StatelessS3ServerEngine,
+    ) -> Result<bool> {
+        let prev_ver = self.reader_manifest_epoch.load(Ordering::Acquire);
+        let refreshed = s3_eng.refresh_manifest().inspect_err(|_| {
+            self.reader_refresh_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+        })?;
+        let mut manifest_advanced = false;
+        if let Some(m) = refreshed {
+            self.reader_manifest_epoch
+                .store(m.version, Ordering::Release);
+            self.reader_manifest_created_ns
+                .store(m.created_ns, Ordering::Release);
+            if m.version > prev_ver {
+                manifest_advanced = true;
+            }
+        }
+
+        let mut state_changed = false;
+        if self.read_only {
+            let rbac_bytes = s3_eng.get_state_object("rbac_state.json")?;
+            let scores_bytes = s3_eng.get_state_object("scores_state.json")?;
+            let new_rbac_hash = rbac_bytes
+                .as_deref()
+                .map(crate::crypto::blake3::hash);
+            let new_scores_hash = scores_bytes
+                .as_deref()
+                .map(crate::crypto::blake3::hash);
+            let prev_rbac_hash = *self
+                .last_stateless_rbac_hash
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let prev_scores_hash = *self
+                .last_stateless_scores_hash
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+            if new_rbac_hash != prev_rbac_hash || new_scores_hash != prev_scores_hash {
+                let legacy_mvs_bytes = s3_eng.get_state_object("legacy_mvs_state.json")?;
+                let (eval_dir, eval_flush_bytes, key_ring) = {
+                    let db = self
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    (
+                        self.storage_root.join("eval_lsm"),
+                        db.config.eval_lsm_flush_bytes,
+                        db.columnar.key_ring_clone(),
+                    )
+                };
+                let mut staged = EvalLsmStore::open_with_keyring_mode(
+                    &eval_dir,
+                    eval_flush_bytes,
+                    key_ring,
+                    true,
+                )?;
+                if let Some(ref bytes) = rbac_bytes {
+                    apply_stateless_rbac_bytes(&mut staged, bytes);
+                }
+                if let Some(ref bytes) = scores_bytes {
+                    apply_stateless_scores_bytes(&mut staged, bytes);
+                }
+                if let Some(ref bytes) = legacy_mvs_bytes {
+                    apply_stateless_legacy_mvs_bytes(&mut staged, bytes);
+                }
+                {
+                    let mut db = self
+                        .inner
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    let cli = self.plan_reader_roles(&db, &staged);
+                    let latch_exists = self.storage_root.join("cli_auth_latched").exists();
+                    db.eval_lsm = staged;
+                    match cli {
+                        Ok(Some((plan, has_configured))) => {
+                            plan.install_reader(&mut db, latch_exists, has_configured)
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
+                    }
+                    self.rebuild_auth_cache_locked(&db);
+                }
+                *self
+                    .last_stateless_rbac_hash
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))? = new_rbac_hash;
+                *self
+                    .last_stateless_scores_hash
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))? = new_scores_hash;
+                state_changed = true;
+            }
+        }
+
+        if manifest_advanced || state_changed {
+            self.bump_data_generation();
+            if let Ok(db) = self.inner.read()
+                && let Ok(mut qc) = db.query_cache.lock()
+            {
+                qc.clear();
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Detect whether a stateless-S3 manifest layout exists under `prefix` in `store`.
+    fn prefix_has_stateless_layout(store: &dyn ObjectStore, prefix: &str) -> bool {
+        let clean_p = prefix.trim_matches('/');
+        let current_key = if clean_p.is_empty() {
+            "stateless_manifests/CURRENT".to_string()
+        } else {
+            format!("{clean_p}/stateless_manifests/CURRENT")
+        };
+        let v1_key = crate::storage::stateless_ingest::stateless_manifest_key(prefix, 1);
+        if store.exists(&current_key).unwrap_or(false) || store.exists(&v1_key).unwrap_or(false) {
+            return true;
+        }
+        let stateless_dir = if clean_p.is_empty() {
+            "stateless_manifests/".to_string()
+        } else {
+            format!("{clean_p}/stateless_manifests/")
+        };
+        store
+            .list(&stateless_dir)
+            .map(|keys| !keys.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn refresh_object_store_manifest_nonblocking(&self) -> Result<bool> {
         let _refresh_guard = self
             .manifest_refresh_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(ref s3_eng) = self.stateless_s3 {
-            let prev_ver = self.reader_manifest_epoch.load(Ordering::Acquire);
-            let refreshed = s3_eng.refresh_manifest().inspect_err(|_| {
-                self.reader_refresh_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-            })?;
-            if let Some(m) = refreshed {
-                self.reader_manifest_epoch
-                    .store(m.version, Ordering::Release);
-                self.reader_manifest_created_ns
-                    .store(m.created_ns, Ordering::Release);
-                if m.version > prev_ver {
-                    self.bump_data_generation();
-                    if let Ok(db) = self.inner.read()
-                        && let Ok(mut qc) = db.query_cache.lock()
-                    {
-                        qc.clear();
-                    }
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
+        if let Some(s3_eng) = self.stateless_s3() {
+            return self.refresh_stateless_s3_manifest_and_state(s3_eng);
         }
         let (
             store,
@@ -9694,6 +9829,8 @@ impl TrajectDb {
             existing_remote,
             merkle_handle,
             has_remote_merkle,
+            manifest_poll_ms,
+            block_cache_bytes,
         ) = {
             let db = self
                 .inner
@@ -9716,6 +9853,8 @@ impl TrajectDb {
             }
             let mh = db.merkle.read_handle();
             let has_rm = mh.has_remote_store();
+            let poll_ms = db.config.manifest_poll_interval_ms;
+            let bc_bytes = db.config.block_cache_bytes;
             (
                 store,
                 prefix,
@@ -9726,6 +9865,8 @@ impl TrajectDb {
                 existing_remote,
                 mh,
                 has_rm,
+                poll_ms,
+                bc_bytes,
             )
         };
 
@@ -9740,6 +9881,38 @@ impl TrajectDb {
                 }
             })?;
             let Some(manifest) = latest else {
+                // If this read-only reader started on an empty prefix before the stateless-S3
+                // writer's first commit, dynamically activate stateless-S3 mode once
+                // `stateless_manifests/` appears.
+                if self.read_only
+                    && current_epoch == 0
+                    && Self::prefix_has_stateless_layout(store.as_ref(), &prefix)
+                {
+                    let s3_cfg = crate::storage::stateless_ingest::StatelessS3Config::new(
+                        prefix.clone(),
+                        self.storage_root.join("stateless_cache"),
+                    )
+                    .with_manifest_poll_ttl_ms(manifest_poll_ms);
+                    let eff_s3: Arc<dyn ObjectStore> = if block_cache_bytes > 0 {
+                        let cache = Arc::new(LruBlockCache::new(block_cache_bytes));
+                        Arc::new(CachedObjectStore::new(Arc::clone(&store), cache))
+                    } else {
+                        Arc::clone(&store)
+                    };
+                    let eng = Arc::new(
+                        StatelessS3ServerEngine::new(
+                            eff_s3,
+                            s3_cfg,
+                            key_ring.clone().map(Arc::new),
+                        )?
+                        .with_uncached_store(Arc::clone(&store)),
+                    );
+                    let _ = self.stateless_s3.set(Arc::clone(&eng));
+                    if let Ok(mut db) = self.inner.write() {
+                        db.config.object_store_primary = false;
+                    }
+                    return self.refresh_stateless_s3_manifest_and_state(&eng);
+                }
                 return Ok(false);
             };
             if manifest.epoch <= current_epoch {
@@ -10071,7 +10244,7 @@ impl TrajectDb {
     /// data arrives. Always `false` for read-only engines, which cannot flush, and for
     /// stateless S3 engines, which publish spans on write or from their own async flush timer.
     pub fn has_unflushed_writes(&self) -> bool {
-        if self.read_only || self.stateless_s3.is_some() {
+        if self.read_only || self.is_stateless_s3() {
             return false;
         }
         if !self.span_memtable.active_is_empty() {
@@ -10631,7 +10804,7 @@ impl TrajectDb {
         let _active_writer_guard = ActiveWriterGuard(&self.active_ingest_writers);
 
         // Phase 1: 100% LOCK-FREE parallel CPU preparation outside `DbInner::write()`!
-        let is_stateless = self.stateless_s3.is_some();
+        let is_stateless = self.is_stateless_s3();
         let flags = self.ingest_flags;
         let skip_ft = self.indexer.fulltext_full.load(Ordering::Relaxed);
         let skip_vec_sketch = self.indexer.vector_full.load(Ordering::Relaxed);
@@ -10930,7 +11103,7 @@ impl TrajectDb {
         }
 
         // True Stateless S3 Server Mode: bypass local WAL and local disk memtable completely!
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             let rollup_guard = self.has_rollup_views.load(Ordering::Acquire)
                 .then(|| self.rollup_ingest_guard()).transpose()?;
             #[cfg(test)]
@@ -12694,7 +12867,7 @@ impl TrajectDb {
                 db.columnar.segments.clone()
             };
             // Probe segments completely off-lock using Split-Block Bloom + O(log T) `trace_index`.
-            if let Some(ref s3_eng) = self.stateless_s3 {
+            if let Some(s3_eng) = self.stateless_s3() {
                 for &tid in &trace_ids {
                     let found = s3_eng.read_trace_spans(tid)?;
                     if !found.is_empty() {
@@ -16548,7 +16721,7 @@ impl TrajectDb {
         db: &DbInner,
         matches: impl FnMut(&mut Span) -> Result<bool>,
     ) -> Result<usize> {
-        if let Some(s3) = &self.stateless_s3 {
+        if let Some(s3) = self.stateless_s3() {
             return s3.delete_live_spans_matching(matches, || self.begin_span_view_rebuild(db));
         }
         self.begin_span_view_rebuild(db)?;
@@ -16566,7 +16739,7 @@ impl TrajectDb {
             return Ok(());
         }
         let _ = self.unlocked_keyring_for(db)?;
-        if let Some(s3) = &self.stateless_s3 {
+        if let Some(s3) = self.stateless_s3() {
             s3.put_state_object(SPAN_VIEW_REBUILD_MARKER, b"1")?;
         } else {
             crate::storage::custom_tables::atomic_write_bytes(
@@ -16692,7 +16865,7 @@ impl TrajectDb {
         let rollups = self.has_rollup_views.load(Ordering::Acquire);
         self.mv_catalog.rebuild_span_views(kr.as_ref(), |update_mvs, mv_attr| {
             self.rollup_engine.rebuild_from_spans(|update_rollups, rollup_attr| {
-                if let Some(s3) = &self.stateless_s3 {
+                if let Some(s3) = self.stateless_s3() {
                     return s3.visit_span_winners(|batch| {
                         for sp in batch.iter_mut() {
                             restore_stateless_inline_payloads(sp);
@@ -16719,7 +16892,7 @@ impl TrajectDb {
         if rollups {
             self.rollup_engine.save_snapshot(&self.rollup_snapshot_path(), kr.as_ref())?;
         }
-        if let Some(s3) = &self.stateless_s3 {
+        if let Some(s3) = self.stateless_s3() {
             self.upload_stateless_catalog_bundle(s3, CatalogViews::Rebuilt)?;
         } else if settled {
             // Every span view is now durable through this WAL position: the MV
@@ -16730,7 +16903,7 @@ impl TrajectDb {
                 db.wal.last_lsn().to_string().as_bytes(),
             )?;
         }
-        if self.stateless_s3.is_none() {
+        if !self.is_stateless_s3() {
             self.mv_catalog.note_span_rebuild_settled(settled);
         }
         self.clear_span_view_rebuild_marker()
@@ -16750,7 +16923,7 @@ impl TrajectDb {
             // position still replay if a post-commit view update failed. Never
             // acknowledge a deferred cold purge or an erasure that an unsettled
             // rebuild in this process could not prove was applied here.
-            if self.stateless_s3.is_none()
+            if !self.is_stateless_s3()
                 && !db.columnar.has_pending_cold()
                 && !db.columnar.has_deferred_gdpr_purges()
                 && !self.mv_catalog.span_erasure_unsettled()
@@ -16765,7 +16938,7 @@ impl TrajectDb {
     }
 
     fn clear_span_view_rebuild_marker(&self) -> Result<()> {
-        if let Some(s3) = &self.stateless_s3 {
+        if let Some(s3) = self.stateless_s3() {
             s3.delete_state_object(SPAN_VIEW_REBUILD_MARKER)?;
         } else {
             crate::storage::custom_tables::remove_file_if_exists(
@@ -17070,7 +17243,7 @@ impl TrajectDb {
             db.columnar.ensure_tape_purges_ready()?;
         }
         let retry = self.mv_catalog.span_rebuild_pending();
-        if self.stateless_s3.is_some() {
+        if self.is_stateless_s3() {
             let removed = self.begin_span_erasure(&db, |span| {
                 if !rls_policies.is_empty() && !span_matches_rls_policies(span, rls_policies) {
                     return Ok(false);
@@ -17630,7 +17803,7 @@ impl TrajectDb {
         if let Some(keep) = snapshot_keys {
             keys.retain(|(key, _)| !keep.contains(key));
         }
-        let scores_changed = self.stateless_s3.is_some()
+        let scores_changed = self.is_stateless_s3()
             && keys.iter().any(|(key, _)| key.starts_with(crate::storage::eval_lsm::SCORE_NS_PREFIX));
         let wal_payload = encode_gdpr_wal_payload(ver, &hex, &keys)?;
         let retry = self.mv_catalog.span_rebuild_pending();
@@ -17752,7 +17925,7 @@ impl TrajectDb {
     /// blobs are deleted by the catalog publish itself. A blob whose age the store cannot report is kept. Holds the publisher's lock,
     /// so no publish of this process uploads a blob meanwhile. Returns how many were deleted.
     fn sweep_stateless_state_blobs(&self) -> Result<usize> {
-        let Some(s3) = &self.stateless_s3 else {
+        let Some(s3) = self.stateless_s3() else {
             return Ok(0);
         };
         if self.read_only
@@ -20857,7 +21030,7 @@ impl TrajectDb {
                         ));
                     }
                     if is_retention {
-                        if let Some(s3) = &self.stateless_s3 {
+                        if let Some(s3) = self.stateless_s3() {
                             s3.delete_live_spans_matching(
                                 |sp| Ok(!delete.retain(sp, &mut replicated_ivf_excluded_ids)),
                                 || Ok(()),
@@ -21411,7 +21584,7 @@ impl TrajectDb {
 
     pub fn get_trace_spans(&self, trace_id: &TraceId) -> Result<Vec<Span>> {
         self.maybe_inject_test_fault()?;
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             // Bloom-pruned per-segment lookup via `StatelessS3ServerEngine::read_trace_spans`
             // (NO full S3 scan; already applies cross-segment `SpanLwwKey` LWW + tombstone suppression!).
             let mut spans = s3_eng.read_trace_spans(*trace_id)?;
@@ -21437,7 +21610,7 @@ impl TrajectDb {
     /// of [`Self::get_trace_spans`]: the read-time winners, without tombstones or the rows they
     /// hide.
     pub(crate) fn trace_row_lww_keys(&self, trace_id: &TraceId) -> Result<Vec<SpanLwwKey>> {
-        if self.stateless_s3.is_some() {
+        if self.is_stateless_s3() {
             return Ok(self
                 .get_trace_spans(trace_id)?
                 .iter()
@@ -21484,7 +21657,7 @@ impl TrajectDb {
 
     pub fn get_trace_spans_hydrated(&self, trace_id: &TraceId) -> Result<Vec<Span>> {
         self.maybe_inject_test_fault()?;
-        if self.stateless_s3.is_some() {
+        if self.is_stateless_s3() {
             return self.get_trace_spans(trace_id);
         }
         let db = self
@@ -21779,7 +21952,7 @@ impl TrajectDb {
             let total_links: usize = score_links.values().map(HashSet::len).sum();
             qctx.reserve_memory(48 * total_links)?;
         }
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             for meta in s3_eng.list_active_segments()? {
                 for eid in meta.experiments {
                     if !eid.is_empty() {
@@ -22372,7 +22545,7 @@ impl TrajectDb {
                     degraded_reason,
                 }))
             }
-            None if require_ivf || self.stateless_s3.is_some() => Ok(None),
+            None if require_ivf || self.is_stateless_s3() => Ok(None),
             None => {
                 let (hits, stats) = self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
                 Ok(Some(VectorSearchOutcome {
@@ -24696,7 +24869,7 @@ impl TrajectDb {
                     && exclude_migrated_ring.is_none()
                     && cache_enabled
                     && start_quiescent
-                    && self.stateless_s3.is_none()
+                    && !self.is_stateless_s3()
                     && !session_has_tx
                     && is_pure_select_stmt(&stmt)
                     && !self.stmt_bypasses_query_cache(&stmt)
@@ -24851,7 +25024,7 @@ impl TrajectDb {
                 let insert_published =
                     STATELESS_CUSTOM_INSERT_PUBLISHED.with(|published| published.replace(false));
                 if is_non_select_mutation
-                    && self.stateless_s3.is_some()
+                    && self.is_stateless_s3()
                     && !(insert_values && insert_published)
                 {
                     let _ = self.sync_stateless_catalog_state();
@@ -25047,7 +25220,7 @@ impl TrajectDb {
         }
         // In stateless-S3 mode, verify every active S3 segment (.tseg) and sidecar (.tidx)
         // listed in the stateless manifest (full-file CRC32C + AEAD verification).
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             let (checked, mut errs, s3_cancelled) =
                 s3_eng.scrub_active_segments(keyring.as_ref(), cancel);
             if s3_cancelled || is_cancelled() {
@@ -25132,7 +25305,7 @@ impl TrajectDb {
         if let Err(e) = self.streaming_alerts.checkpoint_lww_dedup() {
             eprintln!("[trajectdb] alert LWW dedup checkpoint failed: {e}");
         }
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             // The bundle published below carries the rollup checkpoint: the snapshot and the
             // committed segments it holds. The checkpoint writes buffered spans to segments
             // before it lists them and again after the snapshot is saved.
@@ -25696,7 +25869,7 @@ impl TrajectDb {
     /// is needed, since the new segments are written before the old ones are unlinked.
     pub fn reconcile_lww_full(&self) -> Result<Option<(usize, usize, bool)>> {
         self.flush()?;
-        if self.merges_paused() || self.stateless_s3.is_some() {
+        if self.merges_paused() || self.is_stateless_s3() {
             return Ok(None);
         }
         // Gate before inner; the gate guard must live until the dedup flag decision below (see
@@ -26366,7 +26539,7 @@ impl TrajectDb {
         let s3_errs = db
             .s3_errors_total
             .load(Ordering::Relaxed)
-            .saturating_add(self.stateless_s3.as_ref().map_or(0, |s| s.s3_errors_total()));
+            .saturating_add(self.stateless_s3().map_or(0, |s| s.s3_errors_total()));
         let scrub_corrupted = db.scrub_corrupted_objects.load(Ordering::Relaxed);
         let (gc_batches, gc_writers) = self.group_commit_stats();
         let kcaps = crate::storage::kernel_io::KernelIoCapabilities::detect();
@@ -26393,7 +26566,7 @@ impl TrajectDb {
             .as_deref()
             .map_or(0, crate::storage::backup::legacy_restore_sibling_count);
         let query_cache_on = db.config.enable_query_cache && db.config.query_cache_capacity > 0;
-        let stateless_ingestor = self.stateless_s3.as_ref().map(|s3| s3.ingestor());
+        let stateless_ingestor = self.stateless_s3().map(|s3| s3.ingestor());
         let ingest_latched = self.forced_read_only.load(Ordering::Acquire)
             || self.wal_sync_faulted.load(Ordering::Acquire)
             || db.wal.sync_fault()
@@ -26625,7 +26798,7 @@ impl TrajectDb {
         let dirty = self.rollup_batches_since_checkpoint.load(Ordering::Acquire) > 0
             && self.has_rollup_views.load(Ordering::Acquire)
             && !self.rollup_engine.wal_prune_released();
-        let retained = if dirty && self.stateless_s3.is_none() {
+        let retained = if dirty && !self.is_stateless_s3() {
             wal_dir_bytes(&self.storage_root.join("wal"))
         } else {
             0
@@ -27197,7 +27370,7 @@ impl TrajectDb {
         // True Stateless S3 Server Mode: bypass local WAL and local disk memtable completely!
         // Persist BOTH live spans AND `is_deleted` tombstones into S3 micro-segments so deletes
         // propagate durably across ALL stateless pods and survive restarts!
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             let mut spans_to_commit: Vec<Span> = always_insert;
             let mut live_ids: Vec<(TraceId, SpanId)> = Vec::new();
             let mut tombstones_to_record: Vec<(SpanLwwKey, u64)> = Vec::new();
@@ -33872,12 +34045,8 @@ fn persist_cli_auth_latch(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn restore_stateless_rbac_and_scores(
-    s3_eng: &StatelessS3ServerEngine,
-    eval_lsm: &mut EvalLsmStore,
-) -> Result<()> {
-    if let Some(bytes) = s3_eng.get_state_object("rbac_state.json")?
-        && let Ok(s) = std::str::from_utf8(&bytes)
+fn apply_stateless_rbac_bytes(eval_lsm: &mut EvalLsmStore, bytes: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(bytes)
         && let Ok(parsed) = crate::codec::json::parse(s)
     {
         if let Some(arr) = parsed.get("roles").and_then(|v| v.as_array()) {
@@ -33901,8 +34070,10 @@ fn restore_stateless_rbac_and_scores(
             }
         }
     }
-    if let Some(bytes) = s3_eng.get_state_object("scores_state.json")?
-        && let Ok(s) = std::str::from_utf8(&bytes)
+}
+
+fn apply_stateless_scores_bytes(eval_lsm: &mut EvalLsmStore, bytes: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(bytes)
         && let Ok(parsed) = crate::codec::json::parse(s)
         && let Some(arr) = parsed.get("scores").and_then(|v| v.as_array())
     {
@@ -33915,8 +34086,10 @@ fn restore_stateless_rbac_and_scores(
             }
         }
     }
-    if let Some(bytes) = s3_eng.get_state_object("legacy_mvs_state.json")?
-        && let Ok(s) = std::str::from_utf8(&bytes)
+}
+
+fn apply_stateless_legacy_mvs_bytes(eval_lsm: &mut EvalLsmStore, bytes: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(bytes)
         && let Ok(parsed) = crate::codec::json::parse(s)
         && let Some(arr) = parsed.get("views").and_then(|v| v.as_array())
     {
@@ -33929,7 +34102,32 @@ fn restore_stateless_rbac_and_scores(
             }
         }
     }
-    Ok(())
+}
+
+#[derive(Default)]
+struct StatelessStateHashes {
+    rbac: Option<[u8; 32]>,
+    scores: Option<[u8; 32]>,
+}
+
+fn restore_stateless_rbac_and_scores(
+    s3_eng: &StatelessS3ServerEngine,
+    eval_lsm: &mut EvalLsmStore,
+) -> Result<StatelessStateHashes> {
+    let rbac_bytes = s3_eng.get_state_object("rbac_state.json")?;
+    let rbac = rbac_bytes.as_deref().map(crate::crypto::blake3::hash);
+    if let Some(ref bytes) = rbac_bytes {
+        apply_stateless_rbac_bytes(eval_lsm, bytes);
+    }
+    let scores_bytes = s3_eng.get_state_object("scores_state.json")?;
+    let scores = scores_bytes.as_deref().map(crate::crypto::blake3::hash);
+    if let Some(ref bytes) = scores_bytes {
+        apply_stateless_scores_bytes(eval_lsm, bytes);
+    }
+    if let Some(bytes) = s3_eng.get_state_object("legacy_mvs_state.json")? {
+        apply_stateless_legacy_mvs_bytes(eval_lsm, &bytes);
+    }
+    Ok(StatelessStateHashes { rbac, scores })
 }
 
 /// TRA-80: a legacy `.tseg` (written before per-section CRCs) is covered only by its whole-file
@@ -34266,7 +34464,7 @@ impl TrajectDb {
             true
         };
 
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             let min_i64 = filter.min_start_ns.map(|v| v.min(i64::MAX as u64) as i64);
             let max_i64 = filter.max_start_ns.map(|v| v.min(i64::MAX as u64) as i64);
             qctx.check()?;
@@ -36725,7 +36923,7 @@ impl TrajectDb {
             }
         };
 
-        let lww_tombstones: HashMap<SpanLwwKey, u64> = if let Some(ref s3_eng) = self.stateless_s3 {
+        let lww_tombstones: HashMap<SpanLwwKey, u64> = if let Some(s3_eng) = self.stateless_s3() {
             let owned_ctx;
             let qctx = match caller_qctx {
                 Some(ctx) => ctx,
@@ -41317,7 +41515,7 @@ impl TrajectDb {
     /// so a replacement pod still feeds every segment committed after it, including the
     /// other writer's.
     fn checkpoint_stateless_rollups(&self, with_index: bool, cut_wait_ms: u64) -> Result<()> {
-        let Some(s3) = &self.stateless_s3 else {
+        let Some(s3) = self.stateless_s3() else {
             return Ok(());
         };
         if self.read_only || !self.has_rollup_views.load(Ordering::Acquire) {
@@ -41526,7 +41724,7 @@ impl TrajectDb {
     /// writer was found under the prefix, the list no longer advances, so this records
     /// nothing.
     fn note_published_rollup_coverage(&self) -> Result<()> {
-        let Some(s3) = &self.stateless_s3 else {
+        let Some(s3) = self.stateless_s3() else {
             return Ok(());
         };
         if self.stateless_rollup_covered.load(Ordering::Acquire)
@@ -41578,7 +41776,7 @@ impl TrajectDb {
     /// another release's header, also rebuilds every rollup view, because the segments the
     /// restored snapshot holds are unknown.
     fn replay_uncovered_stateless_rollup_segments(&self) -> Result<usize> {
-        let Some(s3) = &self.stateless_s3 else {
+        let Some(s3) = self.stateless_s3() else {
             return Ok(0);
         };
         if self.read_only || !self.has_rollup_views.load(Ordering::Acquire) {
@@ -41694,7 +41892,7 @@ impl TrajectDb {
     /// miss the pruned batches. Runs before a flush takes its locks, never inside
     /// replicated apply, and never throttles span ingest.
     fn enforce_rollup_wal_bound(&self) {
-        if self.stateless_s3.is_some()
+        if self.is_stateless_s3()
             || self.read_only
             || in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
@@ -41784,7 +41982,7 @@ impl TrajectDb {
     /// Stateless S3 mode: count an ingest batch that updated a rollup view toward the next
     /// rollup checkpoint.
     fn count_stateless_rollup_batch(&self) {
-        if self.stateless_s3.is_none() {
+        if !self.is_stateless_s3() {
             return;
         }
         if let Ok(mut cadence) = self.stateless_rollup_cadence.lock() {
@@ -41923,7 +42121,7 @@ impl TrajectDb {
         &self,
         create_fill: Option<&RollupBackfill>,
     ) -> Result<RollupFillSource> {
-        if let Some(s3) = &self.stateless_s3 {
+        if let Some(s3) = self.stateless_s3() {
             // Buffered batches were fed before the cut, so they belong in the snapshot.
             s3.flush()?;
             let segments = s3.refresh_manifest()?.map(|m| m.segments).unwrap_or_default();
@@ -41995,7 +42193,7 @@ impl TrajectDb {
         };
         match source {
             RollupFillSource::Stateless(segments) => {
-                let Some(s3) = &self.stateless_s3 else {
+                let Some(s3) = self.stateless_s3() else {
                     return Ok(());
                 };
                 s3.visit_span_winners_in(&segments, |batch| {
@@ -42524,7 +42722,7 @@ impl TrajectDb {
             // The broker can discard the entire batch after acknowledgement.
             // Even with asynchronous HTTP ingest, wait for S3 segment + manifest CAS.
             self.ingest_spans_lww_inner(spans.to_vec(), &[], SpanWriteSource::Stream)?;
-            if self.stateless_s3.is_none() {
+            if !self.is_stateless_s3() {
                 self.sync_wal()?;
             }
         }

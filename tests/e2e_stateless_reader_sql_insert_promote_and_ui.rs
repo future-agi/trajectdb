@@ -246,6 +246,367 @@ fn sql_insert_builtin_spans_and_scores_enforces_tenant_isolation() {
 }
 
 #[test]
+fn stateless_s3_reader_reloads_rbac_and_rls_on_refresh() {
+    let dir = make_temp_dir("stateless_rbac_reload");
+    let writer_dir = dir.join("writer");
+    let reader_dir = dir.join("reader");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "cluster-v3/rbac-shard";
+
+    let mut w_cfg = DbConfig::new(&writer_dir);
+    w_cfg.auth_required = true;
+    w_cfg.cold_store = Some(Arc::clone(&store));
+    w_cfg.object_store_prefix = prefix.into();
+    w_cfg.object_store_primary = false;
+    w_cfg = w_cfg.with_stateless_s3(
+        Arc::clone(&store),
+        StatelessS3Config::new(prefix.to_string(), writer_dir.join("stateless_cache"))
+            .with_manifest_poll_ttl_ms(10),
+    );
+    let writer = TrajectDb::open(w_cfg).unwrap();
+
+    writer
+        .create_role(role_def("temp_reader", "k_temp_reader", false, false, false))
+        .unwrap();
+    writer
+        .create_role(role_def(
+            "scoped_reader",
+            "k_scoped_reader",
+            false,
+            false,
+            false,
+        ))
+        .unwrap();
+    writer
+        .query("CREATE POLICY p_init ON spans FOR scoped_reader USING project_id = 'tenant_a'")
+        .unwrap();
+    writer
+        .ingest_spans(vec![
+            make_span(TraceId::new_random(), "a1", "OK", Some("tenant_a")),
+            make_span(TraceId::new_random(), "b1", "OK", Some("tenant_b")),
+            make_span(TraceId::new_random(), "b2", "OK", Some("tenant_b")),
+        ])
+        .unwrap();
+
+    let mut r_cfg = DbConfig::new(&reader_dir)
+        .with_read_only(true)
+        .with_manifest_poll_interval_ms(10);
+    r_cfg.auth_required = true;
+    r_cfg.cold_store = Some(Arc::clone(&store));
+    r_cfg.object_store_prefix = prefix.into();
+    r_cfg.object_store_primary = false;
+    r_cfg = r_cfg.with_stateless_s3(
+        Arc::clone(&store),
+        StatelessS3Config::new(prefix.to_string(), reader_dir.join("stateless_cache"))
+            .with_manifest_poll_ttl_ms(10),
+    );
+    let reader = TrajectDb::open(r_cfg).unwrap();
+
+    let first_cell_i64 = |resp_body: &[u8]| -> Option<i64> {
+        let doc = json::parse(std::str::from_utf8(resp_body).unwrap()).unwrap();
+        let row0 = doc.get("rows")?.as_array()?.first()?;
+        match row0 {
+            JsonValue::Array(a) => a.first()?.as_i64(),
+            JsonValue::Object(m) => m.values().next()?.as_i64(),
+            _ => None,
+        }
+    };
+
+    // Initially `temp_reader` has access and `scoped_reader` sees only tenant_a (1 row).
+    let q_body = r#"{"query":"SELECT COUNT(*) AS c FROM spans"}"#;
+    let resp = handle_request(
+        &reader,
+        &req_with_key("POST", "/api/v1/query", q_body, Some("k_temp_reader")),
+    );
+    assert_eq!(resp.status, 200);
+    let resp_a = handle_request(
+        &reader,
+        &req_with_key("POST", "/api/v1/query", q_body, Some("k_scoped_reader")),
+    );
+    assert_eq!(resp_a.status, 200);
+    assert_eq!(first_cell_i64(&resp_a.body), Some(1));
+
+    // Drop `temp_reader` and switch `scoped_reader` RLS policy to `tenant_b` WITHOUT writing new spans.
+    writer.query("DROP ROLE temp_reader").unwrap();
+    writer.query("DROP POLICY p_init").unwrap();
+    writer
+        .query("CREATE POLICY p_b ON spans FOR scoped_reader USING project_id = 'tenant_b'")
+        .unwrap();
+
+    assert!(
+        reader.refresh_object_store_manifest_nonblocking().unwrap(),
+        "refresh must detect updated rbac_state.json even when span manifest epoch is unchanged"
+    );
+
+    // Dropped role is immediately denied without restarting the reader.
+    let resp_dropped = handle_request(
+        &reader,
+        &req_with_key("POST", "/api/v1/query", q_body, Some("k_temp_reader")),
+    );
+    assert!(
+        resp_dropped.status == 401 || resp_dropped.status == 403,
+        "dropped role must lose access after refresh, got {}",
+        resp_dropped.status
+    );
+
+    // Updated RLS policy now shows tenant_b (2 rows) instead of tenant_a (1 row).
+    let resp_b = handle_request(
+        &reader,
+        &req_with_key("POST", "/api/v1/query", q_body, Some("k_scoped_reader")),
+    );
+    assert_eq!(resp_b.status, 200);
+    assert_eq!(first_cell_i64(&resp_b.body), Some(2));
+
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stateless_s3_readonly_reader_with_kms_makes_zero_object_store_puts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use trajectdb::error::Result;
+    use trajectdb::security::enterprise::LocalKmsProvider;
+
+    struct CountingStore {
+        inner: InMemoryObjectStore,
+        puts: AtomicUsize,
+    }
+    impl ObjectStore for CountingStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let dir = make_temp_dir("stateless_kms_ro");
+    let writer_dir = dir.join("writer");
+    let reader_dir = dir.join("reader");
+    let counting = Arc::new(CountingStore {
+        inner: InMemoryObjectStore::new(),
+        puts: AtomicUsize::new(0),
+    });
+    let store: Arc<dyn ObjectStore> = counting.clone();
+    let prefix = "cluster-v3/kms-shard";
+    let kms = Arc::new(LocalKmsProvider::from_secret("stateless-reader-test-kek"));
+
+    let mut w_cfg = DbConfig::new(&writer_dir);
+    w_cfg.kms_provider = Some(kms.clone());
+    w_cfg.cold_store = Some(Arc::clone(&store));
+    w_cfg.object_store_prefix = prefix.into();
+    w_cfg.object_store_primary = false;
+    w_cfg = w_cfg.with_stateless_s3(
+        Arc::clone(&store),
+        StatelessS3Config::new(prefix.to_string(), writer_dir.join("stateless_cache"))
+            .with_manifest_poll_ttl_ms(10),
+    );
+    let writer = TrajectDb::open(w_cfg).unwrap();
+    writer
+        .ingest_spans(vec![make_span(TraceId::new_random(), "kms_span", "OK", None)])
+        .unwrap();
+
+    let env_key = format!("{prefix}/stateless_state/kms_envelopes.json");
+    let env_before = store.get(&env_key).unwrap();
+    counting.puts.store(0, Ordering::SeqCst);
+
+    let mut r_cfg = DbConfig::new(&reader_dir)
+        .with_read_only(true)
+        .with_manifest_poll_interval_ms(10);
+    r_cfg.kms_provider = Some(kms);
+    r_cfg.cold_store = Some(Arc::clone(&store));
+    r_cfg.object_store_prefix = prefix.into();
+    r_cfg.object_store_primary = false;
+    r_cfg = r_cfg.with_stateless_s3(
+        Arc::clone(&store),
+        StatelessS3Config::new(prefix.to_string(), reader_dir.join("stateless_cache"))
+            .with_manifest_poll_ttl_ms(10),
+    );
+    let reader = TrajectDb::open(r_cfg).unwrap();
+    assert_eq!(
+        counting.puts.load(Ordering::SeqCst),
+        0,
+        "read-only stateless reader with KMS must make zero object-store PUTs on open"
+    );
+    assert_eq!(store.get(&env_key).unwrap(), env_before);
+    assert_eq!(
+        reader.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(1)
+    );
+
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reader_started_before_stateless_writer_first_commit_activates_on_refresh() {
+    let dir = make_temp_dir("stateless_reader_early");
+    let writer_dir = dir.join("writer");
+    let reader_dir = dir.join("reader");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "cluster-v3/early-shard";
+
+    // Start reader FIRST on an empty prefix in classic object-store-primary mode (no --stateless-s3).
+    let mut r_cfg = DbConfig::new(&reader_dir)
+        .with_read_only(true)
+        .with_manifest_poll_interval_ms(10);
+    r_cfg.cold_store = Some(Arc::clone(&store));
+    r_cfg.object_store_primary = true;
+    r_cfg.object_store_prefix = prefix.into();
+    let reader = TrajectDb::open(r_cfg).unwrap();
+    assert!(!reader.is_stateless_s3());
+    assert_eq!(reader.reader_manifest_epoch(), 0);
+    assert_eq!(
+        reader.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+
+    // Now start the stateless-S3 writer on the same prefix and commit 25 spans.
+    let mut w_cfg = DbConfig::new(&writer_dir);
+    w_cfg.cold_store = Some(Arc::clone(&store));
+    w_cfg.object_store_prefix = prefix.into();
+    w_cfg.object_store_primary = false;
+    w_cfg = w_cfg.with_stateless_s3(
+        Arc::clone(&store),
+        StatelessS3Config::new(prefix.to_string(), writer_dir.join("stateless_cache"))
+            .with_manifest_poll_ttl_ms(10),
+    );
+    let writer = TrajectDb::open(w_cfg).unwrap();
+    let batch: Vec<Span> = (0..25)
+        .map(|i| make_span(TraceId::new_random(), &format!("early-{i}"), "OK", None))
+        .collect();
+    writer.ingest_spans(batch).unwrap();
+
+    // Refreshing the already-running reader automatically switches to stateless-S3 and serves all rows.
+    assert!(
+        reader.refresh_object_store_manifest_nonblocking().unwrap(),
+        "refresh must activate stateless-S3 layout when it appears on a previously empty prefix"
+    );
+    assert!(reader.is_stateless_s3());
+    assert!(reader.reader_manifest_epoch() >= 1);
+    assert_eq!(
+        reader.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(25)
+    );
+
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coordinator_dataset_promote_selectors_and_validation() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    use trajectdb::cluster::coordinator::{
+        parse_shard_spec, spawn_coordinator_with_config, CoordinatorConfig,
+    };
+    use trajectdb::server::http::spawn_server;
+
+    fn http_req(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, resp_body.to_string())
+    }
+
+    let dir = make_temp_dir("coord_promote_sel");
+    let db0 = TrajectDb::open(DbConfig::new(dir.join("s0"))).unwrap();
+    let db1 = TrajectDb::open(DbConfig::new(dir.join("s1"))).unwrap();
+    let s0 = spawn_server(db0, "127.0.0.1:0", 2).unwrap();
+    let s1 = spawn_server(db1, "127.0.0.1:0", 2).unwrap();
+    let ring = parse_shard_spec(&format!("0=http://{},1=http://{}", s0.addr, s1.addr)).unwrap();
+    let mut ccfg = CoordinatorConfig::new("127.0.0.1:0");
+    ccfg.workers = 2;
+    let coord = spawn_coordinator_with_config(ring, ccfg).unwrap();
+    let caddr = coord.addr.to_string();
+
+    // Seed 3 ERROR traces + 2 OK traces across the 2 shards via the coordinator.
+    for i in 1..=5u128 {
+        let tid = format!("{:032x}", i * 0x1111_2222_3333_4444_5555_6666_7777_8888u128);
+        let sid = format!("{:016x}", 0x9000 + i);
+        let status = if i <= 3 { "ERROR" } else { "OK" };
+        let body = format!(
+            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"step","kind":"LLM","status":"{status}"}}]}}"#
+        );
+        let (st, resp) = http_req(&caddr, "POST", "/api/v1/spans/batch", &body);
+        assert_eq!(st, 201, "ingest {i}: {resp}");
+    }
+
+    // Empty body and blank trace_ids return 400 on coordinator.
+    let (st, _) = http_req(&caddr, "POST", "/api/v1/datasets/promote", "{}");
+    assert_eq!(st, 400);
+    let (st, _) = http_req(
+        &caddr,
+        "POST",
+        "/api/v1/datasets/promote",
+        r#"{"name":"bad_blank","trace_ids":[""]}"#,
+    );
+    assert_eq!(st, 400);
+
+    // Unmatched filter returns 404 without writing an empty version.
+    let (st, _) = http_req(
+        &caddr,
+        "POST",
+        "/api/v1/datasets/promote",
+        r#"{"name":"coord_none","filter":"status = 'NONEXISTENT'"}"#,
+    );
+    assert_eq!(st, 404);
+    let (st, _) = http_req(&caddr, "GET", "/api/v1/datasets/coord_none", "");
+    assert_eq!(st, 404);
+
+    // Matching filter gathers all 3 ERROR traces across both shards and writes version 1.
+    let (st, resp) = http_req(
+        &caddr,
+        "POST",
+        "/api/v1/datasets/promote",
+        r#"{"name":"coord_err_ds","filter":"status = 'ERROR'"}"#,
+    );
+    assert_eq!(st, 201, "coord selector promote: {resp}");
+    let doc = json::parse(&resp).unwrap();
+    assert_eq!(doc.get("item_count").and_then(|v| v.as_u64()), Some(3));
+
+    drop(coord);
+    drop(s0);
+    drop(s1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rest_dataset_promote_selectors_respect_validation_and_rls_scope() {
     let dir = make_temp_dir("rest_promote_rls");
     let mut cfg = DbConfig::new(&dir);

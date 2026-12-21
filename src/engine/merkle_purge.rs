@@ -459,7 +459,7 @@ impl MerklePurgeTarget<'_> {
 impl TrajectDb {
     pub(super) fn begin_user_erasure(&self, db: &mut DbInner, uid: &str) -> Result<usize> {
         let target = SpanUserMatch::purge(uid);
-        let Some(s3) = &self.stateless_s3 else {
+        let Some(s3) = self.stateless_s3() else {
             return self.begin_span_erasure(db, |sp| Ok(target.matches(sp)));
         };
         // In stateless mode the local columnar store never sees the spans.
