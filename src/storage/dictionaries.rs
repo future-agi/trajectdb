@@ -4994,4 +4994,100 @@ mod dictionary_semantics_tests {
         }
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn system_reload_dictionaries_propagates_tde_permission_denied_in_level2_apply() {
+        let dir = temp_dir("sys_reload_tde_perm_l2");
+        let file_path = dir.join("z_plain.json");
+        fs::write(&file_path, r#"[{"id":"f1","v":"fv1"}]"#).unwrap();
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(crate::crypto::aead::KeyRing::new(1, [0x42u8; 32]));
+        let db = TrajectDb::open(cfg).unwrap();
+        db.dictionaries()
+            .set_allowed_file_dirs(vec![dir.clone()])
+            .unwrap();
+
+        db.query_as_role(
+            "CREATE TABLE tde_src (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO tde_src VALUES ('k1', 'v1')", None)
+            .unwrap();
+        // Flush so tde_src has an on-disk TDE-encrypted segment requiring the master KeyRing.
+        db.custom_tables().flush_all().unwrap();
+
+        db.query_as_role(
+            "CREATE DICTIONARY a_tde_dict (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'tde_src')) LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+        let file_esc = file_path.to_string_lossy().replace('\'', "''");
+        db.query_as_role(
+            &format!(
+                "CREATE DICTIONARY z_plain (id String, v String DEFAULT '') PRIMARY KEY id \
+                 SOURCE(FILE(PATH '{file_esc}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)"
+            ),
+            None,
+        )
+        .unwrap();
+
+        // Simulate a replica whose custom_tables KeyRing has no master key (e.g., locked or
+        // vault-only KMS state on this node).
+        db.custom_tables()
+            .set_key_ring(Some(crate::crypto::aead::KeyRing::new_named_vault_only()));
+        assert!(matches!(
+            db.custom_tables().scan_rows_arc("tde_src", true),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        // Direct path skips the per-dictionary PermissionDenied and reloads z_plain.
+        fs::write(&file_path, r#"[{"id":"f1","v":"fv2"}]"#).unwrap();
+        let direct_res = db
+            .query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+            .unwrap();
+        assert_eq!(
+            direct_res.rows,
+            vec![vec![
+                JsonValue::String("SYSTEM RELOAD DICTIONARIES".into()),
+                JsonValue::Int(1),
+            ]]
+        );
+        assert_eq!(
+            db.query_as_role("SELECT dictGet('z_plain', 'v', 'f1')", None)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("fv2".into())]]
+        );
+
+        // Level-2 replicated apply MUST propagate PermissionDenied instead of silently advancing.
+        let l2_err = with_raft_apply_entry_for_test(0, 27, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(l2_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied to propagate in level-2 replicated apply, got {l2_err:?}"
+        );
+        assert!(
+            l2_err.to_string().contains("KeyRing"),
+            "expected TDE KeyRing error, got {l2_err}"
+        );
+
+        // Level-1 replicated apply also propagates PermissionDenied.
+        let l1_err = with_raft_apply_entry_for_test(0, 28, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(l1_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied at level 1, got {l1_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }

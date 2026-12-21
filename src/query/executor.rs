@@ -9732,19 +9732,16 @@ pub(crate) fn execute_statement_inner(
                                                             &[],
                                                             true,
                                                         ),
-                                                    Ok(true) => Err(DbError::PermissionDenied(
-                                                        format!(
-                                                            "dictionary '{}' has no recorded creator refresh scope; run explicit RELOAD DICTIONARY or CREATE OR REPLACE DICTIONARY",
-                                                            d.name
-                                                        ),
-                                                    )),
+                                                    // Ambiguous legacy admin dictionary (an admin
+                                                    // RLS policy exists on the source table): skip
+                                                    // deterministically without widening.
+                                                    Ok(true) => continue,
                                                     Err(e) => Err(e),
                                                 }
                                             }
-                                            Ok(_) => Err(DbError::PermissionDenied(format!(
-                                                "dictionary '{}' has no recorded creator refresh scope; run explicit RELOAD DICTIONARY or CREATE OR REPLACE DICTIONARY",
-                                                d.name
-                                            ))),
+                                            // Caller itself has RLS or tenant scope on a legacy
+                                            // ownerless dictionary: skip deterministically.
+                                            Ok(_) => continue,
                                             Err(e) => Err(e),
                                         }
                                     } else {
@@ -9753,9 +9750,7 @@ pub(crate) fn execute_statement_inner(
                                     match res {
                                         Ok(_) => reloaded += 1,
                                         Err(
-                                            DbError::PermissionDenied(_)
-                                            | DbError::NotFound(_)
-                                            | DbError::InvalidArgument(_)
+                                            DbError::InvalidArgument(_)
                                             | DbError::PayloadTooLarge(_)
                                             | DbError::Json(_),
                                         ) => continue,
