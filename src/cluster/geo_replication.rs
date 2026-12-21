@@ -2536,10 +2536,83 @@ pub(crate) struct WanSpanDeleteTarget {
 }
 
 impl WanSpanDeleteTarget {
-    /// Extract a WAN delete target from a locally erased span. Returns `None` if the span has
-    /// no valid canonical tenant attribute (such spans are never queued for WAN replication).
-    pub(crate) fn from_span(span: &Span) -> Option<Self> {
-        let tenant_id = extract_optional_std_span_tenant(span).ok().flatten()?;
+    /// Extract a WAN delete target from a locally erased span, resolving the WAN tenant with the
+    /// same precedence as WAN span enqueue:
+    /// 1. Standard tenant attribute (`project_id | tenant_id | org_id | workspace_id`).
+    /// 2. Configured auxiliary OIDC column (custom attribute including `_`-prefixed names such as
+    ///    `_tenant`, or `user_id` when configured as `"user_id"`).
+    /// 3. Unscoped fallback `"default"` (`DEFAULT_UNSCOPED_WAN_TENANT`), gated at enqueue time by
+    ///    the WAN stream's residency registry (`authorize_write`).
+    ///
+    /// Extended-tenant spans (those without a standard tenant attribute) have an empty
+    /// `SpanLwwKey::tenant_scope` unless `ATTR_RLS_TENANT_SCOPE` is present, so they travel as
+    /// compact payload-free `scoped_tombstone` upserts carrying only the minimal identity needed
+    /// to preserve their exact `SpanLwwKey` and receiver authorization.
+    ///
+    /// Returns `None` only when the span carries invalid or conflicting tenant attributes that
+    /// could never have been queued for WAN replication.
+    pub(crate) fn from_span_with_oidc(
+        span: &Span,
+        oidc_tenant_col: Option<&str>,
+    ) -> Option<Self> {
+        match extract_optional_std_span_tenant(span) {
+            Ok(Some(std_t)) => Self::build_std_target(span, std_t),
+            Ok(None) => match extract_aux_oidc_tenant(span, oidc_tenant_col) {
+                Ok(Some(aux_t)) => {
+                    let custom_col = custom_oidc_tenant_col_name(oidc_tenant_col);
+                    let use_user_id = oidc_tenant_col
+                        .map(str::trim)
+                        .is_some_and(|c| c.eq_ignore_ascii_case("user_id"));
+                    Self::build_extended_target(span, aux_t, custom_col, use_user_id)
+                }
+                Ok(None) => Self::build_extended_target(
+                    span,
+                    DEFAULT_UNSCOPED_WAN_TENANT.to_string(),
+                    None,
+                    false,
+                ),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    /// Build a WAN delete target from a locally erased span using its already-resolved WAL
+    /// `tenant_id` (used when scrubbing records from the outbound log, pending queues, or
+    /// per-peer holdback store).
+    pub(crate) fn from_span_with_tenant(
+        span: &Span,
+        tenant_id: String,
+        oidc_tenant_col: Option<&str>,
+    ) -> Option<Self> {
+        let tenant_id = validate_tenant_id(&tenant_id).ok()?;
+        match extract_optional_std_span_tenant(span) {
+            Ok(Some(_)) => Self::build_std_target(span, tenant_id),
+            Ok(None) => {
+                let custom_col = wire_declared_custom_oidc_col(span)
+                    .or_else(|| custom_oidc_tenant_col_name(oidc_tenant_col));
+                let use_user_id = !span.user_id.trim().is_empty()
+                    && validate_tenant_id(&span.user_id).ok().as_deref()
+                        == Some(tenant_id.as_str());
+                let matched_custom = custom_col.filter(|col| {
+                    matches!(
+                        extract_aux_oidc_tenant(span, Some(col)),
+                        Ok(Some(ref t)) if t == &tenant_id
+                    )
+                });
+                Self::build_extended_target(
+                    span,
+                    tenant_id,
+                    matched_custom,
+                    matched_custom.is_none() && use_user_id,
+                )
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn build_std_target(span: &Span, tenant_id: String) -> Option<Self> {
+        let tenant_id = validate_tenant_id(&tenant_id).ok()?;
         let lww_key = span.lww_key();
         let scoped_tombstone =
             if span.rls_tenant_scope().is_some() || span.raw_span_id().is_some() {
@@ -2574,6 +2647,57 @@ impl WanSpanDeleteTarget {
             tenant_id,
             lww_key,
             scoped_tombstone,
+        })
+    }
+
+    fn build_extended_target(
+        span: &Span,
+        tenant_id: String,
+        custom_oidc_col: Option<&str>,
+        include_user_id: bool,
+    ) -> Option<Self> {
+        let tenant_id = validate_tenant_id(&tenant_id).ok()?;
+        let lww_key = span.lww_key();
+        let mut attrs = BTreeMap::new();
+        if let Some(col) = custom_oidc_col {
+            attrs.insert(col.to_string(), JsonValue::String(tenant_id.clone()));
+            attrs.insert(
+                ATTR_GEO_TENANT_COL.into(),
+                JsonValue::String(col.to_string()),
+            );
+        }
+        for k in [
+            ATTR_RAW_TRACE_ID,
+            ATTR_RAW_SPAN_ID,
+            ATTR_RAW_PARENT_SPAN_ID,
+            ATTR_RLS_TENANT_SCOPE,
+        ] {
+            if let Some(v) = span.attributes.get(k) {
+                attrs.insert(k.to_string(), v.clone());
+            }
+        }
+        attrs.insert("is_deleted".into(), JsonValue::Bool(true));
+        let user_id = if include_user_id {
+            tenant_id.clone()
+        } else {
+            String::new()
+        };
+        let tomb = Span {
+            trace_id: span.trace_id,
+            span_id: span.span_id,
+            parent_span_id: span.parent_span_id,
+            start_ns: span.start_ns,
+            end_ns: span.end_ns,
+            user_id,
+            attributes: attrs,
+            ..Span::default()
+        };
+        Some(Self {
+            trace_id: span.trace_id,
+            span_id: span.span_id,
+            tenant_id,
+            lww_key,
+            scoped_tombstone: Some(tomb),
         })
     }
 }
@@ -4799,6 +4923,32 @@ impl HeldRecordStore {
         Ok(())
     }
 
+    /// Physically scrub held records matching `matches` from memory and the on-disk `TWLH01`
+    /// spill file (via atomic rewrite in [`Self::replace_retained`]), returning the removed
+    /// records so the caller can emit compact delete tombstones.
+    fn scrub_erased<F>(&mut self, mut matches: F) -> Result<Vec<WanWalRecord>>
+    where
+        F: FnMut(&WanWalRecord) -> bool,
+    {
+        if self.record_count == 0 {
+            return Ok(Vec::new());
+        }
+        let all = self.read_all_entries()?;
+        let mut kept: Vec<(HeldKind, WanWalRecord)> = Vec::with_capacity(all.len());
+        let mut removed: Vec<WanWalRecord> = Vec::new();
+        for (kind, rec) in all {
+            if matches(&rec) {
+                removed.push(rec);
+            } else {
+                kept.push((kind, rec));
+            }
+        }
+        if !removed.is_empty() {
+            self.replace_retained(kept)?;
+        }
+        Ok(removed)
+    }
+
     fn clear(&mut self) -> Result<()> {
         self.overflow_dropped = 0;
         self.in_mem.clear();
@@ -5397,9 +5547,10 @@ impl WanReplicationStream {
         Ok(total)
     }
 
-    /// Scrub unshipped `SpanUpsert` records matching `scrub` from the outbound log and every
-    /// peer's in-memory `pending_queue`, then append compact tombstones for every erased span
-    /// (preserving per-tenant residency filtering and scoped span identity).
+    /// Scrub unshipped `SpanUpsert` records matching `scrub` from the outbound log, every peer's
+    /// in-memory `pending_queue`, and every peer's per-peer holdback store (`HeldRecordStore` /
+    /// `TWLH01`), then append compact tombstones for every erased span (preserving per-tenant
+    /// residency filtering and scoped span identity).
     fn enqueue_erasure_locked(
         &self,
         st: &mut WanStreamState,
@@ -5408,6 +5559,7 @@ impl WanReplicationStream {
     ) -> Result<usize> {
         let mut extra_deletes: Vec<WanSpanDeleteTarget> = Vec::new();
         let mut scrubbed_any = false;
+        let oidc_col = self.db.configured_oidc_tenant_col();
 
         // 1. Scrub retained records in the durable/in-memory outbound log so erased span payloads
         //    are removed from disk and never rebuilt into batches after a restart.
@@ -5422,7 +5574,11 @@ impl WanReplicationStream {
             |rec| scrub.matches_record(rec),
             |rec| {
                 if let WanRecordOp::SpanUpsert { span } = &rec.op
-                    && let Some(target) = WanSpanDeleteTarget::from_span(span)
+                    && let Some(target) = WanSpanDeleteTarget::from_span_with_tenant(
+                        span,
+                        rec.tenant_id.clone(),
+                        oidc_col.as_deref(),
+                    )
                 {
                     extra_deletes.push(target);
                 }
@@ -5476,7 +5632,11 @@ impl WanReplicationStream {
                     }
                     if scrub.matches_record(&rec) {
                         if let WanRecordOp::SpanUpsert { span } = &rec.op
-                            && let Some(target) = WanSpanDeleteTarget::from_span(span)
+                            && let Some(target) = WanSpanDeleteTarget::from_span_with_tenant(
+                                span,
+                                rec.tenant_id.clone(),
+                                oidc_col.as_deref(),
+                            )
                         {
                             extra_deletes.push(target);
                         }
@@ -5513,6 +5673,27 @@ impl WanReplicationStream {
                 slot.raw_bytes = raw_len as u64;
                 slot.compressed_bytes = comp_len as u64;
                 slot.wire_frame = wire_frame;
+            }
+        }
+
+        // 2b. Scrub every peer's holdback store (`HeldRecordStore` / `TWLH01`) so erased span
+        //     payloads are physically removed from disk and never resurrected once a tenant
+        //     policy is registered or a peer advertises `WAN_CAP_EXTENDED_TENANTS`.
+        for p in st.peers.values_mut() {
+            let removed = p.held.scrub_erased(|rec| scrub.matches_record(rec))?;
+            if !removed.is_empty() {
+                scrubbed_any = true;
+                for rec in removed {
+                    if let WanRecordOp::SpanUpsert { span } = &rec.op
+                        && let Some(target) = WanSpanDeleteTarget::from_span_with_tenant(
+                            span,
+                            rec.tenant_id,
+                            oidc_col.as_deref(),
+                        )
+                    {
+                        extra_deletes.push(target);
+                    }
+                }
             }
         }
 

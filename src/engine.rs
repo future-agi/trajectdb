@@ -17357,6 +17357,7 @@ impl TrajectDb {
         verify_legacy_segment_crcs(&db.columnar.segments)?;
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = self.wan_feed_enabled();
+        let wan_oidc_col = wan_feed_on.then(|| self.configured_oidc_tenant_col()).flatten();
         let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
         let remote_removed =
             self.begin_user_erasure(&mut db, user_id, wan_feed_on.then_some(&mut wan_targets))?;
@@ -17375,7 +17376,8 @@ impl TrajectDb {
             if target.matches(sp) {
                 ivf_excluded_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
                 if wan_feed_on
-                    && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                    && let Some(t) =
+                        WanSpanDeleteTarget::from_span_with_oidc(sp, wan_oidc_col.as_deref())
                 {
                     wan_targets.push(t);
                 }
@@ -17386,6 +17388,7 @@ impl TrajectDb {
             target,
             &mut ivf_excluded_ids,
             wan_feed_on.then_some(&mut wan_targets),
+            wan_oidc_col.as_deref(),
         )?;
         let mut lsm_deleted = 0usize;
         // Raw score keys erased below, retracted from score MVs after the inner lock is
@@ -17604,6 +17607,7 @@ impl TrajectDb {
         }
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = self.wan_feed_enabled();
+        let wan_oidc_col = wan_feed_on.then(|| self.configured_oidc_tenant_col()).flatten();
         if self.stateless_s3.is_some() {
             let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
             let removed = self.begin_span_erasure(&db, |span| {
@@ -17621,7 +17625,8 @@ impl TrajectDb {
                 };
                 if matched
                     && wan_feed_on
-                    && let Some(t) = WanSpanDeleteTarget::from_span(span)
+                    && let Some(t) =
+                        WanSpanDeleteTarget::from_span_with_oidc(span, wan_oidc_col.as_deref())
                 {
                     wan_targets.push(t);
                 }
@@ -17710,6 +17715,7 @@ impl TrajectDb {
                 SpanUserMatch::column(&simple_uid),
                 &mut ivf_excluded_ids,
                 wan_feed_on.then_some(&mut wan_targets),
+                wan_oidc_col.as_deref(),
             )?;
             log_span_delete(&mut db, &delete_user_selector(&simple_uid))?;
             record_ivf_exclusions_durable(
@@ -17736,7 +17742,12 @@ impl TrajectDb {
             ivf_excluded_traces.insert(tid);
             wan_scrub_trace = Some(tid);
             if wan_feed_on {
-                collect_wan_targets_for_traces(&db.columnar, &set, &mut wan_targets)?;
+                collect_wan_targets_for_traces(
+                    &db.columnar,
+                    &set,
+                    wan_oidc_col.as_deref(),
+                    &mut wan_targets,
+                )?;
             }
             let mut payload = [DELETE_TRACE; 17];
             payload[1..].copy_from_slice(&tid.0);
@@ -17804,7 +17815,10 @@ impl TrajectDb {
                             if wan_feed_on {
                                 seg.visit_live_span_bytes(|_, row| {
                                     let sp = Span::decode_bin(row)?;
-                                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                                    if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                        &sp,
+                                        wan_oidc_col.as_deref(),
+                                    ) {
                                         wan_targets.push(t);
                                     }
                                     Ok(())
@@ -17829,7 +17843,10 @@ impl TrajectDb {
                                 plan.ids.insert(*span_row_id(row)?);
                                 if wan_feed_on {
                                     let sp = Span::decode_bin(row)?;
-                                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                                    if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                        &sp,
+                                        wan_oidc_col.as_deref(),
+                                    ) {
                                         wan_targets.push(t);
                                     }
                                 }
@@ -17868,7 +17885,10 @@ impl TrajectDb {
                             }
                             plan.add_row(pack_ivf_id(sp.trace_id, sp.span_id), row);
                             if wan_feed_on
-                                && let Some(t) = WanSpanDeleteTarget::from_span(&sp)
+                                && let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                    &sp,
+                                    wan_oidc_col.as_deref(),
+                                )
                             {
                                 wan_targets.push(t);
                             }
@@ -18238,11 +18258,13 @@ impl TrajectDb {
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = snapshot_keys.is_none() && self.wan_feed_enabled();
         let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
+        let wan_oidc_col = wan_feed_on.then(|| self.configured_oidc_tenant_col()).flatten();
         let remote_removed = self.begin_span_erasure(&db, |sp| {
             let matched = sp.trace_id == *trace_id;
             if matched
                 && wan_feed_on
-                && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                && let Some(t) =
+                    WanSpanDeleteTarget::from_span_with_oidc(sp, wan_oidc_col.as_deref())
             {
                 wan_targets.push(t);
             }
@@ -18257,11 +18279,18 @@ impl TrajectDb {
         tset.insert(*trace_id);
         if wan_feed_on {
             for sp in db.span_memtable.spans_for_trace(trace_id) {
-                if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                if let Some(t) =
+                    WanSpanDeleteTarget::from_span_with_oidc(&sp, wan_oidc_col.as_deref())
+                {
                     wan_targets.push(t);
                 }
             }
-            collect_wan_targets_for_traces(&db.columnar, &tset, &mut wan_targets)?;
+            collect_wan_targets_for_traces(
+                &db.columnar,
+                &tset,
+                wan_oidc_col.as_deref(),
+                &mut wan_targets,
+            )?;
         }
         record_ivf_exclusions_durable(
             &db.config.data_dir,
@@ -31622,6 +31651,7 @@ fn plan_user_segment_deletes<'a>(
     target: SpanUserMatch<'a>,
     out: &mut HashSet<[u8; 24]>,
     mut wan_targets: Option<&mut Vec<WanSpanDeleteTarget>>,
+    wan_oidc_col: Option<&str>,
 ) -> Result<UserSegmentDeletes<'a>> {
     use crate::storage::columnar_seg::ColMask;
     let mut plan = UserSegmentDeletes {
@@ -31666,7 +31696,7 @@ fn plan_user_segment_deletes<'a>(
                 && !matching.is_empty()
             {
                 for sp in seg.read_spans_at_rows(&matching)? {
-                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                    if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(&sp, wan_oidc_col) {
                         out_wan.push(t);
                     }
                 }
@@ -31685,7 +31715,8 @@ fn plan_user_segment_deletes<'a>(
                     matching.push(row as u32);
                     out.insert(pack_ivf_id(sp.trace_id, sp.span_id));
                     if let Some(out_wan) = wan_targets.as_deref_mut()
-                        && let Some(t) = WanSpanDeleteTarget::from_span(&sp)
+                        && let Some(t) =
+                            WanSpanDeleteTarget::from_span_with_oidc(&sp, wan_oidc_col)
                     {
                         out_wan.push(t);
                     }
@@ -31716,6 +31747,7 @@ fn plan_user_segment_deletes<'a>(
 fn collect_wan_targets_for_traces(
     columnar: &ColumnarStore,
     target_set: &HashSet<TraceId>,
+    wan_oidc_col: Option<&str>,
     out: &mut Vec<WanSpanDeleteTarget>,
 ) -> Result<()> {
     use crate::storage::columnar_seg::ColMask;
@@ -31741,7 +31773,7 @@ fn collect_wan_targets_for_traces(
         }
         if !matching.is_empty() {
             for sp in seg.read_spans_at_rows(&matching)? {
-                if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(&sp, wan_oidc_col) {
                     out.push(t);
                 }
             }

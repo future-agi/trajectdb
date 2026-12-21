@@ -2989,3 +2989,574 @@ fn wan_geo_underscore_prefixed_custom_oidc_column_delivers_across_mismatched_rec
     mesh_a.shutdown();
     mesh_b.shutdown();
 }
+
+#[test]
+fn wan_geo_erasure_propagates_for_custom_oidc_user_id_and_default_spans() {
+    let dir = TempDirGuard::new("wan_erasure_ext_tenants");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let make_oidc = |col: &str| OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: col.into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    };
+
+    // Part 1: Custom OIDC (`_tenant`) on sender vs mismatched `org_unit` on receiver under
+    // `default_deny = true`: both `purge_user` and `purge_trace` propagate WAN tombstones.
+    {
+        let mut cfg_a = DbConfig::new(dir.0.join("us_custom")).with_region_id("us-east-1");
+        cfg_a.oidc_config = Some(make_oidc("_tenant"));
+        let mut cfg_b = DbConfig::new(dir.0.join("eu_custom")).with_region_id("eu-west-1");
+        cfg_b.oidc_config = Some(make_oidc("org_unit"));
+        let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+        let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+
+        let aa =
+            GeoResidencyPolicy::active_active("acme-eu", us.clone(), vec![eu.clone()]).unwrap();
+        for db in [&db_a, &db_b] {
+            db.set_geo_residency_policy(aa.clone()).unwrap();
+            db.set_geo_default_deny_unregistered(true).unwrap();
+        }
+
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+        let mut bg_a = mesh_a
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+
+        let mut sp_user = make_span(None, "custom_erase_by_user", 1);
+        sp_user.user_id = "u_custom_erase".into();
+        sp_user
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+
+        let mut sp_trace = make_span(None, "custom_erase_by_trace", 2);
+        sp_trace.user_id = "u_custom_keep".into();
+        sp_trace
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+        let trace_to_purge = sp_trace.trace_id;
+
+        let mut sp_keep = make_span(None, "custom_survivor", 3);
+        sp_keep.user_id = "u_custom_keep".into();
+        sp_keep
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+
+        db_a.ingest_spans(vec![sp_user, sp_trace, sp_keep]).unwrap();
+        wait_until(
+            Duration::from_secs(5),
+            "all 3 custom-OIDC spans replicate to EU",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(3)
+            },
+        );
+
+        db_a.delete_user_data("u_custom_erase").unwrap();
+        db_a.purge_trace(&trace_to_purge).unwrap();
+        wait_until(
+            Duration::from_secs(5),
+            "custom-OIDC user and trace erasures propagate to EU",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1)
+            },
+        );
+        let remaining: Vec<String> = db_b
+            .query("SELECT name FROM spans ORDER BY name")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(remaining, vec!["custom_survivor"]);
+
+        bg_a.stop();
+        mesh_a.shutdown();
+        mesh_b.shutdown();
+    }
+
+    // Part 2: `user_id`-fallback sender (`tenant_rls_column = "user_id"`) under `default_deny = true`:
+    // `purge_user("alice")` must propagate WAN tombstones and remove `alice` from EU.
+    {
+        let mut cfg_a = DbConfig::new(dir.0.join("us_uid")).with_region_id("us-east-1");
+        cfg_a.oidc_config = Some(make_oidc("user_id"));
+        let cfg_b = DbConfig::new(dir.0.join("eu_uid")).with_region_id("eu-west-1");
+        let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+        let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+
+        for tenant in ["alice", "bob"] {
+            let pol =
+                GeoResidencyPolicy::active_active(tenant, us.clone(), vec![eu.clone()]).unwrap();
+            db_a.set_geo_residency_policy(pol.clone()).unwrap();
+            db_b.set_geo_residency_policy(pol).unwrap();
+        }
+        db_a.set_geo_default_deny_unregistered(true).unwrap();
+        db_b.set_geo_default_deny_unregistered(true).unwrap();
+
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+        let mut bg_a = mesh_a
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+
+        let mut sp_alice = make_span(None, "uid_alice_erase", 1);
+        sp_alice.user_id = "alice".into();
+        let mut sp_bob = make_span(None, "uid_bob_keep", 2);
+        sp_bob.user_id = "bob".into();
+        db_a.ingest_spans(vec![sp_alice, sp_bob]).unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "user_id-fallback spans replicate to EU",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(2)
+            },
+        );
+
+        db_a.delete_user_data("alice").unwrap();
+        wait_until(
+            Duration::from_secs(5),
+            "user_id-fallback purge_user(alice) propagates to EU",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1)
+            },
+        );
+        let remaining: Vec<String> = db_b
+            .query("SELECT name FROM spans")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(remaining, vec!["uid_bob_keep"]);
+
+        bg_a.stop();
+        mesh_a.shutdown();
+        mesh_b.shutdown();
+    }
+
+    // Part 3: Unscoped tenantless `"default"` spans under default-allow: `purge_user` propagates.
+    {
+        let db_a = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.0.join("us_def")).with_region_id("us-east-1"))
+                .unwrap(),
+        );
+        let db_b = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.0.join("eu_def")).with_region_id("eu-west-1"))
+                .unwrap(),
+        );
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu,
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+        let mut bg_a = mesh_a
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+
+        let mut sp_erase = make_span(None, "default_erase", 1);
+        sp_erase.user_id = "u_default_erase".into();
+        let mut sp_keep = make_span(None, "default_keep", 2);
+        sp_keep.user_id = "u_default_keep".into();
+        db_a.ingest_spans(vec![sp_erase, sp_keep]).unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "unscoped default spans replicate to EU",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(2)
+            },
+        );
+
+        db_a.delete_user_data("u_default_erase").unwrap();
+        wait_until(
+            Duration::from_secs(5),
+            "unscoped default purge_user propagates to EU",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1)
+            },
+        );
+        let remaining: Vec<String> = db_b
+            .query("SELECT name FROM spans")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(remaining, vec!["default_keep"]);
+
+        bg_a.stop();
+        mesh_a.shutdown();
+        mesh_b.shutdown();
+    }
+}
+
+#[test]
+fn wan_geo_erasure_scrubs_held_twlh_store_and_prevents_resurrection() {
+    let dir = TempDirGuard::new("wan_erasure_scrubs_twlh");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let make_oidc = |col: &str| OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: col.into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    };
+
+    // Part 1: Disk-backed TWLH01 `HeldKind::Unregistered` spill is physically scrubbed on erasure
+    // so the erased span never resurrects when the tenant is later registered.
+    {
+        let ckpt_a = dir.0.join("us_unreg.twnc");
+        let held_file_a = dir.0.join("us_unreg.twnc.held.eu-west-1.twlh");
+        let db_a = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.0.join("us_unreg_db")).with_region_id("us-east-1"))
+                .unwrap(),
+        );
+        let db_b = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.0.join("eu_unreg_db")).with_region_id("eu-west-1"))
+                .unwrap(),
+        );
+        let base_pol =
+            GeoResidencyPolicy::active_active("existing", us.clone(), vec![eu.clone()]).unwrap();
+        for db in [&db_a, &db_b] {
+            db.set_geo_residency_policy(base_pol.clone()).unwrap();
+            db.set_geo_default_deny_unregistered(true).unwrap();
+        }
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone())
+                    .with_compression(WanCompression::Lz4)
+                    .with_checkpoint(ckpt_a, None),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        // Allow local write on US for `late-co` while keeping `late-co` unregistered for EU
+        // replication by initially writing with default_deny=false, then flipping default_deny=true
+        // before scanning into batches so both records spill to `.held.eu-west-1.twlh`.
+        db_a.set_geo_default_deny_unregistered(false).unwrap();
+        let mut sp_erase = make_span(Some("late-co"), "held_unreg_erase_secret", 1);
+        sp_erase.user_id = "u_held_erase".into();
+        let mut sp_keep = make_span(Some("late-co"), "held_unreg_survivor", 2);
+        sp_keep.user_id = "u_held_keep".into();
+        db_a.ingest_spans(vec![sp_erase, sp_keep]).unwrap();
+        mesh_a.stream().flush_staged_local_spans().unwrap();
+
+        db_a.set_geo_default_deny_unregistered(true).unwrap();
+        let _ = mesh_a.stream().enqueue_batches_for_peer(&eu, false).unwrap();
+        assert!(
+            held_file_a.exists(),
+            "held TWLH01 spill file must exist on disk before erasure"
+        );
+        let before_bytes = std::fs::read(&held_file_a).unwrap();
+        assert!(
+            before_bytes
+                .windows(b"held_unreg_erase_secret".len())
+                .any(|w| w == b"held_unreg_erase_secret"),
+            "erased span name must be present in plaintext TWLH01 spill before purge"
+        );
+
+        // Erase `u_held_erase` on US and flush staged erasure -> scrubs `.twlh` on disk!
+        db_a.delete_user_data("u_held_erase").unwrap();
+        mesh_a.stream().flush_staged_local_spans().unwrap();
+        let after_bytes = std::fs::read(&held_file_a).unwrap();
+        assert!(
+            !after_bytes
+                .windows(b"held_unreg_erase_secret".len())
+                .any(|w| w == b"held_unreg_erase_secret"),
+            "erased span payload must be physically scrubbed from TWLH01 spill file on disk"
+        );
+        assert!(
+            after_bytes
+                .windows(b"held_unreg_survivor".len())
+                .any(|w| w == b"held_unreg_survivor"),
+            "non-erased held span must remain in TWLH01 spill file"
+        );
+
+        // Now register `late-co` active-active policy and start background replication:
+        // ONLY the survivor must arrive on EU; the erased span must NEVER resurrect.
+        let late_pol =
+            GeoResidencyPolicy::active_active("late-co", us.clone(), vec![eu.clone()]).unwrap();
+        db_a.set_geo_residency_policy(late_pol.clone()).unwrap();
+        db_b.set_geo_residency_policy(late_pol).unwrap();
+        let mut bg_a = mesh_a
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+        wait_until(
+            Duration::from_secs(5),
+            "survivor held span backfills to EU without resurrecting erased span",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'held_unreg_survivor'")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1)
+            },
+        );
+        assert_eq!(
+            db_b.query("SELECT COUNT(*) FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1),
+            "erased held span must never resurrect on EU after policy registration"
+        );
+
+        bg_a.stop();
+        mesh_a.shutdown();
+        mesh_b.shutdown();
+    }
+
+    // Part 2: Disk-backed TWLH01 `HeldKind::ExtendedTenantDeferred` spill (`_tenant` span held
+    // before peer advertises `WAN_CAP_EXTENDED_TENANTS`) is physically scrubbed on erasure and
+    // never resurrects once the peer connects and advertises extended-tenant support.
+    {
+        let ckpt_a = dir.0.join("us_ext.twnc");
+        let held_file_a = dir.0.join("us_ext.twnc.held.eu-west-1.twlh");
+        let mut cfg_a = DbConfig::new(dir.0.join("us_ext_db")).with_region_id("us-east-1");
+        cfg_a.oidc_config = Some(make_oidc("_tenant"));
+        let mut cfg_b = DbConfig::new(dir.0.join("eu_ext_db")).with_region_id("eu-west-1");
+        cfg_b.oidc_config = Some(make_oidc("org_unit"));
+        let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+        let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+
+        let aa =
+            GeoResidencyPolicy::active_active("acme-eu", us.clone(), vec![eu.clone()]).unwrap();
+        for db in [&db_a, &db_b] {
+            db.set_geo_residency_policy(aa.clone()).unwrap();
+            db.set_geo_default_deny_unregistered(true).unwrap();
+        }
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us)
+                    .with_compression(WanCompression::Lz4)
+                    .with_checkpoint(ckpt_a, None),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        // Peer EU has not been probed/acked yet, so `peer_supports_extended_tenants == false`.
+        // Scanning spills both `_tenant = acme-eu` spans into `.held.eu-west-1.twlh`.
+        let mut sp_erase = make_span(None, "held_ext_erase_secret", 1);
+        sp_erase.user_id = "u_ext_erase".into();
+        sp_erase
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+        let mut sp_keep = make_span(None, "held_ext_survivor", 2);
+        sp_keep.user_id = "u_ext_keep".into();
+        sp_keep
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+        db_a.ingest_spans(vec![sp_erase, sp_keep]).unwrap();
+        mesh_a.stream().flush_staged_local_spans().unwrap();
+        let _ = mesh_a.stream().enqueue_batches_for_peer(&eu, false).unwrap();
+        assert!(held_file_a.exists(), "deferred extended-tenant TWLH01 spill must exist");
+        assert!(
+            std::fs::read(&held_file_a)
+                .unwrap()
+                .windows(b"held_ext_erase_secret".len())
+                .any(|w| w == b"held_ext_erase_secret")
+        );
+
+        // Erase `u_ext_erase` while still deferred in TWLH01.
+        db_a.delete_user_data("u_ext_erase").unwrap();
+        mesh_a.stream().flush_staged_local_spans().unwrap();
+        let after_bytes = std::fs::read(&held_file_a).unwrap();
+        assert!(
+            !after_bytes
+                .windows(b"held_ext_erase_secret".len())
+                .any(|w| w == b"held_ext_erase_secret"),
+            "erased deferred extended-tenant span must be physically scrubbed from TWLH01"
+        );
+
+        // Start replicator: EU advertises `WAN_CAP_EXTENDED_TENANTS`, releasing remaining held
+        // spans. Only `held_ext_survivor` must arrive on EU; erased span must NEVER resurrect.
+        let mut bg_a = mesh_a
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+        wait_until(
+            Duration::from_secs(5),
+            "survivor deferred extended-tenant span delivers to EU after cap handshake",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'held_ext_survivor'")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1)
+            },
+        );
+        assert_eq!(
+            db_b.query("SELECT COUNT(*) FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1),
+            "erased deferred extended-tenant span must never resurrect on EU"
+        );
+
+        bg_a.stop();
+        mesh_a.shutdown();
+        mesh_b.shutdown();
+    }
+}
