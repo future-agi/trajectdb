@@ -3283,6 +3283,7 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
 
     // Seed parent + child spans (with user_id and conversation_id) and eval scores across both shards.
     let mut sample_trace_hex = String::new();
+    let mut second_trace_hex = String::new();
     let mut s0_traces = 0usize;
     let mut s1_traces = 0usize;
     let mut i = 0u64;
@@ -3299,6 +3300,8 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
         }
         if sample_trace_hex.is_empty() {
             sample_trace_hex = tid.to_hex();
+        } else if second_trace_hex.is_empty() {
+            second_trace_hex = tid.to_hex();
         }
         let parent_sid = SpanId::new_random();
         let child_sid = SpanId::new_random();
@@ -3591,6 +3594,48 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
             "POST /api/v1/arrow/query under readers_only with readers down (pref={pref_hdr:?}) must fail closed 503: {body}"
         );
     }
+
+    // Mutating `POST /api/v1/datasets/promote` performs an internal pre-read for the target dataset
+    // before writing; under `readers_only` with every reader down, promoting a brand-new dataset
+    // (writer 404 -> v1) and appending to it (v2) must still succeed against writers, while a
+    // client `GET /api/v1/datasets/<name>` still fails closed with 503.
+    let (promote_v1_code, promote_v1_body) = http_req(
+        &coord_ro.addr,
+        "POST",
+        "/api/v1/datasets/promote",
+        &[("Content-Type", "application/json")],
+        &format!(
+            r#"{{"name":"ro-promote-fresh","description":"new under readers_only","trace_ids":["{sample_trace_hex}"]}}"#
+        ),
+    );
+    assert!(
+        promote_v1_code == 200 || promote_v1_code == 201,
+        "POST /api/v1/datasets/promote for a brand-new dataset must succeed under readers_only with readers down: {promote_v1_code} {promote_v1_body}"
+    );
+    let (promote_v2_code, promote_v2_body) = http_req(
+        &coord_ro.addr,
+        "POST",
+        "/api/v1/datasets/promote",
+        &[("Content-Type", "application/json")],
+        &format!(
+            r#"{{"name":"ro-promote-fresh","description":"append under readers_only","trace_ids":["{second_trace_hex}"]}}"#
+        ),
+    );
+    assert!(
+        promote_v2_code == 200 || promote_v2_code == 201,
+        "POST /api/v1/datasets/promote update must succeed under readers_only with readers down: {promote_v2_code} {promote_v2_body}"
+    );
+    let (get_ds_ro_code, get_ds_ro_body) = http_req(
+        &coord_ro.addr,
+        "GET",
+        "/api/v1/datasets/ro-promote-fresh",
+        &[],
+        "",
+    );
+    assert_eq!(
+        get_ds_ro_code, 503,
+        "client GET /api/v1/datasets/<name> must still fail closed 503 under readers_only with readers down: {get_ds_ro_body}"
+    );
 
     // Phase 3: Under `prefer_readers` with readers down, every shape falls back cleanly to writers
     // and increments `trajectdb_reader_fallback_total`.

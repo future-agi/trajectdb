@@ -9289,7 +9289,10 @@ fn coordinator_promote_dataset(
 
     let fetch_existing_dataset =
         || -> std::result::Result<Option<crate::DatasetSnapshot>, HttpResponse> {
-            let resp = forward_to_key_shard(
+            // Read-modify-write pre-check for a dataset mutation: always query the owning writer
+            // shard directly (even under `ReadRoutingPolicy::ReadersOnly`) so creating a brand-new
+            // dataset receives the writer's 404 and 409 conflict retries observe fresh state.
+            let resp = forward_to_key_shard_writer(
                 state,
                 target_name,
                 "GET",
@@ -9562,6 +9565,32 @@ fn forward_to_key_shard(
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
+    forward_to_key_shard_inner(state, key, method, path, body, fwd_hdrs, true)
+}
+
+/// Forward a keyed read directly to the owning writer shard, bypassing `ReadRoutingPolicy::ReadersOnly`.
+/// Used for read-modify-write pre-checks inside mutating coordinator handlers (e.g. dataset promote)
+/// that require fresh writer state and exact 404 semantics for missing keys.
+fn forward_to_key_shard_writer(
+    state: &CoordinatorState,
+    key: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    forward_to_key_shard_inner(state, key, method, path, body, fwd_hdrs, false)
+}
+
+fn forward_to_key_shard_inner(
+    state: &CoordinatorState,
+    key: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    allow_readers_only: bool,
+) -> HttpResponse {
     let is_read = method.eq_ignore_ascii_case("GET")
         || (method.eq_ignore_ascii_case("POST")
             && path
@@ -9583,8 +9612,8 @@ fn forward_to_key_shard(
         // Keep key-routed REST reads (`GET /api/v1/traces/<id>`, `GET /api/v1/datasets/<name>`,
         // `POST /api/v1/memories/recall`, etc.) direct to owning writers under `PreferReaders`
         // and `WritersOnly` so single-key lookups always return fresh writer state. Only enforce
-        // fail-closed stateless-reader routing under `ReadRoutingPolicy::ReadersOnly`.
-        if matches!(state.read_routing_policy, ReadRoutingPolicy::ReadersOnly) {
+        // fail-closed stateless-reader routing for client reads under `ReadRoutingPolicy::ReadersOnly`.
+        if allow_readers_only && matches!(state.read_routing_policy, ReadRoutingPolicy::ReadersOnly) {
             let reader_staleness_bound_ms = if state.multi_raft_router.is_some() {
                 match effective_reader_staleness_bound_ms(
                     state.reader_max_staleness_ms,
@@ -17936,9 +17965,9 @@ fn scatter_gather_clickhouse(
             return JsonValue::String(dt);
         }
         if let JsonValue::Bool(b) = v
-            && ch_col_types
-                .get(idx)
-                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+            && ch_col_types.get(idx).is_some_and(|t| {
+                t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+            })
         {
             return JsonValue::Int(i64::from(b));
         }
@@ -18038,9 +18067,10 @@ fn scatter_gather_clickhouse(
                         }) {
                             JsonValue::String(dt)
                         } else if let JsonValue::Bool(b) = v
-                            && types_owned
-                                .get(idx)
-                                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+                            && types_owned.get(idx).is_some_and(|t| {
+                                t.eq_ignore_ascii_case("UInt8")
+                                    || t.eq_ignore_ascii_case("Nullable(UInt8)")
+                            })
                         {
                             JsonValue::Int(i64::from(b))
                         } else {
