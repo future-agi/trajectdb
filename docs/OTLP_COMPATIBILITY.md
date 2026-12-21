@@ -115,7 +115,40 @@ If the two cache counts together exceed `input_tokens`, the estimator treats `in
 
 **Upgrade note:** The corrected calculation applies only to new estimates. Previously stored `cost_usd` values are not recalculated, so historical totals can still include the extra regular input charge for cache writes.
 
-**Upgrade note:** `gpt-4.1-nano` and `gpt-5-nano`, including dated and provider-prefixed names, are now estimated at their own rates instead of the `gpt-4.1`/`gpt-5` family rate (USD 2.50 input / USD 10.00 output per 1M tokens). Previously stored `cost_usd` values for those spans are not recalculated, so historical totals for nano traffic can still be too high.
+**Built-in per-model list rates (USD per 1M tokens, input / cached input / output):**
+
+For Anthropic Claude, OpenAI GPT/o-series, and Google Gemini models, common router and cloud prefixes (`openai/`, `anthropic/`, `google/`, `us.anthropic.`, `eu.anthropic.`, `apac.anthropic.`, `us-gov.anthropic.`, `jp.anthropic.`, `au.anthropic.`, `global.anthropic.`, etc.) and snapshot/revision suffixes (`-2025-04-14`, `-20250514`, `-001`, `-v1:0`, `-preview...`, `-latest`, `@...`, `:0`) are normalized before exact model matching; unrecognized versions or tiers in those families are left unestimated (`0.0`) rather than falling back to an older family rate. Open-weight families (`deepseek-r1`, `deepseek`, `llama`, `qwen`, `mistral`) continue to use substring family rates. Rates follow published vendor standard text pricing:
+
+| Model / family | Matching | Input | Cached input | Output |
+| :--- | :--- | ---: | ---: | ---: |
+| `claude-opus-4-5`, `claude-opus-4-6` | Exact / snapshot | $5.00 | $0.50 | $25.00 |
+| `claude-opus-4`, `claude-opus-4-1` | Exact / snapshot | $15.00 | $1.50 | $75.00 |
+| `claude-sonnet-4` / `4-5` / `4-6` / `3-7` / `3-5` | Exact / snapshot | $3.00 | $0.30 | $15.00 |
+| `claude-haiku-5-5` | Exact / snapshot | $0.10 | $0.01 | $0.50 |
+| `claude-haiku-4-5` | Exact / snapshot | $1.00 | $0.10 | $5.00 |
+| `claude-3-5-haiku` | Exact / snapshot | $0.80 | $0.08 | $4.00 |
+| `claude-3-haiku` | Exact / snapshot | $0.25 | $0.025 | $1.25 |
+| `gpt-5`, `gpt-5.1` | Exact / snapshot | $1.25 | $0.125 | $10.00 |
+| `gpt-5-mini` | Exact / snapshot | $0.25 | $0.025 | $2.00 |
+| `gpt-5-nano` | Exact / snapshot | $0.05 | $0.005 | $0.40 |
+| `gpt-4.1` | Exact / snapshot | $2.00 | $0.50 | $8.00 |
+| `gpt-4.1-mini` | Exact / snapshot | $0.40 | $0.10 | $1.60 |
+| `gpt-4.1-nano` | Exact / snapshot | $0.10 | $0.025 | $0.40 |
+| `gpt-4o` | Exact / snapshot | $2.50 | $1.25 | $10.00 |
+| `gpt-4o-mini` | Exact / snapshot | $0.15 | $0.075 | $0.60 |
+| `o3` | Exact / snapshot | $2.00 | $0.50 | $8.00 |
+| `o1` | Exact / snapshot | $15.00 | $7.50 | $60.00 |
+| `o3-mini`, `o4-mini`, `o1-mini` | Exact / snapshot | $1.10 | $0.55 | $4.40 |
+| `gemini-2.5-flash` | Exact / snapshot | $0.30 | $0.03 | $2.50 |
+| `gemini-2.5-flash-lite` | Exact / snapshot | $0.10 | $0.01 | $0.40 |
+| `gemini-2.0-flash` | Exact / snapshot | $0.10 | $0.025 | $0.40 |
+| `gemini-2.0-flash-lite`, `gemini-1.5-flash` | Exact / snapshot | $0.075 | $0.01875 | $0.30 |
+| `gemini-2.5-pro`, `gemini-1.5-pro` | Exact / snapshot | $1.25 | $0.3125 | $10.00 |
+| `deepseek-r1` | Substring family | $0.55 | $0.14 | $2.19 |
+| `deepseek` (other) | Substring family | $0.27 | $0.07 | $1.10 |
+| `llama`, `qwen`, `mistral` | Substring family | $0.20 | $0.10 | $0.60 |
+
+**Upgrade note:** `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `o3`, `o1`, `claude-opus-4-5`, `claude-opus-4-6`, `claude-haiku-4-5`, `claude-haiku-5-5`, `claude-3-haiku`, `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`, `gemini-2.0-flash-lite`, and `gemini-1.5-flash` (including dated/revision and provider-prefixed names) are now estimated at their individual list rates, and unlisted Claude/GPT/o-series/Gemini versions, variants, or tiers (such as `claude-opus-4-7`, `gpt-5.9`, `o3-pro`, `gemini-3-flash`, `gpt-4o-search-preview`, `gpt-4o-audio-preview`, `chatgpt-4o-latest`, and `gemini-2.5-pro-exp-*`) are left unestimated (`0.0`). Previously stored `cost_usd` values are not recalculated. In Multi-Raft shards, the updated per-model pricing table activates at apply level 2 (`LEVEL_PER_MODEL_PRICING`); entries stamped at apply level 1 continue using the previous level-1 pricing table (`estimate_cost_usd_v1`).
 
 In Multi-Raft, each replica calculates `cost_usd` itself when it applies a typed span batch or replays a replicated HTTP write with automatic estimation enabled and no nonzero cost supplied. A release that changes the pricing rules, such as the two changes above, changes only these automatic estimates. An explicit nonzero cost is preserved. The upgrade does not recalculate estimates a replica has already applied. During a rolling upgrade, replicas with different pricing rules can therefore store different values for the same span.
 
