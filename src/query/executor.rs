@@ -12824,9 +12824,6 @@ impl ComparisonSources {
     }
 
     fn temporal_expr(&self, expr: &Expr) -> bool {
-        if self.temporal.is_empty() {
-            return false;
-        }
         match expr {
             Expr::Column(c) => self.temporal(c),
             Expr::Function { name, args }
@@ -12837,7 +12834,8 @@ impl ComparisonSources {
             {
                 args.iter().any(|a| self.temporal_expr(a))
             }
-            Expr::Cast { expr, .. } => self.temporal_expr(expr),
+            Expr::Cast { target_type, .. } => CustomColType::parse_ch_type(target_type)
+                .is_ok_and(|ty| is_temporal_col_type(&ty)),
             _ => false,
         }
     }
@@ -76072,7 +76070,10 @@ fn attr_probe_matches(
         (JsonValue::Int(n), AttrProbe::SmallInt(target) | AttrProbe::WideInt(target)) => {
             n.cmp(&target)
         }
-        (JsonValue::Float(_), AttrProbe::SmallInt(target) | AttrProbe::WideInt(target)) => {
+        (JsonValue::Float(f), AttrProbe::SmallInt(target)) => {
+            return attr_num_matches(*f, op, target as f64);
+        }
+        (JsonValue::Float(_), AttrProbe::WideInt(target)) => {
             cmp_json_total(value, &JsonValue::Int(target))
         }
         (JsonValue::Int(_) | JsonValue::Float(_), AttrProbe::WideFloat(target)) => {
@@ -111416,6 +111417,238 @@ mod tests {
         db.query("DELETE FROM fl_del_ge WHERE ts >= 1772409601")
             .unwrap();
         assert_eq!(keys("SELECT k FROM fl_del_ge ORDER BY k"), vec![1, 2]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cast_declared_temporal_to_numeric_no_tier_scaling() {
+        let dir = test_temp_dir("cast_temporal_to_numeric");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        db.query(
+            "CREATE TABLE t (k Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO t VALUES (1, 1772409600), (2, 1772409600123)")
+            .unwrap();
+
+        // Explicit numeric casts must use raw numeric ordering even when the source column is
+        // declared DateTime64 and values straddle 1e10.
+        assert_eq!(
+            keys("SELECT k FROM t WHERE CAST(ts AS Int64) < 10000000000 ORDER BY k"),
+            vec![1]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t WHERE CAST(ts AS Float64) < 10000000000 ORDER BY k"),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t WHERE CAST(ts AS Int64) BETWEEN 1000000000 AND 10000000000 ORDER BY k"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t WHERE CAST(ts AS Int64) IN (1772409600000) ORDER BY k"),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            keys("SELECT k FROM t WHERE CAST(ts AS Int64) IN (1772409600) ORDER BY k"),
+            vec![1]
+        );
+
+        // ASOF JOIN on CAST(ts AS Int64) straddling 1e10 must also keep raw numeric ordering.
+        db.query(
+            "CREATE TABLE lc (grp Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY grp",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE rc (id Int64, grp Int64, v Int64) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO lc VALUES (1, 10000000000)").unwrap();
+        db.query("INSERT INTO rc VALUES (10, 1, 9999999999), (11, 1, 10000000001)")
+            .unwrap();
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM lc l ASOF JOIN rc r \
+                 ON l.grp = r.grp AND CAST(l.ts AS Int64) >= r.v"
+            ),
+            vec![10]
+        );
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM lc l ASOF JOIN rc r \
+                 ON l.grp = r.grp AND CAST(l.ts AS Int64) <= r.v"
+            ),
+            vec![11]
+        );
+
+        // Contrast: CAST to an explicit temporal type still classifies as temporal.
+        let cs = ComparisonSources::default();
+        assert!(cs.temporal_expr(&Expr::Cast {
+            expr: Box::new(Expr::Column("x".into())),
+            target_type: "DateTime64(3,'UTC')".into(),
+        }));
+        assert!(cs.temporal_expr(&Expr::Cast {
+            expr: Box::new(Expr::Column("x".into())),
+            target_type: "Nullable(DateTime)".into(),
+        }));
+        assert!(cs.temporal_expr(&Expr::Cast {
+            expr: Box::new(Expr::Column("x".into())),
+            target_type: "Timestamp".into(),
+        }));
+        assert!(!cs.temporal_expr(&Expr::Cast {
+            expr: Box::new(Expr::Column("ts".into())),
+            target_type: "Int64".into(),
+        }));
+        assert!(!cs.temporal_expr(&Expr::Cast {
+            expr: Box::new(Expr::Column("ts".into())),
+            target_type: "String".into(),
+        }));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_attr_smallint_probe_nan_and_non_finite_memtable_flush_parity() {
+        use crate::query::simd::SimdCmpOp;
+
+        // Kernel-level parity: SmallInt must match Number(target as f64) for NaN, ±Inf, -0.0,
+        // and finite floats across all comparison operators.
+        for val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, 5.0, 10.0] {
+            let jv = JsonValue::Float(val);
+            for target in [0i64, 5i64] {
+                for op in [
+                    SimdCmpOp::Eq,
+                    SimdCmpOp::Neq,
+                    SimdCmpOp::Lt,
+                    SimdCmpOp::Le,
+                    SimdCmpOp::Gt,
+                    SimdCmpOp::Ge,
+                ] {
+                    assert_eq!(
+                        attr_probe_matches(&jv, op, AttrProbe::SmallInt(target)),
+                        attr_probe_matches(&jv, op, AttrProbe::Number(target as f64)),
+                        "val={val:?} target={target} op={op:?}"
+                    );
+                }
+            }
+        }
+
+        // End-to-end vectorized span aggregation path (`eval_vec_pred_span` in memtable vs
+        // `eval_vec_pred_bitmask` -> `Repr::Floats` after FLUSH) at both apply levels 1 and 2.
+        let dir = test_temp_dir("span_attr_smallint_nan");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let make = |name: &str, val: f64, start_ns: u64| {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: name.into(),
+                kind: SpanKind::Llm,
+                start_ns,
+                end_ns: start_ns + 1_000,
+                ..Default::default()
+            };
+            sp.attributes.insert("x".into(), JsonValue::Float(val));
+            sp
+        };
+        db.ingest_spans(vec![
+            make("s_nan", f64::NAN, 1_772_409_600_000_000_001),
+            make("s_posinf", f64::INFINITY, 1_772_409_600_000_000_002),
+            make("s_neginf", f64::NEG_INFINITY, 1_772_409_600_000_000_003),
+            make("s_negzero", -0.0, 1_772_409_600_000_000_004),
+            make("s_ten", 10.0, 1_772_409_600_000_000_005),
+        ])
+        .unwrap();
+
+        let names = |sql: &str| -> Vec<String> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            for level in [1u32, 2u32] {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] > 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_posinf", "s_ten"],
+                    "{phase} level={level} > 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] >= 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_posinf", "s_ten"],
+                    "{phase} level={level} >= 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] < 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_neginf", "s_negzero"],
+                    "{phase} level={level} < 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] <= 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_neginf", "s_negzero"],
+                    "{phase} level={level} <= 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] = 5 GROUP BY name ORDER BY name"
+                    ),
+                    Vec::<String>::new(),
+                    "{phase} level={level} = 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] = 0 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_negzero"],
+                    "{phase} level={level} = 0"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] != 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_nan", "s_neginf", "s_negzero", "s_posinf", "s_ten"],
+                    "{phase} level={level} != 5"
+                );
+            }
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
