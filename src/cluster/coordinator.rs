@@ -8387,7 +8387,32 @@ fn route_edge_sync_push(
                     .fold(0usize, |acc, it| acc.saturating_add(chunk_raw_est(it)))
                     <= MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES
             });
-        if whole.len() <= MAX_EDGE_SYNC_BODY_BYTES && within_item_caps && within_chunk_raw {
+        // Multi-Raft `ApplyLocalHttpWrite` base64-encodes the HTTP JSON body (~4/3x) under the
+        // 8 MiB AppendEntries RPC cap and applies each entry synchronously on the shard leader, so
+        // keep Multi-Raft sub-batches compact (<= 2 MiB JSON / <= 2,000 Merkle nodes / <= 2,500
+        // spans) so every Raft proposal commits well within RPC timeouts.
+        let is_mr = state.multi_raft_router.is_some();
+        let (max_part_body_bytes, target_cap) = if is_mr {
+            (4 * 1024 * 1024, 2 * 1024 * 1024)
+        } else {
+            (MAX_EDGE_SYNC_BODY_BYTES, MAX_EDGE_SYNC_BODY_BYTES / 2)
+        };
+        let merkle_node_cap = if is_mr { 2_000 } else { MAX_EDGE_SYNC_SPANS * 4 };
+        let span_cap = if is_mr { 2_500 } else { MAX_EDGE_SYNC_SPANS };
+        let within_mr_item_caps = !is_mr
+            || (obj
+                .get("merkle_nodes")
+                .and_then(|v| v.as_array())
+                .is_none_or(|a| a.len() <= merkle_node_cap)
+                && obj
+                    .get("spans")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|a| a.len() <= span_cap));
+        if whole.len() <= max_part_body_bytes
+            && within_item_caps
+            && within_mr_item_caps
+            && within_chunk_raw
+        {
             return vec![whole];
         }
         let base: BTreeMap<String, JsonValue> = obj
@@ -8400,14 +8425,13 @@ fn route_edge_sync_push(
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let target_cap = MAX_EDGE_SYNC_BODY_BYTES / 2;
         let mut out = Vec::new();
         for (kind, item_cap) in [
             ("chunks", MAX_EDGE_SYNC_CHUNKS),
             ("blobs", MAX_EDGE_SYNC_CHUNKS * 4),
-            ("merkle_nodes", MAX_EDGE_SYNC_SPANS * 4),
+            ("merkle_nodes", merkle_node_cap),
             ("memories", MAX_EDGE_SYNC_MEMORIES),
-            ("spans", MAX_EDGE_SYNC_SPANS),
+            ("spans", span_cap),
         ] {
             let Some(items) = obj.get(kind).and_then(|v| v.as_array()) else {
                 continue;
