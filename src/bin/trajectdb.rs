@@ -1610,6 +1610,11 @@ fn print_serve_usage() {
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
            --run-crypto-post                    Run FIPS 140-3 style 11-engine Crypto POST on startup (env: TRAJECTDB_RUN_CRYPTO_POST)\n\
            --disable-query-cache                Disable the SQL query result cache (env: TRAJECTDB_DISABLE_QUERY_CACHE)\n\
+           --iceberg-refresh-interval-secs N    Scheduled Iceberg v2 incremental refresh interval in seconds (env: TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS)\n\
+           --iceberg-refresh-target DIR|PREFIX  Local export directory (under --copy-allowed-dir / <data_dir>/exports) or ObjectStore prefix for scheduled Iceberg refresh (env: TRAJECTDB_ICEBERG_REFRESH_TARGET)\n\
+           --iceberg-refresh-table NAME         Iceberg table name for scheduled refresh (default: spans; env: TRAJECTDB_ICEBERG_REFRESH_TABLE)\n\
+           --iceberg-refresh-query SQL          Read-only SELECT query for scheduled Iceberg refresh (default: SELECT * FROM spans; env: TRAJECTDB_ICEBERG_REFRESH_QUERY)\n\
+           --iceberg-refresh-object-store       Export scheduled Iceberg refresh snapshots to the attached ObjectStore instead of local disk (env: TRAJECTDB_ICEBERG_REFRESH_OBJECT_STORE)\n\
            --cors-allowed-origins CSV           Comma-separated explicit cross-origin browser origins (env: TRAJECTDB_CORS_ALLOWED_ORIGINS)\n\
            --allowed-hosts CSV                  Comma-separated extra allowed Host headers (env: TRAJECTDB_ALLOWED_HOSTS)\n\
            --drain-secs N                       Graceful shutdown drain period in seconds\n\
@@ -1628,6 +1633,7 @@ fn print_reader_usage() {
            --lake-local-root DIR                Allow Parquet/Iceberg reads under DIR (repeatable, TRAJECTDB_LAKE_LOCAL_ROOTS)\n\
            --lake-mount BUCKET[=URI]            Mount s3://B or gs://B at its provider, an http(s):// endpoint or a file:/// directory (repeatable, TRAJECTDB_LAKE_MOUNTS)\n\
            --node-id ID                         Reader pod/node identifier (env: TRAJECTDB_NODE_ID / POD_NAME)\n\
+           --raft-peer-token TOKEN              Shared secret for internal coordinator-to-reader auth (env: TRAJECTDB_RAFT_PEER_TOKEN)\n\
            --bind HOST:PORT                     HTTP/ClickHouse read bind address (env: TRAJECTDB_BIND)\n\
            --health-bind HOST:PORT              Plaintext /healthz,/readyz,/metrics probe bind (env: TRAJECTDB_HEALTH_BIND)\n\
            --clickhouse-tcp-port PORT           ClickHouse Native TCP protocol port, 0=disabled (env: TRAJECTDB_CLICKHOUSE_TCP_PORT)\n\
@@ -2680,6 +2686,19 @@ impl ClickHouseTcpHandler for OidcAwareClickHouseHandler {
         self.inner.execute_query_in_database(sql, principal, session_id, database)
     }
 
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &AuthenticatedPrincipal,
+        session_id: &str,
+        database: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<QueryResult> {
+        self.inner.execute_query_in_database_cancellable(
+            sql, principal, session_id, database, cancel,
+        )
+    }
+
     fn column_types_hint(&self, res: &QueryResult, sql_hint: Option<&str>) -> Vec<String> {
         self.inner.column_types_hint(res, sql_hint)
     }
@@ -2922,6 +2941,7 @@ fn handle_coordinator_pg_session(
 
     // Handle at most one optional SSLRequest before StartupMessage (`[RT2-P1-14]`)
     let mut startup_params: HashMap<String, String> = HashMap::new();
+    let mut startup_gucs: Vec<(String, String)> = Vec::new();
     let mut negotiated_tls = false;
     let mut ssl_requests_seen = 0u8;
     let startup_deadline = Instant::now() + Duration::from_secs(30);
@@ -3019,6 +3039,7 @@ fn handle_coordinator_pg_session(
         while idx + 1 < parts.len() && !parts[idx].is_empty() {
             let k = String::from_utf8_lossy(parts[idx]).to_string();
             let v = String::from_utf8_lossy(parts[idx + 1]).to_string();
+            startup_gucs.push((k.clone(), v.clone()));
             startup_params.insert(k, v);
             idx += 2;
         }
@@ -3032,12 +3053,7 @@ fn handle_coordinator_pg_session(
         handler.authenticate(None).ok()
     };
     let principal = match initial_auth {
-        Some(p) => {
-            if pg_write_msg(&mut stream, b'R', &0u32.to_be_bytes()).is_err() {
-                return;
-            }
-            p
-        }
+        Some(p) => p,
         None => {
             // Request cleartext password (API key or OIDC JWT) when --pg-require-password is set
             // or unauthenticated startup auth failed.
@@ -3110,12 +3126,7 @@ fn handle_coordinator_pg_session(
                 user.as_deref()
             };
             match handler.authenticate(candidate) {
-                Ok(p) => {
-                    if pg_write_msg(&mut stream, b'R', &0u32.to_be_bytes()).is_err() {
-                        return;
-                    }
-                    p
-                }
+                Ok(p) => p,
                 Err(_) => {
                     let _ = pg_write_error(&mut stream, "28P01", "authentication failed");
                     let _ = stream.flush();
@@ -3125,7 +3136,15 @@ fn handle_coordinator_pg_session(
         }
     };
 
-    if pg_write_param_status(&mut stream, "server_version", "16.0 (TrajectDB Coordinator)").is_err()
+    if let Err(msg) = trajectdb::server::pgwire::validate_pg_startup_client_encoding(&startup_gucs)
+    {
+        let _ = pg_write_error(&mut stream, "22023", msg);
+        let _ = stream.flush();
+        return;
+    }
+
+    if pg_write_msg(&mut stream, b'R', &0u32.to_be_bytes()).is_err()
+        || pg_write_param_status(&mut stream, "server_version", "16.0 (TrajectDB Coordinator)").is_err()
         || pg_write_param_status(&mut stream, "client_encoding", "UTF8").is_err()
         || pg_write_param_status(&mut stream, "TimeZone", "UTC").is_err()
         || pg_write_param_status(&mut stream, "standard_conforming_strings", "on").is_err()
@@ -3634,6 +3653,10 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--wan-poll-ms",
             "--wan-max-retained-bytes",
             "--copy-allowed-dir",
+            "--iceberg-refresh-interval-secs",
+            "--iceberg-refresh-target",
+            "--iceberg-refresh-table",
+            "--iceberg-refresh-query",
         ],
         &[
             "--pii-redact",
@@ -3646,6 +3669,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--oidc-allow-loopback-jwks",
             "--allow-private-stream-brokers",
             "--disable-query-cache",
+            "--iceberg-refresh-object-store",
             "--exit-on-storage-fault",
         ],
     )?;
@@ -4130,6 +4154,50 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if parsed.bool_or_env("--disable-query-cache", "TRAJECTDB_DISABLE_QUERY_CACHE") {
         cfg.enable_query_cache = false;
     }
+    if let Some(secs_raw) = parsed.val_or_env(
+        "--iceberg-refresh-interval-secs",
+        "TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS",
+    ) {
+        let secs = secs_raw.trim().parse::<u64>().ok().filter(|&s| s > 0).ok_or_else(|| {
+            DbError::InvalidArgument(format!(
+                "invalid --iceberg-refresh-interval-secs '{secs_raw}' (expected positive integer)"
+            ))
+        })?;
+        cfg.iceberg_refresh_interval_secs = Some(secs);
+    }
+    if let Some(target_raw) = parsed.val_or_env(
+        "--iceberg-refresh-target",
+        "TRAJECTDB_ICEBERG_REFRESH_TARGET",
+    ) {
+        let trimmed = target_raw.trim();
+        if !trimmed.is_empty() {
+            cfg.iceberg_refresh_target = Some(trimmed.to_string());
+        }
+    }
+    if let Some(table_raw) = parsed.val_or_env(
+        "--iceberg-refresh-table",
+        "TRAJECTDB_ICEBERG_REFRESH_TABLE",
+    ) {
+        let trimmed = table_raw.trim();
+        if !trimmed.is_empty() {
+            cfg.iceberg_refresh_table = trimmed.to_string();
+        }
+    }
+    if let Some(query_raw) = parsed.val_or_env(
+        "--iceberg-refresh-query",
+        "TRAJECTDB_ICEBERG_REFRESH_QUERY",
+    ) {
+        let trimmed = query_raw.trim();
+        if !trimmed.is_empty() {
+            cfg.iceberg_refresh_query = trimmed.to_string();
+        }
+    }
+    if parsed.bool_or_env(
+        "--iceberg-refresh-object-store",
+        "TRAJECTDB_ICEBERG_REFRESH_OBJECT_STORE",
+    ) {
+        cfg.iceberg_refresh_object_store = true;
+    }
 
     let object_store_opt = build_object_store(&parsed)?;
     let stateless_s3_cfg = if stateless_s3 {
@@ -4284,6 +4352,12 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     } else {
         None
     };
+    let cdc_shutdown = Arc::new(AtomicBool::new(false));
+    let cdc_sink_handle = if multi_raft_setup.is_none() {
+        Some(db.spawn_cdc_sink_worker(cdc_shutdown.clone()))
+    } else {
+        None
+    };
 
     let mut http_cfg = http_admission_overrides(&parsed, HttpServerConfig::new(&bind))?;
     http_cfg.health_bind_addr = if early_health.is_some() {
@@ -4294,6 +4368,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     http_cfg.prebound_health = early_health.clone();
     http_cfg.workers = workers;
     http_cfg.tls = tls.clone();
+    http_cfg.internal_peer_token = mr_peer_token.clone();
     http_cfg.cors_allow_origins = cors_allow_origins;
     http_cfg.rate_limit_rps = parsed
         .val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS")
@@ -4621,6 +4696,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         eprintln!("[trajectdb] signal received — entering graceful drain ({drain_secs}s)...");
     }
     scrub_shutdown.store(true, Ordering::Release);
+    db.cancel_cdc_dlq_replays();
     http_handle.begin_drain();
     if let Some(ref ch) = ch_tcp_handle {
         ch.begin_drain();
@@ -4666,9 +4742,18 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let _ = audit_recovery_handle.join();
     if wal_fault_exit {
         // No final flush: the WAL refuses writes, and recovery after the restart replays only
-        // what reached the disk.
+        // what reached the disk. Do not block exit(1) on outbound CDC network sockets.
+        cdc_shutdown.store(true, Ordering::Release);
+        db.notify_cdc_sink_worker();
         eprintln!("[trajectdb] exiting with status 1 after a WAL storage fault");
         std::process::exit(1);
+    }
+    // Listeners and stream consumers have stopped, so no new spans can be enqueued; signal
+    // the CDC workers to finish promptly and persist any remaining queued records to DLQ.
+    cdc_shutdown.store(true, Ordering::Release);
+    db.notify_cdc_sink_worker();
+    if let Some(ch) = cdc_sink_handle {
+        let _ = ch.join();
     }
     eprintln!("[trajectdb] flushing memtable, Merkle-DAG, Eval LSM, WAL fsync & S3 sync...");
     flush_then_checkpoint_audit(|| db.flush(), db.audit_logger())?;
@@ -4758,6 +4843,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--block-cache-bytes",
             "--manifest-poll-ms",
             "--sync-interval-secs",
+            "--raft-peer-token",
             "--max-query-ms",
             "--max-query-memory-mb",
             "--rate-limit-rps",
@@ -5187,6 +5273,19 @@ fn cmd_reader(args: &[String]) -> Result<()> {
     http_cfg.health_bind_addr = None;
     http_cfg.workers = workers;
     http_cfg.tls = tls.clone();
+    http_cfg.internal_peer_token =
+        match parsed.val_or_env("--raft-peer-token", "TRAJECTDB_RAFT_PEER_TOKEN") {
+            Some(raw) => {
+                if raw.contains('\r') || raw.contains('\n') {
+                    return Err(DbError::InvalidArgument(
+                        "invalid --raft-peer-token / TRAJECTDB_RAFT_PEER_TOKEN: CR/LF control characters are forbidden".into(),
+                    ));
+                }
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() { None } else { Some(trimmed) }
+            }
+            None => None,
+        };
     http_cfg.cors_allow_origins = cors_allow_origins;
     http_cfg.rate_limit_rps = parsed
         .val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS")
@@ -5744,24 +5843,25 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         );
         cfg.state_dir = Some(fallback);
     }
+    let coord_peer_token =
+        match parsed.val_or_env("--raft-peer-token", "TRAJECTDB_RAFT_PEER_TOKEN") {
+            Some(raw) => {
+                if raw.contains('\r') || raw.contains('\n') {
+                    return Err(DbError::InvalidArgument(
+                        "invalid --raft-peer-token / TRAJECTDB_RAFT_PEER_TOKEN: CR/LF control characters are forbidden".into(),
+                    ));
+                }
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() { None } else { Some(trimmed) }
+            }
+            None => None,
+        };
+    cfg.internal_peer_token = coord_peer_token.clone();
     if let Some(mr_map) = multi_raft_shards {
         let mr_sni = parsed
             .val_or_env("--multi-raft-sni", "TRAJECTDB_MULTI_RAFT_SNI")
             .or_else(|| parsed.val_or_env("--raft-sni", "TRAJECTDB_RAFT_SNI"))
             .unwrap_or_else(|| "localhost".into());
-        let coord_peer_token =
-            match parsed.val_or_env("--raft-peer-token", "TRAJECTDB_RAFT_PEER_TOKEN") {
-                Some(raw) => {
-                    if raw.contains('\r') || raw.contains('\n') {
-                        return Err(DbError::InvalidArgument(
-                            "invalid --raft-peer-token / TRAJECTDB_RAFT_PEER_TOKEN: CR/LF control characters are forbidden".into(),
-                        ));
-                    }
-                    let trimmed = raw.trim().to_string();
-                    if trimmed.is_empty() { None } else { Some(trimmed) }
-                }
-                None => None,
-            };
         let mut router = ShardLeaderRouter::with_replicas(mr_map, shard_tls.clone(), mr_sni);
         if let Some(tok) = coord_peer_token {
             router = router.with_peer_auth_token(Some(tok));
@@ -8373,6 +8473,7 @@ fn cmd_backup(args: &[String]) -> Result<()> {
         if let Ok(parsed_resp) = json::parse(&resp)
             && let Some(bdir) = parsed_resp.get("backup_dir").and_then(|v| v.as_str())
         {
+            println!("backup_dir={bdir}");
             println!(
                 "Note: backup written on the server at '{bdir}' (not in the current working directory). Verify with: trajectdb verify-backup --backup {bdir}"
             );
@@ -9091,20 +9192,36 @@ fn cmd_query(args: &[String]) -> Result<()> {
             "--client-key",
             "--timeout-secs",
         ],
-        &["--help", "-h"],
+        &["--help", "-h", "--sql-stdin"],
     )?;
     if parsed.bools.contains("--help") || parsed.bools.contains("-h") {
         println!(
             "USAGE:\n\
                trajectdb query [--url <URL> | --data-dir <DIR>] [--api-key <KEY>]\n\
                                [--lake-local-root DIR] [--lake-mount BUCKET[=URI]] (local only)\n\
-                               [--format table|json|tsv|csv] [<SQL> | -f <file.sql>]"
+                               [--format table|json|tsv|csv] [<SQL> | -f <file.sql> | --sql-stdin | -]"
         );
         return Ok(());
     }
     let format = parsed.val("--format").unwrap_or_else(|| "table".into());
     let file_opt = parsed.val("-f").or_else(|| parsed.val("--file"));
-    let statements: Vec<String> = if let Some(fpath) = file_opt {
+    let read_stdin = parsed.bools.contains("--sql-stdin")
+        || file_opt.as_deref() == Some("-")
+        || (file_opt.is_none()
+            && parsed.positionals.len() == 1
+            && parsed.positionals[0] == "-");
+    let statements: Vec<String> = if read_stdin {
+        let mut content = String::new();
+        io::stdin().read_to_string(&mut content)?;
+        let clean = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+        let stmts = trajectdb::storage::migrations::split_sql_statements(clean);
+        if stmts.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "stdin SQL input contains no executable statements".into(),
+            ));
+        }
+        stmts
+    } else if let Some(fpath) = file_opt {
         let content = fs::read_to_string(&fpath)?;
         let clean = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
         let stmts = trajectdb::storage::migrations::split_sql_statements(clean);
@@ -9129,7 +9246,7 @@ fn cmd_query(args: &[String]) -> Result<()> {
         }
     } else {
         return Err(DbError::InvalidArgument(
-            "query requires a SQL statement argument or -f <file.sql>".into(),
+            "query requires a SQL statement argument, -f <file.sql>, or --sql-stdin".into(),
         ));
     };
 
@@ -9156,6 +9273,87 @@ fn cmd_query(args: &[String]) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IngestPayloadKind {
+    OtlpJson,
+    Jsonl,
+}
+
+/// Returns `true` when `map` strictly matches the OTel `ExportTraceServiceRequest` envelope
+/// structure:
+/// - Contains `resourceSpans` or `resource_spans`.
+/// - All top-level keys are a subset of the OTLP envelope keys
+///   (`resourceSpans`, `resource_spans`, `schemaUrl`, `schema_url`) so JSONL spans carrying
+///   any span field or alias (e.g. `kind`, `start_time`, `output_text`, `name`, `trace_id`)
+///   alongside a `resourceSpans` key always route to JSONL.
+/// - `resourceSpans` is an array where either:
+///   - it is empty (`[]`), representing a valid empty OTLP export, OR
+///   - every item is an object whose keys are a subset of the OTLP `ResourceSpans` keys
+///     (`resource`, `scopeSpans`, `scope_spans`, `schemaUrl`, `schema_url`) — whether or not
+///     `scopeSpans` is present (an empty ResourceSpans entry yields 0 OTLP spans, never a
+///     junk JSONL row).
+///
+/// Malformed OTLP-only envelopes (non-array `resourceSpans` or array containing non-object
+/// entries when all top-level keys are OTLP envelope keys) return `Err` loudly.
+fn is_otlp_envelope_map(map: &std::collections::BTreeMap<String, JsonValue>) -> Result<bool> {
+    let Some(rs) = map
+        .get("resourceSpans")
+        .or_else(|| map.get("resource_spans"))
+    else {
+        return Ok(false);
+    };
+    const OTLP_ENVELOPE_KEYS: &[&str] =
+        &["resourceSpans", "resource_spans", "schemaUrl", "schema_url"];
+    const OTLP_RESOURCE_SPANS_KEYS: &[&str] = &[
+        "resource",
+        "scopeSpans",
+        "scope_spans",
+        "schemaUrl",
+        "schema_url",
+    ];
+    if !map
+        .keys()
+        .all(|k| OTLP_ENVELOPE_KEYS.contains(&k.as_str()))
+    {
+        return Ok(false);
+    }
+    let JsonValue::Array(items) = rs else {
+        return Err(DbError::InvalidArgument(
+            "OTLP JSON 'resourceSpans' must be an array".into(),
+        ));
+    };
+    if items.is_empty() {
+        return Ok(true);
+    }
+    let mut all_otlp_resource_spans = true;
+    for item in items {
+        let JsonValue::Object(item_map) = item else {
+            return Err(DbError::InvalidArgument(
+                "OTLP JSON 'resourceSpans' entries must be objects".into(),
+            ));
+        };
+        if !item_map
+            .keys()
+            .all(|k| OTLP_RESOURCE_SPANS_KEYS.contains(&k.as_str()))
+        {
+            all_otlp_resource_spans = false;
+        }
+    }
+    Ok(all_otlp_resource_spans)
+}
+
+/// Strictly classify an ingest payload by parsed JSON structure (never raw substring matching).
+/// Only a single JSON document whose top-level object is an OTLP `ExportTraceServiceRequest`
+/// envelope is classified as `OtlpJson`.
+fn classify_ingest_payload(trimmed: &str) -> Result<IngestPayloadKind> {
+    if let Ok(JsonValue::Object(map)) = json::parse(trimmed)
+        && is_otlp_envelope_map(&map)?
+    {
+        return Ok(IngestPayloadKind::OtlpJson);
+    }
+    Ok(IngestPayloadKind::Jsonl)
+}
+
 fn cmd_ingest(args: &[String]) -> Result<()> {
     let parsed = ParsedArgs::parse(args, &["--data", "--file"], &[])?;
     let dir = parsed
@@ -9168,25 +9366,40 @@ fn cmd_ingest(args: &[String]) -> Result<()> {
     let content = fs::read_to_string(&file)?;
     let db = TrajectDb::open_path(dir)?;
     let trimmed = content.trim();
-    if trimmed.starts_with('{') && trimmed.contains("resourceSpans") {
+    if !trimmed.is_empty() && classify_ingest_payload(trimmed)? == IngestPayloadKind::OtlpJson {
         let count = db.ingest_otlp_json(trimmed)?;
         db.flush()?;
         println!("Ingested {count} OTLP span(s) from {file}.");
         return Ok(());
     }
     let mut spans = Vec::new();
+    let mut otlp_count = 0usize;
     for line in content.lines() {
         let l = line.trim();
         if l.is_empty() {
             continue;
         }
         let v = json::parse(l)?;
+        if let JsonValue::Object(ref map) = v
+            && is_otlp_envelope_map(map)?
+        {
+            otlp_count += db.ingest_otlp_json(l)?;
+            continue;
+        }
         spans.push(Span::from_json(&v)?);
     }
     let n = spans.len();
-    db.ingest_spans(spans)?;
+    if n > 0 {
+        db.ingest_spans(spans)?;
+    }
     db.flush()?;
-    println!("Ingested {n} JSONL span(s) from {file}.");
+    if otlp_count > 0 && n == 0 {
+        println!("Ingested {otlp_count} OTLP span(s) from {file}.");
+    } else if otlp_count > 0 {
+        println!("Ingested {n} JSONL span(s) and {otlp_count} OTLP span(s) from {file}.");
+    } else {
+        println!("Ingested {n} JSONL span(s) from {file}.");
+    }
     Ok(())
 }
 
@@ -11262,7 +11475,9 @@ fn cmd_quickstart(args: &[String]) -> Result<()> {
 
     install_signal_handlers();
     let qs_shutdown = Arc::new(AtomicBool::new(false));
+    let qs_cdc_shutdown = Arc::new(AtomicBool::new(false));
     let qs_stream_handle = db.spawn_stream_consumers(qs_shutdown.clone());
+    let qs_cdc_sink_handle = db.spawn_cdc_sink_worker(qs_cdc_shutdown.clone());
     let mut http_cfg = HttpServerConfig::new(&bind);
     http_cfg.workers = 8;
     http_cfg.allowed_origins = parsed
@@ -11296,12 +11511,16 @@ fn cmd_quickstart(args: &[String]) -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     qs_shutdown.store(true, Ordering::Release);
+    db.cancel_cdc_dlq_replays();
     http_srv.begin_drain();
     if let Some(pg) = pg_srv {
         pg.stop();
     }
     http_srv.stop();
     let _ = qs_stream_handle.join();
+    qs_cdc_shutdown.store(true, Ordering::Release);
+    db.notify_cdc_sink_worker();
+    let _ = qs_cdc_sink_handle.join();
     let _ = db.flush();
     Ok(())
 }

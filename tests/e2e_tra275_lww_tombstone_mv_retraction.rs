@@ -603,6 +603,7 @@ fn tra275_tombstone_while_cold_segment_pending_retracts_mv_through_attach() {
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: base_ns,
         })
         .expect("set retention policy");
@@ -685,6 +686,7 @@ fn seed_pending_cold_segment(dir: &std::path::Path, store: &Arc<dyn ObjectStore>
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
+        rules: Vec::new(),
         created_ns: base_ns,
     })
     .expect("set retention policy");

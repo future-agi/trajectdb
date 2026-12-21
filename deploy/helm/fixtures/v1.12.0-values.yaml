@@ -1,0 +1,257 @@
+image:
+  repository: ghcr.io/future-agi/trajectdb
+  tag: "" # Defaults to Chart.appVersion (1.12.0)
+  digest: "" # Recommended for production: pin immutable sha256:...
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: ""
+  # For AWS EKS IRSA, set:
+  # annotations:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/trajectdb-s3-role
+  annotations: {}
+
+objectStore:
+  primary: true
+  uri: "s3://trajectdb-petabyte-prod"
+  endpoint: "https://s3.us-east-1.amazonaws.com"
+  region: "us-east-1"
+  prefixRoot: "cluster-v3"
+  # Set true when using AWS EKS IRSA (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN auto-injected)
+  useIrsa: false
+  # Secret containing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY when useIrsa=false
+  credentialsSecret: "trajectdb-s3-creds"
+
+tls:
+  enabled: true
+  # Public Coordinator HTTPS server certificate (isolated from internal shard-mesh & Raft CAs!)
+  existingSecret: "trajectdb-public-tls"
+  # Optional external client mTLS on public Coordinator ingress (MUST use a separate CA from mesh/raft!)
+  clientAuth:
+    enabled: false
+    caSecret: "trajectdb-public-client-ca"
+
+# Dedicated internal mTLS CA/certs for Coordinator <-> Shard traffic (isolated from public & Raft CAs)
+meshTls:
+  existingSecret: "trajectdb-mesh-tls"
+
+auth:
+  enabled: true
+  existingSecret: "trajectdb-auth"
+
+kms:
+  enabled: true
+  existingSecret: "trajectdb-kms"
+
+engine:
+  workers: 16
+  pgMaxConns: 256
+  drainSecs: 10
+  blockCacheMb: 4096
+  maxQueryMs: 30000
+  maxQueryMemoryMb: 1024
+  rateLimitRps: 2000
+  piiRedact: true
+  walFsyncEvery: 1
+  scrubIntervalSecs: 3600
+  compactIntervalSecs: 30
+  gcGraceSecs: 3600
+  keepManifests: 32
+
+multiRaft:
+  enabled: false
+  port: 7200
+  replicasPerShard: 3
+
+statelessS3:
+  enabled: false
+  durability: "sync"
+  snapshotEvery: 64
+
+clickhouseTcp:
+  enabled: false
+  port: 9000
+
+pgwire:
+  enabled: false
+  port: 5432
+
+shards:
+  replicas: 3
+  storageClassName: "fast-nvme"
+  storageSize: "200Gi"
+  terminationGracePeriodSeconds: 120
+  minAvailable: 2
+  resources:
+    requests:
+      cpu: "4"
+      memory: "16Gi"
+    limits:
+      cpu: "4"
+      memory: "16Gi"
+
+coordinator:
+  replicas: 2
+  workers: 32
+  serviceType: ClusterIP
+  minAvailable: 1
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+  resources:
+    requests:
+      cpu: "2"
+      memory: "2Gi"
+    limits:
+      cpu: "2"
+      memory: "2Gi"
+
+compactor:
+  enabled: true
+  replicas: 2
+  scratchSizeLimit: "20Gi"
+  gcCronSchedule: "15 * * * *"
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+
+raft:
+  enabled: true
+  replicas: 3
+  # Dedicated Raft control-plane mTLS CA (isolated from public & shard-mesh CAs!).
+  # `existingSecret` holds `ca.crt` + per-pod leaf certs (`<pod-name>.crt`, `<pod-name>.key`)
+  # with exact DNS SAN `<release>-raft-<ordinal>.<release>-raft.<ns>.svc.cluster.local`.
+  # `clientSecret` holds `ca.crt` + coordinator-only client cert (`tls.crt`, `tls.key`) so
+  # coordinators can read mTLS `/topology:7001` but CANNOT forge Raft peer votes/log entries!
+  tls:
+    existingSecret: "trajectdb-raft-tls"
+    clientSecret: "trajectdb-raft-client-tls"
+    perPodCerts: true
+    verifyPeerIdentity: true
+  storageClassName: "fast-nvme"
+  storageSize: "10Gi"
+  minAvailable: 2
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+# Legacy inline PDB flag kept for backwards compatibility with older overlays.
+# Superseded by `pdb` (`templates/pdb.yaml`), which supports both `minAvailable` and
+# `maxUnavailable` per component. Keep `false` when `pdb.enabled: true` so duplicate
+# PodDisruptionBudget manifests are never emitted (if an overlay enables this flag,
+# `templates/pdb.yaml` automatically yields).
+podDisruptionBudget:
+  enabled: false
+
+# Configurable PodDisruptionBudgets rendered by `templates/pdb.yaml` (`enabled: true` default).
+# For each component, set EITHER `minAvailable` OR `maxUnavailable` (Kubernetes forbids both).
+# When both are empty, `minAvailable` defaults to `<component>.minAvailable`.
+pdb:
+  enabled: true
+  shards:
+    minAvailable: ""
+    maxUnavailable: ""
+    unhealthyPodEvictionPolicy: ""
+  coordinator:
+    minAvailable: ""
+    maxUnavailable: ""
+    unhealthyPodEvictionPolicy: ""
+  raft:
+    minAvailable: ""
+    maxUnavailable: ""
+    unhealthyPodEvictionPolicy: ""
+  readers:
+    minAvailable: ""
+    maxUnavailable: ""
+    unhealthyPodEvictionPolicy: ""
+
+# Stateless cold-S3 / GCS read replicas Deployment + HPA (`templates/readers-deployment.yaml`,
+# `templates/hpa-readers.yaml`). Opt-in: enable for true compute-storage read/write separation.
+readers:
+  enabled: false
+  replicas: 2
+  minAvailable: 1
+  workers: 16
+  readRoutingPolicy: "prefer_readers"
+  syncIntervalSecs: 5
+  terminationGracePeriodSeconds: 60
+  nvmeCache:
+    enabled: true
+    sizeLimit: "50Gi"
+    maxBytesMb: 40960
+  resources:
+    requests:
+      cpu: "2"
+      memory: "8Gi"
+    limits:
+      cpu: "4"
+      memory: "16Gi"
+  hpa:
+    enabled: false
+    # Defaults to `<release-fullname>-readers` when empty.
+    targetDeploymentName: ""
+    minReplicas: 2
+    maxReplicas: 24
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+    # Opt-in custom Pods QPS metric (requires Prometheus Adapter / custom.metrics.k8s.io).
+    customQpsMetric:
+      enabled: false
+      metricName: "trajectdb_queries_per_second"
+      targetAverageValue: "500"
+    behavior:
+      scaleUpStabilizationWindowSeconds: 30
+      scaleDownStabilizationWindowSeconds: 300
+      scaleDownMaxPercentPerMinute: 25
+
+networkPolicy:
+  enabled: true
+  # Optional extra Kubernetes NetworkPolicyPeer selectors permitted to reach shard ClickHouse TCP
+  # (:9000) and PGwire (:5432) ports directly (by default, ONLY coordinator pods are allowed).
+  directClientSelectors: []
+
+serviceMonitor:
+  enabled: false
+  interval: "15s"
+  additionalLabels: {}
+
+# Production alerting rules (`templates/prometheusrule.yaml`, Prometheus Operator CRD).
+# Every rule references strictly real emitted `trajectdb_*` Prometheus metrics.
+monitoring:
+  prometheusRule:
+    enabled: false
+    additionalLabels: {}
+    runbookBaseUrl: "https://docs.futureagi.com/trajectdb/runbooks"
+    thresholds:
+      shardSkewRatio: 1.8
+      columnCacheMinHitRatio: 0.70
+
+# Scheduled PITR backup + BLAKE3 verification CronJob (`templates/backup-verify-cronjob.yaml`).
+# Opt-in: requires `sharedBackupClaimName` (a ReadWriteMany PVC mounted at `/scratch` on BOTH
+# shard pods and the backup-verify CronJob so backups work with `readOnlyRootFilesystem: true`).
+backupVerify:
+  enabled: false
+  schedule: "0 */6 * * *"
+  activeDeadlineSeconds: 3600
+  timeoutSecs: 600
+  # REQUIRED when `backupVerify.enabled: true`: ReadWriteMany PVC shared by shards and CronJob.
+  sharedBackupClaimName: ""
+  verifyAllShards: true
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"

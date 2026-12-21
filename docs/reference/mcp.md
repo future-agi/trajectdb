@@ -48,7 +48,7 @@ The [generator](https://github.com/future-agi/trajectdb/blob/main/scripts/genera
 | `mine_scenarios` | Read | Read | `disengagement`, `hard_brake_g`, `limit`, `match_mode`, `post_window_ms`, `pre_window_ms`, `steering_torque_spike`, `tenant_id`, `ttc_below`, `voice_barge_in_latency_above_ms` |
 | `prove_trace` | Read | Read | `tenant_id`, `trace_id*` |
 | `prove_erasure` | Read | Superuser | `key_name*` |
-| `manage_branch` | Read/write | Read list/diff, Write create/merge, Admin drop | `action*`, `base`, `description`, `if_exists`, `name`, `parent`, `policy`, `source`, `target`, `tenant_id` |
+| `manage_branch` | Read/write | Read list/diff/spans, Write create/write_spans/merge, Admin drop | `action*`, `base`, `description`, `if_exists`, `name`, `parent`, `policy`, `source`, `spans`, `target`, `tenant_id`, `trace_id` |
 | `manage_continuous_alert` | Read/write | Read list/history, Admin create/drop, Superuser for global changes | `action*`, `condition`, `cooldown_ms`, `dedup_window_secs`, `if_exists`, `if_not_exists`, `limit`, `metric`, `name`, `severity`, `since_seq`, `tenant_id`, `threshold`, `webhook_url` |
 | `get_attestation_public_key` | Read | Read | — |
 | `slice_video` | Read | Read | `end_ns*`, `format`, `start_ns*`, `tenant_id`, `track_or_rig*` |
@@ -65,7 +65,7 @@ The [generator](https://github.com/future-agi/trajectdb/blob/main/scripts/genera
 
 ## Limits
 
-Check [JSON-RPC errors](error-codes.md#mcp) and `result.isError` even on HTTP success. Retries with the same `Idempotency-Key` are limited to [one process and a bounded time window](../interfaces/http-rest-api.md#replay-limits). Inspect the result of a write before retrying after a timeout.
+Check [JSON-RPC errors](error-codes.md#mcp) and `result.isError` even on HTTP success. Retries with the same `Idempotency-Key` are limited to [one process and a bounded time window](../interfaces/http-rest-api.md#replay-limits). Inspect the result of a write before retrying after a timeout. Alert `seq_id` values used by `manage_continuous_alert` (`action="history"`, `since_seq`) are backed by a durable high-water mark (`alerts/.alert_seq_hwm`) and continue strictly above pre-restart IDs after clean or unclean restarts.
 
 ## Not supported
 

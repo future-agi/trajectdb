@@ -9767,6 +9767,7 @@ fn grpc_error_code_for_db(e: &DbError) -> u32 {
         DbError::PermissionDenied(_) => GRPC_PERMISSION_DENIED,
         DbError::ResourceExhausted(_) | DbError::PayloadTooLarge(_) => GRPC_RESOURCE_EXHAUSTED,
         DbError::Timeout(_) => GRPC_DEADLINE_EXCEEDED,
+        DbError::QueryCancelled(_) => GRPC_CANCELLED,
         DbError::NotFound(_) => GRPC_NOT_FOUND,
         DbError::Unavailable { .. } => GRPC_UNAVAILABLE,
         _ => {
@@ -9802,6 +9803,7 @@ fn otlp_ingest_error_code(e: &DbError) -> u32 {
         | DbError::ResourceExhausted(_)
         | DbError::Unavailable { .. } => GRPC_UNAVAILABLE,
         DbError::Timeout(_) => GRPC_DEADLINE_EXCEEDED,
+        DbError::QueryCancelled(_) => GRPC_CANCELLED,
         DbError::InvalidArgument(_)
         | DbError::Json(_)
         | DbError::Protobuf(_)
@@ -12466,6 +12468,7 @@ mod tests {
             (DbError::StorageFull("disk full".into()), 14),
             (DbError::ResourceExhausted("retry buffer full".into()), 14),
             (DbError::Timeout("commit".into()), 4),
+            (DbError::QueryCancelled("client cancel".into()), 1),
             (DbError::InvalidArgument("bad span".into()), 3),
             (DbError::Json("bad JSON".into()), 3),
             (DbError::Protobuf("truncated".into()), 3),

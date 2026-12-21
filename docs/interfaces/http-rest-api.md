@@ -18,7 +18,7 @@ See [the route index](#route-index) for methods and required access. Examples us
 | Feature | Behavior |
 | :--- | :--- |
 | **Keep-Alive** | Persistent HTTP/1.1 connections up to `1,000` requests/connection and `30s` idle timeout (`Keep-Alive: timeout=30, max=1000`). The server and coordinator park idle sessions between requests so other clients can use the workers. On a standalone node (`serve` and `reader`), parked idle sessions and accepted connections that have not sent a request yet share one cap, `--http-max-connections`: by default RAM / 64 KiB, clamped to 4,096–65,536, then capped at 3/4 of the open-file limit (192 at a limit of 256), with a minimum of 64. RAM here is the host memory, or a quarter of the container's cgroup memory limit when that is lower. The coordinator's idle pool holds `workers × 64` sessions, clamped to 1,024–4,096. A session that finds its pool full after a response is still parked, and the pool closes another connection to stay within its cap: the oldest accepted connection that has not sent any request bytes, else the oldest session idle for at least 1 s, else the session just parked. `trajectdb_http_admission_evicted_total` counts the first two cases. `--http-max-pending-per-ip` (default `0`, no cap) limits how many accepted connections from one IP may wait for their first request bytes; a connection over it gets `503` and is counted in `trajectdb_http_admission_per_ip_refused_total`. Leave it at `0` behind a load balancer, NAT or ingress, where many clients share a few addresses. The per-IP cap applies on Unix only: on other targets the flag is accepted, the server logs a warning at startup, and no per-IP cap applies. |
-| **Timeouts & Body Limits** | `10s` header deadline; throughput-based body deadline (about `128 KiB/s`, max `300s`); `96 MiB` max wire body / strict `64 MiB` cumulative decompressed cap (`413 Payload Too Large`); supports `Expect: 100-continue`. The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) allows 10 s for headers. A known body length gets 15 s plus 1 s per full 128 KiB, capped at 300 s. Chunked requests get 60 s. See [request limits](#limits). |
+| **Timeouts & Body Limits** | `10s` header deadline; `8 KiB` (`8,192` bytes) max request line (`414 URI Too Long` with `Connection: close`; send large SQL queries in a `POST` body); throughput-based body deadline (about `128 KiB/s`, max `300s`); `96 MiB` max wire body / strict `64 MiB` cumulative decompressed cap (`413 Payload Too Large`); supports `Expect: 100-continue`. The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) allows 10 s for headers. A known body length gets 15 s plus 1 s per full 128 KiB, capped at 300 s. Chunked requests get 60 s. See [request limits](#limits). |
 | **Transparent HTTP Compression** | Request `Content-Encoding: gzip \| deflate \| zstd` (authenticated, and rate-limited when `--rate-limit-rps` is set, before decompression; `window_log_max(23)` ZSTD cap, `<= 2` layers, `64 MiB` cumulative cap) and response `Accept-Encoding: gzip \| zstd` (`flate2` with `zlib-rs` for gzip and the `zstd` crate, skipping SSE/chunked/Parquet/already-compressed payloads). The server buffers each upload before decoding. See [request decoding](#request-decoding) and [response buffering](#response-buffering) for limits and compression settings. |
 | **Request-Smuggling Defense** | Rejects conflicting `Content-Length` + `Transfer-Encoding` or differing duplicate `Content-Length` headers (`400 Bad Request`). |
 | **Streaming Chunked Responses** | `Transfer-Encoding: chunked` for `JSONEachRow`/`NDJSON` (256-row chunks), Zstd Parquet v2 and Arrow IPC streams. For SQL results, chunking applies to [output encoding and delivery](#response-buffering): the server holds the full SQL result in memory first. CDC returns a single buffered batch. |
@@ -53,6 +53,7 @@ For ClickHouse HTTP on a standalone node, `?enable_http_compression=1` selects g
 
 | Request | Limit | Enforcement |
 | --- | --- | --- |
+| HTTP request line (method + target URI + version) | 8 KiB (`8,192` bytes) | The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) returns HTTP `414 URI Too Long` with `Connection: close` when the request line exceeds `8,192` bytes. Send large SQL statements in the `POST` body rather than `?query=`. |
 | HTTP request body | 96 MiB on the wire, 64 MiB cumulative decompression budget for encoded bodies | The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) returns HTTP 413 when `Content-Length` or cumulative chunk data exceeds 96 MiB. It checks a declared length before sending `100 Continue`. Decompression and endpoint limits can reject smaller uploads. |
 | `/api/v1/spans` and `/api/v1/spans/batch` | 10,000 spans per request | [JSON span ingestion](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). OTLP has [separate limits](../OTLP_COMPATIBILITY.md#transport). |
 | `/api/v1/blobs` | 32 MiB decoded upload, 64 MiB read | [FastCDC handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) |
@@ -275,6 +276,8 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/admin/migrations/rollback` | Admin |
 | `GET` | `/api/v1/admin/queries` | Admin |
 | `POST` | `/api/v1/admin/retention` | Admin |
+| `GET` | `/api/v1/admin/retention/policy` | Admin |
+| `POST` | `/api/v1/admin/retention/policy` | Admin |
 | `GET` | `/api/v1/admin/scrub` | Admin |
 | `POST` | `/api/v1/admin/scrub` | Admin |
 | `GET` | `/api/v1/admin/tiers` | Admin |
@@ -306,6 +309,9 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/branches/diff` | Read |
 | `POST` | `/api/v1/branches/drop` | Admin |
 | `POST` | `/api/v1/branches/merge` | Write |
+| `GET` | `/api/v1/branches/{id}/spans` | Read |
+| `POST` | `/api/v1/branches/{id}/spans` | Write |
+| `GET` | `/api/v1/branches/{id}/traces/{id}` | Read |
 | `DELETE` | `/api/v1/branches/{name}` | Admin |
 | `POST` | `/api/v1/cluster` | Read |
 | `GET` | `/api/v1/cluster/geo/policies` | Superuser |
@@ -330,9 +336,13 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/flight/query` | Read |
 | `POST` | `/api/v1/flight/rl` | Admin |
 | `POST` | `/api/v1/iceberg/export` | Admin |
+| `GET` | `/api/v1/iceberg/schedules` | Admin |
+| `POST` | `/api/v1/iceberg/schedules` | Admin |
+| `DELETE` | `/api/v1/iceberg/schedules/{id}` | Admin |
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `POST` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs/{name}` | Write |
+| `POST` | `/api/v1/internal/dremel/query` | Read |
 | `GET` | `/api/v1/internal/shard/export` | Admin |
 | `GET` | `/api/v1/internal/shard/export_scores` | Superuser, or Admin without row-level security policies |
 | `POST` | `/api/v1/internal/shard/import` | Admin |
@@ -399,6 +409,7 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/streaming/cdc-sinks` | Superuser |
 | `GET` | `/api/v1/streaming/cdc-sinks/stats` | Superuser |
 | `DELETE` | `/api/v1/streaming/cdc-sinks/{id}` | Superuser |
+| `POST` | `/api/v1/streaming/cdc-sinks/{id}/replay-dlq` | Superuser |
 | `GET` | `/api/v1/streaming/rollups` | Read |
 | `POST` | `/api/v1/streaming/rollups` | Write |
 | `DELETE` | `/api/v1/streaming/rollups/{id}` | Write |
@@ -528,7 +539,7 @@ The Auth / Role column summarizes the [route index](#route-index), which is gene
 | `POST` | `/api/v1/rl/mine/grpo` | Admin | — | Mine GRPO rollout groups from trajectory rollouts. |
 | `POST` | `/api/v1/rl/rollout-forest` | Any valid role | — | Score the Merkle rollout forest for a prompt group; returns the same rows as SQL `ROLLOUT_FOREST`. Each trace's reward is attached at its final context head, or at each leaf head when the trace's heads do not nest. |
 | `POST` | `/api/v1/vectors/build` | Admin | — | Build and persist a disk/object-store-paged `.tivf` (SIGMOD 2024 Residual RaBitQ + 4-bit FastScan LUT + SQ8 + lossless `TV01` exact rerank) vector index with inline ACORN tenant tags (`dim`, `metric`, `nlist`, `store_exact_f32`, `items`). |
-| `POST` | `/api/v1/vectors/search` | Any valid role (RLS) | — | Execute disk/S3-paged `.tivf` ANN search with fail-closed RLS tenant enforcement and adaptive ACORN `nprobe` expansion. Read; table and tenant permissions apply. Submit a numeric `vector` and optionally `k`, `nprobe` and a string `tenant_id`; any other `tenant_id` type returns HTTP 400. Without `tenant_id`, a superuser (including the open-mode anonymous principal) searches all vectors. A caller limited to RLS tenant scopes can search only those tenants (HTTP 403 otherwise) and may omit `tenant_id` only when it has exactly one scope; `*` requires a superuser. An empty or whitespace-only `tenant_id` never matches untenanted vectors. With an IVF index, a dimension mismatch returns HTTP 400. Without IVF, HNSW adapts the vector length. The response fields `index` and `index_used` both name the index that answered: `ivf`, or `hnsw` when no IVF index is attached. `degraded_reason` says why the answer did not come from an IVF index in good condition (`ivf_not_attached`, `ivf_remote_detached_after_exclusions` or `ivf_dropped_after_corruption` with `hnsw`; `ivf_needs_rebuild` with `ivf`), or is `null`. Set `require_index` to `"ivf"` to get HTTP 503 instead of an HNSW answer; any other value returns HTTP 400. The coordinator merges shard results. Its `index` is `mixed` when shards answered from different indexes (a shard on a build without the field counts as `not_reported`). Its `index_used` is `mixed` when shards named different indexes, and otherwise `unknown` when a shard named none (a shard on an earlier release, which may have answered from either index). Its `degraded_reason` lists each shard's reason, and with `require_index` it returns HTTP 503 unless every shard answered from IVF. See [index-specific behavior](../guides/vector-and-hybrid-search.md#vector-http). |
+| `POST` | `/api/v1/vectors/search` | Any valid role (RLS) | — | Execute disk/S3-paged `.tivf` ANN search with fail-closed RLS tenant enforcement and adaptive ACORN `nprobe` expansion. Read; table and tenant permissions apply. Submit a numeric `vector` and optionally `k`, `nprobe` and a string `tenant_id`; any other `tenant_id` type returns HTTP 400. Without `tenant_id`, a superuser (including the open-mode anonymous principal) searches all vectors. A caller limited to RLS tenant scopes can search only those tenants (HTTP 403 otherwise) and may omit `tenant_id` only when it has exactly one scope; `*` requires a superuser. An empty or whitespace-only `tenant_id` never matches untenanted vectors. With an IVF index, a dimension mismatch returns HTTP 400. Without IVF, HNSW adapts the vector length. The response fields `index` and `index_used` both name the index that answered: `ivf`, or `hnsw` when no IVF index is attached. `degraded_reason` says why the answer did not come from an IVF index in good condition (`ivf_not_attached`, `ivf_remote_detached_after_exclusions` or `ivf_dropped_after_corruption` with `hnsw`; `ivf_needs_rebuild` with `ivf`), or is `null`. Set `require_index` to `"ivf"` to get HTTP 503 instead of an HNSW answer; any other value returns HTTP 400. In `--stateless-s3` mode without an attached IVF index, this endpoint always returns HTTP 503 (`ivf_not_attached`) even without `require_index` (after RBAC/RLS/tenant 403 checks); attach an IVF index via `POST /api/v1/vectors/build` (built from caller-supplied items; must be rebuilt or re-attached after a restart) or use SQL `COSINE_DISTANCE` for exact scans. The coordinator merges shard results. Its `index` is `mixed` when shards answered from different indexes (a shard on a build without the field counts as `not_reported`). Its `index_used` is `mixed` when shards named different indexes, and otherwise `unknown` when a shard named none (a shard on an earlier release, which may have answered from either index). Its `degraded_reason` lists each shard's reason, and with `require_index` it returns HTTP 503 unless every shard answered from IVF. See [index-specific behavior](../guides/vector-and-hybrid-search.md#vector-http). |
 | `GET` | `/api/v1/vectors/summary` | Admin | — | Return `.tivf` index footprint & compression summary (`dim`, `total_vectors`, `nlist`, `ram_bytes`, `raw_f32_bytes`, `rabitq_bytes`, `file_bytes`, `has_exact_tv01`, `is_remote`, `masked_vectors`, `needs_rebuild`), aggregated across shards when queried on a Coordinator, which sums `masked_vectors`, sets `needs_rebuild` and `is_remote` when any shard does, adds `active_shards`, and omits `nlist` and `has_exact_tv01`. `masked_vectors` estimates the vector ids that deletes and updates masked in the attached index. On a local index, deletes, purges, retention expiry and `VACUUM` check the masks against the file and unmask the ids it does not hold. `needs_rebuild` is `true` once the masked ids exceed 20% of `total_vectors` on a local index, and always `false` on a remote index, whose masks are not checked against the file. |
 
 Experiment diff and Pareto read the scores tagged with experiments. Score files in object storage that were uploaded before experiment metadata was recorded, and every score file in object storage of a store with encryption at rest, carry no experiment metadata, and compaction does not rewrite files already in object storage. These reads therefore read each such file while holding the engine read lock, and score writes wait meanwhile. The read stops with the `max_query_ms` deadline error (30 s by default) between files and every 1,024 entries.
@@ -592,13 +603,14 @@ Experiment diff and Pareto read the scores tagged with experiments. Score files 
 | `POST` | `/api/v1/security/verify-proof` | Any valid role | Verify a serialized trace or erasure proof payload. |
 | `GET` / `POST` | `/api/v1/streaming/rollups` | Read (list/query) / `can_write` (create/delete) | List, create, query (`/api/v1/streaming/rollups/<name>/query`), or delete incremental rollup views (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`/`DDSketch`/`HLL++`). Ingest updates them per span; the snapshot save rewrites the whole state, once every 64 matching batches and on flush in local mode, and on each matching plain ingest batch in stateless S3 mode. See [streaming rollup views](../sql/statements-ddl.md#streaming-rollup-views) for group limits, retention and persistence. |
 | `GET` / `POST` | `/api/v1/streaming/sources` | Superuser | List, register, or remove native Kafka/Redpanda and NATS JetStream ingest sources and inspect their [delivery status](#stream-source-delivery). |
-| `GET` / `POST` | `/api/v1/streaming/cdc-sinks` | Superuser | List, register, inspect stats (`/api/v1/streaming/cdc-sinks/stats`), or remove SSRF-hardened outbound CDC sinks (Webhook + DLQ, Kafka, NATS). |
+| `GET` / `POST` | `/api/v1/streaming/cdc-sinks` | Superuser | List, register, inspect stats (`/api/v1/streaming/cdc-sinks/stats`), replay DLQ (`POST /api/v1/streaming/cdc-sinks/<id>/replay-dlq`, polling the per-sink lock in 10 ms slices with shutdown cancellation and a `max_query_ms` budget clamped to 1 s..=60 s, default 60 s: across Webhook, Kafka, and NATS sinks, each attempt enforces the remaining overall wall-clock deadline across TCP connect, TLS handshake, auth/handshake, writes, and reads, and polls shutdown cancellation before/after connect, between retries/entries, and in 50 ms I/O slices during TLS handshake, writes, and reads; unattempted DLQ entries stay intact on disk), or remove SSRF-hardened outbound CDC sinks (Webhook + DLQ, Kafka, NATS). On standalone `serve` and `quickstart` nodes (not `--multi-raft-shards` replicas), committed spans across local WAL and stateless S3 append/LWW/dedup/stream-source ingest are enqueued post-commit into per-sink bounded in-memory outboxes (65,536 records per sink; overflow evictions increment `outbox_dropped_records` and are not placed in the DLQ). Each enabled sink runs on its own independent worker thread and serialization lock so a slow or unreachable target never stalls healthy sinks or another sink's DLQ replay, delivering `batch_size` envelopes off-lock (waking immediately on commit, or within 200 ms) with bounded retries, durable DLQ persistence (capped at 10,000 shared entries and 48 MiB serialized payload so `cdc_sinks.tcdc` stays strictly below the 64 MiB state-file limit; oldest DLQ entries evicted above either cap are counted in `dlq_evicted_entries` and `dlq_evicted_records`), and automatic periodic DLQ retry (2 s–15 s backoff) after downstream recovery. Graceful shutdown cancels in-flight HTTP DLQ replays, stops ingest listeners first, and persists remaining queued outbox records to the durable DLQ (subject to the DLQ entry/byte caps) for post-restart replay; an abrupt process crash (`SIGKILL`) can lose undelivered in-memory outbox records. |
 | `GET` / `POST` | `/api/v1/cluster/geo/{policies,status}` | Superuser | Manage tenant geo-residency policies (`DELETE /api/v1/cluster/geo/policies/<tenant>`). Use `GET /api/v1/cluster/geo/status` to inspect counters and, with [WAN span replication](../operations/enterprise-security.md#configure-wan-span-replication) enabled, cross-region peer queues and RPO lag. |
 | `GET` / `POST` | `/api/v1/lake/{external-tables,query}` | Read (list, registered-table queries) / Superuser (register, drop, raw URIs) | Register, list, drop, and query Zero-ETL external Parquet and Apache Iceberg v2 lakehouse tables with partition/row-group pruning. Use `POST /api/v1/lake/query` for reads. |
 | `GET` | `/api/v1/replication/wal` | Admin | Async WAL shipping stream (`?from_lsn=0`) for follower nodes. |
 | `GET` / `POST` | `/api/v1/internal/shard/{export,export_scores,import,prune_traces}` | Admin (`export_scores`: superuser, or an admin role that no row-level security policy binds) | Internal live shard rebalancing endpoints used by the Coordinator. `export_scores` returns every live score in its lossless replication form and is not filtered by row-level security. |
 | `POST` | `/api/v1/internal/shard/route_fence` | Admin | Raise the shard's [routing fence](../operations/scale-out.md#rebalance) to `{"min_route_epoch": E, "wait_ms": W}`. Requests stamped with an older `x-trajectdb-topology-epoch`, other than known reads, are then refused with HTTP 409 and error class `stale_route`. Returns `min_route_epoch` and `drained`. Not supported on Multi-Raft replicas or on stateless or read-only stores (HTTP 501). |
 | `POST` | `/api/v1/internal/shuffle` | Any valid role (RLS) | Internal distributed Arrow IPC shuffle endpoint (`table_scan`, `entity_accumulators`, `trace_entity_lookup`). |
+| `POST` | `/api/v1/internal/dremel/query` | Cluster peer (`--raft-peer-token`) or loopback/mTLS Admin, with caller RLS | Internal read-only Coordinator-to-Shard Dremel leaf SQL endpoint used for cross-shard `*Merge` partial state reduction (`__MV_STATE_MERGE__`). Multi-host clusters must configure `--raft-peer-token` (`TRAJECTDB_RAFT_PEER_TOKEN`) on coordinators, shards, and readers; without a token, non-admin callers and unauthenticated non-loopback peers are refused with HTTP 403. Refused on external coordinator listeners. |
 
 ### Coordinator epoch fence {#coordinator-epoch-fence}
 
@@ -745,7 +757,7 @@ source that skipped malformed messages.
 
 | Field | Meaning |
 | --- | --- |
-| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears after a successful poll. |
+| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears only after a successful poll. For Kafka, the client has no `FindCoordinator` (API key `10`) and sends `OffsetCommit` (API key `8`, v2) straight to `brokers[0]`; when the broker rejects the commit (for example `NOT_COORDINATOR`, `error_code=16`), `stalled` stays `true` and offsets do not advance. |
 | `skipped_count` | Persisted count of messages skipped for permanent decoding errors across the source. A multi-span message counts once. |
 | `last_error` | A current poll failure, otherwise the most recent persisted decode error, or `null`. |
 | `partition_status` | Per-partition status with the same fields, plus `partition`, `next_offset` and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
@@ -753,20 +765,61 @@ source that skipped malformed messages.
 For JSON, OTLP JSON, OTLP protobuf and auto-detected payloads, a decoding failure
 discards the whole malformed message. The consumer records the error class and
 position without saving the original payload. It ingests the other messages,
-then advances Kafka offsets or sends JetStream `+TERM` for malformed messages and
-`+ACK` for valid ones. Preserve a broker-side copy if you need to recover bad input.
+then attempts to commit Kafka offsets via `OffsetCommit` v2 directly to
+`brokers[0]` (or sends JetStream `+TERM` for malformed messages and `+ACK` for
+valid ones). Because the Kafka client does not implement `FindCoordinator` (API
+key `10`), a broker that is not the group coordinator returns an error such as
+`NOT_COORDINATOR` (`error_code=16`); in that case `stalled` stays `true` and
+neither the broker offset nor the local checkpoint (`next_offset`,
+`skipped_count`, `last_skipped_offset`) advances. Preserve a broker-side copy if
+you need to recover bad input.
 
 The consumer waits for local WAL fsync or synchronous S3 publication, including
 when ordinary requests use `--stateless-s3-durability async`. It writes and syncs
 the staged checkpoint before acknowledging the broker, then publishes that file.
-An ingest or staging failure leaves the batch unacknowledged. Delivery is at least
-once. Retries use deterministic span IDs. A crash between broker acknowledgement
-and local file publication can leave local status behind the broker.
+An ingest, staging, or broker-acknowledgement failure (including a Kafka
+`OffsetCommit` error such as `NOT_COORDINATOR`) leaves the staged checkpoint
+unpublished and local offsets unchanged. Valid spans from the batch were already
+ingested before the commit attempt, so delivery is at least once; retries use
+deterministic span IDs. A crash between broker acknowledgement and local file
+publication can leave local status behind the broker.
+
+Re-registering an existing `source_id` preserves local checkpoints, registration
+generation, and deterministic ID scope when only consumer identity changes
+(`consumer_group` for Kafka, `consumer` for NATS JetStream). Changing the target
+(`brokers`, `topic`, `addr`, `stream`, `subject_filter`, or source type) resets
+local checkpoints and advances the registration generation so new messages derive
+distinct IDs.
+
+Compressed Kafka RecordBatch v2 payloads are stream-decoded record by record,
+bounded to `16 MiB` per returned record and `128 MiB` of decompression work per
+fetch (with a `100,000`-record return cap per fetch). A single record above
+`16 MiB`, a compressed zero-record batch exceeding `128 MiB`, or a single batch
+whose decompressed prefix before emitting the next record exceeds `128 MiB`
+returns `PayloadTooLarge` and stalls that partition (`stalled: true`).
+
+NATS JetStream sources detect stream delete/recreate via `STREAM.INFO`
+(`created`, `first_seq`, `last_seq`) and broker timestamps, resetting the local
+checkpoint and advancing `stream_epoch`. Legacy checkpoints written without
+`stream_created` are re-validated against `STREAM.INFO` on first use; if
+`STREAM.INFO` is unavailable or the broker clock lags local `updated_ns` and the
+recreated stream has already grown past the old sequence, the recreate cannot be
+distinguished from a redelivery. Kafka deterministic IDs currently use
+`stream_epoch = 0` and do not automatically detect topic delete/recreate
+(re-register with a changed target or `DELETE` and re-register to advance the
+registration generation). Registration generations and stream epochs are also
+stored in a companion `stream_generations.tsof` file so they survive a rollback
+round trip to v1.12.0.
 
 ### Continuous alert dedup {#continuous-alert-dedup}
 
 Continuous alert rules (`POST /api/v1/alerts`, the MCP `manage_continuous_alert` tool, or
-`CREATE CONTINUOUS ALERT`) evaluate each span version once per metric value. For every
+`CREATE CONTINUOUS ALERT`) evaluate each span version once per metric value.
+
+**Alert history and `seq_id` resumption across restarts:**
+Alert rules persist on disk, while the bounded alert history ring is kept in memory. Alert `seq_id` values do **not** restart at `1` when the database reopens: a writable node maintains a durable high-water mark in `alerts/.alert_seq_hwm` inside its data directory. Before issuing an alert `seq_id` above the reserved range, it durably writes `open:<ceiling>` (reserving the next 1,024 IDs); a clean stop writes `clean:<last_id>` so the next start continues at `<last_id> + 1`, while an unclean stop (`kill -9` / power loss) resumes strictly above `<ceiling>` without reusing pre-crash IDs (a malformed or unreadable mark starts at the current Unix time in microseconds). Consumers resuming `GET /api/v1/alerts/history?since_seq=`, `GET /api/v1/alerts/stream` (with `since_seq` or `Last-Event-ID`), or MCP `manage_continuous_alert` `action=history` with their last `seq_id` therefore receive every alert fired after a restart.
+
+For every
 span it evaluates, identified by tenant, `trace_id` and `span_id`, the node keeps one dedup
 record: the newest `_version` evaluated, the latest event time, and one fingerprint per
 metric that a rule reads. Rules on the same metric share that fingerprint. While that record
@@ -879,7 +932,7 @@ The names and required arguments come from `tools/list`. The [MCP catalogue](../
 | `mine_scenarios` | Read | Read | — |
 | `prove_trace` | Read | Read | `trace_id` |
 | `prove_erasure` | Read | Superuser | `key_name` |
-| `manage_branch` | Read/write | Read list/diff, Write create/merge, Admin drop | `action` |
+| `manage_branch` | Read/write | Read list/diff/spans, Write create/write_spans/merge, Admin drop | `action` |
 | `manage_continuous_alert` | Read/write | Read list/history, Admin create/drop, Superuser for global changes | `action` |
 | `get_attestation_public_key` | Read | Read | — |
 | `slice_video` | Read | Read | `track_or_rig`, `start_ns`, `end_ns` |
