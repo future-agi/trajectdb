@@ -9078,15 +9078,21 @@ fn decode_clickhouse_http_score_rows(db: &TrajectDb, req: &HttpRequest) -> Optio
     Some(rows_json)
 }
 
-/// Extract `(source, target, eff_tenant)` tuples for every branch merge triggered by an HTTP
-/// request (REST `/api/v1/branches/merge`, MCP `manage_branch` / `trajectdb_query_sql`,
-/// `/api/v1/query`, `/api/v1/admin/migrations/record` including multi-statement `sql`, and
-/// ClickHouse `POST /` including query-param + body SQL).
+/// Extract `(source, target, eff_tenant, policy)` tuples for every branch merge triggered by an
+/// HTTP request (REST `/api/v1/branches/merge`, MCP `manage_branch` / `trajectdb_query_sql`,
+/// `/api/v1/query`, `/api/v1/admin/migrations/record` including multi-statement `sql` and `down`,
+/// `/api/v1/admin/migrations/rollback` `inverse_sqls`, and ClickHouse `POST /` including
+/// query-param + body SQL and `param_*` substitution).
 fn extract_branch_merge_targets_from_http(
     db: &TrajectDb,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
-) -> Vec<(String, String, String)> {
+) -> Vec<(
+    String,
+    String,
+    String,
+    crate::storage::branching::MergeConflictPolicy,
+)> {
     let mut out = Vec::new();
     if !req.method.eq_ignore_ascii_case("POST") {
         return out;
@@ -9100,15 +9106,31 @@ fn extract_branch_merge_targets_from_http(
         if let Ok(crate::query::ast::Statement::MergeBranch {
             source,
             target,
+            policy,
             tenant,
-            ..
         }) = crate::query::parser::parse_query(sql)
             && let Ok(eff_opt) =
                 crate::query::executor::resolve_merkle_tenant_scope(db, tenant.as_deref(), role)
         {
             let eff = eff_opt
                 .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-            out.push((source, target, eff));
+            out.push((source, target, eff, policy));
+        }
+    };
+    let push_json_sql_list = |val: &JsonValue, key: &str, out_sqls: &mut Vec<String>| {
+        match val.get(key) {
+            Some(JsonValue::Array(arr)) => {
+                out_sqls.extend(
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty()),
+                );
+            }
+            Some(JsonValue::String(s)) => {
+                out_sqls.extend(crate::storage::migrations::split_sql_statements(s));
+            }
+            _ => {}
         }
     };
     match req.path.trim_end_matches('/') {
@@ -9116,11 +9138,12 @@ fn extract_branch_merge_targets_from_http(
             if let Ok(val) = parse_http_json_object_or_empty(req)
                 && let Ok(source) = json_req_str(&val, &["source", "source_branch"], "source")
                 && let Ok(target) = json_req_str(&val, &["target", "target_branch"], "target")
+                && let Ok(policy) = parse_merge_policy_json(&val)
                 && let Ok(req_tenant) = json_opt_tenant(&val)
                 && let Ok(eff_tenant) =
                     resolve_v190_tenant_required(db, principal, req_tenant.as_deref())
             {
-                out.push((source.to_string(), target.to_string(), eff_tenant));
+                out.push((source.to_string(), target.to_string(), eff_tenant, policy));
             }
         }
         "/mcp" => {
@@ -9141,6 +9164,7 @@ fn extract_branch_merge_targets_from_http(
                             json_req_str(args, &["source", "source_branch"], "source")
                             && let Ok(target) =
                                 json_req_str(args, &["target", "target_branch"], "target")
+                            && let Ok(policy) = parse_merge_policy_json(args)
                             && let Ok(req_tenant) = json_opt_tenant(args)
                             && let Ok(eff_tenant) = resolve_v190_tenant_required(
                                 db,
@@ -9148,7 +9172,7 @@ fn extract_branch_merge_targets_from_http(
                                 req_tenant.as_deref(),
                             )
                         {
-                            out.push((source.to_string(), target.to_string(), eff_tenant));
+                            out.push((source.to_string(), target.to_string(), eff_tenant, policy));
                         }
                     }
                     Some("trajectdb_query_sql") => {
@@ -9184,24 +9208,32 @@ fn extract_branch_merge_targets_from_http(
                 && let Ok(val) = json::parse(s)
             {
                 let mut sqls: Vec<String> = Vec::new();
-                if let Some(arr) = val.get("statements").and_then(JsonValue::as_array) {
-                    sqls.extend(
-                        arr.iter()
-                            .filter_map(JsonValue::as_str)
-                            .map(|t| t.trim().to_string())
-                            .filter(|t| !t.is_empty()),
-                    );
-                } else if let Some(sql) = val.get("sql").and_then(JsonValue::as_str) {
-                    sqls.extend(crate::storage::migrations::split_sql_statements(sql));
+                if val.get("statements").and_then(JsonValue::as_array).is_some() {
+                    push_json_sql_list(&val, "statements", &mut sqls);
+                } else if val.get("sql").is_some() {
+                    push_json_sql_list(&val, "sql", &mut sqls);
                 }
+                push_json_sql_list(&val, "down", &mut sqls);
+                for sql in &sqls {
+                    push_merge_stmt(sql);
+                }
+            }
+        }
+        "/api/v1/admin/migrations/rollback" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+            {
+                let mut sqls: Vec<String> = Vec::new();
+                push_json_sql_list(&val, "inverse_sqls", &mut sqls);
                 for sql in &sqls {
                     push_merge_stmt(sql);
                 }
             }
         }
         "" => {
-            if let Some(sql) = clickhouse_http_handler_sql(req) {
-                push_merge_stmt(&sql);
+            if let Some((sent, prepared)) = clickhouse_http_request_sql(req) {
+                let sql = prepared.as_deref().unwrap_or(&sent);
+                push_merge_stmt(sql);
             }
         }
         _ => {}
@@ -9227,8 +9259,11 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
     if !req.method.eq_ignore_ascii_case("POST") {
         return (tids, overlay_spans);
     }
-    for (source, target, eff_tenant) in extract_branch_merge_targets_from_http(db, req, principal) {
-        let (btids, bspans) = db.extract_branch_merge_geo_trace_ids(&source, &target, &eff_tenant);
+    for (source, target, eff_tenant, policy) in
+        extract_branch_merge_targets_from_http(db, req, principal)
+    {
+        let (btids, bspans) =
+            db.extract_branch_merge_geo_trace_ids(&source, &target, &eff_tenant, policy);
         tids.extend(btids);
         overlay_spans.extend(bspans);
     }
@@ -9408,8 +9443,10 @@ pub(crate) fn precheck_replicated_http_geo_residency(
     if !db.geo_residency_enforcement_active() || !req.method.eq_ignore_ascii_case("POST") {
         return Ok(());
     }
-    for (source, target, eff_tenant) in extract_branch_merge_targets_from_http(db, req, principal) {
-        db.precheck_branch_merge_geo_with_stamped(&source, &target, &eff_tenant, stamped)?;
+    for (source, target, eff_tenant, policy) in
+        extract_branch_merge_targets_from_http(db, req, principal)
+    {
+        db.precheck_branch_merge_geo_with_stamped(&source, &target, &eff_tenant, policy, stamped)?;
     }
     let norm_path = req.path.trim_end_matches('/');
     let precheck_memory = |val: &JsonValue| -> crate::error::Result<()> {

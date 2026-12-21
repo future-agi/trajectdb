@@ -36750,73 +36750,76 @@ impl TrajectDb {
         tenants.is_empty()
     }
 
-    /// Collect trace IDs (and in-branch overlay spans) for eval scores that would be promoted
-    /// onto `main` by `merge_branch(source, target, tenant_id, ...)`, so the Multi-Raft leader
-    /// can resolve and stamp `resolved_trace_tenants` at apply level >= 2 before proposing.
+    /// Collect trace IDs (and pending in-branch overlay spans) for eval scores that Phase 1 of
+    /// `merge_branch(source, target, tenant_id, policy)` would stage onto `main`, so the
+    /// Multi-Raft leader can resolve and stamp `resolved_trace_tenants` at apply level >= 2 before
+    /// proposing.
     pub(crate) fn extract_branch_merge_geo_trace_ids(
         &self,
         source: &str,
         target: &str,
         tenant_id: &str,
+        policy: MergeConflictPolicy,
     ) -> (HashSet<TraceId>, Vec<Span>) {
         let mut tids = HashSet::new();
         let mut overlay_spans = Vec::new();
         if target.trim() != MAIN_BRANCH {
             return (tids, overlay_spans);
         }
-        let Ok(src_meta) = self.branches.get_branch(source, tenant_id) else {
+        let Ok((staged_spans, staged_evals)) =
+            self.branches
+                .preview_merge_staged(source, target, tenant_id, policy)
+        else {
             return (tids, overlay_spans);
         };
-        for ev in src_meta.overlay_evals.values() {
+        for ev in &staged_evals {
             if self.score_needs_trace_tenant_geo_lookup(ev) {
                 tids.insert(ev.trace_id);
             }
         }
         if !tids.is_empty() {
-            for sp in src_meta.overlay_spans.values() {
+            for mut sp in staged_spans {
                 if tids.contains(&sp.trace_id) {
-                    let mut cloned = sp.clone();
-                    cloned.attributes.remove("is_deleted");
-                    cloned.attributes.remove("_peerdb_is_deleted");
-                    overlay_spans.push(cloned);
+                    sp.attributes.remove("is_deleted");
+                    sp.attributes.remove("_peerdb_is_deleted");
+                    overlay_spans.push(sp);
                 }
             }
         }
         (tids, overlay_spans)
     }
 
-    /// Pre-check geo-residency at Multi-Raft propose time for a branch merge onto `main` using
-    /// the leader-stamped `resolved_trace_tenants` map for eval scores without explicit tenant
-    /// metadata.
+    /// Pre-check geo-residency at Multi-Raft propose time ONLY for the pending spans and eval
+    /// scores that Phase 1 of `merge_branch(source, target, tenant_id, policy)` would stage onto
+    /// `main`, using the leader-stamped `resolved_trace_tenants` map for eval scores without
+    /// explicit tenant metadata. Already-merged overlay entries and `TargetWins`-skipped entries
+    /// are excluded so valid re-merges are never refused.
     pub(crate) fn precheck_branch_merge_geo_with_stamped(
         &self,
         source: &str,
         target: &str,
         tenant_id: &str,
+        policy: MergeConflictPolicy,
         stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
     ) -> Result<()> {
         if target.trim() != MAIN_BRANCH || !self.geo_residency_enforcement_active() {
             return Ok(());
         }
-        let Ok(src_meta) = self.branches.get_branch(source, tenant_id) else {
+        let Ok((mut staged_spans, staged_evals)) =
+            self.branches
+                .preview_merge_staged(source, target, tenant_id, policy)
+        else {
             return Ok(());
         };
-        if !src_meta.overlay_spans.is_empty() {
-            let spans: Vec<Span> = src_meta
-                .overlay_spans
-                .values()
-                .map(|sp| {
-                    let mut cloned = sp.clone();
-                    cloned.attributes.remove("is_deleted");
-                    cloned.attributes.remove("_peerdb_is_deleted");
-                    cloned
-                })
-                .collect();
-            self.enforce_geo_residency_for_spans(&spans)?;
+        if !staged_spans.is_empty() {
+            for sp in &mut staged_spans {
+                sp.attributes.remove("is_deleted");
+                sp.attributes.remove("_peerdb_is_deleted");
+            }
+            self.enforce_geo_residency_for_spans(&staged_spans)?;
         }
-        if !src_meta.overlay_evals.is_empty() {
-            let evals: Vec<EvalScore> = src_meta.overlay_evals.values().cloned().collect();
-            self.enforce_geo_residency_for_scores_with_stamped(&evals, stamped)?;
+        if !staged_evals.is_empty() {
+            self.enforce_geo_residency_for_scores_with_stamped(&staged_evals, stamped)?;
         }
         Ok(())
     }

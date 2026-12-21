@@ -11235,7 +11235,12 @@ impl ShardRaftGroup {
         let mut geo_precheck_scores: Option<Vec<crate::model::eval::EvalScore>> = None;
         let mut geo_precheck_http: Option<(HttpRequest, crate::engine::AuthenticatedPrincipal)> =
             None;
-        let mut geo_precheck_branch_merge: Option<(String, String, String)> = None;
+        let mut geo_precheck_branch_merge: Option<(
+            String,
+            String,
+            String,
+            crate::storage::branching::MergeConflictPolicy,
+        )> = None;
         // A computed value for a `Vector(N)` column that only an apply-time check could verify.
         // The statement is refused below, under the runtime lock, when the entry will not be
         // stamped for strict value checks.
@@ -11331,8 +11336,8 @@ impl ShardRaftGroup {
                 if let crate::query::ast::Statement::MergeBranch {
                     ref source,
                     ref target,
+                    policy,
                     ref tenant,
-                    ..
                 } = stmt
                     && let Ok(eff_opt) = crate::query::executor::resolve_merkle_tenant_scope(
                         &self.db,
@@ -11344,10 +11349,11 @@ impl ShardRaftGroup {
                         .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
                     let (btids, bspans) =
                         self.db
-                            .extract_branch_merge_geo_trace_ids(source, target, &eff);
+                            .extract_branch_merge_geo_trace_ids(source, target, &eff, policy);
                     geo_trace_ids.extend(btids);
                     geo_overlay_spans.extend(bspans);
-                    geo_precheck_branch_merge = Some((source.clone(), target.clone(), eff));
+                    geo_precheck_branch_merge =
+                        Some((source.clone(), target.clone(), eff, policy));
                 }
                 // Materialize volatile functions (`now()`, `now64(...)`, `generateUUIDv4()`)
                 // once on the leader before proposing so all replicas apply identical values
@@ -11842,13 +11848,14 @@ impl ShardRaftGroup {
                         self.db
                             .enforce_geo_residency_for_scores_with_stamped(scores, stamped.as_ref())?;
                     }
-                    if let Some((ref source, ref target, ref eff_tenant)) =
+                    if let Some((ref source, ref target, ref eff_tenant, policy)) =
                         geo_precheck_branch_merge
                     {
                         self.db.precheck_branch_merge_geo_with_stamped(
                             source,
                             target,
                             eff_tenant,
+                            policy,
                             stamped.as_ref(),
                         )?;
                     }

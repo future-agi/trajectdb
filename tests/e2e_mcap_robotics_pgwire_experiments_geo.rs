@@ -3086,6 +3086,8 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
     let mcp_branch_tid = TraceId::new_random();
     let mig_branch_tid = TraceId::new_random();
     let ch_branch_tid = TraceId::new_random();
+    let ch_param_branch_tid = TraceId::new_random();
+    let rollback_branch_tid = TraceId::new_random();
     let missing_branch_tid = TraceId::new_random();
 
     let mk_eu_span = |tid: TraceId, name: &str| {
@@ -3146,6 +3148,8 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
             "exp_mcp_sql",
             "exp_mig",
             "exp_ch_split",
+            "exp_ch_param",
+            "exp_rollback",
             "exp_denied",
         ] {
             db.create_branch(name, Some(MAIN_BRANCH), "eu-corp", name)
@@ -3212,6 +3216,32 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
             "exp_ch_split",
             "eu-corp",
             mk_unscoped_eval("sc_br_ch_split", ch_branch_tid),
+        )
+        .unwrap();
+
+        cat.write_span_to_branch(
+            "exp_ch_param",
+            "eu-corp",
+            mk_eu_span(ch_param_branch_tid, "br_ch_param"),
+        )
+        .unwrap();
+        cat.write_eval_to_branch(
+            "exp_ch_param",
+            "eu-corp",
+            mk_unscoped_eval("sc_br_ch_param", ch_param_branch_tid),
+        )
+        .unwrap();
+
+        cat.write_span_to_branch(
+            "exp_rollback",
+            "eu-corp",
+            mk_eu_span(rollback_branch_tid, "br_rollback"),
+        )
+        .unwrap();
+        cat.write_eval_to_branch(
+            "exp_rollback",
+            "eu-corp",
+            mk_unscoped_eval("sc_br_rollback", rollback_branch_tid),
         )
         .unwrap();
 
@@ -3369,6 +3399,77 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
         "split ClickHouse POST / MERGE BRANCH must succeed: {ch_rec:?}"
     );
 
+    // 7b. Merge `exp_ch_param` via parameterized ClickHouse `POST /` with `param_b` & `param_t`.
+    let ch_param_merge = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/".into(),
+        query: "query=MERGE%20BRANCH%20%7Bb:String%7D%20INTO%20main%20WITH%20CONFLICT%20SOURCE_WINS%20TENANT%20%7Bt:String%7D&param_b=exp_ch_param&param_t=eu-corp".into(),
+        body_b64: String::new(),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: None,
+    };
+    let (idx, term, spans) = group
+        .propose_cmd_local(ch_param_merge, None)
+        .expect("propose parameterized ClickHouse POST / MERGE BRANCH")
+        .expect("leader accepted");
+    let ch_param_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("wait_for_commit parameterized ClickHouse MERGE BRANCH");
+    assert_eq!(
+        ch_param_rec.http_status,
+        Some(200),
+        "parameterized ClickHouse POST / MERGE BRANCH must succeed: {ch_param_rec:?}"
+    );
+
+    // 7c. Merge `exp_rollback` via `POST /api/v1/admin/migrations/rollback` `inverse_sqls`.
+    let rec_dummy = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/api/v1/admin/migrations/record".into(),
+        query: String::new(),
+        body_b64: trajectdb::codec::base64::base64_encode(
+            br#"{"version":"v998_rb_branch","description":"dummy before rollback","statements":["CREATE TABLE IF NOT EXISTS mig_rb_dummy (id Int64) ENGINE = MergeTree ORDER BY id"]}"#,
+        ),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: None,
+    };
+    let (idx, term, spans) = group
+        .propose_cmd_local(rec_dummy, None)
+        .expect("propose dummy migration record")
+        .expect("leader accepted");
+    let dummy_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("wait_for_commit dummy migration");
+    assert!(matches!(dummy_rec.http_status, Some(200 | 201)), "{dummy_rec:?}");
+
+    let rb_merge = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/api/v1/admin/migrations/rollback".into(),
+        query: String::new(),
+        body_b64: trajectdb::codec::base64::base64_encode(
+            br#"{"version":"v998_rb_branch","inverse_sqls":["MERGE BRANCH exp_rollback INTO main WITH CONFLICT SOURCE_WINS TENANT 'eu-corp'"]}"#,
+        ),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: None,
+    };
+    let (idx, term, spans) = group
+        .propose_cmd_local(rb_merge, None)
+        .expect("propose migrations/rollback MERGE BRANCH")
+        .expect("leader accepted");
+    let rb_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("wait_for_commit migrations/rollback MERGE BRANCH");
+    assert_eq!(
+        rb_rec.http_status,
+        Some(200),
+        "migrations/rollback inverse_sqls MERGE BRANCH must succeed: {rb_rec:?}"
+    );
+
     // 8. Denied branch merge (`exp_denied` holds an eval for an unresolved trace) MUST be
     //    refused at leader propose time BEFORE entering the Raft log across REST, ExecuteDdl,
     //    and MCP `trajectdb_query_sql`!
@@ -3413,6 +3514,34 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
                 principal: None,
             },
         ),
+        (
+            "Parameterized ClickHouse POST / MERGE BRANCH",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/".into(),
+                query: "query=MERGE%20BRANCH%20%7Bb:String%7D%20INTO%20main%20TENANT%20%7Bt:String%7D&param_b=exp_denied&param_t=eu-corp".into(),
+                body_b64: String::new(),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "POST /api/v1/admin/migrations/rollback inverse_sqls MERGE BRANCH",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    br#"{"version":"v999_merge_branch","inverse_sqls":["MERGE BRANCH exp_denied INTO main TENANT 'eu-corp'"]}"#,
+                ),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
     ] {
         let res = group.propose_cmd_local(cmd, None);
         assert!(
@@ -3420,6 +3549,26 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
             "{label} for unresolved branch eval must be refused before Raft log: {res:?}"
         );
     }
+    // `migrations/record` with `down` is already refused before the Raft log on Multi-Raft shards.
+    let down_res = group.propose_cmd_local(
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: trajectdb::codec::base64::base64_encode(
+                br#"{"version":"v997_down_denied","description":"denied down","statements":["CREATE TABLE IF NOT EXISTS mig_down_t (id Int64) ENGINE = MergeTree ORDER BY id"],"down":["MERGE BRANCH exp_denied INTO main TENANT 'eu-corp'"]}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        },
+        None,
+    );
+    assert!(
+        down_res.is_err(),
+        "migrations/record with down MERGE BRANCH must be refused before Raft log: {down_res:?}"
+    );
     assert_eq!(
         group.status().unwrap().log_len,
         log_len_before,
@@ -3436,11 +3585,13 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
     assert_eq!(
         score_ids,
         vec![
+            "sc_br_ch_param".to_string(),
             "sc_br_ch_split".to_string(),
             "sc_br_http_main".to_string(),
             "sc_br_http_overlay".to_string(),
             "sc_br_mcp_sql".to_string(),
             "sc_br_mig".to_string(),
+            "sc_br_rollback".to_string(),
             "sc_br_sql_overlay".to_string(),
         ],
         "all allowed merged branch eval scores must be stored on main at apply level 2: {score_ids:?}"
@@ -3702,4 +3853,226 @@ fn multiraft_level2_geo_precheck_refuses_annotations_ch_scores_and_rls_scores_be
         ],
         "expected only the 3 allowed scores: {score_ids:?}"
     );
+}
+
+// ============================================================================
+// Test 16: Level-2 3-node branch re-merge skips already-merged spans whose org
+//          was later re-pinned away from this region (exact v1.12.0 parity)
+// ============================================================================
+
+#[test]
+fn multiraft_level2_branch_remerge_skips_already_merged_re_pinned_org_spans() {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardRaftConfig,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let free_addr = || {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = l.local_addr().unwrap().to_string();
+        drop(l);
+        addr
+    };
+    let us_reg = RegionId::new("us-east-1").unwrap();
+    let eu_reg = RegionId::new("eu-west-1").unwrap();
+
+    let dir = TempDir::new("multiraft_l2_branch_remerge_repin");
+    let addrs: Vec<(u64, String)> = vec![(1, free_addr()), (2, free_addr()), (3, free_addr())];
+    let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
+    let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
+
+    for &(node_id, ref addr) in &addrs {
+        let node_dir = dir.0.join(format!("node_{node_id}"));
+        let db_dir = dir.0.join(format!("db_{node_id}"));
+        let mut cfg = DbConfig::new(&db_dir).with_geo_default_deny_unregistered(true);
+        cfg.region_id = Some("us-east-1".into());
+        let db = Arc::new(TrajectDb::open(cfg).expect("open geo db"));
+        // Initially BOTH `us_co` and `eu_bank` are allowed in `us-east-1`.
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("us_co", us_reg.clone(), vec![us_reg.clone()])
+                .unwrap(),
+        )
+        .unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned(
+                "eu_bank",
+                us_reg.clone(),
+                vec![us_reg.clone(), eu_reg.clone()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut ncfg = MultiRaftNodeConfig::new(node_id, addr, &node_dir);
+        ncfg.heartbeat_ms = 35;
+        ncfg.election_timeout_ms = 240;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn cluster node");
+        let peers: HashMap<u64, String> = addrs
+            .iter()
+            .filter(|&&(id, _)| id != node_id)
+            .map(|(id, a)| (*id, a.clone()))
+            .collect();
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node_id,
+            node.addr().to_string(),
+            peers,
+            node_dir,
+            Arc::clone(&db),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 240;
+        node.add_shard_with_config(scfg).expect("attach shard 0");
+        nodes.push(node);
+        dbs.push(db);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let leader_idx = loop {
+        assert!(Instant::now() < deadline, "timed out waiting for level-2 leader");
+        if let Some(i) = nodes.iter().position(|n| {
+            n.shard_status(0)
+                .is_ok_and(|st| st.role == RaftRole::Leader && st.apply_level == 2)
+        }) {
+            break i;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader shard");
+
+    let propose_and_wait = |path: &str, query: &str, body: String| {
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: trajectdb::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let (idx, term, spans) = leader_group
+            .propose_cmd_local(cmd, None)
+            .unwrap_or_else(|e| panic!("propose {path} failed: {e}"))
+            .expect("leader accepted");
+        let receipt = leader_group
+            .wait_for_commit(idx, term, spans, Duration::from_secs(8))
+            .expect("wait_for_commit");
+        let wait_dl = Instant::now() + Duration::from_secs(8);
+        loop {
+            if nodes.iter().all(|n| {
+                n.shard_status(0).is_ok_and(|st| {
+                    assert!(
+                        st.last_apply_error.is_none(),
+                        "replica halted: {:?}",
+                        st.last_apply_error
+                    );
+                    st.last_applied >= receipt.index
+                })
+            }) {
+                break;
+            }
+            assert!(Instant::now() < wait_dl, "replicas timed out at {}", receipt.index);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        receipt
+    };
+
+    // 1. Create branch `exp_remerge` under tenant "default" and write both `us_co` and `eu_bank`
+    //    spans while both orgs are allowed in `us-east-1`.
+    let r_br = propose_and_wait(
+        "/api/v1/branches",
+        "",
+        r#"{"name":"exp_remerge","parent":"main","tenant_id":"default"}"#.into(),
+    );
+    assert!(matches!(r_br.http_status, Some(200 | 201)), "{r_br:?}");
+
+    let t_us1 = TraceId::new_random();
+    let t_eu = TraceId::new_random();
+    let r_w1 = propose_and_wait(
+        "/api/v1/spans",
+        "branch=exp_remerge&tenant=default",
+        format!(
+            r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"us_span_1","kind":"LLM","status":"OK","start_ns":1000,"end_ns":2000,"attributes":{{"org_id":"us_co"}}}},{{"trace_id":"{}","span_id":"{}","name":"eu_span_1","kind":"LLM","status":"OK","start_ns":1000,"end_ns":2000,"attributes":{{"org_id":"eu_bank"}}}}]}}"#,
+            t_us1.to_hex(),
+            SpanId::new_random().to_hex(),
+            t_eu.to_hex(),
+            SpanId::new_random().to_hex()
+        ),
+    );
+    assert!(matches!(r_w1.http_status, Some(200 | 201)), "{r_w1:?}");
+
+    // 2. Merge #1 into `main` while both orgs are allowed.
+    let r_m1 = propose_and_wait(
+        "/api/v1/branches/merge",
+        "",
+        r#"{"source":"exp_remerge","target":"main","tenant_id":"default","policy":"source_wins"}"#
+            .into(),
+    );
+    assert_eq!(r_m1.http_status, Some(200), "{r_m1:?}");
+
+    // 3. Admin pins `eu_bank` AWAY from `us-east-1` (strict pinned to `eu-west-1` only) on all
+    //    3 nodes!
+    for db in &dbs {
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("eu_bank", eu_reg.clone(), vec![eu_reg.clone()])
+                .unwrap(),
+        )
+        .unwrap();
+    }
+
+    // 4. Write a new allowed `us_co` span to `exp_remerge` and re-merge `exp_remerge` into `main`.
+    //    `eu_span_1` was ALREADY merged in Merge #1, so Phase-1 staging stages ONLY `us_span_2`.
+    //    Level-2 precheck MUST allow Merge #2 across all 3 replicas (exact v1.12.0 parity)!
+    let t_us2 = TraceId::new_random();
+    let r_w2 = propose_and_wait(
+        "/api/v1/spans",
+        "branch=exp_remerge&tenant=default",
+        format!(
+            r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"us_span_2","kind":"LLM","status":"OK","start_ns":3000,"end_ns":4000,"attributes":{{"org_id":"us_co"}}}}]}}"#,
+            t_us2.to_hex(),
+            SpanId::new_random().to_hex()
+        ),
+    );
+    assert!(matches!(r_w2.http_status, Some(200 | 201)), "{r_w2:?}");
+
+    let r_m2 = propose_and_wait(
+        "/api/v1/branches/merge",
+        "",
+        r#"{"source":"exp_remerge","target":"main","tenant_id":"default","policy":"source_wins"}"#
+            .into(),
+    );
+    assert_eq!(
+        r_m2.http_status,
+        Some(200),
+        "level-2 branch re-merge must skip already-merged re-pinned org spans: {r_m2:?}"
+    );
+
+    // Verify all 3 replicas converged cleanly with `us_span_2` on `main` and ZERO halts!
+    for (idx, db) in dbs.iter().enumerate() {
+        let q = db
+            .query("SELECT name FROM spans WHERE name IN ('us_span_1','eu_span_1','us_span_2') ORDER BY name")
+            .unwrap();
+        let names: Vec<String> = q
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "eu_span_1".to_string(),
+                "us_span_1".to_string(),
+                "us_span_2".to_string(),
+            ],
+            "replica {idx} diverged after re-merge: {names:?}"
+        );
+    }
+
+    for n in nodes {
+        n.stop();
+    }
 }

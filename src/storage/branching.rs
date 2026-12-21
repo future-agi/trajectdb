@@ -3299,6 +3299,138 @@ impl BranchCatalog {
             .map(|applied| applied.report)
     }
 
+    /// Pure read-only preview of Phase 1 of [`Self::merge_branch_with_applied`]: returns ONLY the
+    /// pending spans and eval scores that would actually be staged for write onto `target` under
+    /// `policy` (skipping entries already merged in an earlier forward merge, convergent writes,
+    /// and `TargetWins` conflicts, and returning empty vectors when `FailOnConflict` would abort).
+    pub fn preview_merge_staged(
+        &self,
+        source: &str,
+        target: &str,
+        tenant_id: &str,
+        policy: MergeConflictPolicy,
+    ) -> Result<(Vec<SpanRecord>, Vec<EvalRecord>)> {
+        validate_branch_name(source)?;
+        validate_branch_name(target)?;
+        validate_tenant_id(tenant_id)?;
+        if source == target {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        let prev_source_opt = g.get_branch_ref(source, tenant_id)?.cloned();
+        let mut src_meta = prev_source_opt
+            .unwrap_or_else(|| BranchMeta::new_main(tenant_id));
+        let prev_target_opt = g.get_branch_ref(target, tenant_id)?.cloned();
+        let mut dst_meta = prev_target_opt
+            .unwrap_or_else(|| BranchMeta::new_main(tenant_id));
+        bind_merge_tombstones(&mut src_meta, &dst_meta)?;
+        bind_merge_tombstones(&mut dst_meta, &src_meta)?;
+        let dst_id_key = branch_id_key(&dst_meta);
+        let src_id_key = branch_id_key(&src_meta);
+
+        let source_after = fork_lca_seq(&src_meta, &dst_meta)
+            .max(src_meta.merged_into_seqs.get(&dst_id_key).copied().unwrap_or(0));
+        let last_reverse = dst_meta.merged_into_seqs.get(&src_id_key).copied();
+        let target_after = source_after.max(last_reverse.unwrap_or(0));
+        let is_pending = |seq: u64| {
+            seq > source_after
+                && Some(seq) != last_reverse
+                && src_meta.merge_sources.get(&seq) != Some(&dst_id_key)
+        };
+
+        let mut staged_spans: Vec<SpanRecord> = Vec::new();
+        let mut staged_evals: Vec<EvalRecord> = Vec::new();
+        let mut has_conflict = false;
+
+        let mut src_touched_spans: BTreeSet<&str> = BTreeSet::new();
+        for (sid, &wseq) in &src_meta.span_write_seqs {
+            if is_pending(wseq) {
+                src_touched_spans.insert(sid.as_str());
+            }
+        }
+        for sid in src_meta.overlay_spans.keys() {
+            if !src_meta.span_write_seqs.contains_key(sid) {
+                src_touched_spans.insert(sid.as_str());
+            }
+        }
+        for sid in &src_meta.tombstone_span_ids {
+            if !src_meta.span_write_seqs.contains_key(sid) {
+                src_touched_spans.insert(sid.as_str());
+            }
+        }
+
+        for sid in src_touched_spans {
+            let src_live = src_meta.overlay_spans.get(sid);
+            let src_tomb = src_meta.tombstone_span_ids.contains(sid);
+            if src_live.is_none() && !src_tomb {
+                continue;
+            }
+            let dst_wseq = dst_meta.span_write_seqs.get(sid).copied().unwrap_or(0);
+            let dst_changed = dst_wseq > target_after;
+            if !dst_changed {
+                if let Some(sp) = src_live {
+                    staged_spans.push(sp.clone());
+                }
+                continue;
+            }
+            let dst_live = dst_meta.overlay_spans.get(sid);
+            let dst_tomb = dst_meta.tombstone_span_ids.contains(sid);
+            match (src_live, src_tomb, dst_live, dst_tomb) {
+                (Some(sl), _, Some(dl), _) if spans_semantically_equal(sl, dl) => continue,
+                (None, true, None, true) => continue,
+                (Some(_), _, Some(_), _)
+                | (Some(_), _, _, true)
+                | (None, true, Some(_), _) => {
+                    has_conflict = true;
+                    if policy == MergeConflictPolicy::SourceWins
+                        && let Some(sp) = src_live
+                    {
+                        staged_spans.push(sp.clone());
+                    }
+                }
+                _ => {
+                    if let Some(sp) = src_live {
+                        staged_spans.push(sp.clone());
+                    }
+                }
+            }
+        }
+
+        for (ekey, src_eval) in &src_meta.overlay_evals {
+            let src_wseq = src_meta
+                .eval_write_seqs
+                .get(ekey)
+                .copied()
+                .unwrap_or(src_meta.internal_fork_seq.saturating_add(1));
+            if !is_pending(src_wseq) {
+                continue;
+            }
+            let dst_wseq = dst_meta.eval_write_seqs.get(ekey).copied().unwrap_or(0);
+            let dst_changed = dst_wseq > target_after;
+            if !dst_changed {
+                staged_evals.push(src_eval.clone());
+                continue;
+            }
+            if dst_meta.overlay_evals.get(ekey) == Some(src_eval) {
+                continue;
+            }
+            has_conflict = true;
+            if policy == MergeConflictPolicy::SourceWins {
+                staged_evals.push(src_eval.clone());
+            }
+        }
+
+        if policy == MergeConflictPolicy::FailOnConflict && has_conflict {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Ok((staged_spans, staged_evals))
+    }
+
     /// Atomically 3-way merge `source` into `target` and return both [`MergeReport`] and the
     /// delta payload applied by this commit (for materializing merges onto live `main`).
     pub fn merge_branch_with_applied(
