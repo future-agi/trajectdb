@@ -1041,6 +1041,7 @@ mod tests {
         assert_eq!(scoped_apply_level(), None);
         assert!(equal_version_span_replace_active());
         assert!(global_mv_retraction_active());
+    }
 
     #[test]
     fn scoped_worker_pool_forwards_legacy_quoted_tuple_fields_at_level_1() {
