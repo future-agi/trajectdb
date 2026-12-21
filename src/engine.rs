@@ -2164,9 +2164,9 @@ const SCORE_WRITE_ALIASES: &[&str] = &["scores", "eval_results", "annotations"];
 impl CachedRoleInfo {
     fn from_role(role: &GrantedRole, policies: Vec<RlsPolicy>, has_policies: bool) -> Self {
         role.warn_if_legacy_writer();
-        let unscoped_admin = role.is_superuser || (role.can_admin && policies.is_empty());
+        let admin = role.is_superuser || role.can_admin;
         let (tenant_scopes, unscoped_single_tenant) =
-            derive_role_tenant_scopes(&role.role_name, unscoped_admin, &policies, has_policies);
+            derive_role_tenant_scopes(&role.role_name, admin, &policies, has_policies);
         Self {
             role_name: role.role_name.clone(),
             is_superuser: role.is_superuser,
@@ -18963,9 +18963,7 @@ impl TrajectDb {
         media_hash: &str,
         principal: &AuthenticatedPrincipal,
     ) -> bool {
-        if principal.is_superuser
-            || (principal.is_admin && principal.tenant_scopes.iter().any(|s| s == "scope:admin"))
-        {
+        if principal.is_admin {
             return true;
         }
         if self
@@ -20633,6 +20631,28 @@ impl TrajectDb {
         session_id: &str,
         database: Option<&str>,
     ) -> Result<QueryResult> {
+        self.execute_prepared_in_database_with_dialect(
+            name,
+            params,
+            role,
+            session_id,
+            database,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_prepared_in_database_with_dialect(
+        &self,
+        name: &str,
+        params: &[String],
+        role: Option<&str>,
+        session_id: &str,
+        database: Option<&str>,
+        sql_dialect: crate::query::lexer::SqlDialect,
+        pg_dialect: bool,
+    ) -> Result<QueryResult> {
         let template = {
             let db = self
                 .inner
@@ -20646,8 +20666,19 @@ impl TrajectDb {
         };
         let bound_sql = bind_prepared_params(&template, params)?;
         let _audit_guard = audit::PreparedAuditGuard::enter(name);
-        self.execute_sql_in_database_as_role_with_pg_dialect(
-            &bound_sql, database, role, None, session_id, false,
+        let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
+        let normalized = role.map(|r| r.to_ascii_lowercase());
+        self.query_inner_with_cancel_and_context_dialect(
+            &bound_sql,
+            normalized.as_deref(),
+            session_id,
+            None,
+            false,
+            true,
+            database,
+            None,
+            pg_dialect,
+            sql_dialect,
         )
     }
 
@@ -36054,6 +36085,14 @@ fn attr_contains_forged_cdc_prefix(v: &JsonValue) -> bool {
     }
 }
 
+/// Resolved branch catalog tenant scope pairing a role's canonical namespace with an optional
+/// unambiguous pre-upgrade bare-value namespace (`legacy_bare` is never `"default"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BranchTenantScope {
+    pub(crate) canonical: String,
+    pub(crate) legacy_bare: Option<String>,
+}
+
 /// Match a span against either a bare tenant identifier or a column-qualified branch tenant
 /// scope (`col=val` or `;`-separated `col1=val1;col2=val2`).
 fn span_matches_tenant_filter(sp: &Span, target_t: &str) -> bool {
@@ -38654,6 +38693,25 @@ impl TrajectDb {
 
     // ── 3. Zero-Copy Copy-on-Write Data Branching ──────────────────────────────────────────────
 
+    /// Resolve which catalog tenant key holds an existing branch `branch`: prefers `scope.canonical`
+    /// and falls back to `scope.legacy_bare` only when that unambiguous pre-upgrade bare key holds
+    /// `branch` (and `scope.legacy_bare` is never `"default"`).
+    pub(crate) fn resolve_existing_branch_tenant(
+        &self,
+        branch: &str,
+        scope: &BranchTenantScope,
+    ) -> String {
+        if branch == MAIN_BRANCH || self.branches.has_branch(branch, &scope.canonical) {
+            return scope.canonical.clone();
+        }
+        if let Some(ref legacy) = scope.legacy_bare
+            && self.branches.has_branch(branch, legacy)
+        {
+            return legacy.clone();
+        }
+        scope.canonical.clone()
+    }
+
     /// Create a zero-copy CoW branch (`< 1 ms`, 0 bytes of segment data copied) atomically holding
     /// `self.inner.read()` across `self.branches.create_branch(...)` (strict `inner -> branches`
     /// lock ordering, zero TOCTOU race with concurrent GC/compaction!) and pinning immutable `.tseg`
@@ -38663,6 +38721,44 @@ impl TrajectDb {
         name: &str,
         parent: Option<&str>,
         tenant_id: &str,
+        description: &str,
+    ) -> Result<BranchMeta> {
+        self.create_branch_with_parent_tenant(name, parent, tenant_id, tenant_id, description)
+    }
+
+    pub(crate) fn create_branch_scoped(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        scope: &BranchTenantScope,
+        description: &str,
+    ) -> Result<BranchMeta> {
+        if let Some(ref legacy) = scope.legacy_bare
+            && self.branches.has_branch(name, legacy)
+        {
+            return Err(DbError::InvalidArgument(format!(
+                "branch '{name}' already exists for tenant '{}'",
+                scope.canonical
+            )));
+        }
+        let parent_tenant = parent
+            .map(|p| self.resolve_existing_branch_tenant(p, scope))
+            .unwrap_or_else(|| scope.canonical.clone());
+        self.create_branch_with_parent_tenant(
+            name,
+            parent,
+            &scope.canonical,
+            &parent_tenant,
+            description,
+        )
+    }
+
+    fn create_branch_with_parent_tenant(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        tenant_id: &str,
+        parent_tenant_id: &str,
         description: &str,
     ) -> Result<BranchMeta> {
         self.ensure_writable()?;
@@ -38693,10 +38789,11 @@ impl TrajectDb {
             h.update(&sid.to_le_bytes());
         }
         let merkle_root_pin = h.finalize();
-        let meta = self.branches.create_branch(
+        let meta = self.branches.create_branch_with_parent_tenant(
             name,
             parent,
             tenant_id,
+            parent_tenant_id,
             fork_seq,
             seg_ids,
             merkle_root_pin,
@@ -38730,6 +38827,18 @@ impl TrajectDb {
     /// List active CoW branches, strictly filtered when `tenant_filter` is `Some`.
     pub fn list_branches(&self, tenant_filter: Option<&str>) -> Vec<BranchSummary> {
         self.branches.list_branches(tenant_filter)
+    }
+
+    pub(crate) fn list_branches_scoped(&self, scope: Option<&BranchTenantScope>) -> Vec<BranchSummary> {
+        match scope {
+            None => self.branches.list_branches(None),
+            Some(s) => match s.legacy_bare.as_deref() {
+                Some(legacy) => self
+                    .branches
+                    .list_branches_for_tenants(&[s.canonical.as_str(), legacy]),
+                None => self.branches.list_branches(Some(&s.canonical)),
+            },
+        }
     }
 
     /// Write spans directly onto branch `branch` within `tenant_id` (or onto `main` when `branch == "main"`),
@@ -38999,9 +39108,29 @@ impl TrajectDb {
         role: Option<&str>,
         extra_rls: &[RlsPolicy],
     ) -> Result<RehydratedTrajectory> {
+        self.rehydrate_trajectory_on_branch_for_role_with_merkle_tenant(
+            trace_id, branch, tenant_id, tenant_id, mode, role, extra_rls,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rehydrate_trajectory_on_branch_for_role_with_merkle_tenant(
+        &self,
+        trace_id: &str,
+        branch: &str,
+        branch_tenant_id: &str,
+        merkle_tenant_id: &str,
+        mode: RehydrateMode,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<RehydratedTrajectory> {
         let tid = TraceId::parse_flexible(trace_id)?;
         let mut spans = self.get_trace_spans_hydrated_on_branch_for_role(
-            &tid, branch, tenant_id, role, extra_rls,
+            &tid,
+            branch,
+            branch_tenant_id,
+            role,
+            extra_rls,
         )?;
         if spans.is_empty() {
             return Err(DbError::NotFound(format!(
@@ -39015,10 +39144,16 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.merkle.read_handle()
         };
-        let _ = handle.compaction_edges_for_trace(trace_id, tenant_id)?;
+        let _ = handle.compaction_edges_for_trace(trace_id, merkle_tenant_id)?;
         handle.index_inline_prompts(&mut spans, true);
         let head_override = spans.iter().rev().find_map(|sp| sp.context_dag_head);
-        rehydrate_trajectory_with_handle(&handle, trace_id, tenant_id, head_override, mode)
+        rehydrate_trajectory_with_handle(
+            &handle,
+            trace_id,
+            merkle_tenant_id,
+            head_override,
+            mode,
+        )
     }
 
     pub fn create_replay_plan_on_branch(
@@ -39061,9 +39196,41 @@ impl TrajectDb {
     /// Compute the exact structural + eval metric diff between `base` and `target` within `tenant_id`
     /// against live base spans and evaluation scores on `main`.
     pub fn diff_branches(&self, base: &str, target: &str, tenant_id: &str) -> Result<BranchDiff> {
-        let base_tenant_filter = self.branch_base_tenant_filter(tenant_id)?;
-        let (touched_traces, needs_full_scan) =
-            self.branches.diff_touched_trace_ids(base, target, tenant_id)?;
+        self.diff_branches_with_tenants(base, tenant_id, target, tenant_id, tenant_id)
+    }
+
+    pub(crate) fn diff_branches_scoped(
+        &self,
+        base: &str,
+        target: &str,
+        scope: &BranchTenantScope,
+    ) -> Result<BranchDiff> {
+        let base_tenant = self.resolve_existing_branch_tenant(base, scope);
+        let target_tenant = self.resolve_existing_branch_tenant(target, scope);
+        self.diff_branches_with_tenants(
+            base,
+            &base_tenant,
+            target,
+            &target_tenant,
+            &scope.canonical,
+        )
+    }
+
+    fn diff_branches_with_tenants(
+        &self,
+        base: &str,
+        base_tenant_id: &str,
+        target: &str,
+        target_tenant_id: &str,
+        report_tenant_id: &str,
+    ) -> Result<BranchDiff> {
+        let base_tenant_filter = self.branch_base_tenant_filter(report_tenant_id)?;
+        let (touched_traces, needs_full_scan) = self.branches.diff_touched_trace_ids_tenants(
+            base,
+            base_tenant_id,
+            target,
+            target_tenant_id,
+        )?;
         let base_spans = if needs_full_scan {
             self.collect_live_spans_for_tenant_hydrated(base_tenant_filter, None)?
         } else if touched_traces.is_empty() {
@@ -39099,8 +39266,15 @@ impl TrajectDb {
         } else {
             Vec::new()
         };
-        self.branches
-            .diff_branches_with_base(base, target, tenant_id, &base_spans, &base_evals)
+        self.branches.diff_branches_with_base_tenants(
+            base,
+            base_tenant_id,
+            target,
+            target_tenant_id,
+            report_tenant_id,
+            &base_spans,
+            &base_evals,
+        )
     }
 
     /// Atomically 3-way merge `source` into `target` within `tenant_id` under `policy`,
@@ -39112,10 +39286,45 @@ impl TrajectDb {
         tenant_id: &str,
         policy: MergeConflictPolicy,
     ) -> Result<MergeReport> {
+        self.merge_branch_with_tenants(source, tenant_id, target, tenant_id, tenant_id, policy)
+    }
+
+    pub(crate) fn merge_branch_scoped(
+        &self,
+        source: &str,
+        target: &str,
+        scope: &BranchTenantScope,
+        policy: MergeConflictPolicy,
+    ) -> Result<MergeReport> {
+        let source_tenant = self.resolve_existing_branch_tenant(source, scope);
+        let target_tenant = self.resolve_existing_branch_tenant(target, scope);
+        self.merge_branch_with_tenants(
+            source,
+            &source_tenant,
+            target,
+            &target_tenant,
+            &scope.canonical,
+            policy,
+        )
+    }
+
+    fn merge_branch_with_tenants(
+        &self,
+        source: &str,
+        source_tenant_id: &str,
+        target: &str,
+        target_tenant_id: &str,
+        tenant_id: &str,
+        policy: MergeConflictPolicy,
+    ) -> Result<MergeReport> {
         self.ensure_writable()?;
-        let applied = self
-            .branches
-            .merge_branch_with_applied(source, target, tenant_id, policy)?;
+        let applied = self.branches.merge_branch_with_applied_tenants(
+            source,
+            source_tenant_id,
+            target,
+            target_tenant_id,
+            policy,
+        )?;
         let rep = applied.report;
         if target == MAIN_BRANCH {
             let mut existing_versions: HashMap<SpanLwwKey, u64> = HashMap::new();
@@ -39290,6 +39499,15 @@ impl TrajectDb {
             }
         }
         Ok(rep)
+    }
+
+    pub(crate) fn drop_branch_scoped(
+        &self,
+        name: &str,
+        scope: &BranchTenantScope,
+    ) -> Result<DropBranchReport> {
+        let eff_tenant = self.resolve_existing_branch_tenant(name, scope);
+        self.drop_branch(name, &eff_tenant)
     }
 
     // ── 4. Sub-Millisecond Streaming Continuous Alerts ─────────────────────────────────────────

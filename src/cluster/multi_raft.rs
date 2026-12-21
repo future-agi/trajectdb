@@ -5966,6 +5966,14 @@ fn classify_local_http_write_response(
                             || low.contains("requires admin")
                             || low.contains("only an admin")
                             || low.contains("tenant-scoped roles must query")))
+                    || (!principal_is_superuser
+                        && crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+                        )
+                        && (low.contains("without row-level security policies")
+                            || low.contains("requires admin role or tenant-scoped rls ownership")
+                            || low.contains("lacks span ownership scope")
+                            || low.contains("not filtered by row-level security")))
                     || low.contains("read-only request: mutating http endpoints are not permitted")
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
@@ -9848,15 +9856,21 @@ impl ShardRaftGroup {
             ));
         }
 
-        if (path.starts_with("/api/v1/admin/")
+        if path.starts_with("/api/v1/admin/")
             || path == "/api/v1/replication/wal"
             || path.starts_with("/api/v1/audit/")
-            || path.starts_with("/api/v1/internal/shard/"))
-            && !principal.is_admin
+            || path.starts_with("/api/v1/internal/shard/")
         {
-            return Err(DbError::PermissionDenied(
-                "forbidden: admin/superuser privilege required".into(),
-            ));
+            if !principal.is_admin {
+                return Err(DbError::PermissionDenied(
+                    "forbidden: admin/superuser privilege required".into(),
+                ));
+            }
+            if !crate::server::routes::principal_is_unscoped_admin(&self.db, principal)? {
+                return Err(DbError::PermissionDenied(
+                    "forbidden: whole-store admin, audit, and replication endpoints require a superuser or an admin role without row-level security policies".into(),
+                ));
+            }
         }
 
         // Replicas run a migration's `down` statements only from an entry recorded at the
@@ -9952,7 +9966,7 @@ impl ShardRaftGroup {
             if tid.is_zero() {
                 return Err(DbError::InvalidArgument("invalid trace_id".into()));
             }
-            if !principal.is_admin {
+            if !crate::server::routes::principal_is_unscoped_admin(&self.db, principal)? {
                 // The route handler also requires read scope and WRITE on `spans` from a caller
                 // that is not an administrator, checked by the same function; refuse here what it
                 // would refuse at apply.

@@ -2380,8 +2380,36 @@ impl BranchCatalog {
         merkle_root_pin: [u8; 32],
         description: impl Into<String>,
     ) -> Result<BranchMeta> {
+        self.create_branch_with_parent_tenant(
+            name,
+            parent,
+            tenant_id,
+            tenant_id,
+            fork_seq,
+            pinned_segments,
+            merkle_root_pin,
+            description,
+        )
+    }
+
+    /// Create a new branch in `tenant_id`, resolving an optional non-main `parent` inside
+    /// `parent_tenant_id` (used when forking an unambiguous pre-upgrade bare-key branch into a
+    /// column-qualified tenant namespace).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_branch_with_parent_tenant(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        tenant_id: &str,
+        parent_tenant_id: &str,
+        fork_seq: u64,
+        pinned_segments: Vec<u64>,
+        merkle_root_pin: [u8; 32],
+        description: impl Into<String>,
+    ) -> Result<BranchMeta> {
         validate_branch_name(name)?;
         validate_tenant_id(tenant_id)?;
+        validate_tenant_id(parent_tenant_id)?;
         if name == MAIN_BRANCH {
             return Err(DbError::InvalidArgument(
                 "cannot create reserved root branch 'main' (it always exists)".into(),
@@ -2427,14 +2455,14 @@ impl BranchCatalog {
             )));
         }
 
-        // Resolve parent strictly within `tenant_id` (zero cross-tenant leakage!).
+        // Resolve parent strictly within `parent_tenant_id` (zero cross-tenant leakage!).
         let parent_name = parent.unwrap_or(MAIN_BRANCH);
         let parent_snapshot: Option<BranchMeta> = if parent_name == MAIN_BRANCH {
-            g.main_overlays.get(tenant_id).cloned()
+            g.main_overlays.get(parent_tenant_id).cloned()
         } else {
             let pmeta = g
                 .branches
-                .get(&(tenant_id.to_string(), parent_name.to_string()))
+                .get(&(parent_tenant_id.to_string(), parent_name.to_string()))
                 .ok_or_else(|| {
                     DbError::NotFound(format!(
                         "parent branch '{parent_name}' not found for tenant '{tenant_id}'"
@@ -2547,6 +2575,17 @@ impl BranchCatalog {
         Ok(meta)
     }
 
+    /// Check whether a non-main branch `(tenant_id, name)` currently exists in the catalog.
+    pub fn has_branch(&self, name: &str, tenant_id: &str) -> bool {
+        if name == MAIN_BRANCH {
+            return true;
+        }
+        self.inner
+            .read()
+            .map(|g| g.branches.contains_key(&(tenant_id.to_string(), name.to_string())))
+            .unwrap_or(false)
+    }
+
     /// Retrieve a cloned snapshot of `BranchMeta` strictly scoped to `tenant_id`.
     pub fn get_branch(&self, name: &str, tenant_id: &str) -> Result<BranchMeta> {
         validate_branch_name(name)?;
@@ -2571,6 +2610,29 @@ impl BranchCatalog {
             .filter(|m| tenant_filter.is_none_or(|t| m.tenant_id == t))
             .map(BranchMeta::summary)
             .collect()
+    }
+
+    /// List active branches belonging to an ordered list of tenant keys (deduplicated by branch
+    /// name, with earlier tenant keys taking precedence over later legacy fallback keys).
+    pub fn list_branches_for_tenants(&self, tenants: &[&str]) -> Vec<BranchSummary> {
+        let Ok(g) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for &t in tenants {
+            for ((bt, bname), meta) in g
+                .branches
+                .range((t.to_string(), String::new())..)
+                .take_while(|((bt, _), _)| bt == t)
+            {
+                let _ = bt;
+                if seen_names.insert(bname.clone()) {
+                    out.push(meta.summary());
+                }
+            }
+        }
+        out
     }
 
     /// Return the total number of active non-main branches across all tenants.
@@ -3091,19 +3153,35 @@ impl BranchCatalog {
         target_branch: &str,
         tenant_id: &str,
     ) -> Result<(HashSet<TraceId>, bool)> {
+        self.diff_touched_trace_ids_tenants(base_branch, tenant_id, target_branch, tenant_id)
+    }
+
+    /// Variant of [`Self::diff_touched_trace_ids`] allowing `base_branch` and `target_branch`
+    /// to resolve across a caller's canonical key and unambiguous legacy bare key.
+    pub fn diff_touched_trace_ids_tenants(
+        &self,
+        base_branch: &str,
+        base_tenant_id: &str,
+        target_branch: &str,
+        target_tenant_id: &str,
+    ) -> Result<(HashSet<TraceId>, bool)> {
         validate_branch_name(base_branch)?;
         validate_branch_name(target_branch)?;
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(base_tenant_id)?;
+        validate_tenant_id(target_tenant_id)?;
 
         let g = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let default_main = BranchMeta::new_main(tenant_id);
-        let base_meta = g.get_branch_ref(base_branch, tenant_id)?.unwrap_or(&default_main);
+        let default_base_main = BranchMeta::new_main(base_tenant_id);
+        let default_target_main = BranchMeta::new_main(target_tenant_id);
+        let base_meta = g
+            .get_branch_ref(base_branch, base_tenant_id)?
+            .unwrap_or(&default_base_main);
         let target_meta = g
-            .get_branch_ref(target_branch, tenant_id)?
-            .unwrap_or(&default_main);
+            .get_branch_ref(target_branch, target_tenant_id)?
+            .unwrap_or(&default_target_main);
 
         let mut trace_ids = HashSet::new();
         let mut needs_full_scan = false;
@@ -3192,20 +3270,49 @@ impl BranchCatalog {
         base_spans: &[SpanRecord],
         base_evals: &[EvalRecord],
     ) -> Result<BranchDiff> {
+        self.diff_branches_with_base_tenants(
+            base_branch,
+            tenant_id,
+            target_branch,
+            tenant_id,
+            tenant_id,
+            base_spans,
+            base_evals,
+        )
+    }
+
+    /// Variant of [`Self::diff_branches_with_base`] allowing `base_branch` and `target_branch`
+    /// to resolve across a caller's canonical key and unambiguous legacy bare key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_branches_with_base_tenants(
+        &self,
+        base_branch: &str,
+        base_tenant_id: &str,
+        target_branch: &str,
+        target_tenant_id: &str,
+        report_tenant_id: &str,
+        base_spans: &[SpanRecord],
+        base_evals: &[EvalRecord],
+    ) -> Result<BranchDiff> {
         validate_branch_name(base_branch)?;
         validate_branch_name(target_branch)?;
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(base_tenant_id)?;
+        validate_tenant_id(target_tenant_id)?;
+        validate_tenant_id(report_tenant_id)?;
 
         let g = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        let default_main = BranchMeta::new_main(tenant_id);
-        let base_meta = g.get_branch_ref(base_branch, tenant_id)?.unwrap_or(&default_main);
+        let default_base_main = BranchMeta::new_main(base_tenant_id);
+        let default_target_main = BranchMeta::new_main(target_tenant_id);
+        let base_meta = g
+            .get_branch_ref(base_branch, base_tenant_id)?
+            .unwrap_or(&default_base_main);
         let target_meta = g
-            .get_branch_ref(target_branch, tenant_id)?
-            .unwrap_or(&default_main);
+            .get_branch_ref(target_branch, target_tenant_id)?
+            .unwrap_or(&default_target_main);
 
         // Materialize resolved span maps for both sides.
         let base_tombs = resolved_tombstones(base_meta, base_spans.iter())?;
@@ -3263,7 +3370,7 @@ impl BranchCatalog {
         Ok(BranchDiff {
             base_branch: base_branch.to_string(),
             target_branch: target_branch.to_string(),
-            tenant_id: tenant_id.to_string(),
+            tenant_id: report_tenant_id.to_string(),
             added_spans,
             modified_spans,
             deleted_spans,
@@ -3308,9 +3415,23 @@ impl BranchCatalog {
         tenant_id: &str,
         policy: MergeConflictPolicy,
     ) -> Result<BranchMergeApplied> {
+        self.merge_branch_with_applied_tenants(source, tenant_id, target, tenant_id, policy)
+    }
+
+    /// Variant of [`Self::merge_branch_with_applied`] allowing `source` and `target` to resolve
+    /// across a caller's canonical key and unambiguous legacy bare key.
+    pub fn merge_branch_with_applied_tenants(
+        &self,
+        source: &str,
+        source_tenant_id: &str,
+        target: &str,
+        target_tenant_id: &str,
+        policy: MergeConflictPolicy,
+    ) -> Result<BranchMergeApplied> {
         validate_branch_name(source)?;
         validate_branch_name(target)?;
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(source_tenant_id)?;
+        validate_tenant_id(target_tenant_id)?;
         if source == target {
             return Err(DbError::InvalidArgument(format!(
                 "cannot merge branch '{source}' into itself"
@@ -3322,15 +3443,15 @@ impl BranchCatalog {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        // Snapshot both source and target strictly within `tenant_id`.
-        let prev_source_opt = g.get_branch_ref(source, tenant_id)?.cloned();
+        // Snapshot both source and target within their resolved tenant namespaces.
+        let prev_source_opt = g.get_branch_ref(source, source_tenant_id)?.cloned();
         let mut src_meta = prev_source_opt
             .clone()
-            .unwrap_or_else(|| BranchMeta::new_main(tenant_id));
-        let prev_target_opt = g.get_branch_ref(target, tenant_id)?.cloned();
+            .unwrap_or_else(|| BranchMeta::new_main(source_tenant_id));
+        let prev_target_opt = g.get_branch_ref(target, target_tenant_id)?.cloned();
         let mut dst_meta = prev_target_opt
             .clone()
-            .unwrap_or_else(|| BranchMeta::new_main(tenant_id));
+            .unwrap_or_else(|| BranchMeta::new_main(target_tenant_id));
         bind_merge_tombstones(&mut src_meta, &dst_meta)?;
         bind_merge_tombstones(&mut dst_meta, &src_meta)?;
         let dst_id_key = branch_id_key(&dst_meta);
@@ -3601,22 +3722,23 @@ impl BranchCatalog {
         }
 
         if target == MAIN_BRANCH {
-            g.main_overlays.insert(tenant_id.to_string(), new_target);
+            g.main_overlays
+                .insert(target_tenant_id.to_string(), new_target);
         } else {
             g.branches
-                .insert((tenant_id.to_string(), target.to_string()), new_target);
+                .insert((target_tenant_id.to_string(), target.to_string()), new_target);
         }
 
         // Record `merged_into_seqs` keyed by target's unique `branch_id_hex` (or sentinel for "main").
         // Materializes "main" overlay if `source == MAIN_BRANCH` so reverse `exp -> main` merges see exact LCA!
-        g.get_branch_mut(source, tenant_id)?
+        g.get_branch_mut(source, source_tenant_id)?
             .merged_into_seqs
             .insert(dst_id_key, merge_seq);
 
         if let Err(e) = self.maybe_persist_locked(&mut g) {
             // Full rollback on persist failure!
-            restore_branch_snapshot(&mut g, target, tenant_id, prev_target_opt);
-            restore_branch_snapshot(&mut g, source, tenant_id, prev_source_opt);
+            restore_branch_snapshot(&mut g, target, target_tenant_id, prev_target_opt);
+            restore_branch_snapshot(&mut g, source, source_tenant_id, prev_source_opt);
             if !newly_pinned_segs.is_empty() {
                 g.unpin_segments(&newly_pinned_segs);
             }
@@ -3628,7 +3750,7 @@ impl BranchCatalog {
             report: MergeReport {
                 source_branch: source.to_string(),
                 target_branch: target.to_string(),
-                tenant_id: tenant_id.to_string(),
+                tenant_id: target_tenant_id.to_string(),
                 policy,
                 merge_seq,
                 spans_merged,

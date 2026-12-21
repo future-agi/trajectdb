@@ -2440,7 +2440,10 @@ fn enforce_statement_privileges(
                     "permission denied: role '{role_name}' requires admin or query_log grant for SHOW QUERIES"
                 )));
             }
-            if db.role_is_rls_bound(&role.role_name)? {
+            if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+            ) && db.role_is_rls_bound(&role.role_name)?
+            {
                 return Err(DbError::PermissionDenied(format!(
                     "permission denied: SHOW QUERIES is not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
                     role.role_name
@@ -2454,7 +2457,10 @@ fn enforce_statement_privileges(
                     "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
                 )));
             }
-            if db.role_is_rls_bound(&role.role_name)? {
+            if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+            ) && db.role_is_rls_bound(&role.role_name)?
+            {
                 return Err(DbError::PermissionDenied(format!(
                     "permission denied: active query inspection and cancellation are not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
                     role.role_name
@@ -3594,14 +3600,8 @@ pub(crate) fn parse_view_sql_with_dialect(sql: &str) -> Result<(Statement, bool)
 }
 
 fn eval_ctx_extras_from_qctx(qctx: &QueryExecutionContext) -> Option<Box<EvalContextExtras>> {
-    if qctx.active_database.is_some()
-        || qctx.active_actor.is_some()
-        || qctx.pg_dialect
-        || qctx.clickhouse_dialect
-    {
+    if qctx.pg_dialect || qctx.clickhouse_dialect {
         Some(Box::new(EvalContextExtras {
-            active_database: qctx.active_database.clone(),
-            active_actor: qctx.active_actor.clone(),
             pg_dialect: qctx.pg_dialect,
             clickhouse_dialect: qctx.clickhouse_dialect,
             ..EvalContextExtras::default()
@@ -4405,6 +4405,9 @@ fn enforce_explain_table_access(
             )));
         }
         if bare == "query_log"
+            && !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+            )
             && guard
                 .all_policies_effective()?
                 .iter()
@@ -4470,7 +4473,9 @@ fn enforce_explain_table_access(
             role.role_name, effective_lower
         )));
     }
-    if (matches!(tref, TableRef::QueryLog)
+    if !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+    ) && (matches!(tref, TableRef::QueryLog)
         || matches!(
             effective_lower,
             "query_log" | "system.query_log" | "system.processes"
@@ -4646,7 +4651,7 @@ fn enforce_explain_access(
         | Statement::DiffBranch { tenant, .. }
         | Statement::MergeBranch { tenant, .. }
         | Statement::DropBranch { tenant, .. } => {
-            let _ = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?;
+            let _ = resolve_branch_tenant_scope_full(db, tenant.as_deref(), active_role)?;
             Ok(())
         }
         Statement::ScanMerklePii { tenant, .. }
@@ -5199,7 +5204,6 @@ pub(crate) fn execute_statement_inner(
                     db: Some(db.clone()),
                     active_role: active_role.map(str::to_string),
                     normalize_otel_trace_id: false,
-                    extras: eval_ctx_extras_from_qctx(qctx),
                     ..EvalContext::default()
                 };
                 let eval_setop_ob = |ob: &OrderByItem, row: &[JsonValue]| -> JsonValue {
@@ -6471,8 +6475,6 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
-                active_role: active_role.map(str::to_string),
-                extras: eval_ctx_extras_from_qctx(qctx),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -6521,8 +6523,13 @@ pub(crate) fn execute_statement_inner(
                 || table.eq_ignore_ascii_case("tracer_observation_span")
             {
                 let eff_branch = branch.as_deref().or(qctx.branch.as_deref());
-                let eff_tenant = resolve_branch_tenant_scope(db, None, active_role)?
-                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                let eff_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+                let eff_tenant = match eff_branch {
+                    Some(br) if br != crate::storage::branching::MAIN_BRANCH => {
+                        db.resolve_existing_branch_tenant(br, &eff_scope)
+                    }
+                    _ => eff_scope.canonical,
+                };
                 let target_cols: Vec<String> = if columns.is_empty() {
                     vec![
                         "trace_id".into(),
@@ -7319,6 +7326,8 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::SetRole { role_name } => {
             if let Some(ref rn) = role_name
+                && !crate::engine::in_replicated_apply()
+                && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
                 && !db.role_exists(rn)
             {
                 return Err(DbError::NotFound(format!("role '{rn}' does not exist")));
@@ -7376,8 +7385,19 @@ pub(crate) fn execute_statement_inner(
             Ok(ok_status_res(&format!("PREPARE {name}"), 1, start))
         }
         Statement::ExecutePrepared { name, params } => {
-            db.execute_prepared_in_database(
-                &name, &params, active_role, session_id, qctx.active_database.as_deref(),
+            let dialect = if qctx.clickhouse_dialect {
+                crate::query::lexer::SqlDialect::ClickHouse
+            } else {
+                crate::query::lexer::SqlDialect::Standard
+            };
+            db.execute_prepared_in_database_with_dialect(
+                &name,
+                &params,
+                active_role,
+                session_id,
+                qctx.active_database.as_deref(),
+                dialect,
+                qctx.pg_dialect,
             )
         }
         Statement::DeallocatePrepared { name } => {
@@ -9311,7 +9331,9 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::PurgeTrace { trace_id } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
-            if let Some(rn) = active_role
+            if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+            ) && let Some(rn) = active_role
                 && !db.is_role_superuser(Some(rn))
                 && db.role_is_rls_bound(rn)?
             {
@@ -9335,15 +9357,35 @@ pub(crate) fn execute_statement_inner(
                     )));
                 }
                 let spans = db.get_trace_spans(&tid)?;
-                if !spans.is_empty()
-                    && !spans
+                if spans.is_empty()
+                    || !spans
                         .iter()
                         .all(|sp| span_satisfies_rls_row(sp, &span_policies))
                 {
-                    return Err(DbError::PermissionDenied(format!(
-                        "cross-tenant purge on 'spans' rejected: trace '{}' belongs to another tenant",
-                        tid.to_hex()
-                    )));
+                    let mut noop = BTreeMap::new();
+                    noop.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
+                    noop.insert("spans_purged".into(), JsonValue::Int(0));
+                    noop.insert("segments_rewritten".into(), JsonValue::Int(0));
+                    noop.insert("lsm_records_purged".into(), JsonValue::Int(0));
+                    return Ok(QueryResult {
+                        columns: vec![
+                            "trace_id".into(),
+                            "spans_purged".into(),
+                            "segments_rewritten".into(),
+                            "lsm_records_purged".into(),
+                        ],
+                        rows: vec![vec![
+                            JsonValue::String(tid.to_hex()),
+                            JsonValue::Int(0),
+                            JsonValue::Int(0),
+                            JsonValue::Int(0),
+                        ]],
+                        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        segments_scanned: 0,
+                        segments_pruned: 0,
+                        text_output: None,
+                        extra_json: Some(JsonValue::Object(noop)),
+                    });
                 }
             }
             let res = db.purge_trace_with_ctx(&tid, Some(qctx))?;
@@ -11267,8 +11309,8 @@ pub(crate) fn execute_statement_inner(
             let plan = if let Some(ref br) = qctx.branch
                 && br != crate::storage::branching::MAIN_BRANCH
             {
-                let tenant = resolve_branch_tenant_scope(db, None, active_role)?
-                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                let scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+                let tenant = db.resolve_existing_branch_tenant(br, &scope);
                 db.create_replay_plan_on_branch(&tid, from_step, br, &tenant)?
             } else {
                 db.create_replay_plan(&tid, from_step)?
@@ -11939,9 +11981,9 @@ pub(crate) fn execute_statement_inner(
                     "branch description exceeds maximum length of 4096 bytes".into(),
                 ));
             }
-            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?
-                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-            let meta = db.create_branch(&name, parent.as_deref(), &eff_tenant, &description)?;
+            let eff_scope =
+                resolve_branch_tenant_scope_required(db, tenant.as_deref(), active_role)?;
+            let meta = db.create_branch_scoped(&name, parent.as_deref(), &eff_scope, &description)?;
             let row = vec![
                 JsonValue::String(meta.name.clone()),
                 JsonValue::String(meta.tenant_id.clone()),
@@ -11973,8 +12015,8 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::ShowBranches { tenant } => {
-            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let branches = db.list_branches(eff_tenant.as_deref());
+            let eff_scope = resolve_branch_tenant_scope_full(db, tenant.as_deref(), active_role)?;
+            let branches = db.list_branches_scoped(eff_scope.as_ref());
             let rows: Vec<Vec<JsonValue>> = branches
                 .iter()
                 .map(|b| {
@@ -12030,9 +12072,9 @@ pub(crate) fn execute_statement_inner(
             target,
             tenant,
         } => {
-            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?
-                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-            let diff = db.diff_branches(&base, &target, &eff_tenant)?;
+            let eff_scope =
+                resolve_branch_tenant_scope_required(db, tenant.as_deref(), active_role)?;
+            let diff = db.diff_branches_scoped(&base, &target, &eff_scope)?;
             let row = vec![
                 JsonValue::String(diff.base_branch.clone()),
                 JsonValue::String(diff.target_branch.clone()),
@@ -12072,9 +12114,9 @@ pub(crate) fn execute_statement_inner(
             policy,
             tenant,
         } => {
-            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?
-                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-            let rep = db.merge_branch(&source, &target, &eff_tenant, policy)?;
+            let eff_scope =
+                resolve_branch_tenant_scope_required(db, tenant.as_deref(), active_role)?;
+            let rep = db.merge_branch_scoped(&source, &target, &eff_scope, policy)?;
             let row = vec![
                 JsonValue::String(rep.source_branch.clone()),
                 JsonValue::String(rep.target_branch.clone()),
@@ -12111,9 +12153,9 @@ pub(crate) fn execute_statement_inner(
             if_exists,
             tenant,
         } => {
-            let eff_tenant = resolve_branch_tenant_scope(db, tenant.as_deref(), active_role)?
-                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-            match db.drop_branch(&name, &eff_tenant) {
+            let eff_scope =
+                resolve_branch_tenant_scope_required(db, tenant.as_deref(), active_role)?;
+            match db.drop_branch_scoped(&name, &eff_scope) {
                 Ok(rep) => Ok(QueryResult {
                     columns: vec![
                         "dropped_branch".into(),
@@ -12148,10 +12190,10 @@ pub(crate) fn execute_statement_inner(
                     ],
                     rows: vec![vec![
                         JsonValue::String(name),
-                        JsonValue::String(eff_tenant.clone()),
+                        JsonValue::String(eff_scope.canonical.clone()),
                         JsonValue::Int(0),
                         JsonValue::Int(0),
-                        JsonValue::Int(db.list_branches(Some(&eff_tenant)).len() as i64),
+                        JsonValue::Int(db.list_branches_scoped(Some(&eff_scope)).len() as i64),
                         JsonValue::String("NOT_FOUND".into()),
                     ]],
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -13530,18 +13572,118 @@ pub(crate) fn resolve_merkle_tenant_scope(
     )
 }
 
-/// Resolve the branch catalog tenant namespace for a SQL or REST branch operation.
+/// Return the caller's pre-upgrade bare branch tenant key if and only if:
+/// 1. It is not the reserved unscoped admin `"default"` namespace and contains no `'='`, AND
+/// 2. No role with a different canonical RLS scope in `all_policies` uses that bare value on
+///    `spans` / `*`.
 ///
-/// For roles bound by row-level security policies on `spans` / `*`, the namespace includes both
-/// the normalized RLS column name and value (for example `project_id=t-A` or `org_id=t-A`, sorted
-/// and `;`-joined when multiple predicates apply). That prevents collisions between roles scoped
-/// on different columns with the same value and ensures an RLS-scoped role can never resolve to
-/// the unscoped admin `default` namespace.
-pub(crate) fn resolve_branch_tenant_scope(
+/// This keeps existing single-column and admin-created bare branches reachable across upgrade
+/// while guaranteeing roles on different RLS columns (or `project_id = 'default'`) never collide.
+pub(crate) fn legacy_bare_branch_tenant_if_unambiguous(
+    all_policies: &[RlsPolicy],
+    oidc_col: Option<&str>,
+    canonical: &str,
+    pairs: &[(String, String)],
+    requested_bare: Option<&str>,
+) -> Option<String> {
+    let candidate: String = if let Some(req) = requested_bare
+        && !req.contains('=')
+        && pairs.iter().any(|(_, v)| v == req)
+    {
+        req.to_string()
+    } else {
+        let mut prioritized: Vec<(u8, &str)> = Vec::new();
+        let mut other_cols: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (col, val) in pairs {
+            let prio = match col.as_str() {
+                "tenant_id" => Some(0),
+                "project_id" => Some(1),
+                "org_id" => Some(2),
+                "workspace_id" => Some(3),
+                "customer_id" => Some(4),
+                "user_id" => Some(5),
+                c if oidc_col == Some(c) => Some(6),
+                _ => None,
+            };
+            if let Some(p) = prio {
+                prioritized.push((p, val.as_str()));
+            } else {
+                other_cols.entry(col.as_str()).or_default().push(val.as_str());
+            }
+        }
+        prioritized.sort_by_key(|(p, _)| *p);
+        if let Some((_, v)) = prioritized.first() {
+            (*v).to_string()
+        } else if other_cols.len() == 1
+            && let Some((_, vals)) = other_cols.into_iter().next()
+            && let Some(v) = vals.first()
+        {
+            (*v).to_string()
+        } else {
+            return None;
+        }
+    };
+
+    if candidate.is_empty()
+        || candidate == crate::storage::branching::DEFAULT_TENANT_ID
+        || candidate.contains('=')
+        || candidate == canonical
+    {
+        return None;
+    }
+
+    let mut by_role: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for p in all_policies {
+        if p.table_name == "spans" || p.table_name == "*" {
+            let col_low = p.filter_column.trim().to_ascii_lowercase();
+            let val = p.filter_value.trim().to_string();
+            if !col_low.is_empty() && !val.is_empty() {
+                by_role
+                    .entry(p.role_name.to_ascii_lowercase())
+                    .or_default()
+                    .push((col_low, val));
+            }
+        }
+    }
+    for mut rpairs in by_role.into_values() {
+        rpairs.sort();
+        rpairs.dedup();
+        let other_canonical = rpairs
+            .iter()
+            .map(|(c, v)| format!("{c}={v}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        if other_canonical != canonical && rpairs.iter().any(|(_, v)| v == &candidate) {
+            return None;
+        }
+    }
+
+    Some(candidate)
+}
+
+/// Resolve the branch catalog tenant namespace (canonical column-qualified key plus optional
+/// unambiguous legacy bare-value fallback) for a SQL or REST branch operation.
+///
+/// Below [`crate::cluster::apply_level::LEVEL_BRANCH_QUALIFIED_TENANT`] during replicated apply,
+/// preserves the level-1 bare-value resolver for mixed-version Raft parity.
+pub(crate) fn resolve_branch_tenant_scope_full(
     db: &TrajectDb,
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<Option<crate::engine::BranchTenantScope>> {
+    if crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_BRANCH_QUALIFIED_TENANT,
+    ) {
+        return Ok(
+            resolve_merkle_tenant_scope(db, requested_tenant, active_role)?.map(|t| {
+                crate::engine::BranchTenantScope {
+                    canonical: t,
+                    legacy_bare: None,
+                }
+            }),
+        );
+    }
+
     let req_clean: Option<String> = match requested_tenant {
         Some(raw) => {
             let t = raw.trim();
@@ -13556,7 +13698,10 @@ pub(crate) fn resolve_branch_tenant_scope(
     };
 
     let Some(role_name) = active_role else {
-        return Ok(req_clean);
+        return Ok(req_clean.map(|c| crate::engine::BranchTenantScope {
+            canonical: c,
+            legacy_bare: None,
+        }));
     };
 
     let guard = db
@@ -13569,7 +13714,10 @@ pub(crate) fn resolve_branch_tenant_scope(
         )));
     };
     if role.is_superuser {
-        return Ok(req_clean);
+        return Ok(req_clean.map(|c| crate::engine::BranchTenantScope {
+            canonical: c,
+            legacy_bare: None,
+        }));
     }
 
     if !role.allows_table("spans") {
@@ -13603,7 +13751,8 @@ pub(crate) fn resolve_branch_tenant_scope(
             .join(";");
         if let Some(ref req) = req_clean {
             let allowed = req == &canonical
-                || (pairs.len() == 1 && req == &pairs[0].1);
+                || pairs.iter().any(|(_, val)| val == req)
+                || pairs.iter().any(|(col, val)| req == &format!("{col}={val}"));
             if !allowed {
                 return Err(DbError::PermissionDenied(format!(
                     "role '{}' cannot query tenant '{}' outside its RLS tenant scope",
@@ -13611,7 +13760,22 @@ pub(crate) fn resolve_branch_tenant_scope(
                 )));
             }
         }
-        return Ok(Some(canonical));
+        let oidc_col = db
+            .oidc_verifier()
+            .config_snapshot()
+            .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let legacy_bare = legacy_bare_branch_tenant_if_unambiguous(
+            &all_policies,
+            oidc_col.as_deref(),
+            &canonical,
+            &pairs,
+            req_clean.as_deref(),
+        );
+        return Ok(Some(crate::engine::BranchTenantScope {
+            canonical,
+            legacy_bare,
+        }));
     }
 
     if !role.can_admin && !all_policies.is_empty() {
@@ -13621,7 +13785,25 @@ pub(crate) fn resolve_branch_tenant_scope(
         )));
     }
 
-    Ok(req_clean)
+    Ok(req_clean.map(|c| crate::engine::BranchTenantScope {
+        canonical: c,
+        legacy_bare: None,
+    }))
+}
+
+fn resolve_branch_tenant_scope_required(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<crate::engine::BranchTenantScope> {
+    Ok(
+        resolve_branch_tenant_scope_full(db, requested_tenant, active_role)?.unwrap_or_else(|| {
+            crate::engine::BranchTenantScope {
+                canonical: crate::storage::branching::DEFAULT_TENANT_ID.to_string(),
+                legacy_bare: None,
+            }
+        }),
+    )
 }
 
 /// Fail-closed RBAC + RLS + explicit `allowed_tables` resolver for Zero-ETL external lakehouse
@@ -29990,6 +30172,9 @@ fn execute_select_leaf_inner(
                 )));
             }
             if bare == "query_log"
+                && !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+                )
                 && guard
                     .all_policies_effective()?
                     .iter()
@@ -30041,6 +30226,9 @@ fn execute_select_leaf_inner(
             )));
         }
         if !role.is_superuser
+            && !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+            )
             && (matches!(&stmt.from, TableRef::QueryLog)
                 || matches!(
                     table_name_lower.as_str(),
@@ -30231,8 +30419,8 @@ fn execute_select_leaf_inner(
         .filter(|&b| b != crate::storage::branching::MAIN_BRANCH)
         .map(str::to_string);
     if let Some(ref br_name) = non_main_branch {
-        let br_tenant = resolve_branch_tenant_scope(db, None, active_role)?
-            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+        let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
         let _ = db.branches.get_branch(br_name, &br_tenant)?;
     }
     let is_stateless_s3 = db.is_stateless_s3();
@@ -33318,8 +33506,8 @@ fn execute_select_leaf_inner(
     }
 
     if let Some(ref br_name) = non_main_branch {
-        let br_tenant = resolve_branch_tenant_scope(db, None, active_role)?
-            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+        let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
         let view = db.branches.resolve_branch_view(
             br_name,
             &br_tenant,
@@ -33835,8 +34023,8 @@ fn execute_select_leaf_inner(
                     guard.eval_lsm.query_scores_filtered(&eff_filter)?
                 };
                 if let Some(ref br_name) = non_main_branch {
-                    let br_tenant = resolve_branch_tenant_scope(db, None, active_role)?
-                        .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                    let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+                    let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
                     let view = db.branches.resolve_branch_view(br_name, &br_tenant, &[], &scores)?;
                     scores = view.evals;
                 }
@@ -58892,22 +59080,37 @@ fn try_custom_table_fast_agg(
         (!s.is_empty()).then(|| Arc::new(s))
     };
 
+    let propagate_caller_ctx = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_FAST_AGG_CALLER_CONTEXT,
+    );
     if !having_pushed_down && let Some(ref hav_rw) = having_rw {
-        let mut hav_extras = eval_ctx_extras_from_qctx(qctx);
+        let mut hav_extras = if propagate_caller_ctx {
+            ctx.extras.clone().or_else(|| eval_ctx_extras_from_qctx(qctx))
+        } else {
+            eval_ctx_extras_from_qctx(qctx)
+        };
         if let Some(ref ns_cols) = fast_raw_ns_cols {
             hav_extras
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let hav_ctx = EvalContext {
-            dictionaries: ctx.dictionaries.clone(),
-            caller_tenant: ctx.caller_tenant.clone(),
-            is_admin: ctx.is_admin,
-            db: ctx.db.clone(),
-            active_role: ctx.active_role.clone(),
-            normalize_otel_trace_id: false,
-            extras: hav_extras,
-            ..EvalContext::default()
+        let hav_ctx = if propagate_caller_ctx {
+            EvalContext {
+                dictionaries: ctx.dictionaries.clone(),
+                caller_tenant: ctx.caller_tenant.clone(),
+                is_admin: ctx.is_admin,
+                db: ctx.db.clone(),
+                active_role: ctx.active_role.clone(),
+                normalize_otel_trace_id: false,
+                extras: hav_extras,
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: hav_extras,
+                ..EvalContext::default()
+            }
         };
         let mut synth = BTreeMap::new();
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
@@ -58978,21 +59181,33 @@ fn try_custom_table_fast_agg(
             rows.push(r);
         }
     } else if has_derived_proj {
-        let mut proj_extras = eval_ctx_extras_from_qctx(qctx);
+        let mut proj_extras = if propagate_caller_ctx {
+            ctx.extras.clone().or_else(|| eval_ctx_extras_from_qctx(qctx))
+        } else {
+            eval_ctx_extras_from_qctx(qctx)
+        };
         if let Some(ref ns_cols) = fast_raw_ns_cols {
             proj_extras
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let proj_ctx = EvalContext {
-            dictionaries: ctx.dictionaries.clone(),
-            caller_tenant: ctx.caller_tenant.clone(),
-            is_admin: ctx.is_admin,
-            db: ctx.db.clone(),
-            active_role: ctx.active_role.clone(),
-            normalize_otel_trace_id: false,
-            extras: proj_extras,
-            ..EvalContext::default()
+        let proj_ctx = if propagate_caller_ctx {
+            EvalContext {
+                dictionaries: ctx.dictionaries.clone(),
+                caller_tenant: ctx.caller_tenant.clone(),
+                is_admin: ctx.is_admin,
+                db: ctx.db.clone(),
+                active_role: ctx.active_role.clone(),
+                normalize_otel_trace_id: false,
+                extras: proj_extras,
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: proj_extras,
+                ..EvalContext::default()
+            }
         };
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
         let a_names: Vec<String> = (0..fast_aggs.len()).map(|i| format!("__fa_{i}")).collect();
@@ -103589,18 +103804,39 @@ fn ensure_set_role_supported(
     qctx: &QueryExecutionContext,
     stmt: &Statement,
 ) -> Result<()> {
+    let unsupported_listener = qctx.clickhouse_dialect
+        || session_id.starts_with(crate::engine::STATELESS_TX_SESSION_PREFIX)
+        || session_id.starts_with("chtcp-");
     match stmt {
         Statement::Explain(inner)
         | Statement::ExplainAnalyze(inner)
         | Statement::ExplainEstimate(inner) => ensure_set_role_supported(session_id, qctx, inner),
-        Statement::SetRole { .. }
-            if qctx.clickhouse_dialect
-                || session_id.starts_with(crate::engine::STATELESS_TX_SESSION_PREFIX) =>
-        {
-            Err(DbError::InvalidArgument(
-                "SQLSTATE 0A000: feature not supported — SET ROLE and RESET ROLE are not supported on this listener; authenticate with a credential bound to the target role".into(),
-            ))
+        Statement::PrepareStmt { sql_template, .. } if unsupported_listener => {
+            let dialect = if qctx.clickhouse_dialect {
+                crate::query::lexer::SqlDialect::ClickHouse
+            } else {
+                crate::query::lexer::SqlDialect::Standard
+            };
+            if let Ok(inner) = crate::query::parser::parse_query_with_dialect(sql_template, dialect)
+            {
+                ensure_set_role_supported(session_id, qctx, &inner)?;
+            } else {
+                let words: Vec<&str> = sql_template.split_whitespace().take(2).collect();
+                if words.len() == 2
+                    && (words[0].eq_ignore_ascii_case("SET")
+                        || words[0].eq_ignore_ascii_case("RESET"))
+                    && words[1].eq_ignore_ascii_case("ROLE")
+                {
+                    return Err(DbError::InvalidArgument(
+                        "SQLSTATE 0A000: feature not supported — SET ROLE and RESET ROLE are not supported on this listener; authenticate with a credential bound to the target role".into(),
+                    ));
+                }
+            }
+            Ok(())
         }
+        Statement::SetRole { .. } if unsupported_listener => Err(DbError::InvalidArgument(
+            "SQLSTATE 0A000: feature not supported — SET ROLE and RESET ROLE are not supported on this listener; authenticate with a credential bound to the target role".into(),
+        )),
         _ => Ok(()),
     }
 }

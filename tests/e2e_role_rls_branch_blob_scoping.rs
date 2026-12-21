@@ -1,37 +1,50 @@
 //! Integration tests covering:
 //! 1. Runtime `DROP ROLE admin` revoking the first bare `--api-keys-file` credential across HTTP,
-//!    ClickHouse HTTP, PGwire SCRAM (all aliases), ClickHouse Native TCP, and MCP.
+//!    ClickHouse HTTP, PGwire SCRAM (all aliases), ClickHouse Native TCP, Arrow Flight SQL, and MCP.
 //! 2. ClickHouse Native TCP, ClickHouse HTTP (with and without `session_id`), and stateless HTTP
-//!    refusing `SET ROLE` and `RESET ROLE` instead of acknowledging them without effect.
+//!    refusing `SET ROLE`, `RESET ROLE`, `EXPLAIN`, and `PREPARE`/`EXECUTE` wrappers instead of
+//!    acknowledging them without effect, while preserving replicated migration replay.
 //! 3. RLS-bound non-superuser `can_admin` roles being scoped or refused on whole-store trace
-//!    deletion, shard export/import/prune, WAL replication, SSE stream, query logs, and kill query.
+//!    deletion, `PURGE TRACE` (zero-row no-op without existence oracle), shard export/import/prune,
+//!    WAL replication, SSE stream, query logs, and kill query, while keeping pre-upgrade blob access.
 //! 4. `POST /api/v1/blobs` reporting deterministic FastCDC `chunk_count` independently across
 //!    tenants for non-owner uploads.
-//! 5. Branch catalog tenant scoping preserving the RLS column name and isolating RLS values from
-//!    the unscoped admin `default` namespace.
+//! 5. Branch catalog tenant scoping preserving the RLS column name (including rehydrate REST/MCP),
+//!    isolating RLS values from the unscoped admin `default` namespace, preserving unambiguous
+//!    pre-upgrade bare branches, and accepting multi-policy explicit `TENANT` values.
 //! 6. `currentUser()` / `current_user()` (including wrapped expressions and `HAVING`) returning
 //!    the authenticated caller's role in global aggregate queries without `GROUP BY`.
+//! 7. Multi-Raft apply-level gating (level 1 vs level 2) and follower deterministic 403 recording.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use trajectdb::cluster::apply_level::ApplyLevelScope;
+use trajectdb::cluster::multi_raft::{
+    MultiRaftCmd, ReplicatedPrincipal, ShardRaftConfig, ShardRaftGroup,
+};
+use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
 use trajectdb::codec::base64::{base64_decode, base64_encode};
 use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::codec::protobuf::ProtoWriter;
 use trajectdb::crypto::blake3::{hmac_sha256, sha256};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
-use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
 use trajectdb::security::{pbkdf2_hmac_sha256, RlsPolicy, RoleDef};
 use trajectdb::server::clickhouse_tcp::{
     read_ch_string, read_varint, write_ch_string, write_varint, CH_ERR_ACCESS_DENIED,
     CH_ERR_AUTHENTICATION_FAILED,
 };
-use trajectdb::server::http::spawn_server;
+use trajectdb::server::grpc::FLIGHT_SQL_CMD_STATEMENT_QUERY;
+use trajectdb::server::http::{spawn_server, HttpRequest};
+use trajectdb::server::routes::{authenticate_http_request, handle_request_with_principal};
 
 struct DirGuard(PathBuf);
 impl DirGuard {
@@ -193,6 +206,35 @@ fn parse_pg_error(body: &[u8]) -> (String, String) {
         i += end + 1;
     }
     (code, msg)
+}
+
+fn pg_open_connect(port: u16, user: &str) -> TcpStream {
+    let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect pgwire");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&196608u32.to_be_bytes());
+    if !user.is_empty() {
+        startup.extend_from_slice(format!("user\0{user}\0").as_bytes());
+    }
+    startup.extend_from_slice(b"database\0default\0\0");
+    s.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    s.write_all(&startup).unwrap();
+    s.flush().unwrap();
+
+    loop {
+        let (tag, body) = pg_read_msg(&mut s);
+        match tag {
+            b'R' => assert_eq!(
+                u32::from_be_bytes(body[0..4].try_into().unwrap()),
+                0,
+                "expected AuthenticationOk in open mode"
+            ),
+            b'Z' => return s,
+            b'E' => panic!("PGwire open-mode startup error: {:?}", parse_pg_error(&body)),
+            _ => {}
+        }
+    }
 }
 
 fn pg_scram_connect(port: u16, user: &str, password: &str) -> Result<TcpStream, (String, String)> {
@@ -550,13 +592,224 @@ fn ch_tcp_query(port: u16, password: &str, sql: &str) -> Result<Vec<Vec<String>>
     }
 }
 
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const FRAME_DATA: u8 = 0x00;
+const FRAME_HEADERS: u8 = 0x01;
+const FRAME_SETTINGS: u8 = 0x04;
+const FLAG_END_STREAM: u8 = 0x01;
+const FLAG_ACK: u8 = 0x01;
+const FLAG_END_HEADERS: u8 = 0x04;
+
+fn write_h2_frame(
+    s: &mut TcpStream,
+    ftype: u8,
+    flags: u8,
+    stream_id: u32,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let len = payload.len();
+    let hdr = [
+        ((len >> 16) & 0xff) as u8,
+        ((len >> 8) & 0xff) as u8,
+        (len & 0xff) as u8,
+        ftype,
+        flags,
+        ((stream_id >> 24) & 0x7f) as u8,
+        ((stream_id >> 16) & 0xff) as u8,
+        ((stream_id >> 8) & 0xff) as u8,
+        (stream_id & 0xff) as u8,
+    ];
+    s.write_all(&hdr)?;
+    if !payload.is_empty() {
+        s.write_all(payload)?;
+    }
+    Ok(())
+}
+
+type H2Frame = (u8, u8, u32, Vec<u8>);
+
+fn read_h2_frame(s: &mut TcpStream) -> std::io::Result<Option<H2Frame>> {
+    let mut hdr = [0u8; 9];
+    if s.read_exact(&mut hdr).is_err() {
+        return Ok(None);
+    }
+    let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+    let ftype = hdr[3];
+    let flags = hdr[4];
+    let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        s.read_exact(&mut payload)?;
+    }
+    Ok(Some((ftype, flags, sid, payload)))
+}
+
+fn hpack_encode_int(out: &mut Vec<u8>, prefix_bits: u8, prefix_mask: u8, mut val: usize) {
+    let max_prefix = (1usize << prefix_bits) - 1;
+    if val < max_prefix {
+        out.push(prefix_mask | (val as u8));
+    } else {
+        out.push(prefix_mask | (max_prefix as u8));
+        val -= max_prefix;
+        while val >= 128 {
+            out.push(((val & 0x7f) as u8) | 0x80);
+            val >>= 7;
+        }
+        out.push(val as u8);
+    }
+}
+
+fn hpack_encode_literal(out: &mut Vec<u8>, name: &str, value: &str) {
+    out.push(0x00);
+    hpack_encode_int(out, 7, 0x00, name.len());
+    out.extend_from_slice(name.as_bytes());
+    hpack_encode_int(out, 7, 0x00, value.len());
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn hpack_decode_int(data: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<usize> {
+    if *pos >= data.len() {
+        return None;
+    }
+    let mask = ((1u16 << prefix_bits) - 1) as u8;
+    let mut val = (data[*pos] & mask) as usize;
+    *pos += 1;
+    if val < mask as usize {
+        return Some(val);
+    }
+    let mut shift = 0u32;
+    loop {
+        if *pos >= data.len() || shift > 28 {
+            return None;
+        }
+        let b = data[*pos];
+        *pos += 1;
+        val += ((b & 0x7f) as usize) << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+}
+
+fn hpack_decode_string(data: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos >= data.len() {
+        return None;
+    }
+    let len = hpack_decode_int(data, pos, 7)?;
+    if *pos + len > data.len() {
+        return None;
+    }
+    let s = String::from_utf8(data[*pos..*pos + len].to_vec()).ok()?;
+    *pos += len;
+    Some(s)
+}
+
+fn decode_h2_headers(data: &[u8], out: &mut HashMap<String, String>) {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let b = data[pos];
+        if (b & 0x80) != 0 {
+            let idx = hpack_decode_int(data, &mut pos, 7).unwrap_or(0);
+            if idx == 8 {
+                out.insert(":status".into(), "200".into());
+            }
+        } else if (b & 0x40) != 0 {
+            let idx = hpack_decode_int(data, &mut pos, 6).unwrap_or(0);
+            let name = if idx == 0 {
+                hpack_decode_string(data, &mut pos).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let val = hpack_decode_string(data, &mut pos).unwrap_or_default();
+            if !name.is_empty() {
+                out.insert(name.to_ascii_lowercase(), val);
+            }
+        } else if (b & 0x20) != 0 {
+            let _ = hpack_decode_int(data, &mut pos, 5);
+        } else {
+            let idx = hpack_decode_int(data, &mut pos, 4).unwrap_or(0);
+            let name = if idx == 0 {
+                hpack_decode_string(data, &mut pos).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let val = hpack_decode_string(data, &mut pos).unwrap_or_default();
+            if !name.is_empty() {
+                out.insert(name.to_ascii_lowercase(), val);
+            }
+        }
+    }
+}
+
+fn flight_sql_get_flight_info(grpc_port: u16, api_key: Option<&str>, sql: &str) -> (u32, String) {
+    let mut stmt = ProtoWriter::new();
+    stmt.write_string(1, sql);
+    let mut any = ProtoWriter::new();
+    any.write_string(1, FLIGHT_SQL_CMD_STATEMENT_QUERY);
+    any.write_bytes(2, &stmt.into_bytes());
+    let mut desc = ProtoWriter::new();
+    desc.write_varint(1, 2); // CMD
+    desc.write_bytes(2, &any.into_bytes());
+    let proto = desc.into_bytes();
+
+    let mut msg = Vec::with_capacity(5 + proto.len());
+    msg.push(0);
+    msg.extend_from_slice(&(proto.len() as u32).to_be_bytes());
+    msg.extend_from_slice(&proto);
+
+    let mut s = TcpStream::connect(format!("127.0.0.1:{grpc_port}")).expect("connect grpc");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(H2_PREFACE).unwrap();
+    write_h2_frame(&mut s, FRAME_SETTINGS, 0, 0, &[]).unwrap();
+
+    let mut hdrs = Vec::new();
+    hpack_encode_literal(&mut hdrs, ":method", "POST");
+    hpack_encode_literal(&mut hdrs, ":scheme", "http");
+    hpack_encode_literal(
+        &mut hdrs,
+        ":path",
+        "/arrow.flight.protocol.FlightService/GetFlightInfo",
+    );
+    hpack_encode_literal(&mut hdrs, "content-type", "application/grpc");
+    if let Some(k) = api_key {
+        hpack_encode_literal(&mut hdrs, "authorization", &format!("Bearer {k}"));
+    }
+    write_h2_frame(&mut s, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdrs).unwrap();
+    write_h2_frame(&mut s, FRAME_DATA, FLAG_END_STREAM, 1, &msg).unwrap();
+    s.flush().unwrap();
+
+    let mut resp_hdrs = HashMap::new();
+    while let Ok(Some((ftype, flags, sid, payload))) = read_h2_frame(&mut s) {
+        if ftype == FRAME_SETTINGS && (flags & FLAG_ACK) == 0 {
+            let _ = write_h2_frame(&mut s, FRAME_SETTINGS, FLAG_ACK, 0, &[]);
+            let _ = s.flush();
+        } else if sid == 1 && ftype == FRAME_HEADERS {
+            decode_h2_headers(&payload, &mut resp_hdrs);
+            if (flags & FLAG_END_STREAM) != 0 {
+                break;
+            }
+        } else if sid == 1 && ftype == FRAME_DATA && (flags & FLAG_END_STREAM) != 0 {
+            break;
+        }
+    }
+    let status = resp_hdrs
+        .get("grpc-status")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(99);
+    let message = resp_hdrs.get("grpc-message").cloned().unwrap_or_default();
+    (status, message)
+}
+
 fn spawn_serve(
     data_dir: &std::path::Path,
     keys_file: Option<&std::path::Path>,
-) -> (ChildGuard, u16, u16, u16) {
+) -> (ChildGuard, u16, u16, u16, u16) {
     let http_port = free_port();
     let pg_port = free_port();
     let ch_port = free_port();
+    let grpc_port = free_port();
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let mut cmd = Command::new(bin);
     cmd.env_remove("TRAJECTDB_API_KEYS")
@@ -571,6 +824,8 @@ fn spawn_serve(
             &format!("127.0.0.1:{pg_port}"),
             "--clickhouse-tcp-port",
             &format!("{ch_port}"),
+            "--grpc-bind",
+            &format!("127.0.0.1:{grpc_port}"),
             "--workers",
             "4",
             "--scrub-interval-secs",
@@ -581,12 +836,12 @@ fn spawn_serve(
     }
     let mut guard = ChildGuard(Some(
         cmd.stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .expect("spawn trajectdb serve"),
     ));
-    wait_ports(&[http_port, pg_port, ch_port], &mut guard);
-    (guard, http_port, pg_port, ch_port)
+    wait_ports(&[http_port, pg_port, ch_port, grpc_port], &mut guard);
+    (guard, http_port, pg_port, ch_port, grpc_port)
 }
 
 fn make_span(tid: TraceId, project: &str, name: &str, org: Option<&str>) -> Span {
@@ -630,10 +885,17 @@ fn bare_admin_key_revoked_after_drop_role_admin() {
         };
         fs::write(&keys_path, format!("{first_line}\nops:{k2}\n")).unwrap();
 
-        let (mut srv, http_port, pg_port, ch_port) = spawn_serve(&dir.0, Some(&keys_path));
+        let (mut srv, http_port, pg_port, ch_port, grpc_port) =
+            spawn_serve(&dir.0, Some(&keys_path));
         let addr = format!("127.0.0.1:{http_port}");
 
-        // Before DROP ROLE admin: K1 creates superuser boss.
+        // Before DROP ROLE admin: K1 authenticates on Flight SQL too and creates superuser boss.
+        let (gst_pre, gmsg_pre) =
+            flight_sql_get_flight_info(grpc_port, Some(k1), "SELECT currentUser() AS u");
+        assert_eq!(
+            gst_pre, 0,
+            "Flight SQL must accept active admin key before drop (named={named}): {gmsg_pre}"
+        );
         let (st, body) = http_sql(
             &addr,
             Some(k1),
@@ -701,7 +963,21 @@ fn bare_admin_key_revoked_after_drop_role_admin() {
             "expected CH auth error 516 (named={named}), got {code}: {msg}"
         );
 
-        // Control: boss still authenticates and ghost was never created.
+        // Flight SQL gRPC must reject K1 with UNAUTHENTICATED (status 16) for both bare & named.
+        let (gst, gmsg) =
+            flight_sql_get_flight_info(grpc_port, Some(k1), "SELECT currentUser() AS u");
+        assert_eq!(
+            gst, 16,
+            "Flight SQL must reject dropped admin key with GRPC_UNAUTHENTICATED (16) (named={named}), got {gst}: {gmsg}"
+        );
+
+        // Control: boss still authenticates across HTTP and Flight SQL, and ghost was never created.
+        let (gst_boss, gmsg_boss) =
+            flight_sql_get_flight_info(grpc_port, Some(kb), "SELECT currentUser() AS u");
+        assert_eq!(
+            gst_boss, 0,
+            "boss Flight SQL control failed (named={named}): {gmsg_boss}"
+        );
         let (st, body) = http_sql(&addr, Some(kb), "SHOW ROLES");
         assert_eq!(st, 200, "boss SHOW ROLES failed: {body}");
         assert!(
@@ -729,7 +1005,7 @@ fn clickhouse_native_and_http_refuse_set_role_and_reset_role() {
         } else {
             None
         };
-        let (mut srv, http_port, _pg_port, ch_port) = spawn_serve(&dir.0, kf);
+        let (mut srv, http_port, pg_port, ch_port, _grpc_port) = spawn_serve(&dir.0, kf);
         let addr = format!("127.0.0.1:{http_port}");
         let auth = keyed.then_some(admin_key);
         let ch_pw = if keyed { admin_key } else { "" };
@@ -758,13 +1034,16 @@ fn clickhouse_native_and_http_refuse_set_role_and_reset_role() {
             200
         );
 
-        // On ClickHouse Native TCP, SET ROLE (existing or unknown), RESET ROLE, and EXPLAIN
-        // wrappers must return an exception rather than succeeding without switching roles.
+        // On ClickHouse Native TCP, SET ROLE (existing or unknown), RESET ROLE, EXPLAIN, and
+        // PREPARE wrappers must return an exception rather than succeeding without switching roles.
         for stmt in [
             "SET ROLE tenant_a",
             "SET ROLE no_such_role_xyz",
             "RESET ROLE",
             "EXPLAIN ANALYZE SET ROLE tenant_a",
+            "PREPARE p_sr AS SET ROLE tenant_a",
+            "PREPARE p_rr AS RESET ROLE",
+            "PREPARE p_ex AS EXPLAIN SET ROLE tenant_a",
         ] {
             let err = ch_tcp_query(ch_port, ch_pw, stmt).expect_err(&format!(
                 "ClickHouse Native TCP must refuse `{stmt}` (keyed={keyed})"
@@ -775,12 +1054,32 @@ fn clickhouse_native_and_http_refuse_set_role_and_reset_role() {
             );
         }
 
-        // On ClickHouse HTTP (with and without session_id), SET ROLE and RESET ROLE must also fail.
+        // Even if a SET ROLE statement is prepared on PGwire, EXECUTE on ClickHouse Native TCP
+        // and ClickHouse HTTP must still refuse it instead of acknowledging without effect.
+        if !keyed {
+            let mut pg = pg_open_connect(pg_port, "admin");
+            let _ = pg_query(&mut pg, "PREPARE pg_sr AS SET ROLE tenant_a").unwrap();
+            let err = ch_tcp_query(ch_port, ch_pw, "EXECUTE pg_sr")
+                .expect_err("ClickHouse Native TCP must refuse EXECUTE of prepared SET ROLE");
+            assert_ne!(err.0, 0, "expected non-zero ClickHouse error, got {err:?}");
+            let (st, body) = http_req(&addr, "POST", "/?session_id=s1", auth, Some("EXECUTE pg_sr"));
+            assert!(
+                st >= 400,
+                "ClickHouse HTTP must refuse EXECUTE of prepared SET ROLE, got {st}: {body}"
+            );
+        }
+
+        // On ClickHouse HTTP (with and without session_id), SET ROLE, RESET ROLE, and PREPARE must fail.
         for path in [
             "/?session_id=s1",
             "/",
         ] {
-            for stmt in ["SET ROLE tenant_a", "SET ROLE no_such_role_xyz", "RESET ROLE"] {
+            for stmt in [
+                "SET ROLE tenant_a",
+                "SET ROLE no_such_role_xyz",
+                "RESET ROLE",
+                "PREPARE p_ch_sr AS SET ROLE tenant_a",
+            ] {
                 let (st, body) = http_req(&addr, "POST", path, auth, Some(stmt));
                 assert!(
                     st >= 400,
@@ -898,12 +1197,25 @@ fn rls_bound_admin_role_enforces_tenant_scope_on_whole_store_routes() {
         let mut sp_b = make_span(tid_b, "B", "span-b-secret", None);
         sp_b.status = SpanStatus::Error;
         db.ingest_spans(vec![sp_a, sp_b]).unwrap();
+        // Simulate a blob uploaded by tadmin prior to upgrade (owned by `scope:admin`).
+        let legacy_blob = db.put_blob_fastcdc(b"legacy-tadmin-pre-upgrade-blob").unwrap();
+        db.media_acl()
+            .grant_owners(&legacy_blob.blob_hash.to_hex(), &["scope:admin".to_string()])
+            .unwrap();
         db.flush().unwrap();
     }
 
+    let legacy_blob_hash = {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.put_blob_fastcdc(b"legacy-tadmin-pre-upgrade-blob")
+            .unwrap()
+            .blob_hash
+            .to_hex()
+    };
+
     let keys_path = dir.0.join("keys.txt");
     fs::write(&keys_path, format!("admin:{su_key}\n")).unwrap();
-    let (mut srv, http_port, pg_port, ch_port) = spawn_serve(&dir.0, Some(&keys_path));
+    let (mut srv, http_port, pg_port, ch_port, _grpc_port) = spawn_serve(&dir.0, Some(&keys_path));
     let addr = format!("127.0.0.1:{http_port}");
 
     // Run a query as tenant B so B's SQL text is recorded in query_log.
@@ -927,7 +1239,8 @@ fn rls_bound_admin_role_enforces_tenant_scope_on_whole_store_routes() {
     assert!(body.contains("\"A\""), "expected tenant A row: {body}");
     assert!(!body.contains("\"B\""), "must not see tenant B row: {body}");
 
-    // 1. Cross-tenant trace delete, PURGE TRACE, and shard/prune_traces MUST be rejected (403).
+    // 1. Cross-tenant trace delete and shard/prune_traces MUST be rejected (403); PURGE TRACE
+    //    MUST be a 0-row no-op indistinguishable from a nonexistent trace (no existence oracle).
     let (st, body) = http_req(
         &addr,
         "DELETE",
@@ -937,12 +1250,40 @@ fn rls_bound_admin_role_enforces_tenant_scope_on_whole_store_routes() {
     );
     assert_eq!(st, 403, "DELETE foreign trace must return 403: {body}");
 
-    let (st, body) = http_sql(
+    let missing_tid = TraceId::new_random();
+    let (st_pb, body_pb) = http_sql(
         &addr,
         Some(tadmin_key),
         &format!("PURGE TRACE '{}'", tid_b.to_hex()),
     );
-    assert_eq!(st, 403, "PURGE TRACE foreign trace must return 403: {body}");
+    let (st_pm, body_pm) = http_sql(
+        &addr,
+        Some(tadmin_key),
+        &format!("PURGE TRACE '{}'", missing_tid.to_hex()),
+    );
+    assert_eq!(st_pb, 200, "PURGE TRACE foreign trace should be 0-row no-op: {body_pb}");
+    assert_eq!(st_pm, 200, "PURGE TRACE missing trace failed: {body_pm}");
+    assert_eq!(
+        json::parse(&body_pb)
+            .unwrap()
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .and_then(|r| r.first())
+            .and_then(|r| r.get("spans_purged"))
+            .and_then(|v| v.as_i64()),
+        Some(0),
+        "PURGE TRACE foreign trace must purge 0 spans: {body_pb}"
+    );
+    assert_eq!(
+        json::parse(&body_pm)
+            .unwrap()
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .and_then(|r| r.first())
+            .and_then(|r| r.get("spans_purged"))
+            .and_then(|v| v.as_i64()),
+        Some(0),
+    );
 
     let prune_body = format!(r#"{{"trace_ids":["{}"]}}"#, tid_b.to_hex());
     let (st, body) = http_req(
@@ -967,20 +1308,41 @@ fn rls_bound_admin_role_enforces_tenant_scope_on_whole_store_routes() {
     );
     assert_eq!(st, 403, "shard/import must return 403: {body}");
 
-    // 3. Whole-store reads (shard/export, export_scores, replication/wal, stream, GET foreign trace) -> 403.
+    // 3. Whole-store reads (shard/export, export_scores, replication/wal, stream, admin/audit) -> 403.
     for path in [
         "/api/v1/internal/shard/export?offset=0&limit=100",
         "/api/v1/internal/shard/export_scores",
         "/api/v1/replication/wal?from_lsn=0&limit=100",
         "/api/v1/stream?channel=errs",
-        &format!("/api/v1/traces/{}", tid_b.to_hex()),
-        &format!("/api/v1/traces/{}/spans", tid_b.to_hex()),
         "/api/v1/admin/queries",
         "/api/v1/audit/logs",
     ] {
         let (st, body) = http_req(&addr, "GET", path, Some(tadmin_key), None);
         assert_eq!(st, 403, "tadmin GET {path} must return 403: {body}");
     }
+
+    // 3b. Foreign trace GET routes must return 404 (matching a missing trace, no existence oracle).
+    for suffix in ["", "/spans", "/tree", "/cache", "/timeline"] {
+        let foreign_path = format!("/api/v1/traces/{}{suffix}", tid_b.to_hex());
+        let missing_path = format!("/api/v1/traces/{}{suffix}", missing_tid.to_hex());
+        let (st_f, body_f) = http_req(&addr, "GET", &foreign_path, Some(tadmin_key), None);
+        let (st_m, body_m) = http_req(&addr, "GET", &missing_path, Some(tadmin_key), None);
+        assert_eq!(st_f, 404, "tadmin GET {foreign_path} must return 404: {body_f}");
+        assert_eq!(st_m, 404, "tadmin GET {missing_path} must return 404: {body_m}");
+    }
+
+    // 3c. Pre-upgrade blob owned by `scope:admin` remains readable by tadmin after upgrade.
+    let (st_blob, body_blob) = http_req(
+        &addr,
+        "GET",
+        &format!("/api/v1/blobs/{legacy_blob_hash}"),
+        Some(tadmin_key),
+        None,
+    );
+    assert_eq!(
+        st_blob, 200,
+        "tadmin must retain read access to pre-upgrade scope:admin blobs: {body_blob}"
+    );
 
     // 4. Whole-store telemetry SQL & KILL QUERY denied across HTTP, PGwire, and CH Native TCP.
     for sql in [
@@ -1219,10 +1581,30 @@ fn branch_tenant_scope_preserves_rls_column_and_isolates_default() {
         .unwrap();
     }
 
+    let tid_a = TraceId::new_random();
+    let tid_d = TraceId::new_random();
+    let mut sp_a = make_span(tid_a, "t-A", "sa", Some("orgA"));
+    sp_a.input_messages.push(ChatMessage {
+        role: "user".into(),
+        content: "hello from tenant A".into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+        parts: None,
+    });
+    let mut sp_d = make_span(tid_d, "default", "sd", Some("orgD"));
+    sp_d.input_messages.push(ChatMessage {
+        role: "user".into(),
+        content: "hello from default".into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+        parts: None,
+    });
     db.ingest_spans(vec![
-        make_span(TraceId::new_random(), "t-A", "sa", Some("orgA")),
+        sp_a,
         make_span(TraceId::new_random(), "t-B", "sb", Some("orgB")),
-        make_span(TraceId::new_random(), "default", "sd", Some("orgD")),
+        sp_d,
     ])
     .unwrap();
     db.flush().unwrap();
@@ -1288,7 +1670,7 @@ fn branch_tenant_scope_preserves_rls_column_and_isolates_default() {
     assert_eq!(st, 200);
     assert_eq!(json::parse(&body).unwrap().get("count").and_then(|v| v.as_i64()), Some(1));
 
-    // td (project_id = 'default') must NOT see or fork unscoped admin branch adm_unscoped.
+    // td (project_id = 'default') must NOT see, fork, or rehydrate unscoped admin branch adm_unscoped.
     let (st, body) = http_sql(&addr, Some("br-td-key-0123456789"), "SHOW BRANCHES");
     assert_eq!(st, 200);
     assert!(
@@ -1301,6 +1683,52 @@ fn branch_tenant_scope_preserves_rls_column_and_isolates_default() {
         "CREATE BRANCH td_fork FROM adm_unscoped",
     );
     assert!(st >= 400, "td fork of adm_unscoped must fail, got {st}: {body}");
+
+    // Compaction rehydrate (REST + MCP) must also enforce column-qualified branch namespaces.
+    let rehyd_a1 = format!(r#"{{"trace_id":"{}","branch":"a1"}}"#, tid_a.to_hex());
+    let (st, body) = http_req(
+        &addr,
+        "POST",
+        "/api/v1/compaction/rehydrate",
+        Some("br-ta-key-0123456789"),
+        Some(&rehyd_a1),
+    );
+    assert_eq!(st, 200, "ta rehydrate on own branch a1 must succeed: {body}");
+    let (st, body) = http_req(
+        &addr,
+        "POST",
+        "/api/v1/compaction/rehydrate",
+        Some("br-tc-key-0123456789"),
+        Some(&rehyd_a1),
+    );
+    assert!(st >= 400, "tc rehydrate on ta branch a1 must fail, got {st}: {body}");
+
+    let rehyd_adm = format!(r#"{{"trace_id":"{}","branch":"adm_unscoped"}}"#, tid_d.to_hex());
+    let (st, body) = http_req(
+        &addr,
+        "POST",
+        "/api/v1/compaction/rehydrate",
+        Some("br-td-key-0123456789"),
+        Some(&rehyd_adm),
+    );
+    assert!(st >= 400, "td REST rehydrate on adm_unscoped must fail, got {st}: {body}");
+
+    let mcp_rehyd_adm = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"rehydrate_trajectory","arguments":{{"trace_id":"{}","branch":"adm_unscoped"}}}}}}"#,
+        tid_d.to_hex()
+    );
+    let (st, body) = http_req(
+        &addr,
+        "POST",
+        "/mcp",
+        Some("br-td-key-0123456789"),
+        Some(&mcp_rehyd_adm),
+    );
+    assert_eq!(st, 200, "MCP HTTP envelope expected 200: {body}");
+    assert!(
+        body.contains("\"isError\":true"),
+        "td MCP rehydrate on adm_unscoped must return tool error: {body}"
+    );
 
     // Control: tb (project_id = 't-B') gets 403 on explicit TENANT 't-A' and 'project_id=t-A'.
     for bad_t in ["t-A", "project_id=t-A"] {
@@ -1327,7 +1755,7 @@ fn current_user_in_global_aggregate_returns_authenticated_role() {
     let ops_key = "cu-ops-key-0123456789";
     fs::write(&keys_path, format!("admin:{admin_key}\nops:{ops_key}\n")).unwrap();
 
-    let (mut srv, http_port, pg_port, ch_port) = spawn_serve(&dir.0, Some(&keys_path));
+    let (mut srv, http_port, pg_port, ch_port, _grpc_port) = spawn_serve(&dir.0, Some(&keys_path));
     let addr = format!("127.0.0.1:{http_port}");
 
     assert_eq!(
@@ -1429,4 +1857,367 @@ fn current_user_in_global_aggregate_returns_authenticated_role() {
     );
 
     srv.stop();
+}
+
+// =============================================================================
+// 7. Pre-upgrade legacy bare branch compatibility & multi-policy TENANT inputs
+// =============================================================================
+
+#[test]
+fn branch_legacy_catalog_compat_and_multi_policy_tenant() {
+    let dir = DirGuard::new("branch_legacy_multi_pol");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    db.create_role(RoleDef {
+        role_name: "r_legacy".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("leg-role-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_r_legacy".into(),
+        table_name: "spans".into(),
+        role_name: "r_legacy".into(),
+        filter_column: "project_id".into(),
+        filter_value: "legacy_proj".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // Multi-policy role (tenant_id='multi_t' AND user_id='u1').
+    db.create_role(RoleDef {
+        role_name: "r_multi".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("multi-role-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_multi_t".into(),
+        table_name: "spans".into(),
+        role_name: "r_multi".into(),
+        filter_column: "tenant_id".into(),
+        filter_value: "multi_t".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_multi_u".into(),
+        table_name: "spans".into(),
+        role_name: "r_multi".into(),
+        filter_column: "user_id".into(),
+        filter_value: "u1".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // Simulate a pre-upgrade v1.12.0 branch stored under the bare key `legacy_proj`.
+    db.create_branch("old_b", None, "legacy_proj", "pre-upgrade branch")
+        .unwrap();
+
+    let srv = spawn_server(db, "127.0.0.1:0", 2).unwrap();
+    let addr = srv.addr.clone();
+
+    // r_legacy sees, forks, diffs, merges, and drops its pre-upgrade bare branch.
+    let (st, body) = http_sql(&addr, Some("leg-role-key-0123456789"), "SHOW BRANCHES");
+    assert_eq!(st, 200, "r_legacy SHOW BRANCHES failed: {body}");
+    assert!(body.contains("old_b"), "r_legacy must see pre-upgrade old_b: {body}");
+
+    let (st, body) = http_sql(
+        &addr,
+        Some("leg-role-key-0123456789"),
+        "CREATE BRANCH child_b FROM old_b",
+    );
+    assert_eq!(st, 200, "r_legacy fork from pre-upgrade old_b failed: {body}");
+
+    let (st, body) = http_sql(
+        &addr,
+        Some("leg-role-key-0123456789"),
+        "DIFF BRANCH old_b VS child_b",
+    );
+    assert_eq!(st, 200, "r_legacy DIFF old_b VS child_b failed: {body}");
+
+    let (st, body) = http_sql(
+        &addr,
+        Some("leg-role-key-0123456789"),
+        "MERGE BRANCH child_b INTO old_b",
+    );
+    assert_eq!(st, 200, "r_legacy MERGE child_b INTO old_b failed: {body}");
+
+    let (st, body) = http_sql(&addr, Some("leg-role-key-0123456789"), "DROP BRANCH old_b");
+    assert_eq!(st, 200, "r_legacy DROP pre-upgrade old_b failed: {body}");
+
+    // Multi-policy role still accepts explicit TENANT 'multi_t' / 'u1' on SQL and REST.
+    for t in ["multi_t", "u1", "tenant_id=multi_t;user_id=u1"] {
+        let (st, body) = http_sql(
+            &addr,
+            Some("multi-role-key-0123456789"),
+            &format!("SHOW BRANCHES TENANT '{t}'"),
+        );
+        assert_eq!(st, 200, "multi-policy SQL TENANT '{t}' must succeed: {body}");
+        let (st, body) = http_req(
+            &addr,
+            "GET",
+            &format!("/api/v1/branches?tenant={t}"),
+            Some("multi-role-key-0123456789"),
+            None,
+        );
+        assert_eq!(st, 200, "multi-policy REST tenant={t} must succeed: {body}");
+    }
+    let (st, body) = http_sql(
+        &addr,
+        Some("multi-role-key-0123456789"),
+        "SHOW BRANCHES TENANT 'other_t'",
+    );
+    assert_eq!(st, 403, "multi-policy out-of-scope TENANT must return 403: {body}");
+
+    srv.stop();
+}
+
+// =============================================================================
+// 8. Apply-level gates (level 1 vs level 2) & Multi-Raft follower 403 recording
+// =============================================================================
+
+#[test]
+fn apply_level_gates_and_multiraft_follower_deterministic_403() {
+    let dir = DirGuard::new("apply_level_and_follower");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+    let tadmin_key = "mr-tadmin-key-0123456789";
+    let ta_key = "mr-ta-key-0123456789";
+
+    db.create_role(RoleDef {
+        role_name: "tadmin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(tadmin_key.into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_tadmin".into(),
+        table_name: "spans".into(),
+        role_name: "tadmin".into(),
+        filter_column: "project_id".into(),
+        filter_value: "A".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_role(RoleDef {
+        role_name: "ta".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(ta_key.into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_ta".into(),
+        table_name: "spans".into(),
+        role_name: "ta".into(),
+        filter_column: "project_id".into(),
+        filter_value: "t-A".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_role(RoleDef {
+        role_name: "ops".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("mr-ops-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.query("CREATE TABLE t_agg (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t_agg VALUES (1), (2)").unwrap();
+
+    // Replicated migration replay tolerates `SET ROLE <unknown>` without CLI-role dependency.
+    assert!(
+        db.query_in_session_replicated_apply("SET ROLE unknown_mig_role", None, "__admin_mig_1")
+            .is_ok(),
+        "replicated migration SET ROLE must preserve level-1 behavior"
+    );
+
+    let tadmin_principal = authenticate_http_request(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/admin/queries".into(),
+            query: String::new(),
+            headers: HashMap::from([(
+                "authorization".into(),
+                format!("Bearer {tadmin_key}"),
+            )]),
+            body: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    // Level-1 apply preserves dev's admin route, branch tenant key, and fast-agg context behavior.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        let resp = handle_request_with_principal(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/admin/queries".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+            tadmin_principal.clone(),
+        );
+        assert_eq!(resp.status, 200, "level-1 admin route must match dev");
+
+        let meta_l1 = db
+            .query_as_role("CREATE BRANCH b_lvl1", Some("ta"))
+            .unwrap();
+        assert_eq!(
+            meta_l1.rows[0].get(1),
+            Some(&JsonValue::String("t-A".into())),
+            "level-1 CREATE BRANCH must keep bare tenant key: {:?}",
+            meta_l1.rows
+        );
+
+        let agg_l1 = db
+            .query_as_role_with_cache(
+                "SELECT currentUser() AS u, count() AS n FROM t_agg",
+                Some("ops"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            agg_l1.rows[0][0],
+            JsonValue::String("default".into()),
+            "level-1 fast-agg must match dev: {:?}",
+            agg_l1.rows
+        );
+    }
+
+    // Level-2 apply enforces RLS-bound admin scoping, column-qualified branches, and fast-agg caller.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let resp = handle_request_with_principal(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/admin/queries".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+            tadmin_principal.clone(),
+        );
+        assert_eq!(resp.status, 403, "level-2 admin route must refuse RLS-bound admin");
+
+        let meta_l2 = db
+            .query_as_role("CREATE BRANCH b_lvl2", Some("ta"))
+            .unwrap();
+        assert_eq!(
+            meta_l2.rows[0].get(1),
+            Some(&JsonValue::String("project_id=t-A".into())),
+            "level-2 CREATE BRANCH must use column-qualified tenant key: {:?}",
+            meta_l2.rows
+        );
+
+        let agg_l2 = db
+            .query_as_role_with_cache(
+                "SELECT currentUser() AS u, count() AS n FROM t_agg",
+                Some("ops"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            agg_l2.rows[0][0],
+            JsonValue::String("ops".into()),
+            "level-2 fast-agg must return caller role: {:?}",
+            agg_l2.rows
+        );
+    }
+
+    // Multi-Raft follower applying a committed level-2 ApplyLocalHttpWrite from an RLS-bound
+    // can_admin role records the 403 deterministically and advances without halting.
+    let follower_dir = DirGuard::new("mr_follower_rls_admin");
+    let follower_db = Arc::new(TrajectDb::open(DbConfig::new(&follower_dir.0)).unwrap());
+    follower_db
+        .create_role(RoleDef {
+            role_name: "tadmin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(tadmin_key.into()),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+    follower_db
+        .create_policy(RlsPolicy {
+            policy_name: "p_tadmin".into(),
+            table_name: "spans".into(),
+            role_name: "tadmin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "A".into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+    let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+        9,
+        2,
+        "127.0.0.1:0",
+        HashMap::from([(1, "127.0.0.1:1".into())]),
+        follower_dir.0.join("raft"),
+        follower_db.clone(),
+    ))
+    .unwrap();
+    let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 1,
+        method: "POST".into(),
+        path: "/api/v1/internal/shard/prune_traces".into(),
+        query: String::new(),
+        body_b64: base64_encode(br#"{"trace_ids":[]}"#),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: Some(ReplicatedPrincipal::from_principal(&tadmin_principal)),
+    };
+    let mut cmd_json = json::parse(&String::from_utf8(cmd.to_bytes()).unwrap()).unwrap();
+    if let JsonValue::Object(ref mut m) = cmd_json {
+        m.insert("apply_level".into(), JsonValue::Int(2));
+    }
+    let resp = follower
+        .handle_append_entries(&AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: cmd_json.to_canonical_string().into_bytes(),
+            }],
+            leader_commit: 1,
+        })
+        .unwrap();
+    assert!(resp.success);
+    assert_eq!(
+        follower.last_applied_index(),
+        1,
+        "follower must advance past deterministic level-2 RLS-bound admin 403"
+    );
+    assert!(
+        !follower_db.is_multi_raft_apply_halted(),
+        "follower apply must not halt on deterministic level-2 RLS-bound admin 403"
+    );
 }

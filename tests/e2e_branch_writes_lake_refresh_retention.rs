@@ -1038,16 +1038,11 @@ fn test_branch_read_enforces_multi_policy_rls_and_denied_role() {
     db.ingest_spans(vec![main_u1, main_u2, other_u1, main_u2_only])
         .unwrap();
 
-    db.create_branch(
-        "feat_rls",
-        Some("main"),
-        "tenant_id=acme_prod;user_id=u1",
-        "branch rls read test",
-    )
-    .unwrap();
+    db.create_branch("feat_rls", Some("main"), "acme_prod", "branch rls read test")
+        .unwrap();
     let br_u1 = mk(0xA1, 5, "acme_prod", "u1", "branch_u1");
     let br_u2 = mk(0xA1, 6, "acme_prod", "u2", "branch_u2");
-    db.write_spans_to_branch("feat_rls", "tenant_id=acme_prod;user_id=u1", vec![br_u1, br_u2])
+    db.write_spans_to_branch("feat_rls", "acme_prod", vec![br_u1, br_u2])
         .unwrap();
 
     // HTTP GET /api/v1/branches/{id}/spans must filter both base & overlay by tenant_id AND user_id.

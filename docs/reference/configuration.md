@@ -67,6 +67,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `enable_query_cache` | `true` |
 | `query_cache_capacity` | `128` |
 | `api_keys` | `Vec::new()` |
+| `cli_bare_admin_keys` | `Vec::new()` |
 | `max_query_ms` | `Some(30_000)` |
 | `max_query_memory_bytes` | `256 * 1024 * 1024` |
 | `query_spill_threshold_bytes` | `None` |
