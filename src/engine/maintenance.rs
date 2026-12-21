@@ -19,10 +19,15 @@ impl TrajectDb {
                     return Ok(0);
                 }
                 let pins = self.branches.pinned_segment_refcounts();
-                allow_reconcile &= db.span_memtable.is_empty() && pins.is_empty();
-                let plan = db
-                    .columnar
-                    .plan_hot_merge(true, allow_reconcile, |id| pins.contains_key(&id))?;
+                let barriers = self.active_iceberg_watermark_barriers();
+                allow_reconcile &=
+                    barriers.is_empty() && db.span_memtable.is_empty() && pins.is_empty();
+                let plan = db.columnar.plan_hot_merge_with_barriers(
+                    true,
+                    allow_reconcile,
+                    |id| pins.contains_key(&id),
+                    &barriers,
+                )?;
                 (plan, db.data_generation.load(Ordering::Acquire))
             };
             let report = plan.report;
@@ -47,20 +52,33 @@ impl TrajectDb {
                 return Ok(0);
             }
             let pins = self.branches.pinned_segment_refcounts();
-            let full_still_valid = pins.is_empty()
+            let current_barriers = self.active_iceberg_watermark_barriers();
+            let barriers_conflict = plan.has_barrier_conflict(&current_barriers);
+            let full_still_valid = current_barriers.is_empty()
+                && pins.is_empty()
                 && output.inputs.len() == db.columnar.segments.len()
                 && !db.columnar.has_pending_cold()
                 && db.span_memtable.is_empty()
                 && db.flushing_span_memtable.is_empty()
                 && generation == db.data_generation.load(Ordering::Acquire);
-            if !output.inputs_current(&db.columnar, |id| pins.contains_key(&id))
-                || (report.fully_reconciled && !full_still_valid)
+            if barriers_conflict
+                || (report.fully_reconciled && output.dropped_tombstones > 0 && !full_still_valid)
             {
-                // This candidate may have dropped a winning tombstone. A
-                // retry always retains it, even if a concurrent write flushed.
+                // Either an Iceberg watermark barrier now splits a batch, or this
+                // candidate dropped a winning tombstone while concurrent writes or
+                // flushes landed. Retry with tombstone retention on.
                 allow_reconcile = false;
                 continue;
             }
+            let Some(had_delta_tdv) =
+                output.prepare_commit(&db.columnar, |id| pins.contains_key(&id))?
+            else {
+                // An input segment was retired, pinned, offloaded, or mutated by
+                // a non-LWW delete. Retry on the fresh catalog snapshot.
+                allow_reconcile = false;
+                continue;
+            };
+            let reconciled = report.fully_reconciled && full_still_valid && !had_delta_tdv;
 
             let tier_updates: Vec<_> = output
                 .segments
@@ -108,7 +126,7 @@ impl TrajectDb {
                 }
             }
             let had_unreconciled_lww = db.lww_read_dedup_needed.load(Ordering::Acquire);
-            clear_lww_dedup_if_fully_reconciled(&db, report.fully_reconciled && full_still_valid);
+            clear_lww_dedup_if_fully_reconciled(&db, reconciled);
             let cleared_unreconciled_lww =
                 had_unreconciled_lww && !db.lww_read_dedup_needed.load(Ordering::Acquire);
             db.data_generation.fetch_add(1, Ordering::Release);
@@ -394,6 +412,7 @@ impl TrajectDb {
             // a vector under their ID in HNSW.
             let carried_delta = std::mem::take(&mut indexes.ivf_delta);
             let carried_vectors = std::mem::take(&mut indexes.ivf_delta_vectors);
+            let mut ivf_delta_tenants = std::mem::take(&mut indexes.ivf_delta_tenants);
             let (ivf_delta, ivf_delta_vectors) = super::ivf_delta::retain_after_rebuild(
                 carried_delta,
                 carried_vectors,
@@ -403,6 +422,7 @@ impl TrajectDb {
                 &rebuilt.vector,
                 false,
             );
+            super::ivf_delta::prune_tenants(&mut ivf_delta_tenants, &ivf_delta);
             let old = std::mem::replace(
                 &mut *indexes,
                 SecondaryIndexes {
@@ -414,6 +434,7 @@ impl TrajectDb {
                     sketches_current: true,
                     ivf_delta,
                     ivf_delta_vectors,
+                    ivf_delta_tenants,
                     dirty: true,
                 },
             );

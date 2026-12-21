@@ -86,13 +86,13 @@ uv run --with clickhouse-driver \
 | :--- | :--- | :--- |
 | `--bin PATH` | `./target/release/trajectdb` | Path to the compiled `trajectdb` binary |
 | `--migrations-dir DIR` | Built-in representative suite | Directory of `.sql` ClickHouse migration files to execute in Gate A & Gate G |
-| `--soak-secs N` | `60` | Duration of Gate F concurrent stress & RSS stability soak in seconds |
+| `--soak-secs N` | `60` | Duration of Gate F concurrent stress & RSS stability soak in seconds (minimum `6` to collect at least 2 post-warmup RSS samples) |
 | `--soak-writers N` | `4` | Number of concurrent writer workers during Gate F |
 | `--soak-readers N` | `4` | Number of concurrent SQL/`SEARCH_TEXT` reader workers during Gate F |
 | `--max-rss-growth-mb N` | `256` | Maximum permitted RSS growth ceiling during Gate F before failing |
 | `--report PATH` | Auto-generated temp prefix | Base path for `.json` and `.md` readiness reports |
 | `--cluster-url URL` | *(embedded mode)* | Optional target URL for running cluster-mode soak against a live Kubernetes staging cluster |
-| `--cluster-health-url URL` | — | Optional plaintext `:8081` health/metrics URL for cluster-mode RSS and health polling |
+| `--cluster-health-url URL` | — | Plaintext `:8081` health/metrics URL polled unauthenticated on `/metrics` for cluster-mode RSS (required when `--cluster-url` is set) |
 | `--api-key KEY` | `$TRAJECTDB_API_KEY` | Optional admin API key when targeting an authenticated cluster (also reads `TRAJECTDB_API_KEY` env var; redacted from error output) |
 
 ### The 7 Production Readiness Gates
