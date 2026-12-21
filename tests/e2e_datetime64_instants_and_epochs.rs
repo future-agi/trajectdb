@@ -742,13 +742,15 @@ fn datetime_integer_epochs_agree_across_all_readers_and_precisions() {
             );
         }
 
-        // Plain SELECT d, d3, d6, d9 over HTTP & REST must return identical canonical timestamps for row 1 and row 2!
+        // Plain SELECT d, d3, d6, d9 over HTTP & REST: DateTime / DateTime64(p < 9) render as
+        // canonical UTC text for both rows; DateTime64(9) integer cells stay integer nanoseconds
+        // on HTTP/REST (matching docs/reference/data-types.md and mixed-version replica parity).
         for (proto, rows) in [
             ("HTTP", ch_http_json_rows(&http.addr, "SELECT id, d, d3, d6, d9 FROM du ORDER BY id")),
             ("REST", rest_query_rows(&http.addr, "SELECT id, d, d3, d6, d9 FROM du ORDER BY id")),
         ] {
             assert_eq!(rows.len(), 2, "[{phase}] {proto} plain SELECT du");
-            for (col_idx, (c0, c1)) in rows[0][1..=4].iter().zip(&rows[1][1..=4]).enumerate() {
+            for (col_idx, (c0, c1)) in rows[0][1..=3].iter().zip(&rows[1][1..=3]).enumerate() {
                 assert_eq!(
                     c0.as_str(),
                     Some("2026-01-01 00:00:00"),
@@ -762,6 +764,16 @@ fn datetime_integer_epochs_agree_across_all_readers_and_precisions() {
                     col_idx + 1
                 );
             }
+            assert_eq!(
+                rows[0][4].as_i64(),
+                Some(1_767_225_600_000_000_000),
+                "[{phase}] {proto} row 1 d9 stays integer nanoseconds"
+            );
+            assert_eq!(
+                rows[1][4].as_str(),
+                Some("2026-01-01 00:00:00"),
+                "[{phase}] {proto} row 2 d9 string"
+            );
         }
     }
 
@@ -1147,7 +1159,9 @@ fn datetime64_all_precisions_0_to_9_exact_epochs_zonemaps_and_conditional_exprs(
         }
         let phase = if flushed { "flushed" } else { "memtable" };
 
-        // Plain SELECT across HTTP, REST, PGwire text, and PGwire binary must agree on EVERY precision 0..=9!
+        // Plain SELECT across HTTP, REST, PGwire text, and PGwire binary: HTTP & REST render
+        // precisions 0..=8 as canonical UTC text and keep DateTime64(9) integer cells as integer
+        // nanoseconds, while PGwire text and binary agree across all precisions 0..=9.
         let sel_sql = format!("SELECT id, {col_list} FROM all_p ORDER BY id");
         for (proto, rows) in [
             ("HTTP", ch_http_json_rows(&http.addr, &sel_sql)),
@@ -1155,11 +1169,19 @@ fn datetime64_all_precisions_0_to_9_exact_epochs_zonemaps_and_conditional_exprs(
         ] {
             assert_eq!(rows.len(), 2, "[{phase}] {proto} `{sel_sql}`");
             for (idx, (col, _)) in cols_and_vals.iter().enumerate() {
-                assert_eq!(
-                    rows[0][idx + 1].as_str(),
-                    Some("2026-01-01 00:00:00"),
-                    "[{phase}] {proto} row 1 {col}"
-                );
+                if *col == "d9" {
+                    assert_eq!(
+                        rows[0][idx + 1].as_i64(),
+                        Some(1_767_225_600_000_000_000),
+                        "[{phase}] {proto} row 1 {col} stays integer nanoseconds"
+                    );
+                } else {
+                    assert_eq!(
+                        rows[0][idx + 1].as_str(),
+                        Some("2026-01-01 00:00:00"),
+                        "[{phase}] {proto} row 1 {col}"
+                    );
+                }
                 assert_eq!(
                     rows[1][idx + 1].as_str(),
                     Some("2026-01-01 00:00:00"),
@@ -2196,6 +2218,141 @@ fn datetime64_pre1970_and_unparseable_min_max_matches_across_permutations_and_fl
                 );
             }
         }
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn datetime64_order_by_and_window_equal_instant_tie_break_is_deterministic() {
+    let dir = temp_dir("dt64_order_by_tie_break");
+    let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+
+    // Two distinct DateTime64(3) strings representing the exact same instant (1970-01-01 01:00:00 UTC):
+    // byte order: "1970-01-01 01:00:00" < "1970-01-01T06:00:00+05:00" (' ' = 0x20 < 'T' = 0x54).
+    let s_lo = "1970-01-01 01:00:00";
+    let s_hi = "1970-01-01T06:00:00+05:00";
+    assert!(s_lo < s_hi);
+
+    for (tbl, first, second) in [
+        ("tie_str_asc_ins", s_lo, s_hi),
+        ("tie_str_desc_ins", s_hi, s_lo),
+    ] {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, grp Int64, ts DateTime64(3)) \
+             ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!("INSERT INTO {tbl} VALUES (1, 1, '{first}')"))
+            .unwrap();
+        db.query(&format!("INSERT INTO {tbl} VALUES (2, 1, '{second}')"))
+            .unwrap();
+
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.custom_tables().flush_table(tbl).unwrap();
+            }
+
+            let asc = db
+                .query(&format!("SELECT ts FROM {tbl} ORDER BY ts"))
+                .unwrap()
+                .rows;
+            assert_eq!(
+                asc.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+                vec![Some(s_lo), Some(s_hi)],
+                "[{tbl}/{phase}] ORDER BY ts ASC must tie-break deterministically"
+            );
+
+            let desc = db
+                .query(&format!("SELECT ts FROM {tbl} ORDER BY ts DESC"))
+                .unwrap()
+                .rows;
+            assert_eq!(
+                desc.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+                vec![Some(s_hi), Some(s_lo)],
+                "[{tbl}/{phase}] ORDER BY ts DESC must reverse tie-break deterministically"
+            );
+
+            let lim_asc = db
+                .query(&format!("SELECT ts FROM {tbl} ORDER BY ts LIMIT 1"))
+                .unwrap()
+                .rows;
+            assert_eq!(
+                lim_asc.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+                vec![Some(s_lo)],
+                "[{tbl}/{phase}] ORDER BY ts LIMIT 1 must ignore scan order"
+            );
+
+            let lim_desc = db
+                .query(&format!("SELECT ts FROM {tbl} ORDER BY ts DESC LIMIT 1"))
+                .unwrap()
+                .rows;
+            assert_eq!(
+                lim_desc.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+                vec![Some(s_hi)],
+                "[{tbl}/{phase}] ORDER BY ts DESC LIMIT 1 must ignore scan order"
+            );
+
+            let agg_lim = db
+                .query(&format!(
+                    "SELECT ts, count() AS c FROM {tbl} GROUP BY ts ORDER BY ts LIMIT 1"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(
+                agg_lim.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+                vec![Some(s_lo)],
+                "[{tbl}/{phase}] GROUP BY + ORDER BY ts LIMIT 1 must ignore scan order"
+            );
+
+            let win = db
+                .query(&format!(
+                    "SELECT ts, row_number() OVER (PARTITION BY grp ORDER BY ts) AS rn \
+                     FROM {tbl} ORDER BY rn"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(
+                win.iter()
+                    .map(|r| (r[0].as_str(), r[1].as_i64()))
+                    .collect::<Vec<_>>(),
+                vec![(Some(s_lo), Some(1)), (Some(s_hi), Some(2))],
+                "[{tbl}/{phase}] window ORDER BY ts must tie-break deterministically"
+            );
+        }
+    }
+
+    // Equal-instant raw ints in DateTime (1_700_000_000 s vs 1_700_000_000_000 ms, both 1.7e18 ns)
+    // must also tie-break deterministically by raw integer value under ORDER BY / LIMIT.
+    for (tbl, first, second) in [
+        ("tie_int_asc_ins", 1_700_000_000i64, 1_700_000_000_000i64),
+        ("tie_int_desc_ins", 1_700_000_000_000i64, 1_700_000_000i64),
+    ] {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, ts DateTime) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!("INSERT INTO {tbl} VALUES (1, {first}), (2, {second})"))
+            .unwrap();
+        let asc = db
+            .query(&format!("SELECT ts FROM {tbl} ORDER BY ts LIMIT 1"))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            asc[0][0].as_i64(),
+            Some(1_700_000_000),
+            "[{tbl}] ORDER BY DateTime int LIMIT 1 must pick smaller raw int"
+        );
+        let desc = db
+            .query(&format!("SELECT ts FROM {tbl} ORDER BY ts DESC LIMIT 1"))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            desc[0][0].as_i64(),
+            Some(1_700_000_000_000),
+            "[{tbl}] ORDER BY DateTime int DESC LIMIT 1 must pick larger raw int"
+        );
     }
 
     drop(db);
