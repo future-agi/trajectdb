@@ -212,5 +212,7 @@ mod tra326;
 mod tra359_media_slice_cap_and_lock;
 #[path = "tra53_replay.rs"]
 mod tra53_replay;
+#[path = "e2e_object_store_primary_manifest_refresh.rs"]
+mod e2e_object_store_primary_manifest_refresh;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;

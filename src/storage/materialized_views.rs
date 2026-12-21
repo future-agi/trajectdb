@@ -2233,6 +2233,9 @@ struct SeenSpanRecord {
     /// aggregate variants (encoded in `flags` bit 1; pre-upgrade `dev` builds wrote bit 1 = 0 and
     /// left non-retractable `Min`/`Max`/`Uniq`/`Quantile`/`ArgMin`/`ArgMax` slots as `None`).
     has_full_contribs: bool,
+    /// `true` when the span's `cost_usd` was filled by node-local `auto_cost_estimation` from an
+    /// omitted (`0.0`) incoming cost (encoded in `flags` bit 2).
+    cost_auto_estimated: bool,
     group_key: String,
     /// Per-aggregate contribution (`Some(val)` for Sum/Avg/Quantile, `Some(1.0)` for Count, or
     /// deterministic 52-bit fingerprint for Min/Max/Uniq/ArgMin/ArgMax).
@@ -2257,6 +2260,7 @@ impl SeenSpanRecord {
             version,
             is_deleted,
             has_full_contribs: false,
+            cost_auto_estimated: false,
             group_key,
             contribs,
         })
@@ -2264,7 +2268,9 @@ impl SeenSpanRecord {
 
     fn encode_bin(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.version.to_le_bytes());
-        let flags = u8::from(self.is_deleted) | if self.has_full_contribs { 2 } else { 0 };
+        let flags = u8::from(self.is_deleted)
+            | if self.has_full_contribs { 2 } else { 0 }
+            | if self.cost_auto_estimated { 4 } else { 0 };
         out.push(flags);
         let gk = self.group_key.as_bytes();
         out.extend_from_slice(&(gk.len() as u32).to_le_bytes());
@@ -2299,6 +2305,7 @@ impl SeenSpanRecord {
         let flags = take(1, pos)?[0];
         let is_deleted = (flags & 1) != 0;
         let has_full_contribs = (flags & 2) != 0;
+        let cost_auto_estimated = (flags & 4) != 0;
         let gk_len = u32::from_le_bytes(take(4, pos)?.try_into().unwrap()) as usize;
         let gk_bytes = take(gk_len, pos)?;
         let group_key = std::str::from_utf8(gk_bytes)
@@ -2319,6 +2326,7 @@ impl SeenSpanRecord {
             version,
             is_deleted,
             has_full_contribs,
+            cost_auto_estimated,
             group_key,
             contribs,
         })
@@ -3626,10 +3634,16 @@ impl LoadedMv {
                 && !incoming_del
                 && !prev.is_deleted
                 && self.preview_matches_seen(accessor, &prev)
+                && (prev.cost_auto_estimated == span.cost_auto_estimated
+                    || self.preview_matches_seen(&ZeroCostRowAccessor(accessor), &prev))
             {
                 // Identical live retry at equal version with identical group & aggregate inputs
                 // -> strictly idempotent no-op (avoids redundant WAL deltas, never double-counts
                 // non-retractable aggregates, and preserves `has_retraction == false`).
+                // When one side's `cost_usd` was auto-estimated and the other's was explicit,
+                // also verify that evaluating `cost_usd = 0.0` yields the exact same preview so
+                // `auto_cost_estimation=true` and `auto_cost_estimation=false` replicas agree on
+                // retraction and `has_retraction`.
                 return false;
             }
             // Winning higher version, equal-version rewrite, or tombstone: retract prior
@@ -3650,6 +3664,7 @@ impl LoadedMv {
                     version: incoming_ver,
                     is_deleted: true,
                     has_full_contribs: true,
+                    cost_auto_estimated: false,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3667,6 +3682,7 @@ impl LoadedMv {
                     version: incoming_ver,
                     is_deleted: false,
                     has_full_contribs: true,
+                    cost_auto_estimated: span.cost_auto_estimated,
                     group_key: canon_key,
                     contribs,
                 };
@@ -3681,6 +3697,7 @@ impl LoadedMv {
                     version: incoming_ver,
                     is_deleted: false,
                     has_full_contribs: true,
+                    cost_auto_estimated: span.cost_auto_estimated,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3733,6 +3750,7 @@ impl LoadedMv {
                 version: incoming_ver,
                 is_deleted: false,
                 has_full_contribs: true,
+                cost_auto_estimated: false,
                 group_key: canon_key,
                 contribs,
             };
@@ -3744,6 +3762,7 @@ impl LoadedMv {
                 version: incoming_ver,
                 is_deleted: false,
                 has_full_contribs: true,
+                cost_auto_estimated: false,
                 group_key: String::new(),
                 contribs: Vec::new(),
             };
@@ -3781,6 +3800,7 @@ impl LoadedMv {
             version: version_ns,
             is_deleted: true,
             has_full_contribs: true,
+            cost_auto_estimated: false,
             group_key: String::new(),
             contribs: Vec::new(),
         };
@@ -7286,6 +7306,25 @@ impl RowAccessor for BoundRowAccessor<'_> {
 
     fn get_attribute(&self, key: &str) -> Option<JsonValue> {
         self.inner.get_attribute(key)
+    }
+}
+
+struct ZeroCostRowAccessor<'a>(&'a dyn RowAccessor);
+
+impl RowAccessor for ZeroCostRowAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        self.0.matches_mv_scope(def)
+    }
+
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        if matches!(field, "cost" | "cost_usd") {
+            return Some(JsonValue::Float(0.0));
+        }
+        self.0.get_value(field)
+    }
+
+    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        self.0.get_attribute(key)
     }
 }
 

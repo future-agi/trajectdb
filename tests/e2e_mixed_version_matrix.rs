@@ -156,6 +156,12 @@
 //!   still agree with each other, and the plan fails in the check that an acknowledged score
 //!   delete stays deleted, at the first check after such a delete. The matrix cannot be used
 //!   against such a build.
+//! - A previous-build coordinator resends `ExecuteDdl` row mutations after an ambiguous propose
+//!   attempt (such as a leader kill after replication and before reply), so an `ALTER TABLE ...
+//!   UPDATE` acknowledged while the coordinator still runs the previous build can apply its suffix
+//!   append once (`<id>_u`) or twice (`<id>_u_u`) behind a single 200. The oracle accepts either
+//!   label for updates acknowledged by a previous-build coordinator (and lets deletes target those
+//!   rows), while enforcing the exact `<id>_u` label once the coordinator runs the candidate.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -763,6 +769,10 @@ enum ScoreState {
 enum RowState {
     /// Every write was acknowledged and the row holds this label.
     Label(String),
+    /// An update was acknowledged while the coordinator ran a previous build, which may resend a
+    /// non-idempotent `ALTER TABLE ... UPDATE` after an ambiguous attempt and apply the suffix
+    /// append once or twice behind a single 200.
+    LabelAtLeastOnce(String, String),
     /// An update got no acknowledgement, so the row holds the old or the new label.
     LabelUncertain,
     /// The delete was acknowledged.
@@ -1039,7 +1049,13 @@ fn insert_row(coord: &str, n: u64, acked: &Mutex<Acked>) {
 /// `ALTER TABLE mvm_rows UPDATE` of one acknowledged row that no update or delete was sent
 /// for. Every replica evaluates the expression again when it applies the entry. The update
 /// appends to the label, so a replica that applies the entry twice also differs.
-fn update_row(coord: &str, rng: &mut SplitMix64, n: u64, acked: &Mutex<Acked>) {
+fn update_row(
+    coord: &str,
+    rng: &mut SplitMix64,
+    n: u64,
+    coord_is_previous: &AtomicBool,
+    acked: &Mutex<Acked>,
+) {
     let targets: Vec<u64> = {
         let a = acked.lock().unwrap_or_else(|e| e.into_inner());
         a.rows
@@ -1054,12 +1070,17 @@ fn update_row(coord: &str, rng: &mut SplitMix64, n: u64, acked: &Mutex<Acked>) {
     }
     let id = targets[rng.below(targets.len())];
     let sql = format!("ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = {id}");
+    let sent_to_previous = coord_is_previous.load(Ordering::SeqCst);
     let result = exec(coord, &sql);
     record(acked, |a| {
         let state = match result {
             Ok(()) => {
                 a.row_updates += 1;
-                RowState::Label(format!("{id}_u"))
+                if sent_to_previous {
+                    RowState::LabelAtLeastOnce(format!("{id}_u"), format!("{id}_u_u"))
+                } else {
+                    RowState::Label(format!("{id}_u"))
+                }
             }
             Err(answer) => {
                 a.refused(WriteKind::UpdateRow, answer);
@@ -1076,7 +1097,9 @@ fn delete_row(coord: &str, rng: &mut SplitMix64, n: u64, acked: &Mutex<Acked>) {
         let a = acked.lock().unwrap_or_else(|e| e.into_inner());
         a.rows
             .iter()
-            .filter(|(_, state)| matches!(state, RowState::Label(_)))
+            .filter(|(_, state)| {
+                matches!(state, RowState::Label(_) | RowState::LabelAtLeastOnce(_, _))
+            })
             .map(|(id, _)| *id)
             .collect()
     };
@@ -1173,7 +1196,13 @@ fn record_migration(coord: &str, n: u64, acked: &Mutex<Acked>) {
 /// write is of the first family that has none (a span sent this way is multipart), so a plan
 /// covers every family however few writes fit into its run. Every other write is drawn from
 /// the seed with the workload's weights.
-fn write_one(coord: &str, rng: &mut SplitMix64, n: u64, acked: &Mutex<Acked>) {
+fn write_one(
+    coord: &str,
+    rng: &mut SplitMix64,
+    n: u64,
+    coord_is_previous: &AtomicBool,
+    acked: &Mutex<Acked>,
+) {
     let unacknowledged = acked
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1189,7 +1218,7 @@ fn write_one(coord: &str, rng: &mut SplitMix64, n: u64, acked: &Mutex<Acked>) {
         WriteKind::DeleteScore => delete_score(coord, rng, n, acked),
         WriteKind::Migration => record_migration(coord, n, acked),
         WriteKind::CreateTable => create_table(coord, n, acked),
-        WriteKind::UpdateRow => update_row(coord, rng, n, acked),
+        WriteKind::UpdateRow => update_row(coord, rng, n, coord_is_previous, acked),
         WriteKind::DeleteRow => delete_row(coord, rng, n, acked),
         WriteKind::DropTable => drop_table(coord, rng, n, acked),
     }
@@ -1205,7 +1234,7 @@ struct Workload {
 }
 
 impl Workload {
-    fn start(coord: String, seed: u64) -> Self {
+    fn start(coord: String, seed: u64, coord_is_previous: Arc<AtomicBool>) -> Self {
         let run = Arc::new(AtomicBool::new(true));
         let busy = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1221,7 +1250,7 @@ impl Workload {
                     busy.store(true, Ordering::SeqCst);
                     if run.load(Ordering::SeqCst) {
                         n += 1;
-                        write_one(&coord, &mut rng, n, &acked);
+                        write_one(&coord, &mut rng, n, &coord_is_previous, &acked);
                     }
                     busy.store(false, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(25));
@@ -1355,6 +1384,8 @@ struct Cluster {
     all_upgraded_seen: Vec<bool>,
     coord_addr: String,
     coord: Option<Child>,
+    /// `true` while the coordinator runs a previous build different from the candidate.
+    coord_is_previous: Arc<AtomicBool>,
 }
 
 impl Cluster {
@@ -1388,6 +1419,7 @@ impl Cluster {
             all_upgraded_seen: vec![previous == candidate; shards],
             coord_addr: loopback_addr(),
             coord: None,
+            coord_is_previous: Arc::new(AtomicBool::new(previous != candidate)),
         };
         for r in 0..n {
             cluster.spawn_replica(r, Build::Previous);
@@ -1986,7 +2018,12 @@ impl Cluster {
             .collect();
         for (id, state) in &acked.rows {
             match (state, labels.get(&id.to_string())) {
-                (RowState::Label(_) | RowState::LabelUncertain, None) => {
+                (
+                    RowState::Label(_)
+                    | RowState::LabelAtLeastOnce(_, _)
+                    | RowState::LabelUncertain,
+                    None,
+                ) => {
                     return Err(format!(
                         "acknowledged mvm_rows id {id} is not readable through the coordinator"
                     ));
@@ -1994,6 +2031,13 @@ impl Cluster {
                 (RowState::Label(want), Some(got)) if got != want => {
                     return Err(format!(
                         "mvm_rows id {id} has label `{got}` through the coordinator, but its acknowledged insert and update give `{want}`"
+                    ));
+                }
+                (RowState::LabelAtLeastOnce(once, doubled), Some(got))
+                    if got != once && got != doubled =>
+                {
+                    return Err(format!(
+                        "mvm_rows id {id} has label `{got}` through the coordinator, but its acknowledged insert and update on the previous coordinator give `{once}` or `{doubled}`"
                     ));
                 }
                 (RowState::Deleted, Some(_)) => {
@@ -2254,6 +2298,10 @@ impl Cluster {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
+                self.coord_is_previous.store(
+                    build == Build::Previous && self.previous != self.candidate,
+                    Ordering::SeqCst,
+                );
                 self.spawn_coordinator(build);
             }
         }
@@ -2295,7 +2343,11 @@ fn run_plan(previous: &Path, candidate: &Path, seed: u64, shards: usize) {
         cluster.wait_for_leader(shard, &label);
     }
     cluster.create_schema(&label);
-    let workload = Workload::start(cluster.coord_addr.clone(), seed);
+    let workload = Workload::start(
+        cluster.coord_addr.clone(),
+        seed,
+        cluster.coord_is_previous.clone(),
+    );
     thread::sleep(SETTLE);
     // Every family is exercised on the previous build before the first step, however many
     // writes fit into the settle time.
@@ -2452,6 +2504,123 @@ fn mixed_version_matrix_runs_one_plan_with_the_candidate_on_both_sides() {
     let _serial = MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let candidate = Path::new(env!("CARGO_BIN_EXE_trajectdb"));
     run_plan(candidate, candidate, smoke_seed(), 1);
+}
+
+/// Real multi-process leader-kill regression test: drives concat `ALTER TABLE ... UPDATE` writes
+/// through the candidate coordinator while repeatedly terminating the live Raft leader process
+/// (`Child::kill`) and verifying real follower elections. Every acknowledged update must apply
+/// exactly once (`{id}_u`), every non-200 update must apply zero or one time (never `{id}_u_u`),
+/// and every replica must converge identically.
+#[test]
+fn candidate_coordinator_never_double_applies_concat_update_across_leader_kill() {
+    let _serial = MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let candidate = Path::new(env!("CARGO_BIN_EXE_trajectdb"));
+    let mut cluster = Cluster::start(candidate, candidate, 1, 0x516b_1111);
+    let label = "leader-kill concat UPDATE";
+    cluster.wait_for_leader(0, label);
+    cluster.create_schema(label);
+
+    const ROW_COUNT: u64 = 24;
+    for id in 1..=ROW_COUNT {
+        exec(
+            &cluster.coord_addr,
+            &format!(
+                "INSERT INTO mvm_rows (id, shifted, label) VALUES ({id}, '2026-01-31 13:45:10', '{id}')"
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{label}: initial insert {id} failed: {e}"));
+    }
+
+    let coord_addr = cluster.coord_addr.clone();
+    let results: Arc<Mutex<BTreeMap<u64, Result<(), String>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let results_bg = results.clone();
+    let writer = thread::spawn(move || {
+        for id in 1..=ROW_COUNT {
+            let sql = format!(
+                "ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = {id}"
+            );
+            let res = exec(&coord_addr, &sql);
+            results_bg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, res);
+            thread::sleep(Duration::from_millis(35));
+        }
+    });
+
+    // Repeatedly SIGKILL/terminate the live leader while concat UPDATEs are in flight, verifying
+    // a surviving follower wins election in a strictly higher Raft term each time.
+    let mut kills_done = 0usize;
+    while !writer.is_finished() && kills_done < 4 {
+        let leader = cluster.wait_for_leader(0, label);
+        let old_term = cluster
+            .status(leader)
+            .and_then(|st| st.get("current_term").and_then(JsonValue::as_u64))
+            .unwrap_or(0);
+        cluster.stop_replica(leader);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(new_leader) = cluster.leader_of(0)
+                && new_leader != leader
+                && cluster
+                    .status(new_leader)
+                    .and_then(|st| st.get("current_term").and_then(JsonValue::as_u64))
+                    .is_some_and(|t| t > old_term)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label}: surviving followers did not elect a new leader after killing replica {leader}: {}",
+                cluster.describe_shard(0)
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        cluster.spawn_replica(leader, Build::Candidate);
+        cluster.wait_replica_healthy(leader);
+        kills_done += 1;
+        thread::sleep(Duration::from_millis(120));
+    }
+    writer.join().expect("concat UPDATE writer thread panicked");
+    assert!(kills_done >= 1, "{label}: expected at least one real leader kill");
+
+    let state = cluster.check_shard(0, label);
+    assert!(
+        state.lagging.is_empty(),
+        "{label}: all candidate replicas must converge after leader kills"
+    );
+
+    let rows = query_rows(&cluster.coord_addr, "SELECT id, label FROM mvm_rows LIMIT 1000")
+        .unwrap_or_else(|e| panic!("{label}: final SELECT failed: {e}"));
+    let labels: BTreeMap<String, String> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let mut cells = row.into_iter();
+            Some((cells.next()?, cells.next().unwrap_or_default()))
+        })
+        .collect();
+
+    let recorded = results.lock().unwrap_or_else(|e| e.into_inner());
+    for id in 1..=ROW_COUNT {
+        let got = labels
+            .get(&id.to_string())
+            .unwrap_or_else(|| panic!("{label}: row {id} missing after leader kills"));
+        let once = format!("{id}_u");
+        match recorded.get(&id) {
+            Some(Ok(())) => assert_eq!(
+                got, &once,
+                "{label}: acknowledged UPDATE for row {id} must apply once (`{once}`), got `{got}`"
+            ),
+            Some(Err(err)) => {
+                assert!(
+                    got == &id.to_string() || got == &once,
+                    "{label}: unacknowledged UPDATE for row {id} ({err}) must never double-apply; got `{got}`"
+                );
+            }
+            None => panic!("{label}: row {id} was never updated"),
+        }
+    }
 }
 
 #[test]

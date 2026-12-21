@@ -502,6 +502,11 @@ const INLINE_MESSAGES: &[u8; 4] = b"MSG1";
 // Older readers ignore suffixes after the last MSG1 message. Append a sparse
 // parts table only when necessary, leaving every flat row byte-identical.
 const INLINE_PARTS: &[u8; 4] = b"PRT1";
+// Optional trailing 4-byte marker appended after `embedding` (and any `MSG1`/`PRT1` suffix)
+// ONLY when `cost_usd` was filled by node-local `auto_cost_estimation` from an omitted (`0.0`)
+// incoming cost. Older readers ignore trailing suffixes, leaving non-auto-estimated rows
+// byte-identical.
+const COST_AUTO_MARKER: &[u8; 4] = b"CAE1";
 
 fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
     out.extend_from_slice(INLINE_MESSAGES);
@@ -536,8 +541,8 @@ fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
     }
 }
 
-fn read_inline_messages(data: &[u8]) -> Result<Vec<ChatMessage>> {
-    let mut pos = INLINE_MESSAGES.len();
+fn read_inline_messages(data: &[u8], out_pos: &mut usize) -> Result<Vec<ChatMessage>> {
+    let mut pos = *out_pos + INLINE_MESSAGES.len();
     let count = varint::decode_u64(data, &mut pos)?;
     // At least two string lengths, a flags byte and a tool count per message.
     if count > ((data.len() - pos) / 4) as u64 {
@@ -581,6 +586,7 @@ fn read_inline_messages(data: &[u8]) -> Result<Vec<ChatMessage>> {
             messages[index as usize].parts = Some(Arc::from(parts));
         }
     }
+    *out_pos = pos;
     Ok(messages)
 }
 
@@ -646,6 +652,11 @@ pub struct Span {
     pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
     pub cost_usd: f64,
+    /// Internal marker set when `cost_usd` was filled by node-local `auto_cost_estimation` from
+    /// an omitted (`0.0`) incoming cost rather than supplied explicitly. Never exposed in public
+    /// JSON/SQL responses or accepted from untrusted input; persisted via an optional `CAE1`
+    /// trailer in [`Self::encode_bin`].
+    pub cost_auto_estimated: bool,
     pub step_index: u32,
     pub tool_name: String,
     pub mcp_method: String,
@@ -704,6 +715,7 @@ impl Default for Span {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             cost_usd: 0.0,
+            cost_auto_estimated: false,
             step_index: 0,
             tool_name: String::new(),
             mcp_method: String::new(),
@@ -1147,6 +1159,9 @@ impl Span {
         if !self.input_messages.is_empty() {
             write_inline_messages(&self.input_messages, &mut out);
         }
+        if self.cost_auto_estimated {
+            out.extend_from_slice(COST_AUTO_MARKER);
+        }
         out
     }
 
@@ -1263,6 +1278,13 @@ impl Span {
             None
         };
 
+        let input_messages = if data[pos..].starts_with(INLINE_MESSAGES) {
+            read_inline_messages(data, &mut pos)?
+        } else {
+            Vec::new()
+        };
+        let cost_auto_estimated = data[pos..].starts_with(COST_AUTO_MARKER);
+
         Ok(Self {
             trace_id: TraceId(tid),
             span_id: SpanId(sid),
@@ -1291,6 +1313,7 @@ impl Span {
             cache_write_tokens,
             reasoning_tokens,
             cost_usd,
+            cost_auto_estimated,
             step_index,
             tool_name,
             mcp_method,
@@ -1300,11 +1323,7 @@ impl Span {
             output_blob_ref,
             tool_args_ref,
             tool_result_ref,
-            input_messages: if data[pos..].starts_with(INLINE_MESSAGES) {
-                read_inline_messages(&data[pos..])?
-            } else {
-                Vec::new()
-            },
+            input_messages,
             output_text: String::new(),
             tool_args: String::new(),
             tool_result: String::new(),
@@ -1468,31 +1487,35 @@ impl Span {
     /// that [`Self::to_json`] intentionally hides from public API responses (`TRA-13`).
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
-        if let Some(rls_scope) = self.rls_tenant_scope()
-            && let JsonValue::Object(ref mut m) = val
-        {
-            match m.get_mut("attributes") {
-                Some(JsonValue::Object(attrs)) => {
-                    attrs.insert(
-                        ATTR_RLS_TENANT_SCOPE.into(),
-                        JsonValue::String(rls_scope.to_string()),
-                    );
+        if let JsonValue::Object(ref mut m) = val {
+            if let Some(rls_scope) = self.rls_tenant_scope() {
+                match m.get_mut("attributes") {
+                    Some(JsonValue::Object(attrs)) => {
+                        attrs.insert(
+                            ATTR_RLS_TENANT_SCOPE.into(),
+                            JsonValue::String(rls_scope.to_string()),
+                        );
+                    }
+                    _ => {
+                        let mut attrs = BTreeMap::new();
+                        attrs.insert(
+                            ATTR_RLS_TENANT_SCOPE.into(),
+                            JsonValue::String(rls_scope.to_string()),
+                        );
+                        m.insert("attributes".into(), JsonValue::Object(attrs));
+                    }
                 }
-                _ => {
-                    let mut attrs = BTreeMap::new();
-                    attrs.insert(
-                        ATTR_RLS_TENANT_SCOPE.into(),
-                        JsonValue::String(rls_scope.to_string()),
-                    );
-                    m.insert("attributes".into(), JsonValue::Object(attrs));
-                }
+            }
+            if self.cost_auto_estimated {
+                m.insert("_tdb_cost_auto".into(), JsonValue::Bool(true));
             }
         }
         val
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] while public [`Self::from_json`] continues to strip it (`TRA-13`).
+    /// [`ATTR_RLS_TENANT_SCOPE`] and internal auto-estimated cost metadata while public
+    /// [`Self::from_json`] continues to strip them (`TRA-13`).
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1501,9 +1524,16 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let cost_auto = v
+            .get("_tdb_cost_auto")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
+        }
+        if cost_auto {
+            sp.cost_auto_estimated = true;
         }
         Ok(sp)
     }
@@ -2549,4 +2579,68 @@ pub(crate) fn read_opt_hash(data: &[u8], pos: &mut usize) -> Result<Option<Hash2
     arr.copy_from_slice(&data[*pos..*pos + 32]);
     *pos += 32;
     Ok(Some(Hash256(arr)))
+}
+
+#[cfg(test)]
+mod cost_auto_tests {
+    use super::*;
+
+    #[test]
+    fn cost_auto_estimated_binary_trailer_and_json_isolation() -> Result<()> {
+        // 1. Plain row with `cost_auto_estimated == false` writes no `CAE1` trailer.
+        let mut plain = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            model: "gpt-4o".into(),
+            cost_usd: 10.0,
+            ..Span::default()
+        };
+        let plain_bin = plain.encode_bin();
+        assert!(!plain_bin.ends_with(COST_AUTO_MARKER));
+        let plain_dec = Span::decode_bin(&plain_bin)?;
+        assert!(!plain_dec.cost_auto_estimated);
+
+        // 2. Empty `input_messages` + `cost_auto_estimated == true`.
+        plain.cost_auto_estimated = true;
+        let auto_bin = plain.encode_bin();
+        assert!(auto_bin.ends_with(COST_AUTO_MARKER));
+        let auto_dec = Span::decode_bin(&auto_bin)?;
+        assert!(auto_dec.cost_auto_estimated);
+        assert!(auto_dec.input_messages.is_empty());
+
+        // 3. Inline `MSG1` messages + `cost_auto_estimated == true`.
+        let mut with_msgs = plain.clone();
+        with_msgs.input_messages.push(ChatMessage {
+            role: "user".into(),
+            content: "hello".into(),
+            parts: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        });
+        let msg_dec = Span::decode_bin(&with_msgs.encode_bin())?;
+        assert!(msg_dec.cost_auto_estimated);
+        assert_eq!(msg_dec.input_messages.len(), 1);
+        assert_eq!(msg_dec.input_messages[0].content, "hello");
+
+        // 4. Inline `MSG1` + `PRT1` parts + `cost_auto_estimated == true`.
+        let mut with_parts = with_msgs.clone();
+        with_parts.input_messages[0].parts = Some(Arc::from(vec![JsonValue::String("p1".into())]));
+        let parts_dec = Span::decode_bin(&with_parts.encode_bin())?;
+        assert!(parts_dec.cost_auto_estimated);
+        assert_eq!(parts_dec.input_messages[0].parts.as_ref().map(|p| p.len()), Some(1));
+
+        // 5. Public JSON hides and strips `_tdb_cost_auto`; internal JSON preserves it.
+        let pub_json = plain.to_json();
+        assert!(pub_json.get("_tdb_cost_auto").is_none());
+        let mut spoofed = pub_json.clone();
+        if let JsonValue::Object(ref mut m) = spoofed {
+            m.insert("_tdb_cost_auto".into(), JsonValue::Bool(true));
+        }
+        assert!(!Span::from_json(&spoofed)?.cost_auto_estimated);
+        let int_json = plain.to_internal_json();
+        assert_eq!(int_json.get("_tdb_cost_auto"), Some(&JsonValue::Bool(true)));
+        assert!(Span::from_internal_json(&int_json)?.cost_auto_estimated);
+        Ok(())
+    }
 }

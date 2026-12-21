@@ -56,7 +56,8 @@ use crate::server::http::non_unix_first_line_timeout;
 #[cfg(unix)]
 use crate::server::http::{run_keepalive_mux, KeepAliveMux, HEADER_DEADLINE_SECS};
 use crate::server::http::{
-    admission_503_response, decompress_http_request_body_owned, read_http_request_from_reader_raw,
+    admission_503_response, close_http_error_conn, decompress_http_request_body_owned,
+    read_http_request_from_reader_raw,
     update_socket_deadline, wake_blocking_listener, write_http_response, write_ready_overload_503,
     HttpRequest, HttpResponse, KeepAliveConn, RefusedNewConn, WorkItem, WorkQueue,
     DEFAULT_ADMISSION_QUEUE_TIMEOUT, MAX_DECOMPRESSED_HTTP_BODY_BYTES, OVERLOADED_HEADER,
@@ -4367,6 +4368,7 @@ fn serve_single_coord_request(
         Err((status, msg)) => {
             let resp = HttpResponse::error_json(status, &msg);
             let _ = write_http_response(conn.reader.get_mut(), resp, false, None);
+            close_http_error_conn(conn.reader.get_mut());
             return false;
         }
     };
@@ -5208,6 +5210,11 @@ fn propose_http_write_via_multiraft_with_omitted_starts(
         {
             Ok(multiraft_outcome_unknown_reply(msg))
         }
+        Err(DbError::Timeout(msg))
+            if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG) =>
+        {
+            Ok(multiraft_outcome_unknown_reply(msg))
+        }
         Err(
             DbError::InvalidArgument(msg)
             | DbError::QueryParse(msg)
@@ -5557,6 +5564,11 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
         {
             multiraft_outcome_unknown_reply(msg)
         }
+        DbError::Timeout(msg)
+            if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG) =>
+        {
+            multiraft_outcome_unknown_reply(msg)
+        }
         DbError::InvalidArgument(msg)
         | DbError::QueryParse(msg)
         | DbError::QueryExec(msg) => (400, msg.into_bytes()),
@@ -5586,7 +5598,15 @@ fn multiraft_not_found_reply(msg: String) -> (u16, Vec<u8>) {
 /// command may have committed. 500 with `retryable: false`, as for a committed write whose
 /// reply was lost; the message starts with `SQLSTATE 40003: `, which the SQL front ends decode.
 fn multiraft_outcome_unknown_reply(msg: String) -> (u16, Vec<u8>) {
-    let error = JsonValue::String(msg).to_canonical_string();
+    let prefixed = if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX) {
+        msg
+    } else {
+        format!(
+            "{}{msg}",
+            crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX
+        )
+    };
+    let error = JsonValue::String(prefixed).to_canonical_string();
     (500, format!(r#"{{"error":{error},"retryable":false}}"#).into_bytes())
 }
 
@@ -5945,6 +5965,7 @@ fn fanout_broadcast_dim_sql_dml(
     let mut committed_shards = Vec::new();
     let mut failed_shards = Vec::new();
     let mut first_err_code = 502u16;
+    let mut any_outcome_unknown = false;
     let mut first_ok_body: Option<Vec<u8>> = None;
     let mut hints = ShardRetryHints::default();
     for (sid, res) in outcomes {
@@ -5956,14 +5977,17 @@ fn fanout_broadcast_dim_sql_dml(
                 committed_shards.push(sid);
             }
             Ok((code, b)) => {
+                let body_text = String::from_utf8_lossy(&b);
+                if code == 500
+                    && crate::server::clickhouse_tcp::is_outcome_unknown_message(&body_text)
+                {
+                    any_outcome_unknown = true;
+                }
                 if failed_shards.is_empty() {
                     first_err_code = code;
                 }
                 hints.observe_body(&b);
-                failed_shards.push((
-                    sid,
-                    format!("HTTP {code}: {}", String::from_utf8_lossy(&b).trim()),
-                ));
+                failed_shards.push((sid, format!("HTTP {code}: {}", body_text.trim())));
             }
             Err(e) => {
                 hints.observe_error(&e);
@@ -6003,8 +6027,13 @@ fn fanout_broadcast_dim_sql_dml(
                     .collect(),
             ),
         );
-        hints.insert_into(&mut obj);
-        return HttpResponse::json(first_err_code, JsonValue::Object(obj).to_canonical_string());
+        let status = if any_outcome_unknown {
+            500
+        } else {
+            hints.insert_into(&mut obj);
+            first_err_code
+        };
+        return HttpResponse::json(status, JsonValue::Object(obj).to_canonical_string());
     }
     state.routed_writes.fetch_add(1, Ordering::Relaxed);
     if let Some(ok_body) = first_ok_body {
@@ -14198,11 +14227,11 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             {
                 continue;
             }
-            let expr_sql = ob
-                .expr
-                .as_ref()
-                .and_then(|e| format_expr_sql_with_dialect(e, sql_dialect))
-                .unwrap_or_else(|| ob.column.clone());
+            let expr_sql = match ob.expr.as_ref() {
+                Some(e) => format_expr_sql_with_dialect(e, sql_dialect)
+                    .unwrap_or_else(|| ob.column.clone()),
+                None => format_sql_column_ref(&ob.column),
+            };
             let alias = format!("__tdb_ord_{ob_idx}");
             extras.push(format!("{expr_sql} AS {alias}"));
             hidden_order_aliases.push((ob_idx, alias));
@@ -15321,10 +15350,14 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             let by_indices: Vec<Option<usize>> = by_exprs
                 .iter()
                 .map(|be| {
-                    let key_name = format_expr_sql(be)?;
+                    let key_name = format_expr_label(be)?;
                     columns
                         .iter()
                         .position(|c| c.eq_ignore_ascii_case(&key_name))
+                        .or_else(|| {
+                            let bare = key_name.rsplit('.').next()?;
+                            columns.iter().position(|c| c.eq_ignore_ascii_case(bare))
+                        })
                 })
                 .collect();
             let mut by_counts: HashMap<Vec<String>, usize> = HashMap::new();
@@ -15840,16 +15873,23 @@ fn broadcast_cluster_ddl(
     let mut committed = Vec::new();
     let mut failed = Vec::new();
     let mut first_code = 502u16;
+    let mut any_outcome_unknown = false;
     let mut hints = ShardRetryHints::default();
     for (sid, res) in outcomes {
         match res {
             Ok((200..=299, _)) => committed.push(sid),
             Ok((code, body)) => {
+                let body_text = String::from_utf8_lossy(&body);
+                if code == 500
+                    && crate::server::clickhouse_tcp::is_outcome_unknown_message(&body_text)
+                {
+                    any_outcome_unknown = true;
+                }
                 if failed.is_empty() {
                     first_code = code;
                 }
                 hints.observe_body(&body);
-                failed.push((sid, format!("HTTP {code}: {}", String::from_utf8_lossy(&body))));
+                failed.push((sid, format!("HTTP {code}: {body_text}")));
             }
             Err(e) => {
                 hints.observe_error(&e);
@@ -15858,8 +15898,16 @@ fn broadcast_cluster_ddl(
         }
     }
     if !failed.is_empty() {
+        let (status, effective_hints) = if any_outcome_unknown {
+            (500, ShardRetryHints::default())
+        } else {
+            (first_code, hints)
+        };
         return Err(build_multi_shard_insert_error_response_with_hints(
-            first_code, &committed, &failed, &hints,
+            status,
+            &committed,
+            &failed,
+            &effective_hints,
         ));
     }
     Ok((committed.len(), shards.len()))
@@ -22546,7 +22594,7 @@ fn projection_output_name(p: &crate::query::ast::SelectItem) -> Option<String> {
             expr: Expr::Column(c),
             alias: None,
         } => Some(c.clone()),
-        SelectItem::Expr { expr, alias: None } => format_expr_sql(expr),
+        SelectItem::Expr { expr, alias: None } => format_expr_label(expr),
     }
 }
 
@@ -22929,6 +22977,7 @@ fn strip_trailing_limit_offset_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut cut_at: Option<usize> = None;
     let mut i = 0usize;
@@ -22960,9 +23009,21 @@ fn strip_trailing_limit_offset_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -23008,6 +23069,7 @@ fn strip_trailing_order_limit_offset_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut cut_at: Option<usize> = None;
     let mut i = 0usize;
@@ -23039,6 +23101,17 @@ fn strip_trailing_order_limit_offset_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -23057,6 +23130,7 @@ fn strip_trailing_order_limit_offset_with_dialect(
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -24231,6 +24305,98 @@ struct DremelPlan {
     sql_dialect: crate::query::lexer::SqlDialect,
 }
 
+fn sql_ident_needs_quoting(seg: &str) -> bool {
+    if seg.is_empty() {
+        return true;
+    }
+    let bytes = seg.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return true;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+    {
+        return true;
+    }
+    if crate::query::parser::is_clause_keyword(seg) {
+        return true;
+    }
+    matches!(
+        seg.to_ascii_uppercase().as_str(),
+        "SELECT"
+            | "DISTINCT"
+            | "ALL"
+            | "AS"
+            | "ASC"
+            | "DESC"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "CASE"
+            | "CAST"
+            | "NOT"
+            | "IS"
+            | "IN"
+            | "BETWEEN"
+            | "LIKE"
+            | "ILIKE"
+            | "SIMILAR"
+            | "TO"
+            | "ESCAPE"
+            | "EXISTS"
+            | "ANY"
+            | "SOME"
+            | "ARRAY"
+            | "INTERVAL"
+            | "EXTRACT"
+            | "POSITION"
+            | "SUBSTRING"
+            | "SUBSTR"
+            | "NULLS"
+            | "GLOBAL"
+    )
+}
+
+fn format_sql_ident(ident: &str) -> String {
+    if ident == "*" {
+        return "*".to_string();
+    }
+    if sql_ident_needs_quoting(ident) {
+        format!("`{}`", ident.replace('`', "``"))
+    } else {
+        ident.to_string()
+    }
+}
+
+fn format_sql_column_ref(col: &str) -> String {
+    if col.contains('.') {
+        col.split('.')
+            .map(format_sql_ident)
+            .collect::<Vec<_>>()
+            .join(".")
+    } else {
+        format_sql_ident(col)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprFormatMode {
+    /// Executable SQL forwarded to shards: quotes identifiers that need backticks so
+    /// shards re-parse keyword / special-character column references as `Expr::Column`.
+    Sql,
+    /// Unquoted display / output-header label matching `dev` and single-shard column names.
+    Label,
+}
+
+fn format_expr_label(e: &crate::query::ast::Expr) -> Option<String> {
+    format_expr_with_mode(
+        e,
+        crate::query::lexer::SqlDialect::Standard,
+        ExprFormatMode::Label,
+    )
+}
+
 fn format_expr_sql(e: &crate::query::ast::Expr) -> Option<String> {
     format_expr_sql_with_dialect(e, crate::query::lexer::SqlDialect::Standard)
 }
@@ -24239,9 +24405,21 @@ fn format_expr_sql_with_dialect(
     e: &crate::query::ast::Expr,
     dialect: crate::query::lexer::SqlDialect,
 ) -> Option<String> {
+    format_expr_with_mode(e, dialect, ExprFormatMode::Sql)
+}
+
+fn format_expr_with_mode(
+    e: &crate::query::ast::Expr,
+    dialect: crate::query::lexer::SqlDialect,
+    mode: ExprFormatMode,
+) -> Option<String> {
     use crate::query::ast::{BinOp, Expr, Literal};
+    let fmt_col = |c: &str| match mode {
+        ExprFormatMode::Sql => format_sql_column_ref(c),
+        ExprFormatMode::Label => c.to_string(),
+    };
     match e {
-        Expr::Column(c) => Some(c.clone()),
+        Expr::Column(c) => Some(fmt_col(c)),
         Expr::Literal(lit) => Some(match lit {
             Literal::Null => "NULL".into(),
             Literal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
@@ -24259,23 +24437,29 @@ fn format_expr_sql_with_dialect(
             // a custom table's own `Map` column of that name. A shard on an earlier release
             // parses `attrs_string['k']` as the same span lookup as `attributes->'k'`.
             Some(match source_column.written_column(column) {
-                Some(written) => format!("{written}[{key}]"),
-                None => format!("{column}->{key}"),
+                Some(written) => format!("{}[{key}]", fmt_col(&written)),
+                None => format!("{}->{key}", fmt_col(column)),
             })
         }
         Expr::CountDistinct(inner) => Some(format!(
             "COUNT(DISTINCT {})",
-            format_expr_sql_with_dialect(inner, dialect)?
+            format_expr_with_mode(inner, dialect, mode)?
         )),
         Expr::Function { name, args } => {
             let mut parts = Vec::with_capacity(args.len());
             for a in args {
-                parts.push(format_expr_sql_with_dialect(a, dialect)?);
+                parts.push(format_expr_with_mode(a, dialect, mode)?);
             }
             Some(format!("{name}({})", parts.join(", ")))
         }
-        Expr::UnaryNeg(inner) => Some(format!("-({})", format_expr_sql_with_dialect(inner, dialect)?)),
-        Expr::Not(inner) => Some(format!("NOT ({})", format_expr_sql_with_dialect(inner, dialect)?)),
+        Expr::UnaryNeg(inner) => Some(format!(
+            "-({})",
+            format_expr_with_mode(inner, dialect, mode)?
+        )),
+        Expr::Not(inner) => Some(format!(
+            "NOT ({})",
+            format_expr_with_mode(inner, dialect, mode)?
+        )),
         // `mapContains(attrs_string, 'k')` renders as written, so a shard binds it to a custom
         // table's own `Map` column as `mapContains`, not as the subscript `attrs_string['k']`.
         Expr::IsNull {
@@ -24297,18 +24481,21 @@ fn format_expr_sql_with_dialect(
             };
             let key = sql_quote_string_literal_for_dialect(path, dialect);
             Some(match source_column.written_column(column) {
-                Some(written) => format!("mapContains({written}, {key})"),
-                None => format!("({column}->{key} IS NOT NULL)"),
+                Some(written) => format!("mapContains({}, {key})", fmt_col(&written)),
+                None => format!("({}->{key} IS NOT NULL)", fmt_col(column)),
             })
         }
         Expr::IsNull { expr, negated } => Some(if *negated {
-            format!("({} IS NOT NULL)", format_expr_sql_with_dialect(expr, dialect)?)
+            format!(
+                "({} IS NOT NULL)",
+                format_expr_with_mode(expr, dialect, mode)?
+            )
         } else {
-            format!("({} IS NULL)", format_expr_sql_with_dialect(expr, dialect)?)
+            format!("({} IS NULL)", format_expr_with_mode(expr, dialect, mode)?)
         }),
         Expr::Cast { expr, target_type } => Some(format!(
             "CAST({} AS {target_type})",
-            format_expr_sql_with_dialect(expr, dialect)?
+            format_expr_with_mode(expr, dialect, mode)?
         )),
         Expr::Binary { left, op, right } => {
             let op_s = match op {
@@ -24337,23 +24524,31 @@ fn format_expr_sql_with_dialect(
             };
             Some(format!(
                 "({} {op_s} {})",
-                format_expr_sql_with_dialect(left, dialect)?,
-                format_expr_sql_with_dialect(right, dialect)?
+                format_expr_with_mode(left, dialect, mode)?,
+                format_expr_with_mode(right, dialect, mode)?
             ))
         }
         Expr::InList { expr, list } => {
-            let lhs = format_expr_sql_with_dialect(expr, dialect)?;
+            let lhs = format_expr_with_mode(expr, dialect, mode)?;
             let mut vals = Vec::with_capacity(list.len());
             for v in list {
-                vals.push(format_expr_sql_with_dialect(&Expr::Literal(v.clone()), dialect)?);
+                vals.push(format_expr_with_mode(
+                    &Expr::Literal(v.clone()),
+                    dialect,
+                    mode,
+                )?);
             }
             Some(format!("({lhs} IN ({}))", vals.join(", ")))
         }
         Expr::NotInList { expr, list } => {
-            let lhs = format_expr_sql_with_dialect(expr, dialect)?;
+            let lhs = format_expr_with_mode(expr, dialect, mode)?;
             let mut vals = Vec::with_capacity(list.len());
             for v in list {
-                vals.push(format_expr_sql_with_dialect(&Expr::Literal(v.clone()), dialect)?);
+                vals.push(format_expr_with_mode(
+                    &Expr::Literal(v.clone()),
+                    dialect,
+                    mode,
+                )?);
             }
             Some(format!("({lhs} NOT IN ({}))", vals.join(", ")))
         }
@@ -24366,9 +24561,9 @@ fn format_expr_sql_with_dialect(
             let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
             Some(format!(
                 "({} {kw} {} AND {})",
-                format_expr_sql_with_dialect(expr, dialect)?,
-                format_expr_sql_with_dialect(low, dialect)?,
-                format_expr_sql_with_dialect(high, dialect)?
+                format_expr_with_mode(expr, dialect, mode)?,
+                format_expr_with_mode(low, dialect, mode)?,
+                format_expr_with_mode(high, dialect, mode)?
             ))
         }
         Expr::Case {
@@ -24378,17 +24573,20 @@ fn format_expr_sql_with_dialect(
         } => {
             let mut out = String::from("CASE");
             if let Some(op) = operand {
-                out.push_str(&format!(" {}", format_expr_sql_with_dialect(op, dialect)?));
+                out.push_str(&format!(" {}", format_expr_with_mode(op, dialect, mode)?));
             }
             for (c, v) in branches {
                 out.push_str(&format!(
                     " WHEN {} THEN {}",
-                    format_expr_sql_with_dialect(c, dialect)?,
-                    format_expr_sql_with_dialect(v, dialect)?
+                    format_expr_with_mode(c, dialect, mode)?,
+                    format_expr_with_mode(v, dialect, mode)?
                 ));
             }
             if let Some(el) = else_expr {
-                out.push_str(&format!(" ELSE {}", format_expr_sql_with_dialect(el, dialect)?));
+                out.push_str(&format!(
+                    " ELSE {}",
+                    format_expr_with_mode(el, dialect, mode)?
+                ));
             }
             out.push_str(" END");
             Some(out)
@@ -24418,6 +24616,7 @@ fn inject_extra_select_items_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut from_pos: Option<usize> = None;
     let mut i = 0usize;
@@ -24449,9 +24648,21 @@ fn inject_extra_select_items_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -24695,6 +24906,7 @@ fn extract_from_to_where_slice_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut from_pos: Option<usize> = None;
     let mut end_pos = trimmed.len();
@@ -24727,9 +24939,21 @@ fn extract_from_to_where_slice_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -26781,7 +27005,7 @@ fn detect_late_payload_plan(
     let Expr::Column(ref gb_col) = resolved_gb else {
         return None;
     };
-    let group_col_sql = gb_col.clone();
+    let group_col_sql = format_sql_column_ref(gb_col);
     // Group column must be directly projected so Pass-1 winning rows carry its value!
     let group_out_idx = sel.projections.iter().position(|p| match p {
         SelectItem::Expr {
@@ -26801,7 +27025,7 @@ fn detect_late_payload_plan(
             if let Some(a) = alias {
                 deferred_names.push(a.to_ascii_lowercase());
             }
-            if let Some(s) = format_expr_sql(expr) {
+            if let Some(s) = format_expr_label(expr) {
                 deferred_names.push(s.to_ascii_lowercase());
             }
         }
@@ -26950,7 +27174,7 @@ fn build_dremel_plan_with_dialect_full(
         };
         let col_name = alias
             .clone()
-            .or_else(|| format_expr_sql(expr))
+            .or_else(|| format_expr_label(expr))
             .unwrap_or_else(|| "expr".into());
         if let Some((_, _, ref defer_set)) = late_payload_info
             && defer_set.contains(&proj_idx)
@@ -27002,7 +27226,7 @@ fn build_dremel_plan_with_dialect_full(
             let expr_sql = format_expr_sql_with_dialect(expr, sql_dialect)?;
             let map_idx = map_items.len();
             if let Some(al) = alias {
-                map_items.push(format!("{expr_sql} AS {al}"));
+                map_items.push(format!("{expr_sql} AS {}", format_sql_ident(al)));
                 group_key_map.push((al.to_ascii_lowercase(), map_idx));
             } else {
                 map_items.push(expr_sql.clone());
@@ -27136,6 +27360,7 @@ fn split_from_and_where_with_dialect(
     let bytes = from_where_slice.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -27166,9 +27391,21 @@ fn split_from_and_where_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -31428,6 +31665,7 @@ fn execute_distributed_set_op(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut parts: Vec<(Option<SetOpKind>, String)> = Vec::new();
     let mut seg_start = 0usize;
@@ -31461,9 +31699,21 @@ fn execute_distributed_set_op(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
@@ -31652,7 +31902,7 @@ fn execute_distributed_set_op(
                 {
                     return Some((idx, ob.desc, ob.nulls_first));
                 }
-                if let Some(ob_sql) = ob.expr.as_ref().and_then(format_expr_sql)
+                if let Some(ob_sql) = ob.expr.as_ref().and_then(format_expr_label)
                     && let Some(idx) = columns.iter().position(|c| c.eq_ignore_ascii_case(&ob_sql))
                 {
                     return Some((idx, ob.desc, ob.nulls_first));
@@ -31782,6 +32032,7 @@ fn extract_derived_subquery_sql_with_dialect(
     let mut in_single = false;
     let mut bs_esc = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
 
@@ -31832,6 +32083,17 @@ fn extract_derived_subquery_sql_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
             in_line_comment = true;
             i += 2;
@@ -31851,6 +32113,7 @@ fn extract_derived_subquery_sql_with_dialect(
                         && (i < 2 || !is_ident(bytes[i - 2])));
             }
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -31897,6 +32160,7 @@ fn extract_derived_subquery_sql_with_dialect(
     let mut sub_depth = 1usize;
     in_single = false;
     in_double = false;
+    in_backtick = false;
     in_line_comment = false;
     in_block_comment = false;
 
@@ -31944,6 +32208,17 @@ fn extract_derived_subquery_sql_with_dialect(
             k += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if k + 1 < n && bytes[k + 1] == b'`' {
+                    k += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            k += 1;
+            continue;
+        }
         if b == b'-' && k + 1 < n && bytes[k + 1] == b'-' {
             in_line_comment = true;
             k += 2;
@@ -31963,6 +32238,7 @@ fn extract_derived_subquery_sql_with_dialect(
                         && (k < 2 || !is_ident(bytes[k - 2])));
             }
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => sub_depth += 1,
             b')' => {
                 sub_depth -= 1;
@@ -33727,7 +34003,7 @@ fn eval_select_over_derived_table_with_dialect(
             SelectItem::Expr { expr, alias } => {
                 let name = alias
                     .clone()
-                    .or_else(|| format_expr_sql(expr))
+                    .or_else(|| format_expr_label(expr))
                     .unwrap_or_else(|| "expr".into());
                 out_cols.push(name.clone());
                 proj_expr_sqls.push(format_expr_sql(expr).map(|s| s.to_ascii_lowercase()));
@@ -38244,20 +38520,33 @@ fn format_clickhouse_param_value(
         });
     }
     match t_low.as_str() {
-        "int8" | "int16" | "int32" | "int64" | "int128" | "int256" | "int" | "integer"
-        | "bigint" => {
+        "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {
             let v = raw
                 .trim()
                 .parse::<i64>()
                 .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
             Ok(v.to_string())
         }
-        "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" => {
+        "int128" | "int256" => {
+            let v = raw
+                .trim()
+                .parse::<i128>()
+                .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
+            Ok(crate::server::routes::wide_int_param_literal(v))
+        }
+        "uint8" | "uint16" | "uint32" | "uint64" => {
             let v = raw
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
             Ok(v.to_string())
+        }
+        "uint128" | "uint256" => {
+            let v = raw
+                .trim()
+                .parse::<u128>()
+                .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
+            Ok(crate::server::routes::wide_uint_param_literal(v))
         }
         "float32" | "float64" | "float" | "double" => {
             let v = raw
@@ -39831,6 +40120,106 @@ mod tests {
         assert!(text.contains(r#""retryable":false"#), "{text}");
         assert_eq!(pg_sqlstate(&envelope(status, body), false), "40003");
         assert_eq!(pg_sqlstate(&DbError::QueryExec(unknown), false), "40003");
+
+        // A non-retrying propose whose attempt had an unknown outcome maps to HTTP 500 with
+        // `retryable: false` and SQLSTATE 40003 on both direct DDL and HTTP write paths.
+        let mk_non_resend = || {
+            DbError::Timeout(format!(
+                "{} for shard 0: the command was not resent because it may already be in the log",
+                crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG
+            ))
+        };
+        let non_resend = mk_non_resend();
+        assert!(ShardLeaderRouter::is_propose_outcome_unknown(&non_resend));
+        assert!(multiraft_propose_outcome_unknown(&non_resend));
+        assert_eq!(pg_sqlstate(&non_resend, false), "40003");
+        let (status, body) = map_direct_ddl_propose_err_to_http(
+            0,
+            "ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = 16",
+            non_resend,
+        );
+        assert_eq!(status, 500);
+        let text = String::from_utf8(body.clone()).unwrap();
+        assert!(text.contains(r#""retryable":false"#), "{text}");
+        assert!(
+            text.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{text}"
+        );
+        assert_eq!(pg_sqlstate(&envelope(status, body), false), "40003");
+        let (status, body) = map_multiraft_propose_err_to_http(0, mk_non_resend());
+        assert_eq!(status, 500);
+        assert!(String::from_utf8(body).unwrap().contains(r#""retryable":false"#));
+
+        // End-to-end through `propose_http_write_via_multiraft`: replica 1 reads the propose and
+        // closes without a reply; replica 2 would answer 200. Without an Idempotency-Key the
+        // coordinator must return 500 outcome-unknown and never contact replica 2.
+        let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap().to_string();
+        drop_listener.set_nonblocking(true).unwrap();
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        let drop_stop = Arc::new(AtomicBool::new(false));
+        let (drop_hits_bg, drop_stop_bg) = (drop_hits.clone(), drop_stop.clone());
+        let drop_thread = thread::spawn(move || {
+            while !drop_stop_bg.load(Ordering::Acquire) {
+                match drop_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        if s.read(&mut buf).is_ok_and(|n| n > 0) {
+                            drop_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let (standby_addr, standby_seen) = spawn_recording_json_http(
+            r#"{"committed":true,"shard_id":0,"index":9,"term":2,"leader_id":2,"http_status":200}"#
+                .to_string(),
+        );
+        let router = ShardLeaderRouter::with_replicas(
+            HashMap::from([(
+                0u32,
+                vec![
+                    ShardReplicaEndpoint::new(1, 0, drop_addr.clone(), drop_addr.clone()),
+                    ShardReplicaEndpoint::new(2, 0, standby_addr.clone(), standby_addr.clone()),
+                ],
+            )]),
+            None,
+            "localhost",
+        );
+        router.tracker().update_leader(0, 1, &drop_addr, 1);
+        for addr in [&drop_addr, &standby_addr] {
+            router.tracker().update_replica_supported_ops(
+                0,
+                addr,
+                vec!["apply_local_http_write".to_string()],
+            );
+        }
+        let (http_status, http_body) = propose_http_write_via_multiraft(
+            &router,
+            0,
+            "POST",
+            "/api/v1/query",
+            br#"{"query":"ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = 16"}"#,
+            &[],
+        )
+        .expect("outcome-unknown maps to an HTTP error reply");
+        assert_eq!(http_status, 500, "{}", String::from_utf8_lossy(&http_body));
+        let http_text = String::from_utf8(http_body).unwrap();
+        assert!(http_text.contains(r#""retryable":false"#), "{http_text}");
+        assert!(
+            http_text.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{http_text}"
+        );
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            standby_seen.lock().unwrap().is_empty(),
+            "standby replica must not receive a resent non-idempotent write"
+        );
+        drop_stop.store(true, Ordering::Release);
+        drop_thread.join().unwrap();
     }
 
     #[test]
@@ -41859,6 +42248,179 @@ mod tests {
             !matches!(plan_self, CoordinatorQueryPlanKind::ShuffleJoin),
             "trace-colocated spans self-join should stay shard-local"
         );
+    }
+
+    #[test]
+    fn test_coordinator_dremel_and_hidden_order_by_preserve_backtick_keyword_columns() {
+        let sql = "SELECT `group`, SUM(`from`) AS total_from, COUNT(`order`) AS cnt \
+                   FROM kw_bt GROUP BY `group` HAVING SUM(`from`) >= 300";
+        let plan = validate_coordinator_multi_shard_sql(sql)
+            .unwrap_or_else(|e| panic!("expected valid Dremel plan for backtick keywords: {e}"));
+        let CoordinatorQueryPlanKind::DremelMapReduce { map_sql } = plan else {
+            panic!("expected DremelMapReduce for HAVING query, got {plan:?}");
+        };
+        assert!(
+            map_sql.contains("`group`"),
+            "map_sql must keep `group` quoted: {map_sql}"
+        );
+        assert!(
+            map_sql.contains("`from`"),
+            "map_sql must keep `from` quoted: {map_sql}"
+        );
+        assert!(
+            map_sql.contains("`order`"),
+            "map_sql must keep `order` quoted: {map_sql}"
+        );
+        crate::query::parser::parse_query(&map_sql)
+            .unwrap_or_else(|e| panic!("map_sql must parse on shards: {e}\nSQL: {map_sql}"));
+
+        // Literal keyword columns (`null`, `true`, `false`) must stay quoted so shards do not
+        // re-parse them as literals.
+        let lit_sql =
+            "SELECT `null`, count() FROM kw_bt GROUP BY `null` HAVING count() >= 1";
+        let lit_plan = validate_coordinator_multi_shard_sql(lit_sql)
+            .unwrap_or_else(|e| panic!("expected valid Dremel plan for `null` column: {e}"));
+        let CoordinatorQueryPlanKind::DremelMapReduce {
+            map_sql: lit_map_sql,
+        } = lit_plan
+        else {
+            panic!("expected DremelMapReduce for `null` query, got {lit_plan:?}");
+        };
+        assert!(
+            lit_map_sql.contains("`null`"),
+            "map_sql must keep `null` quoted: {lit_map_sql}"
+        );
+        let crate::query::ast::Statement::Select(parsed_map) =
+            crate::query::parser::parse_query(&lit_map_sql).unwrap()
+        else {
+            panic!("expected Select from lit_map_sql: {lit_map_sql}");
+        };
+        assert!(matches!(
+            &parsed_map.projections[0],
+            crate::query::ast::SelectItem::Expr {
+                expr: crate::query::ast::Expr::Column(c),
+                ..
+            } if c == "null"
+        ));
+
+        // Hidden ORDER BY injection keeps keyword columns quoted and ignores backticked `from`.
+        let injected = inject_extra_select_items_with_dialect(
+            "SELECT `from`, `group` FROM kw_bt ORDER BY `order` DESC LIMIT 2",
+            &[format!("{} AS __tdb_ord_0", format_sql_column_ref("order"))],
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("inject hidden ORDER BY");
+        assert!(
+            injected.contains("`order` AS __tdb_ord_0 FROM kw_bt"),
+            "hidden ORDER BY projection must keep `order` quoted: {injected}"
+        );
+        crate::query::parser::parse_query(&injected)
+            .unwrap_or_else(|e| panic!("injected SQL must parse: {e}\nSQL: {injected}"));
+    }
+
+    #[test]
+    fn test_coordinator_output_headers_preserve_unquoted_dev_column_names() {
+        use crate::query::ast::Statement;
+
+        // 1. Dremel output headers must match `dev` (no raw backticks) for dev-valid column
+        // names including `timestamp`, `date`, `key`, `index`, `first`, `last`, `format`,
+        // `default`, and identifiers containing `$`.
+        let dev_sql = "SELECT service, max(timestamp), min(date), count(key), sum(index), \
+                       any(first), anyLast(last), max(format), min(default), max(a$b) \
+                       FROM t GROUP BY service HAVING count() > 1";
+        let Statement::Select(dev_sel) = crate::query::parser::parse_query(dev_sql).unwrap() else {
+            panic!("expected Select");
+        };
+        let dev_plan = build_dremel_plan(dev_sql, &dev_sel).expect("expected Dremel plan");
+        let dev_headers: Vec<&str> = dev_plan.final_specs.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            dev_headers,
+            vec![
+                "service",
+                "MAX(timestamp)",
+                "MIN(date)",
+                "COUNT(key)",
+                "SUM(index)",
+                "ANY(first)",
+                "ANYLAST(last)",
+                "MAX(format)",
+                "MIN(default)",
+                "MAX(a$b)",
+            ],
+            "Dremel output headers must not add backticks around dev-valid columns"
+        );
+        assert!(
+            !dev_plan.map_sql.contains('`'),
+            "map_sql should not needlessly quote dev-valid bare identifiers: {}",
+            dev_plan.map_sql
+        );
+        crate::query::parser::parse_query(&dev_plan.map_sql)
+            .unwrap_or_else(|e| panic!("map_sql must parse: {e}\nSQL: {}", dev_plan.map_sql));
+
+        // 2. Unaliased aggregates over reserved SQL keyword columns still quote in `map_sql`
+        // for shard forwarding, while keeping output headers unquoted like single-node execution.
+        let kw_sql = "SELECT `group`, MAX(`from`), COUNT(`order`), MIN(`null`) \
+                      FROM kw_bt GROUP BY `group` HAVING count() > 0";
+        let Statement::Select(kw_sel) = crate::query::parser::parse_query(kw_sql).unwrap() else {
+            panic!("expected Select");
+        };
+        let kw_plan = build_dremel_plan(kw_sql, &kw_sel).expect("expected Dremel plan");
+        let kw_headers: Vec<&str> = kw_plan.final_specs.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            kw_headers,
+            vec!["group", "MAX(from)", "COUNT(order)", "MIN(null)"],
+            "Dremel output headers must stay unquoted even for reserved keyword columns"
+        );
+        for quoted in ["`group`", "`from`", "`order`", "`null`"] {
+            assert!(
+                kw_plan.map_sql.contains(quoted),
+                "map_sql must keep {quoted} quoted for shards: {}",
+                kw_plan.map_sql
+            );
+        }
+        crate::query::parser::parse_query(&kw_plan.map_sql)
+            .unwrap_or_else(|e| panic!("map_sql must parse: {e}\nSQL: {}", kw_plan.map_sql));
+
+        // 3. `projection_output_name` returns unquoted headers for expressions.
+        let proj_names: Vec<String> = dev_sel
+            .projections
+            .iter()
+            .filter_map(projection_output_name)
+            .collect();
+        assert_eq!(proj_names, dev_headers);
+        let kw_proj_names: Vec<String> = kw_sel
+            .projections
+            .iter()
+            .filter_map(projection_output_name)
+            .collect();
+        assert_eq!(kw_proj_names, kw_headers);
+
+        // 4. Derived-table outer SELECT headers also preserve unquoted labels.
+        let derived_sql =
+            "SELECT service, max(timestamp), min(date), max(a$b) FROM sub GROUP BY service";
+        let Statement::Select(derived_sel) =
+            crate::query::parser::parse_query(derived_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        let in_cols: Vec<String> = ["service", "timestamp", "date", "a$b"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let in_rows = vec![vec![
+            JsonValue::String("api".into()),
+            JsonValue::Int(100_i64),
+            JsonValue::Int(20250101_i64),
+            JsonValue::Int(7_i64),
+        ]];
+        let (out_cols, out_rows) =
+            eval_select_over_derived_table(&derived_sel, &in_cols, &in_rows)
+                .expect("derived table evaluation must succeed");
+        assert_eq!(
+            out_cols,
+            vec!["service", "MAX(timestamp)", "MIN(date)", "MAX(a$b)"]
+        );
+        assert_eq!(out_rows.len(), 1);
     }
 
     #[test]
@@ -45042,6 +45604,106 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_dimension_dml_outcome_unknown_overrides_retry_hints() {
+        let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap().to_string();
+        drop_listener.set_nonblocking(true).unwrap();
+        let drop_stop = Arc::new(AtomicBool::new(false));
+        let drop_stop_bg = drop_stop.clone();
+        let drop_thread = thread::spawn(move || {
+            while !drop_stop_bg.load(Ordering::Acquire) {
+                match drop_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        let _ = s.read(&mut buf);
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let gate_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap().to_string();
+        gate_listener.set_nonblocking(true).unwrap();
+        let gate_stop = Arc::new(AtomicBool::new(false));
+        let gate_stop_bg = gate_stop.clone();
+        let gate_thread = thread::spawn(move || {
+            let body = r#"{"error":"shard 0 mixed-version gate: peer 2 does not support Multi-Raft op 'apply_local_http_write'","reason":"mixed_version_gate","processed":false,"retry_after_ms":5000}"#;
+            while !gate_stop_bg.load(Ordering::Acquire) {
+                match gate_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        if s.read(&mut buf).is_ok_and(|n| n > 0) {
+                            let resp = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([
+                (
+                    0u32,
+                    vec![ShardReplicaEndpoint::new(1, 0, &gate_addr, &gate_addr)],
+                ),
+                (
+                    1u32,
+                    vec![ShardReplicaEndpoint::new(2, 1, &drop_addr, &drop_addr)],
+                ),
+            ]),
+            None,
+            "localhost",
+        ));
+        router.tracker().update_replica_supported_ops(
+            0,
+            &gate_addr,
+            vec!["apply_local_http_write".to_string()],
+        );
+        router.tracker().update_replica_supported_ops(
+            1,
+            &drop_addr,
+            vec!["apply_local_http_write".to_string()],
+        );
+        let ring =
+            parse_shard_spec(&format!("0=http://{gate_addr},1=http://{drop_addr}")).unwrap();
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let resp = fanout_broadcast_dim_sql_dml(
+            coord.state(),
+            &[
+                (0, vec![format!("http://{gate_addr}")]),
+                (1, vec![format!("http://{drop_addr}")]),
+            ],
+            br#"{"query":"UPDATE end_users SET name = concat(name, '_u') WHERE id = 1"}"#,
+            &[],
+        );
+        assert_eq!(resp.status, 500, "{}", String::from_utf8_lossy(&resp.body));
+        let body_text = String::from_utf8(resp.body).unwrap();
+        let v = json::parse(&body_text).unwrap();
+        assert!(v.get("retry_after_ms").is_none(), "{body_text}");
+        assert!(
+            body_text.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{body_text}"
+        );
+        drop_stop.store(true, Ordering::Release);
+        gate_stop.store(true, Ordering::Release);
+        drop_thread.join().unwrap();
+        gate_thread.join().unwrap();
+    }
+
+    #[test]
     fn multi_raft_migration_keeps_the_shard_retry_hint() {
         let coord = coordinator_with_gated_shard();
         let resp = broadcast_admin_all_replicas(
@@ -46197,5 +46859,98 @@ mod route_fence_cutover_tests {
             .is_none(),
             "non-associative avgMerge must not produce a legacy plan without __MV_STATE_MERGE__"
         );
+    }
+
+    #[test]
+    fn coordinator_clickhouse_wide_int_params_parse_and_execute_losslessly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tdb_coord_wide_int_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&tmp_dir))
+            .expect("open temp db");
+        let i128_max = "170141183460469231731687303715884105727";
+        let i128_min = "-170141183460469231731687303715884105728";
+        let u128_max = "340282366920938463463374607431768211455";
+        let two_63 = "9223372036854775808";
+
+        db.query("CREATE TABLE coord_wide_ints (id Int64, i Int128, u UInt128) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(&format!(
+            "INSERT INTO coord_wide_ints VALUES \
+             (1, '{i128_max}', '{u128_max}'), \
+             (2, '{i128_min}', '{two_63}'), \
+             (3, '{two_63}', 42)"
+        ))
+        .unwrap();
+
+        let bind_and_run = |sql: &str, val: &str| {
+            let mut params = BTreeMap::new();
+            params.insert("x".to_string(), val.to_string());
+            let bound = substitute_clickhouse_params(sql, &params)
+                .unwrap_or_else(|e| panic!("bind failed for `{sql}` with {val:?}: {e}"));
+            let _ = crate::query::parser::parse_query(&bound)
+                .unwrap_or_else(|e| panic!("lexer/parser rejected bound SQL `{bound}`: {e}"));
+            db.query(&bound)
+                .unwrap_or_else(|e| panic!("query failed for bound SQL `{bound}`: {e}"))
+        };
+
+        // 1. SELECT {x:Int128} / {x:UInt128} / {x:Int256} (including leading '+' and wide bounds)
+        for (sql, val, expected_str) in [
+            ("SELECT {x:Int128}", i128_max, i128_max),
+            ("SELECT {x:Int128}", i128_min, i128_min),
+            ("SELECT {x:Int128}", two_63, two_63),
+            ("SELECT {x:Int128}", "42", "42"),
+            ("SELECT {x:Int128}", "+5", "5"),
+            ("SELECT {x:Int256}", "+5", "5"),
+            ("SELECT {x:UInt128}", u128_max, u128_max),
+            ("SELECT {x:UInt128}", two_63, two_63),
+            ("SELECT {x:UInt128}", "0", "0"),
+            ("SELECT {x:UInt256}", u128_max, u128_max),
+        ] {
+            let res = bind_and_run(sql, val);
+            let got = match &res.rows[0][0] {
+                JsonValue::String(s) => s.clone(),
+                JsonValue::Int(i) => i.to_string(),
+                other => panic!("unexpected result for `{sql}` with {val:?}: {other:?}"),
+            };
+            assert_eq!(got, expected_str, "`{sql}` with {val:?}");
+        }
+
+        // 2. WHERE i = {x:Int128} and WHERE u = {x:UInt128}
+        for (sql, val, expected_id) in [
+            ("SELECT id FROM coord_wide_ints WHERE i = {x:Int128}", i128_max, 1),
+            ("SELECT id FROM coord_wide_ints WHERE i = {x:Int128}", i128_min, 2),
+            ("SELECT id FROM coord_wide_ints WHERE i = {x:Int128}", two_63, 3),
+            ("SELECT id FROM coord_wide_ints WHERE u = {x:UInt128}", u128_max, 1),
+            ("SELECT id FROM coord_wide_ints WHERE u = {x:UInt128}", two_63, 2),
+            ("SELECT id FROM coord_wide_ints WHERE u = {x:UInt128}", "42", 3),
+        ] {
+            let res = bind_and_run(sql, val);
+            assert_eq!(res.rows.len(), 1, "`{sql}` with {val:?}");
+            assert_eq!(res.rows[0][0].as_i64(), Some(expected_id), "`{sql}` with {val:?}");
+        }
+
+        // 3. Out-of-range and non-numeric values are rejected by the binder (Code 456)
+        for (sql, bad) in [
+            ("SELECT {x:Int128}", "170141183460469231731687303715884105728"),
+            ("SELECT {x:Int128}", "-170141183460469231731687303715884105729"),
+            ("SELECT {x:Int256}", "170141183460469231731687303715884105728"),
+            ("SELECT {x:UInt128}", "-1"),
+            ("SELECT {x:UInt128}", "340282366920938463463374607431768211456"),
+            ("SELECT {x:UInt256}", "340282366920938463463374607431768211456"),
+            ("SELECT {x:Int128}", "1 OR 1=1"),
+        ] {
+            let mut params = BTreeMap::new();
+            params.insert("x".to_string(), bad.to_string());
+            assert!(
+                substitute_clickhouse_params(sql, &params).is_err(),
+                "expected binder rejection for `{sql}` with {bad:?}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(tmp_dir);
     }
 }
