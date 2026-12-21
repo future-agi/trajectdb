@@ -238,6 +238,101 @@ impl DecodedAttrColumn {
         }
     }
 
+    /// Append every physical `row_id` in this column whose stored value can resolve to `target_t`
+    /// (already trimmed) under tenant attribute extraction (trimmed string equality, decimal
+    /// integer formatting, or a FastCDC-offloaded string sentinel requiring full row inspection).
+    pub fn collect_trimmed_tenant_rows(&self, target_t: &str, out: &mut Vec<u32>) {
+        let is_cdc = |s: &str| {
+            s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+        };
+        let target_int = target_t
+            .parse::<i64>()
+            .ok()
+            .filter(|i| i.to_string() == target_t);
+        match &self.repr {
+            DecodedAttrColRepr::Empty
+            | DecodedAttrColRepr::Floats { .. }
+            | DecodedAttrColRepr::Bools { .. } => {}
+            DecodedAttrColRepr::DictStr {
+                row_ids,
+                dict,
+                val_ids,
+            } => {
+                let matches: Vec<bool> = dict
+                    .iter()
+                    .map(|s| s.trim() == target_t || is_cdc(s))
+                    .collect();
+                if !matches.iter().any(|&m| m) {
+                    return;
+                }
+                for (&r, &vid) in row_ids.iter().zip(val_ids.iter()) {
+                    if matches.get(vid as usize).copied().unwrap_or(false) {
+                        out.push(r);
+                    }
+                }
+            }
+            DecodedAttrColRepr::DictStrRle {
+                row_ids,
+                dict,
+                run_ids,
+                run_ends,
+            } => {
+                let matches: Vec<bool> = dict
+                    .iter()
+                    .map(|s| s.trim() == target_t || is_cdc(s))
+                    .collect();
+                if !matches.iter().any(|&m| m) {
+                    return;
+                }
+                let mut start = 0usize;
+                for (&rid, &end_u32) in run_ids.iter().zip(run_ends.iter()) {
+                    let end = (end_u32 as usize).min(row_ids.len());
+                    if matches.get(rid as usize).copied().unwrap_or(false) && start < end {
+                        out.extend_from_slice(&row_ids[start..end]);
+                    }
+                    start = end;
+                }
+            }
+            DecodedAttrColRepr::DirectStr { row_ids, vals } => {
+                for (&r, s) in row_ids.iter().zip(vals.iter()) {
+                    if s.trim() == target_t || is_cdc(s) {
+                        out.push(r);
+                    }
+                }
+            }
+            DecodedAttrColRepr::FsstStr { row_ids, col } => {
+                for (i, &r) in row_ids.iter().enumerate() {
+                    let s = col.get_owned(i);
+                    if s.trim() == target_t || is_cdc(&s) {
+                        out.push(r);
+                    }
+                }
+            }
+            DecodedAttrColRepr::Ints { row_ids, vals } => {
+                if let Some(ti) = target_int {
+                    for (&r, &v) in row_ids.iter().zip(vals.iter()) {
+                        if v == ti {
+                            out.push(r);
+                        }
+                    }
+                }
+            }
+            DecodedAttrColRepr::Map(m) => {
+                for (&r, v) in m {
+                    let hit = match v {
+                        JsonValue::String(s) => s.trim() == target_t || is_cdc(s),
+                        JsonValue::Int(i) => target_int == Some(*i),
+                        _ => false,
+                    };
+                    if hit {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+    }
+
     /// Zero-allocation string equality filter into a 64-row packed bitmask!
     /// For dictionary-encoded shredded attributes (`project_id`, `customer.tier`, etc.),
     /// resolves `val` ONCE against the dictionary and runs a tight `u32` scan!

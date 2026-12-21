@@ -672,6 +672,91 @@ impl TraceLeafEntry {
     }
 }
 
+/// Compute the deterministic `(span_count, content_hash, sealed_at_ns)` leaf commitment over a
+/// trace's surviving live spans for one tenant.
+///
+/// Sorts `spans` by `(start_ns, span_id, step_index)` so the commitment is independent of physical
+/// segment/memtable order and preserves deterministic `step_index` tiebreaking.
+pub(crate) fn compute_trace_leaf_commitment(
+    spans: &mut [&crate::model::span::Span],
+) -> (u64, [u8; 32], u64) {
+    spans.sort_by_key(|s| (s.start_ns, s.span_id.0, s.step_index));
+    let mut hasher = Blake3Hasher::new();
+    hasher.update(b"tdb-trace-content-v2\0");
+    hasher.update(&(spans.len() as u64).to_le_bytes());
+    let mut sealed_at_ns = 0u64;
+    let update_str = |h: &mut Blake3Hasher, s: &str| {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let update_opt_hash = |h: &mut Blake3Hasher, opt: Option<crate::model::ids::Hash256>| {
+        if let Some(v) = opt {
+            h.update(&[1u8]);
+            h.update(&v.0);
+        } else {
+            h.update(&[0u8]);
+        }
+    };
+    for sp in spans.iter() {
+        sealed_at_ns = sealed_at_ns.max(sp.end_ns.max(sp.start_ns));
+        hasher.update(&sp.span_id.0);
+        hasher.update(&sp.start_ns.to_le_bytes());
+        hasher.update(&sp.end_ns.to_le_bytes());
+        update_str(&mut hasher, &sp.name);
+        update_str(&mut hasher, &sp.operation_name);
+        hasher.update(&[sp.kind as u8]);
+        hasher.update(&[sp.status as u8]);
+        update_str(&mut hasher, &sp.status_message);
+        update_str(&mut hasher, &sp.finish_reason);
+        hasher.update(&sp.input_tokens.to_le_bytes());
+        hasher.update(&sp.output_tokens.to_le_bytes());
+        hasher.update(&sp.cache_read_tokens.to_le_bytes());
+        hasher.update(&sp.cache_write_tokens.to_le_bytes());
+        hasher.update(&sp.reasoning_tokens.to_le_bytes());
+        let norm_cost = if sp.cost_usd == 0.0 { 0.0 } else { sp.cost_usd };
+        hasher.update(&norm_cost.to_bits().to_le_bytes());
+        hasher.update(&sp.step_index.to_le_bytes());
+        update_str(&mut hasher, &sp.provider);
+        update_str(&mut hasher, &sp.model);
+        update_str(&mut hasher, &sp.user_id);
+        update_str(&mut hasher, &sp.agent_name);
+        update_str(&mut hasher, &sp.tool_name);
+        update_str(&mut hasher, &sp.mcp_method);
+        update_str(&mut hasher, &sp.mcp_resource_uri);
+        // Commit content-addressed blob refs AND inline output/tool payloads
+        let effective_dag_head = sp.context_dag_head.or_else(|| {
+            crate::storage::merkle_dag::DagNode::inline_head(&sp.input_messages)
+        });
+        update_opt_hash(&mut hasher, effective_dag_head);
+        update_opt_hash(&mut hasher, sp.output_blob_ref);
+        update_opt_hash(&mut hasher, sp.tool_args_ref);
+        update_opt_hash(&mut hasher, sp.tool_result_ref);
+        update_str(&mut hasher, &sp.output_text);
+        update_str(&mut hasher, &sp.tool_args);
+        update_str(&mut hasher, &sp.tool_result);
+        // Deterministic BLAKE3 commitment over sorted span attributes (BTreeMap)
+        hasher.update(&(sp.attributes.len() as u64).to_le_bytes());
+        for (ak, av) in &sp.attributes {
+            update_str(&mut hasher, ak);
+            let canon = av.to_canonical_string();
+            update_str(&mut hasher, &canon);
+        }
+        // Deterministic commitment over span events
+        hasher.update(&(sp.events.len() as u64).to_le_bytes());
+        for ev in &sp.events {
+            hasher.update(&ev.timestamp_ns.to_le_bytes());
+            update_str(&mut hasher, &ev.name);
+            hasher.update(&(ev.attributes.len() as u64).to_le_bytes());
+            for (ek, ev_val) in &ev.attributes {
+                update_str(&mut hasher, ek);
+                let canon = ev_val.to_canonical_string();
+                update_str(&mut hasher, &canon);
+            }
+        }
+    }
+    (spans.len() as u64, hasher.finalize(), sealed_at_ns)
+}
+
 /// In-memory binary BLAKE3 Merkle tree over sealed trace commitments (`O(N)` build, `O(log N)` prove).
 #[derive(Debug, Clone)]
 pub struct TraceMerkleTree {
@@ -691,6 +776,25 @@ impl TraceMerkleTree {
             ));
         }
         let leaves: Vec<[u8; 32]> = entries.iter().map(TraceLeafEntry::leaf_hash).collect();
+        Self::build_with_leaf_hashes(entries.to_vec(), leaves)
+    }
+
+    /// Build a binary BLAKE3 Merkle tree from pre-computed `leaf_hashes` aligned 1:1 with
+    /// `entries` (avoids re-hashing unchanged leaves when patching incremental updates).
+    pub(crate) fn build_with_leaf_hashes(
+        entries: Vec<TraceLeafEntry>,
+        leaves: Vec<[u8; 32]>,
+    ) -> Result<Self> {
+        if entries.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "cannot build TraceMerkleTree from empty entries".into(),
+            ));
+        }
+        if entries.len() != leaves.len() {
+            return Err(DbError::InvalidArgument(
+                "TraceMerkleTree entries/leaf_hashes length mismatch".into(),
+            ));
+        }
         let mut layers = Vec::new();
         layers.push(leaves);
 
@@ -711,10 +815,7 @@ impl TraceMerkleTree {
             layers.push(next);
         }
 
-        Ok(Self {
-            entries: entries.to_vec(),
-            layers,
-        })
+        Ok(Self { entries, layers })
     }
 
     /// Return the 32-byte BLAKE3 Merkle root committing `tree_size` and every leaf in this tree.

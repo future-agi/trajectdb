@@ -552,6 +552,41 @@ impl Container {
             }
         }
     }
+
+    fn has_any_in_range(&self, lo_min: u32, lo_max_excl: u32) -> bool {
+        if lo_min >= lo_max_excl {
+            return false;
+        }
+        match self {
+            Container::Array(vals) => {
+                let idx = vals.partition_point(|&v| (v as u32) < lo_min);
+                vals.get(idx).is_some_and(|&v| (v as u32) < lo_max_excl)
+            }
+            Container::Bitmap(words, _) => {
+                let w_start = (lo_min >> 6) as usize;
+                let w_end_excl = (lo_max_excl as usize).div_ceil(64);
+                let start_bit = lo_min & 63;
+                let end_bit = lo_max_excl & 63;
+                for w in w_start..w_end_excl {
+                    let mut bits = words[w];
+                    if w == w_start && start_bit != 0 {
+                        bits &= !0u64 << start_bit;
+                    }
+                    if w + 1 == w_end_excl && end_bit != 0 {
+                        bits &= (1u64 << end_bit) - 1;
+                    }
+                    if bits != 0 {
+                        return true;
+                    }
+                }
+                false
+            }
+            Container::Run(runs, _) => {
+                let idx = runs.partition_point(|&(s, lm1)| (s as u32) + (lm1 as u32) < lo_min);
+                runs.get(idx).is_some_and(|&(s, _)| (s as u32) < lo_max_excl)
+            }
+        }
+    }
 }
 
 /// Clear all bits in `[bit_lo .. bit_hi_excl)` inside `mask` in O(words).
@@ -863,6 +898,38 @@ impl RoaringBitmap32 {
             Ok(idx) => self.containers[idx].1.contains(lo),
             Err(_) => false,
         }
+    }
+
+    /// Return `true` if any row in `[start_row .. start_row + count)` is present in this bitmap.
+    #[inline]
+    pub fn has_any_in_range(&self, start_row: u32, count: u32) -> bool {
+        if count == 0 || self.containers.is_empty() {
+            return false;
+        }
+        let base64 = start_row as u64;
+        let end_excl = base64
+            .saturating_add(count as u64)
+            .min((u32::MAX as u64) + 1);
+        if base64 >= end_excl {
+            return false;
+        }
+        let hi_start = (base64 >> 16) as u16;
+        let hi_end = ((end_excl - 1) >> 16) as u16;
+        let mut idx = self.containers.partition_point(|&(k, _)| k < hi_start);
+        while idx < self.containers.len() {
+            let (hi, ref cont) = self.containers[idx];
+            if hi > hi_end {
+                break;
+            }
+            let cont_base = (hi as u64) << 16;
+            let lo_min = base64.saturating_sub(cont_base) as u32;
+            let lo_max_excl = (end_excl - cont_base).min(65_536) as u32;
+            if cont.has_any_in_range(lo_min, lo_max_excl) {
+                return true;
+            }
+            idx += 1;
+        }
+        false
     }
 
     /// In-place set union `self |= other`.
@@ -1243,6 +1310,11 @@ impl DeletionVector {
     #[inline]
     pub fn contains(&self, row: u32) -> bool {
         self.bitmap.contains(row)
+    }
+
+    #[inline]
+    pub fn has_any_in_range(&self, start_row: u32, count: u32) -> bool {
+        self.bitmap.has_any_in_range(start_row, count)
     }
 
     #[inline]
