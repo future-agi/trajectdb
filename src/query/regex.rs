@@ -56,10 +56,10 @@ enum CharMatcher {
 
 impl CharMatcher {
     #[inline]
-    fn matches(&self, ch: char, ci: bool) -> bool {
+    fn matches(&self, ch: char, ci: bool, dot_nl: bool) -> bool {
         let c = if ci { ch.to_ascii_lowercase() } else { ch };
         match self {
-            CharMatcher::Any => c != '\n',
+            CharMatcher::Any => dot_nl || c != '\n',
             CharMatcher::Literal(lit) => {
                 if ci {
                     c == lit.to_ascii_lowercase()
@@ -86,14 +86,20 @@ impl CharMatcher {
     }
 
     /// Return the suffix after the maximal run matched by this atom.
-    fn skip_run<'a>(&self, text: &'a str, ci: bool) -> &'a str {
+    fn skip_run<'a>(&self, text: &'a str, ci: bool, dot_nl: bool) -> &'a str {
         let stop = match self {
-            Self::Any => text.find('\n'),
+            Self::Any => {
+                if dot_nl {
+                    None
+                } else {
+                    text.find('\n')
+                }
+            }
             Self::Class {
                 negated: true,
                 ranges,
             } if !ci && ranges.len() == 1 && ranges[0].0 == ranges[0].1 => text.find(ranges[0].0),
-            _ => text.find(|ch| !self.matches(ch, ci)),
+            _ => text.find(|ch| !self.matches(ch, ci, dot_nl)),
         };
         &text[stop.unwrap_or(text.len())..]
     }
@@ -147,12 +153,23 @@ enum Ast {
 pub struct LinearRegex {
     insts: Vec<Inst>,
     case_insensitive: bool,
+    dot_nl: bool,
     anchored_start: bool,
     num_captures: usize,
 }
 
 impl LinearRegex {
     pub fn compile(pattern: &str, case_insensitive: bool) -> Result<Self> {
+        Self::compile_with_options(pattern, case_insensitive, false)
+    }
+
+    /// Compile a linear-time Thompson NFA regex with explicit case-insensitivity and
+    /// dot-matches-newline (`dot_nl`) options.
+    pub fn compile_with_options(
+        pattern: &str,
+        case_insensitive: bool,
+        dot_nl: bool,
+    ) -> Result<Self> {
         let mut pat = pattern;
         let mut ci = case_insensitive;
         if let Some(rest) = pat.strip_prefix("(?i)") {
@@ -190,6 +207,7 @@ impl LinearRegex {
         Ok(Self {
             insts,
             case_insensitive: ci,
+            dot_nl,
             anchored_start,
             num_captures,
         })
@@ -284,7 +302,7 @@ impl LinearRegex {
                     }
                     Inst::Char(m, target) => {
                         if let Some(ch) = ch_opt
-                            && m.matches(ch, self.case_insensitive)
+                            && m.matches(ch, self.case_insensitive, self.dot_nl)
                         {
                             let next_byte = byte_pos + ch.len_utf8();
                             self.pike_add_thread(
@@ -409,7 +427,7 @@ impl LinearRegex {
                     let Some(ch) = rest.chars().next() else {
                         return false;
                     };
-                    if !m.matches(ch, self.case_insensitive) {
+                    if !m.matches(ch, self.case_insensitive, self.dot_nl) {
                         return false;
                     }
                     rest = &rest[ch.len_utf8()..];
@@ -420,10 +438,10 @@ impl LinearRegex {
                         // A single-character greedy loop returns directly to this Split
                         // (+) or via a Jump (*). No capture is modified inside that loop.
                         if *next == pc || matches!(self.insts[*next], Inst::Jump(t) if t == pc) {
-                            rest = m.skip_run(rest, self.case_insensitive);
+                            rest = m.skip_run(rest, self.case_insensitive, self.dot_nl);
                             *second
                         } else if let Some(ch) = rest.chars().next()
-                            && m.matches(ch, self.case_insensitive)
+                            && m.matches(ch, self.case_insensitive, self.dot_nl)
                         {
                             rest = &rest[ch.len_utf8()..];
                             *next
@@ -602,7 +620,7 @@ impl LinearRegex {
             for &pc in &curr {
                 match &self.insts[pc] {
                     Inst::Match => return true,
-                    Inst::Char(m, target) if m.matches(ch, self.case_insensitive) => {
+                    Inst::Char(m, target) if m.matches(ch, self.case_insensitive, self.dot_nl) => {
                         self.add_state(&mut next, &mut next_gen, gen_id, *target, false, at_end);
                     }
                     _ => {}
@@ -654,7 +672,7 @@ impl LinearRegex {
 
             for &pc in &curr {
                 if let Inst::Char(m, target) = &self.insts[pc]
-                    && m.matches(ch, self.case_insensitive)
+                    && m.matches(ch, self.case_insensitive, self.dot_nl)
                 {
                     self.add_state(&mut next, &mut next_gen, gen_id, *target, false, at_end);
                 }
@@ -963,10 +981,18 @@ pub fn bytes_contains_newline(hay: &[u8]) -> bool {
     false
 }
 
-/// Extract the domain slice from a URL matching `^https?://(?:www\.)?([^/]+)/.*$` (`TRA-98`).
-/// Returns `Some(domain)` on match, or `None` if the input does not match.
+/// Extract the domain slice from a URL matching `^https?://(?:www\.)?([^/]+)/.*$`.
+/// Returns `Some(domain)` on match, or `None` if the input does not match (`.` excludes `\n`).
 #[inline]
 pub fn extract_url_domain_bytes(b: &[u8]) -> Option<&[u8]> {
+    extract_url_domain_bytes_with_dot_nl(b, false)
+}
+
+/// Extract the domain slice from a URL matching `^https?://(?:www\.)?([^/]+)/.*$`.
+/// When `dot_nl` is `true` (ClickHouse RE2 semantics), `.*$` matches across embedded `\n`
+/// bytes in the URL path; when `false`, embedded `\n` after `/` prevents a match.
+#[inline]
+pub fn extract_url_domain_bytes_with_dot_nl(b: &[u8], dot_nl: bool) -> Option<&[u8]> {
     let scheme_len = if b.starts_with(b"http://") {
         7
     } else if b.starts_with(b"https://") {
@@ -989,7 +1015,7 @@ pub fn extract_url_domain_bytes(b: &[u8]) -> Option<&[u8]> {
     if slash == 0 || slash >= tail.len() {
         return None;
     }
-    if bytes_contains_newline(&tail[slash + 1..]) {
+    if !dot_nl && bytes_contains_newline(&tail[slash + 1..]) {
         return None;
     }
     Some(&tail[..slash])
@@ -2067,5 +2093,47 @@ mod tests {
         ] {
             assert_eq!(expand(repl), want, "{repl:?}");
         }
+    }
+
+    #[test]
+    fn dot_nl_option_matches_newlines_and_url_domain_fast_path_agrees() {
+        let re_off = LinearRegex::compile_with_options("a.b", false, false).unwrap();
+        let re_on = LinearRegex::compile_with_options("a.b", false, true).unwrap();
+        assert!(!re_off.is_match("a\nb"));
+        assert!(re_on.is_match("a\nb"));
+
+        let url_pat = r"^https?://(?:www\.)?([^/]+)/.*$";
+        let url_re_off = LinearRegex::compile_with_options(url_pat, false, false).unwrap();
+        let url_re_on = LinearRegex::compile_with_options(url_pat, false, true).unwrap();
+        let nl_urls = [
+            "http://svpressa.ru/path\nmore",
+            "https://www.svpressa.ru/\n",
+            "https://www.example.com/a\nb\nc",
+            "http://svpressa.ru/clean/path",
+            "http://www./a\nb",
+            "not_a_url\nline2",
+        ];
+        let mut scratch = Vec::new();
+        for u in nl_urls {
+            for (dot_nl, re) in [(false, &url_re_off), (true, &url_re_on)] {
+                let fast = extract_url_domain_bytes_with_dot_nl(u.as_bytes(), dot_nl)
+                    .map(|b| std::str::from_utf8(b).unwrap().to_string())
+                    .unwrap_or_else(|| u.to_string());
+                let generic = if re.replace_into(u, r"\1", false, &mut scratch) {
+                    String::from_utf8(scratch.clone()).unwrap()
+                } else {
+                    u.to_string()
+                };
+                assert_eq!(fast, generic, "dot_nl={dot_nl} input={u:?}");
+            }
+        }
+        assert_eq!(
+            extract_url_domain_bytes_with_dot_nl(b"http://svpressa.ru/path\nmore", true),
+            Some(&b"svpressa.ru"[..])
+        );
+        assert_eq!(
+            extract_url_domain_bytes_with_dot_nl(b"http://svpressa.ru/path\nmore", false),
+            None
+        );
     }
 }

@@ -4109,7 +4109,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         .val_or_env("--max-query-ms", "TRAJECTDB_MAX_QUERY_MS")
         .and_then(|s| s.parse::<u64>().ok())
     {
-        cfg.max_query_ms = Some(ms);
+        cfg.max_query_ms = if ms == 0 { None } else { Some(ms) };
     }
     if let Some(mb) = parsed
         .val_or_env("--max-query-memory-mb", "TRAJECTDB_MAX_QUERY_MEMORY_MB")
@@ -5144,7 +5144,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             cfg.nvme_cache_max_bytes = (nvme_bytes / shard_count as u64).max(1024 * 1024);
         }
         if let Some(ms) = max_query_ms {
-            cfg.max_query_ms = Some(ms);
+            cfg.max_query_ms = if ms == 0 { None } else { Some(ms) };
         }
         if let Some(bytes) = max_query_memory_bytes {
             cfg.max_query_memory_bytes = bytes;

@@ -1427,6 +1427,7 @@ fn regexp_replace_group_keys_before_and_after_flush() -> trajectdb::error::Resul
                 col: "Referer".into(),
                 pattern: pattern.into(),
                 replacement: replacement.into(),
+                dot_nl: false,
             }],
             &[CustomFastAgg::CountStar],
             None,
@@ -1574,6 +1575,7 @@ fn regexp_replace_group_keys_columnar_matches_row_evaluator() -> trajectdb::erro
                         col: col.into(),
                         pattern: pattern.into(),
                         replacement: replacement.into(),
+                        dot_nl: false,
                     }],
                     &[CustomFastAgg::CountStar],
                     None,
@@ -1795,6 +1797,7 @@ fn rt_p1_q28_zipfian_radix_over_8192_domains_having_nulls_utf8_newlines_and_topk
         col: "Referer".into(),
         pattern: r"^https?://(?:www\.)?([^/]+)/.*$".into(),
         replacement: r"\1".into(),
+        dot_nl: false,
     }];
     let aggs = vec![
         CustomFastAgg::CountStar,

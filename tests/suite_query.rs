@@ -143,6 +143,8 @@ mod e2e_v112_wave2_http_clickhouse_parity;
 mod e2e_v113_hex32_codec;
 #[path = "e2e_v113_searchbench_sql_and_map.rs"]
 mod e2e_v113_searchbench_sql_and_map;
+#[path = "e2e_clickbench_concurrent_and_regex_dotnl.rs"]
+mod e2e_clickbench_concurrent_and_regex_dotnl;
 #[path = "e2e_v114_sqlancer_and_clickbench_regression.rs"]
 mod e2e_v114_sqlancer_and_clickbench_regression;
 #[path = "e2e_v117_vectordbbench_hybrid_regression.rs"]

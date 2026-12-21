@@ -3574,6 +3574,13 @@ fn eval_ctx_extras_from_qctx(qctx: &QueryExecutionContext) -> Option<Box<EvalCon
     }
 }
 
+#[inline]
+fn eval_regex_dot_nl(ctx: &EvalContext) -> bool {
+    crate::cluster::apply_level::clickhouse_regex_dot_nl_enabled(
+        ctx.extras.as_deref().is_some_and(|e| e.clickhouse_dialect),
+    )
+}
+
 thread_local! {
     static ACTIVE_LIVE_VIEWS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -39332,8 +39339,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
                 let negated = matches!(op, BinOp::NotRegex | BinOp::NotIRegex);
+                let dot_nl = eval_regex_dot_nl(ctx);
                 let pat = format_cell(&rv);
-                let re = match crate::query::regex::LinearRegex::compile(&pat, ci) {
+                let re = match crate::query::regex::LinearRegex::compile_with_options(
+                    &pat, ci, dot_nl,
+                ) {
                     Ok(re) => re,
                     Err(err) => {
                         ctx.record_eval_error(err);
@@ -39969,14 +39979,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     .unwrap_or_default();
                 let replace_all = name != "REGEXP_REPLACE" || flags.contains('g');
                 let ci = flags.contains('i');
+                let dot_nl = eval_regex_dot_nl(ctx);
                 let s = format_cell(&sv);
                 let pat = format_cell(&pv);
                 let repl = format_cell(&rv);
-                if let Err(err) = crate::query::regex::LinearRegex::compile(&pat, ci) {
+                if let Err(err) =
+                    crate::query::regex::LinearRegex::compile_with_options(&pat, ci, dot_nl)
+                {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::String(eval_regexp_replace(&s, &pat, &repl, replace_all, ci))
+                JsonValue::String(eval_regexp_replace(&s, &pat, &repl, replace_all, ci, dot_nl))
             }
             "IS_DISTINCT_FROM" => {
                 if args.len() < 2 {
@@ -40861,11 +40874,14 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     .get(2)
                     .map(|a| format_cell(&eval_expr(a, row, ctx)).contains('i'))
                     .unwrap_or(false);
+                let dot_nl = eval_regex_dot_nl(ctx);
                 let pat = format_cell(&bv);
-                let re = match compile_cached_linear_regex(&pat, ci) {
+                let re = match compile_cached_linear_regex(&pat, ci, dot_nl) {
                     Some(re) => re,
                     None => {
-                        if let Err(err) = crate::query::regex::LinearRegex::compile(&pat, ci) {
+                        if let Err(err) =
+                            crate::query::regex::LinearRegex::compile_with_options(&pat, ci, dot_nl)
+                        {
                             ctx.record_eval_error(err);
                         }
                         return JsonValue::Null;
@@ -42422,14 +42438,16 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let hay = format_cell(&eval_expr(&args[0], row, ctx));
                 let pat = format_cell(&eval_expr(&args[1], row, ctx));
+                let dot_nl = eval_regex_dot_nl(ctx);
                 if !pat.is_empty()
-                    && let Err(err) = crate::query::regex::LinearRegex::compile(&pat, false)
+                    && let Err(err) =
+                        crate::query::regex::LinearRegex::compile_with_options(&pat, false, dot_nl)
                 {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
                 JsonValue::String(
-                    extract_regex_matches(&hay, &pat, 1)
+                    extract_regex_matches_with_dot_nl(&hay, &pat, 1, dot_nl)
                         .into_iter()
                         .next()
                         .unwrap_or_default(),
@@ -42441,14 +42459,16 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let hay = format_cell(&eval_expr(&args[0], row, ctx));
                 let pat = format_cell(&eval_expr(&args[1], row, ctx));
+                let dot_nl = eval_regex_dot_nl(ctx);
                 if !pat.is_empty()
-                    && let Err(err) = crate::query::regex::LinearRegex::compile(&pat, false)
+                    && let Err(err) =
+                        crate::query::regex::LinearRegex::compile_with_options(&pat, false, dot_nl)
                 {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
                 JsonValue::Array(
-                    extract_regex_matches(&hay, &pat, 1024)
+                    extract_regex_matches_with_dot_nl(&hay, &pat, 1024, dot_nl)
                         .into_iter()
                         .map(JsonValue::String)
                         .collect(),
@@ -42460,13 +42480,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let hay = format_cell(&eval_expr(&args[0], row, ctx));
                 let pat = format_cell(&eval_expr(&args[1], row, ctx));
+                let dot_nl = eval_regex_dot_nl(ctx);
                 if !pat.is_empty()
-                    && let Err(err) = crate::query::regex::LinearRegex::compile(&pat, false)
+                    && let Err(err) =
+                        crate::query::regex::LinearRegex::compile_with_options(&pat, false, dot_nl)
                 {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::Int(extract_regex_matches(&hay, &pat, 10_000).len() as i64)
+                JsonValue::Int(
+                    extract_regex_matches_with_dot_nl(&hay, &pat, 10_000, dot_nl).len() as i64,
+                )
             }
             "NOTLIKE" | "NOTILIKE" => {
                 if args.len() < 2 {
@@ -43647,11 +43671,22 @@ fn is_valid_uuid_str(s: &str) -> bool {
 /// stamped at the apply level that adopts the skip
 /// ([`crate::cluster::apply_level::LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]) skips like a direct
 /// statement.
+#[cfg(test)]
 fn extract_regex_matches(haystack: &str, pattern: &str, max_matches: usize) -> Vec<String> {
+    extract_regex_matches_with_dot_nl(haystack, pattern, max_matches, false)
+}
+
+fn extract_regex_matches_with_dot_nl(
+    haystack: &str,
+    pattern: &str,
+    max_matches: usize,
+    dot_nl: bool,
+) -> Vec<String> {
     if pattern.is_empty() || max_matches == 0 {
         return Vec::new();
     }
-    let Ok(full_re) = crate::query::regex::LinearRegex::compile(pattern, false) else {
+    let Ok(full_re) = crate::query::regex::LinearRegex::compile_with_options(pattern, false, dot_nl)
+    else {
         return Vec::new();
     };
     let has_capture = full_re.num_captures() >= 1;
@@ -46498,10 +46533,10 @@ fn clickhouse_int_type_name(i: i64) -> &'static str {
 
 /// Zero-alloc fast path for ClickBench `Q28`'s exact domain extraction regex:
 /// Fast domain extractor matching URL-domain extraction regexes equivalent to
-/// `^https?://(?:www\.)?([^/]+)/.*$` with `\1`, `$1`, or `${1}` (`TRA-98`).
+/// `^https?://(?:www\.)?([^/]+)/.*$` with `\1`, `$1`, or `${1}`.
 #[inline]
-fn extract_clickbench_url_domain(s: &str) -> Option<&str> {
-    let dom = crate::query::regex::extract_url_domain_bytes(s.as_bytes())?;
+fn extract_clickbench_url_domain(s: &str, dot_nl: bool) -> Option<&str> {
+    let dom = crate::query::regex::extract_url_domain_bytes_with_dot_nl(s.as_bytes(), dot_nl)?;
     std::str::from_utf8(dom).ok()
 }
 
@@ -46511,9 +46546,10 @@ fn eval_regexp_replace(
     replacement: &str,
     replace_all: bool,
     ci: bool,
+    dot_nl: bool,
 ) -> String {
     if crate::query::regex::is_url_domain_extract_pattern(pattern, replacement, ci) {
-        return extract_clickbench_url_domain(text)
+        return extract_clickbench_url_domain(text, dot_nl)
             .unwrap_or(text)
             .to_string();
     }
@@ -46522,20 +46558,21 @@ fn eval_regexp_replace(
     }
 
     type RegexpReplCacheMap =
-        HashMap<(String, bool), Option<Arc<crate::query::regex::LinearRegex>>>;
+        HashMap<(String, bool, bool), Option<Arc<crate::query::regex::LinearRegex>>>;
     static REPL_CACHE: std::sync::OnceLock<std::sync::Mutex<RegexpReplCacheMap>> =
         std::sync::OnceLock::new();
 
     let compiled: Option<Arc<crate::query::regex::LinearRegex>> = {
         let cache = REPL_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        let key = (pattern.to_string(), ci);
+        let key = (pattern.to_string(), ci, dot_nl);
         if let Ok(mut guard) = cache.lock() {
             if let Some(hit) = guard.get(&key) {
                 hit.clone()
             } else {
-                let built = crate::query::regex::LinearRegex::compile(pattern, ci)
-                    .ok()
-                    .map(Arc::new);
+                let built =
+                    crate::query::regex::LinearRegex::compile_with_options(pattern, ci, dot_nl)
+                        .ok()
+                        .map(Arc::new);
                 if guard.len() >= 256 {
                     guard.clear();
                 }
@@ -49889,7 +49926,12 @@ fn eval_agg_expr(
                     } else {
                         let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
                         let neg = matches!(op, BinOp::NotRegex | BinOp::NotIRegex);
-                        let re = crate::query::regex::LinearRegex::compile(&format_cell(&rv), ci)?;
+                        let dot_nl = eval_regex_dot_nl(ctx);
+                        let re = crate::query::regex::LinearRegex::compile_with_options(
+                            &format_cell(&rv),
+                            ci,
+                            dot_nl,
+                        )?;
                         let hit = re.is_match(&format_cell(&lv));
                         JsonValue::Bool(if neg { !hit } else { hit })
                     }
@@ -55381,6 +55423,9 @@ fn try_custom_table_fast_agg(
                             col: resolve_expr_str_col(&args[0])?,
                             pattern: pat.clone(),
                             replacement: repl.clone(),
+                            dot_nl: crate::cluster::apply_level::clickhouse_regex_dot_nl_enabled(
+                                qctx.clickhouse_dialect,
+                            ),
                         })
                     }
                     _ => None,
@@ -56962,22 +57007,25 @@ fn try_execute_ctseg_substr_group_agg(
 fn compile_cached_linear_regex(
     pat: &str,
     ci: bool,
+    dot_nl: bool,
 ) -> Option<Arc<crate::query::regex::LinearRegex>> {
     thread_local! {
         static CACHE: std::cell::RefCell<
-            HashMap<(String, bool), Arc<crate::query::regex::LinearRegex>>,
+            HashMap<(String, bool, bool), Arc<crate::query::regex::LinearRegex>>,
         > = std::cell::RefCell::new(HashMap::new());
     }
     CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
-        if let Some(re) = map.get(&(pat.to_string(), ci)) {
+        let key = (pat.to_string(), ci, dot_nl);
+        if let Some(re) = map.get(&key) {
             return Some(Arc::clone(re));
         }
-        let compiled = Arc::new(crate::query::regex::LinearRegex::compile(pat, ci).ok()?);
+        let compiled =
+            Arc::new(crate::query::regex::LinearRegex::compile_with_options(pat, ci, dot_nl).ok()?);
         if map.len() >= 256 {
             map.clear();
         }
-        map.insert((pat.to_string(), ci), Arc::clone(&compiled));
+        map.insert(key, Arc::clone(&compiled));
         Some(compiled)
     })
 }
@@ -57064,10 +57112,14 @@ fn try_eval_array_exists_tokens_fast(
                 {
                     FastTokPred::StartsWith(pfx)
                 } else {
-                    let re = match compile_cached_linear_regex(&pat, false) {
+                    let dot_nl = eval_regex_dot_nl(ctx);
+                    let re = match compile_cached_linear_regex(&pat, false, dot_nl) {
                         Some(r) => r,
                         None => {
-                            if let Err(err) = crate::query::regex::LinearRegex::compile(&pat, false)
+                            if let Err(err) =
+                                crate::query::regex::LinearRegex::compile_with_options(
+                                    &pat, false, dot_nl,
+                                )
                             {
                                 ctx.record_eval_error(err);
                             }
@@ -73607,9 +73659,13 @@ fn compile_regex_pred(
     pat: &str,
     case_insensitive: bool,
     negated: bool,
+    dot_nl: bool,
     needed_attrs: &mut Vec<String>,
 ) -> Option<VecPred> {
-    let re = Arc::new(crate::query::regex::LinearRegex::compile(pat, case_insensitive).ok()?);
+    let re = Arc::new(
+        crate::query::regex::LinearRegex::compile_with_options(pat, case_insensitive, dot_nl)
+            .ok()?,
+    );
     match lhs {
         Expr::Column(c) => {
             if let Some(akey) = extract_dotted_attr_col(c) {
@@ -74567,7 +74623,8 @@ fn compile_vec_pred(
                         args.get(2),
                         Some(Expr::Literal(Literal::Str(flags))) if flags.contains('i')
                     );
-                    compile_regex_pred(lhs, pat, ci, false, needed_attrs)
+                    let dot_nl = ctx.is_some_and(eval_regex_dot_nl);
+                    compile_regex_pred(lhs, pat, ci, false, dot_nl, needed_attrs)
                 } else {
                     None
                 }
@@ -74597,7 +74654,8 @@ fn compile_vec_pred(
             };
             let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
             let neg = matches!(op, BinOp::NotRegex | BinOp::NotIRegex);
-            compile_regex_pred(left, pat, ci, neg, needed_attrs)
+            let dot_nl = ctx.is_some_and(eval_regex_dot_nl);
+            compile_regex_pred(left, pat, ci, neg, dot_nl, needed_attrs)
         }
         Expr::Binary { left, op, right } => {
             // Support ClickHouse `positionCaseInsensitive(col, 'needle') > 0` & `positionUTF8(col, 'needle') > 0`!

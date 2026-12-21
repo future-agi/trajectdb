@@ -210,7 +210,10 @@ impl ScopedWorkerPool {
             let job_ptr: JobPtr = {
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    let mut picked: Option<JobPtr> = None;
+                    // Pick the eligible job with the fewest active helper workers (breaking ties
+                    // by arrival order) so concurrent analytical queries share pool workers fairly
+                    // instead of letting the head job monopolize every worker and starve peers.
+                    let mut picked: Option<(JobPtr, usize)> = None;
                     let mut idx = 0usize;
                     while idx < st.queue.len() {
                         let jp = st.queue[idx];
@@ -225,13 +228,20 @@ impl ScopedWorkerPool {
                         }
                         let cur_active = job.active_workers.load(Ordering::Relaxed);
                         if cur_active < job.max_helpers {
-                            job.active_workers.store(cur_active + 1, Ordering::Relaxed);
-                            picked = Some(jp);
-                            break;
+                            if cur_active == 0 {
+                                picked = Some((jp, 0));
+                                break;
+                            }
+                            if picked.is_none_or(|(_, best)| cur_active < best) {
+                                picked = Some((jp, cur_active));
+                            }
                         }
                         idx += 1;
                     }
-                    if let Some(jp) = picked {
+                    if let Some((jp, cur_active)) = picked {
+                        // SAFETY: `jp` is still present in `st.queue` under `st`.
+                        let job = unsafe { &*jp.0 };
+                        job.active_workers.store(cur_active + 1, Ordering::Relaxed);
                         break jp;
                     }
                     if st.shutdown {

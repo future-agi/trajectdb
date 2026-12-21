@@ -1564,18 +1564,31 @@ fn decode_compression_profile_u8(v: u8) -> CompressionProfile {
 ///   and per-table on `drop_table` / `truncate_table` / `compact_table` / `delete_where` /
 ///   `update_where` / `refresh_from_object_store`.
 struct CtClockEntry {
-    key: (String, u64, u32),
+    key: RawBlockKey,
     data: Arc<Vec<u8>>,
     bytes: usize,
     referenced: AtomicBool,
 }
 
-struct CtBlockCacheInner {
+const RAW_BLOCK_CACHE_SHARDS: usize = 32;
+type RawBlockKey = (u32, u64, u32);
+
+#[derive(Default)]
+struct CtRawShard {
     entries: Vec<CtClockEntry>,
-    index: HashMap<(String, u64, u32), usize>,
+    index: CtFastHashMap<RawBlockKey, usize>,
     hand: usize,
     used_bytes: usize,
-    capacity_bytes: usize,
+}
+
+#[inline(always)]
+fn raw_block_shard_idx(table_id: u32, seg_id: u64, col_id: u32) -> usize {
+    let mixed = ct_mul_hash_u64(
+        seg_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((col_id as u64) << 16)
+            ^ (table_id as u64),
+    );
+    (mixed as usize) & (RAW_BLOCK_CACHE_SHARDS - 1)
 }
 
 const DECODED_TILE_CACHE_SHARDS: usize = 64;
@@ -1845,9 +1858,10 @@ fn ct_bump_counter(c: &AtomicU64) {
 }
 
 struct CtBlockCache {
-    inner: RwLock<CtBlockCacheInner>,
+    raw_shards: Box<[RwLock<CtRawShard>]>,
     capacity_atomic: AtomicUsize,
     inner_used_atomic: AtomicUsize,
+    raw_entries_atomic: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
     decoded_shards: Box<[DecodedTileShard]>,
@@ -1863,6 +1877,16 @@ struct CtBlockCache {
 
 impl CtBlockCache {
     fn new(capacity_bytes: usize) -> Self {
+        let raw_shards: Vec<RwLock<CtRawShard>> = (0..RAW_BLOCK_CACHE_SHARDS)
+            .map(|_| {
+                RwLock::new(CtRawShard {
+                    entries: Vec::new(),
+                    index: HashMap::with_hasher(CtBuildHasher::default()),
+                    hand: 0,
+                    used_bytes: 0,
+                })
+            })
+            .collect();
         let decoded_shards: Vec<DecodedTileShard> = (0..DECODED_TILE_CACHE_SHARDS)
             .map(|_| RwLock::new(HashMap::with_hasher(CtBuildHasher::default())))
             .collect();
@@ -1870,15 +1894,10 @@ impl CtBlockCache {
             .map(|_| RwLock::new(HashMap::with_hasher(CtBuildHasher::default())))
             .collect();
         Self {
-            inner: RwLock::new(CtBlockCacheInner {
-                entries: Vec::new(),
-                index: HashMap::new(),
-                hand: 0,
-                used_bytes: 0,
-                capacity_bytes,
-            }),
+            raw_shards: raw_shards.into_boxed_slice(),
             capacity_atomic: AtomicUsize::new(capacity_bytes),
             inner_used_atomic: AtomicUsize::new(0),
+            raw_entries_atomic: AtomicUsize::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             decoded_shards: decoded_shards.into_boxed_slice(),
@@ -2206,18 +2225,27 @@ impl CtBlockCache {
         // `invalidate_table(name)` / `invalidate_segment(name, seg_id)` calls!
     }
 
+    #[inline]
+    fn table_id_existing(&self, table: &str) -> Option<u32> {
+        self.table_ids.read().ok().and_then(|r| r.get(table).copied())
+    }
+
     fn get(&self, table: &str, seg_id: u64, col_id: u32) -> Option<Arc<Vec<u8>>> {
-        let guard = self.inner.read().ok()?;
-        if guard.capacity_bytes == 0 {
+        if self.capacity_atomic.load(AtomicOrdering::Relaxed) == 0 {
             return None;
         }
-        if guard.entries.is_empty() {
+        if self.raw_entries_atomic.load(AtomicOrdering::Relaxed) == 0 {
             // Counted apart from `misses` so the legacy stats tuple keeps its meaning.
             ct_bump_counter(&self.counters.raw_misses_empty);
             return None;
         }
-        // Avoid allocating key String when cache is empty; look up via owned key otherwise.
-        let key = (table.to_string(), seg_id, col_id);
+        let Some(tid) = self.table_id_existing(table) else {
+            self.misses.fetch_add(1, AtomicOrdering::Relaxed);
+            return None;
+        };
+        let sidx = raw_block_shard_idx(tid, seg_id, col_id);
+        let guard = self.raw_shards[sidx].read().ok()?;
+        let key = (tid, seg_id, col_id);
         if let Some(&idx) = guard.index.get(&key) {
             let entry = &guard.entries[idx];
             entry.referenced.store(true, AtomicOrdering::Relaxed);
@@ -2233,115 +2261,221 @@ impl CtBlockCache {
     /// CLOCK reference bit or touch the hit/miss counters, so read-ahead planning cannot change
     /// eviction order or cache statistics.
     fn contains(&self, table: &str, seg_id: u64, col_id: u32) -> bool {
-        let Ok(guard) = self.inner.read() else {
-            return false;
-        };
-        if guard.capacity_bytes == 0 || guard.entries.is_empty() {
+        if self.capacity_atomic.load(AtomicOrdering::Relaxed) == 0
+            || self.raw_entries_atomic.load(AtomicOrdering::Relaxed) == 0
+        {
             return false;
         }
-        guard.index.contains_key(&(table.to_string(), seg_id, col_id))
+        let Some(tid) = self.table_id_existing(table) else {
+            return false;
+        };
+        let sidx = raw_block_shard_idx(tid, seg_id, col_id);
+        let Ok(guard) = self.raw_shards[sidx].read() else {
+            return false;
+        };
+        guard.index.contains_key(&(tid, seg_id, col_id))
+    }
+
+    /// Evict up to `target_free` bytes from a single raw shard using CLOCK, returning `(freed_bytes, freed_entries)`.
+    fn evict_shard_clock(
+        shard: &mut CtRawShard,
+        target_free: usize,
+        skip_key: Option<RawBlockKey>,
+    ) -> (usize, usize) {
+        let mut freed_bytes = 0usize;
+        let mut freed_entries = 0usize;
+        let mut spins = 0usize;
+        let max_spins = shard.entries.len().saturating_mul(2).saturating_add(2);
+        while freed_bytes < target_free && !shard.entries.is_empty() && spins < max_spins {
+            spins += 1;
+            let n = shard.entries.len();
+            if shard.hand >= n {
+                shard.hand = 0;
+            }
+            if skip_key == Some(shard.entries[shard.hand].key) {
+                shard.hand = (shard.hand + 1) % n;
+                if n == 1 {
+                    break;
+                }
+                continue;
+            }
+            if shard.entries[shard.hand]
+                .referenced
+                .swap(false, AtomicOrdering::Relaxed)
+            {
+                shard.hand = (shard.hand + 1) % n;
+            } else {
+                let evict_idx = shard.hand;
+                let removed = shard.entries.swap_remove(evict_idx);
+                shard.index.remove(&removed.key);
+                shard.used_bytes = shard.used_bytes.saturating_sub(removed.bytes);
+                freed_bytes = freed_bytes.saturating_add(removed.bytes);
+                freed_entries += 1;
+                if evict_idx < shard.entries.len() {
+                    let moved_key = shard.entries[evict_idx].key;
+                    shard.index.insert(moved_key, evict_idx);
+                }
+                if shard.entries.is_empty() {
+                    shard.hand = 0;
+                } else {
+                    shard.hand %= shard.entries.len();
+                }
+            }
+        }
+        (freed_bytes, freed_entries)
+    }
+
+    fn evict_raw_to_fit(&self, eff_cap: usize, start_shard: usize, skip_key: Option<RawBlockKey>) {
+        // Two passes over the shards suffice for CLOCK (first clears reference bits, second evicts).
+        for _pass in 0..2 {
+            let cur_used = self.inner_used_atomic.load(AtomicOrdering::Acquire);
+            if cur_used <= eff_cap {
+                return;
+            }
+            for step in 0..RAW_BLOCK_CACHE_SHARDS {
+                let cur = self.inner_used_atomic.load(AtomicOrdering::Acquire);
+                if cur <= eff_cap {
+                    return;
+                }
+                let sidx = (start_shard + step) % RAW_BLOCK_CACHE_SHARDS;
+                let Ok(mut shard) = self.raw_shards[sidx].write() else {
+                    continue;
+                };
+                if shard.entries.is_empty() {
+                    continue;
+                }
+                let excess = cur.saturating_sub(eff_cap);
+                let (fb, fe) = Self::evict_shard_clock(&mut shard, excess, skip_key);
+                if fb > 0 {
+                    self.inner_used_atomic
+                        .fetch_sub(fb, AtomicOrdering::AcqRel);
+                }
+                if fe > 0 {
+                    self.raw_entries_atomic
+                        .fetch_sub(fe, AtomicOrdering::AcqRel);
+                }
+            }
+        }
     }
 
     fn insert(&self, table: &str, seg_id: u64, col_id: u32, data: Arc<Vec<u8>>) {
         let bytes = data.len().saturating_add(128);
-        let Ok(mut g) = self.inner.write() else {
-            return;
-        };
+        let cap = self.capacity_atomic.load(AtomicOrdering::Acquire);
         let dec_used = self.decoded_used_bytes.load(AtomicOrdering::Acquire);
-        let eff_cap = g.capacity_bytes.saturating_sub(dec_used);
+        let eff_cap = cap.saturating_sub(dec_used);
         if eff_cap == 0 || bytes > eff_cap {
             // A disabled cache (capacity 0) refuses every insert; only count refusals of an
             // enabled cache.
-            if g.capacity_bytes > 0 {
+            if cap > 0 {
                 ct_bump_counter(&self.counters.raw_rejected);
             }
             return;
         }
-        let key = (table.to_string(), seg_id, col_id);
-        if let Some(&idx) = g.index.get(&key) {
-            let old_bytes = g.entries[idx].bytes;
-            g.used_bytes = g.used_bytes.saturating_sub(old_bytes).saturating_add(bytes);
-            g.entries[idx].data = data;
-            g.entries[idx].bytes = bytes;
-            g.entries[idx]
-                .referenced
-                .store(true, AtomicOrdering::Relaxed);
-            Self::evict_to_fit_locked(&mut g, 0, eff_cap);
-            self.inner_used_atomic
-                .store(g.used_bytes, AtomicOrdering::Release);
+        let tid = self.table_id(table);
+        if tid == 0 {
             return;
         }
-        Self::evict_to_fit_locked(&mut g, bytes, eff_cap);
-        let idx = g.entries.len();
-        g.index.insert(key.clone(), idx);
-        g.entries.push(CtClockEntry {
-            key,
-            data,
-            bytes,
-            referenced: AtomicBool::new(true),
-        });
-        g.used_bytes = g.used_bytes.saturating_add(bytes);
-        self.inner_used_atomic
-            .store(g.used_bytes, AtomicOrdering::Release);
-    }
-
-    fn evict_to_fit_locked(g: &mut CtBlockCacheInner, incoming: usize, effective_cap: usize) {
-        while g.used_bytes.saturating_add(incoming) > effective_cap && !g.entries.is_empty() {
-            let n = g.entries.len();
-            if g.hand >= n {
-                g.hand = 0;
-            }
-            if g.entries[g.hand]
-                .referenced
-                .swap(false, AtomicOrdering::Relaxed)
-            {
-                g.hand = (g.hand + 1) % n;
-            } else {
-                let evict_idx = g.hand;
-                let removed = g.entries.swap_remove(evict_idx);
-                g.index.remove(&removed.key);
-                g.used_bytes = g.used_bytes.saturating_sub(removed.bytes);
-                if evict_idx < g.entries.len() {
-                    let moved_key = g.entries[evict_idx].key.clone();
-                    g.index.insert(moved_key, evict_idx);
-                }
-                if g.entries.is_empty() {
-                    g.hand = 0;
+        let key = (tid, seg_id, col_id);
+        let sidx = raw_block_shard_idx(tid, seg_id, col_id);
+        let needs_cross_shard_evict = {
+            let Ok(mut shard) = self.raw_shards[sidx].write() else {
+                return;
+            };
+            if let Some(&idx) = shard.index.get(&key) {
+                let old_bytes = shard.entries[idx].bytes;
+                shard.used_bytes = shard
+                    .used_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(bytes);
+                shard.entries[idx].data = data;
+                shard.entries[idx].bytes = bytes;
+                shard.entries[idx]
+                    .referenced
+                    .store(true, AtomicOrdering::Relaxed);
+                if bytes >= old_bytes {
+                    self.inner_used_atomic
+                        .fetch_add(bytes - old_bytes, AtomicOrdering::AcqRel);
                 } else {
-                    g.hand %= g.entries.len();
+                    self.inner_used_atomic
+                        .fetch_sub(old_bytes - bytes, AtomicOrdering::AcqRel);
                 }
+            } else {
+                let idx = shard.entries.len();
+                shard.index.insert(key, idx);
+                shard.entries.push(CtClockEntry {
+                    key,
+                    data,
+                    bytes,
+                    referenced: AtomicBool::new(true),
+                });
+                shard.used_bytes = shard.used_bytes.saturating_add(bytes);
+                self.inner_used_atomic
+                    .fetch_add(bytes, AtomicOrdering::AcqRel);
+                self.raw_entries_atomic
+                    .fetch_add(1, AtomicOrdering::AcqRel);
             }
+            let cur_used = self.inner_used_atomic.load(AtomicOrdering::Acquire);
+            if cur_used > eff_cap {
+                let excess = cur_used.saturating_sub(eff_cap);
+                let (fb, fe) = Self::evict_shard_clock(&mut shard, excess, Some(key));
+                if fb > 0 {
+                    self.inner_used_atomic
+                        .fetch_sub(fb, AtomicOrdering::AcqRel);
+                }
+                if fe > 0 {
+                    self.raw_entries_atomic
+                        .fetch_sub(fe, AtomicOrdering::AcqRel);
+                }
+                self.inner_used_atomic.load(AtomicOrdering::Acquire) > eff_cap
+            } else {
+                false
+            }
+        };
+        if needs_cross_shard_evict {
+            self.evict_raw_to_fit(eff_cap, (sidx + 1) % RAW_BLOCK_CACHE_SHARDS, Some(key));
         }
     }
 
     fn invalidate_table(&self, table: &str) {
-        if let Ok(mut g) = self.inner.write()
-            && !g.entries.is_empty()
-        {
-            let mut i = 0usize;
-            while i < g.entries.len() {
-                if g.entries[i].key.0 == table {
-                    let removed = g.entries.swap_remove(i);
-                    g.index.remove(&removed.key);
-                    g.used_bytes = g.used_bytes.saturating_sub(removed.bytes);
-                    if i < g.entries.len() {
-                        let moved_key = g.entries[i].key.clone();
-                        g.index.insert(moved_key, i);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if g.entries.is_empty() {
-                g.hand = 0;
-            } else {
-                g.hand %= g.entries.len();
-            }
-            self.inner_used_atomic
-                .store(g.used_bytes, AtomicOrdering::Release);
-        }
         let tid_opt = self.table_ids.write().ok().and_then(|mut w| w.remove(table));
         if let Some(tid) = tid_opt {
+            for shard_lock in self.raw_shards.iter() {
+                if let Ok(mut shard) = shard_lock.write()
+                    && !shard.entries.is_empty()
+                {
+                    let mut i = 0usize;
+                    let mut removed_bytes = 0usize;
+                    let mut removed_entries = 0usize;
+                    while i < shard.entries.len() {
+                        if shard.entries[i].key.0 == tid {
+                            let removed = shard.entries.swap_remove(i);
+                            shard.index.remove(&removed.key);
+                            shard.used_bytes = shard.used_bytes.saturating_sub(removed.bytes);
+                            removed_bytes = removed_bytes.saturating_add(removed.bytes);
+                            removed_entries += 1;
+                            if i < shard.entries.len() {
+                                let moved_key = shard.entries[i].key;
+                                shard.index.insert(moved_key, i);
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if shard.entries.is_empty() {
+                        shard.hand = 0;
+                    } else {
+                        shard.hand %= shard.entries.len();
+                    }
+                    if removed_bytes > 0 {
+                        self.inner_used_atomic
+                            .fetch_sub(removed_bytes, AtomicOrdering::AcqRel);
+                    }
+                    if removed_entries > 0 {
+                        self.raw_entries_atomic
+                            .fetch_sub(removed_entries, AtomicOrdering::AcqRel);
+                    }
+                }
+            }
             for shard in self.decoded_shards.iter() {
                 if let Ok(mut m) = shard.write()
                     && !m.is_empty()
@@ -2386,33 +2520,45 @@ impl CtBlockCache {
 
     #[allow(dead_code)]
     fn invalidate_segment(&self, table: &str, seg_id: u64) {
-        if let Ok(mut g) = self.inner.write()
-            && !g.entries.is_empty()
-        {
-            let mut i = 0usize;
-            while i < g.entries.len() {
-                if g.entries[i].key.0 == table && g.entries[i].key.1 == seg_id {
-                    let removed = g.entries.swap_remove(i);
-                    g.index.remove(&removed.key);
-                    g.used_bytes = g.used_bytes.saturating_sub(removed.bytes);
-                    if i < g.entries.len() {
-                        let moved_key = g.entries[i].key.clone();
-                        g.index.insert(moved_key, i);
+        let tid_opt = self.table_id_existing(table);
+        if let Some(tid) = tid_opt {
+            for shard_lock in self.raw_shards.iter() {
+                if let Ok(mut shard) = shard_lock.write()
+                    && !shard.entries.is_empty()
+                {
+                    let mut i = 0usize;
+                    let mut removed_bytes = 0usize;
+                    let mut removed_entries = 0usize;
+                    while i < shard.entries.len() {
+                        if shard.entries[i].key.0 == tid && shard.entries[i].key.1 == seg_id {
+                            let removed = shard.entries.swap_remove(i);
+                            shard.index.remove(&removed.key);
+                            shard.used_bytes = shard.used_bytes.saturating_sub(removed.bytes);
+                            removed_bytes = removed_bytes.saturating_add(removed.bytes);
+                            removed_entries += 1;
+                            if i < shard.entries.len() {
+                                let moved_key = shard.entries[i].key;
+                                shard.index.insert(moved_key, i);
+                            }
+                        } else {
+                            i += 1;
+                        }
                     }
-                } else {
-                    i += 1;
+                    if shard.entries.is_empty() {
+                        shard.hand = 0;
+                    } else {
+                        shard.hand %= shard.entries.len();
+                    }
+                    if removed_bytes > 0 {
+                        self.inner_used_atomic
+                            .fetch_sub(removed_bytes, AtomicOrdering::AcqRel);
+                    }
+                    if removed_entries > 0 {
+                        self.raw_entries_atomic
+                            .fetch_sub(removed_entries, AtomicOrdering::AcqRel);
+                    }
                 }
             }
-            if g.entries.is_empty() {
-                g.hand = 0;
-            } else {
-                g.hand %= g.entries.len();
-            }
-            self.inner_used_atomic
-                .store(g.used_bytes, AtomicOrdering::Release);
-        }
-        let tid_opt = self.table_ids.read().ok().and_then(|r| r.get(table).copied());
-        if let Some(tid) = tid_opt {
             for shard in self.decoded_shards.iter() {
                 if let Ok(mut m) = shard.write()
                     && !m.is_empty()
@@ -2455,14 +2601,31 @@ impl CtBlockCache {
         }
     }
 
-    fn clear(&self) {
-        if let Ok(mut g) = self.inner.write() {
-            g.entries.clear();
-            g.index.clear();
-            g.hand = 0;
-            g.used_bytes = 0;
-            self.inner_used_atomic.store(0, AtomicOrdering::Release);
+    fn clear_raw_blocks(&self) {
+        for shard_lock in self.raw_shards.iter() {
+            if let Ok(mut shard) = shard_lock.write()
+                && !shard.entries.is_empty()
+            {
+                let removed_bytes = shard.used_bytes;
+                let removed_entries = shard.entries.len();
+                shard.entries.clear();
+                shard.index.clear();
+                shard.hand = 0;
+                shard.used_bytes = 0;
+                if removed_bytes > 0 {
+                    self.inner_used_atomic
+                        .fetch_sub(removed_bytes, AtomicOrdering::AcqRel);
+                }
+                if removed_entries > 0 {
+                    self.raw_entries_atomic
+                        .fetch_sub(removed_entries, AtomicOrdering::AcqRel);
+                }
+            }
         }
+    }
+
+    fn clear(&self) {
+        self.clear_raw_blocks();
         self.clear_decoded_tiles();
     }
 
@@ -2481,30 +2644,18 @@ impl CtBlockCache {
         } else if self.parsed_used_bytes.load(AtomicOrdering::Acquire) > capacity_bytes / 2 {
             self.clear_parsed_blocks();
         }
-        let Ok(mut g) = self.inner.write() else {
-            return;
-        };
-        g.capacity_bytes = capacity_bytes;
         if capacity_bytes == 0 {
-            g.entries.clear();
-            g.index.clear();
-            g.hand = 0;
-            g.used_bytes = 0;
+            self.clear_raw_blocks();
         } else {
             let dec_used = self.decoded_used_bytes.load(AtomicOrdering::Acquire);
             let eff_cap = capacity_bytes.saturating_sub(dec_used);
-            Self::evict_to_fit_locked(&mut g, 0, eff_cap);
+            self.evict_raw_to_fit(eff_cap, 0, None);
         }
-        self.inner_used_atomic
-            .store(g.used_bytes, AtomicOrdering::Release);
     }
 
     fn stats(&self) -> (u64, u64, usize, usize) {
-        let (inner_used, inner_entries) = self
-            .inner
-            .read()
-            .map(|g| (g.used_bytes, g.entries.len()))
-            .unwrap_or((0, 0));
+        let inner_used = self.inner_used_atomic.load(AtomicOrdering::Relaxed);
+        let inner_entries = self.raw_entries_atomic.load(AtomicOrdering::Relaxed);
         let dec_used = self.decoded_used_bytes.load(AtomicOrdering::Relaxed);
         let dec_entries: usize = self
             .decoded_shards
@@ -2526,11 +2677,8 @@ impl CtBlockCache {
     /// Per-tier snapshot. The legacy `stats()` tuple is unchanged and does not include the
     /// parsed tier or any of the admission counters.
     fn stats_detailed(&self) -> BlockCacheStatsDetailed {
-        let (raw_used_bytes, raw_entries) = self
-            .inner
-            .read()
-            .map(|g| (g.used_bytes, g.entries.len()))
-            .unwrap_or((0, 0));
+        let raw_used_bytes = self.inner_used_atomic.load(AtomicOrdering::Relaxed);
+        let raw_entries = self.raw_entries_atomic.load(AtomicOrdering::Relaxed);
         let decoded_entries: usize = self
             .decoded_shards
             .iter()
@@ -2667,13 +2815,10 @@ pub(crate) fn with_pinned_ct_worker_cap<R>(cap: usize, f: impl FnOnce() -> R) ->
 /// `OnceLock` read and no task is wrapped.
 #[inline]
 pub(crate) fn ct_worker_cap_to_pin() -> Option<usize> {
-    let (_, override_cap) = ct_worker_caps();
-    if override_cap.is_none() && !cfg!(test) {
-        return None;
-    }
     if let Some(cap) = CT_WORKER_CAP_PINNED.with(|c| c.get()) {
         return Some(cap);
     }
+    let (_, override_cap) = ct_worker_caps();
     override_cap.map(|_| ct_worker_count())
 }
 
@@ -2696,18 +2841,167 @@ pub(crate) fn with_ct_worker_cap_for_test<R>(cap: usize, f: impl FnOnce() -> R) 
 
 #[inline]
 pub(crate) fn ct_worker_count() -> usize {
-    let (default_cap, override_cap) = ct_worker_caps();
-    if override_cap.is_none() && !cfg!(test) {
-        // Default configuration: unchanged behaviour, no thread-local read.
-        return default_cap;
-    }
     if let Some(cap) = CT_WORKER_CAP_PINNED.with(|c| c.get()) {
         return cap;
     }
-    let in_apply = override_cap.is_some()
-        && (crate::engine::in_replicated_apply()
-            || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
+    let (default_cap, override_cap) = ct_worker_caps();
+    if override_cap.is_none() {
+        return default_cap;
+    }
+    let in_apply = crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
     select_ct_worker_cap(default_cap, override_cap, in_apply)
+}
+
+/// Optional environment override for the maximum simultaneous heavy multi-segment custom-table
+/// scans (`0` disables gating; unset defaults to `(cpus / 4).clamp(2, 4)`).
+const CT_MAX_CONCURRENT_SCANS_ENV: &str = "TRAJECTDB_CT_MAX_CONCURRENT_SCANS";
+
+/// Optional environment override for the minimum total table row count across `>= 4` segments
+/// before a custom-table scan enters the heavy multi-segment concurrency gate (default 1,000,000).
+const CT_HEAVY_SCAN_MIN_ROWS_ENV: &str = "TRAJECTDB_CT_HEAVY_SCAN_MIN_ROWS";
+
+const DEFAULT_CT_HEAVY_SCAN_MIN_ROWS: u64 = 1_000_000;
+
+fn ct_default_max_concurrent_heavy_scans() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    (cpus / 4).clamp(2, 4)
+}
+
+fn ct_heavy_scan_min_rows() -> u64 {
+    static MIN_ROWS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN_ROWS.get_or_init(|| {
+        std::env::var(CT_HEAVY_SCAN_MIN_ROWS_ENV)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_CT_HEAVY_SCAN_MIN_ROWS)
+    })
+}
+
+#[derive(Default)]
+struct HeavyScanGateState {
+    active: usize,
+    waiting: usize,
+    next_ticket: u64,
+    serving_ticket: u64,
+}
+
+/// Strict-FIFO concurrency gate for heavy multi-segment analytical scans.
+///
+/// Under high concurrent analytical load (e.g. 10+ simultaneous multi-segment full scans on a
+/// 16-vCPU host), running every full scan simultaneously oversubscribes CPU cores, multiplies
+/// transient aggregation/radix memory by the connection count, and thrashes L3 cache. Bounding
+/// active heavy scans to `max_scans` (waiting cleanly in FIFO order rather than rejecting) and
+/// scaling each active scan's worker budget to `base_workers / active_demand` preserves full
+/// single-stream parallelism (`demand == 1 -> no cap`) while keeping concurrent scans L3-hot
+/// and within memory and latency budgets.
+struct CtHeavyScanGate {
+    max_scans: usize,
+    state: Mutex<HeavyScanGateState>,
+    cv: std::sync::Condvar,
+}
+
+struct CtHeavyScanGuard<'a> {
+    gate: &'a CtHeavyScanGate,
+    active_slot: bool,
+    worker_cap: Option<usize>,
+}
+
+impl CtHeavyScanGuard<'_> {
+    #[inline]
+    fn worker_cap(&self) -> Option<usize> {
+        self.worker_cap
+    }
+}
+
+thread_local! {
+    static IN_HEAVY_SCAN_GATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn in_heavy_scan_gate() -> bool {
+    IN_HEAVY_SCAN_GATE.with(|c| c.get() > 0)
+}
+
+impl CtHeavyScanGate {
+    fn from_env() -> Self {
+        let max_scans = std::env::var(CT_MAX_CONCURRENT_SCANS_ENV)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or_else(ct_default_max_concurrent_heavy_scans);
+        Self {
+            max_scans,
+            state: Mutex::new(HeavyScanGateState::default()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, base_workers: usize) -> CtHeavyScanGuard<'_> {
+        let depth = IN_HEAVY_SCAN_GATE.with(|c| {
+            let cur = c.get();
+            c.set(cur.saturating_add(1));
+            cur
+        });
+        if depth > 0
+            || self.max_scans == 0
+            || crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return CtHeavyScanGuard {
+                gate: self,
+                active_slot: false,
+                worker_cap: None,
+            };
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.active >= self.max_scans || st.waiting > 0 {
+            let my_ticket = st.next_ticket;
+            st.next_ticket = st.next_ticket.wrapping_add(1);
+            st.waiting += 1;
+            while st.active >= self.max_scans || my_ticket != st.serving_ticket {
+                st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+            st.waiting = st.waiting.saturating_sub(1);
+            st.serving_ticket = st.serving_ticket.wrapping_add(1);
+            if st.waiting > 0 && st.active.saturating_add(1) < self.max_scans {
+                self.cv.notify_all();
+            }
+        }
+        st.active += 1;
+        let demand = st.active.saturating_add(st.waiting).min(self.max_scans);
+        drop(st);
+        let worker_cap = if demand <= 1 || base_workers <= 2 {
+            None
+        } else {
+            Some((base_workers / demand).max(2).min(base_workers))
+        };
+        CtHeavyScanGuard {
+            gate: self,
+            active_slot: true,
+            worker_cap,
+        }
+    }
+}
+
+impl Drop for CtHeavyScanGuard<'_> {
+    fn drop(&mut self) {
+        IN_HEAVY_SCAN_GATE.with(|c| c.set(c.get().saturating_sub(1)));
+        if !self.active_slot {
+            return;
+        }
+        let mut st = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active = st.active.saturating_sub(1);
+        if st.waiting > 0 {
+            self.gate.cv.notify_all();
+        }
+    }
+}
+
+fn global_ct_heavy_scan_gate() -> &'static CtHeavyScanGate {
+    static GATE: std::sync::OnceLock<CtHeavyScanGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(CtHeavyScanGate::from_env)
 }
 
 /// Pack a join-tile scan's fan-out into one `u64` (bits 0..8 mode, 8..24 `max_workers`,
@@ -4510,20 +4804,28 @@ impl PackedTripleKey {
 }
 
 /// Zero-allocation O(N) domain extractor matching URL-domain extraction regexes equivalent to
-/// `REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')` (`TRA-98`).
+/// `REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`.
 /// Returns the matched capture group slice `host` if the regex matches the entire byte slice
-/// (respecting PCRE non-`\n` `.` and greedy/backtracking `(?:www\.)?` on `http://www./x`),
+/// (respecting non-`\n` `.` when `dot_nl == false`, or RE2 `dot_nl == true` when enabled),
 /// or returns `b` unchanged if it does not match.
 #[inline]
+fn extract_clickbench_url_domain_bytes_with_dot_nl(b: &[u8], dot_nl: bool) -> &[u8] {
+    crate::query::regex::extract_url_domain_bytes_with_dot_nl(b, dot_nl).unwrap_or(b)
+}
+
+#[cfg(test)]
+#[inline]
 fn extract_clickbench_url_domain_bytes(b: &[u8]) -> &[u8] {
-    crate::query::regex::extract_url_domain_bytes(b).unwrap_or(b)
+    extract_clickbench_url_domain_bytes_with_dot_nl(b, false)
 }
 
 /// Compiled `REGEXP_REPLACE(col, pattern, replacement)` evaluator compiled ONCE per segment/query
 /// using either the O(N) zero-alloc URL-domain fast path or TrajectDB's `LinearRegex` PikeVM
 /// engine (no backtracking, 0 extra crates).
 enum CompiledRegexpReplace {
-    ClickBenchUrlDomain,
+    ClickBenchUrlDomain {
+        dot_nl: bool,
+    },
     Linear {
         full_re: crate::query::regex::LinearRegex,
         replacement: String,
@@ -4536,14 +4838,15 @@ type RegexpDictMemo = Vec<std::sync::OnceLock<Option<Box<[u8]>>>>;
 
 impl CompiledRegexpReplace {
     /// `None` only for patterns the row evaluator must handle: empty or not compilable.
-    fn compile(pattern: &str, replacement: &str) -> Option<Self> {
+    fn compile(pattern: &str, replacement: &str, dot_nl: bool) -> Option<Self> {
         if crate::query::regex::is_url_domain_extract_pattern(pattern, replacement, false) {
-            return Some(Self::ClickBenchUrlDomain);
+            return Some(Self::ClickBenchUrlDomain { dot_nl });
         }
         if pattern.is_empty() {
             return None;
         }
-        let full_re = crate::query::regex::LinearRegex::compile(pattern, false).ok()?;
+        let full_re =
+            crate::query::regex::LinearRegex::compile_with_options(pattern, false, dot_nl).ok()?;
         Some(Self::Linear {
             full_re,
             replacement: replacement.to_string(),
@@ -4579,7 +4882,9 @@ impl CompiledRegexpReplace {
     #[inline]
     fn apply_bytes<'a>(&self, b: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         match self {
-            Self::ClickBenchUrlDomain => extract_clickbench_url_domain_bytes(b),
+            Self::ClickBenchUrlDomain { dot_nl } => {
+                extract_clickbench_url_domain_bytes_with_dot_nl(b, *dot_nl)
+            }
             Self::Linear {
                 full_re,
                 replacement,
@@ -7855,7 +8160,7 @@ pub enum CustomGroupKey {
         then_col: String,
         else_val: String,
     },
-    /// Regex replacement on a string column (`Q28`: `REGEXP_REPLACE(Referer, pat, repl)`),
+    /// Regex replacement on a string column (`REGEXP_REPLACE(Referer, pat, repl)`),
     /// compiled ONCE per query/segment with an O(N) zero-alloc URL-domain fast path; other
     /// literal patterns get the row evaluator's results, computed once per dictionary entry
     /// on dictionary-encoded blocks.
@@ -7863,6 +8168,7 @@ pub enum CustomGroupKey {
         col: String,
         pattern: String,
         replacement: String,
+        dot_nl: bool,
     },
 }
 
@@ -15182,8 +15488,53 @@ impl CustomTableStore {
         check_state_healthy(state)
     }
 
+    fn is_heavy_multi_seg_table(&self, table: &str) -> bool {
+        if in_heavy_scan_gate() {
+            return false;
+        }
+        let min_rows = ct_heavy_scan_min_rows();
+        let Ok(guard) = self.tables.get(table) else {
+            return false;
+        };
+        if guard.segments.len() < 4 {
+            return false;
+        }
+        let total_rows: u64 = guard.segments.iter().map(|s| s.row_count).sum();
+        total_rows >= min_rows
+    }
+
+    fn run_with_heavy_scan_gate<R>(&self, table: &str, f: impl FnOnce() -> R) -> R {
+        if !self.is_heavy_multi_seg_table(table) {
+            return f();
+        }
+        let gate_guard = global_ct_heavy_scan_gate().acquire(ct_worker_count());
+        with_ct_worker_cap_pin(gate_guard.worker_cap(), f)
+    }
+
     /// Same as [`Self::read_rows_filtered`] with explicit `apply_final` control.
     pub fn read_rows_filtered_with_final(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        needed_cols: Option<&[String]>,
+        limit: Option<usize>,
+    ) -> Result<Vec<CustomRow>> {
+        if limit.is_none() {
+            return self.run_with_heavy_scan_gate(table, || {
+                self.read_rows_filtered_with_final_inner(
+                    table,
+                    apply_final,
+                    preds,
+                    needed_cols,
+                    limit,
+                )
+            });
+        }
+        self.read_rows_filtered_with_final_inner(table, apply_final, preds, needed_cols, limit)
+    }
+
+    fn read_rows_filtered_with_final_inner(
         &self,
         table: &str,
         apply_final: bool,
@@ -15659,6 +16010,30 @@ impl CustomTableStore {
     /// - Safely falls back to LWW resolution when `need_lww == true` (uncompacted `ReplacingMergeTree`).
     #[allow(clippy::too_many_arguments)]
     pub fn read_rows_filtered_topk(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        needed_cols: Option<&[String]>,
+        order_col: &str,
+        desc: bool,
+        limit: usize,
+    ) -> Result<Vec<CustomRow>> {
+        self.run_with_heavy_scan_gate(table, || {
+            self.read_rows_filtered_topk_inner(
+                table,
+                apply_final,
+                preds,
+                needed_cols,
+                order_col,
+                desc,
+                limit,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_rows_filtered_topk_inner(
         &self,
         table: &str,
         apply_final: bool,
@@ -17484,6 +17859,28 @@ impl CustomTableStore {
             );
         }
 
+        self.run_with_heavy_scan_gate(table, || {
+            self.read_rows_filtered_topk_multi_inner(
+                table,
+                apply_final,
+                preds,
+                needed_cols,
+                order_by,
+                limit,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_rows_filtered_topk_multi_inner(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        needed_cols: Option<&[String]>,
+        order_by: &[(String, bool, Option<bool>)],
+        limit: usize,
+    ) -> Result<Vec<CustomRow>> {
         let guard = self.tables.get(table)?;
         let state = &*guard;
 
@@ -18967,6 +19364,52 @@ impl CustomTableStore {
         {
             return Ok(None);
         }
+        let metadata_only = group_cols.is_empty()
+            && preds.is_empty()
+            && aggs.iter().all(|a| {
+                matches!(
+                    a,
+                    CustomFastAgg::CountStar | CustomFastAgg::MinCol(_) | CustomFastAgg::MaxCol(_)
+                )
+            });
+        if metadata_only {
+            return self.aggregate_columnar_fast_multi_topk_with_having_and_span_inner(
+                table,
+                apply_final,
+                preds,
+                group_cols,
+                aggs,
+                top_k,
+                having,
+                span_top_k,
+            );
+        }
+        self.run_with_heavy_scan_gate(table, || {
+            self.aggregate_columnar_fast_multi_topk_with_having_and_span_inner(
+                table,
+                apply_final,
+                preds,
+                group_cols,
+                aggs,
+                top_k,
+                having,
+                span_top_k,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn aggregate_columnar_fast_multi_topk_with_having_and_span_inner(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        group_cols: &[String],
+        aggs: &[CustomFastAgg],
+        top_k: Option<&CtAggTopK>,
+        having: Option<&CtAggHaving>,
+        span_top_k: Option<&CtAggSpanTopK>,
+    ) -> Result<Option<Vec<(Vec<JsonValue>, Vec<JsonValue>)>>> {
         let guard = self.tables.get(table)?;
         let state = &*guard;
         check_state_healthy(state)?;
@@ -20754,6 +21197,30 @@ impl CustomTableStore {
             }
         }
 
+        self.run_with_heavy_scan_gate(table, || {
+            self.aggregate_columnar_fast_keys_topk_with_having_inner(
+                table,
+                apply_final,
+                preds,
+                group_keys,
+                aggs,
+                top_k,
+                having_hint,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn aggregate_columnar_fast_keys_topk_with_having_inner(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        group_keys: &[CustomGroupKey],
+        aggs: &[CustomFastAgg],
+        top_k: Option<&CtAggTopK>,
+        having_hint: Option<&CtAggHaving>,
+    ) -> Result<Option<Vec<(Vec<JsonValue>, Vec<JsonValue>)>>> {
         let guard = self.tables.get(table)?;
         let state = &*guard;
 
@@ -20881,9 +21348,10 @@ impl CustomTableStore {
             if let CustomGroupKey::RegexpReplace {
                 pattern,
                 replacement,
+                dot_nl,
                 ..
             } = gk
-                && CompiledRegexpReplace::compile(pattern, replacement).is_none()
+                && CompiledRegexpReplace::compile(pattern, replacement, *dot_nl).is_none()
             {
                 return Ok(None);
             }
@@ -21601,8 +22069,10 @@ impl CustomTableStore {
                         col,
                         pattern,
                         replacement,
+                        dot_nl,
                     } => {
-                        let Some(compiled) = CompiledRegexpReplace::compile(pattern, replacement)
+                        let Some(compiled) =
+                            CompiledRegexpReplace::compile(pattern, replacement, *dot_nl)
                         else {
                             return Ok(None);
                         };
@@ -72702,12 +73172,14 @@ fn execute_segment_time_bucket_agg(
                 col,
                 pattern,
                 replacement,
+                dot_nl,
             } => {
                 let gv = col_idx_to_view[&col_idx_by_low[&col.to_ascii_lowercase()]];
                 if !view_is_str(&views[gv]) {
                     return Ok(None);
                 }
-                let Some(compiled) = CompiledRegexpReplace::compile(pattern, replacement) else {
+                let Some(compiled) = CompiledRegexpReplace::compile(pattern, replacement, *dot_nl)
+                else {
                     return Ok(None);
                 };
                 let dict_memo = compiled.dict_memo(&views[gv]);
@@ -75365,12 +75837,13 @@ fn bind_custom_group_keys_on_views<'g>(
                 col,
                 pattern,
                 replacement,
+                dot_nl,
             } => {
                 let gv = *col_idx_to_view.get(col_idx_by_low.get(&col.to_ascii_lowercase())?)?;
                 if !view_is_str(&views[gv]) {
                     return None;
                 }
-                let compiled = CompiledRegexpReplace::compile(pattern, replacement)?;
+                let compiled = CompiledRegexpReplace::compile(pattern, replacement, *dot_nl)?;
                 let dict_memo = compiled.dict_memo(&views[gv]);
                 BoundGroupKey::RegexpReplace {
                     view_idx: gv,
@@ -83859,6 +84332,7 @@ fn try_execute_multi_seg_q28_radix(
     load_col_indices: &[usize],
     src_col_idx: usize,
     filter_non_empty: bool,
+    dot_nl: bool,
     aggs: &[CustomFastAgg],
     top_k: Option<&CtAggTopK>,
     having_hint: Option<&CtAggHaving>,
@@ -83889,6 +84363,7 @@ fn try_execute_multi_seg_q28_radix(
         local_tid: usize,
         ref_bytes: &[u8],
         ref_off: u32,
+        dot_nl: bool,
         my_tiles: &[Arc<Vec<u8>>],
         hot_map: &mut Q28HotMap,
         tail_scatter: &mut RadixScatterBufs<Q28RadixRow>,
@@ -83897,7 +84372,7 @@ fn try_execute_multi_seg_q28_radix(
         let (dom, dom_delta, eff_ref_off) = if ref_bytes.is_empty() {
             (&[][..], 0usize, 0u32)
         } else {
-            let d = extract_clickbench_url_domain_bytes(ref_bytes);
+            let d = extract_clickbench_url_domain_bytes_with_dot_nl(ref_bytes, dot_nl);
             let delta = (d.as_ptr() as usize) - (ref_bytes.as_ptr() as usize);
             (d, delta, ref_off)
         };
@@ -84057,6 +84532,7 @@ fn try_execute_multi_seg_q28_radix(
                                     local_tid,
                                     &data[str_start..str_end],
                                     str_start as u32,
+                                    dot_nl,
                                     &my_tiles,
                                     &mut hot_map,
                                     &mut tail_scatter,
@@ -84090,6 +84566,7 @@ fn try_execute_multi_seg_q28_radix(
                                     local_tid,
                                     &data[str_start..str_end],
                                     str_start as u32,
+                                    dot_nl,
                                     &my_tiles,
                                     &mut hot_map,
                                     &mut tail_scatter,
@@ -84151,6 +84628,7 @@ fn try_execute_multi_seg_q28_radix(
                                 local_tid,
                                 &data[str_start..str_end],
                                 (tile_base_off + str_start) as u32,
+                                dot_nl,
                                 &my_tiles,
                                 &mut hot_map,
                                 &mut tail_scatter,
@@ -84194,6 +84672,7 @@ fn try_execute_multi_seg_q28_radix(
                                 local_tid,
                                 b,
                                 ref_off,
+                                dot_nl,
                                 &my_tiles,
                                 &mut hot_map,
                                 &mut tail_scatter,
@@ -84418,10 +84897,11 @@ fn execute_multi_seg_shape_e_1str_mixed(
             col,
             pattern,
             replacement,
+            dot_nl,
         }) = expr_key
         && matches!(
-            CompiledRegexpReplace::compile(pattern, replacement),
-            Some(CompiledRegexpReplace::ClickBenchUrlDomain)
+            CompiledRegexpReplace::compile(pattern, replacement, *dot_nl),
+            Some(CompiledRegexpReplace::ClickBenchUrlDomain { .. })
         )
         && let Some(&src_col_idx) = col_idx_by_low.get(&col.to_ascii_lowercase())
         && !pred_plan.has_extra()
@@ -84465,6 +84945,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
                 load_col_indices,
                 src_col_idx,
                 filter_non_empty,
+                *dot_nl,
                 aggs,
                 top_k,
                 having_hint,
@@ -102994,6 +103475,7 @@ mod tests {
                     col: "Referer".into(),
                     pattern: r"^https?://(?:www\.)?([^/]+)/.*$".into(),
                     replacement: r"\1".into(),
+                    dot_nl: false,
                 }],
                 &[
                     CustomFastAgg::CountStar,
@@ -104697,6 +105179,7 @@ mod tests {
             col: "Referer".into(),
             pattern: r"^https?://(?:www\.)?([^/]+)/.*$".into(),
             replacement: r"\1".into(),
+            dot_nl: false,
         }];
         let q28_aggs = vec![
             CustomFastAgg::AvgByteLen("Referer".into()),
@@ -106287,6 +106770,7 @@ mod tests {
         let re_compiled = CompiledRegexpReplace::compile(
             r"^https?://(?:www\.)?([^/]+)/.*$",
             r"\1",
+            false,
         )
         .unwrap();
         let mut scratch = Vec::new();
@@ -106444,6 +106928,7 @@ mod tests {
             col: "Referer".into(),
             pattern: r"^https?://(?:www\.)?([^/]+)/.*$".into(),
             replacement: r"\1".into(),
+            dot_nl: false,
         }];
         let q28_rows = store
             .aggregate_columnar_fast_keys_topk(
@@ -109976,6 +110461,7 @@ mod tests {
             col: "referer".into(),
             pattern: r"^https?://(?:www\.)?([^/]+)/.*$".into(),
             replacement: r"\1".into(),
+            dot_nl: false,
         }];
         let aggs = [
             CustomFastAgg::AvgByteLen("referer".into()),
@@ -115273,5 +115759,88 @@ mod scan_perf_tests {
         }
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heavy_scan_gate_bounds_concurrency_scales_workers_and_is_reentrant() {
+        let gate = Arc::new(CtHeavyScanGate {
+            max_scans: 2,
+            state: Mutex::new(HeavyScanGateState::default()),
+            cv: std::sync::Condvar::new(),
+        });
+        // Single active scan gets full worker budget (None pin).
+        {
+            let g1 = gate.acquire(16);
+            assert_eq!(g1.worker_cap(), None);
+            // Re-entrant acquisition on same thread must not deadlock or consume a second slot.
+            let nested = gate.acquire(16);
+            assert!(!nested.active_slot);
+            assert_eq!(nested.worker_cap(), None);
+            drop(nested);
+            // Concurrent second scan sees demand=2 and scales workers to 16 / 2 = 8.
+            let gate_c = Arc::clone(&gate);
+            let h = std::thread::spawn(move || {
+                let g2 = gate_c.acquire(16);
+                assert_eq!(g2.worker_cap(), Some(8));
+            });
+            h.join().unwrap();
+        }
+        // 6 concurrent threads wait cleanly in FIFO order without exceeding max_scans=2.
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let cur_active = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..6 {
+            let g = Arc::clone(&gate);
+            let cur = Arc::clone(&cur_active);
+            let peak = Arc::clone(&peak_active);
+            threads.push(std::thread::spawn(move || {
+                let _guard = g.acquire(16);
+                let now = cur.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                peak.fetch_max(now, AtomicOrdering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                cur.fetch_sub(1, AtomicOrdering::AcqRel);
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(
+            peak_active.load(AtomicOrdering::Acquire) <= 2,
+            "heavy scan gate must cap concurrent scans at max_scans=2"
+        );
+    }
+
+    #[test]
+    fn sharded_raw_block_cache_concurrent_insert_get_evict_and_invalidate() {
+        let cache = Arc::new(CtBlockCache::new(4096));
+        assert!(cache.get("t1", 1, 1).is_none());
+        let d0 = cache.stats_detailed();
+        assert_eq!(d0.raw_misses_empty, 1);
+        assert_eq!(d0.raw_entries, 0);
+
+        let mut threads = Vec::new();
+        for tid in 0..8u64 {
+            let c = Arc::clone(&cache);
+            threads.push(std::thread::spawn(move || {
+                for seg in 0..16u64 {
+                    let payload = Arc::new(vec![(tid as u8).wrapping_add(seg as u8); 256]);
+                    c.insert("t1", tid * 100 + seg, 1, Arc::clone(&payload));
+                    let _ = c.get("t1", tid * 100 + seg, 1);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let d1 = cache.stats_detailed();
+        assert!(
+            d1.raw_used_bytes <= 4096,
+            "sharded raw cache exceeded capacity: {} > 4096",
+            d1.raw_used_bytes
+        );
+        cache.invalidate_table("t1");
+        let d2 = cache.stats_detailed();
+        assert_eq!(d2.raw_entries, 0);
+        assert_eq!(d2.raw_used_bytes, 0);
     }
 }
