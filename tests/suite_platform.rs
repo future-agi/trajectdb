@@ -16,6 +16,9 @@ mod concurrency_stress;
 mod e2e_http_scale_admission;
 #[path = "e2e_branch_writes_lake_refresh_retention.rs"]
 mod e2e_branch_writes_lake_refresh_retention;
+#[cfg(feature = "full")]
+#[path = "e2e_wire_flight_otlp_sdk_compat.rs"]
+mod e2e_wire_flight_otlp_sdk_compat;
 #[cfg(unix)]
 #[path = "e2e_tra01_soak_vm_isolation.rs"]
 mod e2e_tra01_soak_vm_isolation;

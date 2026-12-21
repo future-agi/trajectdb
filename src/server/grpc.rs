@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use flate2::read::GzDecoder;
 
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListBuilder,
+    BinaryBuilder, BooleanBuilder, Int32Builder, Int64Builder, ListBuilder,
     StringBuilder, UInt32Builder,
 };
 use arrow_array::{
@@ -6045,7 +6045,13 @@ fn infer_prepared_schemas(
     if res.columns.is_empty() {
         return Ok((encode_arrow_ipc_schema(&Schema::empty())?, parameter_schema_ipc));
     }
-    let (schema, _) = build_query_arrow_batches(&res.columns, &res.rows, FLIGHT_BATCH_ROWS)?;
+    let type_hints = res.declared_arrow_type_hints_with_db(db, Some(normalized_sql));
+    let (schema, _) = build_query_arrow_batches_with_hints(
+        &res.columns,
+        &type_hints,
+        &res.rows,
+        FLIGHT_BATCH_ROWS,
+    )?;
     Ok((encode_arrow_ipc_schema(&schema)?, parameter_schema_ipc))
 }
 
@@ -6410,6 +6416,34 @@ fn flight_arrow_cell_to_json(
                         max_cell_bytes,
                     )?,
                 );
+            }
+            Ok(JsonValue::Object(m))
+        }
+        DataType::Map(_, _) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<arrow_array::MapArray>()
+                .ok_or_else(|| DbError::Codec("Arrow MapArray downcast failed".into()))?;
+            let entries = a.value(row_idx);
+            let mut m = BTreeMap::new();
+            for i in 0..entries.len() {
+                let k_val = flight_arrow_cell_to_json(
+                    entries.column(0).as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                )?;
+                let k = match k_val {
+                    JsonValue::String(s) => s,
+                    other => other.to_canonical_string(),
+                };
+                let v_val = flight_arrow_cell_to_json(
+                    entries.column(1).as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                )?;
+                m.insert(k, v_val);
             }
             Ok(JsonValue::Object(m))
         }
@@ -6863,317 +6897,45 @@ fn send_flight_batches(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum FlightColKind {
-    Int64,
-    Float64,
-    Bool,
-    Utf8,
-    ListInt64,
-    ListFloat64,
-    ListUtf8,
-}
-
-fn infer_flight_col_kind(col_name: &str, rows: &[Vec<JsonValue>], col_idx: usize) -> FlightColKind {
-    let mut saw_int = false;
-    let mut saw_float = false;
-    let mut saw_bool = false;
-    let mut saw_str = false;
-    let mut saw_arr = false;
-    let mut arr_int = false;
-    let mut arr_float = false;
-    let mut arr_other = false;
-
-    for r in rows {
-        match r.get(col_idx) {
-            None | Some(JsonValue::Null) => {}
-            Some(JsonValue::Int(_)) => saw_int = true,
-            Some(JsonValue::Float(_)) => saw_float = true,
-            Some(JsonValue::Bool(_)) => saw_bool = true,
-            Some(JsonValue::String(_)) | Some(JsonValue::Object(_)) => saw_str = true,
-            Some(JsonValue::Array(elems)) => {
-                saw_arr = true;
-                for e in elems {
-                    match e {
-                        JsonValue::Null => {}
-                        JsonValue::Int(_) => arr_int = true,
-                        JsonValue::Float(_) => arr_float = true,
-                        _ => arr_other = true,
-                    }
-                }
-            }
-        }
-    }
-
-    if saw_arr && !saw_int && !saw_float && !saw_bool && !saw_str {
-        if arr_other {
-            FlightColKind::ListUtf8
-        } else if arr_float {
-            FlightColKind::ListFloat64
-        } else if arr_int {
-            FlightColKind::ListInt64
-        } else {
-            FlightColKind::ListFloat64
-        }
-    } else if saw_arr || saw_str || (saw_bool && (saw_int || saw_float)) {
-        FlightColKind::Utf8
-    } else if saw_float {
-        FlightColKind::Float64
-    } else if saw_int {
-        FlightColKind::Int64
-    } else if saw_bool {
-        FlightColKind::Bool
-    } else {
-        // Fallback heuristics for 0-row schemas
-        let low = col_name.to_ascii_lowercase();
-        if low.ends_with("_ns")
-            || low.ends_with("_tokens")
-            || low.ends_with("_count")
-            || low == "count"
-            || low == "cnt"
-            || low == "version"
-        {
-            FlightColKind::Int64
-        } else if low.ends_with("_usd")
-            || low.ends_with("_ms")
-            || low.ends_with("_rate")
-            || low.ends_with("_pct")
-            || low == "value_num"
-            || low == "confidence"
-        {
-            FlightColKind::Float64
-        } else if low.starts_with("is_") || low == "pass" || low == "value_bool" {
-            FlightColKind::Bool
-        } else {
-            FlightColKind::Utf8
-        }
-    }
-}
-
 fn build_query_arrow_batches(
     columns: &[String],
     rows: &[Vec<JsonValue>],
     batch_rows: usize,
 ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
-    if columns.is_empty() {
-        return Err(DbError::InvalidArgument(
-            "cannot build Arrow schema with 0 columns".into(),
-        ));
-    }
-    let kinds: Vec<FlightColKind> = columns
-        .iter()
-        .enumerate()
-        .map(|(ci, cname)| infer_flight_col_kind(cname, rows, ci))
-        .collect();
-    let mut fields = Vec::with_capacity(columns.len());
-    for (name, &kind) in columns.iter().zip(kinds.iter()) {
-        let dt = match kind {
-            FlightColKind::Int64 => DataType::Int64,
-            FlightColKind::Float64 => DataType::Float64,
-            FlightColKind::Bool => DataType::Boolean,
-            FlightColKind::Utf8 => DataType::Utf8,
-            FlightColKind::ListInt64 => {
-                DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
-            }
-            FlightColKind::ListFloat64 => {
-                DataType::List(Arc::new(Field::new("item", DataType::Float64, true)))
-            }
-            FlightColKind::ListUtf8 => {
-                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
-            }
-        };
-        fields.push(Field::new(name, dt, true));
-    }
-    let schema = Arc::new(Schema::new(fields));
+    build_query_arrow_batches_with_hints(columns, &[], rows, batch_rows)
+}
+
+fn build_query_arrow_batches_with_hints(
+    columns: &[String],
+    type_hints: &[Option<String>],
+    rows: &[Vec<JsonValue>],
+    batch_rows: usize,
+) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
+    let (schema, resolved_cols) = crate::codec::arrow_parquet::resolve_arrow_schema_and_cols(
+        columns,
+        type_hints,
+        rows,
+        true,
+    )?;
     if rows.is_empty() {
         return Ok((schema, Vec::new()));
     }
-
     let step = batch_rows.max(256);
-    let mut batches = Vec::new();
+    let mut batches = Vec::with_capacity(rows.len().div_ceil(step));
     for chunk in rows.chunks(step) {
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(kinds.len());
-        for (ci, &kind) in kinds.iter().enumerate() {
-            let arr: ArrayRef = match kind {
-                FlightColKind::Int64 => {
-                    let mut b = Int64Builder::with_capacity(chunk.len());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Int(i)) => b.append_value(*i),
-                            _ => b.append_null(),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::Float64 => {
-                    let mut b = Float64Builder::with_capacity(chunk.len());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Float(f)) => b.append_value(*f),
-                            Some(JsonValue::Int(i)) => b.append_value(*i as f64),
-                            _ => b.append_null(),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::Bool => {
-                    let mut b = BooleanBuilder::with_capacity(chunk.len());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Bool(v)) => b.append_value(*v),
-                            _ => b.append_null(),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::Utf8 => {
-                    let mut b = StringBuilder::with_capacity(chunk.len(), chunk.len() * 16);
-                    for r in chunk {
-                        match r.get(ci) {
-                            None | Some(JsonValue::Null) => b.append_null(),
-                            Some(JsonValue::String(s)) => b.append_value(s),
-                            Some(other) => {
-                                b.append_value(sanitize_public_json(other).to_canonical_string())
-                            }
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::ListInt64 => {
-                    let mut b = ListBuilder::new(Int64Builder::new());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Array(elems)) => {
-                                for e in elems {
-                                    match e {
-                                        JsonValue::Int(i) => b.values().append_value(*i),
-                                        _ => b.values().append_null(),
-                                    }
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::ListFloat64 => {
-                    let mut b = ListBuilder::new(Float64Builder::new());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Array(elems)) => {
-                                for e in elems {
-                                    match e {
-                                        JsonValue::Float(f) => b.values().append_value(*f),
-                                        JsonValue::Int(i) => b.values().append_value(*i as f64),
-                                        _ => b.values().append_null(),
-                                    }
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::ListUtf8 => {
-                    let mut b = ListBuilder::new(StringBuilder::new());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Array(elems)) => {
-                                for e in elems {
-                                    match e {
-                                        JsonValue::Null => b.values().append_null(),
-                                        JsonValue::String(s) => b.values().append_value(s),
-                                        other => b.values().append_value(
-                                            sanitize_public_json(other).to_canonical_string(),
-                                        ),
-                                    }
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-            };
-            arrays.push(arr);
-        }
-        let batch = RecordBatch::try_new(schema.clone(), arrays)
-            .map_err(|e| DbError::Storage(format!("Arrow Flight RecordBatch build error: {e}")))?;
+        let batch = crate::codec::arrow_parquet::build_typed_record_batch(
+            &schema,
+            &resolved_cols,
+            chunk,
+            true,
+        )?;
         batches.push(batch);
     }
     Ok((schema, batches))
 }
 
-fn sanitize_public_json(v: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
-    match v {
-        JsonValue::Object(map) => {
-            let needs_clean = map.iter().any(|(k, val)| {
-                crate::model::ids::is_internal_raw_id_attr(k)
-                    || matches!(sanitize_public_json(val), std::borrow::Cow::Owned(_))
-            });
-            if needs_clean {
-                let cleaned: std::collections::BTreeMap<String, JsonValue> = map
-                    .iter()
-                    .filter(|(k, _)| !crate::model::ids::is_internal_raw_id_attr(k))
-                    .map(|(k, val)| (k.clone(), sanitize_public_json(val).into_owned()))
-                    .collect();
-                return std::borrow::Cow::Owned(JsonValue::Object(cleaned));
-            }
-            std::borrow::Cow::Borrowed(v)
-        }
-        JsonValue::Array(arr) => {
-            let needs_clean = arr
-                .iter()
-                .any(|el| matches!(sanitize_public_json(el), std::borrow::Cow::Owned(_)));
-            if needs_clean {
-                let cleaned: Vec<JsonValue> = arr
-                    .iter()
-                    .map(|el| sanitize_public_json(el).into_owned())
-                    .collect();
-                return std::borrow::Cow::Owned(JsonValue::Array(cleaned));
-            }
-            std::borrow::Cow::Borrowed(v)
-        }
-        _ => std::borrow::Cow::Borrowed(v),
-    }
-}
-
 fn custom_col_type_to_arrow_dt(ty: &crate::storage::custom_tables::CustomColType) -> DataType {
-    use crate::storage::custom_tables::CustomColType;
-    match ty {
-        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-            custom_col_type_to_arrow_dt(inner)
-        }
-        CustomColType::Int8
-        | CustomColType::Int16
-        | CustomColType::Int32
-        | CustomColType::Int64
-        | CustomColType::UInt8
-        | CustomColType::UInt16
-        | CustomColType::UInt32
-        | CustomColType::UInt64
-        | CustomColType::Date
-        | CustomColType::Date32
-        | CustomColType::DateTime(_)
-        | CustomColType::DateTime64(_)
-        | CustomColType::DateTime64Tz(_, _) => DataType::Int64,
-        CustomColType::Float32
-        | CustomColType::Float64
-        | CustomColType::Decimal { .. } => DataType::Float64,
-        CustomColType::Bool => DataType::Boolean,
-        CustomColType::Vector(_) => {
-            DataType::List(Arc::new(Field::new("item", DataType::Float64, true)))
-        }
-        CustomColType::Array(inner) => DataType::List(Arc::new(Field::new(
-            "item",
-            custom_col_type_to_arrow_dt(inner),
-            true,
-        ))),
-        _ => DataType::Utf8,
-    }
+    crate::codec::arrow_parquet::custom_col_type_to_arrow_datatype(ty)
 }
 
 fn flight_builtin_table_schemas() -> Vec<(String, Arc<Schema>)> {
@@ -7411,7 +7173,7 @@ impl FlightRoleTableFilter {
 }
 
 struct FlightTableEntry {
-    schema_name: &'static str,
+    schema_name: String,
     name: String,
     sql_name: String,
     table_type: &'static str,
@@ -7540,7 +7302,7 @@ fn flight_all_tables(
                 base_schema
             };
             FlightTableEntry {
-                schema_name: "public",
+                schema_name: "public".into(),
                 sql_name: tname.clone(),
                 name: tname,
                 table_type: "TABLE",
@@ -7576,7 +7338,7 @@ fn flight_all_tables(
             })
             .collect();
         out.push(FlightTableEntry {
-            schema_name: "public",
+            schema_name: "public".into(),
             sql_name: tname.clone(),
             name: tname,
             table_type: "TABLE",
@@ -7586,8 +7348,26 @@ fn flight_all_tables(
 
     if let Ok(custom_schemas) = db.custom_tables().list_tables() {
         for schema in custom_schemas {
-            let key = format!("public.{}", schema.name.to_ascii_lowercase());
-            if !role_filter.allows(&schema.name) || !seen.insert(key) {
+            let db_is_default =
+                schema.database.is_empty() || schema.database.eq_ignore_ascii_case("default");
+            let schema_name = if db_is_default {
+                "public".to_string()
+            } else {
+                schema.database.clone()
+            };
+            let sql_name = if db_is_default {
+                schema.name.clone()
+            } else {
+                format!("{}.{}", schema.database, schema.name)
+            };
+            let key = format!(
+                "{}.{}",
+                schema_name.to_ascii_lowercase(),
+                schema.name.to_ascii_lowercase()
+            );
+            if (!role_filter.allows(&schema.name) && !role_filter.allows(&sql_name))
+                || !seen.insert(key)
+            {
                 continue;
             }
             if schema
@@ -7602,12 +7382,8 @@ fn flight_all_tables(
                 .map(|col| Field::new(col.name, custom_col_type_to_arrow_dt(&col.col_type), true))
                 .collect();
             out.push(FlightTableEntry {
-                schema_name: "public",
-                sql_name: if schema.database.is_empty() || schema.database.eq_ignore_ascii_case("default") {
-                    schema.name.clone()
-                } else {
-                    format!("{}.{}", schema.database, schema.name)
-                },
+                schema_name,
+                sql_name,
                 name: schema.name,
                 table_type: "TABLE",
                 schema: Arc::new(Schema::new(fields)),
@@ -7630,7 +7406,7 @@ fn flight_all_tables(
             }
             let arrow_schema = flight_mv_def_arrow_schema(&mv);
             out.push(FlightTableEntry {
-                schema_name: "public",
+                schema_name: "public".into(),
                 sql_name: mv.name.clone(),
                 name: mv.name,
                 table_type: "MATERIALIZED VIEW",
@@ -7677,7 +7453,7 @@ fn flight_all_tables(
                 Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]))
             };
             out.push(FlightTableEntry {
-                schema_name: "public",
+                schema_name: "public".into(),
                 sql_name: mv.name.clone(),
                 name: mv.name,
                 table_type,
@@ -7701,7 +7477,7 @@ fn flight_all_tables(
             continue;
         }
         out.push(FlightTableEntry {
-            schema_name: "system",
+            schema_name: "system".into(),
             name: tname,
             sql_name,
             table_type: "SYSTEM TABLE",
@@ -7890,7 +7666,7 @@ fn build_tables_batch(
         if let Some(sf) = q.schema_filter
             && !sf.is_empty()
         {
-            let matches_schema = sql_like_match(entry.schema_name, sf)
+            let matches_schema = sql_like_match(&entry.schema_name, sf)
                 || (entry.schema_name == "public" && sql_like_match("default", sf));
             if !matches_schema {
                 continue;
@@ -7913,7 +7689,7 @@ fn build_tables_batch(
             }
         }
         cat_b.append_value(effective_catalog);
-        sch_b.append_value(entry.schema_name);
+        sch_b.append_value(&entry.schema_name);
         tbl_b.append_value(&entry.name);
         typ_b.append_value(entry.table_type);
         if q.include_schema {
@@ -8702,7 +8478,13 @@ fn execute_flight_sql(
             res.rows.len()
         )));
     }
-    let (schema, batches) = build_query_arrow_batches(&res.columns, &res.rows, FLIGHT_BATCH_ROWS)?;
+    let type_hints = res.declared_arrow_type_hints_with_db(ctx.db, Some(&sql));
+    let (schema, batches) = build_query_arrow_batches_with_hints(
+        &res.columns,
+        &type_hints,
+        &res.rows,
+        FLIGHT_BATCH_ROWS,
+    )?;
     Ok(FlightExecResult {
         schema,
         batches,
@@ -10180,13 +9962,15 @@ fn dispatch_grpc_stream(
                         cmd,
                         FlightCommand::RlvrStream { grpo: None, .. } | FlightCommand::VlaStream { .. }
                     ));
-            let num_partitions = if partitionable && can_cache {
+            let use_partition_snapshot =
+                partitionable && can_cache && requested_partitions.is_some();
+            let num_partitions = if use_partition_snapshot {
                 requested_partitions.unwrap_or(1)
             } else {
                 1
             };
 
-            let info_bytes = if num_partitions > 1 {
+            let info_bytes = if use_partition_snapshot {
                 let total_rows = exec_res.total_records.max(0) as usize;
                 let part_batches =
                     partition_batches_disjoint(&exec_res.batches, total_rows, num_partitions);
@@ -10455,7 +10239,7 @@ fn dispatch_grpc_stream(
                 };
                 let mut desc_pw = ProtoWriter::new();
                 desc_pw.write_varint(1, 1); // DescriptorType::PATH
-                desc_pw.write_string(3, entry.schema_name);
+                desc_pw.write_string(3, &entry.schema_name);
                 desc_pw.write_string(3, &entry.name);
                 let desc_bytes = desc_pw.into_bytes();
                 let cmd = FlightCommand::StatementQuery {

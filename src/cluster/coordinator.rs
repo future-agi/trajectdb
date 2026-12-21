@@ -17691,12 +17691,30 @@ fn scatter_gather_clickhouse(
             HttpResponse::bytes(200, "text/csv; charset=utf-8", out.into_bytes())
         }
         _ => {
-            if let Some((ct, body)) = crate::server::ch_http_format::encode_positional_rows(
-                canon_fmt,
-                &merged.columns,
-                &rows_pos,
-                &ch_col_types,
-            ) {
+            let native_rev = parse_query_param(&req.query, "client_protocol_version")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if let Some((ct, mut body)) =
+                crate::server::ch_http_format::encode_positional_rows_with_native_rev(
+                    canon_fmt,
+                    &merged.columns,
+                    &rows_pos,
+                    &ch_col_types,
+                    native_rev,
+                )
+            {
+                if canon_fmt == "Native"
+                    && parse_query_param(&req.query, "compress").is_some_and(|v| {
+                        v.trim() == "1" || v.trim().eq_ignore_ascii_case("true")
+                    })
+                {
+                    let method = parse_query_param(&req.query, "network_compression_method")
+                        .or_else(|| parse_query_param(&req.query, "compression"))
+                        .unwrap_or_else(|| "lz4".into());
+                    body = crate::server::clickhouse_tcp::encode_http_native_compressed_frames(
+                        &body, &method,
+                    );
+                }
                 HttpResponse::bytes(200, ct, body)
             } else {
                 let msg = crate::server::ch_http_format::unknown_format_message(&format);

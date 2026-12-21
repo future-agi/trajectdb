@@ -522,12 +522,60 @@ pub(crate) fn parse_otlp_json_value_with_id_flags(root: JsonValue) -> Result<Vec
                 };
                 budget.charge(trace_state.len())?;
 
-                let start_ns = take_json_field(&mut sp_map, "startTimeUnixNano", "start_time_unix_nano")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let end_ns = take_json_field(&mut sp_map, "endTimeUnixNano", "end_time_unix_nano")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(start_ns);
+                let enforce_ts_bound = !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+                );
+                let parse_otlp_ts = |map: &mut BTreeMap<String, JsonValue>,
+                                     camel: &str,
+                                     snake: &str|
+                 -> Result<Option<u64>> {
+                    let v1 = map.remove(camel);
+                    let v2 = map.remove(snake);
+                    let mut chosen: Option<u64> = None;
+                    for (fname, opt_v) in [(camel, v1), (snake, v2)] {
+                        let Some(val) = opt_v else { continue };
+                        if matches!(val, JsonValue::Null) {
+                            continue;
+                        }
+                        if enforce_ts_bound {
+                            let exceeds = match &val {
+                                JsonValue::Float(f) => {
+                                    !f.is_finite() || *f < 0.0 || *f >= 9223372036854775808.0
+                                }
+                                JsonValue::String(s) => {
+                                    let t = s.trim();
+                                    if t.bytes().all(|b| b.is_ascii_digit()) && !t.is_empty() {
+                                        t.parse::<u64>().map_or(true, |u| u > i64::MAX as u64)
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if exceeds {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "invalid {fname}: OTLP timestamp exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                                )));
+                            }
+                        }
+                        if let Some(u) = val.as_u64() {
+                            if enforce_ts_bound && u > i64::MAX as u64 {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "invalid {fname}: OTLP timestamp {u} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                                )));
+                            }
+                            chosen.get_or_insert(u);
+                        }
+                    }
+                    Ok(chosen)
+                };
+
+                let start_ns =
+                    parse_otlp_ts(&mut sp_map, "startTimeUnixNano", "start_time_unix_nano")?
+                        .unwrap_or(0);
+                let end_ns =
+                    parse_otlp_ts(&mut sp_map, "endTimeUnixNano", "end_time_unix_nano")?
+                        .unwrap_or(start_ns);
 
                 let mut attrs = if scope_base_attrs.is_empty() {
                     BTreeMap::new()
@@ -586,9 +634,9 @@ pub(crate) fn parse_otlp_json_value_with_id_flags(root: JsonValue) -> Result<Vec
                         };
                         let ev_name = take_json_string(&mut ev_map, "name");
                         budget.charge(64usize.saturating_add(ev_name.len()))?;
-                        let ts = take_json_field(&mut ev_map, "timeUnixNano", "time_unix_nano")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(start_ns);
+                        let ts =
+                            parse_otlp_ts(&mut ev_map, "timeUnixNano", "time_unix_nano")?
+                                .unwrap_or(start_ns);
                         let mut ev_attrs = BTreeMap::new();
                         if let Some(JsonValue::Array(ea)) = ev_map.remove("attributes") {
                             extract_otlp_json_attrs_owned(
@@ -977,8 +1025,28 @@ fn decode_proto_span(
             }
             (5, WireType::LengthDelimited) => name_slice = read_proto_str(&mut r)?,
             (6, WireType::Varint) => otel_span_kind = otlp_span_kind_from_code(r.read_varint()?),
-            (7, WireType::Fixed64) => start_ns = r.read_fixed64()?,
-            (8, WireType::Fixed64) => end_ns = r.read_fixed64()?,
+            (7, WireType::Fixed64) => {
+                start_ns = r.read_fixed64()?;
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+                ) && start_ns > i64::MAX as u64
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "invalid start_time_unix_nano: OTLP timestamp {start_ns} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                    )));
+                }
+            }
+            (8, WireType::Fixed64) => {
+                end_ns = r.read_fixed64()?;
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+                ) && end_ns > i64::MAX as u64
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "invalid end_time_unix_nano: OTLP timestamp {end_ns} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                    )));
+                }
+            }
             (9, WireType::LengthDelimited) => {
                 if attrs.len() >= MAX_OTLP_ATTRS_PER_ENTITY {
                     return Err(DbError::PayloadTooLarge(format!(
@@ -1079,7 +1147,17 @@ fn decode_proto_event(data: &[u8], budget: &mut OtlpDecodeBudget) -> Result<Span
     let mut attributes = BTreeMap::new();
     while let Some((f, w)) = r.read_tag()? {
         match (f, w) {
-            (1, WireType::Fixed64) => timestamp_ns = r.read_fixed64()?,
+            (1, WireType::Fixed64) => {
+                timestamp_ns = r.read_fixed64()?;
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+                ) && timestamp_ns > i64::MAX as u64
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "invalid event time_unix_nano: OTLP timestamp {timestamp_ns} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                    )));
+                }
+            }
             (2, WireType::LengthDelimited) => name_slice = read_proto_str(&mut r)?,
             (3, WireType::LengthDelimited) => {
                 if attributes.len() >= MAX_OTLP_ATTRS_PER_ENTITY {

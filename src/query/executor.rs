@@ -848,6 +848,74 @@ impl QueryResult {
         self.resolve_clickhouse_column_types_with_hints(&hints)
     }
 
+    /// Declared per-column ClickHouse type hints for Arrow IPC, Parquet, and Flight SQL schema
+    /// resolution. Returns `Some(ch_type)` only for columns whose schema type is explicitly
+    /// declared (custom tables, `ALTER TABLE ... ADD COLUMN` extensions, or typed SQL expressions),
+    /// returning `None` for untyped/computed columns so legacy row inference applies.
+    pub fn declared_arrow_type_hints_with_db(
+        &self,
+        db: &TrajectDb,
+        sql_hint: Option<&str>,
+    ) -> Vec<Option<String>> {
+        let hints = extract_sql_column_type_hints_with_override(Some(db), None, sql_hint);
+        let use_positional = !hints.has_wildcard && hints.positional.len() == self.columns.len();
+        let is_builtin_tbl = hints
+            .table_hint
+            .as_deref()
+            .is_some_and(is_known_builtin_table);
+        let skip_builtin_override = |col_name: &str, ty: &str| -> bool {
+            let bare = col_name.rsplit('.').next().unwrap_or(col_name);
+            is_builtin_tbl
+                && bare.eq_ignore_ascii_case("attributes")
+                && ty.to_ascii_lowercase().starts_with("map(")
+        };
+        self.columns
+            .iter()
+            .enumerate()
+            .map(|(idx, col_name)| {
+                let low = col_name.to_ascii_lowercase();
+                if use_positional {
+                    let (_, ref pos_ty, is_computed) = hints.positional[idx];
+                    if let Some(ty) = pos_ty {
+                        return if skip_builtin_override(col_name, ty) {
+                            None
+                        } else {
+                            Some(ty.clone())
+                        };
+                    }
+                    if is_computed {
+                        return None;
+                    }
+                }
+                if let Some(explicit) = hints
+                    .expr_types
+                    .get(col_name)
+                    .or_else(|| hints.expr_types.get(&low))
+                {
+                    return if skip_builtin_override(col_name, explicit) {
+                        None
+                    } else {
+                        Some(explicit.clone())
+                    };
+                }
+                if hints.computed_cols.contains(&low) {
+                    return None;
+                }
+                if is_builtin_tbl
+                    && let Some(builtin_ty) =
+                        known_builtin_column_type(hints.table_hint.as_deref(), col_name)
+                {
+                    return if skip_builtin_override(col_name, &builtin_ty) {
+                        None
+                    } else {
+                        Some(builtin_ty)
+                    };
+                }
+                None
+            })
+            .collect()
+    }
+
     /// Schema-aware ClickHouse column types using an externally fetched table schema
     /// (for example from a distributed coordinator `DESCRIBE TABLE` round-trip).
     pub fn clickhouse_column_types_with_table_schema(
@@ -911,9 +979,15 @@ impl QueryResult {
     }
 }
 
+fn is_virtual_catalog_table_lower(low: &str) -> bool {
+    low.starts_with("system.")
+        || low.starts_with("pg_catalog.")
+        || low.starts_with("information_schema.")
+}
+
 fn is_known_builtin_table(table: &str) -> bool {
     let low = table.to_ascii_lowercase();
-    if low.starts_with("system.") {
+    if is_virtual_catalog_table_lower(&low) {
         return true;
     }
     matches!(
@@ -992,6 +1066,12 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
                     return Some("Nullable(UInt64)".into());
                 }
                 "compression_ratio" => return Some("Nullable(Float64)".into()),
+                _ => {}
+            },
+            "system.settings" => match low.as_str() {
+                "readonly" => return Some("UInt8".into()),
+                "changed" => return Some("Bool".into()),
+                "name" | "value" | "description" | "type" => return Some("String".into()),
                 _ => {}
             },
             _ => {}
@@ -1396,11 +1476,14 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "UNIQIF" | "UNIQ_IF" | "UNIQCOMBINEDIF" | "UNIQCOMBINED64IF" | "UNIQHLL12IF"
             | "UNIQARRAY"
             | "UNIQ_EXACT" | "UNIQEXACTIF" | "UNIQ_EXACT_IF" | "UNIQMERGE" | "UNIQEXACTMERGE"
-            | "TOUINT64" | "TOUINT32" | "TOUINT16" | "TOUINT8" | "DICTGETUINT64"
-            | "DICTGETUINT64ORDEFAULT" | "DICTGETUINT32" | "DICTGETUINT8" | "LENGTH" | "LEN"
+            | "TOUINT64" | "DICTGETUINT64"
+            | "DICTGETUINT64ORDEFAULT" | "LENGTH" | "LEN"
             | "ARRAYLENGTH" | "ARRAY_LENGTH" | "OCTET_LENGTH" => {
                 Some("UInt64".into())
             }
+            "TOUINT32" | "DICTGETUINT32" | "REVISION" => Some("UInt32".into()),
+            "TOUINT16" => Some("UInt16".into()),
+            "TOUINT8" | "DICTGETUINT8" => Some("UInt8".into()),
             "ISNULL" | "ISNOTNULL" | "NOTEMPTY" | "ISNOTEMPTY" | "MAPCONTAINS" | "HAS"
             | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL" | "CONTAINS"
             | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" | "MAPCONTAINS_COLUMN"
@@ -1410,7 +1493,8 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => Some("Bool".into()),
             "MATCH" | "REGEXP_LIKE" | "LIKE" | "ILIKE" | "NOTLIKE" | "NOTILIKE"
             | "__LIKE_ESCAPE__" | "__ILIKE_ESCAPE__" | "__NOT_LIKE_ESCAPE__"
-            | "__NOT_ILIKE_ESCAPE__" | "TOHOUR" | "TOMINUTE" | "TOSECOND" | "TOQUARTER" => {
+            | "__NOT_ILIKE_ESCAPE__" | "__QUANTIFIED_ANY__" | "__QUANTIFIED_ALL__"
+            | "TOHOUR" | "TOMINUTE" | "TOSECOND" | "TOQUARTER" => {
                 Some("UInt8".into())
             }
             "DAMERAULEVENSHTEINDISTANCE" => Some("UInt64".into()),
@@ -1419,7 +1503,7 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             "TOINT64" | "TOINT32" | "TOINT16" | "TOINT8" | "DICTGETINT64"
             | "DICTGETINT64ORDEFAULT" | "DICTGETINT32" | "TOUNIXTIMESTAMP"
             | "TOUNIXTIMESTAMP64MICRO" | "TOUNIXTIMESTAMP64MILLI" | "TOUNIXTIMESTAMP64NANO"
-            | "DATEDIFF" | "DATE_DIFF" | "NOW" | "REVISION" | "UPTIME" | "TOYEAR" | "TOMONTH"
+            | "DATEDIFF" | "DATE_DIFF" | "NOW" | "UPTIME" | "TOYEAR" | "TOMONTH"
             | "TODAYOFMONTH" | "TODAYOFWEEK" => Some("Int64".into()),
             "SUM" | "SUM_IF" | "SUMIF" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
             | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" | "SUMMERGE" => {
@@ -1499,10 +1583,19 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "GROUP_CONCAT" | "HEX" | "DICTGETSTRING" | "DICTGETSTRINGORDEFAULT"
             | "DICTGETUUID" | "VERSION" | "CURRENT_DATABASE" | "CURRENTDATABASE"
             | "CURRENT_SCHEMA" | "TIMEZONE" | "SERVERTIMEZONE" | "SERVER_TIMEZONE"
-            | "DISPLAYNAME" | "DISPLAY_NAME" | "CURRENTUSER" | "CURRENT_USER"
+            | "DISPLAYNAME" | "DISPLAY_NAME" | "CURRENTUSER" | "CURRENT_USER" | "GETSETTING"
+            | "SESSION_USER" | "CURRENT_SETTING" | "FORMAT_TYPE" | "PG_GET_EXPR"
+            | "PG_GET_USERBYID" | "OBJ_DESCRIPTION" | "COL_DESCRIPTION" | "SHOBJ_DESCRIPTION"
+            | "PG_GET_INDEXDEF" | "PG_GET_CONSTRAINTDEF" | "PG_GET_SERIAL_SEQUENCE"
             | "JSONEXTRACTSTRING" | "TOTYPENAME" => {
                 Some("String".into())
             }
+            "PG_TABLE_IS_VISIBLE"
+            | "PG_TYPE_IS_VISIBLE"
+            | "PG_FUNCTION_IS_VISIBLE"
+            | "HAS_TABLE_PRIVILEGE"
+            | "HAS_SCHEMA_PRIVILEGE" => Some("Bool".into()),
+            "CURRENT_SCHEMAS" => Some("Array(String)".into()),
             "MIN" | "MAX" | "MINIF" | "MIN_IF" | "MAXIF" | "MAX_IF" | "MINORNULL" | "MAXORNULL"
             | "MINMERGE" | "MAXMERGE" | "ARGMAX" | "ARG_MAX" | "ARGMIN" | "ARG_MIN" | "ARGMAXIF"
             | "ARG_MAX_IF" | "ARGMINIF" | "ARG_MIN_IF" | "ARGMAXMERGE" | "ARGMINMERGE" | "ANY"
@@ -4389,7 +4482,9 @@ fn enforce_explain_table_access(
             role.role_name
         )));
     }
-    let is_safe_system_introspection = matches!(
+    let is_safe_system_introspection = effective_lower.starts_with("pg_catalog.")
+        || effective_lower.starts_with("information_schema.")
+        || matches!(
         effective_lower,
         "system.tables"
             | "system.columns"
@@ -19163,7 +19258,7 @@ fn resolve_table_ref_known_cols(
 
     if let Some(rn) = raw_name {
         let low = rn.to_ascii_lowercase();
-        if low != "__dual__" && !low.starts_with("system.")
+        if low != "__dual__" && !is_virtual_catalog_table_lower(&low)
             && let Some(cols) = check_name(rn)
         {
             return Some(cols);
@@ -19171,7 +19266,7 @@ fn resolve_table_ref_known_cols(
     }
     if let TableRef::MaterializedView(name) = tr {
         let low = name.to_ascii_lowercase();
-        if low != "__dual__" && !low.starts_with("system.")
+        if low != "__dual__" && !is_virtual_catalog_table_lower(&low)
             && let Some(cols) = check_name(name)
         {
             return Some(cols);
@@ -23410,7 +23505,7 @@ fn build_outer_scope_info(
         if let Some(c_name) = cand {
             let low = c_name.to_ascii_lowercase();
             if low != "__dual__"
-                && !low.starts_with("system.")
+                && !is_virtual_catalog_table_lower(&low)
                 && low != "traces"
                 && !ctes.contains_key(&low)
                 && db.mv_catalog().get_mv(c_name).ok().flatten().is_none()
@@ -24687,7 +24782,7 @@ fn try_execute_copart_exists_agg(
     };
     let low_ic = inner_cand.to_ascii_lowercase();
     if low_ic == "__dual__"
-        || low_ic.starts_with("system.")
+        || is_virtual_catalog_table_lower(&low_ic)
         || low_ic == "traces"
         || ctes.contains_key(&low_ic)
         || db.mv_catalog().get_mv(inner_cand).ok().flatten().is_some()
@@ -27093,7 +27188,7 @@ fn try_execute_having_total_sum_fusion(
     let mut sub_norm = sub.clone();
     if let Some(ref raw_name) = sub_norm.from_raw_name {
         let low = raw_name.to_ascii_lowercase();
-        if low != "__dual__" && !low.starts_with("system.") && !ctes.contains_key(&low) {
+        if low != "__dual__" && !is_virtual_catalog_table_lower(&low) && !ctes.contains_key(&low) {
             if db.mv_catalog().get_mv(raw_name)?.is_some()
                 || db.mv_catalog().get_mv(&low)?.is_some()
             {
@@ -27437,7 +27532,7 @@ fn decorrelate_where_subqueries(
             };
             let low = cand.to_ascii_lowercase();
             if low == "__dual__"
-                || low.starts_with("system.")
+                || is_virtual_catalog_table_lower(&low)
                 || low == "traces"
                 || ctes.contains_key(&low)
                 || db.mv_catalog().get_mv(cand).ok().flatten().is_some()
@@ -28305,7 +28400,7 @@ fn decorrelate_where_subqueries(
                 };
                 let low = cand.to_ascii_lowercase();
                 if low == "__dual__"
-                    || low.starts_with("system.")
+                    || is_virtual_catalog_table_lower(&low)
                     || low == "traces"
                     || ctes.contains_key(&low)
                     || db.mv_catalog().get_mv(cand).ok().flatten().is_some()
@@ -29367,7 +29462,7 @@ fn execute_select_leaf_inner(
     // BEFORE FutureAGI built-in alias fallbacks (`tracer_trace`, `trace_sessions`, `tracer_eval_logger`, etc.)!
     if let Some(ref raw_name) = stmt.from_raw_name {
         let low = raw_name.to_ascii_lowercase();
-        if low != "__dual__" && !low.starts_with("system.") && !ctes.contains_key(&low) {
+        if low != "__dual__" && !is_virtual_catalog_table_lower(&low) && !ctes.contains_key(&low) {
             if db.mv_catalog().get_mv(raw_name)?.is_some()
                 || db.mv_catalog().get_mv(&low)?.is_some()
             {
@@ -29734,7 +29829,9 @@ fn execute_select_leaf_inner(
                 )));
             }
         }
-        let is_safe_system_introspection = matches!(
+        let is_safe_system_introspection = table_name_lower.starts_with("pg_catalog.")
+            || table_name_lower.starts_with("information_schema.")
+            || matches!(
             table_name_lower.as_str(),
             "system.tables"
                 | "system.columns"
@@ -34382,7 +34479,7 @@ fn execute_select_leaf_inner(
         | TableRef::ExternalIceberg { .. }
         | TableRef::RollupView { .. } => (Vec::new(), Vec::new()),
         TableRef::MaterializedView(view_name)
-            if view_name.to_ascii_lowercase().starts_with("system.") =>
+            if is_virtual_catalog_table_lower(&view_name.to_ascii_lowercase()) =>
         {
             (Vec::new(), Vec::new())
         }
@@ -36172,6 +36269,40 @@ fn execute_select_leaf_inner(
         && let Some(sys_tbl) = view_name.to_ascii_lowercase().strip_prefix("system.")
     {
         materialize_system_table(db, sys_tbl, &caller_id, qctx.active_database.as_deref())?
+    } else if let TableRef::MaterializedView(ref view_name) = stmt.from
+        && let Some(pg_tbl) = view_name.to_ascii_lowercase().strip_prefix("pg_catalog.")
+    {
+        let sess_user = qctx
+            .active_actor
+            .as_deref()
+            .or(active_role)
+            .unwrap_or("trajectdb");
+        let db_name = qctx.active_database.as_deref().unwrap_or("trajectdb");
+        crate::server::pgwire::materialize_pg_catalog_table(
+            db,
+            pg_tbl,
+            active_role,
+            db_name,
+            sess_user,
+        )?
+    } else if let TableRef::MaterializedView(ref view_name) = stmt.from
+        && let Some(info_tbl) = view_name
+            .to_ascii_lowercase()
+            .strip_prefix("information_schema.")
+    {
+        let sess_user = qctx
+            .active_actor
+            .as_deref()
+            .or(active_role)
+            .unwrap_or("trajectdb");
+        let db_name = qctx.active_database.as_deref().unwrap_or("trajectdb");
+        crate::server::pgwire::materialize_information_schema_table(
+            db,
+            info_tbl,
+            active_role,
+            db_name,
+            sess_user,
+        )?
     } else {
         (default_cols, source_rows)
     };
@@ -36251,7 +36382,8 @@ fn execute_select_leaf_inner(
     // (explicit policies targeting a specific `system.*` table still apply).
     let is_virtual_system_tbl = matches!(
         stmt.from,
-        TableRef::MaterializedView(ref v) if v.to_ascii_lowercase().starts_with("system.")
+        TableRef::MaterializedView(ref v)
+            if is_virtual_catalog_table_lower(&v.to_ascii_lowercase())
     );
     if !rls_policies.is_empty() {
         let effective_rls: Vec<&RlsPolicy> = if attr_catalog_tenant_scoped
@@ -36401,7 +36533,7 @@ fn execute_select_leaf_inner(
             cand_opt.and_then(|cand| {
                 let low = cand.to_ascii_lowercase();
                 if low == "__dual__"
-                    || low.starts_with("system.")
+                    || is_virtual_catalog_table_lower(&low)
                     || ctes.contains_key(&low)
                     || (low == "traces" && join_raw_name.is_none())
                 {
@@ -37230,13 +37362,21 @@ fn execute_select_leaf_inner(
 }
 
 fn qualify_source_row(row: &mut RowMap, alias: &str) {
+    let short_alias = alias
+        .strip_prefix("pg_catalog.")
+        .or_else(|| alias.strip_prefix("PG_CATALOG."))
+        .or_else(|| alias.strip_prefix("information_schema."))
+        .or_else(|| alias.strip_prefix("INFORMATION_SCHEMA."));
     let pairs: Vec<_> = row
         .iter()
         .filter(|(k, _)| k.as_str() != similarity::ROW_SCORES)
-        .map(|(k, v)| (format!("{alias}.{k}"), v.clone()))
+        .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     for (k, v) in pairs {
-        row.entry(k).or_insert(v);
+        row.entry(format!("{alias}.{k}")).or_insert_with(|| v.clone());
+        if let Some(sa) = short_alias {
+            row.entry(format!("{sa}.{k}")).or_insert(v);
+        }
     }
 }
 
@@ -39660,6 +39800,19 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             if let Some(v) = row.get(c) {
                 return clone_row_value_checked(v, ctx);
             }
+            if let Some(stripped) = c
+                .strip_prefix("pg_catalog.")
+                .or_else(|| c.strip_prefix("PG_CATALOG."))
+                .or_else(|| c.strip_prefix("information_schema."))
+                .or_else(|| c.strip_prefix("INFORMATION_SCHEMA."))
+            {
+                if let Some(v) = row.get(stripped) {
+                    return clone_row_value_checked(v, ctx);
+                }
+                if let Some((_, v)) = row.iter().find(|(k, _)| k.eq_ignore_ascii_case(stripped)) {
+                    return clone_row_value_checked(v, ctx);
+                }
+            }
             if let Some(v) = resolve_dot_path_in_row(row, c) {
                 return v;
             }
@@ -41267,6 +41420,111 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             | "UPTIME"
             | "CURRENTUSER"
             | "CURRENT_USER" => eval_server_meta_func(name, ctx),
+            "__QUANTIFIED_ANY__" | "__QUANTIFIED_ALL__" => {
+                let is_all = name == "__QUANTIFIED_ALL__";
+                let op_str = args
+                    .first()
+                    .and_then(|a| match a {
+                        Expr::Literal(Literal::Str(s)) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("=");
+                let lhs = args
+                    .get(1)
+                    .map(|a| eval_expr(a, row, ctx))
+                    .unwrap_or(JsonValue::Null);
+                let rhs = args
+                    .get(2)
+                    .map(|a| eval_expr(a, row, ctx))
+                    .unwrap_or(JsonValue::Null);
+                eval_quantified_comparison(&lhs, op_str, &rhs, is_all, ctx)
+            }
+            "GETSETTING" => {
+                let setting_name = args
+                    .first()
+                    .map(|a| eval_expr(a, row, ctx))
+                    .and_then(|v| match v {
+                        JsonValue::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                eval_get_setting_func(&setting_name, ctx)
+            }
+            "PG_GET_EXPR" => {
+                let expr_val = args
+                    .first()
+                    .map(|a| eval_expr(a, row, ctx))
+                    .unwrap_or(JsonValue::Null);
+                match expr_val {
+                    JsonValue::Null => JsonValue::Null,
+                    JsonValue::String(s) => JsonValue::String(s),
+                    other => JsonValue::String(other.to_canonical_string()),
+                }
+            }
+            "FORMAT_TYPE" => {
+                let oid = args
+                    .first()
+                    .map(|a| eval_expr(a, row, ctx))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(25) as u32;
+                let typmod = args
+                    .get(1)
+                    .map(|a| eval_expr(a, row, ctx))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1) as i32;
+                JsonValue::String(crate::server::pgwire::format_pg_type_name_by_oid(oid, typmod))
+            }
+            "PG_TABLE_IS_VISIBLE"
+            | "PG_TYPE_IS_VISIBLE"
+            | "PG_FUNCTION_IS_VISIBLE"
+            | "HAS_TABLE_PRIVILEGE"
+            | "HAS_SCHEMA_PRIVILEGE" => JsonValue::Bool(true),
+            "PG_GET_USERBYID" | "SESSION_USER" => JsonValue::String(
+                ctx.extras
+                    .as_deref()
+                    .and_then(|e| e.active_actor.clone())
+                    .or_else(|| ctx.active_role.clone())
+                    .unwrap_or_else(|| "trajectdb".into()),
+            ),
+            "OBJ_DESCRIPTION"
+            | "COL_DESCRIPTION"
+            | "SHOBJ_DESCRIPTION"
+            | "PG_GET_INDEXDEF"
+            | "PG_GET_CONSTRAINTDEF"
+            | "PG_GET_SERIAL_SEQUENCE" => JsonValue::Null,
+            "CURRENT_SCHEMAS" => {
+                let include_implicit = args
+                    .first()
+                    .map(|a| json_truthy(&eval_expr(a, row, ctx)))
+                    .unwrap_or(false);
+                if include_implicit {
+                    JsonValue::Array(vec![
+                        JsonValue::String("pg_catalog".into()),
+                        JsonValue::String("public".into()),
+                    ])
+                } else {
+                    JsonValue::Array(vec![JsonValue::String("public".into())])
+                }
+            }
+            "CURRENT_SETTING" => {
+                let setting_name = args
+                    .first()
+                    .map(|a| eval_expr(a, row, ctx))
+                    .and_then(|v| match v {
+                        JsonValue::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                match setting_name.trim().to_ascii_lowercase().as_str() {
+                    "server_version" => JsonValue::String("15.0".into()),
+                    "server_version_num" => JsonValue::String("150000".into()),
+                    "client_encoding" | "server_encoding" => JsonValue::String("UTF8".into()),
+                    "timezone" | "time zone" => JsonValue::String("UTC".into()),
+                    "standard_conforming_strings" => JsonValue::String("on".into()),
+                    "search_path" => JsonValue::String("\"$user\", public".into()),
+                    _ => eval_get_setting_func(&setting_name, ctx),
+                }
+            }
             "TRIM" => args
                 .first()
                 .map(|a| {
@@ -45561,6 +45819,24 @@ fn is_known_scalar_function(name: &str) -> bool {
             | "UPTIME"
             | "CURRENTUSER"
             | "CURRENT_USER"
+            | "GETSETTING"
+            | "SESSION_USER"
+            | "CURRENT_SETTING"
+            | "CURRENT_SCHEMAS"
+            | "FORMAT_TYPE"
+            | "PG_GET_EXPR"
+            | "PG_GET_USERBYID"
+            | "PG_TABLE_IS_VISIBLE"
+            | "PG_TYPE_IS_VISIBLE"
+            | "PG_FUNCTION_IS_VISIBLE"
+            | "HAS_TABLE_PRIVILEGE"
+            | "HAS_SCHEMA_PRIVILEGE"
+            | "OBJ_DESCRIPTION"
+            | "COL_DESCRIPTION"
+            | "SHOBJ_DESCRIPTION"
+            | "PG_GET_INDEXDEF"
+            | "PG_GET_CONSTRAINTDEF"
+            | "PG_GET_SERIAL_SEQUENCE"
             | "HOSTNAME"
             | "TRIM"
             | "TRIMBOTH"
@@ -45578,6 +45854,8 @@ fn is_known_scalar_function(name: &str) -> bool {
             | "NOTILIKE"
             | "__LIKE_ESCAPE__"
             | "__ILIKE_ESCAPE__"
+            | "__QUANTIFIED_ANY__"
+            | "__QUANTIFIED_ALL__"
             | "__NOT_LIKE_ESCAPE__"
             | "__NOT_ILIKE_ESCAPE__"
             | "MULTISEARCHANY"
@@ -46006,14 +46284,28 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
         base = inner;
     }
     let out = match base {
-        CustomColType::Array(_) => match v {
-            JsonValue::Array(_) => v,
-            JsonValue::String(s) => match crate::codec::json::parse(s.trim()) {
-                Ok(JsonValue::Array(arr)) => JsonValue::Array(arr),
-                _ => JsonValue::Array(vec![JsonValue::String(s)]),
-            },
-            other => JsonValue::Array(vec![other]),
-        },
+        CustomColType::Array(inner) => {
+            let raw_elems: Vec<JsonValue> = match v {
+                JsonValue::Array(arr) => arr,
+                JsonValue::String(s) => {
+                    let trimmed = s.trim();
+                    if let Some(pg_elems) = parse_pg_array_text_literal(trimmed) {
+                        pg_elems
+                    } else if let Ok(JsonValue::Array(arr)) = crate::codec::json::parse(trimmed) {
+                        arr
+                    } else {
+                        vec![JsonValue::String(s)]
+                    }
+                }
+                other => vec![other],
+            };
+            let inner_type_str = inner.to_ch_type_str();
+            let mut cast_elems = Vec::with_capacity(raw_elems.len());
+            for elem in raw_elems {
+                cast_elems.push(eval_cast_value(elem, &inner_type_str)?);
+            }
+            JsonValue::Array(cast_elems)
+        }
         CustomColType::Map(_, _) => match v {
             JsonValue::Object(_) => v,
             JsonValue::String(s) => match crate::codec::json::parse(s.trim()) {
@@ -47146,15 +47438,14 @@ fn value_to_unix_ns(v: &JsonValue) -> Option<i64> {
                 }
             }
             let days = days_from_civil(y, mo, d);
-            let total_secs = days
-                .saturating_mul(86_400)
-                .saturating_add(h * 3600 + mi * 60 + sec)
-                .saturating_sub(tz_offset_sec);
-            Some(
-                total_secs
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(frac_ns),
-            )
+            let total_secs = (days as i128)
+                .checked_mul(86_400)?
+                .checked_add((h * 3600 + mi * 60 + sec) as i128)?
+                .checked_sub(tz_offset_sec as i128)?;
+            let total_ns = total_secs
+                .checked_mul(1_000_000_000)?
+                .checked_add(frac_ns as i128)?;
+            i64::try_from(total_ns).ok()
         }
         _ => None,
     }
@@ -68932,7 +69223,7 @@ fn try_execute_ctseg_distinct_join_count(
     };
     let b_low = b_cand.to_ascii_lowercase();
     if b_low == "__dual__"
-        || b_low.starts_with("system.")
+        || is_virtual_catalog_table_lower(&b_low)
         || b_low == "traces"
         || ctes.contains_key(&b_low)
     {
@@ -69461,7 +69752,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         };
         let low = cand.to_ascii_lowercase();
         if low == "__dual__"
-            || low.starts_with("system.")
+            || is_virtual_catalog_table_lower(&low)
             || low == "traces"
             || ctes.contains_key(&low)
         {
@@ -73691,7 +73982,7 @@ fn compute_ctseg_left_join_key_counts(
         };
         let low = cand.to_ascii_lowercase();
         if low == "__dual__"
-            || low.starts_with("system.")
+            || is_virtual_catalog_table_lower(&low)
             || low == "traces"
             || ctes.contains_key(&low)
         {
@@ -97448,7 +97739,7 @@ fn optimize_custom_inner_join_order(
         };
         let low = cand.to_ascii_lowercase();
         if low == "__dual__"
-            || low.starts_with("system.")
+            || is_virtual_catalog_table_lower(&low)
             || low == "traces"
             || ctes.contains_key(&low)
         {
@@ -101160,26 +101451,30 @@ fn materialize_system_table(
                 "changed".into(),
                 "description".into(),
                 "type".into(),
+                "readonly".into(),
             ];
-            let entries: Vec<(&str, String, bool, &str, &str)> = vec![
-                ("version", env!("CARGO_PKG_VERSION").to_string(), false, "TrajectDB server version", "String"),
-                ("default_database", "default".into(), false, "Default logical database", "String"),
-                ("merges_paused", db.merges_paused().to_string(), db.merges_paused(), "Pause background compaction merges", "Bool"),
-                ("stateless_s3", db.is_stateless_s3().to_string(), db.is_stateless_s3(), "Stateless S3 mode: spans in object storage, WAL in per-process scratch", "Bool"),
-                ("standard_conforming_strings", "on".into(), false, "Treat backslashes literally in standard SQL strings", "String"),
-                ("allow_extra_columns", "1".into(), false, "Preserve undeclared JSON columns in custom tables", "Bool"),
-                ("max_query_depth", "64".into(), false, "Maximum SQL AST nesting depth", "UInt64"),
-                ("max_expr_nodes", "2048".into(), false, "Maximum AST nodes per expression", "UInt64"),
+            let db_ro = if db.is_read_only() { 1i64 } else { 0i64 };
+            let entries: Vec<(&str, String, bool, &str, &str, i64)> = vec![
+                ("version", env!("CARGO_PKG_VERSION").to_string(), false, "TrajectDB server version", "String", 1),
+                ("default_database", "default".into(), false, "Default logical database", "String", 0),
+                ("readonly", db_ro.to_string(), db_ro != 0, "Restricts permissions for reading data, write data and change settings queries", "UInt64", db_ro),
+                ("merges_paused", db.merges_paused().to_string(), db.merges_paused(), "Pause background compaction merges", "Bool", 0),
+                ("stateless_s3", db.is_stateless_s3().to_string(), db.is_stateless_s3(), "Stateless S3 mode: spans in object storage, WAL in per-process scratch", "Bool", 1),
+                ("standard_conforming_strings", "on".into(), false, "Treat backslashes literally in standard SQL strings", "String", 0),
+                ("allow_extra_columns", "1".into(), false, "Preserve undeclared JSON columns in custom tables", "Bool", 0),
+                ("max_query_depth", "64".into(), false, "Maximum SQL AST nesting depth", "UInt64", 0),
+                ("max_expr_nodes", "2048".into(), false, "Maximum AST nodes per expression", "UInt64", 0),
             ];
             let rows = entries
                 .into_iter()
-                .map(|(n, v, ch, d, t)| {
+                .map(|(n, v, ch, d, t, ro)| {
                     let mut r = BTreeMap::new();
                     r.insert("name".into(), JsonValue::String(n.into()));
                     r.insert("value".into(), JsonValue::String(v));
                     r.insert("changed".into(), JsonValue::Bool(ch));
                     r.insert("description".into(), JsonValue::String(d.into()));
                     r.insert("type".into(), JsonValue::String(t.into()));
+                    r.insert("readonly".into(), JsonValue::Int(ro));
                     r
                 })
                 .collect();
@@ -101534,6 +101829,7 @@ fn materialize_system_table(
                 ("displayName", 0),
                 ("revision", 0),
                 ("uptime", 0),
+                ("getSetting", 0),
                 ("hostname", 0),
                 ("cosineDistance", 0),
                 ("cosine_distance", 0),
@@ -103388,6 +103684,209 @@ fn eval_server_meta_func(name: &str, ctx: &EvalContext) -> JsonValue {
                 .unwrap_or_else(|| "default".into()),
         ),
         _ => JsonValue::Null,
+    }
+}
+
+/// Evaluate PostgreSQL quantified array comparisons (`lhs <op> ANY|SOME|ALL (rhs)`) with exact
+/// three-valued SQL NULL semantics.
+fn eval_quantified_comparison(
+    lhs: &JsonValue,
+    op_str: &str,
+    rhs: &JsonValue,
+    is_all: bool,
+    ctx: &EvalContext,
+) -> JsonValue {
+    let op = match op_str {
+        "=" => BinOp::Eq,
+        "<>" | "!=" => BinOp::Neq,
+        "<" => BinOp::Lt,
+        "<=" => BinOp::Le,
+        ">" => BinOp::Gt,
+        ">=" => BinOp::Ge,
+        "LIKE" => BinOp::Like,
+        "ILIKE" => BinOp::ILike,
+        "~" => BinOp::Regex,
+        "~*" => BinOp::IRegex,
+        "!~" => BinOp::NotRegex,
+        "!~*" => BinOp::NotIRegex,
+        _ => return JsonValue::Null,
+    };
+    let JsonValue::Array(elems) = rhs else {
+        return JsonValue::Null;
+    };
+    if elems.is_empty() {
+        return JsonValue::Bool(is_all);
+    }
+    let mut saw_null = false;
+    for elem in elems {
+        let cmp = if matches!(lhs, JsonValue::Null) || matches!(elem, JsonValue::Null) {
+            JsonValue::Null
+        } else {
+            match op {
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    match compare_sql(lhs, elem, false, None, ctx) {
+                        Some(ord) => JsonValue::Bool(match op {
+                            BinOp::Eq => ord == Ordering::Equal,
+                            BinOp::Neq => ord != Ordering::Equal,
+                            BinOp::Lt => ord == Ordering::Less,
+                            BinOp::Le => ord != Ordering::Greater,
+                            BinOp::Gt => ord == Ordering::Greater,
+                            BinOp::Ge => ord != Ordering::Less,
+                            _ => false,
+                        }),
+                        None => JsonValue::Null,
+                    }
+                }
+                BinOp::Like | BinOp::ILike => {
+                    let esc = ctx.like_escape_char();
+                    let hit = if matches!(op, BinOp::Like) {
+                        sql_like_cs_with_escape(&format_cell(lhs), &format_cell(elem), esc)
+                    } else {
+                        sql_like_with_escape(&format_cell(lhs), &format_cell(elem), esc)
+                    };
+                    JsonValue::Bool(hit)
+                }
+                BinOp::Regex | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex => {
+                    let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
+                    let negated = matches!(op, BinOp::NotRegex | BinOp::NotIRegex);
+                    let pat = format_cell(elem);
+                    match crate::query::regex::LinearRegex::compile(&pat, ci) {
+                        Ok(re) => {
+                            let hit = re.is_match(&format_cell(lhs));
+                            JsonValue::Bool(if negated { !hit } else { hit })
+                        }
+                        Err(err) => {
+                            ctx.record_eval_error(err);
+                            JsonValue::Null
+                        }
+                    }
+                }
+                _ => JsonValue::Null,
+            }
+        };
+        match cmp {
+            JsonValue::Bool(true) => {
+                if !is_all {
+                    return JsonValue::Bool(true);
+                }
+            }
+            JsonValue::Bool(false) => {
+                if is_all {
+                    return JsonValue::Bool(false);
+                }
+            }
+            JsonValue::Null => saw_null = true,
+            other => {
+                let truthy = json_truthy(&other);
+                if truthy && !is_all {
+                    return JsonValue::Bool(true);
+                }
+                if !truthy && is_all {
+                    return JsonValue::Bool(false);
+                }
+            }
+        }
+    }
+    if saw_null {
+        JsonValue::Null
+    } else {
+        JsonValue::Bool(is_all)
+    }
+}
+
+/// Parse PostgreSQL text array literal syntax (`'{1,2}'`, `'{"a,b",NULL,"c\"d"}'`) into a vector
+/// of raw `JsonValue` elements (strings or `Null`), returning `None` when not braced `{...}`.
+fn parse_pg_array_text_literal(raw: &str) -> Option<Vec<JsonValue>> {
+    let inner = raw.strip_prefix('{')?.strip_suffix('}')?;
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut was_quoted = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    cur.push(esc);
+                }
+            } else if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.trim().is_empty() {
+            cur.clear();
+            in_quotes = true;
+            was_quoted = true;
+        } else if c == ',' {
+            if !was_quoted && cur.trim().eq_ignore_ascii_case("NULL") {
+                out.push(JsonValue::Null);
+            } else {
+                out.push(JsonValue::String(if was_quoted {
+                    std::mem::take(&mut cur)
+                } else {
+                    std::mem::take(&mut cur).trim().to_string()
+                }));
+            }
+            was_quoted = false;
+        } else {
+            cur.push(c);
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    if !was_quoted && cur.trim().eq_ignore_ascii_case("NULL") {
+        out.push(JsonValue::Null);
+    } else {
+        out.push(JsonValue::String(if was_quoted {
+            cur
+        } else {
+            cur.trim().to_string()
+        }));
+    }
+    Some(out)
+}
+
+#[inline(never)]
+fn eval_get_setting_func(setting_name: &str, ctx: &EvalContext) -> JsonValue {
+    match setting_name.trim().to_ascii_lowercase().as_str() {
+        "readonly" => {
+            let ro = ctx.db.as_ref().is_some_and(|d| d.is_read_only());
+            JsonValue::String(if ro { "1" } else { "0" }.into())
+        }
+        "version" => JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
+        "default_database" => JsonValue::String(
+            ctx.extras
+                .as_deref()
+                .and_then(|e| e.active_database.clone())
+                .unwrap_or_else(|| "default".into()),
+        ),
+        "merges_paused" => JsonValue::String(
+            ctx.db
+                .as_ref()
+                .is_some_and(|d| d.merges_paused())
+                .to_string(),
+        ),
+        "stateless_s3" => JsonValue::String(
+            ctx.db
+                .as_ref()
+                .is_some_and(|d| d.is_stateless_s3())
+                .to_string(),
+        ),
+        "standard_conforming_strings" => JsonValue::String("on".into()),
+        "allow_extra_columns" => JsonValue::String("1".into()),
+        "max_query_depth" => JsonValue::String("64".into()),
+        "max_expr_nodes" => JsonValue::String("2048".into()),
+        _ => JsonValue::String(String::new()),
     }
 }
 

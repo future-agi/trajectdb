@@ -4779,7 +4779,7 @@ impl WanReplicationStream {
         if let Some(sp_to_ingest) = db_span {
             // This record is queued below; the engine must not queue it a second time.
             let _no_feed = WanFeedSuppressGuard::new();
-            self.db.ingest_spans_lww(vec![sp_to_ingest])?;
+            self.db.ingest_spans_lww_trusted(vec![sp_to_ingest])?;
         }
         append_local_record_after_commit(&mut st, &record, committed)?;
         st.next_local_lsn = st.next_local_lsn.saturating_add(1);
@@ -4858,7 +4858,7 @@ impl WanReplicationStream {
         )? {
             // This record is queued below; the engine must not queue it a second time.
             let _no_feed = WanFeedSuppressGuard::new();
-            self.db.ingest_spans_lww(vec![tombstone])?;
+            self.db.ingest_spans_lww_trusted(vec![tombstone])?;
             committed = true;
         }
         append_local_record_after_commit(&mut st, &record, committed)?;
@@ -5683,7 +5683,7 @@ impl WanReplicationStream {
         //    A peer's records are never queued for WAN shipping again (no echo back to the peer).
         if !spans_to_ingest.is_empty() {
             let _no_feed = WanFeedSuppressGuard::new();
-            self.db.ingest_spans_lww(spans_to_ingest)?;
+            self.db.ingest_spans_lww_trusted(spans_to_ingest)?;
         }
 
         // 6. Atomically advance and persist `TWNC01` per-peer checkpoint & HLC watermark!

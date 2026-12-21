@@ -164,6 +164,20 @@ pub const LEVEL_QUERY_CANCELLED_HALTS_APPLY: u32 = 2;
 /// Below it, replicated apply preserves the earlier planner behaviour for mixed-version parity.
 pub const LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE: u32 = 2;
 
+/// First level at which untrusted span and OTLP timestamps above `i64::MAX` are rejected at
+/// ingress instead of wrapping to negative signed 64-bit timestamps on read. Below it, replicated
+/// apply preserves level-1 permissive ingress for rolling-upgrade parity.
+pub const LEVEL_STRICT_SPAN_UINT64_TIMESTAMP: u32 = 2;
+
+/// First level at which HTTP `JSONEachRow` preserves exact unsigned 64-bit integers above
+/// `i64::MAX` for `UInt64` columns and rejects clamping float overflows instead of clamping to
+/// `i64::MAX`.
+pub const LEVEL_STRICT_JSON_EACH_ROW_UINT64: u32 = 2;
+
+/// First level at which `DateTime64` writes validate signed 64-bit tick/nanosecond bounds instead
+/// of accepting out-of-range timestamps past year 2262 and clamping numeric projections.
+pub const LEVEL_STRICT_DATETIME64_RANGE: u32 = 2;
+
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
 /// and advances on every replica, as for any other recorded client error. The client gets the

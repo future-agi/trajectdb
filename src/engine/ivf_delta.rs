@@ -325,6 +325,8 @@ pub(super) fn hits_with_vectors(
                 node_id: u32::MAX,
                 trace_id,
                 span_id,
+                raw_trace_id: None,
+                raw_span_id: None,
                 distance: dist,
                 similarity,
             };
@@ -380,6 +382,8 @@ mod tests {
             node_id: n as u32,
             trace_id,
             span_id,
+            raw_trace_id: None,
+            raw_span_id: None,
             distance,
             similarity: 1.0 - distance,
         }

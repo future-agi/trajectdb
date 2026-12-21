@@ -32,7 +32,7 @@ use crate::cluster::geo_replication::{
     GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanReplicationMesh,
 };
 use crate::codec::arrow_parquet::{
-    encode_arrow_ipc_stream, encode_zstd_parquet_bytes, write_zstd_parquet_file,
+    encode_arrow_ipc_stream, write_zstd_parquet_file,
 };
 use crate::codec::compress::CompressionProfile;
 use crate::codec::json::JsonValue;
@@ -724,11 +724,27 @@ impl DbStats {
 pub struct HybridSearchHit {
     pub trace_id: TraceId,
     pub span_id: SpanId,
+    pub raw_trace_id: Option<String>,
+    pub raw_span_id: Option<String>,
     pub rrf_score: f64,
     pub bm25_rank: Option<usize>,
     pub vector_rank: Option<usize>,
     pub vector_similarity: Option<f32>,
     pub span_preview: String,
+}
+
+impl HybridSearchHit {
+    pub fn display_trace_id(&self) -> String {
+        self.raw_trace_id
+            .clone()
+            .unwrap_or_else(|| self.trace_id.to_hex())
+    }
+
+    pub fn display_span_id(&self) -> String {
+        self.raw_span_id
+            .clone()
+            .unwrap_or_else(|| self.span_id.to_hex())
+    }
 }
 
 pub const DEFAULT_TX_SESSION: &str = "__default__";
@@ -10555,6 +10571,11 @@ impl TrajectDb {
     ///   ONE batched Merkle pack flush, and ONE hardware-CRC32C `wal.append_batch` + `fsync()`!
     /// - 0µs coalescing delay on uncontended single-writer workloads; 5x-20x throughput under load.
     pub fn ingest_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        ) {
+            validate_spans_i64_timestamps(&spans)?;
+        }
         self.ingest_spans_internal(spans, SpanWriteSource::Append)
     }
 
@@ -13409,7 +13430,12 @@ impl TrajectDb {
         role: Option<&str>,
     ) -> Result<Vec<u8>> {
         let res = self.query_as_role(sql, role)?;
-        encode_zstd_parquet_bytes(&res.columns, &res.rows)
+        let hints = res.declared_arrow_type_hints_with_db(self, Some(sql));
+        crate::codec::arrow_parquet::encode_zstd_parquet_bytes_with_types(
+            &res.columns,
+            &hints,
+            &res.rows,
+        )
     }
 
     /// Role-scoped zero-copy Apache Arrow IPC Stream (`application/vnd.apache.arrow.stream`)
@@ -13420,7 +13446,12 @@ impl TrajectDb {
         role: Option<&str>,
     ) -> Result<Vec<u8>> {
         let res = self.query_as_role(sql, role)?;
-        encode_arrow_ipc_stream(&res.columns, &res.rows)
+        let hints = res.declared_arrow_type_hints_with_db(self, Some(sql));
+        crate::codec::arrow_parquet::encode_arrow_ipc_stream_with_types(
+            &res.columns,
+            &hints,
+            &res.rows,
+        )
     }
 
     /// Streaming HTTP chunked Apache Arrow IPC export (emits 4096-row RecordBatches per chunk!).
@@ -13430,7 +13461,13 @@ impl TrajectDb {
         role: Option<&str>,
     ) -> Result<crate::codec::arrow_parquet::ChunkStreamIter> {
         let res = self.query_as_role(sql, role)?;
-        crate::codec::arrow_parquet::stream_arrow_ipc_chunks(res.columns, res.rows, 4096)
+        let hints = res.declared_arrow_type_hints_with_db(self, Some(sql));
+        crate::codec::arrow_parquet::stream_arrow_ipc_chunks_with_types(
+            res.columns,
+            hints,
+            res.rows,
+            4096,
+        )
     }
 
     /// Streaming HTTP chunked Zstd Parquet v2 export (streams compressed row groups with zero 64 MiB cap!).
@@ -13440,7 +13477,12 @@ impl TrajectDb {
         role: Option<&str>,
     ) -> Result<crate::codec::arrow_parquet::ChunkStreamIter> {
         let res = self.query_as_role(sql, role)?;
-        crate::codec::arrow_parquet::stream_zstd_parquet_chunks(res.columns, res.rows)
+        let hints = res.declared_arrow_type_hints_with_db(self, Some(sql));
+        crate::codec::arrow_parquet::stream_zstd_parquet_chunks_with_types(
+            res.columns,
+            hints,
+            res.rows,
+        )
     }
 
     /// Streaming HTTP chunked Arrow IPC RL dataset export (DPO / GRPO / SFT) with contamination gate!
@@ -21928,6 +21970,15 @@ impl TrajectDb {
         items: &[IvfVectorItem],
         cfg: &IvfBuildConfig,
     ) -> Result<IvfIndexSummary> {
+        self.build_ivf_vector_index_with_raw_ids(items, None, cfg)
+    }
+
+    pub fn build_ivf_vector_index_with_raw_ids(
+        &self,
+        items: &[IvfVectorItem],
+        raw_ids: Option<&[(Option<String>, Option<String>)]>,
+        cfg: &IvfBuildConfig,
+    ) -> Result<IvfIndexSummary> {
         self.ensure_writable()?;
         let (idx_dir, data_dir, db_key_ring, seg_snapshot, capture) = {
             let db = self
@@ -21957,7 +22008,12 @@ impl TrajectDb {
         }
         // Build into a unique temp file and compute segment coverage OUTSIDE any DB lock so
         // concurrent `delete_user_data` / compaction cannot race on `vectors.tivf` (`TRA-22`, `TRA-79`).
-        let built_tmp = match IvfVectorIndex::build_and_save(items, &eff_cfg, &tmp_tivf_path) {
+        let built_tmp = match IvfVectorIndex::build_and_save_with_raw_ids(
+            items,
+            raw_ids,
+            &eff_cfg,
+            &tmp_tivf_path,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 let _ = fs::remove_file(&tmp_tivf_path);
@@ -22302,6 +22358,20 @@ impl TrajectDb {
     /// Search the attached IVF `index` and merge in the exact hits of live spans whose current
     /// vector it cannot return because an update replaced the indexed one (see `ivf_delta` and its
     /// dimension-mismatched sidecar).
+    fn attach_span_raw_ids_to_vector_hits(&self, hits: &mut [VectorHit]) {
+        for h in hits.iter_mut() {
+            if h.raw_trace_id.is_some() || h.raw_span_id.is_some() {
+                continue;
+            }
+            if let Ok(spans) = self.get_trace_spans(&h.trace_id)
+                && let Some(sp) = spans.into_iter().find(|sp| sp.span_id == h.span_id)
+            {
+                h.raw_trace_id = sp.raw_trace_id().map(str::to_string);
+                h.raw_span_id = sp.raw_span_id().map(str::to_string);
+            }
+        }
+    }
+
     fn search_attached_ivf(
         &self,
         index: &IvfVectorIndex,
@@ -22312,8 +22382,11 @@ impl TrajectDb {
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
         let k = k.min(10_000);
         let (hits, stats) = index.search_with_stats(query_vec, k, nprobe, tenant_id)?;
-        let delta_hits = self.ivf_delta_hits(index, query_vec, k, tenant_id)?;
-        Ok((ivf_delta::merge(hits, delta_hits, k), stats))
+        let mut delta_hits = self.ivf_delta_hits(index, query_vec, k, tenant_id)?;
+        self.attach_span_raw_ids_to_vector_hits(&mut delta_hits);
+        let mut merged = ivf_delta::merge(hits, delta_hits, k);
+        self.attach_span_raw_ids_to_vector_hits(&mut merged);
+        Ok((merged, stats))
     }
 
     /// Vector search that reports which index answered. With `require_ivf`, it returns
@@ -22434,9 +22507,11 @@ impl TrajectDb {
                 tenant_filtered_out: filtered_out,
                 ..Default::default()
             };
+            self.attach_span_raw_ids_to_vector_hits(&mut filtered);
             Ok((filtered, st))
         } else {
-            let hits = self.search_vector_raw(query_vec, k)?;
+            let mut hits = self.search_vector_raw(query_vec, k)?;
+            self.attach_span_raw_ids_to_vector_hits(&mut hits);
             Ok((hits, IvfSearchStats::default()))
         }
     }
@@ -22683,11 +22758,14 @@ impl TrajectDb {
 
         let mut out = Vec::with_capacity(ranked.len());
         for ((tid, sid), (rrf_score, bm25_rank, vector_rank, vector_similarity)) in ranked {
-            let preview = if let Some(mut s) = load_trace_spans_inner(&db, &tid)?
-                .into_iter()
-                .find(|s| s.span_id == sid)
+            let (preview, raw_trace_id, raw_span_id) = if let Some(mut s) =
+                load_trace_spans_inner(&db, &tid)?
+                    .into_iter()
+                    .find(|s| s.span_id == sid)
             {
                 hydrate_span_inner(&mut s, &db.merkle)?;
+                let raw_tid = s.raw_trace_id().map(str::to_string);
+                let raw_sid = s.raw_span_id().map(str::to_string);
                 let snippet = if !s.status_message.is_empty() {
                     s.status_message.clone()
                 } else if !s.output_text.is_empty() {
@@ -22697,18 +22775,24 @@ impl TrajectDb {
                 } else {
                     s.name.clone()
                 };
-                format!(
-                    "[{} {}] {}",
-                    s.kind.as_str(),
-                    s.tool_name,
-                    snippet.chars().take(120).collect::<String>()
+                (
+                    format!(
+                        "[{} {}] {}",
+                        s.kind.as_str(),
+                        s.tool_name,
+                        snippet.chars().take(120).collect::<String>()
+                    ),
+                    raw_tid,
+                    raw_sid,
                 )
             } else {
-                String::new()
+                (String::new(), None, None)
             };
             out.push(HybridSearchHit {
                 trace_id: tid,
                 span_id: sid,
+                raw_trace_id,
+                raw_span_id,
                 rrf_score,
                 bm25_rank,
                 vector_rank,
@@ -23884,12 +23968,42 @@ impl TrajectDb {
         explicit_score_id: Option<String>,
         explicit_timestamp_ns: Option<u64>,
     ) -> Result<EvalScore> {
+        self.add_annotation_with_raw_ids(
+            trace_id,
+            span_id,
+            None,
+            None,
+            name,
+            label,
+            score,
+            comment,
+            annotator,
+            explicit_score_id,
+            explicit_timestamp_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_annotation_with_raw_ids(
+        &self,
+        trace_id: TraceId,
+        span_id: Option<SpanId>,
+        raw_trace_id: Option<&str>,
+        raw_span_id: Option<&str>,
+        name: &str,
+        label: Option<String>,
+        score: Option<f64>,
+        comment: &str,
+        annotator: &str,
+        explicit_score_id: Option<String>,
+        explicit_timestamp_ns: Option<u64>,
+    ) -> Result<EvalScore> {
         self.ensure_writable()?;
         let now = explicit_timestamp_ns.unwrap_or_else(now_unix_nanos);
         let score_id = explicit_score_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("ann_{}_{}", trace_id.to_hex(), SpanId::new_random().to_hex()));
-        let ev = EvalScore {
+        let mut ev = EvalScore {
             score_id,
             trace_id,
             span_id,
@@ -23917,6 +24031,9 @@ impl TrajectDb {
             created_ns: now,
             version_ns: now,
         };
+        if raw_trace_id.is_some() || raw_span_id.is_some() {
+            ev.set_raw_ids(raw_trace_id, raw_span_id);
+        }
         self.put_score(ev.clone())?;
         Ok(ev)
     }
@@ -23940,10 +24057,35 @@ impl TrajectDb {
         role: Option<&str>,
         exclude: Option<Arc<crate::query::executor::RebalanceExcludeFilter>>,
     ) -> Result<Vec<EvalScore>> {
+        let hex = trace_id.map(|t| t.to_hex());
+        self.list_annotations_by_str_with_filter(hex.as_deref(), annotator, limit, role, exclude)
+    }
+
+    pub fn list_annotations_by_str_with_filter(
+        &self,
+        trace_id_str: Option<&str>,
+        annotator: Option<&str>,
+        limit: usize,
+        role: Option<&str>,
+        exclude: Option<Arc<crate::query::executor::RebalanceExcludeFilter>>,
+    ) -> Result<Vec<EvalScore>> {
         let cap = limit.clamp(1, 2000);
         let mut clauses = vec!["source = 'HUMAN'".to_string()];
-        if let Some(tid) = trace_id {
-            clauses.push(format!("trace_id = '{}'", tid.to_hex()));
+        let parsed_tid = trace_id_str
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                let (tid, raw_opt) = TraceId::parse_lossless(raw);
+                (tid, raw.to_string(), raw_opt)
+            });
+        if let Some((tid, ref raw_str, ref raw_opt)) = parsed_tid {
+            let filter_val = if raw_opt.is_some() {
+                raw_str.as_str()
+            } else {
+                &tid.to_hex()
+            };
+            let safe = filter_val.replace('\'', "''");
+            clauses.push(format!("trace_id = '{safe}'"));
         }
         if let Some(ann) = annotator {
             let safe = ann.replace('\'', "''");
@@ -23959,7 +24101,7 @@ impl TrajectDb {
             let Some(sid) = row.first().and_then(|v| v.as_str()) else {
                 continue;
             };
-            let tid = if let Some(explicit) = trace_id {
+            let tid = if let Some((explicit, _, _)) = parsed_tid {
                 explicit
             } else if let Some(tid_str) = row.get(1).and_then(|v| v.as_str()) {
                 TraceId::parse_lossless(tid_str).0
@@ -23980,14 +24122,16 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let trace_scores = db.eval_lsm.query_scores_filtered(
-                &crate::storage::eval_lsm::EvalScoreFilter {
-                    trace_id: Some(tid),
-                    source: Some(crate::model::eval::ScoreSource::Human),
-                    annotator: annotator.map(|s| s.to_string()),
-                    ..Default::default()
-                },
-            )?;
+            let mut filter = crate::storage::eval_lsm::EvalScoreFilter {
+                trace_id: Some(tid),
+                source: Some(crate::model::eval::ScoreSource::Human),
+                annotator: annotator.map(|s| s.to_string()),
+                ..Default::default()
+            };
+            if let Some((_, ref raw_str, _)) = parsed_tid {
+                filter = filter.with_trace_id_str(raw_str);
+            }
+            let trace_scores = db.eval_lsm.query_scores_filtered(&filter)?;
             drop(db);
             for s in trace_scores {
                 if allowed_ids.contains(&s.score_id) {
@@ -26910,6 +27054,18 @@ impl TrajectDb {
     ///
     /// Returns the total number of applied LWW mutations (live inserts/updates + applied tombstones).
     pub fn ingest_spans_lww(&self, spans: Vec<Span>) -> Result<usize> {
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        ) {
+            validate_spans_i64_timestamps(&spans)?;
+        }
+        self.ingest_spans_lww_trusted(spans)
+    }
+
+    /// Trusted internal LWW span ingest for Multi-Raft apply, WAN geo-replication inbound, and
+    /// internal recovery paths: skips untrusted-ingress timestamp upper-bound checks so legacy
+    /// committed spans replay identically across versions.
+    pub(crate) fn ingest_spans_lww_trusted(&self, spans: Vec<Span>) -> Result<usize> {
         let res = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned);
         // Changes staged before a failed later step are committed: queue them either way.
         self.flush_wan_lww_feed();
@@ -26966,6 +27122,11 @@ impl TrajectDb {
         mut spans: Vec<Span>,
         role: Option<&str>,
     ) -> Result<usize> {
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        ) {
+            validate_spans_i64_timestamps(&spans)?;
+        }
         self.validate_span_write_scope(&mut spans, role)?;
         let write_policies = self.resolve_span_write_rls_policies(role)?;
         let res = self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned);
@@ -27000,6 +27161,11 @@ impl TrajectDb {
         mut spans: Vec<Span>,
         role: Option<&str>,
     ) -> Result<Vec<(TraceId, SpanId)>> {
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        ) {
+            validate_spans_i64_timestamps(&spans)?;
+        }
         self.validate_span_write_scope(&mut spans, role)?;
         let write_policies = self.resolve_span_write_rls_policies(role)?;
         let res = self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned);
@@ -27030,6 +27196,11 @@ impl TrajectDb {
     /// satisfies every pair. Returns the number of applied mutations, like
     /// [`Self::ingest_spans_lww`].
     pub fn ingest_spans_lww_in_scope(&self, mut spans: Vec<Span>, lww_scope: &str) -> Result<usize> {
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        ) {
+            validate_spans_i64_timestamps(&spans)?;
+        }
         let policies = parse_lww_scope(lww_scope)?;
         stamp_span_lww_scope(&mut spans, &policies)?;
         let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned);
@@ -27047,6 +27218,11 @@ impl TrajectDb {
         mut spans: Vec<Span>,
         lww_scope: &str,
     ) -> Result<Vec<(TraceId, SpanId)>> {
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        ) {
+            validate_spans_i64_timestamps(&spans)?;
+        }
         let policies = parse_lww_scope(lww_scope)?;
         stamp_span_lww_scope(&mut spans, &policies)?;
         let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned);
@@ -29789,6 +29965,32 @@ const MAX_LWW_SCOPE_BYTES: usize = 1024;
 /// column or value, a column that is not a name of ASCII letters, digits, `_` or `.`, a reserved
 /// `__trajectdb` column, a value containing `=`, a column named twice, and a scope longer than
 /// 1024 bytes.
+fn validate_spans_i64_timestamps(spans: &[Span]) -> Result<()> {
+    for sp in spans {
+        if sp.start_ns > i64::MAX as u64 {
+            return Err(DbError::InvalidArgument(format!(
+                "invalid start_ns: span start timestamp {} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)",
+                sp.start_ns
+            )));
+        }
+        if sp.end_ns > i64::MAX as u64 {
+            return Err(DbError::InvalidArgument(format!(
+                "invalid end_ns: span end timestamp {} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)",
+                sp.end_ns
+            )));
+        }
+        for ev in &sp.events {
+            if ev.timestamp_ns > i64::MAX as u64 {
+                return Err(DbError::InvalidArgument(format!(
+                    "invalid event timestamp_ns: span event timestamp {} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)",
+                    ev.timestamp_ns
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_lww_scope(raw: &str) -> Result<Vec<RlsPolicy>> {
     if raw.len() > MAX_LWW_SCOPE_BYTES {
         return Err(DbError::InvalidArgument(format!(

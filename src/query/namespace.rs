@@ -231,7 +231,11 @@ impl Binder<'_> {
             return self.select(sub);
         }
         if let Some(name) = raw {
-            if name.starts_with("system.") {
+            let low = name.to_ascii_lowercase();
+            if low.starts_with("system.")
+                || low.starts_with("pg_catalog.")
+                || low.starts_with("information_schema.")
+            {
                 return Ok(());
             }
             if !self.ctes.is_empty() && !name.contains('.')

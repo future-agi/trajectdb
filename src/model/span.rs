@@ -601,18 +601,48 @@ impl SpanEvent {
     }
 
     pub fn from_json(v: &JsonValue) -> Option<Self> {
-        let name = v.get("name").and_then(|x| x.as_str())?.to_string();
-        let timestamp_ns = v.get("timestamp_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+        Self::from_json_checked(v, false).ok().flatten()
+    }
+
+    pub(crate) fn from_json_checked(v: &JsonValue, enforce_i64_max: bool) -> Result<Option<Self>> {
+        let Some(name) = v.get("name").and_then(|x| x.as_str()).map(str::to_string) else {
+            return Ok(None);
+        };
+        let mut timestamp_ns: u64 = 0;
+        let mut chosen = false;
+        for field in ["timestamp_ns", "time_unix_nano", "timeUnixNano"] {
+            let Some(raw) = v.get(field) else { continue };
+            if matches!(raw, JsonValue::Null) {
+                continue;
+            }
+            if enforce_i64_max {
+                let ts = parse_raw_ns_or_timestamp_bounded(raw, true).ok_or_else(|| {
+                    DbError::InvalidArgument(format!(
+                        "invalid event {field}: expected timestamp in signed 64-bit nanosecond range (0..=i64::MAX)"
+                    ))
+                })?;
+                if !chosen {
+                    timestamp_ns = ts;
+                    chosen = true;
+                }
+            } else if !chosen {
+                timestamp_ns = match raw {
+                    JsonValue::Int(i) if *i < 0 => *i as u64,
+                    other => other.as_u64().unwrap_or(0),
+                };
+                chosen = true;
+            }
+        }
         let attributes = v
             .get("attributes")
             .and_then(|x| x.as_object())
             .cloned()
             .unwrap_or_default();
-        Some(Self {
+        Ok(Some(Self {
             name,
             timestamp_ns,
             attributes,
-        })
+        }))
     }
 }
 
@@ -1468,6 +1498,37 @@ impl Span {
     /// that [`Self::to_json`] intentionally hides from public API responses (`TRA-13`).
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
+        if let JsonValue::Object(ref mut m) = val {
+            if self.start_ns > i64::MAX as u64 {
+                m.insert("start_ns".into(), JsonValue::String(self.start_ns.to_string()));
+            }
+            if self.end_ns > i64::MAX as u64 {
+                m.insert("end_ns".into(), JsonValue::String(self.end_ns.to_string()));
+            }
+            if !self.events.is_empty()
+                && self.events.iter().any(|e| e.timestamp_ns > i64::MAX as u64)
+            {
+                let evs = self
+                    .events
+                    .iter()
+                    .map(|e| {
+                        let mut em = BTreeMap::new();
+                        em.insert("name".into(), JsonValue::String(e.name.clone()));
+                        if e.timestamp_ns > i64::MAX as u64 {
+                            em.insert(
+                                "timestamp_ns".into(),
+                                JsonValue::String(e.timestamp_ns.to_string()),
+                            );
+                        } else {
+                            em.insert("timestamp_ns".into(), JsonValue::Int(e.timestamp_ns as i64));
+                        }
+                        em.insert("attributes".into(), JsonValue::Object(e.attributes.clone()));
+                        JsonValue::Object(em)
+                    })
+                    .collect();
+                m.insert("events".into(), JsonValue::Array(evs));
+            }
+        }
         if let Some(rls_scope) = self.rls_tenant_scope()
             && let JsonValue::Object(ref mut m) = val
         {
@@ -1492,7 +1553,8 @@ impl Span {
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] while public [`Self::from_json`] continues to strip it (`TRA-13`).
+    /// [`ATTR_RLS_TENANT_SCOPE`] while skipping untrusted-ingress timestamp upper-bound checks so
+    /// legacy committed spans always replay identically across versions.
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1501,7 +1563,7 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let mut sp = Self::from_json(v)?;
+        let mut sp = Self::from_json_inner(v, false)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
         }
@@ -1510,6 +1572,14 @@ impl Span {
 
     #[allow(clippy::field_reassign_with_default)]
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let enforce_i64_max_ts = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        );
+        Self::from_json_inner(v, enforce_i64_max_ts)
+    }
+
+    #[allow(clippy::field_reassign_with_default)]
+    fn from_json_inner(v: &JsonValue, enforce_i64_max_ts: bool) -> Result<Self> {
         let mut s = Span::default();
         let first_non_empty_str = |keys: &[&str]| -> Option<&str> {
             keys.iter()
@@ -1588,15 +1658,26 @@ impl Span {
         s.start_ns = parse_span_time(
             v,
             &["start_ns", "start_time", "start_time_unix_nano", "timestamp"],
+            enforce_i64_max_ts,
         )?
         .unwrap_or_else(crate::model::ids::now_unix_nanos);
-        s.end_ns = parse_span_time(v, &["end_ns", "end_time", "end_time_unix_nano"])?
-            .or_else(|| {
-                first_non_null(&["latency_ms", "duration_ms"])
-                    .and_then(|x| x.as_f64())
-                    .map(|ms| s.start_ns.saturating_add((ms.max(0.0) * 1e6) as u64))
-            })
-            .unwrap_or(s.start_ns);
+        s.end_ns = parse_span_time(
+            v,
+            &["end_ns", "end_time", "end_time_unix_nano"],
+            enforce_i64_max_ts,
+        )?
+        .or_else(|| {
+            first_non_null(&["latency_ms", "duration_ms"])
+                .and_then(|x| x.as_f64())
+                .map(|ms| s.start_ns.saturating_add((ms.max(0.0) * 1e6) as u64))
+        })
+        .unwrap_or(s.start_ns);
+        if enforce_i64_max_ts && s.end_ns > i64::MAX as u64 {
+            return Err(DbError::InvalidArgument(format!(
+                "invalid end_ns: span end timestamp {} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)",
+                s.end_ns
+            )));
+        }
         if let Some(st_val) = first_non_null(&["status", "status_code"]) {
             if let Some(x) = st_val.as_str() {
                 s.status = SpanStatus::from_str_loose(x);
@@ -1829,7 +1910,13 @@ impl Span {
             s.attributes.remove(ATTR_RAW_PARENT_SPAN_ID);
         }
         if let Some(arr) = v.get("events").and_then(|x| x.as_array()) {
-            s.events = arr.iter().filter_map(SpanEvent::from_json).collect();
+            let mut parsed_events = Vec::with_capacity(arr.len());
+            for ev in arr {
+                if let Some(parsed) = SpanEvent::from_json_checked(ev, enforce_i64_max_ts)? {
+                    parsed_events.push(parsed);
+                }
+            }
+            s.events = parsed_events;
         }
         Ok(s)
     }
@@ -1961,7 +2048,11 @@ pub(crate) fn parse_optional_embedding(row: &JsonValue) -> Result<Option<Vec<f32
 }
 
 /// The first non-null alias wins, but a malformed value is always an ingest error.
-fn parse_span_time(row: &JsonValue, fields: &[&str]) -> Result<Option<u64>> {
+fn parse_span_time(
+    row: &JsonValue,
+    fields: &[&str],
+    enforce_i64_max: bool,
+) -> Result<Option<u64>> {
     let mut chosen = None;
     for &field in fields {
         let Some(value) = row.get(field) else { continue };
@@ -1975,14 +2066,31 @@ fn parse_span_time(row: &JsonValue, fields: &[&str]) -> Result<Option<u64>> {
         }
         let ns = match field {
             "start_ns" | "end_ns" | "start_time_unix_nano" | "end_time_unix_nano" => {
-                parse_raw_ns_or_timestamp(value)
+                parse_raw_ns_or_timestamp_bounded(value, enforce_i64_max)
             }
-            _ => parse_timestamp_to_ns(value),
+            _ => {
+                if enforce_i64_max {
+                    match value {
+                        JsonValue::Float(f) if !f.is_finite() || *f >= 9223372036854775808.0 => {
+                            None
+                        }
+                        _ => parse_timestamp_to_ns(value).filter(|&u| u <= i64::MAX as u64),
+                    }
+                } else {
+                    parse_timestamp_to_ns(value)
+                }
+            }
         }
         .ok_or_else(|| {
-            DbError::InvalidArgument(format!(
-                "invalid {field}: expected a timestamp at or after the Unix epoch in u64 nanosecond range"
-            ))
+            if enforce_i64_max {
+                DbError::InvalidArgument(format!(
+                    "invalid {field}: expected a timestamp at or after the Unix epoch within signed 64-bit nanosecond range (<= i64::MAX)"
+                ))
+            } else {
+                DbError::InvalidArgument(format!(
+                    "invalid {field}: expected a timestamp at or after the Unix epoch in u64 nanosecond range"
+                ))
+            }
         })?;
         // The engine replaces a zero start with the ingest clock. Reject an
         // explicit Unix epoch instead of letting it reach that fallback.
@@ -2154,10 +2262,20 @@ pub fn parse_timestamp_str_to_ns(raw: &str) -> Option<u64> {
         .checked_add(extra_leap)
 }
 
-fn parse_raw_ns_or_timestamp(val: &JsonValue) -> Option<u64> {
-    match val {
+fn parse_raw_ns_or_timestamp_bounded(val: &JsonValue, enforce_i64_max: bool) -> Option<u64> {
+    let parsed = match val {
         JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
-        JsonValue::Float(f) if *f >= 0.0 && *f < u64::MAX as f64 => Some(*f as u64),
+        JsonValue::Int(i) if !enforce_i64_max => Some(*i as u64),
+        JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => {
+            if enforce_i64_max && *f >= 9223372036854775808.0 {
+                return None;
+            }
+            if *f < u64::MAX as f64 {
+                Some(*f as u64)
+            } else {
+                None
+            }
+        }
         JsonValue::String(s) => {
             let t = s.trim();
             if t.is_empty() {
@@ -2170,7 +2288,11 @@ fn parse_raw_ns_or_timestamp(val: &JsonValue) -> Option<u64> {
             }
         }
         _ => None,
+    }?;
+    if enforce_i64_max && parsed > i64::MAX as u64 {
+        return None;
     }
+    Some(parsed)
 }
 
 fn scale_epoch_u64_to_ns(u: u64) -> Option<u64> {

@@ -482,20 +482,25 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             .ok_or_else(|| DbError::InvalidArgument("build_ivf requires 'items' array".into()))?;
         let mut items = Vec::with_capacity(items_arr.len());
         let mut inferred_dim = 0usize;
+        let mut raw_ids: Vec<(Option<String>, Option<String>)> =
+            Vec::with_capacity(items_arr.len());
+        let mut has_any_raw_id = false;
         for it in items_arr {
             let m = it
                 .as_object()
                 .ok_or_else(|| DbError::InvalidArgument("each IVF item must be JSON object".into()))?;
-            let tid = m
-                .get("trace_id")
-                .and_then(|v| v.as_str())
-                .map(|s| TraceId::parse_lossless(s).0)
-                .unwrap_or_else(TraceId::new_random);
-            let sid = m
-                .get("span_id")
-                .and_then(|v| v.as_str())
-                .map(|s| SpanId::parse_lossless(s).0)
-                .unwrap_or_else(SpanId::new_random);
+            let (tid, raw_tid) = match m.get("trace_id").and_then(|v| v.as_str()).map(str::trim) {
+                Some(s) if !s.is_empty() => TraceId::parse_lossless(s),
+                _ => (TraceId::new_random(), None),
+            };
+            let (sid, raw_sid) = match m.get("span_id").and_then(|v| v.as_str()).map(str::trim) {
+                Some(s) if !s.is_empty() => SpanId::parse_lossless(s),
+                _ => (SpanId::new_random(), None),
+            };
+            if raw_tid.is_some() || raw_sid.is_some() {
+                has_any_raw_id = true;
+            }
+            raw_ids.push((raw_tid, raw_sid));
             let tenant_id = m
                 .get("tenant_id")
                 .and_then(|v| v.as_str())
@@ -554,7 +559,8 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             store_exact_f32,
             ..IvfBuildConfig::default()
         };
-        let sum = h.db_ref()?.build_ivf_vector_index(&items, &cfg)?;
+        let raw_slice = has_any_raw_id.then_some(raw_ids.as_slice());
+        let sum = h.db_ref()?.build_ivf_vector_index_with_raw_ids(&items, raw_slice, &cfg)?;
         let mut out = BTreeMap::new();
         out.insert("dim".into(), JsonValue::Int(sum.dim as i64));
         out.insert("total_vectors".into(), JsonValue::Int(sum.total_vectors as i64));
@@ -657,8 +663,8 @@ pub unsafe extern "C" fn trajectdb_vector_search_json(
             .into_iter()
             .map(|hit| {
                 let mut m = BTreeMap::new();
-                m.insert("trace_id".into(), JsonValue::String(hit.trace_id.to_hex()));
-                m.insert("span_id".into(), JsonValue::String(hit.span_id.to_hex()));
+                m.insert("trace_id".into(), JsonValue::String(hit.display_trace_id()));
+                m.insert("span_id".into(), JsonValue::String(hit.display_span_id()));
                 m.insert("distance".into(), JsonValue::Float(hit.distance as f64));
                 m.insert("similarity".into(), JsonValue::Float(hit.similarity as f64));
                 JsonValue::Object(m)

@@ -36,8 +36,24 @@ pub struct VectorHit {
     pub node_id: u32,
     pub trace_id: TraceId,
     pub span_id: SpanId,
+    pub raw_trace_id: Option<String>,
+    pub raw_span_id: Option<String>,
     pub distance: f32,
     pub similarity: f32,
+}
+
+impl VectorHit {
+    pub fn display_trace_id(&self) -> String {
+        self.raw_trace_id
+            .clone()
+            .unwrap_or_else(|| self.trace_id.to_hex())
+    }
+
+    pub fn display_span_id(&self) -> String {
+        self.raw_span_id
+            .clone()
+            .unwrap_or_else(|| self.span_id.to_hex())
+    }
 }
 
 /// SQ8 scalar-quantized vector (4x memory reduction vs f32).
@@ -537,6 +553,8 @@ impl HnswIndex {
                         node_id: c.id,
                         trace_id: node.trace_id,
                         span_id: node.span_id,
+                        raw_trace_id: None,
+                        raw_span_id: None,
                         distance: c.dist.0,
                         similarity,
                     }
@@ -596,6 +614,8 @@ impl HnswIndex {
                     node_id: c.id,
                     trace_id: node.trace_id,
                     span_id: node.span_id,
+                    raw_trace_id: None,
+                    raw_span_id: None,
                     distance: c.dist.0,
                     similarity,
                 }

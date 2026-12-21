@@ -369,11 +369,23 @@ fn json_err(msg: &'static str) -> DbError {
 
 /// Parse a JSON string into `JsonValue`.
 pub fn parse(input: &str) -> Result<JsonValue> {
+    parse_inner(input, false)
+}
+
+/// Parse a JSON string into `JsonValue`, preserving bare unsigned 64-bit integers above
+/// `i64::MAX` (up to `u64::MAX`) as exact decimal `JsonValue::String` values instead of rounding
+/// them through lossy IEEE-754 `f64`.
+pub fn parse_preserving_large_u64(input: &str) -> Result<JsonValue> {
+    parse_inner(input, true)
+}
+
+fn parse_inner(input: &str, preserve_large_u64: bool) -> Result<JsonValue> {
     let mut parser = Parser {
         src: input,
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
+        preserve_large_u64,
     };
     parser.skip_ws();
     let val = parser.parse_value()?;
@@ -395,6 +407,7 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    preserve_large_u64: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -627,10 +640,17 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| DbError::Json("invalid number".into()))?;
-        if !is_float
-            && let Ok(i) = s.parse::<i64>() {
+        if !is_float {
+            if let Ok(i) = s.parse::<i64>() {
                 return Ok(JsonValue::Int(i));
             }
+            if self.preserve_large_u64
+                && !s.starts_with('-')
+                && s.parse::<u64>().is_ok()
+            {
+                return Ok(JsonValue::String(s.to_string()));
+            }
+        }
         let f = s.parse::<f64>().map_err(|_| {
             #[cfg(target_arch = "wasm32")]
             {
