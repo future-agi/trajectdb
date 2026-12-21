@@ -7761,6 +7761,7 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
     use crate::server::clickhouse_tcp::{
         CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_CORRUPTED_DATA,
         CH_ERR_MEMORY_LIMIT_EXCEEDED, CH_ERR_NOT_ENOUGH_SPACE, CH_ERR_QUERY_WAS_CANCELLED,
+        CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH,
         CH_ERR_SYNTAX_ERROR, CH_ERR_TIMEOUT_EXCEEDED, CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES,
         CH_ERR_UNKNOWN_TABLE,
     };
@@ -7805,6 +7806,10 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
                 || low.contains("permission")
             {
                 (403, CH_ERR_ACCESS_DENIED)
+            } else if low.contains("different array size")
+                || low.contains("sizes_of_arrays_dont_match")
+            {
+                (400, CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH)
             } else {
                 (400, CH_ERR_BAD_ARGUMENTS)
             }
@@ -9392,7 +9397,9 @@ fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue 
         return JsonValue::String(dt);
     }
     if let JsonValue::Bool(b) = v
-        && col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+        && col_type.is_some_and(|t| {
+            t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+        })
     {
         return JsonValue::Int(i64::from(*b));
     }
@@ -9416,10 +9423,10 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                 },
                 JsonValue::Float(f) => format!("{f}"),
                 JsonValue::Bool(b) => {
-                    if col_types
-                        .get(idx)
-                        .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
-                    {
+                    if col_types.get(idx).is_some_and(|t| {
+                        t.eq_ignore_ascii_case("UInt8")
+                            || t.eq_ignore_ascii_case("Nullable(UInt8)")
+                    }) {
                         if *b { "1".into() } else { "0".into() }
                     } else {
                         b.to_string()

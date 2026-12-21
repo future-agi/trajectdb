@@ -8,6 +8,8 @@ mod require;
 
 #[path = "e2e_datetime64_instants_and_epochs.rs"]
 mod e2e_datetime64_instants_and_epochs;
+#[path = "e2e_clickhouse_tuple_function_types.rs"]
+mod e2e_clickhouse_tuple_function_types;
 #[path = "e2e_ivf_delta_tenant_isolation.rs"]
 mod e2e_ivf_delta_tenant_isolation;
 #[path = "e2e_query_limits_cancel_and_arrayjoin_count.rs"]
