@@ -17791,22 +17791,33 @@ fn lookup_table_temporal_columns_with_overlay(
     })
 }
 
-/// Record any `CREATE TABLE` / `ALTER TABLE ADD|MODIFY|DROP COLUMN` DDL statement from an
+/// Record any `CREATE TABLE` / `ALTER TABLE ADD|MODIFY|DROP|RENAME COLUMN` DDL statement from an
 /// in-flight migration into `pending_tables` so later `INSERT`/`UPDATE` statements in the SAME
-/// migration body can resolve temporal columns for tables created earlier in that migration.
+/// migration body can resolve exact column positions and temporal types for tables created or
+/// altered earlier in that migration.
 fn track_migration_pending_table_ddl(
     db: &TrajectDb,
     sql: &str,
     dialect: crate::query::lexer::SqlDialect,
     pending_tables: &mut PendingTemporalOverlay,
 ) {
-    use crate::query::ast::{AlterTableAction, Statement};
+    use crate::query::ast::{AlterColumnPosition, AlterTableAction, Statement};
     use crate::storage::custom_tables::temporal_kind_for_type_name;
     let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, dialect) else {
         return;
     };
     match stmt {
-        Statement::CreateCustomTable { name, columns, .. } => {
+        Statement::CreateCustomTable {
+            name,
+            if_not_exists,
+            columns,
+            ..
+        } => {
+            if if_not_exists
+                && lookup_table_temporal_columns_with_overlay(db, &name, pending_tables).is_some()
+            {
+                return;
+            }
             let (_, bare) = crate::query::namespace::split_name(&name, "default");
             let cols = columns
                 .into_iter()
@@ -17832,12 +17843,27 @@ fn track_migration_pending_table_ddl(
             let mut touched = false;
             for action in actions {
                 match action {
-                    AlterTableAction::AddColumn { column, .. } => {
+                    AlterTableAction::AddColumn {
+                        column, position, ..
+                    } => {
                         if !cols.iter().any(|(n, _)| n.eq_ignore_ascii_case(&column.name)) {
-                            cols.push((
+                            let entry = (
                                 column.name,
                                 temporal_kind_for_type_name(&column.ch_type),
-                            ));
+                            );
+                            match position {
+                                AlterColumnPosition::First => cols.insert(0, entry),
+                                AlterColumnPosition::After(target) => {
+                                    if let Some(pos) =
+                                        cols.iter().position(|(n, _)| n.eq_ignore_ascii_case(&target))
+                                    {
+                                        cols.insert(pos + 1, entry);
+                                    } else {
+                                        cols.push(entry);
+                                    }
+                                }
+                                AlterColumnPosition::End => cols.push(entry),
+                            }
                             touched = true;
                         }
                     }
@@ -17853,6 +17879,17 @@ fn track_migration_pending_table_ddl(
                             cols.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name))
                         {
                             *k = temporal_kind_for_type_name(&ch_type);
+                            touched = true;
+                        }
+                    }
+                    AlterTableAction::RenameColumn {
+                        old_name, new_name, ..
+                    } => {
+                        if let Some((n, _)) = cols
+                            .iter_mut()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(&old_name))
+                        {
+                            *n = new_name;
                             touched = true;
                         }
                     }
@@ -17912,10 +17949,14 @@ fn skip_sql_ws_and_comments(s: &str, mut i: usize) -> usize {
 fn parse_bare_single_quoted_relative_keyword(
     lit: &str,
 ) -> Option<crate::storage::custom_tables::RelativeTemporalKeyword> {
-    if lit.len() < 2 || !lit.starts_with('\'') || !lit.ends_with('\'') {
+    let stripped = lit
+        .strip_prefix(['E', 'e'])
+        .filter(|rest| rest.starts_with('\''))
+        .unwrap_or(lit);
+    if stripped.len() < 2 || !stripped.starts_with('\'') || !stripped.ends_with('\'') {
         return None;
     }
-    let inner = &lit[1..lit.len() - 1];
+    let inner = &stripped[1..stripped.len() - 1];
     match crate::storage::custom_tables::parse_strict_temporal_detailed(inner) {
         Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => Some(kw),
         _ => None,
@@ -31894,6 +31935,100 @@ mod tests {
             rw_arr_upd.contains("note = 'now', ts = '20"),
             "array literal commas in UPDATE SET must keep note='now' untouched and materialize ts: {rw_arr_upd}"
         );
+        // Escape-string `E'now'` / `e'now'` in temporal columns materializes cleanly while
+        // `E'now'` in a String column stays untouched.
+        let rw_escape_ins = rewrite_volatile_sql_calls_for_db(
+            &db2,
+            "INSERT INTO tt_arr VALUES (2, ['a'], E'now', E'now')",
+            crate::query::lexer::SqlDialect::Standard,
+        );
+        assert!(
+            rw_escape_ins.contains("E'now', '20"),
+            "E'now' in String column must stay untouched while E'now' in temporal column materializes: {rw_escape_ins}"
+        );
+        let rw_escape_upd = rewrite_volatile_sql_calls_for_db(
+            &db2,
+            "UPDATE tt_arr SET note = E'now', ts = e'now' WHERE id = 2",
+            crate::query::lexer::SqlDialect::Standard,
+        );
+        assert!(
+            rw_escape_upd.contains("note = E'now', ts = '20"),
+            "e'now' in UPDATE SET must materialize temporal column and preserve String E'now': {rw_escape_upd}"
+        );
+
+        // Migration overlay must honor ADD COLUMN FIRST / AFTER position and skip CREATE TABLE
+        // IF NOT EXISTS when the table already exists in the catalog.
+        db2.query(
+            "CREATE TABLE mig_pos_r9 (id Int64, note String) ENGINE=MergeTree ORDER BY id",
+        )?;
+        let pos_mig_body = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("v_r9_add_col_pos".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![
+                    // Existing table re-declared with conflicting type via IF NOT EXISTS must NOT
+                    // override real catalog column types.
+                    JsonValue::String(
+                        "CREATE TABLE IF NOT EXISTS mig_pos_r9 (id Int64, note DateTime64(6)) \
+                         ENGINE=MergeTree ORDER BY id"
+                            .into(),
+                    ),
+                    JsonValue::String(
+                        "ALTER TABLE mig_pos_r9 ADD COLUMN ts DateTime64(6) FIRST".into(),
+                    ),
+                    JsonValue::String(
+                        "ALTER TABLE mig_pos_r9 ADD COLUMN d Date AFTER id".into(),
+                    ),
+                    // Real column order is now (ts, id, d, note):
+                    JsonValue::String(
+                        "INSERT INTO mig_pos_r9 VALUES (E'now', 1, 'today', 'now')".into(),
+                    ),
+                ]),
+            ),
+        ]))
+        .to_canonical_string();
+        let pos_mig_mat = materialize_migration_temporal_keywords_body(&db2, pos_mig_body.as_bytes())
+            .expect("ADD COLUMN FIRST/AFTER migration must materialize temporal slots only");
+        let pos_mig_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: pos_mig_mat,
+                },
+            )
+        };
+        assert_eq!(
+            pos_mig_resp.status,
+            200,
+            "ADD COLUMN FIRST/AFTER migration must apply cleanly at level 2: {}",
+            String::from_utf8_lossy(&pos_mig_resp.body)
+        );
+        let pos_rows = db2
+            .query("SELECT ts, id, d, note FROM mig_pos_r9 WHERE id = 1")?
+            .rows;
+        assert_eq!(pos_rows.len(), 1);
+        assert!(
+            pos_rows[0][0].as_str().is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+            "FIRST temporal column ts must materialize from E'now': {:?}",
+            pos_rows[0]
+        );
+        assert!(
+            pos_rows[0][2].as_str().is_some_and(|s| s.len() == 10 && s.as_bytes()[4] == b'-'),
+            "AFTER id temporal column d must materialize from 'today': {:?}",
+            pos_rows[0]
+        );
+        assert_eq!(
+            pos_rows[0][3],
+            JsonValue::String("now".into()),
+            "String column note must remain literal 'now' after ADD COLUMN FIRST/AFTER and IF NOT EXISTS"
+        );
 
         // Create-and-seed in ONE Multi-Raft migration body + checksum-less retry returning
         // `200 already_applied` (never `409 checksum drift`), while a modified body returns 409.
@@ -31982,6 +32117,41 @@ mod tests {
             "expected already_applied on retry: {}",
             String::from_utf8_lossy(&mig_http_2.body)
         );
+        // A modified body for the same migration version MUST still fail with 409 checksum drift.
+        let drifted_body = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("v_r8_create_seed".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![JsonValue::String(
+                    "INSERT INTO mig_seed_r8 VALUES (2, ['k1'], 'now', 'today', 'now')".into(),
+                )]),
+            ),
+        ]))
+        .to_canonical_string();
+        let drifted_mat =
+            materialize_migration_temporal_keywords_body(&db2, drifted_body.as_bytes())
+                .expect("modified body must materialize and stamp its own pre-rewrite checksum");
+        let mig_http_drift = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: drifted_mat,
+                },
+            )
+        };
+        assert_eq!(
+            mig_http_drift.status,
+            409,
+            "modified migration body must still return 409 checksum drift, got: {}",
+            String::from_utf8_lossy(&mig_http_drift.body)
+        );
 
         // End-to-end REAL committed single-node Multi-Raft leader verifying ExecuteDdl,
         // InsertCustomRows, and ClickHouse JSONEachRow all commit and store concrete ISO values.
@@ -32032,7 +32202,9 @@ mod tests {
                 None,
             )?
             .unwrap();
-        // 3. Committed ClickHouse HTTP JSONEachRow via materialize_ch_jsoneachrow_body.
+        // 3. ClickHouse HTTP JSONEachRow via materialize_ch_jsoneachrow_body: verify the
+        //    materialized body itself has concrete ISO d/ts (not raw 'today'/'now') and applies
+        //    cleanly under level-2 ApplyLevelScope (where un-materialized keywords are refused).
         let ch_body = b"{\"id\":3,\"tags\":[\"d\"],\"note\":\"now\",\"d\":\"today\",\"ts\":\"now\"}\n";
         let ch_mat = materialize_ch_jsoneachrow_body(
             &db_lead,
@@ -32040,16 +32212,28 @@ mod tests {
             ch_body,
         )?
         .expect("JSONEachRow must materialize 'today'/'now' in temporal columns");
-        let ch_resp = crate::server::routes::handle_request(
-            &db_lead,
-            &crate::server::http::HttpRequest {
-                method: "POST".into(),
-                path: "/".into(),
-                query: "query=INSERT%20INTO%20lead_t%20FORMAT%20JSONEachRow".into(),
-                headers: HashMap::new(),
-                body: ch_mat,
-            },
+        let ch_mat_str = String::from_utf8(ch_mat.clone()).unwrap();
+        assert!(
+            ch_mat_str.contains("\"note\":\"now\"")
+                && !ch_mat_str.contains("\"d\":\"today\"")
+                && !ch_mat_str.contains("\"ts\":\"now\""),
+            "materialized JSONEachRow body must rewrite d/ts and keep note='now': {ch_mat_str}"
         );
+        let ch_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db_lead,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: "query=INSERT%20INTO%20lead_t%20FORMAT%20JSONEachRow".into(),
+                    headers: HashMap::new(),
+                    body: ch_mat,
+                },
+            )
+        };
         assert_eq!(ch_resp.status, 200, "{}", String::from_utf8_lossy(&ch_resp.body));
         let lead_rows = db_lead
             .query("SELECT id, note, d, ts FROM lead_t ORDER BY id")?
