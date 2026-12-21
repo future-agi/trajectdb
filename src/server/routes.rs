@@ -9997,16 +9997,10 @@ fn handle_clickhouse_http(
                                 .clamp(2, 8)
                                 .min(count / 2);
                             let chunk_sz = count.div_ceil(workers);
-                            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
                             std::thread::scope(|scope| {
                                 let mut handles = Vec::with_capacity(workers);
                                 for ch in non_empty_lines.chunks(chunk_sz) {
-                                    handles.push(scope.spawn(move || {
-                                        crate::cluster::apply_level::with_apply_context(
-                                            apply_ctx,
-                                            || parse_custom_slice(ch),
-                                        )
-                                    }));
+                                    handles.push(scope.spawn(|| parse_custom_slice(ch)));
                                 }
                                 let mut all = Vec::with_capacity(count);
                                 for h in handles {

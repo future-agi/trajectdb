@@ -38,7 +38,7 @@ use crate::codec::lz4 as traject_lz4;
 use crate::crypto::tls::ensure_tls_provider;
 use crate::engine::{AuthenticatedPrincipal, HttpAuthFailure, TrajectDb};
 use crate::error::DbError;
-use crate::model::ids::is_internal_raw_id_attr;
+use crate::model::ids::{is_hidden_span_attr, is_internal_raw_id_attr};
 use crate::model::span::Span;
 use crate::query::executor::QueryResult;
 
@@ -3953,14 +3953,14 @@ fn apply_span_builtin_extensions(
         let is_declared_ext = exts.iter().any(|e| e.name.eq_ignore_ascii_case(k));
         if !is_declared_ext
             && !is_known_span_top_level_key(k)
-            && !is_internal_raw_id_attr(k)
+            && !is_hidden_span_attr(k)
             && !matches!(val, JsonValue::Null)
             && !sp.attributes.contains_key(k)
         {
             sp.attributes.insert(k.clone(), val.clone());
         }
     }
-    // 3. Defense-in-depth anti-spoofing: remove any `__trajectdb_raw_*` keys smuggled via
+    // 3. Defense-in-depth anti-spoofing: remove any internal span keys smuggled via
     //    JSON-stringified `metadata`/`resource_attrs`/`attributes_extra` when the corresponding
     //    top-level ID was NOT provided by the client!
     let has_non_empty = |keys: &[&str]| {
@@ -3974,7 +3974,7 @@ fn apply_span_builtin_extensions(
     let has_span_id = has_non_empty(&["span_id", "id"]);
     let has_parent_id = has_non_empty(&["parent_span_id", "parent_id"]);
     sp.attributes.retain(|k, _| {
-        if !is_internal_raw_id_attr(k) {
+        if !is_hidden_span_attr(k) {
             return true;
         }
         match k.as_str() {

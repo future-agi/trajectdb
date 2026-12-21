@@ -821,7 +821,7 @@ impl Catalog {
 
     fn observe(&mut self, sp: &Span, snapshot: &Snapshot<'_>) -> Result<()> {
         for (k, v) in &sp.attributes {
-            if is_internal_raw_id_attr(k) || (snapshot.db.is_stateless_s3() && matches!(v, JsonValue::Null)) {
+            if is_hidden_span_attr(k) || (snapshot.db.is_stateless_s3() && matches!(v, JsonValue::Null)) {
                 continue;
             }
             let (ty, num) = match v {

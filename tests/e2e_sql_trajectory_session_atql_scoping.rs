@@ -1972,8 +1972,12 @@ fn test_replicated_level1_vs_level2_join_extension_and_write_epoch_attr() {
         "level-2 ClickHouse HTTP span insert must strip client value and stamp server write epoch"
     );
     assert_eq!(
-        l2_custom_epoch, 0,
-        "level-2 ClickHouse HTTP custom-table insert must strip reserved __trajectdb_write_epoch"
+        l2_custom_epoch, 999,
+        "custom-table column named __trajectdb_write_epoch must remain writable and unstripped at level 2"
+    );
+    assert!(
+        !trajectdb::model::ids::is_internal_raw_id_attr(ATTR_WRITE_EPOCH),
+        "is_internal_raw_id_attr must not classify __trajectdb_write_epoch so custom tables and native TCP inserts stay compatible"
     );
 }
 
@@ -2026,11 +2030,12 @@ fn test_level1_parallel_workers_and_internal_json_preserve_write_epoch_attr() {
         );
     }
 
-    // Part B: >=128 spans AND >=128 KiB NDJSON body with PII redaction enabled exercises BOTH
-    // `routes.rs` parallel JSONEachRow parse workers (spans + custom table) AND
-    // `ingest_spans_internal`'s parallel `prep_one` workers.
+    // Part B: 260 spans (>=128 spans for ingest prep, >=256 spans for nested .tidx FST workers,
+    // AND >=128 KiB NDJSON for routes.rs parallel parser) with PII redaction enabled and
+    // background flush outside any apply scope, plus a 160-row custom table carrying a user
+    // column named `__trajectdb_write_epoch`.
     let dir = TempDirGuard::new("apply_level_parallel_workers_write_epoch");
-    let run_parallel = |level: u32| -> (Option<JsonValue>, Vec<Option<JsonValue>>, i64, i64) {
+    let run_parallel = |level: u32| -> (Option<JsonValue>, Vec<Option<JsonValue>>, i64, i64, i64) {
         let sub = dir.0.join(format!("l{level}"));
         let mut db_cfg = DbConfig::new(sub.join("db"));
         db_cfg.enable_pii_redaction = true;
@@ -2097,10 +2102,10 @@ fn test_level1_parallel_workers_and_internal_json_preserve_write_epoch_attr() {
             principal: Some(admin_p.clone()),
         });
 
-        // 160-span parallel batch (>128 spans AND >128 KiB NDJSON)
+        // 260-span parallel batch (>=128 spans, >=256 spans for nested .tidx workers, >128 KiB NDJSON)
         let batch_tid = TraceId::new_random();
-        let mut span_lines = String::with_capacity(160 * 1100);
-        for i in 0..160u64 {
+        let mut span_lines = String::with_capacity(260 * 1100);
+        for i in 0..260u64 {
             span_lines.push_str(&format!(
                 r#"{{"trace_id":"{}","span_id":"{}","name":"par-span-{}","start_ns":{},"end_ns":{},"attributes":{{"__trajectdb_write_epoch":"alice@example.com","pad":"{}"}}}}"#,
                 batch_tid.to_hex(),
@@ -2127,7 +2132,28 @@ fn test_level1_parallel_workers_and_internal_json_preserve_write_epoch_attr() {
             principal: Some(admin_p.clone()),
         });
 
-        // 160-row custom-table parallel batch (>128 KiB NDJSON)
+        // Flush outside any apply scope so `.tidx` is built off the apply thread by nested workers.
+        db.flush().unwrap();
+
+        // Verify post-flush FST/SEARCH_TEXT visibility inside replicated DML at the shard's level.
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "CREATE TABLE flushed_hits (id String)".into(),
+            None,
+        ));
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO flushed_hits VALUES ('par-span-0'), ('par-span-259')".into(),
+            None,
+        ));
+        propose(MultiRaftCmd::execute_ddl(
+            0,
+            "DELETE FROM flushed_hits WHERE id IN (SELECT name FROM spans WHERE SEARCH_TEXT('REDACTED_EMAIL'))".into(),
+            None,
+        ));
+        let remaining_flushed_hits = query_count(&db, "SELECT count() FROM flushed_hits");
+
+        // 160-row custom-table parallel batch (>128 KiB NDJSON) with user column `__trajectdb_write_epoch`
         propose(MultiRaftCmd::execute_ddl(
             0,
             "CREATE TABLE ep_custom_par (id String, pad String, __trajectdb_write_epoch Int64 DEFAULT 0)".into(),
@@ -2161,7 +2187,7 @@ fn test_level1_parallel_workers_and_internal_json_preserve_write_epoch_attr() {
         let single_attr = single_spans[0].attributes.get(ATTR_WRITE_EPOCH).cloned();
 
         let batch_spans = db.get_trace_spans_hydrated(&batch_tid).unwrap();
-        assert_eq!(batch_spans.len(), 160);
+        assert_eq!(batch_spans.len(), 260);
         let batch_attrs: Vec<Option<JsonValue>> = batch_spans
             .iter()
             .map(|sp| sp.attributes.get(ATTR_WRITE_EPOCH).cloned())
@@ -2177,10 +2203,16 @@ fn test_level1_parallel_workers_and_internal_json_preserve_write_epoch_attr() {
         );
 
         drop(group);
-        (single_attr, batch_attrs, custom_999, custom_0)
+        (
+            single_attr,
+            batch_attrs,
+            remaining_flushed_hits,
+            custom_999,
+            custom_0,
+        )
     };
 
-    let (l1_single, l1_batch, l1_c999, l1_c0) = run_parallel(1);
+    let (l1_single, l1_batch, l1_flushed_rem, l1_c999, l1_c0) = run_parallel(1);
     let expected_redacted = Some(JsonValue::String("[REDACTED_EMAIL]".into()));
     assert_eq!(
         l1_single, expected_redacted,
@@ -2188,7 +2220,11 @@ fn test_level1_parallel_workers_and_internal_json_preserve_write_epoch_attr() {
     );
     assert!(
         l1_batch.iter().all(|v| v == &expected_redacted),
-        "level-1 160-span parallel ingest must forward apply context so every span matches single-span PII redaction"
+        "level-1 260-span parallel ingest must keep and redact __trajectdb_write_epoch identically to 1-span ingest"
+    );
+    assert_eq!(
+        l1_flushed_rem, 0,
+        "level-1 post-flush .tidx FST built off the apply thread must index __trajectdb_write_epoch so SEARCH_TEXT matches flushed spans"
     );
     assert_eq!(
         l1_c999, 160,
@@ -2196,18 +2232,22 @@ fn test_level1_parallel_workers_and_internal_json_preserve_write_epoch_attr() {
     );
     assert_eq!(l1_c0, 0);
 
-    let (l2_single, l2_batch, l2_c999, l2_c0) = run_parallel(2);
+    let (l2_single, l2_batch, l2_flushed_rem, l2_c999, l2_c0) = run_parallel(2);
     assert_eq!(
         l2_single, None,
         "level-2 single-span ingest must strip client-supplied __trajectdb_write_epoch"
     );
     assert!(
         l2_batch.iter().all(|v| v.is_none()),
-        "level-2 160-span parallel ingest must strip client-supplied __trajectdb_write_epoch on all 160 spans"
+        "level-2 260-span parallel ingest must strip client-supplied __trajectdb_write_epoch on all 260 spans"
     );
-    assert_eq!(l2_c999, 0);
     assert_eq!(
-        l2_c0, 160,
-        "level-2 parallel custom-table JSONEachRow must strip __trajectdb_write_epoch to DEFAULT 0 on all 160 rows"
+        l2_flushed_rem, 2,
+        "level-2 post-flush SEARCH_TEXT must not match stripped client __trajectdb_write_epoch"
     );
+    assert_eq!(
+        l2_c999, 160,
+        "level-2 parallel custom-table JSONEachRow must preserve user column __trajectdb_write_epoch = 999 on all 160 rows"
+    );
+    assert_eq!(l2_c0, 0);
 }

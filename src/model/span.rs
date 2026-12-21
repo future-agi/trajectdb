@@ -9,8 +9,8 @@ use crate::codec::json::{self, JsonValue};
 use crate::codec::varint;
 use crate::error::{DbError, Result};
 pub use crate::model::ids::{
-    is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
-    ATTR_RLS_TENANT_SCOPE, ATTR_WRITE_EPOCH,
+    is_hidden_span_attr, is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID,
+    ATTR_RAW_TRACE_ID, ATTR_RLS_TENANT_SCOPE, ATTR_WRITE_EPOCH,
 };
 use crate::model::ids::{Hash256, SpanId, TraceId};
 
@@ -1435,12 +1435,12 @@ impl Span {
             );
         }
         if !self.attributes.is_empty() {
-            let has_internal = self.attributes.keys().any(|k| is_internal_raw_id_attr(k));
+            let has_internal = self.attributes.keys().any(|k| is_hidden_span_attr(k));
             if has_internal {
                 let public_attrs: BTreeMap<String, JsonValue> = self
                     .attributes
                     .iter()
-                    .filter(|(k, _)| !is_internal_raw_id_attr(k))
+                    .filter(|(k, _)| !is_hidden_span_attr(k))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if !public_attrs.is_empty() {
@@ -1487,8 +1487,8 @@ impl Span {
     /// export/import, geo-replication), preserving server-stamped internal attributes
     /// (`ATTR_RLS_TENANT_SCOPE`) and any stored `ATTR_WRITE_EPOCH` attribute verbatim (independent
     /// of the current thread's apply-level state, so level-1 user-supplied values survive snapshot
-    /// transfer, rebalance, and geo-replication intact) while [`Self::to_json`] continues hiding
-    /// internal attributes from public API responses.
+    /// transfer and rebalance intact) while [`Self::to_json`] continues hiding internal span
+    /// attributes from public API responses.
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
         let rls_scope = self.rls_tenant_scope();
@@ -1839,10 +1839,10 @@ impl Span {
             let deleted = lww_deleted_from_fields(native, peer);
             s.attributes.insert("is_deleted".into(), JsonValue::Bool(deleted));
         }
-        // Defense-in-depth anti-spoofing: strip any client-supplied internal `__trajectdb_raw_*`
-        // keys regardless of whether they came from `attributes`, `attrs_string`, `metadata`,
+        // Defense-in-depth anti-spoofing: strip any client-supplied internal span attributes
+        // regardless of whether they came from `attributes`, `attrs_string`, `metadata`,
         // `resource_attrs`, or `attributes_extra` before stamping authentic non-canonical raw IDs.
-        s.attributes.retain(|k, _| !is_internal_raw_id_attr(k));
+        s.attributes.retain(|k, _| !is_hidden_span_attr(k));
         // Store lossless original raw IDs ONLY when non-canonical (ZERO overhead for OTel hex!).
         if let Some(raw_tid) = raw_trace_id {
             s.attributes

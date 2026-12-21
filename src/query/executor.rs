@@ -21,7 +21,7 @@ use crate::eval::stats::{
 };
 use crate::model::eval::EvalScore;
 use crate::model::ids::{
-    is_internal_raw_id_attr, now_unix_nanos, SpanId, TraceId, ATTR_RAW_PARENT_SPAN_ID,
+    is_hidden_span_attr, now_unix_nanos, SpanId, TraceId, ATTR_RAW_PARENT_SPAN_ID,
     ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
 };
 use crate::model::span::{Span, SpanLwwKey};
@@ -30660,7 +30660,7 @@ fn execute_select_leaf_inner(
             let mut agg: BTreeMap<String, AttrCatEntry> = BTreeMap::new();
             for sp in &loaded_spans {
                 for (k, v) in &sp.attributes {
-                    if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
+                    if is_hidden_span_attr(k) || matches!(v, JsonValue::Null) {
                         continue;
                     }
                     let (ty, num) = match v {
@@ -33913,7 +33913,7 @@ fn execute_select_leaf_inner(
                         let mut seg_seen_keys: HashSet<String> = HashSet::new();
                         for sp in &live_spans {
                             for (k, v) in &sp.attributes {
-                                if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
+                                if is_hidden_span_attr(k) || matches!(v, JsonValue::Null) {
                                     continue;
                                 }
                                 let (ty, num) = match v {
@@ -33948,7 +33948,7 @@ fn execute_select_leaf_inner(
                 }
                 if let Ok(zms) = seg.read_attribute_catalog() {
                     for (k, zm) in zms {
-                        if is_internal_raw_id_attr(&k) {
+                        if is_hidden_span_attr(&k) {
                             continue;
                         }
                         let ty = match zm.col_type {
@@ -33980,7 +33980,7 @@ fn execute_select_leaf_inner(
             }
             for sp in guard.flushing_span_memtable.iter().chain(&guard.span_memtable) {
                 for (k, v) in &sp.attributes {
-                    if is_internal_raw_id_attr(k) {
+                    if is_hidden_span_attr(k) {
                         continue;
                     }
                     let (ty, num) = match v {
@@ -37837,10 +37837,10 @@ fn collect_all_index_predicates(expr: &Expr, hints: &mut PushdownHints) {
 }
 
 fn public_span_attributes(attrs: &BTreeMap<String, JsonValue>) -> BTreeMap<String, JsonValue> {
-    if attrs.keys().any(|k| is_internal_raw_id_attr(k)) {
+    if attrs.keys().any(|k| is_hidden_span_attr(k)) {
         attrs
             .iter()
-            .filter(|(k, _)| !is_internal_raw_id_attr(k))
+            .filter(|(k, _)| !is_hidden_span_attr(k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     } else {
@@ -38055,7 +38055,7 @@ fn merge_attributes(spans: &[Span]) -> BTreeMap<String, JsonValue> {
     let mut merged = BTreeMap::new();
     for s in spans {
         for (k, v) in &s.attributes {
-            if !is_internal_raw_id_attr(k) {
+            if !is_hidden_span_attr(k) {
                 merged.insert(k.clone(), v.clone());
             }
         }
@@ -47050,7 +47050,7 @@ fn extract_row_bm25_tokens(row: &RowMap, col_lower: Option<&str>) -> Vec<String>
         if let Some(JsonValue::Object(attrs)) = row.get("attributes") {
             let mut jpaths = Vec::new();
             for (k, v) in attrs {
-                if is_internal_raw_id_attr(k) {
+                if k == crate::model::span::ATTR_RLS_TENANT_SCOPE {
                     continue;
                 }
                 jpaths.clear();
@@ -47510,7 +47510,7 @@ fn accumulate_row_bm25_parsed(
         for_each_span_row_bm25_input(row, |s| chunks.push(s.to_owned()));
         if let Some(JsonValue::Object(attrs)) = row.get("attributes") {
             for (k, v) in attrs {
-                if is_internal_raw_id_attr(k) {
+                if k == crate::model::span::ATTR_RLS_TENANT_SCOPE {
                     continue;
                 }
                 v.flatten_paths(k, &mut jpaths);
@@ -53670,7 +53670,7 @@ fn span_matches_single_search_text_inline(sp: &Span, needle: &str, nb: &[u8]) ->
         || sp.attributes.iter().any(|(k, v)| {
             if k.starts_with("__tdb_")
                 || k == crate::model::span::ATTR_RLS_TENANT_SCOPE
-                || is_internal_raw_id_attr(k)
+                || is_hidden_span_attr(k)
             {
                 return false;
             }
@@ -53720,7 +53720,7 @@ fn span_matches_single_search_text_merkle(
         }
     }
     for (k, v) in &sp.attributes {
-        if k.starts_with("__tdb_") || is_internal_raw_id_attr(k) {
+        if k.starts_with("__tdb_") || is_hidden_span_attr(k) {
             continue;
         }
         if let JsonValue::String(s) = v {
@@ -53833,7 +53833,7 @@ mod search_text_offloaded_message_tests {
 
 pub(crate) fn span_matches_any_attr_contains_inline(sp: &Span, needle_low: &str, nb: &[u8]) -> bool {
     sp.attributes.iter().any(|(k, v)| {
-        if is_internal_raw_id_attr(k) {
+        if is_hidden_span_attr(k) {
             return false;
         }
         if str_contains_ascii_ci(k, nb) {
@@ -53856,7 +53856,7 @@ fn span_matches_any_attr_contains_merkle(
     memo: &mut StreamingMerkleMemo,
 ) -> Result<bool> {
     for (k, v) in &sp.attributes {
-        if is_internal_raw_id_attr(k) {
+        if is_hidden_span_attr(k) {
             continue;
         }
         if let JsonValue::String(s) = v {
@@ -53947,7 +53947,7 @@ fn span_matches_position_ci_or_merkle(
 fn span_streaming_pred_try_inline(sp: &Span, pred: &StreamingTextPred) -> Option<bool> {
     let has_any_cdc = || {
         sp.attributes.iter().any(|(k, v)| {
-            !is_internal_raw_id_attr(k)
+            !is_hidden_span_attr(k)
                 && matches!(
                     v,
                     JsonValue::String(s)
@@ -54077,7 +54077,7 @@ fn span_primary_pack_loc(
     match pred {
         StreamingTextPred::AnyAttrContains(_) => {
             for (k, v) in &sp.attributes {
-                if is_internal_raw_id_attr(k) {
+                if is_hidden_span_attr(k) {
                     continue;
                 }
                 if let JsonValue::String(s) = v
@@ -54128,7 +54128,7 @@ fn span_primary_pack_loc(
                 }
             }
             for (k, v) in &sp.attributes {
-                if is_internal_raw_id_attr(k) {
+                if is_hidden_span_attr(k) {
                     continue;
                 }
                 if let JsonValue::String(s) = v
@@ -89732,7 +89732,7 @@ fn try_vectorized_entity_rollup(
                     acc.raw_trace_id = raw_tid.to_string();
                 }
                 for ak in &needed_attrs {
-                    if is_internal_raw_id_attr(ak) {
+                    if is_hidden_span_attr(ak) {
                         continue;
                     }
                     let val = sp.attributes.get(ak).cloned().or_else(|| {
@@ -90096,7 +90096,7 @@ fn try_vectorized_entity_rollup(
                     acc.user_id = sp.user_id.clone();
                 }
                 for ak in &needed_attrs {
-                    if is_internal_raw_id_attr(ak) {
+                    if is_hidden_span_attr(ak) {
                         continue;
                     }
                     let val = sp.attributes.get(ak).cloned().or_else(|| {
@@ -90449,7 +90449,7 @@ fn try_vectorized_entity_rollup(
                     qctx.reserve_memory(32)?;
                 }
                 for ak in &needed_attrs {
-                    if is_internal_raw_id_attr(ak) {
+                    if is_hidden_span_attr(ak) {
                         continue;
                     }
                     let val = sp.attributes.get(ak).cloned().or_else(|| {
@@ -102433,7 +102433,7 @@ fn accumulate_span_bm25(
     }
     jpaths_buf.clear();
     for (k, v) in &sp.attributes {
-        if crate::model::span::is_internal_raw_id_attr(k) {
+        if crate::model::span::is_hidden_span_attr(k) {
             continue;
         }
         v.flatten_paths(k, jpaths_buf);
