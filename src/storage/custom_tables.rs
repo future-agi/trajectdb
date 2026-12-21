@@ -15548,7 +15548,7 @@ impl CustomTableStore {
                 };
                 let budget_workers = qctx
                     .filter(|qc| qc.max_memory_bytes > 0 && !budget_exempt)
-                    .map(|qc| (qc.max_memory_bytes / (32 * 1024 * 1024)).max(1));
+                    .map(|qc| (qc.max_memory_bytes / (64 * 1024 * 1024)).max(1));
                 let max_workers = budget_workers
                     .map_or_else(ct_worker_count, |bw| ct_worker_count().min(bw))
                     .min(active_segs.len());
@@ -58473,7 +58473,7 @@ fn estimate_json_heap_bytes(v: &JsonValue) -> usize {
             if s.is_empty() {
                 0
             } else {
-                s.len().saturating_add(256)
+                s.len().saturating_add(32)
             }
         }
         JsonValue::Array(a) => {
@@ -58495,16 +58495,24 @@ fn estimate_json_heap_bytes(v: &JsonValue) -> usize {
 
 /// Estimate live memory bytes of one materialized [`CustomRow`].
 ///
-/// Accounts for the `BTreeMap` entry overhead (`48 + 40 * cols`, so 1M-row narrow numeric
-/// `FINAL` / scan queries fit comfortably in the default 256 MiB budget while string/container
-/// exports trip incrementally well before OOM) plus external heap buffers for keys, strings,
-/// arrays, and nested objects. Always >= [`min_custom_row_bytes`] for `row.len()`.
+/// Accounts for the per-entry overhead (`48 + 40 * cols`, keeping 1M-row narrow numeric `FINAL`
+/// and scan queries within the default 256 MiB budget), a once-per-row `BTreeMap` leaf-node
+/// allowance (`520` bytes) whenever the row owns heap-allocated string/container values so
+/// multi-worker glibc RSS stays tightly bounded against `max_query_memory_bytes`, plus external
+/// heap buffers (`len + 32` per non-empty string, plus key/array/object bytes). Always >=
+/// [`min_custom_row_bytes`] for `row.len()`.
 pub(crate) fn estimate_custom_row_bytes(row: &CustomRow) -> usize {
     let mut bytes = 48usize.saturating_add(row.len().saturating_mul(40));
+    let mut has_heap_val = false;
     for (k, v) in row {
-        bytes = bytes
-            .saturating_add(k.len())
-            .saturating_add(estimate_json_heap_bytes(v));
+        let heap = estimate_json_heap_bytes(v);
+        if heap > 0 {
+            has_heap_val = true;
+        }
+        bytes = bytes.saturating_add(k.len()).saturating_add(heap);
+    }
+    if has_heap_val {
+        bytes = bytes.saturating_add(520);
     }
     bytes
 }
@@ -58564,6 +58572,9 @@ impl<'a> CtMemoryChargeGuard<'a> {
 
     #[inline]
     fn check(&self) -> Result<()> {
+        if self.exempt {
+            return Ok(());
+        }
         if let Some(qc) = self.qctx {
             qc.check()?;
         }
@@ -58572,11 +58583,10 @@ impl<'a> CtMemoryChargeGuard<'a> {
 
     #[inline]
     fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if self.exempt {
+            return Ok(());
+        }
         if let Some(qc) = self.qctx {
-            // Replicated apply is exempt: only cancellation and the deadline are checked.
-            if self.exempt {
-                return qc.check();
-            }
             qc.reserve_memory(bytes)?;
             if qc.max_memory_bytes > 0 {
                 self.charged = self.charged.saturating_add(bytes);

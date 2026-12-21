@@ -164,6 +164,11 @@ fn typed_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
     if let Some(date) = date_text(v, col_type) {
         return JsonValue::String(date);
     }
+    if let Some(dt) =
+        col_type.and_then(|t| crate::server::clickhouse_tcp::ch_datetime_json_text_cell(v, t))
+    {
+        return JsonValue::String(dt);
+    }
     if let JsonValue::Bool(b) = v
         && col_type.is_some_and(|t| {
             t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")

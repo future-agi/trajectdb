@@ -40143,9 +40143,9 @@ impl<'a> QueryScratch<'a> {
         }
     }
 
-    /// Scratch for scan, projection, `DISTINCT` and set-operation accounting. It checks
-    /// cancellation and the deadline but reserves nothing while a replicated log entry is
-    /// applied (see [`QueryExecutionContext::scan_budget_exempt`]).
+    /// Scratch for scan, projection, `DISTINCT` and set-operation accounting. It reserves
+    /// nothing while a replicated log entry is applied (including on scoped pool workers via
+    /// [`QueryExecutionContext::scan_budget_exempt`]).
     pub(crate) fn new_scan(ctx: &'a QueryExecutionContext) -> Self {
         Self {
             ctx,
@@ -40155,8 +40155,8 @@ impl<'a> QueryScratch<'a> {
     }
 
     pub(crate) fn reserve(&mut self, bytes: usize) -> Result<()> {
-        if self.exempt {
-            return self.ctx.check();
+        if self.exempt || is_in_replicated_apply() {
+            return Ok(());
         }
         self.ctx.reserve_memory(bytes)?;
         if self.ctx.max_memory_bytes > 0 && bytes > 0 {
@@ -116032,6 +116032,38 @@ mod tests {
                 "Array(Dynamic)"
             );
         }
+    }
+
+    #[test]
+    fn query_scratch_new_stays_exempt_during_replicated_apply() {
+        let tight = QueryExecutionContext::new(None, 1024, None);
+        // Outside replicated apply, reserving more than max_memory_bytes must fail.
+        {
+            let mut scratch = QueryScratch::new(&tight);
+            let err = scratch
+                .reserve(4096)
+                .expect_err("direct QueryScratch::new must enforce memory budget");
+            assert!(matches!(err, DbError::ResourceExhausted(_)));
+        }
+        // Inside Multi-Raft replicated apply (both ReplicatedApplyGuard and
+        // with_raft_apply_entry_for_test), QueryScratch::new AND QueryScratch::new_scan must
+        // remain 100% exempt even when reserving above max_memory_bytes or with an expired
+        // local deadline.
+        let expired = QueryExecutionContext::new(Some(0), 1024, None);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 777, || {
+            let mut scratch = QueryScratch::new(&expired);
+            scratch
+                .reserve(16 * 1024 * 1024)
+                .expect("QueryScratch::new must stay exempt during replicated apply");
+            let mut scan = QueryScratch::new_scan(&expired);
+            scan.reserve(16 * 1024 * 1024)
+                .expect("QueryScratch::new_scan must stay exempt during replicated apply");
+        });
+        assert_eq!(
+            expired.used_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "exempt replicated-apply scratch must charge 0 bytes"
+        );
     }
 }
 #[cfg(test)]
