@@ -134,14 +134,14 @@
 //!   a stale replica that needs a snapshot, leaves such a replica can fail there. That failure
 //!   is the upgrade guide's rule to upgrade such a replica before it rejoins, not a fault in the
 //!   matrix.
-//! - No build defines an apply level above 1, so no plan adopts a higher level or checks that a
-//!   downgrade is refused afterwards. A plan fails when the replicas of a shard advertise
-//!   different highest apply levels, so the matrix must gain those steps before it is used on
-//!   builds that differ in level. Until then, in-process tests simulate replicas of builds with
-//!   other highest levels by setting `ShardRaftConfig::apply_level_max_override` on a shard
-//!   group (see the `apply_level_override_*` tests in `src/cluster/multi_raft.rs`). They cover a
-//!   replica refusing entries, snapshots and shard directories above its level, and the leader's
-//!   check that every voter supports a level, not the adoption of a level or a binary downgrade.
+//! - Candidate builds advertise `apply_level_max = 2` and adopt apply level 2 automatically once
+//!   every voting replica of a shard runs the candidate and reports level 2 in the current term.
+//!   Before all replicas of a shard have simultaneously run the candidate, the matrix verifies that
+//!   no replica reports `apply_level > 1`; after the final step, once every replica runs the
+//!   candidate, it verifies that every shard adopts `apply_level = 2`. In-process tests additionally
+//!   cover `ShardRaftConfig::apply_level_max_override`, `preserve_downgrade`, snapshot level
+//!   refusals, and clean apply halts on a simulated level-1 replica (`tests/e2e_apply_level_2_adoption.rs`
+//!   and the `apply_level_*` tests in `src/cluster/multi_raft.rs`).
 //! - Replicas are compared through the results of fixed queries, not through a checksum of their
 //!   stored state. Multipart spans are compared through their `input_text`, not their context
 //!   DAG head.
@@ -306,8 +306,24 @@ fn plan_steps(seed: u64, shards: usize) -> Vec<Step> {
     } else {
         None
     };
-    let rollback_after = if rng.chance(50) {
-        Some(1 + rng.below(n - 1))
+    // A rollback to the previous release is only valid before every voting replica of that
+    // replica's shard has simultaneously run the candidate (after which the shard may adopt
+    // apply level 2 and cannot be rolled back in place to a level-1 binary).
+    let mut shard_non_stale_seen = vec![0usize; shards];
+    let mut rollback_candidates = Vec::new();
+    for &r in &order {
+        if Some(r) == stale {
+            continue;
+        }
+        let s = r / REPLICAS;
+        shard_non_stale_seen[s] += 1;
+        let stale_in_shard = stale.is_some_and(|st| st / REPLICAS == s);
+        if stale_in_shard || shard_non_stale_seen[s] < REPLICAS {
+            rollback_candidates.push(r);
+        }
+    }
+    let rollback_target = if rng.chance(50) && !rollback_candidates.is_empty() {
+        Some(rollback_candidates[rng.below(rollback_candidates.len())])
     } else {
         None
     };
@@ -320,7 +336,6 @@ fn plan_steps(seed: u64, shards: usize) -> Vec<Step> {
         steps.push(Step::Stop { replica: s });
         upgrade_last.push(s);
     }
-    let mut upgraded = 0;
     for &r in &order {
         if rng.chance(25) {
             steps.push(Step::KillLeader {
@@ -335,8 +350,7 @@ fn plan_steps(seed: u64, shards: usize) -> Vec<Step> {
             build: Build::Candidate,
         });
         on_candidate[r] = true;
-        upgraded += 1;
-        if rollback_after == Some(upgraded) {
+        if rollback_target == Some(r) {
             steps.push(Step::Restart {
                 replica: r,
                 build: Build::Previous,
@@ -379,6 +393,7 @@ fn check_plan(steps: &[Step], shards: usize) -> Result<(), String> {
     let n = shards * REPLICAS;
     let mut builds = vec![Build::Previous; n];
     let mut stopped = vec![false; n];
+    let mut all_candidate_ever = vec![false; shards];
     let mut coordinator = Build::Previous;
     for (i, step) in steps.iter().enumerate() {
         if coordinator == Build::Candidate {
@@ -389,7 +404,17 @@ fn check_plan(steps: &[Step], shards: usize) -> Result<(), String> {
                 if stopped[replica] {
                     return Err(format!("step {i} restarts stopped replica {replica}"));
                 }
+                let shard = replica / REPLICAS;
+                if build == Build::Previous && all_candidate_ever[shard] {
+                    return Err(format!(
+                        "step {i} rolls replica {replica} back to Previous after every voter of \
+                         shard {shard} already ran the candidate"
+                    ));
+                }
                 builds[replica] = build;
+                if shard_replicas(shard).all(|r| !stopped[r] && builds[r] == Build::Candidate) {
+                    all_candidate_ever[shard] = true;
+                }
             }
             Step::Stop { replica } => {
                 if shard_replicas(replica / REPLICAS).any(|r| stopped[r]) {
@@ -401,8 +426,18 @@ fn check_plan(steps: &[Step], shards: usize) -> Result<(), String> {
                 if !stopped[replica] {
                     return Err(format!("step {i} rejoins running replica {replica}"));
                 }
+                let shard = replica / REPLICAS;
+                if build == Build::Previous && all_candidate_ever[shard] {
+                    return Err(format!(
+                        "step {i} rejoins replica {replica} on Previous after every voter of \
+                         shard {shard} already ran the candidate"
+                    ));
+                }
                 stopped[replica] = false;
                 builds[replica] = build;
+                if shard_replicas(shard).all(|r| !stopped[r] && builds[r] == Build::Candidate) {
+                    all_candidate_ever[shard] = true;
+                }
             }
             Step::KillLeader { shard } => {
                 if shard >= shards {
@@ -1315,6 +1350,9 @@ struct Cluster {
     /// Per replica, whether it was rolled back from the candidate and has not run the candidate
     /// since. Such a replica may hold entries past a barrier that it stored on the candidate.
     rolled_back: Vec<bool>,
+    /// Per shard, whether every replica of the shard has ever been up on the candidate at the
+    /// same time (the earliest point at which voter-gated adoption may advance `apply_level`).
+    all_upgraded_seen: Vec<bool>,
     coord_addr: String,
     coord: Option<Child>,
 }
@@ -1347,6 +1385,7 @@ impl Cluster {
             builds: vec![Build::Previous; n],
             rollback_lag: vec![false; n],
             rolled_back: vec![false; n],
+            all_upgraded_seen: vec![previous == candidate; shards],
             coord_addr: loopback_addr(),
             coord: None,
         };
@@ -1718,7 +1757,6 @@ impl Cluster {
     /// answer 200: its build may count itself not ready while it waits for entries it cannot
     /// receive. Every other check applies to both.
     fn check_shard_health(&self, shard: usize, state: &Converged, label: &str) {
-        let mut levels = Vec::new();
         for r in self.live_in(shard) {
             let build = self.builds[r].name();
             let st = self
@@ -1777,15 +1815,22 @@ impl Cluster {
                     compact_status(&st)
                 );
             }
-            levels.push((r, advertised_apply_level(&st)));
-        }
-        if levels.iter().any(|&(_, level)| level != levels[0].1) {
-            panic!(
-                "{label}: the replicas of shard {shard} advertise different highest apply levels \
-                 (replica, level): {levels:?}. This matrix has no step that adopts a higher \
-                 level, and a build that advertises no level skips commands it does not know. \
-                 Extend the matrix before testing these builds together."
+            let adv = advertised_apply_level(&st);
+            assert!(
+                adv >= 1,
+                "{label}: replica {r} ({build}) of shard {shard} advertises apply level 0 \
+                 (skips unknown commands): {}",
+                compact_status(&st)
             );
+            if !self.all_upgraded_seen[shard] {
+                let active = st.get("apply_level").and_then(JsonValue::as_u64).unwrap_or(0);
+                assert!(
+                    active <= 1,
+                    "{label}: replica {r} ({build}) of shard {shard} adopted apply_level={active} \
+                     before every voter ran the candidate: {}",
+                    compact_status(&st)
+                );
+            }
         }
     }
 
@@ -2085,6 +2130,28 @@ impl Cluster {
                 self.builds[r].name()
             );
         }
+        let expected_level = u64::from(trajectdb::cluster::apply_level::APPLY_LEVEL_MAX);
+        let adopt_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let adopted = (0..self.procs.len()).all(|r| {
+                self.status(r)
+                    .and_then(|st| st.get("apply_level").and_then(JsonValue::as_u64))
+                    == Some(expected_level)
+            });
+            if adopted {
+                break;
+            }
+            assert!(
+                Instant::now() < adopt_deadline,
+                "{label}: shards did not adopt apply_level={expected_level} after every replica \
+                 reached the candidate: {}",
+                (0..self.shards)
+                    .map(|s| self.describe_shard(s))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
         let states = self.check_all(acked, label);
         for (shard, state) in states.iter().enumerate() {
             assert!(
@@ -2147,6 +2214,12 @@ impl Cluster {
                 self.stop_replica(replica);
                 self.spawn_replica(replica, build);
                 self.wait_replica_healthy(replica);
+                let shard = replica / REPLICAS;
+                if shard_replicas(shard)
+                    .all(|r| self.procs[r].is_some() && self.builds[r] == Build::Candidate)
+                {
+                    self.all_upgraded_seen[shard] = true;
+                }
             }
             // A stale stop gives no silent lag of its own: entries that previous-build leaders
             // write while the replica is down reach it when it rejoins, and so does the
@@ -2159,6 +2232,12 @@ impl Cluster {
                 }
                 self.spawn_replica(replica, build);
                 self.wait_replica_healthy(replica);
+                let shard = replica / REPLICAS;
+                if shard_replicas(shard)
+                    .all(|r| self.procs[r].is_some() && self.builds[r] == Build::Candidate)
+                {
+                    self.all_upgraded_seen[shard] = true;
+                }
             }
             Step::KillLeader { shard } => {
                 let leader = self.wait_for_leader(shard, label);
@@ -2332,6 +2411,32 @@ fn mixed_version_plans_are_reproducible_and_end_with_every_process_on_the_candid
         },
     ];
     assert!(check_plan(&restart_stopped, 1).is_err());
+    let post_adoption_rollback = [
+        Step::Restart {
+            replica: 0,
+            build: Build::Candidate,
+        },
+        Step::Restart {
+            replica: 1,
+            build: Build::Candidate,
+        },
+        Step::Restart {
+            replica: 2,
+            build: Build::Candidate,
+        },
+        Step::Restart {
+            replica: 2,
+            build: Build::Previous,
+        },
+        Step::Restart {
+            replica: 2,
+            build: Build::Candidate,
+        },
+        Step::RestartCoordinator {
+            build: Build::Candidate,
+        },
+    ];
+    assert!(check_plan(&post_adoption_rollback, 1).is_err());
 
     let smoke = plan_steps(smoke_seed(), 1);
     assert!(

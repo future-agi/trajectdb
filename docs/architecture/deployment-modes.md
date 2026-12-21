@@ -26,6 +26,8 @@ A stateless writer uses a [fresh scratch directory](https://github.com/future-ag
 
 [Catalog synchronization](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) can read and re-upload every file under `custom_tables/` for an insert. [Score synchronization](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) serializes all scores. Time, memory and bytes transferred grow with the stored state.
 
+In `--stateless-s3` mode, `POST /api/v1/vectors/search` does not scan the object store or fall back to an empty in-memory HNSW index when no IVF index is attached: it returns HTTP 503 (`ivf_not_attached`) after RBAC, RLS and tenant checks (which still return HTTP 403 first), even without `require_index`. Use SQL `COSINE_DISTANCE` for exact scans, or attach an IVF index with `POST /api/v1/vectors/build` (built from caller-supplied items; must be rebuilt or re-attached after a restart because each process starts with a fresh scratch directory).
+
 ## Not supported
 
 Async acknowledgement does not guarantee survival of a crash. Additional readers cannot recover unpublished writes or turn scratch files into a backup. Test each record type after a restart using the [failure model](failure-model.md).

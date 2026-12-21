@@ -310,14 +310,25 @@ impl ScopedWorkerPool {
             return;
         }
 
-        // Helper threads do not share the caller's thread-locals. When a custom-table worker cap
-        // override (or a test cap) is active, carry the caller's resolved cap over to every task
-        // so nested `ct_worker_count()` calls agree with the caller. In the default configuration
-        // nothing is pinned and `f` runs unwrapped.
-        match crate::storage::custom_tables::ct_worker_cap_to_pin() {
-            None => self.dispatch_to_helpers(eff_workers, num_tasks, f),
-            Some(cap) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+        // Helper threads do not share the caller's thread-locals. Carry over any active
+        // custom-table worker cap pin and apply-level / replicated-apply state so nested
+        // `ct_worker_count()` and `apply_level::replicated_apply_below(...)` checks on worker
+        // threads agree with the caller. In the default direct-query configuration neither is
+        // active and `f` runs unwrapped.
+        let cap = crate::storage::custom_tables::ct_worker_cap_to_pin();
+        let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+        match (cap, apply_ctx.is_active()) {
+            (None, false) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
+            (Some(cap), false) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
                 crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
+            }),
+            (None, true) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                crate::cluster::apply_level::with_apply_context(apply_ctx, || f(task_idx))
+            }),
+            (Some(cap), true) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
+                    crate::cluster::apply_level::with_apply_context(apply_ctx, || f(task_idx))
+                })
             }),
         }
     }
@@ -420,11 +431,14 @@ where
     // Pool workers evaluate custom-table aggregates for the caller, so they inherit whether the
     // caller applies a replicated log entry (see `ct_int_expr_legacy`).
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_epoch = crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
         let _epoch_guard =
             crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
-        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+        crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
+            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+        })
     });
 }
 
@@ -439,11 +453,14 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_epoch = crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
     let task = |idx: usize| {
         let _epoch_guard =
             crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
-        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+        crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
+            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+        })
     };
     let cpu_pool = ScopedWorkerPool::global();
     if max_workers > cpu_pool.worker_count.saturating_add(1)
