@@ -2688,17 +2688,7 @@ impl MultiRaftCmd {
                 if !omitted_start_hints.is_empty() {
                     m.insert(
                         "omitted_start_hints".into(),
-                        JsonValue::Array(
-                            omitted_start_hints
-                                .iter()
-                                .map(|&(idx, explicit_end)| {
-                                    JsonValue::Array(vec![
-                                        JsonValue::Int(idx as i64),
-                                        JsonValue::Bool(explicit_end),
-                                    ])
-                                })
-                                .collect(),
-                        ),
+                        encode_omitted_start_hints(omitted_start_hints),
                     );
                 }
             }
@@ -2832,17 +2822,7 @@ impl MultiRaftCmd {
                     .to_string();
                 let omitted_start_hints = v
                     .get("omitted_start_hints")
-                    .and_then(|x| x.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|pair| {
-                                let elems = pair.as_array()?;
-                                let idx = elems.first()?.as_u64()? as usize;
-                                let explicit_end = elems.get(1)?.as_bool().unwrap_or(false);
-                                Some((idx, explicit_end))
-                            })
-                            .collect()
-                    })
+                    .map(parse_omitted_start_hints)
                     .unwrap_or_default();
                 Ok(Self::IngestSpanBatch {
                     fencing_term,
@@ -10606,9 +10586,28 @@ impl ShardRaftGroup {
     /// retry of the same command gets it again.
     fn propose_cmd_local_within(
         &self,
+        cmd: MultiRaftCmd,
+        expected_fencing_term: Option<u64>,
+        issuer: Option<&ProposalIssuer>,
+        catalog_wait: Duration,
+        reached_log: &mut bool,
+    ) -> Result<std::result::Result<(u64, u64, usize), NotLeader>> {
+        self.propose_cmd_local_within_with_hints(
+            cmd,
+            expected_fencing_term,
+            issuer,
+            &[],
+            catalog_wait,
+            reached_log,
+        )
+    }
+
+    fn propose_cmd_local_within_with_hints(
+        &self,
         mut cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         issuer: Option<&ProposalIssuer>,
+        rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
         reached_log: &mut bool,
     ) -> Result<std::result::Result<(u64, u64, usize), NotLeader>> {
@@ -10826,6 +10825,11 @@ impl ShardRaftGroup {
                 ..
             } => {
                 let mut effective_omitted_hints = omitted_start_hints.clone();
+                for &(idx, explicit_end) in rpc_omitted_start_hints {
+                    if !effective_omitted_hints.iter().any(|&(i, _)| i == idx) {
+                        effective_omitted_hints.push((idx, explicit_end));
+                    }
+                }
                 if check_eqver_below_level
                     && self.db.is_pii_redaction_enabled()
                     && let Ok(JsonValue::Array(arr)) = json::parse(spans_json)
@@ -11260,13 +11264,19 @@ impl ShardRaftGroup {
                     }
                 }
                 if check_eqver_below_level
-                    && let Some(extracted) =
+                    && let Some(mut extracted) =
                         crate::server::routes::extract_http_lww_spans_for_raft_propose(
                             &self.db,
                             &auth_req,
                             &verified,
                         )?
                 {
+                    if !rpc_omitted_start_hints.is_empty() {
+                        apply_omitted_start_hints_for_lww_gate(
+                            &mut extracted.spans,
+                            rpc_omitted_start_hints,
+                        );
+                    }
                     pending_lww_spans = Some(extracted);
                 }
             }
@@ -12832,12 +12842,32 @@ impl MultiRaftManager {
         issuer: Option<&ProposalIssuer>,
         timeout: Duration,
     ) -> ClassifiedProposal {
-        let deadline = Instant::now() + timeout;
-        let mut reached_log = false;
-        match group.propose_cmd_local_within(
+        self.propose_cmd_quorum_classified_with_hints(
+            group,
             cmd,
             expected_fencing_term,
             issuer,
+            &[],
+            timeout,
+        )
+    }
+
+    fn propose_cmd_quorum_classified_with_hints(
+        &self,
+        group: &ShardRaftGroup,
+        cmd: MultiRaftCmd,
+        expected_fencing_term: Option<u64>,
+        issuer: Option<&ProposalIssuer>,
+        omitted_start_hints: &[(usize, bool)],
+        timeout: Duration,
+    ) -> ClassifiedProposal {
+        let deadline = Instant::now() + timeout;
+        let mut reached_log = false;
+        match group.propose_cmd_local_within_with_hints(
+            cmd,
+            expected_fencing_term,
+            issuer,
+            omitted_start_hints,
             catalog_change_wait_within(timeout),
             &mut reached_log,
         ) {
@@ -14362,16 +14392,21 @@ impl MultiRaftTransport {
                     .and_then(|x| x.as_u64())
                     .unwrap_or(3000)
                     .clamp(50, 30_000);
+                let omitted_start_hints = v
+                    .get("omitted_start_hints")
+                    .map(parse_omitted_start_hints)
+                    .unwrap_or_default();
                 let op_name = cmd.op_name();
                 let ClassifiedProposal {
                     result,
                     not_found_class,
                     refused_before_log,
-                } = manager.propose_cmd_quorum_classified(
+                } = manager.propose_cmd_quorum_classified_with_hints(
                     &group,
                     cmd,
                     expected_fencing_term,
                     issuer.as_ref(),
+                    &omitted_start_hints,
                     Duration::from_millis(timeout_ms),
                 );
                 match result {
@@ -16909,6 +16944,37 @@ impl ShardLeaderRouter {
         auth_token: Option<String>,
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
+        self.propose_local_http_write_quorum_with_omitted_starts(
+            shard_id,
+            method,
+            path,
+            query,
+            body,
+            headers,
+            auth_token,
+            &[],
+            timeout,
+        )
+    }
+
+    /// [`Self::propose_local_http_write_quorum`] carrying non-persisted omitted-start-time hints
+    /// for HTTP span batches whose start timestamps were stamped deterministically on the
+    /// coordinator before replication. Hints are sent as a top-level propose RPC field so they
+    /// never enter the committed Raft log (and are ignored by older leaders during rolling
+    /// upgrades) while the replicated HTTP payload keeps concrete coordinator-stamped timestamps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_local_http_write_quorum_with_omitted_starts(
+        &self,
+        shard_id: u32,
+        method: String,
+        path: String,
+        query: String,
+        body: &[u8],
+        headers: BTreeMap<String, String>,
+        auth_token: Option<String>,
+        omitted_start_hints: &[(usize, bool)],
+        timeout: Duration,
+    ) -> Result<ProposeReceipt> {
         let body_b64 = if body.is_empty() {
             String::new()
         } else {
@@ -16924,7 +16990,15 @@ impl ShardLeaderRouter {
             auth_token,
             principal: None,
         };
-        self.propose_cmd_with_failover(shard_id, &cmd, None, timeout)
+        if omitted_start_hints.is_empty() {
+            self.propose_cmd_with_failover(shard_id, &cmd, None, timeout)
+        } else {
+            let extra = [(
+                "omitted_start_hints",
+                encode_omitted_start_hints(omitted_start_hints),
+            )];
+            self.propose_cmd_with_failover_fields(shard_id, &cmd, None, &extra, timeout)
+        }
     }
 
     /// Core routing loop: tries cached leader, follows `NotLeader` hints immediately,
@@ -19064,6 +19138,64 @@ fn legacy_span_batch_json(spans_json: &str) -> Result<Option<String>> {
     Ok((!keeps_parts).then_some(stripped))
 }
 
+fn encode_omitted_start_hints(hints: &[(usize, bool)]) -> JsonValue {
+    JsonValue::Array(
+        hints
+            .iter()
+            .map(|&(idx, explicit_end)| {
+                JsonValue::Array(vec![
+                    JsonValue::Int(idx as i64),
+                    JsonValue::Bool(explicit_end),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn parse_omitted_start_hints(v: &JsonValue) -> Vec<(usize, bool)> {
+    v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|pair| {
+                    let elems = pair.as_array()?;
+                    let idx = elems.first()?.as_u64()? as usize;
+                    let explicit_end = elems.get(1)?.as_bool().unwrap_or(false);
+                    Some((idx, explicit_end))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Apply caller-recorded omitted-start-time hints to spans extracted for the pre-propose level-1
+/// equal-version gate, without modifying the concrete coordinator-stamped timestamps stored in
+/// the replicated payload.
+fn apply_omitted_start_hints_for_lww_gate(
+    spans: &mut [Span],
+    omitted_start_hints: &[(usize, bool)],
+) {
+    for &(idx, has_explicit_end) in omitted_start_hints {
+        let Some(sp) = spans.get_mut(idx) else {
+            continue;
+        };
+        if sp.start_ns == 0 {
+            continue;
+        }
+        let duration = sp.end_ns.saturating_sub(sp.start_ns);
+        let clamped_explicit_end = if sp.end_ns > sp.start_ns {
+            sp.end_ns
+        } else {
+            0
+        };
+        sp.start_ns = 0;
+        sp.end_ns = if has_explicit_end {
+            clamped_explicit_end
+        } else {
+            duration
+        };
+    }
+}
+
 /// Parse an `IngestSpanBatch` JSON array for level-1 equal-version comparison without stamping
 /// `now_unix_nanos()` onto rows whose start time was omitted (either in `spans_json` or recorded
 /// in `omitted_start_hints` before replication normalization stamped a concrete clock), so
@@ -19077,28 +19209,12 @@ fn parse_spans_for_lww_gate(
         DbError::InvalidArgument("spans_json must be a JSON array of spans".into())
     })?;
     let mut out = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
+    for item in arr {
         let mut sp = Span::from_internal_json(item)?;
         crate::model::span::normalize_omitted_start_for_lww_gate(item, &mut sp);
-        if sp.start_ns != 0
-            && let Some(&(_, has_explicit_end)) =
-                omitted_start_hints.iter().find(|&&(i, _)| i == idx)
-        {
-            let duration = sp.end_ns.saturating_sub(sp.start_ns);
-            let clamped_explicit_end = if sp.end_ns > sp.start_ns {
-                sp.end_ns
-            } else {
-                0
-            };
-            sp.start_ns = 0;
-            sp.end_ns = if has_explicit_end {
-                clamped_explicit_end
-            } else {
-                duration
-            };
-        }
         out.push(sp);
     }
+    apply_omitted_start_hints_for_lww_gate(&mut out, omitted_start_hints);
     Ok(out)
 }
 
