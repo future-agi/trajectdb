@@ -825,6 +825,32 @@ fn handle_mock_nats_conn(
                         let _ = writer.write_all(b"\r\n");
                     }
                     let _ = writer.flush();
+                } else if let Some(stream_name) = subject.strip_prefix("$JS.API.STREAM.INFO.") {
+                    if let Some(inbox) = reply_to {
+                        let sid = subs.get(inbox).cloned().unwrap_or_else(|| "1".into());
+                        let (matches_stream, first_seq, last_seq) = {
+                            let st = state.lock().unwrap();
+                            let last = st.next_seq.saturating_sub(1);
+                            let first = if last > 0 { 1 } else { 0 };
+                            (st.stream_name == stream_name, first, last)
+                        };
+                        let resp_json = if matches_stream {
+                            format!(
+                                r#"{{"type":"io.nats.jetstream.api.v1.stream_info_response","created":"2025-01-01T00:00:00Z","state":{{"first_seq":{first_seq},"last_seq":{last_seq}}}}}"#
+                            )
+                        } else {
+                            r#"{"type":"io.nats.jetstream.api.v1.stream_info_response","error":{"code":404,"description":"stream not found"}}"#
+                                .to_string()
+                        };
+                        let line = format!("MSG {inbox} {sid} {}\r\n", resp_json.len());
+                        let _ = writer.write_all(line.as_bytes());
+                        let _ = writer.write_all(resp_json.as_bytes());
+                        let _ = writer.write_all(b"\r\n");
+                        let _ = writer.flush();
+                    }
+                } else if subject.starts_with("$JS.API.") {
+                    // Ignore unhandled JetStream control-plane API subjects rather than
+                    // enqueuing them as stream data messages.
                 } else if let Some(rest) = subject.strip_prefix("$JS.ACK.") {
                     let segs: Vec<&str> = rest.split('.').collect();
                     if segs.len() >= 4

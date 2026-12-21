@@ -1,4 +1,4 @@
-{{- if .Values.pgMirror.enabled }}
+{{- if dig "enabled" false (.Values.pgMirror | default dict) }}
 {{- if not .Values.pgMirror.credentialsSecret }}
 {{- fail "pgMirror.credentialsSecret is required when pgMirror.enabled=true (store TRAJECTDB_PG_DSN in a K8s Secret, never plain values)" }}
 {{- end }}

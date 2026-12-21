@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The baseline apply semantics used before a shard adopts level 2 (including during a mixed-version rolling upgrade from `v1.12.0` or while `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is set). Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`]). |
-//! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), IEEE-754 `NaN` SQL comparison semantics ([`LEVEL_IEEE_NAN_COMPARISONS`]), numeric-only `users`/`conversations` rollup `avg_score`/`score_count` ([`LEVEL_NUMERIC_ONLY_ROLLUP_SCORES`]), and exact distinct `trace_count`/`conversation_count`/`session_count` on `users`/`conversations` rollups ([`LEVEL_EXACT_ROLLUP_DISTINCT_COUNTS`]). |
+//! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]), no derived-subquery merging or scalar fast paths for a SELECT that contains a row-multiplying function such as `arrayJoin` ([`LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE`]), backtick-quoted SQL text as `Token::QuotedIdent` with backtick stripping on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)` headers ([`LEVEL_BACKTICK_QUOTED_IDENT`]), per-model automatic span cost estimation rates ([`LEVEL_PER_MODEL_PRICING`]), IEEE-754 `NaN` and exact `Int64`/`Float64` SQL comparison semantics ([`LEVEL_IEEE_NAN_COMPARISONS`]), numeric-only `users`/`conversations` rollup `avg_score`/`score_count` ([`LEVEL_NUMERIC_ONLY_ROLLUP_SCORES`]), exact distinct `trace_count`/`conversation_count`/`session_count` on `users`/`conversations` rollups ([`LEVEL_EXACT_ROLLUP_DISTINCT_COUNTS`]), step-prefix Merkle divergence detection across mid-trajectory prompt rewrites ([`LEVEL_MERKLE_STEP_PREFIX_DIFF`]), and returning an error when `RELOAD DICTIONARY` targets a table-backed dictionary whose source table does not exist ([`LEVEL_DICT_MISSING_SOURCE_RELOAD`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -148,11 +148,46 @@ pub const LEVEL_REPLICATED_NODE_LOCAL_HALT: u32 = 2;
 /// explicit `DEFAULT` keep the earlier behaviour so mixed-version replicas store identical rows.
 pub const LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS: u32 = 2;
 
-/// First level at which Multi-Raft apply evaluates IEEE-754 `NaN` comparisons in SQL predicates
-/// (`=`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `val_eq_sql`, and column-to-column
-/// comparisons) using standard IEEE unordered rules (`!=` true, ordered comparisons and `=`
-/// false), matching direct queries. Below it, apply keeps the earlier total-order `NaN` rules
-/// so replicated DML statements delete and update identical rows during a rolling upgrade.
+/// First level at which Multi-Raft apply uses memory-budgeted untruncated `range()` evaluation
+/// instead of the legacy silent 100,000-element truncation. Below it, replicated apply preserves
+/// the 100,000-element cap so mixed-version replicas write identical rows.
+pub const LEVEL_RANGE_UNTRUNCATED: u32 = 2;
+
+/// First level at which Multi-Raft apply (direct and local HTTP write) halts on
+/// `DbError::QueryCancelled` / HTTP 499 / `X-TrajectDB-Error-Class: cancelled` instead of
+/// recording a `QueryExec` / client error and advancing. Below it, replicated apply keeps the
+/// legacy advancing behavior.
+pub const LEVEL_QUERY_CANCELLED_HALTS_APPLY: u32 = 2;
+
+/// First level at which Multi-Raft apply refuses to merge derived subqueries or trigger scalar
+/// fast-paths when a SELECT contains a row-multiplying function (`arrayJoin`, `unnest`, etc.).
+/// Below it, replicated apply preserves the earlier planner behaviour for mixed-version parity.
+pub const LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE: u32 = 2;
+
+/// First level at which backtick-quoted SQL text lexes as `Token::QuotedIdent` and header
+/// trimming strips backticks on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)`
+/// arguments. Below it, Multi-Raft apply keeps the earlier rule where backticks lex as plain
+/// `Token::Ident` (so `` `true` ``, `` `false` ``, `` `null` ``, `` `case` ``, `` `array` ``,
+/// `` `date` ``, `` `timestamp` `` and `` `interval` `` retain keyword meaning, unparseable
+/// clauses such as `INSERT ... SELECT \`order\`` are refused, and legacy backtick-wrapped
+/// materialized view names keep their literal backticks).
+pub const LEVEL_BACKTICK_QUOTED_IDENT: u32 = 2;
+
+/// First level at which Multi-Raft apply estimates missing span `cost_usd` using the updated
+/// per-model pricing table (`lookup_pricing`: `o3`, `o1`, `claude-opus-4-5`/`4-6`,
+/// `claude-haiku-4-5`/`5-5`, `claude-3-haiku`, `gpt-4.1`/`gpt-4.1-mini`, `gpt-5`/`gpt-5-mini`,
+/// `gemini-2.5-flash`, `gemini-2.0`/`1.5` flash tiers, and snapshot-boundary matching), as a
+/// direct write does. Below it, apply preserves the previous dev/level-1 pricing table
+/// (`estimate_cost_usd_v1`) for level-1 entries rather than adopting the level-2 per-model rates.
+pub const LEVEL_PER_MODEL_PRICING: u32 = 2;
+
+/// First level at which Multi-Raft apply evaluates IEEE-754 `NaN` comparisons and exact
+/// `Int64`-vs-`Float64` pushdown comparisons in SQL predicates (`=`, `!=`, `<`, `<=`, `>`, `>=`,
+/// `BETWEEN`, `IN`, `NOT IN`, tuple equality, `val_eq_sql`, and column-to-column comparisons)
+/// using standard IEEE unordered rules (`!=` true, ordered comparisons and `=` false) and exact
+/// integer-float ordering, matching direct queries. Below it, apply keeps the earlier total-order
+/// `NaN` and lossy `as f64` pushdown rules so replicated DML statements delete and update
+/// identical rows during a rolling upgrade.
 pub const LEVEL_IEEE_NAN_COMPARISONS: u32 = 2;
 
 /// First level at which Multi-Raft apply computes `users.avg_score`, `users.score_count`,
@@ -165,9 +200,22 @@ pub const LEVEL_NUMERIC_ONLY_ROLLUP_SCORES: u32 = 2;
 /// First level at which Multi-Raft apply computes exact distinct `trace_count`,
 /// `conversation_count`, and `session_count` on the `users` and `conversations` columnar rollup
 /// paths using exact sets, matching direct queries. Below it, apply keeps the earlier
-/// deterministic HyperLogLog sketches so replicated DML subqueries compute identical results
-/// during a rolling upgrade.
+/// deterministic HyperLogLog sketches and HLL memory reservations so replicated DML subqueries
+/// compute identical results during a rolling upgrade.
 pub const LEVEL_EXACT_ROLLUP_DISTINCT_COUNTS: u32 = 2;
+
+/// First level at which Multi-Raft apply uses step-prefix Merkle divergence detection across
+/// mid-trajectory prompt rewrites in `diff_trajectories_merkle` (`DIVERGENCE_POINT`, `MERKLE_LCA`,
+/// `MERKLE_PREFIX_SHARE`, `DIFF TRAJECTORY`), matching direct queries. Below it, apply compares
+/// only each trace's deepest prompt DAG head so replicated DML subqueries compute identical
+/// results during a rolling upgrade.
+pub const LEVEL_MERKLE_STEP_PREFIX_DIFF: u32 = 2;
+
+/// First level at which Multi-Raft apply fails `RELOAD DICTIONARY` / `SYSTEM RELOAD DICTIONARY`
+/// when a table-backed dictionary's source table does not resolve, matching direct statements.
+/// Below it, apply keeps the earlier timestamp-bump no-op so mixed-version replicas record
+/// identical outcomes during a rolling upgrade.
+pub const LEVEL_DICT_MISSING_SOURCE_RELOAD: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
@@ -202,6 +250,7 @@ std::thread_local! {
     static WORKER_LEGACY_IEEE_NAN_COMPARISONS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_NUMERIC_ONLY_ROLLUP_SCORES: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_EXACT_ROLLUP_DISTINCT_COUNTS: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MERKLE_STEP_PREFIX_DIFF: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -210,6 +259,12 @@ std::thread_local! {
     /// separate from `CURRENT_APPLY_LEVEL` and `in_replicated_apply` so no unrelated apply-level
     /// gate on pool workers changes at level 1.
     static WORKER_LEGACY_PAYLOAD_CLASSIFIER: Cell<bool> = const { Cell::new(false) };
+    /// Worker-side flag forwarding only `range()` level-1 truncation onto scoped morsel workers
+    /// so no unrelated apply-level gate on worker threads changes at level 1.
+    static WORKER_LEGACY_RANGE_TRUNCATE: Cell<bool> = const { Cell::new(false) };
+    /// Worker-side flag forwarding only "skip eval memory budget during replicated apply" onto
+    /// scoped morsel workers so node-local `max_query_memory_bytes` never diverges replicas.
+    static WORKER_SKIP_EVAL_BUDGET: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Snapshot of the calling thread's dedicated worker-forwarded flags for propagation into scoped
@@ -222,6 +277,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_ieee_nan_comparisons: bool,
     legacy_numeric_only_rollup_scores: bool,
     legacy_exact_rollup_distinct_counts: bool,
+    legacy_merkle_step_prefix_diff: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -233,6 +289,7 @@ impl ApplyContextSnapshot {
             || self.legacy_ieee_nan_comparisons
             || self.legacy_numeric_only_rollup_scores
             || self.legacy_exact_rollup_distinct_counts
+            || self.legacy_merkle_step_prefix_diff
     }
 }
 
@@ -284,6 +341,22 @@ pub(crate) fn legacy_exact_rollup_distinct_counts_active() -> bool {
         || WORKER_LEGACY_EXACT_ROLLUP_DISTINCT_COUNTS.with(Cell::get)
 }
 
+/// Returns `true` when `diff_trajectories_merkle` must use level-1 legacy deepest-head comparison
+/// (without step-prefix divergence scanning) on this thread or on a scoped worker executing on its
+/// behalf.
+#[inline]
+pub(crate) fn legacy_merkle_step_prefix_diff_active() -> bool {
+    replicated_apply_below(LEVEL_MERKLE_STEP_PREFIX_DIFF)
+        || WORKER_LEGACY_MERKLE_STEP_PREFIX_DIFF.with(Cell::get)
+}
+
+/// Returns `true` when `RELOAD DICTIONARY` / `SYSTEM RELOAD DICTIONARY` on a missing table source
+/// must preserve level-1 legacy timestamp-bump behavior.
+#[inline]
+pub(crate) fn legacy_dict_missing_source_reload_active() -> bool {
+    replicated_apply_below(LEVEL_DICT_MISSING_SOURCE_RELOAD)
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]
@@ -295,6 +368,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_ieee_nan_comparisons: legacy_ieee_nan_comparisons_active(),
         legacy_numeric_only_rollup_scores: legacy_numeric_only_rollup_scores_active(),
         legacy_exact_rollup_distinct_counts: legacy_exact_rollup_distinct_counts_active(),
+        legacy_merkle_step_prefix_diff: legacy_merkle_step_prefix_diff_active(),
     }
 }
 
@@ -308,6 +382,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_ieee_nan: bool,
         prev_rollup_scores: bool,
         prev_rollup_distinct: bool,
+        prev_merkle_step_prefix: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -318,6 +393,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_NUMERIC_ONLY_ROLLUP_SCORES.with(|c| c.set(self.prev_rollup_scores));
             WORKER_LEGACY_EXACT_ROLLUP_DISTINCT_COUNTS
                 .with(|c| c.set(self.prev_rollup_distinct));
+            WORKER_LEGACY_MERKLE_STEP_PREFIX_DIFF.with(|c| c.set(self.prev_merkle_step_prefix));
         }
     }
     let _restore = Restore {
@@ -331,6 +407,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_numeric_only_rollup_scores)),
         prev_rollup_distinct: WORKER_LEGACY_EXACT_ROLLUP_DISTINCT_COUNTS
             .with(|c| c.replace(ctx.legacy_exact_rollup_distinct_counts)),
+        prev_merkle_step_prefix: WORKER_LEGACY_MERKLE_STEP_PREFIX_DIFF
+            .with(|c| c.replace(ctx.legacy_merkle_step_prefix_diff)),
     };
     f()
 }
@@ -400,6 +478,53 @@ pub(crate) fn with_worker_apply_level_state<R>(
         prev_legacy_classifier: WORKER_LEGACY_PAYLOAD_CLASSIFIER
             .with(|c| c.replace(state.legacy_payload_classifier)),
     };
+    f()
+}
+
+/// Returns `true` when `range()` must apply its legacy 100,000-element truncation (either on the
+/// applying thread below [`LEVEL_RANGE_UNTRUNCATED`], or on a scoped worker-pool thread executing
+/// a task for such a caller).
+pub(crate) fn legacy_range_truncate_active() -> bool {
+    if replicated_apply_below(LEVEL_RANGE_UNTRUNCATED) {
+        return true;
+    }
+    WORKER_LEGACY_RANGE_TRUNCATE.with(Cell::get)
+}
+
+/// Run `f` with this worker thread's [`legacy_range_truncate_active`] flag set to `legacy`,
+/// restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_range_truncate<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_RANGE_TRUNCATE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_LEGACY_RANGE_TRUNCATE.with(|c| c.replace(legacy)));
+    f()
+}
+
+/// Returns `true` when eval memory budget checks must be skipped because this thread (or its
+/// scoped worker-pool caller) is applying a replicated Multi-Raft log entry.
+pub(crate) fn skip_eval_budget_active() -> bool {
+    if crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    {
+        return true;
+    }
+    WORKER_SKIP_EVAL_BUDGET.with(Cell::get)
+}
+
+/// Run `f` with this worker thread's [`skip_eval_budget_active`] flag set to `skip`,
+/// restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_skip_eval_budget<R>(skip: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_SKIP_EVAL_BUDGET.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_SKIP_EVAL_BUDGET.with(|c| c.replace(skip)));
     f()
 }
 

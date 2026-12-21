@@ -491,17 +491,28 @@ pub fn diff_trajectories_merkle(
 
         // Check whether earlier chronologically aligned DAG steps shared an identical context
         // head before a mid-trajectory prompt rewrite (such as changing the system prompt) broke
-        // the Merkle root on later turns.
-        let dag_spans_a: Vec<&Span> = ordered_a
-            .iter()
-            .copied()
-            .filter(|s| s.context_dag_head.is_some())
-            .collect();
-        let dag_spans_b: Vec<&Span> = ordered_b
-            .iter()
-            .copied()
-            .filter(|s| s.context_dag_head.is_some())
-            .collect();
+        // the Merkle root on later turns. Gated behind apply level 2 so level-1 replicated DML
+        // subqueries preserve baseline deepest-head comparison semantics.
+        let use_step_prefix =
+            !crate::cluster::apply_level::legacy_merkle_step_prefix_diff_active();
+        let dag_spans_a: Vec<&Span> = if use_step_prefix {
+            ordered_a
+                .iter()
+                .copied()
+                .filter(|s| s.context_dag_head.is_some())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let dag_spans_b: Vec<&Span> = if use_step_prefix {
+            ordered_b
+                .iter()
+                .copied()
+                .filter(|s| s.context_dag_head.is_some())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut shared_dag_steps = 0usize;
         let max_shared_steps = dag_spans_a.len().min(dag_spans_b.len());
         while shared_dag_steps < max_shared_steps
@@ -515,7 +526,7 @@ pub fn diff_trajectories_merkle(
         let total_tokens_b: u64 = chain_b.iter().map(|n| n.approx_tokens as u64).sum();
         let denom = total_tokens_a.max(total_tokens_b).max(1) as f64;
 
-        let shared_step_chain = if shared_dag_steps > 0 {
+        let shared_step_chain = if use_step_prefix && shared_dag_steps > 0 {
             let shared_head = dag_spans_a[shared_dag_steps - 1]
                 .context_dag_head
                 .expect("filtered to Some");

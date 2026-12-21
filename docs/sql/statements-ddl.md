@@ -432,7 +432,7 @@ DROP DICTIONARY [ IF EXISTS ] <dict_name> [ ON CLUSTER <cluster> ];
 | Source Type | Behavior & Security |
 | :--- | :--- |
 | `CLICKHOUSE(TABLE '<t>')` | Loads rows from a custom table in TrajectDB and auto-refreshes when `LIFETIME` expires. |
-| `FILE(PATH '<p>' FORMAT 'JSONEachRow')` | **Admin-only.** Path is strictly validated against canonicalized `allowed_file_dirs`, non-regular files (devices/FIFOs) are rejected, and file reads are capped at **32 MiB** outside store locks. |
+| `FILE(PATH '<p>' FORMAT 'JSONEachRow')` | **Admin-only.** Disabled by default until `trajectdb serve` is configured with `--dictionary-allowed-file-dirs` (or `TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS`). Path is strictly validated against canonicalized `allowed_file_dirs`, non-regular files (devices/FIFOs) are rejected, and file reads are capped at **32 MiB** outside store locks. |
 | `INLINE()` (default if omitted) | Populated directly via `INSERT INTO <dict>`, `INSERT INTO <dict> FORMAT JSONEachRow`, or `POST /api/v1/dictionaries/<name>/rows`. |
 
 ### Example

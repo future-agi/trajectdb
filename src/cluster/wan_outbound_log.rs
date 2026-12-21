@@ -566,6 +566,168 @@ impl WanOutboundLog {
         self.end_offset = offset;
         Ok(Some(moved))
     }
+
+    /// Replace every retained record matching `should_scrub` with the replacement returned by
+    /// `make_replacement`, keeping dense sequence numbers continuous and rewriting affected
+    /// durable segments atomically on disk.
+    ///
+    /// Returns `Ok(None)` without rewriting anything when no retained record matches. Otherwise
+    /// returns `Ok(Some((scrubbed_count, moved_offsets)))`, where `moved_offsets` maps each
+    /// retained sequence in `offsets_for` (and `first_seq - 1`) to its updated logical end offset.
+    pub fn scrub_records(
+        &mut self,
+        offsets_for: &[u64],
+        mut should_scrub: impl FnMut(&WanWalRecord) -> bool,
+        mut make_replacement: impl FnMut(&WanWalRecord) -> WanWalRecord,
+    ) -> Result<Option<(usize, HashMap<u64, u64>)>> {
+        let (first_seq, next_seq, first_offset) =
+            (self.first_seq, self.next_seq, self.first_offset);
+        let wanted: HashSet<u64> = offsets_for.iter().copied().collect();
+        match &mut self.backend {
+            Backend::Memory(q) => {
+                let mut scrubbed = 0usize;
+                for r in q.iter_mut() {
+                    if should_scrub(&r.record) {
+                        let repl = make_replacement(&r.record);
+                        let json_len = repl.to_json().to_canonical_string().len();
+                        if json_len > MAX_WAN_LOG_RECORD_BYTES {
+                            return Err(record_too_large(json_len));
+                        }
+                        r.record = repl;
+                        r.json_len = json_len;
+                        scrubbed += 1;
+                    }
+                }
+                if scrubbed == 0 {
+                    return Ok(None);
+                }
+                let mut moved: HashMap<u64, u64> = HashMap::new();
+                if let Some(before_first) = first_seq.checked_sub(1)
+                    && wanted.contains(&before_first)
+                {
+                    moved.insert(before_first, first_offset);
+                }
+                let mut offset = first_offset;
+                for r in q.iter_mut() {
+                    offset = offset.saturating_add(FRAME_HEADER_LEN + r.json_len as u64);
+                    r.end_offset = offset;
+                    if wanted.contains(&r.seq) {
+                        moved.insert(r.seq, offset);
+                    }
+                }
+                self.end_offset = offset;
+                Ok(Some((scrubbed, moved)))
+            }
+            Backend::Disk(d) => {
+                if d.segments.is_empty() {
+                    return Ok(None);
+                }
+                let flags = if d.key_ring.is_some() {
+                    SEGMENT_FLAG_ENCRYPTED
+                } else {
+                    0
+                };
+                let mut scrubbed = 0usize;
+                let mut any_rewritten = false;
+                let mut moved: HashMap<u64, u64> = HashMap::new();
+                if let Some(before_first) = first_seq.checked_sub(1)
+                    && wanted.contains(&before_first)
+                {
+                    moved.insert(before_first, first_offset);
+                }
+                let mut offset = first_offset;
+                for idx in 0..d.segments.len() {
+                    let (path, seg_first_seq, orig_first_offset, file_len) = {
+                        let s = &d.segments[idx];
+                        (s.path.clone(), s.first_seq, s.first_offset, s.file_len)
+                    };
+                    let seg_end_seq = d
+                        .segments
+                        .get(idx + 1)
+                        .map(|n| n.first_seq)
+                        .unwrap_or(next_seq);
+                    let expected = seg_end_seq.saturating_sub(seg_first_seq);
+                    let payloads = read_segment_payloads(&path, file_len)?;
+                    if payloads.len() as u64 != expected {
+                        return Err(DbError::Corruption(format!(
+                            "WAN outbound log segment '{}' holds {} records where {expected} were expected",
+                            path.display(),
+                            payloads.len()
+                        )));
+                    }
+                    let mut seg_changed = false;
+                    let mut out_payloads: Vec<Vec<u8>> = Vec::with_capacity(payloads.len());
+                    for raw_payload in payloads {
+                        let (_, rec) = decode_payload(&raw_payload, d.key_ring.as_ref())?;
+                        if should_scrub(&rec) {
+                            let repl = make_replacement(&rec);
+                            let plain = repl.to_json().to_canonical_string().into_bytes();
+                            if plain.len() > MAX_WAN_LOG_RECORD_BYTES {
+                                return Err(record_too_large(plain.len()));
+                            }
+                            let sealed = match &d.key_ring {
+                                Some(kr) => kr.encrypt(LOG_AEAD_AAD, &plain)?,
+                                None => plain,
+                            };
+                            if sealed.len() > MAX_WAN_LOG_RECORD_BYTES {
+                                return Err(record_too_large(sealed.len()));
+                            }
+                            out_payloads.push(sealed);
+                            seg_changed = true;
+                            scrubbed += 1;
+                        } else {
+                            out_payloads.push(raw_payload);
+                        }
+                    }
+                    let seg_first_offset = offset;
+                    let header_shifted = seg_first_offset != orig_first_offset;
+                    if seg_changed || header_shifted {
+                        let mut buf: Vec<u8> =
+                            Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+                        buf.extend_from_slice(&encode_segment_header(
+                            seg_first_seq,
+                            seg_first_offset,
+                            flags,
+                        ));
+                        for (i, payload) in out_payloads.iter().enumerate() {
+                            let len = u32::try_from(payload.len())
+                                .map_err(|_| record_too_large(payload.len()))?;
+                            buf.extend_from_slice(&len.to_le_bytes());
+                            buf.extend_from_slice(&crc32c(payload).to_le_bytes());
+                            buf.extend_from_slice(payload);
+                            offset = offset.saturating_add(FRAME_HEADER_LEN + payload.len() as u64);
+                            let seq = seg_first_seq + i as u64;
+                            if wanted.contains(&seq) {
+                                moved.insert(seq, offset);
+                            }
+                        }
+                        replace_file_synced(&path, &buf)?;
+                        let s = &mut d.segments[idx];
+                        s.first_offset = seg_first_offset;
+                        s.file_len = buf.len() as u64;
+                        any_rewritten = true;
+                    } else {
+                        for (i, payload) in out_payloads.iter().enumerate() {
+                            offset = offset.saturating_add(FRAME_HEADER_LEN + payload.len() as u64);
+                            let seq = seg_first_seq + i as u64;
+                            if wanted.contains(&seq) {
+                                moved.insert(seq, offset);
+                            }
+                        }
+                    }
+                }
+                if scrubbed == 0 {
+                    return Ok(None);
+                }
+                if any_rewritten {
+                    sync_dir(&d.dir);
+                    d.read_hints.clear();
+                }
+                self.end_offset = offset;
+                Ok(Some((scrubbed, moved)))
+            }
+        }
+    }
 }
 
 impl DiskLog {
@@ -1285,5 +1447,96 @@ mod tests {
         assert!(segment_files(&lone).is_empty());
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&lone);
+    }
+
+    #[test]
+    fn scrub_records_rewrites_memory_and_disk_segments_and_updates_offsets() {
+        let skipped = |r: &WanWalRecord| WanWalRecord {
+            lsn: r.lsn,
+            tenant_id: r.tenant_id.clone(),
+            stamp: r.stamp.clone(),
+            vector_clock: RegionVectorClock::new(),
+            op: WanRecordOp::Skipped,
+        };
+
+        // In-memory log
+        let mut mem = WanOutboundLog::in_memory();
+        let mut r1 = rec(1, 20);
+        r1.tenant_id = "keep-tenant".into();
+        let mut r2 = rec(2, 80);
+        r2.tenant_id = "erase-secret-marker".into();
+        let mut r3 = rec(3, 20);
+        r3.tenant_id = "keep-tenant".into();
+        mem.append(&[r1.clone(), r2.clone(), r3.clone()]).unwrap();
+        let before_end = mem.end_offset();
+        let (n, moved) = mem
+            .scrub_records(&[0, 1, 2, 3], |r| r.lsn == 2, skipped)
+            .unwrap()
+            .expect("record 2 matched");
+        assert_eq!(n, 1);
+        assert!(mem.end_offset() < before_end);
+        assert_eq!(moved.get(&3u64), Some(&mem.end_offset()));
+        let entries = mem.read_from(1, 10).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(entries[1].record.op, WanRecordOp::Skipped));
+        assert_eq!(entries[2].end_offset, mem.end_offset());
+
+        // Plaintext and encrypted multi-segment durable logs
+        for kr in [None, Some(KeyRing::new(1, [0x42u8; 32]))] {
+            let label = if kr.is_some() { "scrub_enc" } else { "scrub_plain" };
+            let dir = temp_dir(label);
+            let mut log =
+                WanOutboundLog::open_dir_with_segment_bytes(&dir, kr.clone(), 1, 0, 220).unwrap();
+            let mut s1 = rec(1, 120);
+            s1.tenant_id = "keep-1".into();
+            let mut s2 = rec(2, 120);
+            if let WanRecordOp::TableRowUpsert { ref mut row, .. } = s2.op {
+                row.insert(
+                    "v".into(),
+                    JsonValue::String("SENSITIVE_ERASE_PAYLOAD_9876543210".into()),
+                );
+            }
+            let mut s3 = rec(3, 120);
+            s3.tenant_id = "keep-3".into();
+            log.append(&[s1]).unwrap();
+            log.append(&[s2]).unwrap();
+            log.append(&[s3]).unwrap();
+            assert_eq!(segment_files(&dir).len(), 3);
+
+            assert!(log
+                .scrub_records(&[1, 2, 3], |_| false, skipped)
+                .unwrap()
+                .is_none());
+
+            let (count, moved) = log
+                .scrub_records(&[0, 1, 2, 3], |r| r.lsn == 2, skipped)
+                .unwrap()
+                .expect("record 2 scrubbed");
+            assert_eq!(count, 1);
+            assert_eq!(moved.get(&0u64), Some(&log.first_offset()));
+            assert_eq!(moved.get(&3u64), Some(&log.end_offset()));
+            for seg in segment_files(&dir) {
+                let raw = fs::read(&seg).unwrap();
+                assert!(
+                    !raw.windows(24)
+                        .any(|w| w == b"SENSITIVE_ERASE_PAYLOAD_"),
+                    "scrubbed payload must not remain on disk in {}",
+                    seg.display()
+                );
+            }
+            drop(log);
+
+            let mut reopened =
+                WanOutboundLog::open_dir_with_segment_bytes(&dir, kr, 1, 0, 220).unwrap();
+            assert_eq!(reopened.first_seq(), 1);
+            assert_eq!(reopened.next_seq(), 4);
+            let entries = reopened.read_from(1, 10).unwrap();
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[0].record.lsn, 1);
+            assert!(matches!(entries[1].record.op, WanRecordOp::Skipped));
+            assert_eq!(entries[2].record.lsn, 3);
+            assert_eq!(entries[2].end_offset, reopened.end_offset());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -163,6 +163,50 @@ fn nan_float64_comparisons_match_ieee_direct_and_wrapped() {
             vec![1, 3, 7, 8],
             "{phase}: a NOT BETWEEN 0 AND 10"
         );
+        // Expression IN / NOT IN lists, tuple equality, subqueries, and HAVING with NaN.
+        assert_eq!(
+            fetch_ks("a NOT IN (b)"),
+            vec![1, 2, 3, 4, 5, 7],
+            "{phase}: a NOT IN (b)"
+        );
+        assert_eq!(fetch_ks("a IN (b)"), vec![6, 8], "{phase}: a IN (b)");
+        assert_eq!(
+            fetch_ks("NOT (a IN (b))"),
+            vec![1, 2, 3, 4, 5, 7],
+            "{phase}: NOT (a IN (b))"
+        );
+        assert_eq!(
+            fetch_ks("(a, k) != (b, k)"),
+            vec![1, 2, 3, 4, 5, 7],
+            "{phase}: (a, k) != (b, k)"
+        );
+        assert_eq!(
+            fetch_ks("(a, k) = (b, k)"),
+            vec![6, 8],
+            "{phase}: (a, k) = (b, k)"
+        );
+        assert_eq!(
+            fetch_ks("a IN (SELECT b FROM fc)"),
+            vec![2, 4, 5, 6, 8],
+            "{phase}: a IN (SELECT b FROM fc)"
+        );
+        assert_eq!(
+            fetch_ks("a NOT IN (SELECT b FROM fc)"),
+            vec![1, 3, 7],
+            "{phase}: a NOT IN (SELECT b FROM fc)"
+        );
+        let having_not_in: Vec<i64> = db
+            .query("SELECT k FROM fc GROUP BY k, a, b HAVING a NOT IN (b) ORDER BY k")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            having_not_in,
+            vec![1, 2, 3, 4, 5, 7],
+            "{phase}: HAVING a NOT IN (b)"
+        );
         // Projection-level IEEE evaluation, val_eq_sql callers, and Int64 > 2^53 precision.
         let proj = db
             .query("SELECT k, a != a, a = a, a != b FROM fc WHERE k IN (1, 3, 6) ORDER BY k")
@@ -1236,46 +1280,104 @@ fn apply_level_2_gates_nan_rollup_scores_and_exact_counts() {
         )
         .unwrap();
 
-    // Level 1 keeps legacy wrapped total-order comparison (NaN == NaN, NaN > 1.0) and legacy
-    // direct a != b dropping NaN rows.
-    {
-        let _lvl1 = ApplyLevelScope::enter(1);
-        let wrapped_gt: Vec<i64> = db
-            .query("SELECT k FROM nf WHERE coalesce(a, a) > coalesce(b, b) ORDER BY k")
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].as_i64().unwrap())
-            .collect();
-        assert_eq!(wrapped_gt, vec![1, 3], "level-1 keeps legacy wrapped NaN > 1.0");
-        let direct_neq: Vec<i64> = db
-            .query("SELECT k FROM nf WHERE a != b ORDER BY k")
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].as_i64().unwrap())
-            .collect();
-        assert_eq!(direct_neq, vec![3], "level-1 keeps legacy direct a != b");
-    }
-    // Level 2 activates IEEE NaN rules on both paths.
-    {
-        let _lvl2 = ApplyLevelScope::enter(2);
-        let wrapped_gt: Vec<i64> = db
-            .query("SELECT k FROM nf WHERE coalesce(a, a) > coalesce(b, b) ORDER BY k")
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].as_i64().unwrap())
-            .collect();
-        assert_eq!(wrapped_gt, vec![3], "level-2 uses IEEE NaN > 1.0");
-        let direct_neq: Vec<i64> = db
-            .query("SELECT k FROM nf WHERE a != b ORDER BY k")
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].as_i64().unwrap())
-            .collect();
-        assert_eq!(direct_neq, vec![1, 2, 3], "level-2 uses IEEE a != b");
+    // 1. IEEE NaN & exact Int64-vs-Float64 comparisons apply-level gate (both memtable & flushed).
+    db.query("CREATE TABLE ifc_gate (k Int64, iv Int64, fv Float64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.custom_tables()
+        .insert_rows(
+            "ifc_gate",
+            vec![BTreeMap::from([
+                ("k".into(), JsonValue::Int(1)),
+                ("iv".into(), JsonValue::Int((1i64 << 53) + 1)),
+                ("fv".into(), JsonValue::Float((1i64 << 53) as f64)),
+            ])],
+        )
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_all().unwrap();
+        }
+        // Level 1 keeps legacy wrapped total-order comparison (NaN == NaN, NaN > 1.0), legacy
+        // direct a != b dropping NaN rows, and legacy lossy (i64 as f64) pushdown comparison.
+        {
+            let _lvl1 = ApplyLevelScope::enter(1);
+            let wrapped_gt: Vec<i64> = db
+                .query("SELECT k FROM nf WHERE coalesce(a, a) > coalesce(b, b) ORDER BY k")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                wrapped_gt,
+                vec![1, 3],
+                "{phase}: level-1 keeps legacy wrapped NaN > 1.0"
+            );
+            let direct_neq: Vec<i64> = db
+                .query("SELECT k FROM nf WHERE a != b ORDER BY k")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                direct_neq,
+                vec![3],
+                "{phase}: level-1 keeps legacy direct a != b"
+            );
+            let int_float_gt: Vec<i64> = db
+                .query("SELECT k FROM ifc_gate WHERE iv > fv ORDER BY k")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert!(
+                int_float_gt.is_empty(),
+                "{phase}: level-1 keeps legacy lossy i64-as-f64 pushdown: {int_float_gt:?}"
+            );
+        }
+        // Level 2 activates IEEE NaN rules and exact Int64-vs-Float64 ordering on both paths.
+        {
+            let _lvl2 = ApplyLevelScope::enter(2);
+            let wrapped_gt: Vec<i64> = db
+                .query("SELECT k FROM nf WHERE coalesce(a, a) > coalesce(b, b) ORDER BY k")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                wrapped_gt,
+                vec![3],
+                "{phase}: level-2 uses IEEE NaN > 1.0"
+            );
+            let direct_neq: Vec<i64> = db
+                .query("SELECT k FROM nf WHERE a != b ORDER BY k")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                direct_neq,
+                vec![1, 2, 3],
+                "{phase}: level-2 uses IEEE a != b"
+            );
+            let int_float_gt: Vec<i64> = db
+                .query("SELECT k FROM ifc_gate WHERE iv > fv ORDER BY k")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                int_float_gt,
+                vec![1],
+                "{phase}: level-2 uses exact Int64 vs Float64 pushdown"
+            );
+        }
     }
 
     // 2. Numeric-only rollup scores apply-level gate (level 1 effective_numeric vs level 2 value_num).
@@ -1309,22 +1411,93 @@ fn apply_level_2_gates_nan_rollup_scores_and_exact_counts() {
     })
     .unwrap();
 
-    // 3. Exact distinct rollup counts apply-level gate (level 1 HLL vs level 2 exact).
-    let mut batch = Vec::with_capacity(1_200);
-    for i in 0..1_200u64 {
+    // 3. Exact distinct rollup counts apply-level gate (level 1 deterministic HLL vs level 2 exact).
+    let mut expected_traces_hll = trajectdb::cluster::hll::HllSketch::new();
+    let mut expected_convs_hll = trajectdb::cluster::hll::HllSketch::new();
+    let mut batch = Vec::with_capacity(3_000);
+    for i in 0..3_000u64 {
+        let mut tid_bytes = [0u8; 16];
+        tid_bytes[0..8].copy_from_slice(&(i + 1).to_be_bytes());
+        tid_bytes[8..16].copy_from_slice(&0xA55A_5AA5_1234_5678u64.to_be_bytes());
+        let tid = TraceId(tid_bytes);
+        let sess = format!("sess-{}", i % 1_500);
+        expected_traces_hll.insert_bytes(&tid.0);
+        expected_convs_hll.insert_str(&sess);
         batch.push(Span {
-            trace_id: TraceId::new_random(),
+            trace_id: tid,
             span_id: SpanId::new_random(),
             name: "op".into(),
             user_id: "u_heavy".into(),
-            session_id: format!("sess-{}", i % 600),
+            session_id: sess,
             start_ns: now + i * 1_000,
             end_ns: now + i * 1_000 + 50,
             ..Span::default()
         });
     }
+    let expected_hll_tc = expected_traces_hll.estimate() as i64;
+    let expected_hll_cc = expected_convs_hll.estimate() as i64;
+    assert_ne!(
+        expected_hll_tc, 3_000,
+        "fixture must distinguish HLL trace_count from exact 3000"
+    );
+    assert_ne!(
+        expected_hll_cc, 1_500,
+        "fixture must distinguish HLL conversation_count from exact 1500"
+    );
     db.ingest_spans(batch).unwrap();
     db.flush().unwrap();
+
+    // 4. Merkle step-prefix divergence apply-level gate (level 1 deepest-head vs level 2 step-prefix).
+    let tid_ma = TraceId::new_random();
+    let tid_mb = TraceId::new_random();
+    for (tid, rewrite_step5) in [(tid_ma, false), (tid_mb, true)] {
+        let root_sid = SpanId::new_random();
+        let mut mspans = vec![Span {
+            trace_id: tid,
+            span_id: root_sid,
+            name: "agent".into(),
+            kind: SpanKind::Agent,
+            start_ns: now,
+            end_ns: now + 10_000,
+            ..Span::default()
+        }];
+        for step in 1..=6u32 {
+            let sys = if rewrite_step5 && step >= 5 {
+                "You are a terse assistant."
+            } else {
+                "You are a helpful assistant."
+            };
+            let mut msgs = vec![ChatMessage::new("system", sys)];
+            for turn in 1..=step {
+                msgs.push(ChatMessage::new("user", format!("turn {turn}")));
+                if turn < step {
+                    msgs.push(ChatMessage::new("assistant", format!("reply {turn}")));
+                }
+            }
+            mspans.push(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                parent_span_id: Some(root_sid),
+                name: format!("chat-step-{step}"),
+                kind: SpanKind::Llm,
+                step_index: step,
+                input_messages: msgs,
+                start_ns: now + u64::from(step) * 1_000,
+                end_ns: now + u64::from(step) * 1_000 + 500,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(mspans).unwrap();
+    }
+    let merkle_sql = format!(
+        "SELECT MERKLE_LCA('{}', '{}'), DIVERGENCE_POINT('{}', '{}'), MERKLE_PREFIX_SHARE('{}', '{}')",
+        tid_ma.to_hex(),
+        tid_mb.to_hex(),
+        tid_ma.to_hex(),
+        tid_mb.to_hex(),
+        tid_ma.to_hex(),
+        tid_mb.to_hex()
+    );
 
     {
         let _lvl1 = ApplyLevelScope::enter(1);
@@ -1337,10 +1510,25 @@ fn apply_level_2_gates_nan_rollup_scores_and_exact_counts() {
         let r_heavy = db
             .query("SELECT trace_count, conversation_count FROM users WHERE user_id = 'u_heavy'")
             .unwrap();
-        // Level-1 uses HLL above 512 (deterministic estimate, distinct from exact 1200/600 or at least
-        // exercises the HLL branch without error).
-        let tc = r_heavy.rows[0][0].as_i64().unwrap();
-        assert!((1100..=1300).contains(&tc), "level-1 HLL estimate sanity: {tc}");
+        assert_eq!(
+            r_heavy.rows[0][0].as_i64().unwrap(),
+            expected_hll_tc,
+            "level-1 must return exact HLL trace_count estimate (distinct from 3000)"
+        );
+        assert_eq!(
+            r_heavy.rows[0][1].as_i64().unwrap(),
+            expected_hll_cc,
+            "level-1 must return exact HLL conversation_count estimate (distinct from 1500)"
+        );
+
+        let r_merkle = db.query(&merkle_sql).unwrap();
+        assert_eq!(r_merkle.rows[0][0], JsonValue::Null, "level-1 keeps legacy MERKLE_LCA NULL");
+        assert_eq!(r_merkle.rows[0][1], JsonValue::Int(0), "level-1 keeps legacy DIVERGENCE_POINT 0");
+        assert_eq!(
+            r_merkle.rows[0][2].as_f64().unwrap(),
+            0.0,
+            "level-1 keeps legacy MERKLE_PREFIX_SHARE 0.0"
+        );
     }
     {
         let _lvl2 = ApplyLevelScope::enter(2);
@@ -1353,7 +1541,479 @@ fn apply_level_2_gates_nan_rollup_scores_and_exact_counts() {
         let r_heavy = db
             .query("SELECT trace_count, conversation_count FROM users WHERE user_id = 'u_heavy'")
             .unwrap();
-        assert_eq!(r_heavy.rows[0][0], JsonValue::Int(1200));
-        assert_eq!(r_heavy.rows[0][1], JsonValue::Int(600));
+        assert_eq!(r_heavy.rows[0][0], JsonValue::Int(3_000));
+        assert_eq!(r_heavy.rows[0][1], JsonValue::Int(1_500));
+
+        let r_merkle = db.query(&merkle_sql).unwrap();
+        assert!(
+            matches!(r_merkle.rows[0][0], JsonValue::String(_)),
+            "level-2 returns shared step-prefix MERKLE_LCA"
+        );
+        assert_eq!(
+            r_merkle.rows[0][1],
+            JsonValue::Int(8),
+            "level-2 returns step-prefix DIVERGENCE_POINT 8"
+        );
+        assert!(
+            r_merkle.rows[0][2].as_f64().unwrap() > 0.0,
+            "level-2 returns positive MERKLE_PREFIX_SHARE"
+        );
+    }
+}
+
+#[test]
+fn attribute_catalog_bounded_lww_and_post_compaction_fast_path() {
+    let dir = TempDir::new("attr_cat_bounded");
+    let mut cfg = DbConfig::new(&dir.0);
+    // Tight 256 KiB budget forces radix partitioning on 3,000 versioned spans
+    // (an unpartitioned 144 B/key map would need > 430 KiB and fail with 429).
+    cfg.max_query_memory_bytes = 256 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+    let now = 1_750_000_000_000_000_000u64;
+
+    let mut tids = Vec::with_capacity(3_000);
+    let mut sids = Vec::with_capacity(3_000);
+    let mut batch1 = Vec::with_capacity(3_000);
+    for i in 0..3_000u64 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        tids.push(tid);
+        sids.push(sid);
+        batch1.push(Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "op".into(),
+            start_ns: now + i * 1_000,
+            end_ns: now + i * 1_000 + 50,
+            attributes: BTreeMap::from([
+                ("project_id".into(), JsonValue::String("P".into())),
+                ("_version".into(), JsonValue::Int(1)),
+                ("k.int".into(), JsonValue::Int(i as i64)),
+            ]),
+            ..Span::default()
+        });
+    }
+    db.ingest_spans(batch1).unwrap();
+    db.flush().unwrap();
+
+    // Supersede 300 spans and tombstone 100 others.
+    let mut batch2 = Vec::with_capacity(400);
+    for i in 0..300usize {
+        batch2.push(Span {
+            trace_id: tids[i],
+            span_id: sids[i],
+            name: "op".into(),
+            start_ns: now + i as u64 * 1_000,
+            end_ns: now + i as u64 * 1_000 + 50,
+            attributes: BTreeMap::from([
+                ("project_id".into(), JsonValue::String("P".into())),
+                ("_version".into(), JsonValue::Int(2)),
+                ("k.int".into(), JsonValue::Int((i + 10_000) as i64)),
+            ]),
+            ..Span::default()
+        });
+    }
+    for i in 300..400usize {
+        batch2.push(Span {
+            trace_id: tids[i],
+            span_id: sids[i],
+            name: "op".into(),
+            start_ns: now + i as u64 * 1_000,
+            end_ns: now + i as u64 * 1_000 + 50,
+            attributes: BTreeMap::from([
+                ("project_id".into(), JsonValue::String("P".into())),
+                ("_version".into(), JsonValue::Int(3)),
+                ("is_deleted".into(), JsonValue::Bool(true)),
+            ]),
+            ..Span::default()
+        });
+    }
+    db.ingest_spans(batch2).unwrap();
+    db.flush().unwrap();
+
+    // Unscoped admin query must succeed under 256 KiB via radix partitioning and match 2,900 live spans.
+    let res = db
+        .query("SELECT attr_key, value_type, non_null_rows FROM attribute_catalog ORDER BY attr_key")
+        .expect("bounded radix-partitioned attribute_catalog must succeed under 256 KiB budget");
+    let map: BTreeMap<String, (String, i64)> = res
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap().to_string(),
+                (r[1].as_str().unwrap().to_string(), r[2].as_i64().unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(map.get("k.int"), Some(&("INT64".to_string(), 2_900)));
+    assert!(!map.contains_key("is_deleted"), "tombstones must not leak is_deleted key");
+
+    // Compact via OPTIMIZE TABLE spans: in-memory lww_tombstones stays non-empty, but
+    // lww_read_dedup_needed clears so unscoped reads return to the O(segments) SA02 fast path.
+    db.query("OPTIMIZE TABLE spans").unwrap();
+    let res_post = db
+        .query("SELECT attr_key, value_type, non_null_rows FROM attribute_catalog ORDER BY attr_key")
+        .unwrap();
+    let map_post: BTreeMap<String, (String, i64)> = res_post
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap().to_string(),
+                (r[1].as_str().unwrap().to_string(), r[2].as_i64().unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(map_post.get("k.int"), Some(&("INT64".to_string(), 2_900)));
+    assert!(!map_post.contains_key("is_deleted"));
+}
+
+#[test]
+fn diff_trajectories_lcs_enforces_query_bounds() {
+    let dir = TempDir::new("diff_lcs_bounds");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.max_query_memory_bytes = 64 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+    let now = 1_750_000_000_000_000_000u64;
+    let tid_a = TraceId::new_random();
+    let tid_b = TraceId::new_random();
+    let mut spans = Vec::with_capacity(500);
+    for (tid, tag) in [(tid_a, "a"), (tid_b, "b")] {
+        for i in 0..250u64 {
+            spans.push(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: format!("step-{tag}-{i}"),
+                output_text: "x".repeat(256),
+                start_ns: now + i * 1_000,
+                end_ns: now + i * 1_000 + 50,
+                ..Span::default()
+            });
+        }
+    }
+    db.ingest_spans(spans).unwrap();
+    let sql = format!("DIFF TRAJECTORIES '{}' VS '{}'", tid_a.to_hex(), tid_b.to_hex());
+    let err = db
+        .query(&sql)
+        .expect_err("DIFF TRAJECTORIES must enforce max_query_memory_bytes");
+    assert!(
+        matches!(err, DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted, got {err:?}"
+    );
+}
+
+#[test]
+fn dictionary_file_source_allowlist_flag_and_security_gates() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+
+    // AC1: `trajectdb serve --help` documents `--dictionary-allowed-file-dirs`.
+    let help = std::process::Command::new(bin)
+        .args(["serve", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "serve --help failed");
+    let help_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&help.stdout),
+        String::from_utf8_lossy(&help.stderr)
+    );
+    assert!(
+        help_text.contains("--dictionary-allowed-file-dirs"),
+        "serve --help must list --dictionary-allowed-file-dirs"
+    );
+
+    let dir = TempDir::new("dict_file_srv");
+    let data_dir = dir.0.join("data");
+    let allowed_dir = dir.0.join("allowed");
+    let outside_dir = dir.0.join("outside");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let good_file = allowed_dir.join("f.json");
+    std::fs::write(
+        &good_file,
+        "{\"k\":\"k1\",\"v\":1.5}\n{\"k\":\"k2\",\"v\":2.5}\n",
+    )
+    .unwrap();
+    let outside_file = outside_dir.join("out.json");
+    std::fs::write(&outside_file, "{\"k\":\"k1\",\"v\":9.9}\n").unwrap();
+    let huge_file = allowed_dir.join("huge.json");
+    {
+        let f = std::fs::File::create(&huge_file).unwrap();
+        f.set_len(33 * 1024 * 1024).unwrap();
+    }
+    #[cfg(unix)]
+    let fifo_path = {
+        let p = allowed_dir.join("pipe.fifo");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&p)
+            .status()
+            .unwrap();
+        assert!(st.success(), "mkfifo failed");
+        p
+    };
+
+    let keys_file = dir.0.join("keys.txt");
+    std::fs::write(&keys_file, "admin:adm_key_594\nwriter:wrt_key_594\n").unwrap();
+
+    // Reserve an ephemeral port.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let bind_addr = format!("127.0.0.1:{port}");
+
+    let child = std::process::Command::new(bin)
+        .args([
+            "serve",
+            "--data",
+            data_dir.to_str().unwrap(),
+            "--bind",
+            &bind_addr,
+            "--api-keys-file",
+            keys_file.to_str().unwrap(),
+            "--dictionary-allowed-file-dirs",
+            allowed_dir.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    struct KillChild(std::process::Child);
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = KillChild(child);
+
+    // Wait for /healthz.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(&bind_addr) {
+            let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            if buf.starts_with("HTTP/1.1 200") {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "trajectdb serve failed to become healthy");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let authed_sql = |key: &str, sql: &str| -> (u16, String) {
+        let mut stream = TcpStream::connect(&bind_addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let body = format!(
+            "{{\"sql\":{}}}",
+            JsonValue::String(sql.to_string())
+        );
+        let req = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {bind_addr}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let resp_body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, resp_body)
+    };
+
+    // Grant non-admin writer role SQL write access so the denial specifically tests FILE admin gate.
+    let _ = authed_sql("adm_key_594", "CREATE ROLE writer");
+    let _ = authed_sql("adm_key_594", "GRANT ALL ON * TO writer");
+
+    // AC2: Admin CREATE DICTIONARY ... SOURCE(FILE(...)) succeeds with 200 and dictGetFloat64 returns 1.5.
+    let create_ok = format!(
+        "CREATE DICTIONARY df (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(MIN 1 MAX 2)",
+        good_file.display()
+    );
+    let (st, body) = authed_sql("adm_key_594", &create_ok);
+    assert_eq!(st, 200, "admin FILE dictionary create failed: {body}");
+    let (st_get, body_get) = authed_sql("adm_key_594", "SELECT dictGetFloat64('df','v','k1')");
+    assert_eq!(st_get, 200, "dictGetFloat64 failed: {body_get}");
+    assert!(
+        body_get.contains("1.5"),
+        "expected dictGetFloat64 to return 1.5, got: {body_get}"
+    );
+
+    // AC3a: Non-admin gets 403.
+    let create_non_admin = format!(
+        "CREATE DICTIONARY df_nonadmin (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)",
+        good_file.display()
+    );
+    let (st_na, body_na) = authed_sql("wrt_key_594", &create_non_admin);
+    assert_eq!(st_na, 403, "non-admin FILE dictionary must return 403: {body_na}");
+
+    // AC3b: Path outside allowed_file_dirs refused with 403.
+    let create_out = format!(
+        "CREATE DICTIONARY df_out (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)",
+        outside_file.display()
+    );
+    let (st_out, body_out) = authed_sql("adm_key_594", &create_out);
+    assert_eq!(st_out, 403, "outside-allowlist FILE dictionary must return 403: {body_out}");
+
+    // AC3c: FIFO refused with 403.
+    #[cfg(unix)]
+    {
+        let create_fifo = format!(
+            "CREATE DICTIONARY df_fifo (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)",
+            fifo_path.display()
+        );
+        let (st_fifo, body_fifo) = authed_sql("adm_key_594", &create_fifo);
+        assert_eq!(st_fifo, 403, "FIFO FILE dictionary must return 403: {body_fifo}");
+    }
+
+    // AC3d: File > 32 MiB refused.
+    let create_huge = format!(
+        "CREATE DICTIONARY df_huge (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)",
+        huge_file.display()
+    );
+    let (st_huge, body_huge) = authed_sql("adm_key_594", &create_huge);
+    assert!(
+        st_huge == 413 || st_huge == 400 || st_huge == 403,
+        "oversized (>32 MiB) FILE dictionary must be refused, got {st_huge}: {body_huge}"
+    );
+}
+
+#[test]
+fn dictionary_reload_missing_dropped_renamed_source_table_errors_and_control() {
+    let dir = TempDir::new("dict_reload_missing");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+        // 1. Dictionary over a missing table: RELOAD & SYSTEM RELOAD must fail naming the table.
+        db.query(
+            "CREATE DICTIONARY dnx (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+             SOURCE(CLICKHOUSE(TABLE 'no_such_table')) LAYOUT(HASHED()) LIFETIME(0)",
+        )
+        .unwrap();
+        for stmt in ["RELOAD DICTIONARY dnx", "SYSTEM RELOAD DICTIONARY dnx"] {
+            let err = db
+                .query(stmt)
+                .expect_err(&format!("{stmt} over missing table must fail"));
+            assert!(
+                matches!(err, DbError::NotFound(ref m) if m.contains("no_such_table")),
+                "{stmt}: expected NotFound naming no_such_table, got {err:?}"
+            );
+        }
+
+        // 2. Source table dropped: RELOAD & SYSTEM RELOAD must fail naming 'dr'.
+        db.query("CREATE TABLE dr (k String, v Float64) ENGINE=MergeTree ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO dr VALUES ('a', 1.0)").unwrap();
+        db.query(
+            "CREATE DICTIONARY ddr (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+             SOURCE(CLICKHOUSE(TABLE 'dr')) LAYOUT(HASHED()) LIFETIME(0)",
+        )
+        .unwrap();
+        db.query("DROP TABLE dr").unwrap();
+        for stmt in ["RELOAD DICTIONARY ddr", "SYSTEM RELOAD DICTIONARY ddr"] {
+            let err = db
+                .query(stmt)
+                .expect_err(&format!("{stmt} after DROP TABLE must fail"));
+            assert!(
+                matches!(err, DbError::NotFound(ref m) if m.contains("dr")),
+                "{stmt}: expected NotFound naming dr, got {err:?}"
+            );
+        }
+
+        // Apply-level-1 keeps legacy no-op; level-2 returns error naming 'dr'.
+        {
+            let _lvl1 = ApplyLevelScope::enter(1);
+            assert!(
+                db.query("RELOAD DICTIONARY ddr").is_ok(),
+                "level-1 apply must preserve legacy missing-source reload no-op"
+            );
+        }
+        {
+            let _lvl2 = ApplyLevelScope::enter(2);
+            let err = db
+                .query("RELOAD DICTIONARY ddr")
+                .expect_err("level-2 apply must reject missing-source reload");
+            assert!(
+                err.to_string().contains("dr"),
+                "level-2 error must name missing table: {err}"
+            );
+        }
+
+        // 3. Source table renamed: RELOAD & SYSTEM RELOAD must fail naming 'rn'.
+        db.query("CREATE TABLE rn (k String, v Float64) ENGINE=MergeTree ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO rn VALUES ('a', 1.0)").unwrap();
+        db.query(
+            "CREATE DICTIONARY drn (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+             SOURCE(CLICKHOUSE(TABLE 'rn')) LAYOUT(HASHED()) LIFETIME(0)",
+        )
+        .unwrap();
+        db.query("RENAME TABLE rn TO rn2").unwrap();
+        for stmt in ["RELOAD DICTIONARY drn", "SYSTEM RELOAD DICTIONARY drn"] {
+            let err = db
+                .query(stmt)
+                .expect_err(&format!("{stmt} after RENAME TABLE must fail"));
+            assert!(
+                matches!(err, DbError::NotFound(ref m) if m.contains("rn")),
+                "{stmt}: expected NotFound naming rn, got {err:?}"
+            );
+        }
+
+        // 4. Analytics-DB control and normal reloads still succeed.
+        db.query("CREATE DATABASE analytics").unwrap();
+        db.query(
+            "CREATE TABLE analytics.asrc (k String, v Float64) ENGINE=MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO analytics.asrc VALUES ('x', 42.0)")
+            .unwrap();
+        db.query(
+            "CREATE DICTIONARY dasrc (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+             SOURCE(CLICKHOUSE(TABLE 'asrc' DB 'analytics')) LAYOUT(HASHED()) LIFETIME(0)",
+        )
+        .unwrap();
+        let rx = db.query("SELECT dictGetFloat64('dasrc', 'v', 'x')").unwrap();
+        assert_eq!(rx.rows[0][0], JsonValue::Float(42.0));
+        db.query("INSERT INTO analytics.asrc VALUES ('y', 43.0)")
+            .unwrap();
+        db.query("RELOAD DICTIONARY dasrc").unwrap();
+        let ry = db.query("SELECT dictGetFloat64('dasrc', 'v', 'y')").unwrap();
+        assert_eq!(ry.rows[0][0], JsonValue::Float(43.0));
+        db.query("SYSTEM RELOAD DICTIONARY dasrc").unwrap();
+        let ry2 = db.query("SELECT dictGetFloat64('dasrc', 'v', 'y')").unwrap();
+        assert_eq!(ry2.rows[0][0], JsonValue::Float(43.0));
+    }
+
+    // 5. Persists across restart: missing/dropped/renamed reloads still fail naming the table,
+    // and analytics-DB control still reloads cleanly.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        for (stmt, tbl) in [
+            ("RELOAD DICTIONARY dnx", "no_such_table"),
+            ("SYSTEM RELOAD DICTIONARY ddr", "dr"),
+            ("RELOAD DICTIONARY drn", "rn"),
+        ] {
+            let err = db
+                .query(stmt)
+                .expect_err(&format!("post-restart {stmt} must fail"));
+            assert!(
+                matches!(err, DbError::NotFound(ref m) if m.contains(tbl)),
+                "post-restart {stmt}: expected NotFound naming {tbl}, got {err:?}"
+            );
+        }
+        db.query("RELOAD DICTIONARY dasrc").unwrap();
+        let ry = db.query("SELECT dictGetFloat64('dasrc', 'v', 'y')").unwrap();
+        assert_eq!(ry.rows[0][0], JsonValue::Float(43.0));
     }
 }

@@ -47,7 +47,12 @@ fn parse_query_inner(
                 && parts[0].eq_ignore_ascii_case("PREPARE")
                 && !sql_template.is_empty()
             {
-                let name = parts[1].trim_matches('\'').trim_matches('"').to_string();
+                let name = if crate::query::lexer::backtick_quoted_ident_enabled() {
+                    parts[1].trim_matches('\'').trim_matches('"').trim_matches('`')
+                } else {
+                    parts[1].trim_matches('\'').trim_matches('"')
+                }
+                .to_string();
                 return Ok(Statement::PrepareStmt { name, sql_template });
             }
         }
@@ -67,7 +72,12 @@ fn parse_query_inner(
                 && parts[2].eq_ignore_ascii_case("VIEW")
                 && !query_sql.is_empty()
             {
-                let name = parts[3].trim_matches('\'').trim_matches('"').to_string();
+                let name = if crate::query::lexer::backtick_quoted_ident_enabled() {
+                    parts[3].trim_matches('\'').trim_matches('"').trim_matches('`')
+                } else {
+                    parts[3].trim_matches('\'').trim_matches('"')
+                }
+                .to_string();
                 // Validate the inner SQL parses cleanly (forbidding nested CREATE VIEW DDL!).
                 let inner_stmt = parse_query_inner(&query_sql, false, dialect, None)?;
                 if !matches!(&inner_stmt, Statement::Select(_) | Statement::SetOp { .. }) {
@@ -432,7 +442,7 @@ impl Parser<'_> {
 
     fn expect_str_or_ident(&mut self) -> Result<String> {
         match self.advance() {
-            Token::StringLit(s) | Token::Ident(s) => Ok(s),
+            Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => Ok(s),
             other => Err(DbError::QueryParse(format!(
                 "expected string or identifier, found {other:?}"
             ))),
@@ -555,7 +565,9 @@ impl Parser<'_> {
             crate::storage::branching::validate_branch_name(&b)?;
             return Ok((None, Some(b)));
         }
-        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+        if self.peek_kw("BRANCH")
+            && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_))
+        {
             self.advance(); // BRANCH
             let b = self.expect_str_or_ident()?;
             crate::storage::branching::validate_branch_name(&b)?;
@@ -644,7 +656,7 @@ impl Parser<'_> {
             };
         }
         match self.advance() {
-            Token::StringLit(s) => Ok(s),
+            Token::StringLit(s) | Token::QuotedIdent(s) => Ok(s),
             Token::Ident(s) => {
                 if s.eq_ignore_ascii_case("true") {
                     Ok("true".into())
@@ -1283,7 +1295,7 @@ impl Parser<'_> {
                     loop {
                         let paren = self.eat_open_paren_of_bound_numeric();
                         let p = match self.advance() {
-                            Token::StringLit(s) => s,
+                            Token::StringLit(s) | Token::QuotedIdent(s) => s,
                             Token::IntLit(i) => i.to_string(),
                             Token::FloatLit(f) => f.to_string(),
                             Token::Ident(s) => s,
@@ -2753,7 +2765,7 @@ impl Parser<'_> {
                 } else {
                     projections.push(SelectItem::Wildcard);
                 }
-            } else if let Token::Ident(tbl) = self.peek().clone()
+            } else if let Token::Ident(tbl) | Token::QuotedIdent(tbl) = self.peek().clone()
                 && matches!(self.peek_at(1), Token::Dot)
                 && matches!(self.peek_at(2), Token::Star)
             {
@@ -2804,7 +2816,7 @@ impl Parser<'_> {
                     )));
                 }
                 let expr = self.parse_expr()?;
-                let alias = if self.eat_kw("AS") {
+                let alias = if self.eat_kw("AS") || matches!(self.peek(), Token::QuotedIdent(_)) {
                     Some(self.expect_str_or_ident()?)
                 } else if let Token::Ident(s) = self.peek() {
                     if !is_clause_keyword(s) {
@@ -2847,7 +2859,10 @@ impl Parser<'_> {
                 let (tt, br) = self.parse_optional_branch_clause()?;
                 time_travel = tt;
                 branch = br;
-            } else if branch.is_none() && self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+            } else if branch.is_none()
+                && self.peek_kw("BRANCH")
+                && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_))
+            {
                 self.advance();
                 let b = self.expect_str_or_ident()?;
                 crate::storage::branching::validate_branch_name(&b)?;
@@ -3548,7 +3563,7 @@ impl Parser<'_> {
                         f.to_string()
                     }
                 }
-                Token::StringLit(s) | Token::Ident(s) => s,
+                Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => s,
                 other => {
                     return Err(DbError::QueryParse(format!(
                         "invalid value in SETTINGS clause: {other:?}"
@@ -3595,8 +3610,13 @@ impl Parser<'_> {
         {
             return Ok(None);
         }
-        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+        if self.peek_kw("BRANCH")
+            && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_))
+        {
             return Ok(None);
+        }
+        if matches!(self.peek(), Token::QuotedIdent(_)) {
+            return Ok(Some(self.expect_str_or_ident()?));
         }
         if let Token::Ident(s) = self.peek()
             && !is_clause_keyword(s) {
@@ -3624,7 +3644,7 @@ impl Parser<'_> {
                     }
                     off += 1;
                 }
-                Token::StringLit(_) => {
+                Token::StringLit(_) | Token::QuotedIdent(_) => {
                     off += 1;
                 }
                 _ => return Ok(Vec::new()),
@@ -4217,7 +4237,10 @@ impl Parser<'_> {
     /// Check whether the current `PROJECTION` token starts a table-level `PROJECTION <name> (...)`.
     fn looks_like_inline_table_projection(&self) -> bool {
         self.peek_kw("PROJECTION")
-            && matches!(self.peek_at(1), Token::Ident(_) | Token::StringLit(_))
+            && matches!(
+                self.peek_at(1),
+                Token::Ident(_) | Token::QuotedIdent(_) | Token::StringLit(_)
+            )
             && matches!(self.peek_at(2), Token::LParen)
     }
 
@@ -4289,7 +4312,7 @@ impl Parser<'_> {
                     }
                     Token::Comma => out.push_str(", "),
                     Token::Dot => out.push('.'),
-                    Token::Ident(s) => {
+                    Token::Ident(s) | Token::QuotedIdent(s) => {
                         if needs_space {
                             out.push(' ');
                         }
@@ -4946,6 +4969,11 @@ impl Parser<'_> {
                                     let inner = self.capture_balanced_parens_text()?;
                                     for part in inner.split(',') {
                                         let p = part.trim().trim_matches('\'').trim_matches('"');
+                                        let p = if crate::query::lexer::backtick_quoted_ident_enabled() {
+                                            p.trim_matches('`')
+                                        } else {
+                                            p
+                                        };
                                         if !p.is_empty() {
                                             eng_args.push(p.to_string());
                                         }
@@ -6098,7 +6126,9 @@ impl Parser<'_> {
                 j += 1;
             }
             match tokens_inside.get(j) {
-                Some(Token::StringLit(db) | Token::Ident(db)) => Some(db.as_str()),
+                Some(Token::StringLit(db) | Token::Ident(db) | Token::QuotedIdent(db)) => {
+                    Some(db.as_str())
+                }
                 _ => None,
             }
         });
@@ -6110,9 +6140,15 @@ impl Parser<'_> {
                     if matches!(tokens_inside.get(j), Some(Token::LParen | Token::Eq)) {
                         j += 1;
                     }
-                    if let Some(Token::StringLit(t) | Token::Ident(t)) = tokens_inside.get(j) {
+                    if let Some(Token::StringLit(t) | Token::Ident(t) | Token::QuotedIdent(t)) =
+                        tokens_inside.get(j)
+                    {
                         let table = if matches!(tokens_inside.get(j + 1), Some(Token::Dot))
-                            && let Some(Token::StringLit(name) | Token::Ident(name)) = tokens_inside.get(j + 2)
+                            && let Some(
+                                Token::StringLit(name)
+                                | Token::Ident(name)
+                                | Token::QuotedIdent(name),
+                            ) = tokens_inside.get(j + 2)
                         {
                             format!("{t}.{name}")
                         } else if let Some(db) = source_db {
@@ -6127,7 +6163,9 @@ impl Parser<'_> {
                     if matches!(tokens_inside.get(j), Some(Token::LParen | Token::Eq)) {
                         j += 1;
                     }
-                    if let Some(Token::StringLit(p) | Token::Ident(p)) = tokens_inside.get(j) {
+                    if let Some(Token::StringLit(p) | Token::Ident(p) | Token::QuotedIdent(p)) =
+                        tokens_inside.get(j)
+                    {
                         return Ok(ClickHouseDictSourceSpec::JsonFile(p.clone()));
                     }
                 }
@@ -6473,7 +6511,10 @@ impl Parser<'_> {
             let pat = self.expect_str_or_ident()?;
             return Ok(Expr::Trajectory(pat));
         }
-        if matches!(self.tokens.get(self.pos), Some(Token::Ident(_)))
+        if matches!(
+            self.tokens.get(self.pos),
+            Some(Token::Ident(_) | Token::QuotedIdent(_))
+        )
             && matches!(self.tokens.get(self.pos + 1), Some(Token::Dot))
             && matches!(
                 self.tokens.get(self.pos + 2),
@@ -6482,7 +6523,7 @@ impl Parser<'_> {
             && matches!(self.tokens.get(self.pos + 3), Some(Token::StringLit(_)))
         {
             let alias = match self.advance() {
-                Token::Ident(s) => s,
+                Token::Ident(s) | Token::QuotedIdent(s) => s,
                 _ => unreachable!(),
             };
             self.advance(); // '.'
@@ -7038,7 +7079,11 @@ impl Parser<'_> {
                 self.advance();
                 Ok(Expr::Literal(Literal::Str(s)))
             }
-            Token::Ident(name) => {
+            Token::QuotedIdent(name) if !matches!(self.peek_at(1), Token::LParen) => {
+                self.advance();
+                self.finish_column_or_json_path(name)
+            }
+            Token::Ident(name) | Token::QuotedIdent(name) => {
                 self.advance();
                 if name.eq_ignore_ascii_case("TRUE") {
                     return Ok(Expr::Literal(Literal::Bool(true)));
@@ -7855,95 +7900,7 @@ impl Parser<'_> {
                         args,
                     });
                 }
-                let mut full_name = name;
-                while matches!(self.peek(), Token::Dot) {
-                    // Tuple positional access `ident.1`, `ident.2` (1-based, not inside a dotted JSON path
-                    // like `payload.items.0.name`) is handled in `parse_postfix`.
-                    if let Token::IntLit(i) = self.peek_at(1)
-                        && *i >= 1
-                        && !full_name.contains('.')
-                        && !(matches!(self.peek_at(2), Token::Dot)
-                            && matches!(self.peek_at(3), Token::Ident(_)))
-                    {
-                        break;
-                    }
-                    // ClickHouse 25.x typed JSON path access: `col.path.sub.:Type`
-                    if matches!(self.peek_at(1), Token::Colon) {
-                        self.advance(); // .
-                        self.advance(); // :
-                        let target_type = self.parse_clickhouse_type()?.to_ascii_uppercase();
-                        let parts: Vec<&str> = full_name.split('.').collect();
-                        let (col_name, json_path) = if parts.len() >= 3
-                            && !is_json_container_col(parts[0])
-                            && is_json_container_col(parts[1])
-                        {
-                            (
-                                format!("{}.{}", parts[0], parts[1]),
-                                parts[2..].join("."),
-                            )
-                        } else if parts.len() >= 2 {
-                            (parts[0].to_string(), parts[1..].join("."))
-                        } else {
-                            return Ok(Expr::Cast {
-                                expr: Box::new(Expr::Column(full_name)),
-                                target_type,
-                            });
-                        };
-                        let col_resolved = if col_name
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(&col_name)
-                            .eq_ignore_ascii_case("attributes_extra")
-                        {
-                            col_name
-                        } else {
-                            normalize_map_column(&col_name)
-                        };
-                        let extracted = Expr::JsonExtract {
-                            column: col_resolved,
-                            path: json_path,
-                            source_column: SubscriptSource::default(),
-                        };
-                        return Ok(Expr::Cast {
-                            expr: Box::new(extracted),
-                            target_type,
-                        });
-                    }
-                    self.advance();
-                    let next = match self.peek() {
-                        Token::IntLit(i) => {
-                            let s = i.to_string();
-                            self.advance();
-                            s
-                        }
-                        _ => self.expect_str_or_ident()?,
-                    };
-                    full_name.push('.');
-                    full_name.push_str(&next);
-                }
-                if matches!(self.peek(), Token::Arrow) {
-                    self.advance();
-                    let mut path = self.expect_str_or_ident()?;
-                    while matches!(self.peek(), Token::Arrow) {
-                        self.advance();
-                        let seg = match self.peek() {
-                            Token::IntLit(i) => {
-                                let s = i.to_string();
-                                self.advance();
-                                s
-                            }
-                            _ => self.expect_str_or_ident()?,
-                        };
-                        path.push('.');
-                        path.push_str(&seg);
-                    }
-                    return Ok(Expr::JsonExtract {
-                        column: normalize_map_column(&full_name),
-                        path,
-                        source_column: SubscriptSource::default(),
-                    });
-                }
-                Ok(Expr::Column(full_name))
+                self.finish_column_or_json_path(name)
             }
             other => Err(DbError::QueryParse(format!(
                 "unexpected token in expression: {other:?}"
@@ -7951,9 +7908,103 @@ impl Parser<'_> {
         }
     }
 
+    fn finish_column_or_json_path(&mut self, mut full_name: String) -> Result<Expr> {
+        while matches!(self.peek(), Token::Dot) {
+            // Tuple positional access `ident.1`, `ident.2` (1-based, not inside a dotted JSON path
+            // like `payload.items.0.name`) is handled in `parse_postfix`.
+            if let Token::IntLit(i) = self.peek_at(1)
+                && *i >= 1
+                && !full_name.contains('.')
+                && !(matches!(self.peek_at(2), Token::Dot)
+                    && matches!(
+                        self.peek_at(3),
+                        Token::Ident(_) | Token::QuotedIdent(_)
+                    ))
+            {
+                break;
+            }
+            // ClickHouse 25.x typed JSON path access: `col.path.sub.:Type`
+            if matches!(self.peek_at(1), Token::Colon) {
+                self.advance(); // .
+                self.advance(); // :
+                let target_type = self.parse_clickhouse_type()?.to_ascii_uppercase();
+                let parts: Vec<&str> = full_name.split('.').collect();
+                let (col_name, json_path) = if parts.len() >= 3
+                    && !is_json_container_col(parts[0])
+                    && is_json_container_col(parts[1])
+                {
+                    (
+                        format!("{}.{}", parts[0], parts[1]),
+                        parts[2..].join("."),
+                    )
+                } else if parts.len() >= 2 {
+                    (parts[0].to_string(), parts[1..].join("."))
+                } else {
+                    return Ok(Expr::Cast {
+                        expr: Box::new(Expr::Column(full_name)),
+                        target_type,
+                    });
+                };
+                let col_resolved = if col_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&col_name)
+                    .eq_ignore_ascii_case("attributes_extra")
+                {
+                    col_name
+                } else {
+                    normalize_map_column(&col_name)
+                };
+                let extracted = Expr::JsonExtract {
+                    column: col_resolved,
+                    path: json_path,
+                    source_column: SubscriptSource::default(),
+                };
+                return Ok(Expr::Cast {
+                    expr: Box::new(extracted),
+                    target_type,
+                });
+            }
+            self.advance();
+            let next = match self.peek() {
+                Token::IntLit(i) => {
+                    let s = i.to_string();
+                    self.advance();
+                    s
+                }
+                _ => self.expect_str_or_ident()?,
+            };
+            full_name.push('.');
+            full_name.push_str(&next);
+        }
+        if matches!(self.peek(), Token::Arrow) {
+            self.advance();
+            let mut path = self.expect_str_or_ident()?;
+            while matches!(self.peek(), Token::Arrow) {
+                self.advance();
+                let seg = match self.peek() {
+                    Token::IntLit(i) => {
+                        let s = i.to_string();
+                        self.advance();
+                        s
+                    }
+                    _ => self.expect_str_or_ident()?,
+                };
+                path.push('.');
+                path.push_str(&seg);
+            }
+            return Ok(Expr::JsonExtract {
+                column: normalize_map_column(&full_name),
+                path,
+                source_column: SubscriptSource::default(),
+            });
+        }
+        Ok(Expr::Column(full_name))
+    }
+
     fn try_parse_lambda(&mut self) -> Result<Option<Expr>> {
-        // Single-parameter lambda: `x -> expr`
-        if let Token::Ident(param) = self.peek().clone()
+        // Single-parameter lambda: `x -> expr` or `` `x` -> expr ``
+        if let Token::Ident(param) | Token::QuotedIdent(param) = self.peek().clone()
             && matches!(self.peek_at(1), Token::Arrow)
         {
             self.advance(); // param
@@ -7972,7 +8023,7 @@ impl Parser<'_> {
             let mut ok = true;
             if !matches!(self.peek(), Token::RParen) {
                 loop {
-                    if let Token::Ident(p) = self.peek().clone() {
+                    if let Token::Ident(p) | Token::QuotedIdent(p) = self.peek().clone() {
                         self.advance();
                         params.push(p);
                     } else {
@@ -8001,7 +8052,7 @@ impl Parser<'_> {
     }
 }
 
-fn is_clause_keyword(s: &str) -> bool {
+pub(crate) fn is_clause_keyword(s: &str) -> bool {
     matches!(
         s.to_ascii_uppercase().as_str(),
         "FROM"
@@ -8093,13 +8144,18 @@ fn tokens_to_sql_fragment(tokens: &[Token]) -> String {
             (None, _)
                 | (_, Token::Comma | Token::RParen | Token::RBracket | Token::Dot | Token::Semicolon)
                 | (Some(Token::LParen | Token::LBracket | Token::Dot), _)
-                | (Some(Token::Ident(_)), Token::LParen | Token::LBracket)
+                | (Some(Token::Ident(_) | Token::QuotedIdent(_)), Token::LParen | Token::LBracket)
         );
         if needs_space {
             out.push(' ');
         }
         match tok {
             Token::Ident(s) => out.push_str(s),
+            Token::QuotedIdent(s) => {
+                out.push('`');
+                out.push_str(&s.replace('`', "``"));
+                out.push('`');
+            }
             Token::StringLit(s) => {
                 out.push('\'');
                 out.push_str(&s.replace('\'', "''"));
@@ -9039,6 +9095,401 @@ mod tests {
             parse_query(sql).unwrap_or_else(|e| panic!("TPC-H {label} failed to parse: {e}"));
         }
     }
+
+    #[test]
+    fn quoted_keyword_identifiers_parse_across_all_clauses() {
+        // Covers all 35 `is_clause_keyword` entries plus common SQL reserved keywords.
+        let keywords = [
+            // All 35 `is_clause_keyword` entries:
+            "from",
+            "final",
+            "prewhere",
+            "where",
+            "group",
+            "having",
+            "order",
+            "limit",
+            "offset",
+            "settings",
+            "by",
+            "and",
+            "or",
+            "when",
+            "then",
+            "else",
+            "end",
+            "join",
+            "inner",
+            "left",
+            "right",
+            "full",
+            "cross",
+            "outer",
+            "on",
+            "using",
+            "union",
+            "intersect",
+            "except",
+            "sample",
+            "with",
+            "set",
+            "into",
+            "values",
+            "over",
+            // Additional reserved / special-form keywords:
+            "select",
+            "as",
+            "table",
+            "index",
+            "key",
+            "default",
+            "null",
+            "true",
+            "false",
+            "not",
+            "in",
+            "is",
+            "case",
+            "distinct",
+            "desc",
+            "asc",
+            "primary",
+            "constraint",
+        ];
+
+        // Double quotes remain string literals (v1.12.0 contract).
+        let Statement::Select(dq_sel) = parse_query("SELECT \"order\" FROM t").unwrap() else {
+            panic!("expected Select for double-quoted literal");
+        };
+        assert!(matches!(
+            &dq_sel.projections[0],
+            SelectItem::Expr {
+                expr: Expr::Literal(Literal::Str(s)),
+                alias: None,
+            } if s == "order"
+        ));
+
+        let quote = '`';
+        let q = |kw: &str| format!("{quote}{kw}{quote}");
+        for kw in keywords {
+            let col = q(kw);
+            let sql = format!(
+                "SELECT {col}, t.{col}, {t}.{col}, {col} - 1 AS {col} \
+                 FROM t AS {t} \
+                 WHERE {col} = 1 \
+                 GROUP BY {col} \
+                 HAVING COUNT({col}) >= 1 \
+                 ORDER BY {col} DESC \
+                 LIMIT 1 BY {col} \
+                 LIMIT 5",
+                t = q("select"),
+            );
+            let stmt = parse_query(&sql)
+                .unwrap_or_else(|e| panic!("failed for {quote}{kw}{quote}: {e}\nSQL: {sql}"));
+            let Statement::Select(sel) = stmt else {
+                panic!("expected Select for {col}");
+            };
+            assert_eq!(sel.projections.len(), 4, "projections for {col}");
+            match &sel.projections[0] {
+                SelectItem::Expr {
+                    expr: Expr::Column(c),
+                    alias: None,
+                } => assert_eq!(c, kw, "quoted {col} must parse as Column, not literal/keyword"),
+                other => panic!("expected Column({kw}) for {col}, got {other:?}"),
+            }
+            match &sel.projections[1] {
+                SelectItem::Expr {
+                    expr: Expr::Column(c),
+                    alias: None,
+                } => assert_eq!(c, &format!("t.{kw}")),
+                other => panic!("expected Column(t.{kw}), got {other:?}"),
+            }
+            match &sel.projections[2] {
+                SelectItem::Expr {
+                    expr: Expr::Column(c),
+                    alias: None,
+                } => assert_eq!(c, &format!("select.{kw}")),
+                other => panic!("expected Column(select.{kw}), got {other:?}"),
+            }
+            assert_eq!(sel.group_by, vec![kw.to_string()]);
+            assert_eq!(sel.order_by.len(), 1);
+            assert_eq!(sel.order_by[0].column, kw);
+            assert!(sel.order_by[0].desc);
+
+            // Implicit quoted keyword aliases (without AS) for column and table positions.
+            let alias_sql = format!("SELECT 1 {col} FROM t {col}");
+            let Statement::Select(alias_sel) = parse_query(&alias_sql)
+                .unwrap_or_else(|e| panic!("implicit alias failed for {col}: {e}\nSQL: {alias_sql}"))
+            else {
+                panic!("expected Select for {alias_sql}");
+            };
+            assert!(matches!(
+                &alias_sel.projections[0],
+                SelectItem::Expr {
+                    alias: Some(a),
+                    ..
+                } if a == kw
+            ));
+            assert_eq!(alias_sel.from_alias.as_deref(), Some(kw));
+        }
+
+        // Implicit quoted keyword aliases (without AS) and qualified wildcards
+        let sql_alias = format!(
+            "SELECT 1 {o}, t.* FROM t {g}",
+            o = q("order"),
+            g = q("group")
+        );
+        let Statement::Select(sel) = parse_query(&sql_alias).unwrap() else {
+            panic!("expected Select");
+        };
+        assert!(matches!(
+            &sel.projections[0],
+            SelectItem::Expr {
+                alias: Some(a),
+                ..
+            } if a == "order"
+        ));
+        assert_eq!(sel.from_alias.as_deref(), Some("group"));
+
+        let sql_qstar = format!("SELECT {o}.* FROM t AS {o}", o = q("order"));
+        parse_query(&sql_qstar).unwrap();
+
+        // DDL & DML: CREATE TABLE, INSERT, UPDATE, ALTER TABLE
+        let ddl = format!(
+            "CREATE TABLE {tbl} ({o} Int64, {g} String, {f} Int64, {idx} Int64, {pri} String, {con} String) \
+             ENGINE = MergeTree ORDER BY ({o}, {g})",
+            tbl = q("select"),
+            o = q("order"),
+            g = q("group"),
+            f = q("from"),
+            idx = q("index"),
+            pri = q("primary"),
+            con = q("constraint"),
+        );
+        parse_query(&ddl).unwrap_or_else(|e| panic!("DDL failed for {quote}: {e}"));
+
+        let ins = format!(
+            "INSERT INTO {tbl} ({o}, {g}, {f}) VALUES (1, 'a', 10)",
+            tbl = q("select"),
+            o = q("order"),
+            g = q("group"),
+            f = q("from"),
+        );
+        parse_query(&ins).unwrap_or_else(|e| panic!("INSERT failed for {quote}: {e}"));
+
+        let upd = format!(
+            "UPDATE {tbl} SET {o} = 2, {g} = 'b' WHERE {f} = 10",
+            tbl = q("select"),
+            o = q("order"),
+            g = q("group"),
+            f = q("from"),
+        );
+        parse_query(&upd).unwrap_or_else(|e| panic!("UPDATE failed for {quote}: {e}"));
+
+        let alt = format!(
+            "ALTER TABLE {tbl} ADD COLUMN {h} Int64, RENAME COLUMN {h} TO {l}, UPDATE {o} = 3 WHERE {g} = 'b', DROP COLUMN {l}",
+            tbl = q("select"),
+            h = q("having"),
+            l = q("limit"),
+            o = q("order"),
+            g = q("group"),
+        );
+        parse_query(&alt).unwrap_or_else(|e| panic!("ALTER failed for {quote}: {e}"));
+
+        // Unquoted clause keyword in SELECT projection list must still be rejected.
+        assert!(parse_query("SELECT from FROM t").is_err());
+        assert!(parse_query("SELECT order FROM t").is_err());
+    }
+
+    #[test]
+    fn backtick_parser_semantics_follow_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_BACKTICK_QUOTED_IDENT};
+
+        fn assert_dev_semantics() {
+            let Statement::Select(sel) = parse_query(
+                "SELECT `true`, `false`, `null`, `case` WHEN 1 = 1 THEN 1 END, \
+                 `array`[1, 2], `date` '2024-01-01', `timestamp` '2024-01-01 00:00:00', \
+                 `interval` 5 DAY FROM t",
+            )
+            .unwrap() else {
+                panic!("expected Select");
+            };
+            assert!(matches!(
+                &sel.projections[0],
+                SelectItem::Expr {
+                    expr: Expr::Literal(Literal::Bool(true)),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &sel.projections[1],
+                SelectItem::Expr {
+                    expr: Expr::Literal(Literal::Bool(false)),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &sel.projections[2],
+                SelectItem::Expr {
+                    expr: Expr::Literal(Literal::Null),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &sel.projections[3],
+                SelectItem::Expr {
+                    expr: Expr::Case { .. },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &sel.projections[4],
+                SelectItem::Expr {
+                    expr: Expr::Function { name, .. },
+                    ..
+                } if name == "ARRAY"
+            ));
+            assert!(matches!(
+                &sel.projections[5],
+                SelectItem::Expr {
+                    expr: Expr::Function { name, .. },
+                    ..
+                } if name == "DATE_LIT"
+            ));
+            assert!(matches!(
+                &sel.projections[6],
+                SelectItem::Expr {
+                    expr: Expr::Function { name, .. },
+                    ..
+                } if name == "TIMESTAMP_LIT"
+            ));
+            assert!(matches!(
+                &sel.projections[7],
+                SelectItem::Expr {
+                    expr: Expr::Function { name, .. },
+                    ..
+                } if name == "INTERVAL"
+            ));
+
+            let sel_err = parse_query("SELECT `order` FROM t").unwrap_err().to_string();
+            assert!(
+                sel_err.contains("found keyword 'order'"),
+                "expected projection keyword error at level 1/unstamped, got: {sel_err}"
+            );
+            let view_err = parse_query("CREATE VIEW v AS SELECT `group` FROM t")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                view_err.contains("found keyword 'group'"),
+                "expected view projection keyword error at level 1/unstamped, got: {view_err}"
+            );
+
+            let Statement::CreateMaterializedView { name, .. } =
+                parse_query("CREATE MATERIALIZED VIEW `mv` AS SELECT 1 FROM t").unwrap()
+            else {
+                panic!("expected CreateMaterializedView");
+            };
+            assert_eq!(name, "`mv`");
+
+            let Statement::PrepareStmt { name, .. } =
+                parse_query("PREPARE `p` AS SELECT 1").unwrap()
+            else {
+                panic!("expected PrepareStmt");
+            };
+            assert_eq!(name, "`p`");
+
+            let Statement::CreateCustomTable {
+                engine: ClickHouseTableEngineSpec::SummingMergeTree { cols },
+                ..
+            } = parse_query(
+                "CREATE TABLE t (a Int64) ENGINE = SummingMergeTree((`a`)) ORDER BY a",
+            )
+            .unwrap()
+            else {
+                panic!("expected CreateCustomTable SummingMergeTree");
+            };
+            // The lexer strips backticks on both dev (Ident) and level 2 (QuotedIdent).
+            assert_eq!(cols, vec!["a".to_string()]);
+        }
+
+        fn assert_level2_semantics() {
+            let Statement::Select(sel) = parse_query(
+                "SELECT `true`, `false`, `null`, `case`, `array`, `date`, `timestamp`, `interval` FROM t",
+            )
+            .unwrap() else {
+                panic!("expected Select");
+            };
+            for (idx, kw) in [
+                "true",
+                "false",
+                "null",
+                "case",
+                "array",
+                "date",
+                "timestamp",
+                "interval",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert!(matches!(
+                    &sel.projections[idx],
+                    SelectItem::Expr {
+                        expr: Expr::Column(c),
+                        alias: None,
+                    } if c == kw
+                ));
+            }
+
+            assert!(parse_query("SELECT `order` FROM t").is_ok());
+            assert!(parse_query("CREATE VIEW v AS SELECT `group` FROM t").is_ok());
+
+            let Statement::CreateMaterializedView { name, .. } =
+                parse_query("CREATE MATERIALIZED VIEW `mv` AS SELECT 1 FROM t").unwrap()
+            else {
+                panic!("expected CreateMaterializedView");
+            };
+            assert_eq!(name, "mv");
+
+            let Statement::PrepareStmt { name, .. } =
+                parse_query("PREPARE `p` AS SELECT 1").unwrap()
+            else {
+                panic!("expected PrepareStmt");
+            };
+            assert_eq!(name, "p");
+
+            let Statement::CreateCustomTable {
+                engine: ClickHouseTableEngineSpec::SummingMergeTree { cols },
+                ..
+            } = parse_query(
+                "CREATE TABLE t (a Int64) ENGINE = SummingMergeTree((`a`)) ORDER BY a",
+            )
+            .unwrap()
+            else {
+                panic!("expected CreateCustomTable SummingMergeTree");
+            };
+            assert_eq!(cols, vec!["a".to_string()]);
+        }
+
+        // Outside Multi-Raft: level 2 semantics.
+        assert_level2_semantics();
+
+        // Inside Multi-Raft: unstamped and level 1 match dev; level 2 uses QuotedIdent.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+            assert_dev_semantics();
+            {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT - 1);
+                assert_dev_semantics();
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT);
+                assert_level2_semantics();
+            }
+            assert_dev_semantics();
+        });
+
+        assert_level2_semantics();
+    }
 }
 
 #[cfg(test)]
@@ -9078,5 +9529,27 @@ mod p1_parser_depth_tests {
         // Normal depth chains (e.g. 32 terms) still parse cleanly
         let ok_add = format!("SELECT {}", vec!["1"; 32].join(" + "));
         assert!(parse_query(&ok_add).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod branch_clause_quoted_name_tests {
+    use super::*;
+
+    fn branch_of(sql: &str) -> Option<String> {
+        match parse_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")) {
+            Statement::Select(sel) => sel.branch,
+            other => panic!("{sql}: expected SELECT, got {other:?}"),
+        }
+    }
+
+    /// A backtick-quoted branch name lexes as `Token::QuotedIdent` outside level-1 replicated
+    /// apply; `BRANCH` must still be read as the branch clause, not as a table alias.
+    #[test]
+    fn backtick_quoted_branch_name_is_a_branch_clause() {
+        assert_eq!(branch_of("SELECT * FROM spans BRANCH `feature`").as_deref(), Some("feature"));
+        assert_eq!(branch_of("SELECT * FROM spans BRANCH 'feature'").as_deref(), Some("feature"));
+        assert_eq!(branch_of("SELECT * FROM spans BRANCH feature").as_deref(), Some("feature"));
+        assert_eq!(branch_of("SELECT * FROM spans").as_deref(), None);
     }
 }

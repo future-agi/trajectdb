@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::codec::json::JsonValue;
+use crate::error::Result;
 use crate::eval::stats::{
     holm_bonferroni_adjust, mean, mcnemar_test, paired_bootstrap_ci, paired_t_test, pass_pow_k,
     percentile, unbiased_pass_at_k, welch_t_test, BootstrapCi, McNemarResult, WelchTResult,
@@ -10,6 +11,7 @@ use crate::eval::stats::{
 use crate::model::eval::EvalScore;
 use crate::model::ids::TraceId;
 use crate::model::span::Span;
+use crate::query::executor::QueryExecutionContext;
 
 #[derive(Debug, Clone)]
 pub struct TraceSummaryForEval {
@@ -637,7 +639,30 @@ impl TrajectoryDiffReport {
 
 /// Order spans by deterministic tree-DFS (preserving parent->child subagent hierarchy!)
 /// and return `(ordered_spans, depths)` so concurrent subagents never interleave arbitrarily.
-fn order_spans_tree_dfs(mut spans: Vec<Span>) -> (Vec<Span>, Vec<usize>) {
+fn order_spans_tree_dfs_with_ctx(
+    mut spans: Vec<Span>,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<(Vec<Span>, Vec<usize>)> {
+    if let Some(ctx) = qctx {
+        ctx.check()?;
+        let overhead = spans.len().saturating_mul(96);
+        ctx.reserve_memory(overhead)?;
+    }
+    struct ReleaseOnDrop<'a> {
+        qctx: Option<&'a QueryExecutionContext>,
+        bytes: usize,
+    }
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Some(ctx) = self.qctx {
+                ctx.release_memory(self.bytes);
+            }
+        }
+    }
+    let _guard = ReleaseOnDrop {
+        qctx,
+        bytes: spans.len().saturating_mul(96),
+    };
     spans.sort_by(|x, y| {
         x.start_ns
             .cmp(&y.start_ns)
@@ -646,6 +671,11 @@ fn order_spans_tree_dfs(mut spans: Vec<Span>) -> (Vec<Span>, Vec<usize>) {
     let ids: std::collections::HashSet<_> = spans.iter().map(|s| s.span_id).collect();
     let mut children: HashMap<Option<crate::model::ids::SpanId>, Vec<usize>> = HashMap::new();
     for (idx, sp) in spans.iter().enumerate() {
+        if (idx & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
         let parent = sp.parent_span_id.filter(|p| ids.contains(p) && *p != sp.span_id);
         children.entry(parent).or_default().push(idx);
     }
@@ -657,7 +687,14 @@ fn order_spans_tree_dfs(mut spans: Vec<Span>) -> (Vec<Span>, Vec<usize>) {
             stack.push((r, 0));
         }
     }
+    let mut steps = 0usize;
     while let Some((idx, depth)) = stack.pop() {
+        if (steps & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
+        steps += 1;
         if visited[idx] {
             continue;
         }
@@ -685,16 +722,53 @@ fn order_spans_tree_dfs(mut spans: Vec<Span>) -> (Vec<Span>, Vec<usize>) {
             out_depths.push(depth);
         }
     }
-    (out_spans, out_depths)
+    Ok((out_spans, out_depths))
 }
 
-/// Linear-memory O(min(m, n)) two-row LCS length for huge (10k+ step) traces without 800MB DP table!
-fn lcs_len_linear_mem(a: &[String], b: &[String]) -> usize {
+/// Linear-memory O(min(m, n)) two-row LCS length for huge (10k+ step) traces without 800MB DP table,
+/// honoring cooperative query deadline and memory budget checks.
+fn lcs_len_linear_mem_with_ctx(
+    a: &[String],
+    b: &[String],
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<usize> {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let row_bytes = (short.len() + 1)
+        .saturating_mul(std::mem::size_of::<usize>())
+        .saturating_mul(2);
+    if let Some(ctx) = qctx {
+        ctx.check()?;
+        ctx.reserve_memory(row_bytes)?;
+    }
+    struct ReleaseRows<'a> {
+        qctx: Option<&'a QueryExecutionContext>,
+        bytes: usize,
+    }
+    impl Drop for ReleaseRows<'_> {
+        fn drop(&mut self) {
+            if let Some(ctx) = self.qctx {
+                ctx.release_memory(self.bytes);
+            }
+        }
+    }
+    let _rows_guard = ReleaseRows {
+        qctx,
+        bytes: row_bytes,
+    };
     let mut prev = vec![0usize; short.len() + 1];
     let mut curr = vec![0usize; short.len() + 1];
+    let mut iter_count = 0usize;
     for x in long {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         for (j, y) in short.iter().enumerate() {
+            if (iter_count & 4095) == 0
+                && let Some(ctx) = qctx
+            {
+                ctx.check()?;
+            }
+            iter_count = iter_count.wrapping_add(1);
             curr[j + 1] = if x == y {
                 prev[j] + 1
             } else {
@@ -704,7 +778,7 @@ fn lcs_len_linear_mem(a: &[String], b: &[String]) -> usize {
         std::mem::swap(&mut prev, &mut curr);
         curr.fill(0);
     }
-    prev[short.len()]
+    Ok(prev[short.len()])
 }
 
 /// Align two agent trajectories using tree-aware DFS + LCS dynamic programming (with automatic
@@ -715,8 +789,24 @@ pub fn diff_trajectories(
     trace_b: TraceId,
     spans_b: Vec<Span>,
 ) -> TrajectoryDiffReport {
-    let (spans_a, depths_a) = order_spans_tree_dfs(spans_a);
-    let (spans_b, depths_b) = order_spans_tree_dfs(spans_b);
+    diff_trajectories_with_ctx(trace_a, spans_a, trace_b, spans_b, None)
+        .expect("diff_trajectories with no QueryExecutionContext cannot fail")
+}
+
+/// Align two agent trajectories using tree-aware DFS + LCS dynamic programming while honoring
+/// cooperative `QueryExecutionContext` deadline and memory budget checks.
+pub fn diff_trajectories_with_ctx(
+    trace_a: TraceId,
+    spans_a: Vec<Span>,
+    trace_b: TraceId,
+    spans_b: Vec<Span>,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<TrajectoryDiffReport> {
+    if let Some(ctx) = qctx {
+        ctx.check()?;
+    }
+    let (spans_a, depths_a) = order_spans_tree_dfs_with_ctx(spans_a, qctx)?;
+    let (spans_b, depths_b) = order_spans_tree_dfs_with_ctx(spans_b, qctx)?;
 
     let sig = |(s, depth): (&Span, &usize)| -> String {
         let base = if !s.tool_name.is_empty() {
@@ -735,21 +825,70 @@ pub fn diff_trajectories(
         }
     };
 
-    let la: Vec<String> = spans_a.iter().zip(&depths_a).map(sig).collect();
-    let lb: Vec<String> = spans_b.iter().zip(&depths_b).map(sig).collect();
+    let mut sig_bytes = 0usize;
+    let mut la = Vec::with_capacity(spans_a.len());
+    for (idx, pair) in spans_a.iter().zip(&depths_a).enumerate() {
+        if (idx & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
+        let s = sig(pair);
+        let b = std::mem::size_of::<String>() + s.len();
+        if let Some(ctx) = qctx {
+            ctx.reserve_memory(b)?;
+            sig_bytes = sig_bytes.saturating_add(b);
+        }
+        la.push(s);
+    }
+    let mut lb = Vec::with_capacity(spans_b.len());
+    for (idx, pair) in spans_b.iter().zip(&depths_b).enumerate() {
+        if (idx & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
+        let s = sig(pair);
+        let b = std::mem::size_of::<String>() + s.len();
+        if let Some(ctx) = qctx {
+            ctx.reserve_memory(b)?;
+            sig_bytes = sig_bytes.saturating_add(b);
+        }
+        lb.push(s);
+    }
+    struct ReleaseMem<'a> {
+        qctx: Option<&'a QueryExecutionContext>,
+        bytes: usize,
+    }
+    impl Drop for ReleaseMem<'_> {
+        fn drop(&mut self) {
+            if let Some(ctx) = self.qctx
+                && self.bytes > 0
+            {
+                ctx.release_memory(self.bytes);
+            }
+        }
+    }
+    let _sig_guard = ReleaseMem {
+        qctx,
+        bytes: sig_bytes,
+    };
     let m = la.len();
     let n = lb.len();
 
     // Linear-memory guard: if m*n > 200_000 (~1.6 MiB), compute exact LCS similarity in O(min(m,n)) RAM
     // and perform greedy lookahead alignment instead of allocating an 800MB table!
     if m.saturating_mul(n) > 200_000 {
-        let lcs_len = lcs_len_linear_mem(&la, &lb);
+        let lcs_len = lcs_len_linear_mem_with_ctx(&la, &lb, qctx)?;
         let lcs_similarity = (lcs_len as f64) / (m.max(n).max(1) as f64);
         let mut diffs = Vec::new();
         let mut i = 0usize;
         let mut j = 0usize;
         let mut first_div = None;
         while i < m && j < n && diffs.len() < 512 {
+            if let Some(ctx) = qctx {
+                ctx.check()?;
+            }
             if la[i] == lb[j] {
                 let status_diff = spans_a[i].status != spans_b[j].status;
                 let args_diff = spans_a[i].tool_args_ref != spans_b[j].tool_args_ref;
@@ -816,7 +955,7 @@ pub fn diff_trajectories(
         }
         let cost_a: f64 = spans_a.iter().map(|s| s.cost_usd).sum();
         let cost_b: f64 = spans_b.iter().map(|s| s.cost_usd).sum();
-        return TrajectoryDiffReport {
+        return Ok(TrajectoryDiffReport {
             trace_a,
             trace_b,
             first_divergence_step: first_div,
@@ -825,11 +964,25 @@ pub fn diff_trajectories(
             steps_b: n,
             cost_delta_usd: cost_b - cost_a,
             diffs,
-        };
+        });
     }
 
+    let dp_bytes = (m + 1)
+        .saturating_mul(n + 1)
+        .saturating_mul(std::mem::size_of::<usize>());
+    if let Some(ctx) = qctx {
+        ctx.check()?;
+        ctx.reserve_memory(dp_bytes)?;
+    }
+    let _dp_guard = ReleaseMem {
+        qctx,
+        bytes: dp_bytes,
+    };
     let mut dp = vec![vec![0usize; n + 1]; m + 1];
     for i in (0..m).rev() {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         for j in (0..n).rev() {
             dp[i][j] = if la[i] == lb[j] {
                 dp[i + 1][j + 1] + 1
@@ -849,6 +1002,11 @@ pub fn diff_trajectories(
     let mut first_div = None;
 
     while i < m && j < n {
+        if ((i + j) & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
         if la[i] == lb[j] {
             let status_diff = spans_a[i].status != spans_b[j].status;
             let args_diff = spans_a[i].tool_args_ref != spans_b[j].tool_args_ref;
@@ -915,6 +1073,11 @@ pub fn diff_trajectories(
         }
     }
     while i < m {
+        if (i & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
         if first_div.is_none() {
             first_div = Some(i);
         }
@@ -929,6 +1092,11 @@ pub fn diff_trajectories(
         i += 1;
     }
     while j < n {
+        if (j & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
         if first_div.is_none() {
             first_div = Some(m);
         }
@@ -946,7 +1114,7 @@ pub fn diff_trajectories(
     let cost_a: f64 = spans_a.iter().map(|s| s.cost_usd).sum();
     let cost_b: f64 = spans_b.iter().map(|s| s.cost_usd).sum();
 
-    TrajectoryDiffReport {
+    Ok(TrajectoryDiffReport {
         trace_a,
         trace_b,
         first_divergence_step: first_div,
@@ -955,7 +1123,7 @@ pub fn diff_trajectories(
         steps_b: n,
         cost_delta_usd: cost_b - cost_a,
         diffs,
-    }
+    })
 }
 
 #[cfg(test)]

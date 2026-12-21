@@ -18,7 +18,7 @@ See [the route index](#route-index) for methods and required access. Examples us
 | Feature | Behavior |
 | :--- | :--- |
 | **Keep-Alive** | Persistent HTTP/1.1 connections up to `1,000` requests/connection and `30s` idle timeout (`Keep-Alive: timeout=30, max=1000`). The server and coordinator park idle sessions between requests so other clients can use the workers. On a standalone node (`serve` and `reader`), parked idle sessions and accepted connections that have not sent a request yet share one cap, `--http-max-connections`: by default RAM / 64 KiB, clamped to 4,096–65,536, then capped at 3/4 of the open-file limit (192 at a limit of 256), with a minimum of 64. RAM here is the host memory, or a quarter of the container's cgroup memory limit when that is lower. The coordinator's idle pool holds `workers × 64` sessions, clamped to 1,024–4,096. A session that finds its pool full after a response is still parked, and the pool closes another connection to stay within its cap: the oldest accepted connection that has not sent any request bytes, else the oldest session idle for at least 1 s, else the session just parked. `trajectdb_http_admission_evicted_total` counts the first two cases. `--http-max-pending-per-ip` (default `0`, no cap) limits how many accepted connections from one IP may wait for their first request bytes; a connection over it gets `503` and is counted in `trajectdb_http_admission_per_ip_refused_total`. Leave it at `0` behind a load balancer, NAT or ingress, where many clients share a few addresses. The per-IP cap applies on Unix only: on other targets the flag is accepted, the server logs a warning at startup, and no per-IP cap applies. |
-| **Timeouts & Body Limits** | `10s` header deadline; throughput-based body deadline (about `128 KiB/s`, max `300s`); `96 MiB` max wire body / strict `64 MiB` cumulative decompressed cap (`413 Payload Too Large`); supports `Expect: 100-continue`. The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) allows 10 s for headers. A known body length gets 15 s plus 1 s per full 128 KiB, capped at 300 s. Chunked requests get 60 s. See [request limits](#limits). |
+| **Timeouts & Body Limits** | `10s` header deadline; `8 KiB` (`8,192` bytes) max request line (`414 URI Too Long` with `Connection: close`; send large SQL queries in a `POST` body); throughput-based body deadline (about `128 KiB/s`, max `300s`); `96 MiB` max wire body / strict `64 MiB` cumulative decompressed cap (`413 Payload Too Large`); supports `Expect: 100-continue`. The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) allows 10 s for headers. A known body length gets 15 s plus 1 s per full 128 KiB, capped at 300 s. Chunked requests get 60 s. See [request limits](#limits). |
 | **Transparent HTTP Compression** | Request `Content-Encoding: gzip \| deflate \| zstd` (authenticated, and rate-limited when `--rate-limit-rps` is set, before decompression; `window_log_max(23)` ZSTD cap, `<= 2` layers, `64 MiB` cumulative cap) and response `Accept-Encoding: gzip \| zstd` (`flate2` with `zlib-rs` for gzip and the `zstd` crate, skipping SSE/chunked/Parquet/already-compressed payloads). The server buffers each upload before decoding. See [request decoding](#request-decoding) and [response buffering](#response-buffering) for limits and compression settings. |
 | **Request-Smuggling Defense** | Rejects conflicting `Content-Length` + `Transfer-Encoding` or differing duplicate `Content-Length` headers (`400 Bad Request`). |
 | **Streaming Chunked Responses** | `Transfer-Encoding: chunked` for `JSONEachRow`/`NDJSON` (256-row chunks), Zstd Parquet v2 and Arrow IPC streams. For SQL results, chunking applies to [output encoding and delivery](#response-buffering): the server holds the full SQL result in memory first. CDC returns a single buffered batch. |
@@ -53,6 +53,7 @@ For ClickHouse HTTP on a standalone node, `?enable_http_compression=1` selects g
 
 | Request | Limit | Enforcement |
 | --- | --- | --- |
+| HTTP request line (method + target URI + version) | 8 KiB (`8,192` bytes) | The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) returns HTTP `414 URI Too Long` with `Connection: close` when the request line exceeds `8,192` bytes. Send large SQL statements in the `POST` body rather than `?query=`. |
 | HTTP request body | 96 MiB on the wire, 64 MiB cumulative decompression budget for encoded bodies | The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) returns HTTP 413 when `Content-Length` or cumulative chunk data exceeds 96 MiB. It checks a declared length before sending `100 Continue`. Decompression and endpoint limits can reject smaller uploads. |
 | `/api/v1/spans` and `/api/v1/spans/batch` | 10,000 spans per request | [JSON span ingestion](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). OTLP has [separate limits](../OTLP_COMPATIBILITY.md#transport). |
 | `/api/v1/blobs` | 32 MiB decoded upload, 64 MiB read | [FastCDC handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) |
@@ -408,6 +409,7 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/streaming/cdc-sinks` | Superuser |
 | `GET` | `/api/v1/streaming/cdc-sinks/stats` | Superuser |
 | `DELETE` | `/api/v1/streaming/cdc-sinks/{id}` | Superuser |
+| `POST` | `/api/v1/streaming/cdc-sinks/{id}/replay-dlq` | Superuser |
 | `GET` | `/api/v1/streaming/rollups` | Read |
 | `POST` | `/api/v1/streaming/rollups` | Write |
 | `DELETE` | `/api/v1/streaming/rollups/{id}` | Write |
@@ -588,7 +590,7 @@ Experiment diff and Pareto read the scores tagged with experiments. Score files 
 | `POST` | `/api/v1/security/verify-proof` | Any valid role | Verify a serialized trace or erasure proof payload. |
 | `GET` / `POST` | `/api/v1/streaming/rollups` | Read (list/query) / `can_write` (create/delete) | List, create, query (`/api/v1/streaming/rollups/<name>/query`), or delete incremental rollup views (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`/`DDSketch`/`HLL++`). Ingest updates them per span; the snapshot save rewrites the whole state, once every 64 matching batches and on flush in local mode, and on each matching plain ingest batch in stateless S3 mode. See [streaming rollup views](../sql/statements-ddl.md#streaming-rollup-views) for group limits, retention and persistence. |
 | `GET` / `POST` | `/api/v1/streaming/sources` | Superuser | List, register, or remove native Kafka/Redpanda and NATS JetStream ingest sources and inspect their [delivery status](#stream-source-delivery). |
-| `GET` / `POST` | `/api/v1/streaming/cdc-sinks` | Superuser | List, register, inspect stats (`/api/v1/streaming/cdc-sinks/stats`), or remove SSRF-hardened outbound CDC sinks (Webhook + DLQ, Kafka, NATS). |
+| `GET` / `POST` | `/api/v1/streaming/cdc-sinks` | Superuser | List, register, inspect stats (`/api/v1/streaming/cdc-sinks/stats`), replay DLQ (`POST /api/v1/streaming/cdc-sinks/<id>/replay-dlq`, polling the per-sink lock in 10 ms slices with shutdown cancellation and a `max_query_ms` budget clamped to 1 s..=60 s, default 60 s: across Webhook, Kafka, and NATS sinks, each attempt enforces the remaining overall wall-clock deadline across TCP connect, TLS handshake, auth/handshake, writes, and reads, and polls shutdown cancellation before/after connect, between retries/entries, and in 50 ms I/O slices during TLS handshake, writes, and reads; unattempted DLQ entries stay intact on disk), or remove SSRF-hardened outbound CDC sinks (Webhook + DLQ, Kafka, NATS). On standalone `serve` and `quickstart` nodes (not `--multi-raft-shards` replicas), committed spans across local WAL and stateless S3 append/LWW/dedup/stream-source ingest are enqueued post-commit into per-sink bounded in-memory outboxes (65,536 records per sink; overflow evictions increment `outbox_dropped_records` and are not placed in the DLQ). Each enabled sink runs on its own independent worker thread and serialization lock so a slow or unreachable target never stalls healthy sinks or another sink's DLQ replay, delivering `batch_size` envelopes off-lock (waking immediately on commit, or within 200 ms) with bounded retries, durable DLQ persistence (capped at 10,000 shared entries and 48 MiB serialized payload so `cdc_sinks.tcdc` stays strictly below the 64 MiB state-file limit; oldest DLQ entries evicted above either cap are counted in `dlq_evicted_entries` and `dlq_evicted_records`), and automatic periodic DLQ retry (2 s–15 s backoff) after downstream recovery. Graceful shutdown cancels in-flight HTTP DLQ replays, stops ingest listeners first, and persists remaining queued outbox records to the durable DLQ (subject to the DLQ entry/byte caps) for post-restart replay; an abrupt process crash (`SIGKILL`) can lose undelivered in-memory outbox records. |
 | `GET` / `POST` | `/api/v1/cluster/geo/{policies,status}` | Superuser | Manage tenant geo-residency policies (`DELETE /api/v1/cluster/geo/policies/<tenant>`). Use `GET /api/v1/cluster/geo/status` to inspect counters and, with [WAN span replication](../operations/enterprise-security.md#configure-wan-span-replication) enabled, cross-region peer queues and RPO lag. |
 | `GET` / `POST` | `/api/v1/lake/{external-tables,query}` | Read (list, registered-table queries) / Superuser (register, drop, raw URIs) | Register, list, drop, and query Zero-ETL external Parquet and Apache Iceberg v2 lakehouse tables with partition/row-group pruning. Use `POST /api/v1/lake/query` for reads. |
 | `GET` | `/api/v1/replication/wal` | Admin | Async WAL shipping stream (`?from_lsn=0`) for follower nodes. |
@@ -742,7 +744,7 @@ source that skipped malformed messages.
 
 | Field | Meaning |
 | --- | --- |
-| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears after a successful poll. |
+| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears only after a successful poll. For Kafka, the client has no `FindCoordinator` (API key `10`) and sends `OffsetCommit` (API key `8`, v2) straight to `brokers[0]`; when the broker rejects the commit (for example `NOT_COORDINATOR`, `error_code=16`), `stalled` stays `true` and offsets do not advance. |
 | `skipped_count` | Persisted count of messages skipped for permanent decoding errors across the source. A multi-span message counts once. |
 | `last_error` | A current poll failure, otherwise the most recent persisted decode error, or `null`. |
 | `partition_status` | Per-partition status with the same fields, plus `partition`, `next_offset` and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
@@ -750,20 +752,61 @@ source that skipped malformed messages.
 For JSON, OTLP JSON, OTLP protobuf and auto-detected payloads, a decoding failure
 discards the whole malformed message. The consumer records the error class and
 position without saving the original payload. It ingests the other messages,
-then advances Kafka offsets or sends JetStream `+TERM` for malformed messages and
-`+ACK` for valid ones. Preserve a broker-side copy if you need to recover bad input.
+then attempts to commit Kafka offsets via `OffsetCommit` v2 directly to
+`brokers[0]` (or sends JetStream `+TERM` for malformed messages and `+ACK` for
+valid ones). Because the Kafka client does not implement `FindCoordinator` (API
+key `10`), a broker that is not the group coordinator returns an error such as
+`NOT_COORDINATOR` (`error_code=16`); in that case `stalled` stays `true` and
+neither the broker offset nor the local checkpoint (`next_offset`,
+`skipped_count`, `last_skipped_offset`) advances. Preserve a broker-side copy if
+you need to recover bad input.
 
 The consumer waits for local WAL fsync or synchronous S3 publication, including
 when ordinary requests use `--stateless-s3-durability async`. It writes and syncs
 the staged checkpoint before acknowledging the broker, then publishes that file.
-An ingest or staging failure leaves the batch unacknowledged. Delivery is at least
-once. Retries use deterministic span IDs. A crash between broker acknowledgement
-and local file publication can leave local status behind the broker.
+An ingest, staging, or broker-acknowledgement failure (including a Kafka
+`OffsetCommit` error such as `NOT_COORDINATOR`) leaves the staged checkpoint
+unpublished and local offsets unchanged. Valid spans from the batch were already
+ingested before the commit attempt, so delivery is at least once; retries use
+deterministic span IDs. A crash between broker acknowledgement and local file
+publication can leave local status behind the broker.
+
+Re-registering an existing `source_id` preserves local checkpoints, registration
+generation, and deterministic ID scope when only consumer identity changes
+(`consumer_group` for Kafka, `consumer` for NATS JetStream). Changing the target
+(`brokers`, `topic`, `addr`, `stream`, `subject_filter`, or source type) resets
+local checkpoints and advances the registration generation so new messages derive
+distinct IDs.
+
+Compressed Kafka RecordBatch v2 payloads are stream-decoded record by record,
+bounded to `16 MiB` per returned record and `128 MiB` of decompression work per
+fetch (with a `100,000`-record return cap per fetch). A single record above
+`16 MiB`, a compressed zero-record batch exceeding `128 MiB`, or a single batch
+whose decompressed prefix before emitting the next record exceeds `128 MiB`
+returns `PayloadTooLarge` and stalls that partition (`stalled: true`).
+
+NATS JetStream sources detect stream delete/recreate via `STREAM.INFO`
+(`created`, `first_seq`, `last_seq`) and broker timestamps, resetting the local
+checkpoint and advancing `stream_epoch`. Legacy checkpoints written without
+`stream_created` are re-validated against `STREAM.INFO` on first use; if
+`STREAM.INFO` is unavailable or the broker clock lags local `updated_ns` and the
+recreated stream has already grown past the old sequence, the recreate cannot be
+distinguished from a redelivery. Kafka deterministic IDs currently use
+`stream_epoch = 0` and do not automatically detect topic delete/recreate
+(re-register with a changed target or `DELETE` and re-register to advance the
+registration generation). Registration generations and stream epochs are also
+stored in a companion `stream_generations.tsof` file so they survive a rollback
+round trip to v1.12.0.
 
 ### Continuous alert dedup {#continuous-alert-dedup}
 
 Continuous alert rules (`POST /api/v1/alerts`, the MCP `manage_continuous_alert` tool, or
-`CREATE CONTINUOUS ALERT`) evaluate each span version once per metric value. For every
+`CREATE CONTINUOUS ALERT`) evaluate each span version once per metric value.
+
+**Alert history and `seq_id` resumption across restarts:**
+Alert rules persist on disk, while the bounded alert history ring is kept in memory. Alert `seq_id` values do **not** restart at `1` when the database reopens: a writable node maintains a durable high-water mark in `alerts/.alert_seq_hwm` inside its data directory. Before issuing an alert `seq_id` above the reserved range, it durably writes `open:<ceiling>` (reserving the next 1,024 IDs); a clean stop writes `clean:<last_id>` so the next start continues at `<last_id> + 1`, while an unclean stop (`kill -9` / power loss) resumes strictly above `<ceiling>` without reusing pre-crash IDs (a malformed or unreadable mark starts at the current Unix time in microseconds). Consumers resuming `GET /api/v1/alerts/history?since_seq=`, `GET /api/v1/alerts/stream` (with `since_seq` or `Last-Event-ID`), or MCP `manage_continuous_alert` `action=history` with their last `seq_id` therefore receive every alert fired after a restart.
+
+For every
 span it evaluates, identified by tenant, `trace_id` and `span_id`, the node keeps one dedup
 record: the newest `_version` evaluated, the latest event time, and one fingerprint per
 metric that a rule reads. Rules on the same metric share that fingerprint. While that record
