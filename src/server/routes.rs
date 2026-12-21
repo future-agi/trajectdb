@@ -958,7 +958,9 @@ pub fn handle_request_with_principal(
             }
             || (req.path.starts_with("/api/v1/branches/") && req.path.ends_with("/spans"))
             || (req.path.starts_with("/api/v1/iceberg/v1/namespaces/")
-                && req.path.ends_with("/refs")));
+                && req.path.ends_with("/refs"))
+            || (req.path.starts_with("/api/v1/streaming/cdc-sinks/")
+                && req.path.ends_with("/replay-dlq")));
     let idemp_composite = if is_mutating_post
         && let Some(raw_key) = req
             .headers
@@ -1081,6 +1083,7 @@ fn is_read_only_rejected_rest_route(req: &HttpRequest) -> bool {
         || (p.starts_with("/api/v1/branches/") && p.ends_with("/spans"))
         || p.starts_with("/v1/namespaces/")
         || p.starts_with("/api/v1/iceberg/v1/namespaces/")
+        || (p.starts_with("/api/v1/streaming/cdc-sinks/") && p.ends_with("/replay-dlq"))
 }
 
 fn dispatch_http_route(
@@ -1849,6 +1852,18 @@ fn handle_dynamic_routes(
     {
         let id = url_decode_path_segment(segs[4]);
         return handle_drop_cdc_sink(db, req, &id, principal);
+    }
+    //   POST /api/v1/streaming/cdc-sinks/{id}/replay-dlq
+    if segs.len() == 6
+        && req.method == "POST"
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "streaming"
+        && segs[3] == "cdc-sinks"
+        && segs[5] == "replay-dlq"
+    {
+        let id = url_decode_path_segment(segs[4]);
+        return handle_replay_cdc_sink_dlq(db, &id, principal);
     }
     //   DELETE /api/v1/cluster/geo/policies/{tenant}
     if segs.len() == 6
@@ -7010,20 +7025,33 @@ fn format_clickhouse_param_value_depth(
         return Ok(num.to_string());
     }
     match t_low.as_str() {
-        "int8" | "int16" | "int32" | "int64" | "int128" | "int256" | "int" | "integer"
-        | "bigint" => {
+        "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {
             let v = raw
                 .trim()
                 .parse::<i64>()
                 .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
             Ok(v.to_string())
         }
-        "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" => {
+        "int128" | "int256" => {
+            let v = raw
+                .trim()
+                .parse::<i128>()
+                .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
+            Ok(wide_int_param_literal(v))
+        }
+        "uint8" | "uint16" | "uint32" | "uint64" => {
             let v = raw
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
             Ok(v.to_string())
+        }
+        "uint128" | "uint256" => {
+            let v = raw
+                .trim()
+                .parse::<u128>()
+                .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
+            Ok(wide_uint_param_literal(v))
         }
         "float32" | "float64" | "float" | "double" => {
             let v = raw
@@ -7054,6 +7082,25 @@ fn format_clickhouse_param_value_depth(
             Ok(trimmed.to_string())
         }
         _ => Ok(sql_quote_string_literal(raw)),
+    }
+}
+
+/// SQL literal for a validated `Int128`/`Int256` parameter. Values inside `Int64` stay integer
+/// literals; wider values use the decimal-text form that `Int128` columns store, so both
+/// `SELECT {x:Int128}` and `WHERE col = {x:Int128}` round-trip exactly. The text is all digits
+/// (plus an optional sign), so quoting it cannot inject SQL.
+pub(crate) fn wide_int_param_literal(v: i128) -> String {
+    match i64::try_from(v) {
+        Ok(small) => small.to_string(),
+        Err(_) => format!("'{v}'"),
+    }
+}
+
+/// SQL literal for a validated `UInt128`/`UInt256` parameter (see `wide_int_param_literal`).
+pub(crate) fn wide_uint_param_literal(v: u128) -> String {
+    match i64::try_from(v) {
+        Ok(small) => small.to_string(),
+        Err(_) => format!("'{v}'"),
     }
 }
 
@@ -7766,6 +7813,11 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
             } else {
                 (400, CH_ERR_BAD_ARGUMENTS)
             }
+        }
+        DbError::Timeout(_)
+            if crate::cluster::multi_raft::ShardLeaderRouter::is_propose_outcome_unknown(err) =>
+        {
+            (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
         }
         DbError::Timeout(_) => (504, CH_ERR_TIMEOUT_EXCEEDED),
         DbError::QueryCancelled(_) => (499, CH_ERR_QUERY_WAS_CANCELLED),
@@ -9069,6 +9121,11 @@ fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue 
         col_type.and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(v, t))
     {
         return JsonValue::String(date);
+    }
+    if let Some(dt) =
+        col_type.and_then(|t| crate::server::clickhouse_tcp::ch_datetime_json_text_cell(v, t))
+    {
+        return JsonValue::String(dt);
     }
     if let JsonValue::Bool(b) = v
         && col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
@@ -22814,6 +22871,43 @@ fn handle_cdc_sink_stats(db: &TrajectDb, principal: &AuthenticatedPrincipal) -> 
     }
 }
 
+fn handle_replay_cdc_sink_dlq(
+    db: &TrajectDb,
+    id: &str,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !principal.is_superuser {
+        let _ = db.audit_logger().log_event(
+            &principal.actor,
+            principal.resolved_role.as_deref().unwrap_or("none"),
+            principal.tenant_label(),
+            "streaming.cdc_sinks.replay_dlq.denied",
+            format!("POST /api/v1/streaming/cdc-sinks/{id}/replay-dlq"),
+            "deny",
+        );
+        return HttpResponse::error_json(403, "forbidden: superuser privilege required");
+    }
+    let Some(_permit) =
+        global_query_governor().acquire_for_sql_timeout("", DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
+    else {
+        return query_governor_busy_json();
+    };
+    match db.replay_cdc_sink_dlq_http(id) {
+        Ok((replayed_ok, remaining_failed)) => {
+            let mut m = BTreeMap::new();
+            m.insert("status".into(), JsonValue::String("ok".into()));
+            m.insert("sink_id".into(), JsonValue::String(id.to_string()));
+            m.insert("replayed_ok".into(), JsonValue::Int(replayed_ok as i64));
+            m.insert(
+                "remaining_failed".into(),
+                JsonValue::Int(remaining_failed as i64),
+            );
+            HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
+        }
+        Err(e) => db_err_to_http_resp(e),
+    }
+}
+
 fn exec_list_streaming_pipelines_json(
     db: &TrajectDb,
     args: &JsonValue,
@@ -26133,6 +26227,14 @@ mod edge_sync_tests {
         ));
         assert_eq!(
             map_db_error_to_clickhouse_http(&unknown),
+            (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
+        );
+        let non_resend = DbError::Timeout(format!(
+            "{} for shard 0: the command was not resent",
+            crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG
+        ));
+        assert_eq!(
+            map_db_error_to_clickhouse_http(&non_resend),
             (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
         );
 

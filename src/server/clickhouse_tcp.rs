@@ -3637,10 +3637,24 @@ fn custom_col_type_to_ch_type(ty: &crate::storage::custom_tables::CustomColType)
         CustomColType::Date => ChType::Date,
         CustomColType::Date32 => ChType::Date32,
         CustomColType::DateTime(None) => ChType::DateTime,
-        CustomColType::DateTime(Some(zone)) => ChType::DateTimeTz(zone.clone()),
+        CustomColType::DateTime(Some(zone)) => {
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTimeTz(zone.clone())
+            } else {
+                // Zone names are metadata; calendar operations use UTC. Do not advertise an
+                // unapplied non-UTC zone on the Native wire, or clients shift naive datetimes
+                // away from SQL/HTTP/PGwire.
+                ChType::DateTime
+            }
+        }
         CustomColType::DateTime64(p) => ChType::DateTime64(u32::from(*p).min(9)),
         CustomColType::DateTime64Tz(p, zone) => {
-            ChType::DateTime64Tz(u32::from(*p).min(9), zone.clone())
+            let scale = u32::from(*p).min(9);
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTime64Tz(scale, zone.clone())
+            } else {
+                ChType::DateTime64(scale)
+            }
         }
         CustomColType::IPv4 => ChType::IPv4,
         CustomColType::IPv6 => ChType::IPv6,
@@ -4301,7 +4315,12 @@ fn resolve_local_insert_target(
     if !db.role_can_write(role, &[table]) {
         return Err(DbError::PermissionDenied(format!("missing WRITE on '{table}'")));
     }
-    let desc = db.query_stateless_as_role(&format!("DESCRIBE {table}"), role)?;
+    let quoted_table = table
+        .split('.')
+        .map(|seg| format!("`{}`", seg.replace('`', "``")))
+        .collect::<Vec<_>>()
+        .join(".");
+    let desc = db.query_stateless_as_role(&format!("DESCRIBE {quoted_table}"), role)?;
     if desc.rows.is_empty() {
         return Err(DbError::NotFound(format!("Table {table} does not exist")));
     }
@@ -4525,10 +4544,15 @@ fn execute_local_insert_in_session(
                 }
                 value_tuples.push(format!("({})", vals.join(", ")));
             }
+            let quoted_table = format!("`{}`", table.replace('`', "``"));
+            let quoted_cols: Vec<String> = col_names
+                .iter()
+                .map(|c| format!("`{}`", c.replace('`', "``")))
+                .collect();
             let sql = format!(
                 "INSERT INTO {} ({}) VALUES {}",
-                table,
-                col_names.join(", "),
+                quoted_table,
+                quoted_cols.join(", "),
                 value_tuples.join(", ")
             );
             db.query_in_session(&sql, role, session_id)?;
@@ -7001,6 +7025,60 @@ fn ch_civil_from_days(z: i64) -> (i64, u32, u32) {
     (y.clamp(i64::MIN as i128, i64::MAX as i128) as i64, m as u32, d as u32)
 }
 
+/// Format UTC epoch nanoseconds as `YYYY-MM-DD HH:MM:SS` (scale 0) or
+/// `YYYY-MM-DD HH:MM:SS.<frac>` (scale 1..=9), matching SQL text representation.
+pub(crate) fn format_ch_datetime_ns(ns: i64, scale: u32) -> String {
+    let scale = scale.min(9);
+    let secs = ns.div_euclid(1_000_000_000);
+    let subsec_ns = ns.rem_euclid(1_000_000_000) as u64;
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let (y, m, d) = ch_civil_from_days(days);
+    let hh = secs_of_day / 3_600;
+    let mm = (secs_of_day % 3_600) / 60;
+    let ss = secs_of_day % 60;
+    if scale == 0 {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+    } else {
+        let div = 10u64.pow(9 - scale);
+        let frac = subsec_ns / div;
+        let width = scale as usize;
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:0width$}")
+    }
+}
+
+/// ClickHouse HTTP `JSONEachRow` / `JSON` text for an integer cell in a column declared
+/// `DateTime`, `DateTime('tz')`, `DateTime64(P)`, or `DateTime64(P, 'tz')` with `P < 9` (also
+/// inside any number of `Nullable(...)` / `LowCardinality(...)` wrappers): UTC
+/// `YYYY-MM-DD HH:MM:SS[.frac]`, matching SQL string literal inserts without changing the stored
+/// `Int64` nanosecond representation.
+///
+/// Leaves `DateTime64(9)` as integer nanoseconds and leaves non-`Int` cells (strings, nulls,
+/// floats, booleans) untouched.
+pub(crate) fn ch_datetime_json_text_cell(v: &JsonValue, col_type: &str) -> Option<String> {
+    let JsonValue::Int(ns) = *v else {
+        return None;
+    };
+    let mut ty = col_type.trim();
+    while let Some(inner) = strip_ascii_ci_wrapper(ty, "Nullable(")
+        .or_else(|| strip_ascii_ci_wrapper(ty, "LowCardinality("))
+    {
+        ty = inner.trim();
+    }
+    let parsed = crate::storage::custom_tables::CustomColType::parse_ch_type(ty).ok()?;
+    let scale = match parsed {
+        crate::storage::custom_tables::CustomColType::DateTime(_) => 0u32,
+        crate::storage::custom_tables::CustomColType::DateTime64(p)
+        | crate::storage::custom_tables::CustomColType::DateTime64Tz(p, _)
+            if p < 9 =>
+        {
+            u32::from(p)
+        }
+        _ => return None,
+    };
+    Some(format_ch_datetime_ns(ns, scale))
+}
+
 fn ticks_to_nanos(ticks: i64, scale: u32) -> i64 {
     if scale >= 9 {
         ticks
@@ -7326,41 +7404,83 @@ pub fn strip_trailing_format(sql: &str) -> String {
     }
 }
 
-/// Unwrap ClickHouse server-side Field-dump quoting (e.g. `'42'` -> `42`, `'hello'` -> `hello`,
-/// `'\'hello\''` -> `hello`) so `{name:Type}` and `%(name)s` substitution works cleanly for
-/// both raw parameter strings and `clickhouse_driver` `server_side_params=True`.
-fn unwrap_ch_param_raw(raw: &str) -> String {
-    let mut cur = raw.trim().to_string();
-    // ClickHouse server-side params double-quote strings (`'\'foo\''` -> `'foo'` -> `foo`)
-    for _ in 0..2 {
-        if cur.len() >= 2 && cur.starts_with('\'') && cur.ends_with('\'') {
-            let inner = &cur[1..cur.len() - 1];
-            let mut unescaped = String::with_capacity(inner.len());
-            let mut chars = inner.chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    match chars.next() {
-                        Some('\'') => unescaped.push('\''),
-                        Some('\\') => unescaped.push('\\'),
-                        Some('n') => unescaped.push('\n'),
-                        Some('r') => unescaped.push('\r'),
-                        Some('t') => unescaped.push('\t'),
-                        Some(other) => {
-                            unescaped.push('\\');
-                            unescaped.push(other);
-                        }
-                        None => unescaped.push('\\'),
-                    }
-                } else {
-                    unescaped.push(c);
-                }
+/// Decode one level of ClickHouse backslash escaping (`\'`, `\\`, `\n`, `\t`, `\r`, `\0`, `\b`,
+/// `\f`, `\a`, `\v`, `\e`). Unknown sequences keep their backslash.
+fn ch_unescape_once(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('`') => out.push('`'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('b') => out.push('\u{08}'),
+            Some('f') => out.push('\u{0C}'),
+            Some('a') => out.push('\u{07}'),
+            Some('v') => out.push('\u{0B}'),
+            Some('e') => out.push('\u{1B}'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
             }
-            cur = unescaped;
-        } else {
-            break;
+            None => out.push('\\'),
         }
     }
-    cur
+    out
+}
+
+fn ch_strip_single_quotes(s: &str) -> Option<&str> {
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Unwrap a single ClickHouse `Field`-dump quote layer (`'...'` with one backslash unescape
+/// pass). Used for `Nullable` null checks and `Array(...)` containers so inner element quoting
+/// stays intact for the array parser.
+fn unwrap_ch_field_once(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match ch_strip_single_quotes(trimmed) {
+        Some(field_inner) => ch_unescape_once(field_inner),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Unwrap ClickHouse server-side parameter encoding so `{name:Type}` and `%(name)s` substitution
+/// sees the exact value the client bound.
+///
+/// Native TCP parameters travel as custom settings whose value is a quoted `Field` dump of the
+/// parameter's escaped-text form, so a string is escaped twice: `clickhouse_driver` with
+/// `server_side_params=True` sends `it's` as `'it\\\'s'`. ClickHouse decodes the quoted `Field`
+/// level first and then the escaped-text level; both are decoded here, so `it's`, `back\slash`,
+/// a TAB, a newline and `x' OR '1'='1` all arrive byte-for-byte. Legacy nested quoting
+/// (`'\'foo\''` -> `'foo'` -> `foo`) is still accepted, and unquoted raw values pass through
+/// untouched. The result is always re-quoted by `sql_quote_string_literal` (or validated by the
+/// typed binder), so decoding never weakens injection safety.
+fn unwrap_ch_param_raw(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(field_inner) = ch_strip_single_quotes(trimmed) else {
+        return trimmed.to_string();
+    };
+    // Level 1: the quoted `Field` dump.
+    let text = ch_unescape_once(field_inner);
+    // Legacy clients wrap the escaped-text level in its own quotes.
+    if let Some(nested) = ch_strip_single_quotes(&text) {
+        return ch_unescape_once(nested);
+    }
+    // Level 2: the escaped-text form of the value.
+    ch_unescape_once(&text)
 }
 
 fn sql_quote_string_literal(s: &str) -> String {
@@ -7580,22 +7700,20 @@ fn format_clickhouse_param_value_depth(
     }
     let t = ch_type.trim();
     let t_low = t.to_ascii_lowercase();
-    let val = if already_unquoted {
-        raw.to_string()
-    } else {
-        unwrap_ch_param_raw(raw)
-    };
 
     if let Some(inner) = t
         .strip_prefix("Nullable(")
         .or_else(|| t.strip_prefix("nullable("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        if !already_unquoted && (val == "\\N" || val.eq_ignore_ascii_case("null")) {
-            return Ok("NULL".into());
+        if !already_unquoted {
+            let field_text = unwrap_ch_field_once(raw);
+            if field_text == "\\N" || field_text.eq_ignore_ascii_case("null") {
+                return Ok("NULL".into());
+            }
         }
         return format_clickhouse_param_value_depth(
-            &val,
+            raw,
             inner,
             inside_parens,
             already_unquoted,
@@ -7608,7 +7726,7 @@ fn format_clickhouse_param_value_depth(
         .and_then(|s| s.strip_suffix(')'))
     {
         return format_clickhouse_param_value_depth(
-            &val,
+            raw,
             inner,
             inside_parens,
             already_unquoted,
@@ -7620,6 +7738,11 @@ fn format_clickhouse_param_value_depth(
         .or_else(|| t.strip_prefix("array("))
         .and_then(|s| s.strip_suffix(')'))
     {
+        let val = if already_unquoted {
+            raw.to_string()
+        } else {
+            unwrap_ch_field_once(raw)
+        };
         let trimmed = val.trim();
         let elems: Vec<String> = if trimmed.starts_with('[') {
             if !trimmed.ends_with(']') {
@@ -7686,6 +7809,12 @@ fn format_clickhouse_param_value_depth(
         });
     }
 
+    let val = if already_unquoted {
+        raw.to_string()
+    } else {
+        unwrap_ch_param_raw(raw)
+    };
+
     if t_low == "decimal"
         || t_low.starts_with("decimal(")
         || t_low.starts_with("decimal32(")
@@ -7701,20 +7830,33 @@ fn format_clickhouse_param_value_depth(
     }
 
     match t_low.as_str() {
-        "int8" | "int16" | "int32" | "int64" | "int128" | "int256" | "int" | "integer"
-        | "bigint" => {
+        "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {
             let v = val
                 .trim()
                 .parse::<i64>()
                 .map_err(|_| format!("invalid integer parameter '{val}' for {ch_type}"))?;
             Ok(v.to_string())
         }
-        "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" => {
+        "int128" | "int256" => {
+            let v = val
+                .trim()
+                .parse::<i128>()
+                .map_err(|_| format!("invalid integer parameter '{val}' for {ch_type}"))?;
+            Ok(crate::server::routes::wide_int_param_literal(v))
+        }
+        "uint8" | "uint16" | "uint32" | "uint64" => {
             let v = val
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("invalid unsigned integer '{val}' for {ch_type}"))?;
             Ok(v.to_string())
+        }
+        "uint128" | "uint256" => {
+            let v = val
+                .trim()
+                .parse::<u128>()
+                .map_err(|_| format!("invalid unsigned integer '{val}' for {ch_type}"))?;
+            Ok(crate::server::routes::wide_uint_param_literal(v))
         }
         "float32" | "float64" | "float" | "double" => {
             let v = val
@@ -7979,6 +8121,11 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
             } else {
                 CH_ERR_BAD_ARGUMENTS
             }
+        }
+        DbError::Timeout(_)
+            if crate::cluster::multi_raft::ShardLeaderRouter::is_propose_outcome_unknown(err) =>
+        {
+            CH_ERR_UNKNOWN_EXCEPTION
         }
         DbError::Timeout(_) => CH_ERR_TIMEOUT_EXCEEDED,
         DbError::QueryCancelled(_) => CH_ERR_QUERY_WAS_CANCELLED,
@@ -9199,5 +9346,175 @@ mod tests {
         assert_eq!(reached, 1, "an insert without lww_scope reaches the handler");
         let (_, message) = exception(&output);
         assert!(!message.contains("lww_scope"), "{message}");
+    }
+
+    #[test]
+    fn zoned_datetime_native_wire_and_json_text_parity() {
+        use crate::storage::custom_tables::CustomColType;
+
+        // UTC zone is preserved on the Native wire (zero offset), while non-UTC zones are
+        // stripped to unzoned DateTime / DateTime64(P) so clients encode/decode UTC ticks
+        // matching SQL INSERT, HTTP, and PGwire (including inside nested wrappers).
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("UTC".into()))).to_wire_name(),
+            "DateTime('UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("America/New_York".into())))
+                .to_wire_name(),
+            "DateTime"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(3, "UTC".into()))
+                .to_wire_name(),
+            "DateTime64(3, 'UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(
+                3,
+                "America/New_York".into()
+            ))
+            .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Nullable(Box::new(
+                CustomColType::DateTime64Tz(3, "America/New_York".into())
+            )))
+            .to_wire_name(),
+            "Nullable(DateTime64(3))"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::LowCardinality(Box::new(
+                CustomColType::DateTime(Some("Europe/London".into()))
+            )))
+            .to_wire_name(),
+            "LowCardinality(DateTime)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Array(Box::new(
+                CustomColType::DateTime64Tz(3, "America/New_York".into())
+            )))
+            .to_wire_name(),
+            "Array(DateTime64(3))"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Tuple(vec![CustomColType::DateTime(
+                Some("America/New_York".into())
+            )]))
+            .to_wire_name(),
+            "Tuple(DateTime)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Map(
+                Box::new(CustomColType::String),
+                Box::new(CustomColType::DateTime64Tz(6, "Europe/Paris".into()))
+            ))
+            .to_wire_name(),
+            "Map(String, DateTime64(6))"
+        );
+        assert_eq!(
+            ChType::parse("DateTime64(3, 'America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            ChType::parse("DateTime('America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime"
+        );
+
+        // Read-time HTTP JSON formatter matches SQL wall-clock literals across positive,
+        // near-epoch, and pre-epoch timestamps for P < 9, leaving DateTime64(9) as integer ns.
+        let cases = [
+            (1_797_597_296_789_000_000i64, 3u32, "2026-12-18 12:34:56.789"),
+            (1_797_597_296_000_000_000i64, 0u32, "2026-12-18 12:34:56"),
+            (1_123_456_000i64, 6u32, "1970-01-01 00:00:01.123456"),
+            (-500_000_000i64, 3u32, "1969-12-31 23:59:59.500"),
+            (1_500_000_000i64, 9u32, "1970-01-01 00:00:01.500000000"),
+        ];
+        for (ns, scale, expected) in cases {
+            let formatted = format_ch_datetime_ns(ns, scale);
+            assert_eq!(formatted, expected, "ns={ns} scale={scale}");
+            assert_eq!(parse_iso8601_to_ns(&formatted), Some(ns), "roundtrip {expected}");
+        }
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_000_000),
+                "DateTime64(3, 'America/New_York')"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56.789")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_000_000_000),
+                "Nullable(DateTime('UTC'))"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_123_456),
+                "DateTime64(9)"
+            ),
+            None
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::String("2026-12-18 12:34:56.789".into()),
+                "DateTime64(3)"
+            ),
+            None
+        );
+        assert_eq!(ch_datetime_json_text_cell(&JsonValue::Null, "DateTime"), None);
+
+        // HTTP FORMAT Native block: DateTime/DateTime64 wire columns decode directly to UTC epoch
+        // nanoseconds, while integer-typed wire columns stay stored as supplied without rescaling
+        // or saturation.
+        let mut blk = Vec::new();
+        write_varint(&mut blk, 6).unwrap(); // ncols
+        write_varint(&mut blk, 1).unwrap(); // nrows
+        write_ch_string(&mut blk, "s_u32").unwrap();
+        write_ch_string(&mut blk, "UInt32").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "ms_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+        write_ch_string(&mut blk, "ns_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789_000_000i64.to_le_bytes());
+        write_ch_string(&mut blk, "min_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&i64::MIN.to_le_bytes());
+        write_ch_string(&mut blk, "dt_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime('UTC')").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "dt64_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime64(3, 'America/New_York')").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+
+        let (_, decoded) = decode_http_native_blocks(&blk).unwrap();
+        assert_eq!(decoded[0].get("s_u32"), Some(&JsonValue::Int(1_797_597_296)));
+        assert_eq!(
+            decoded[0].get("ms_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789))
+        );
+        assert_eq!(
+            decoded[0].get("ns_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+        assert_eq!(decoded[0].get("min_i64"), Some(&JsonValue::Int(i64::MIN)));
+        assert_eq!(
+            decoded[0].get("dt_wire"),
+            Some(&JsonValue::Int(1_797_597_296_000_000_000))
+        );
+        assert_eq!(
+            decoded[0].get("dt64_wire"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
     }
 }
