@@ -10,6 +10,33 @@ const textDecoder = new TextDecoder("utf-8");
 
 let _defaultRuntime = null;
 let _nodeWebCrypto = null;
+const _activeOpfsWalOwners = new Map();
+const _WAL_MUTATING_OPS = new Set([
+  "ingest_span",
+  "ingest_messages",
+  "put_blob",
+  "put_frame",
+  "upsert_vector",
+  "remember",
+  "invalidate_memory",
+  "add_memory_edge",
+  "ingest_sensor_frame",
+  "import_ndjson",
+  "apply_sync_delta",
+  "apply_compaction_delta",
+  "flight_configure",
+  "flight_flush_clips",
+]);
+
+function isWalMutatingOp(opObj) {
+  if (!opObj || typeof opObj.op !== "string") return false;
+  if (_WAL_MUTATING_OPS.has(opObj.op)) return true;
+  if (opObj.op === "query_sql" && typeof opObj.sql === "string") {
+    const lead = opObj.sql.trim().split(/\s+/, 1)[0].toUpperCase();
+    return lead !== "SELECT" && lead !== "EXPLAIN" && lead !== "SHOW" && lead !== "WITH";
+  }
+  return false;
+}
 
 async function ensureWebCrypto() {
   if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
@@ -283,9 +310,12 @@ export class TrajectEdgeWasm {
   /**
    * Load a `.tedge` snapshot + replay any sibling `<filename>.wal` micro-WAL from Browser OPFS,
    * automatically healing any torn trailing WAL bytes and enabling WAL recording for new writes.
-   * Registers a best-effort `pagehide` WAL flush (disable with `{ autoFlushOnPageHide: false }`).
-   * For guaranteed reload durability, explicitly `await db.saveWalToOpfs(filename)` after writes
-   * (or `db.checkpoint()`, `await db.saveToOpfs(filename)`, then `await db.saveWalToOpfs(filename)`).
+   * Schedules a coalesced, serialized background OPFS WAL flush on writes (disable with
+   * `{ autoFlushOnWrite: false }`) and registers a `pagehide` flush fallback (disable with
+   * `{ autoFlushOnPageHide: false }`) so writes persist to OPFS before page reload.
+   * Re-opening the same filename detaches any prior instance's auto-flush listeners so an older
+   * handle cannot overwrite a newer one. For immediate programmatic navigation right after a
+   * write, callers may also `await db.saveWalToOpfs(filename)`.
    */
   async openFromOpfsWithWal(filename = "trajectdb.tedge", options = {}) {
     const db = await this.openFromOpfs(filename, options);
@@ -304,28 +334,25 @@ export class TrajectEdgeWasm {
         }
       }
       db.enableWal(true);
+      const prevOwner = _activeOpfsWalOwners.get(filename);
+      if (prevOwner && prevOwner !== db) {
+        prevOwner._detachOpfsAutoFlush();
+      }
+      _activeOpfsWalOwners.set(filename, db);
       db._opfsWalFilename = filename;
+      db._autoFlushOnWrite = options?.autoFlushOnWrite !== false;
       db._lastSavedWalBytes = null;
       db._checkpointPendingSave = false;
+      db._autoFlushTimer = null;
+      db._opfsWriteChain = Promise.resolve();
       if (
         options?.autoFlushOnPageHide !== false &&
         typeof globalThis !== "undefined" &&
         typeof globalThis.addEventListener === "function"
       ) {
         const onPageHide = () => {
-          if (!db._handle || !db._opfsWalFilename || db._checkpointPendingSave) {
-            return;
-          }
-          let walBytes;
-          try {
-            walBytes = db.exportWalBytes();
-          } catch (_) {
-            return;
-          }
-          if (!walBytes || walBytes.length === 0 || db._walBytesMatchLastSaved(walBytes)) {
-            return;
-          }
-          db._writeWalBytesToOpfs(db._opfsWalFilename, walBytes).catch(() => {});
+          db._cancelAutoFlushTimer();
+          db._enqueueWalAutoFlush();
         };
         db._onPageHide = onPageHide;
         globalThis.addEventListener("pagehide", onPageHide);
@@ -479,11 +506,16 @@ export class TrajectEdgeInstance {
         this._rt._exports.traject_edge_exec_json(handle, inPtr, encoded.length)
       );
       if (!outPtr) throw new Error(this._rt._lastError());
+      let parsed;
       try {
-        return JSON.parse(this._rt._readCString(outPtr));
+        parsed = JSON.parse(this._rt._readCString(outPtr));
       } finally {
         this._rt._exports.traject_edge_free_str(outPtr);
       }
+      if (isWalMutatingOp(opObj)) {
+        this._scheduleOpfsWalAutoFlush();
+      }
+      return parsed;
     } finally {
       this._rt._exports.traject_edge_dealloc(inPtr, encoded.length);
     }
@@ -525,6 +557,10 @@ export class TrajectEdgeInstance {
   }
 
   async saveToOpfs(filename = "trajectdb.tedge") {
+    this._cancelAutoFlushTimer();
+    if (this._opfsWriteChain) {
+      await this._opfsWriteChain;
+    }
     const bytes = this.saveBytes();
     const root = await navigator.storage.getDirectory();
     const fh = await root.getFileHandle(filename, { create: true });
@@ -700,6 +736,7 @@ export class TrajectEdgeInstance {
    * Returns `{ ok, snapshot_bytes, wal_bytes_cleared, wal_frames_cleared, total_checkpoints }`.
    */
   checkpoint() {
+    this._cancelAutoFlushTimer();
     const res = this.exec({ op: "checkpoint" });
     this._checkpointPendingSave = true;
     return res;
@@ -707,6 +744,10 @@ export class TrajectEdgeInstance {
 
   /** Persist only uncommitted micro-WAL bytes to Browser OPFS (`<filename>.wal`). */
   async saveWalToOpfs(filename = "trajectdb.tedge") {
+    this._cancelAutoFlushTimer();
+    if (this._opfsWriteChain) {
+      await this._opfsWriteChain;
+    }
     const walBytes = this.exportWalBytes();
     const len = await this._writeWalBytesToOpfs(filename, walBytes);
     if (this._opfsWalFilename === filename) {
@@ -1189,6 +1230,86 @@ export class TrajectEdgeInstance {
     return this.exec({ op: "stats" });
   }
 
+  _cancelAutoFlushTimer() {
+    if (this._autoFlushTimer !== null && this._autoFlushTimer !== undefined) {
+      clearTimeout(this._autoFlushTimer);
+      this._autoFlushTimer = null;
+    }
+  }
+
+  _scheduleOpfsWalAutoFlush() {
+    if (
+      !this._handle ||
+      !this._opfsWalFilename ||
+      !this._autoFlushOnWrite ||
+      this._checkpointPendingSave ||
+      this._autoFlushTimer !== null
+    ) {
+      return;
+    }
+    if (typeof setTimeout !== "function") {
+      return;
+    }
+    this._autoFlushTimer = setTimeout(() => {
+      this._autoFlushTimer = null;
+      this._enqueueWalAutoFlush();
+    }, 0);
+  }
+
+  _enqueueWalAutoFlush() {
+    if (
+      !this._handle ||
+      !this._opfsWalFilename ||
+      this._checkpointPendingSave ||
+      _activeOpfsWalOwners.get(this._opfsWalFilename) !== this
+    ) {
+      return this._opfsWriteChain || Promise.resolve();
+    }
+    const filename = this._opfsWalFilename;
+    let walBytes;
+    try {
+      walBytes = this.exportWalBytes();
+    } catch (_) {
+      return this._opfsWriteChain || Promise.resolve();
+    }
+    if (!walBytes || walBytes.length === 0 || this._walBytesMatchLastSaved(walBytes)) {
+      return this._opfsWriteChain || Promise.resolve();
+    }
+    const snapshot = new Uint8Array(walBytes);
+    const chain = this._opfsWriteChain || Promise.resolve();
+    const next = chain.then(async () => {
+      if (
+        _activeOpfsWalOwners.get(filename) !== this ||
+        this._checkpointPendingSave ||
+        this._walBytesMatchLastSaved(snapshot)
+      ) {
+        return 0;
+      }
+      const written = await this._writeWalBytesToOpfs(filename, snapshot);
+      if (this._opfsWalFilename === filename) {
+        this._lastSavedWalBytes = snapshot;
+      }
+      return written;
+    });
+    this._opfsWriteChain = next.catch(() => {});
+    return this._opfsWriteChain;
+  }
+
+  _detachOpfsAutoFlush() {
+    this._cancelAutoFlushTimer();
+    if (
+      this._onPageHide &&
+      typeof globalThis !== "undefined" &&
+      typeof globalThis.removeEventListener === "function"
+    ) {
+      globalThis.removeEventListener("pagehide", this._onPageHide);
+      this._onPageHide = null;
+    }
+    if (this._opfsWalFilename && _activeOpfsWalOwners.get(this._opfsWalFilename) === this) {
+      _activeOpfsWalOwners.delete(this._opfsWalFilename);
+    }
+  }
+
   _walBytesMatchLastSaved(walBytes) {
     const prev = this._lastSavedWalBytes;
     if (!prev || prev.length !== walBytes.length) {
@@ -1224,24 +1345,24 @@ export class TrajectEdgeInstance {
   }
 
   close() {
-    if (
-      this._onPageHide &&
-      typeof globalThis !== "undefined" &&
-      typeof globalThis.removeEventListener === "function"
-    ) {
-      globalThis.removeEventListener("pagehide", this._onPageHide);
-      this._onPageHide = null;
-    }
+    const isOwner =
+      Boolean(this._opfsWalFilename) &&
+      _activeOpfsWalOwners.get(this._opfsWalFilename) === this;
+    this._detachOpfsAutoFlush();
     if (this._handle && this._opfsWalFilename) {
       const filename = this._opfsWalFilename;
       const pendingCheckpoint = Boolean(this._checkpointPendingSave);
       this._opfsWalFilename = null;
       this._checkpointPendingSave = false;
-      if (!pendingCheckpoint) {
+      if (isOwner && !pendingCheckpoint) {
         try {
           const walBytes = this.exportWalBytes();
           if (walBytes && walBytes.length > 0 && !this._walBytesMatchLastSaved(walBytes)) {
-            this._writeWalBytesToOpfs(filename, walBytes).catch(() => {});
+            const snapshot = new Uint8Array(walBytes);
+            const chain = this._opfsWriteChain || Promise.resolve();
+            this._opfsWriteChain = chain
+              .then(() => this._writeWalBytesToOpfs(filename, snapshot))
+              .catch(() => {});
           }
         } catch (_) {}
       }

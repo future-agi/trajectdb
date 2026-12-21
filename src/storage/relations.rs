@@ -316,6 +316,25 @@ impl ColumnStat {
     }
 }
 
+/// Built-in span/score writes buffered inside an explicit session transaction until `COMMIT`.
+#[derive(Debug, Clone)]
+pub enum StagedBuiltinWrite {
+    Spans {
+        spans: Vec<crate::model::span::Span>,
+        lww: bool,
+        role: Option<String>,
+    },
+    BranchSpans {
+        branch: String,
+        tenant: String,
+        spans: Vec<crate::model::span::Span>,
+        role: Option<String>,
+    },
+    Scores {
+        scores: Vec<crate::model::eval::EvalScore>,
+    },
+}
+
 /// Active ACID Transaction state with snapshot copy-on-write isolation and `SAVEPOINT` stack.
 #[derive(Debug, Clone)]
 pub struct TransactionState {
@@ -325,8 +344,10 @@ pub struct TransactionState {
     pub read_only: bool,
     /// Snapshotted user tables mutated within this transaction (isolated until `COMMIT`).
     pub staged_tables: HashMap<String, Option<UserTable>>,
-    /// Stack of `(savepoint_name, staged_tables_snapshot)` for `ROLLBACK TO SAVEPOINT`.
-    pub savepoints: Vec<(String, HashMap<String, Option<UserTable>>)>,
+    /// Built-in `spans` / `scores` SQL inserts buffered until `COMMIT` (discarded on `ROLLBACK`).
+    pub staged_builtin_writes: Vec<StagedBuiltinWrite>,
+    /// Stack of `(savepoint_name, staged_tables_snapshot, staged_builtin_writes_len)` for `ROLLBACK TO SAVEPOINT`.
+    pub savepoints: Vec<(String, HashMap<String, Option<UserTable>>, usize)>,
 }
 
 impl TransactionState {
@@ -340,18 +361,26 @@ impl TransactionState {
             started_ns: now_unix_nanos(),
             read_only,
             staged_tables: HashMap::new(),
+            staged_builtin_writes: Vec::new(),
             savepoints: Vec::new(),
         }
     }
 
+    pub fn has_staged_writes(&self) -> bool {
+        !self.staged_tables.is_empty() || !self.staged_builtin_writes.is_empty()
+    }
+
     pub fn savepoint(&mut self, name: &str) {
-        self.savepoints
-            .push((name.to_ascii_lowercase(), self.staged_tables.clone()));
+        self.savepoints.push((
+            name.to_ascii_lowercase(),
+            self.staged_tables.clone(),
+            self.staged_builtin_writes.len(),
+        ));
     }
 
     pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
         let target = name.to_ascii_lowercase();
-        if let Some(pos) = self.savepoints.iter().rposition(|(n, _)| n == &target) {
+        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _)| n == &target) {
             self.savepoints.truncate(pos);
             Ok(())
         } else {
@@ -361,8 +390,10 @@ impl TransactionState {
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
         let target = name.to_ascii_lowercase();
-        if let Some(pos) = self.savepoints.iter().rposition(|(n, _)| n == &target) {
-            self.staged_tables = self.savepoints[pos].1.clone();
+        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _)| n == &target) {
+            let (_, tables, builtin_len) = &self.savepoints[pos];
+            self.staged_tables = tables.clone();
+            self.staged_builtin_writes.truncate(*builtin_len);
             self.savepoints.truncate(pos + 1);
             Ok(())
         } else {

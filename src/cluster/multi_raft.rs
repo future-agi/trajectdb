@@ -5966,6 +5966,11 @@ fn classify_local_http_write_response(
                             || low.contains("requires admin")
                             || low.contains("only an admin")
                             || low.contains("tenant-scoped roles must query")))
+                    || (!principal_is_superuser
+                        && low.contains("sql insert into built-in table")
+                        && low.contains(
+                            "is not available to a tenant-scoped or policy-restricted role",
+                        ))
                     || low.contains("read-only request: mutating http endpoints are not permitted")
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
@@ -10626,11 +10631,21 @@ impl ShardRaftGroup {
         };
 
         let is_known_builtin_or_non_custom = |name: &str| -> Result<bool> {
-            let low = name.trim().to_ascii_lowercase();
-            if crate::storage::custom_tables::is_reserved_table_name(&low)
+            let low = name
+                .trim()
+                .trim_matches('"')
+                .trim_matches('`')
+                .to_ascii_lowercase();
+            let base = low
+                .strip_prefix("public.")
+                .or_else(|| low.strip_prefix("default."))
+                .unwrap_or(&low);
+            if crate::storage::custom_tables::is_reserved_table_name(base)
                 || matches!(
-                    low.as_str(),
-                    "memories"
+                    base,
+                    "tracer_observation_span_v2"
+                        | "tracer_eval_logger"
+                        | "memories"
                         | "datasets"
                         | "media_assets"
                         | "media_tracks"
@@ -10871,13 +10886,98 @@ impl ShardRaftGroup {
                     )));
                 }
             }
+            Statement::InsertInto {
+                database, table, ..
+            } => {
+                let eff_db = database
+                    .as_deref()
+                    .or(active_database)
+                    .unwrap_or("default");
+                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else {
+                    let norm_tbl = table
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('`')
+                        .to_ascii_lowercase();
+                    let base_tbl = norm_tbl
+                        .strip_prefix("public.")
+                        .or_else(|| norm_tbl.strip_prefix("default."))
+                        .unwrap_or(&norm_tbl);
+                    let builtin_canonical = match base_tbl {
+                        "spans"
+                        | "observations"
+                        | "tracer_observation_span"
+                        | "tracer_observation_span_v2" => Some("spans"),
+                        "scores" | "annotations" | "tracer_eval_logger" => Some("scores"),
+                        _ => None,
+                    };
+                    if let Some(canonical) = builtin_canonical {
+                        let role_is_restricted = if let Some(rn) = active_role {
+                            let guard = self
+                                .db
+                                .inner
+                                .read()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            let is_su = guard
+                                .get_role_effective(rn)?
+                                .is_some_and(|r| r.is_superuser);
+                            if is_su {
+                                false
+                            } else {
+                                let oidc_col = self
+                                    .db
+                                    .oidc_verifier()
+                                    .config_snapshot()
+                                    .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty());
+                                guard.all_policies_effective()?.into_iter().any(|p| {
+                                    if !p.role_name.eq_ignore_ascii_case(rn) {
+                                        return false;
+                                    }
+                                    if p.table_name == "*"
+                                        || p.table_name == canonical
+                                        || p.table_name == base_tbl
+                                        || p.table_name == norm_tbl
+                                    {
+                                        return true;
+                                    }
+                                    if p.table_name == "spans" {
+                                        let col_low = p.filter_column.trim().to_ascii_lowercase();
+                                        return matches!(
+                                            col_low.as_str(),
+                                            "tenant_id"
+                                                | "project_id"
+                                                | "org_id"
+                                                | "workspace_id"
+                                                | "customer_id"
+                                                | "user_id"
+                                        ) || oidc_col.as_deref() == Some(col_low.as_str());
+                                    }
+                                    false
+                                })
+                            }
+                        } else {
+                            false
+                        };
+                        if role_is_restricted {
+                            return Err(DbError::PermissionDenied(format!(
+                                "SQL INSERT INTO built-in table '{table}' is not available to a tenant-scoped or \
+                                 policy-restricted role; write spans and scores through the ingest API"
+                            )));
+                        }
+                    } else if !is_known_builtin_or_non_custom(table)? {
+                        return Err(DbError::NotFound(format!(
+                            "table '{table}' does not exist"
+                        )));
+                    }
+                }
+            }
             Statement::DeleteFrom {
                 database, table, ..
             }
             | Statement::UpdateTable {
-                database, table, ..
-            }
-            | Statement::InsertInto {
                 database, table, ..
             } => {
                 let eff_db = database
@@ -42534,6 +42634,265 @@ mod routed_replication_tests {
             "replicated apply must preserve baseline ZERO-trace item for committed blank trace_id"
         );
         assert_eq!(ds.items[0].source_trace_id, Some(TraceId::ZERO));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_sql_insert_edge_case_score_ids_and_tenant_rls_no_follower_halt() {
+        use crate::security::{hash_api_key, RoleDef};
+        use std::collections::HashSet;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_sql_edge_rls_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mk_role = |name: &str, key: &str| {
+            let mut allowed = HashSet::new();
+            allowed.insert("*".into());
+            RoleDef {
+                role_name: name.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: allowed,
+                api_key: Some(hash_api_key(key)),
+                created_ns: 1,
+            }
+        };
+
+        let leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+        let follower_db =
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db"))).unwrap());
+        for db in [&leader_db, &follower_db] {
+            db.create_role(mk_role("scoped_w", "k_scoped_w")).unwrap();
+            db.create_role(mk_role("plain_w", "k_plain_w")).unwrap();
+            db.query("CREATE POLICY p_sw ON spans FOR scoped_w USING project_id = 'tenant_a'")
+                .unwrap();
+        }
+
+        // 1. Leader pre-propose rejects tenant/RLS SQL INSERT into built-in tables, while
+        //    accepting unscoped writer aliases (`tracer_observation_span_v2`, `tracer_eval_logger`).
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("leader_raft"),
+            leader_db.clone(),
+        ))
+        .unwrap();
+        let _ = leader.trigger_election().unwrap();
+
+        let scoped_rp = ReplicatedPrincipal {
+            actor: "scoped_w".into(),
+            resolved_role: Some("scoped_w".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: vec!["tenant_a".into()],
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let plain_rp = ReplicatedPrincipal {
+            actor: "plain_w".into(),
+            resolved_role: Some("plain_w".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let mk_query_cmd = |sql: &str, api_key: &str, rp: &ReplicatedPrincipal| {
+            let body = format!(r#"{{"query":"{sql}"}}"#);
+            let mut headers = BTreeMap::new();
+            headers.insert("x-api-key".into(), api_key.into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(rp.clone()),
+            }
+        };
+
+        for bad_sql in [
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('0102030405060708090a0b0c0d0e0f10', '0000000000000001', 'denied')",
+            "INSERT INTO scores (trace_id, name, value) VALUES ('0102030405060708090a0b0c0d0e0f10', 'acc', 0.9)",
+        ] {
+            let err = leader
+                .propose_cmd_local(mk_query_cmd(bad_sql, "k_scoped_w", &scoped_rp), None)
+                .expect_err("leader pre-propose must refuse scoped SQL INSERT into built-in table");
+            assert!(
+                matches!(&err, DbError::PermissionDenied(m) if m.contains("is not available to a tenant-scoped or policy-restricted role")),
+                "expected tenant/RLS PermissionDenied for `{bad_sql}`, got {err:?}"
+            );
+        }
+
+        // Unscoped writer can propose `tracer_observation_span_v2` and `tracer_eval_logger`.
+        let _ = leader
+            .propose_cmd_local(
+                mk_query_cmd(
+                    "INSERT INTO tracer_observation_span_v2 (trace_id, span_id, name) VALUES ('0102030405060708090a0b0c0d0e0f10', '00000000000000aa', 'v2_ok')",
+                    "k_plain_w",
+                    &plain_rp,
+                ),
+                None,
+            )
+            .expect("unscoped writer propose for tracer_observation_span_v2 must succeed")
+            .expect("tracer_observation_span_v2 apply must succeed");
+        let _ = leader
+            .propose_cmd_local(
+                mk_query_cmd(
+                    "INSERT INTO tracer_eval_logger (trace_id, name, value) VALUES ('0102030405060708090a0b0c0d0e0f10', 'tel_ok', 0.8)",
+                    "k_plain_w",
+                    &plain_rp,
+                ),
+                None,
+            )
+            .expect("unscoped writer propose for tracer_eval_logger must succeed")
+            .expect("tracer_eval_logger apply must succeed");
+
+        // 2. Follower apply of a directly-committed scoped 403 MUST NOT halt, and level-2
+        //    score/span inserts with non-string or unparseable identity/time columns MUST be
+        //    100% deterministic across replicas.
+        let rep_a_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("rep_a_db"))).unwrap());
+        let rep_b_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("rep_b_db"))).unwrap());
+        for db in [&rep_a_db, &rep_b_db] {
+            db.create_role(mk_role("scoped_w", "k_scoped_w")).unwrap();
+            db.query("CREATE POLICY p_sw ON spans FOR scoped_w USING project_id = 'tenant_a'")
+                .unwrap();
+        }
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let term = 1u64;
+        let mk_entry = |index: u64, sql: &str, rp: &ReplicatedPrincipal| {
+            let body = format!(r#"{{"query":"{sql}"}}"#);
+            RaftLogEntry {
+                index,
+                term,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: term,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(rp.clone()),
+                }
+                .to_log_bytes(2),
+            }
+        };
+
+        let tid = "2122232425262728292a2b2c2d2e2f30";
+        let entries = vec![
+            // Entry 1: tenant/RLS-restricted role hits deterministic 403 on follower -> must NOT halt.
+            mk_entry(
+                1,
+                &format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '0000000000000001', 'blocked')"),
+                &scoped_rp,
+            ),
+            // Entry 2: score with numeric `id = 42` and unparseable `created_at = 'not-a-date'`.
+            mk_entry(
+                2,
+                &format!("INSERT INTO scores (trace_id, name, value, id, created_at) VALUES ('{tid}', 'num_id', 0.9, 42, 'not-a-date')"),
+                &admin_rp,
+            ),
+            // Entry 3: score with nil-UUID `score_id`, numeric `version = 2`, non-u64 `created_ns = 'bad'`.
+            mk_entry(
+                3,
+                &format!("INSERT INTO scores (trace_id, name, value, score_id, version, created_ns) VALUES ('{tid}', 'nil_uuid', 0.7, '00000000-0000-0000-0000-000000000000', 2, 'bad')"),
+                &admin_rp,
+            ),
+            // Entry 4: span with non-string `trace_id = 42`, `span_id = 7`.
+            mk_entry(
+                4,
+                "INSERT INTO spans (trace_id, span_id, name) VALUES (42, 7, 'non_str_ids')",
+                &admin_rp,
+            ),
+        ];
+
+        let rep_a = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+            dir.join("rep_a_raft"),
+            rep_a_db.clone(),
+        ))
+        .unwrap();
+        let rep_b = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+            dir.join("rep_b_raft"),
+            rep_b_db.clone(),
+        ))
+        .unwrap();
+
+        for group in [&rep_a, &rep_b] {
+            let ae = AppendEntriesReq {
+                term,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: entries.clone(),
+                leader_commit: 4,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            group
+                .apply_committed()
+                .expect("follower must record deterministic 403 and apply subsequent entries without halting");
+            assert_eq!(group.last_applied_index(), 4);
+        }
+
+        const YEAR_2020_NS: i64 = 1_577_836_800_000_000_000;
+        let sc_a = rep_a_db
+            .query("SELECT name, score_id, created_ns FROM scores ORDER BY name")
+            .unwrap();
+        let sc_b = rep_b_db
+            .query("SELECT name, score_id, created_ns FROM scores ORDER BY name")
+            .unwrap();
+        assert_eq!(sc_a.rows.len(), 2);
+        assert_eq!(
+            sc_a.rows, sc_b.rows,
+            "replicas must derive identical score_id and created_ns even with non-string/unparseable columns"
+        );
+        for row in &sc_a.rows {
+            let ts = row[2].as_i64().unwrap_or(0);
+            assert!(ts > YEAR_2020_NS, "score created_ns must use leader clock, got {ts}");
+        }
+
+        let sp_a = rep_a_db
+            .query("SELECT name, trace_id, span_id, start_ns FROM spans ORDER BY name")
+            .unwrap();
+        let sp_b = rep_b_db
+            .query("SELECT name, trace_id, span_id, start_ns FROM spans ORDER BY name")
+            .unwrap();
+        assert_eq!(sp_a.rows.len(), 1);
+        assert_eq!(
+            sp_a.rows, sp_b.rows,
+            "replicas must derive identical trace_id/span_id/start_ns for non-string span ID columns"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

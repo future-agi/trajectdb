@@ -164,7 +164,7 @@ use crate::storage::merkle_dag::{
 };
 use crate::storage::object_store::ObjectStore;
 use crate::storage::relations::{
-    ColumnDef, ColumnStat, SecondaryIndexDef, TransactionState, UserTable,
+    ColumnDef, ColumnStat, SecondaryIndexDef, StagedBuiltinWrite, TransactionState, UserTable,
 };
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
@@ -3332,6 +3332,10 @@ pub struct TrajectDb {
     last_stateless_rbac_hash: Arc<Mutex<Option<[u8; 32]>>>,
     /// BLAKE3 digest of the last `scores_state.json` loaded by a stateless-S3 reader.
     last_stateless_scores_hash: Arc<Mutex<Option<[u8; 32]>>>,
+    /// Monotonic generation counter for isolated stateless-S3 reader Eval LSM directories.
+    stateless_eval_gen: Arc<AtomicU64>,
+    /// Currently active isolated Eval LSM directory for a read-only stateless-S3 reader.
+    stateless_eval_active_dir: Arc<StatelessEvalDirGuard>,
     /// Immutable `.seen.<seq>.sst` filenames already uploaded to stateless S3 (`mv_seen_sst/<name>`),
     /// the rollup run and page files already uploaded as content-addressed blobs
     /// (`state_blobs/<hash>`), and which of those blobs the published bundle lists or retired.
@@ -3482,6 +3486,18 @@ struct EphemeralDirsGuard(Vec<PathBuf>);
 impl Drop for EphemeralDirsGuard {
     fn drop(&mut self) {
         for dir in &self.0 {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+struct StatelessEvalDirGuard(Mutex<Option<PathBuf>>);
+
+impl Drop for StatelessEvalDirGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock()
+            && let Some(dir) = guard.take()
+        {
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -4343,8 +4359,26 @@ impl TrajectDb {
             read_only,
         )?;
         columnar.set_compression_profile(config.compression_profile);
+        let mut initial_stateless_eval_dir: Option<PathBuf> = None;
+        let eval_open_dir = if read_only && stateless_s3.is_some() {
+            if let Ok(entries) = fs::read_dir(&storage_root) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with("stateless_eval_gen_")
+                    {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+            let fresh = storage_root.join(format!("stateless_eval_gen_0_{instance_id}"));
+            let _ = fs::remove_dir_all(&fresh);
+            initial_stateless_eval_dir = Some(fresh.clone());
+            fresh
+        } else {
+            lsm_dir.clone()
+        };
         let mut eval_lsm = EvalLsmStore::open_with_keyring_mode(
-            &lsm_dir,
+            &eval_open_dir,
             config.eval_lsm_flush_bytes,
             key_ring.clone(),
             read_only,
@@ -4525,7 +4559,8 @@ impl TrajectDb {
                 let _ = columnar.forget_missing_held_remote_segments(cs);
             }
         }
-        if initial_manifest_epoch == 0
+        if read_only
+            && initial_manifest_epoch == 0
             && let Some(ref s3_eng) = stateless_s3
             && let Ok(Some(m)) = s3_eng.refresh_manifest()
         {
@@ -6551,6 +6586,10 @@ impl TrajectDb {
             },
             last_stateless_rbac_hash: Arc::new(Mutex::new(initial_stateless_hashes.rbac)),
             last_stateless_scores_hash: Arc::new(Mutex::new(initial_stateless_hashes.scores)),
+            stateless_eval_gen: Arc::new(AtomicU64::new(0)),
+            stateless_eval_active_dir: Arc::new(StatelessEvalDirGuard(Mutex::new(
+                initial_stateless_eval_dir,
+            ))),
             uploaded_stateless_seen_ssts: Arc::new(Mutex::new(stateless_upload_record)),
             stateless_insert_publishes: Arc::default(),
             read_only,
@@ -10175,16 +10214,9 @@ impl TrajectDb {
             self.reader_refresh_errors_total
                 .fetch_add(1, Ordering::Relaxed);
         })?;
-        let mut manifest_advanced = false;
-        if let Some(m) = refreshed {
-            self.reader_manifest_epoch
-                .store(m.version, Ordering::Release);
-            self.reader_manifest_created_ns
-                .store(m.created_ns, Ordering::Release);
-            if m.version > prev_ver {
-                manifest_advanced = true;
-            }
-        }
+        let manifest_advanced = refreshed
+            .as_ref()
+            .is_some_and(|m| m.version > prev_ver);
 
         let mut state_changed = false;
         if self.read_only {
@@ -10204,26 +10236,48 @@ impl TrajectDb {
                 .last_stateless_scores_hash
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let needs_isolated_eval = self
+                .stateless_eval_active_dir
+                .0
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .is_none();
 
-            if new_rbac_hash != prev_rbac_hash || new_scores_hash != prev_scores_hash {
+            if new_rbac_hash != prev_rbac_hash
+                || new_scores_hash != prev_scores_hash
+                || needs_isolated_eval
+            {
                 let legacy_mvs_bytes = s3_eng.get_state_object("legacy_mvs_state.json")?;
-                let (eval_dir, eval_flush_bytes, key_ring) = {
+                let (eval_flush_bytes, key_ring) = {
                     let db = self
                         .inner
                         .read()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     (
-                        self.storage_root.join("eval_lsm"),
                         db.config.eval_lsm_flush_bytes,
                         db.columnar.key_ring_clone(),
                     )
                 };
-                let mut staged = EvalLsmStore::open_with_keyring_mode(
-                    &eval_dir,
+                // Build the refreshed EvalLsmStore in a fresh empty directory so dropped roles,
+                // dropped RLS policies, and deleted scores are never resurrected from flushed
+                // local SSTs and so staging auto-compaction never unlinks SSTs used by live reads.
+                let next_gen = self.stateless_eval_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                let staged_dir = self
+                    .storage_root
+                    .join(format!("stateless_eval_gen_{next_gen}_{}", self.instance_id));
+                let _ = fs::remove_dir_all(&staged_dir);
+                let mut staged = match EvalLsmStore::open_with_keyring_mode(
+                    &staged_dir,
                     eval_flush_bytes,
                     key_ring,
                     true,
-                )?;
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&staged_dir);
+                        return Err(e);
+                    }
+                };
                 if let Some(ref bytes) = rbac_bytes {
                     apply_stateless_rbac_bytes(&mut staged, bytes);
                 }
@@ -10233,14 +10287,14 @@ impl TrajectDb {
                 if let Some(ref bytes) = legacy_mvs_bytes {
                     apply_stateless_legacy_mvs_bytes(&mut staged, bytes);
                 }
-                {
+                let old_eval_lsm = {
                     let mut db = self
                         .inner
                         .write()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     let cli = self.plan_reader_roles(&db, &staged);
                     let latch_exists = self.storage_root.join("cli_auth_latched").exists();
-                    db.eval_lsm = staged;
+                    let prev_lsm = std::mem::replace(&mut db.eval_lsm, staged);
                     match cli {
                         Ok(Some((plan, has_configured))) => {
                             plan.install_reader(&mut db, latch_exists, has_configured)
@@ -10249,6 +10303,20 @@ impl TrajectDb {
                         Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
                     }
                     self.rebuild_auth_cache_locked(&db);
+                    prev_lsm
+                };
+                // Drop the previous store off-lock before removing its isolated directory.
+                drop(old_eval_lsm);
+                let prev_dir = {
+                    let mut active = self
+                        .stateless_eval_active_dir
+                        .0
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    active.replace(staged_dir)
+                };
+                if let Some(old_dir) = prev_dir {
+                    let _ = fs::remove_dir_all(old_dir);
                 }
                 *self
                     .last_stateless_rbac_hash
@@ -10260,6 +10328,13 @@ impl TrajectDb {
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))? = new_scores_hash;
                 state_changed = true;
             }
+        }
+
+        if let Some(m) = refreshed {
+            self.reader_manifest_epoch
+                .store(m.version, Ordering::Release);
+            self.reader_manifest_created_ns
+                .store(m.created_ns, Ordering::Release);
         }
 
         if manifest_advanced || state_changed {
@@ -19717,13 +19792,39 @@ impl TrajectDb {
         let mut db = self.inner.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let tx = db.active_txs.get_mut(session_id)
             .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
-        if !tx.staged_tables.is_empty() {
+        if tx.has_staged_writes() {
             return Err(DbError::InvalidArgument(
                 "SET TRANSACTION READ ONLY must precede the first write".into(),
             ));
         }
         tx.read_only = true;
         Ok(())
+    }
+
+    /// Stage a built-in `spans`/`scores` SQL write inside an active session transaction.
+    /// Returns `Ok(true)` when buffered (to be flushed on `COMMIT` or dropped on `ROLLBACK`),
+    /// or `Ok(false)` when no transaction is active in `session_id`.
+    pub(crate) fn stage_tx_builtin_write_in(
+        &self,
+        session_id: &str,
+        write: StagedBuiltinWrite,
+    ) -> Result<bool> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(tx) = db.active_txs.get_mut(session_id) else {
+            return Ok(false);
+        };
+        if self.read_only || tx.read_only {
+            return Err(DbError::PermissionDenied(if self.read_only {
+                "read-only replica: writes are not permitted".into()
+            } else {
+                "cannot execute write statement in a read-only transaction".into()
+            }));
+        }
+        tx.staged_builtin_writes.push(write);
+        Ok(true)
     }
 
     pub fn begin_tx(&self) -> Result<u64> {
@@ -19852,13 +19953,14 @@ impl TrajectDb {
             return Ok(0);
         };
         let prev_read_only = tx.read_only;
-        if !tx.staged_tables.is_empty() && (self.read_only || prev_read_only) {
+        if tx.has_staged_writes() && (self.read_only || prev_read_only) {
             return Err(DbError::PermissionDenied(if self.read_only {
                 "read-only replica: writes are not permitted".into()
             } else {
                 "cannot execute write statement in a read-only transaction".into()
             }));
         }
+        let staged_builtin = tx.staged_builtin_writes;
         let mut committed = 0usize;
         for (name, maybe_tbl) in tx.staged_tables {
             match maybe_tbl {
@@ -19897,6 +19999,33 @@ impl TrajectDb {
             );
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
+        drop(db);
+        for write in staged_builtin {
+            let n = match write {
+                StagedBuiltinWrite::Spans { spans, lww, role } => {
+                    if lww {
+                        self.ingest_spans_lww_as_role(spans, role.as_deref())?
+                    } else {
+                        self.ingest_spans_dedup_as_role(spans, role.as_deref())?.len()
+                    }
+                }
+                StagedBuiltinWrite::BranchSpans {
+                    branch,
+                    tenant,
+                    spans,
+                    role,
+                } => self
+                    .write_spans_to_branch_as_role(&branch, &tenant, spans, role.as_deref())?
+                    .len(),
+                StagedBuiltinWrite::Scores { scores } => {
+                    let count = scores.len();
+                    self.put_scores(scores)?;
+                    count
+                }
+            };
+            committed += n;
+            self.bump_data_generation();
+        }
         Ok(committed)
     }
 

@@ -332,6 +332,8 @@ const traceUiState = {
   collapsed: new Set(),
   selectedSpanId: null,
   renderLimit: WF_DEFAULT_RENDER_LIMIT,
+  cacheRenderLimit: WF_DEFAULT_RENDER_LIMIT,
+  scrollTop: 0,
 };
 
 function fmtMs(ms) {
@@ -517,10 +519,12 @@ function renderCachePanel(ca) {
     return `<div class="card"><div class="err">${escapeHtml((ca && ca.error) || 'Prompt cache analysis unavailable.')}</div></div>`;
   }
   const steps = Array.isArray(ca.steps) ? ca.steps : [];
+  const effectiveLimit = Math.min(traceUiState.cacheRenderLimit, WF_MAX_RENDER_LIMIT);
+  const shownSteps = steps.slice(0, effectiveLimit);
   const reusePct = ((Number(ca.overall_prefix_reuse_rate || 0)) * 100).toFixed(1) + '%';
-  const rows = steps.length
+  const rows = shownSteps.length
     ? '<table><thead><tr><th>Step</th><th>Span</th><th>Messages</th><th>Shared Prefix</th><th>Hit Rate</th><th>Cache Bust</th></tr></thead><tbody>' +
-      steps.map(st => `<tr>
+      shownSteps.map(st => `<tr>
         <td>${escapeHtml(st.step_index)}</td>
         <td>${escapeHtml(String(st.span_id || '').slice(0, 12))}</td>
         <td>${escapeHtml(st.total_messages)}</td>
@@ -529,6 +533,19 @@ function renderCachePanel(ca) {
         <td class="${st.cache_busted ? 'err' : 'ok'}">${st.cache_busted ? escapeHtml(st.bust_reason || 'BUSTED') : 'OK'}</td>
       </tr>`).join('') + '</tbody></table>'
     : '<div style="color:var(--muted);font-size:12px;margin-top:8px">No multi-turn prompt cache steps recorded for this trace.</div>';
+  const moreHtml = steps.length > shownSteps.length
+    ? (shownSteps.length < WF_MAX_RENDER_LIMIT
+      ? `<div class="wf-more">
+        <span>Showing ${shownSteps.length} of ${steps.length} cache steps (cap ${WF_MAX_RENDER_LIMIT})</span>
+        <div class="wf-btn-group">
+          <button type="button" class="wf-btn" data-wf-action="cache-more">Show +${WF_DEFAULT_RENDER_LIMIT}</button>
+          <button type="button" class="wf-btn" data-wf-action="cache-more2k">Show +2000</button>
+        </div>
+      </div>`
+      : `<div class="wf-more">
+        <span>Showing first ${shownSteps.length} of ${steps.length} cache steps (DOM render cap ${WF_MAX_RENDER_LIMIT}; switch to Raw JSON for the full payload)</span>
+      </div>`)
+    : '';
   return `<div class="wf-panel" style="padding:14px">
     <div class="wf-summary" style="margin-bottom:8px">
       <div class="wf-kpi"><div class="k">Turns Analyzed</div><div class="v">${Number(ca.turns_analyzed || 0)}</div></div>
@@ -538,6 +555,7 @@ function renderCachePanel(ca) {
       <div class="wf-kpi"><div class="k">Cache Busts</div><div class="v ${Number(ca.cache_bust_count || 0) > 0 ? 'err' : 'ok'}">${Number(ca.cache_bust_count || 0)}</div></div>
     </div>
     ${rows}
+    ${moreHtml}
   </div>`;
 }
 
@@ -607,6 +625,11 @@ function renderTraceView() {
     </div>
   </div>`;
 
+  const existingRowsEl = container.querySelector('.wf-rows');
+  if (existingRowsEl) {
+    traceUiState.scrollTop = existingRowsEl.scrollTop;
+  }
+
   if (traceUiState.mode === 'json') {
     html += `<div class="wf-panel" style="padding:12px">
       <h4 style="margin:0 0 8px 0">Execution Tree JSON</h4>
@@ -625,8 +648,7 @@ function renderTraceView() {
   }
 
   const isTreeOnly = traceUiState.mode === 'tree';
-  const prevRowsEl = container.querySelector('.wf-rows');
-  const prevScrollTop = prevRowsEl ? prevRowsEl.scrollTop : 0;
+  const prevScrollTop = traceUiState.scrollTop || 0;
   const effectiveLimit = Math.min(traceUiState.renderLimit, WF_MAX_RENDER_LIMIT);
   const renderCount = Math.min(visible.length, effectiveLimit);
   const rowParts = [];
@@ -730,6 +752,8 @@ async function inspectTrace() {
     traceUiState.selectedSpanId = null;
     traceUiState.mode = 'waterfall';
     traceUiState.renderLimit = WF_DEFAULT_RENDER_LIMIT;
+    traceUiState.cacheRenderLimit = WF_DEFAULT_RENDER_LIMIT;
+    traceUiState.scrollTop = 0;
     view.innerHTML = '';
     renderTraceView();
   } catch (e) {
@@ -860,6 +884,12 @@ document.getElementById('traceView').addEventListener('click', (e) => {
       renderTraceView();
     } else if (act === 'more2k') {
       traceUiState.renderLimit = Math.min(traceUiState.renderLimit + 2000, WF_MAX_RENDER_LIMIT);
+      renderTraceView();
+    } else if (act === 'cache-more') {
+      traceUiState.cacheRenderLimit = Math.min(traceUiState.cacheRenderLimit + WF_DEFAULT_RENDER_LIMIT, WF_MAX_RENDER_LIMIT);
+      renderTraceView();
+    } else if (act === 'cache-more2k') {
+      traceUiState.cacheRenderLimit = Math.min(traceUiState.cacheRenderLimit + 2000, WF_MAX_RENDER_LIMIT);
       renderTraceView();
     }
     return;

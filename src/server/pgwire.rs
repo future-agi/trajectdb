@@ -4900,7 +4900,7 @@ fn exec_pg_sql(
                     "RELEASE SAVEPOINT can only be used in transaction blocks".into(),
                 ));
             };
-            if let Some(pos) = tx.savepoints.iter().rposition(|(n, _)| n == &target) {
+            if let Some(pos) = tx.savepoints.iter().rposition(|(n, _, _)| n == &target) {
                 // Pop the named savepoint and any later nested savepoints while keeping staged writes.
                 tx.savepoints.truncate(pos);
                 true

@@ -345,10 +345,37 @@ async function testOpfsPersistence(runtime) {
     assert.equal(s5.walStats().frames_since_checkpoint, 1);
     s5.close();
 
-    // Session 6: uncommitted WAL frames flush automatically on pagehide and close() without an
-    // explicit saveWalToOpfs() call, surviving a reopen on the same origin.
+    // Session 6a: writes auto-flush to OPFS on the next event-loop tick while the page is still
+    // alive (surviving reload even without pagehide or close()), and re-opening the same file
+    // detaches the prior instance so stale handles never overwrite newer WAL bytes.
+    const writeFlushFile = "e2e-opfs-autowrite.tedge";
+    const s6w = await runtime.openFromOpfsWithWal(writeFlushFile, { autoFlushOnPageHide: false });
+    ingest(s6w, "opfs_auto_write_1");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const s6wReopen = await runtime.openFromOpfsWithWal(writeFlushFile, null);
+    assert.deepEqual(
+      spanIds(s6wReopen),
+      ["opfs_auto_write_1"],
+      "writes must auto-flush to OPFS before reload even when pagehide/close do not fire"
+    );
+    ingest(s6wReopen, "opfs_auto_write_2");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Closing the superseded older handle (s6w) MUST NOT overwrite s6wReopen's newer WAL.
+    s6w.close();
+    await firePageHide();
+    const s6wVerify = await runtime.openFromOpfsWithWal(writeFlushFile, null);
+    assert.deepEqual(
+      spanIds(s6wVerify),
+      ["opfs_auto_write_1", "opfs_auto_write_2"],
+      "closing a superseded handle must not clobber the newer instance's WAL"
+    );
+    s6wReopen.close();
+    s6wVerify.close();
+
+    // Session 6b: uncommitted WAL frames flush automatically on pagehide and close() even when
+    // write-triggered auto-flush is disabled, surviving a reopen on the same origin.
     const autoFile = "e2e-opfs-autoflush.tedge";
-    const s6 = await runtime.openFromOpfsWithWal(autoFile, null);
+    const s6 = await runtime.openFromOpfsWithWal(autoFile, { autoFlushOnWrite: false });
     ingest(s6, "opfs_auto_pagehide");
     await firePageHide();
     const s6Reopen = await runtime.openFromOpfsWithWal(autoFile, null);
@@ -361,7 +388,10 @@ async function testOpfsPersistence(runtime) {
     s6Reopen.close();
 
     const closeFile = "e2e-opfs-autoclose.tedge";
-    const s7 = await runtime.openFromOpfsWithWal(closeFile, { autoFlushOnPageHide: false });
+    const s7 = await runtime.openFromOpfsWithWal(closeFile, {
+      autoFlushOnWrite: false,
+      autoFlushOnPageHide: false,
+    });
     ingest(s7, "opfs_auto_close");
     assert.equal(s7.close(), undefined, "close() must stay synchronous while scheduling OPFS WAL flush");
     await new Promise((resolve) => setTimeout(resolve, 0));

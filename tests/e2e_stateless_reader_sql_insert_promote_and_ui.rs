@@ -121,6 +121,11 @@ fn stateless_s3_reader_serves_rows_and_tails_updates() {
     );
     let reader = TrajectDb::open(r_cfg).unwrap();
 
+    assert_eq!(
+        writer.reader_manifest_epoch(),
+        0,
+        "stateless writer must not seed reader_manifest_epoch"
+    );
     let initial_epoch = reader.reader_manifest_epoch();
     assert!(
         initial_epoch >= 1,
@@ -712,15 +717,342 @@ fn rest_dataset_promote_selectors_respect_validation_and_rls_scope() {
         Some(tid_a_err.to_hex().as_str())
     );
 
-    // Web UI root serves the interactive trace waterfall view.
+    // Web UI root serves the interactive trace waterfall view with bounded DOM paging.
     let ui_resp = handle_request(&db, &req_with_key("GET", "/", "", None));
     assert_eq!(ui_resp.status, 200);
     let html = std::str::from_utf8(&ui_resp.body).unwrap();
     assert!(html.contains("renderTraceView"));
     assert!(html.contains("wf-bar-track"));
     assert!(html.contains("data-wf-mode=\"json\""));
+    assert!(html.contains("cacheRenderLimit"));
+    assert!(html.contains("steps.slice(0, effectiveLimit)"));
     assert!(!html.contains("<h3>Execution Tree &amp; Critical Path</h3><pre>"));
 
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stateless_s3_reader_drops_roles_policies_and_scores_after_sst_flush_and_restart() {
+    let dir = make_temp_dir("stateless_rbac_flush_restart");
+    let writer_dir = dir.join("writer");
+    let reader_dir = dir.join("reader");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "cluster-v3/rbac-flush-shard";
+
+    let mut w_cfg = DbConfig::new(&writer_dir);
+    w_cfg.auth_required = true;
+    w_cfg.eval_lsm_flush_bytes = 32 * 1024;
+    w_cfg.cold_store = Some(Arc::clone(&store));
+    w_cfg.object_store_prefix = prefix.into();
+    w_cfg.object_store_primary = false;
+    w_cfg = w_cfg.with_stateless_s3(
+        Arc::clone(&store),
+        StatelessS3Config::new(prefix.to_string(), writer_dir.join("stateless_cache"))
+            .with_manifest_poll_ttl_ms(10),
+    );
+    let writer = TrajectDb::open(w_cfg).unwrap();
+
+    writer
+        .create_role(role_def("role_drop", "k_role_drop", false, false, false))
+        .unwrap();
+    writer
+        .create_role(role_def("role_keep", "k_role_keep", false, false, false))
+        .unwrap();
+    writer
+        .query("CREATE POLICY pol_drop ON spans FOR role_keep USING project_id = 'tenant_a'")
+        .unwrap();
+    let tid = TraceId::new_random();
+    writer
+        .ingest_spans(vec![
+            make_span(tid, "a1", "OK", Some("tenant_a")),
+            make_span(TraceId::new_random(), "b1", "OK", Some("tenant_b")),
+            make_span(TraceId::new_random(), "b2", "OK", Some("tenant_b")),
+        ])
+        .unwrap();
+
+    // Seed > 64 KiB of scores so a reader with `eval_lsm_flush_bytes = 32 KiB` flushes
+    // roles/policies/scores out of its memtable into local `.tsst` files on disk.
+    let pad = "p".repeat(1600);
+    let mut scores = Vec::new();
+    for i in 0..48 {
+        let sc = trajectdb::model::eval::EvalScore::from_json(
+            &json::parse(&format!(
+                r#"{{"score_id":"sc_flush_{i:02}","trace_id":"{}","name":"metric_{i}","value":0.9,"comment":"{pad}_{i:04}"}}"#,
+                tid.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        scores.push(sc);
+    }
+    let dropped_score_key = scores[0].lsm_key();
+    writer.put_scores(scores).unwrap();
+
+    let open_reader = || {
+        let mut r_cfg = DbConfig::new(&reader_dir)
+            .with_read_only(true)
+            .with_manifest_poll_interval_ms(10);
+        r_cfg.auth_required = true;
+        r_cfg.eval_lsm_flush_bytes = 32 * 1024;
+        r_cfg.cold_store = Some(Arc::clone(&store));
+        r_cfg.object_store_prefix = prefix.into();
+        r_cfg.object_store_primary = false;
+        r_cfg = r_cfg.with_stateless_s3(
+            Arc::clone(&store),
+            StatelessS3Config::new(prefix.to_string(), reader_dir.join("stateless_cache"))
+                .with_manifest_poll_ttl_ms(10),
+        );
+        TrajectDb::open(r_cfg).unwrap()
+    };
+
+    let first_cell_i64 = |resp_body: &[u8]| -> Option<i64> {
+        let doc = json::parse(std::str::from_utf8(resp_body).unwrap()).unwrap();
+        let row0 = doc.get("rows")?.as_array()?.first()?;
+        match row0 {
+            JsonValue::Array(a) => a.first()?.as_i64(),
+            JsonValue::Object(m) => m.values().next()?.as_i64(),
+            _ => None,
+        }
+    };
+
+    let reader = open_reader();
+    // Confirm the reader's isolated eval store actually flushed at least one `.tsst` to disk.
+    let sst_count = reader.stats().unwrap().eval_lsm_ssts;
+    assert!(
+        sst_count >= 1,
+        "test setup must flush reader eval_lsm to local .tsst files (found {sst_count})"
+    );
+
+    let q_spans = r#"{"query":"SELECT COUNT(*) AS c FROM spans"}"#;
+    let q_scores = r#"{"query":"SELECT COUNT(*) AS c FROM scores"}"#;
+    assert_eq!(
+        handle_request(
+            &reader,
+            &req_with_key("POST", "/api/v1/query", q_spans, Some("k_role_drop")),
+        )
+        .status,
+        200
+    );
+    let keep_before = handle_request(
+        &reader,
+        &req_with_key("POST", "/api/v1/query", q_spans, Some("k_role_keep")),
+    );
+    assert_eq!(keep_before.status, 200);
+    assert_eq!(first_cell_i64(&keep_before.body), Some(1));
+    let scores_before = handle_request(
+        &reader,
+        &req_with_key("POST", "/api/v1/query", q_scores, Some("k_role_keep")),
+    );
+    assert_eq!(first_cell_i64(&scores_before.body), Some(48));
+
+    // Drop the role, drop the RLS policy, and delete one score on the writer.
+    writer.query("DROP ROLE role_drop").unwrap();
+    writer.query("DROP POLICY pol_drop").unwrap();
+    writer.delete_score(&dropped_score_key).unwrap();
+
+    assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+
+    // After refresh: dropped role is denied, dropped policy no longer filters tenant_b, and deleted score is gone.
+    let drop_after_refresh = handle_request(
+        &reader,
+        &req_with_key("POST", "/api/v1/query", q_spans, Some("k_role_drop")),
+    );
+    assert!(
+        drop_after_refresh.status == 401 || drop_after_refresh.status == 403,
+        "dropped role must be denied after refresh even when eval_lsm flushed SSTs, got {}",
+        drop_after_refresh.status
+    );
+    let keep_after_refresh = handle_request(
+        &reader,
+        &req_with_key("POST", "/api/v1/query", q_spans, Some("k_role_keep")),
+    );
+    assert_eq!(keep_after_refresh.status, 200);
+    assert_eq!(
+        first_cell_i64(&keep_after_refresh.body),
+        Some(3),
+        "dropped RLS policy must stop restricting role_keep after refresh"
+    );
+    let scores_after_refresh = handle_request(
+        &reader,
+        &req_with_key("POST", "/api/v1/query", q_scores, Some("k_role_keep")),
+    );
+    assert_eq!(
+        first_cell_i64(&scores_after_refresh.body),
+        Some(47),
+        "deleted score must disappear after refresh"
+    );
+
+    // Restart the reader on the exact same `reader_dir` and confirm nothing resurrects from disk.
+    drop(reader);
+    let restarted = open_reader();
+    let drop_after_restart = handle_request(
+        &restarted,
+        &req_with_key("POST", "/api/v1/query", q_spans, Some("k_role_drop")),
+    );
+    assert!(
+        drop_after_restart.status == 401 || drop_after_restart.status == 403,
+        "dropped role must remain denied after reader restart, got {}",
+        drop_after_restart.status
+    );
+    let keep_after_restart = handle_request(
+        &restarted,
+        &req_with_key("POST", "/api/v1/query", q_spans, Some("k_role_keep")),
+    );
+    assert_eq!(first_cell_i64(&keep_after_restart.body), Some(3));
+    let scores_after_restart = handle_request(
+        &restarted,
+        &req_with_key("POST", "/api/v1/query", q_scores, Some("k_role_keep")),
+    );
+    assert_eq!(first_cell_i64(&scores_after_restart.body), Some(47));
+
+    drop(restarted);
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sql_insert_builtin_spans_and_scores_transaction_commit_rollback_and_savepoint() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    use trajectdb::server::pgwire::spawn_pgwire_server;
+
+    fn pg_connect(addr: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608u32.to_be_bytes());
+        body.extend_from_slice(b"user\0postgres\0database\0default\0\0");
+        let len = (body.len() + 4) as u32;
+        s.write_all(&len.to_be_bytes()).unwrap();
+        s.write_all(&body).unwrap();
+        s.flush().unwrap();
+        loop {
+            let mut hdr = [0u8; 5];
+            s.read_exact(&mut hdr).unwrap();
+            let mlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+            let mut payload = vec![0u8; mlen];
+            if mlen > 0 {
+                s.read_exact(&mut payload).unwrap();
+            }
+            if hdr[0] == b'Z' {
+                break;
+            }
+            assert_ne!(hdr[0], b'E');
+        }
+        s
+    }
+
+    fn pg_exec(s: &mut TcpStream, sql: &str) -> (Option<String>, String) {
+        let mut msg = Vec::with_capacity(sql.len() + 6);
+        msg.push(b'Q');
+        msg.extend_from_slice(&((sql.len() + 5) as u32).to_be_bytes());
+        msg.extend_from_slice(sql.as_bytes());
+        msg.push(0);
+        s.write_all(&msg).unwrap();
+        s.flush().unwrap();
+        let mut err_code = None;
+        let mut err_msg = String::new();
+        loop {
+            let mut hdr = [0u8; 5];
+            s.read_exact(&mut hdr).unwrap();
+            let mlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+            let mut body = vec![0u8; mlen];
+            if mlen > 0 {
+                s.read_exact(&mut body).unwrap();
+            }
+            if hdr[0] == b'E' {
+                let mut pos = 0usize;
+                while pos < body.len() && body[pos] != 0 {
+                    let f = body[pos];
+                    pos += 1;
+                    let z = body[pos..]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(body.len() - pos);
+                    let v = String::from_utf8_lossy(&body[pos..pos + z]).to_string();
+                    pos += z + 1;
+                    if f == b'C' {
+                        err_code = Some(v);
+                    } else if f == b'M' {
+                        err_msg = v;
+                    }
+                }
+            } else if hdr[0] == b'Z' {
+                break;
+            }
+        }
+        (err_code, err_msg)
+    }
+
+    let dir = make_temp_dir("sql_tx_builtin_insert");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let pg = spawn_pgwire_server(db.clone(), "127.0.0.1:0").unwrap();
+    let mut conn = pg_connect(&pg.addr);
+
+    let tid = "0a0b0c0d0e0f10111213141516171819";
+
+    // 1. ROLLBACK discards inserts into spans, public.spans, observations,
+    //    tracer_observation_span_v2, scores, annotations, and tracer_eval_logger.
+    assert_eq!(pg_exec(&mut conn, "BEGIN").0, None);
+    for sql in [
+        format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '0000000000000101', 'rb_sp')"),
+        format!("INSERT INTO public.spans (trace_id, span_id, name) VALUES ('{tid}', '0000000000000102', 'rb_pub')"),
+        format!("INSERT INTO observations (trace_id, span_id, name) VALUES ('{tid}', '0000000000000103', 'rb_obs')"),
+        format!("INSERT INTO tracer_observation_span_v2 (trace_id, span_id, name) VALUES ('{tid}', '0000000000000104', 'rb_v2')"),
+        format!("INSERT INTO scores (trace_id, name, value) VALUES ('{tid}', 'rb_sc', 0.5)"),
+        format!("INSERT INTO annotations (trace_id, name, value) VALUES ('{tid}', 'rb_ann', 0.6)"),
+        format!("INSERT INTO tracer_eval_logger (trace_id, name, value) VALUES ('{tid}', 'rb_tel', 0.7)"),
+    ] {
+        let (code, msg) = pg_exec(&mut conn, &sql);
+        assert_eq!(code, None, "staging `{sql}` failed: {msg}");
+    }
+    // Before COMMIT, nothing is visible to external readers.
+    assert_eq!(db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(0));
+    assert_eq!(db.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64(), Some(0));
+    assert_eq!(pg_exec(&mut conn, "ROLLBACK").0, None);
+    assert_eq!(db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(0));
+    assert_eq!(db.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64(), Some(0));
+
+    // 2. BEGIN / SAVEPOINT / ROLLBACK TO SAVEPOINT / COMMIT commits only pre-savepoint writes once.
+    assert_eq!(pg_exec(&mut conn, "BEGIN").0, None);
+    for sql in [
+        format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '0000000000000201', 'ok_sp')"),
+        format!("INSERT INTO public.spans (trace_id, span_id, name) VALUES ('{tid}', '0000000000000202', 'ok_pub')"),
+        format!("INSERT INTO observations (trace_id, span_id, name) VALUES ('{tid}', '0000000000000203', 'ok_obs')"),
+        format!("INSERT INTO scores (trace_id, name, value) VALUES ('{tid}', 'ok_sc', 0.9)"),
+    ] {
+        let (code, msg) = pg_exec(&mut conn, &sql);
+        assert_eq!(code, None, "pre-savepoint `{sql}` failed: {msg}");
+    }
+    assert_eq!(pg_exec(&mut conn, "SAVEPOINT sp_builtin").0, None);
+    for sql in [
+        format!("INSERT INTO tracer_observation_span_v2 (trace_id, span_id, name) VALUES ('{tid}', '0000000000000299', 'sp_rb_v2')"),
+        format!("INSERT INTO tracer_eval_logger (trace_id, name, value) VALUES ('{tid}', 'sp_rb_tel', 0.1)"),
+    ] {
+        let (code, msg) = pg_exec(&mut conn, &sql);
+        assert_eq!(code, None, "post-savepoint `{sql}` failed: {msg}");
+    }
+    assert_eq!(pg_exec(&mut conn, "ROLLBACK TO SAVEPOINT sp_builtin").0, None);
+    assert_eq!(pg_exec(&mut conn, "COMMIT").0, None);
+
+    assert_eq!(db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(3));
+    assert_eq!(db.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64(), Some(1));
+
+    // 3. BEGIN READ ONLY refuses built-in span/score inserts without writing.
+    assert_eq!(pg_exec(&mut conn, "BEGIN READ ONLY").0, None);
+    let (ro_code, _) = pg_exec(
+        &mut conn,
+        &format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '0000000000000301', 'ro')"),
+    );
+    assert!(ro_code.is_some(), "BEGIN READ ONLY must refuse INSERT INTO spans");
+    let _ = pg_exec(&mut conn, "ROLLBACK");
+    assert_eq!(db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(3));
+
+    drop(conn);
+    drop(pg);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

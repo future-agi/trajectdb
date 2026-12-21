@@ -383,6 +383,22 @@ impl EvalScore {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        Self::from_json_inner(v, None, None)
+    }
+
+    pub fn from_json_with_defaults(
+        v: &JsonValue,
+        default_now_ns: u64,
+        default_score_id: &str,
+    ) -> Result<Self> {
+        Self::from_json_inner(v, Some(default_now_ns), Some(default_score_id))
+    }
+
+    fn from_json_inner(
+        v: &JsonValue,
+        default_now_ns: Option<u64>,
+        default_score_id: Option<&str>,
+    ) -> Result<Self> {
         let non_empty_str = |keys: &[&str]| -> Option<&str> {
             keys.iter()
                 .filter_map(|k| v.get(k).and_then(|x| x.as_str()).map(str::trim))
@@ -434,7 +450,7 @@ impl EvalScore {
         ])
         .ok_or_else(|| DbError::InvalidArgument("score missing name".into()))?
         .to_string();
-        let now = now_unix_nanos();
+        let now = default_now_ns.unwrap_or_else(now_unix_nanos);
 
         let annotator = non_empty_str(&["annotator_id", "annotator"]);
         let source = non_empty_str(&["source", "score_source", "eval_source"])
@@ -522,6 +538,8 @@ impl EvalScore {
                 &name,
                 &ver_tag,
             )
+        } else if let Some(fallback_id) = default_score_id {
+            fallback_id.to_string()
         } else {
             format!("sc_{}", SpanId::new_random().to_hex())
         };

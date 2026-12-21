@@ -6463,10 +6463,9 @@ pub(crate) fn execute_statement_inner(
                     .or_else(|| norm_table.strip_prefix("default."))
                     .unwrap_or(&norm_table)
             };
-            // SQL writes into the built-in span and score tables do not enforce per-row tenant
-            // write scope or row-level security policies (declared on `spans` / `scores` and
-            // covering their aliases), so tenant-scoped and policy-restricted roles must use the
-            // dedicated ingest APIs instead.
+            // SQL INSERT into built-in span and score tables is restricted to unscoped,
+            // non-RLS roles: built-in score inserts do not enforce per-row RLS, and
+            // tenant-scoped or policy-restricted callers must use the dedicated ingest APIs.
             let builtin_canonical = if legacy_builtin_insert {
                 None
             } else {
@@ -6567,65 +6566,61 @@ pub(crate) fn execute_statement_inner(
                         return Err(err);
                     }
                     // Keep replicated Multi-Raft SQL span inserts deterministic when IDs or
-                    // timestamps are omitted so every replica stores identical rows, including
-                    // across multiple statements in a single Raft entry.
-                    if let Some((shard_id, raft_index, step_ordinal)) = raft_step {
-                        let has_tid = obj
-                            .get("trace_id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.trim().is_empty());
-                        let has_sid = ["span_id", "id"].iter().any(|k| {
-                            obj.get(*k)
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| !s.trim().is_empty())
-                        });
-                        if !has_tid {
-                            let h = crate::crypto::blake3::hash(
-                                format!(
-                                    "raft-sql-span-tid:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
-                                )
-                                .as_bytes(),
-                            );
-                            let mut tid_bytes = [0u8; 16];
-                            tid_bytes.copy_from_slice(&h[..16]);
-                            obj.insert(
-                                "trace_id".into(),
-                                JsonValue::String(crate::model::ids::TraceId(tid_bytes).to_hex()),
-                            );
-                        }
-                        if !has_sid {
-                            let h = crate::crypto::blake3::hash(
-                                format!(
-                                    "raft-sql-span-sid:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
-                                )
-                                .as_bytes(),
-                            );
-                            let mut sid_bytes = [0u8; 8];
-                            sid_bytes.copy_from_slice(&h[..8]);
-                            obj.insert(
-                                "span_id".into(),
-                                JsonValue::String(crate::model::ids::SpanId(sid_bytes).to_hex()),
-                            );
-                        }
-                        let has_time = [
-                            "start_ns",
-                            "start_time",
-                            "start_time_unix_nano",
-                            "timestamp",
-                        ]
-                        .iter()
-                        .any(|k| obj.get(*k).is_some_and(|v| !matches!(v, JsonValue::Null)));
-                        if !has_time {
-                            obj.insert(
-                                "start_ns".into(),
-                                JsonValue::Int(
-                                    crate::engine::replicated_apply_or_local_ns() as i64,
-                                ),
-                            );
-                        }
-                    }
-                    let span = crate::model::span::Span::from_json(&JsonValue::Object(obj))?;
+                    // timestamps are omitted or non-string so every replica stores identical rows,
+                    // including across multiple statements in a single Raft entry.
+                    let span = if let Some((shard_id, raft_index, step_ordinal)) = raft_step {
+                        let tid_h = crate::crypto::blake3::hash(
+                            format!(
+                                "raft-sql-span-tid:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
+                            )
+                            .as_bytes(),
+                        );
+                        let mut tid_bytes = [0u8; 16];
+                        tid_bytes.copy_from_slice(&tid_h[..16]);
+                        let sid_h = crate::crypto::blake3::hash(
+                            format!(
+                                "raft-sql-span-sid:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
+                            )
+                            .as_bytes(),
+                        );
+                        let mut sid_bytes = [0u8; 8];
+                        sid_bytes.copy_from_slice(&sid_h[..8]);
+                        crate::model::span::Span::from_json_with_defaults(
+                            &JsonValue::Object(obj),
+                            crate::model::ids::TraceId(tid_bytes),
+                            crate::model::ids::SpanId(sid_bytes),
+                            crate::engine::replicated_apply_or_local_ns(),
+                        )?
+                    } else {
+                        crate::model::span::Span::from_json(&JsonValue::Object(obj))?
+                    };
                     spans.push(span);
+                }
+                let span_count = spans.len();
+                let staged = if let Some(br) = eff_branch
+                    && br != crate::storage::branching::MAIN_BRANCH
+                {
+                    db.stage_tx_builtin_write_in(
+                        session_id,
+                        crate::storage::relations::StagedBuiltinWrite::BranchSpans {
+                            branch: br.to_string(),
+                            tenant: eff_tenant.clone(),
+                            spans: spans.clone(),
+                            role: active_role.map(str::to_string),
+                        },
+                    )?
+                } else {
+                    db.stage_tx_builtin_write_in(
+                        session_id,
+                        crate::storage::relations::StagedBuiltinWrite::Spans {
+                            spans: spans.clone(),
+                            lww: has_lww_cols,
+                            role: active_role.map(str::to_string),
+                        },
+                    )?
+                };
+                if staged {
+                    return Ok(ok_status_res("INSERT", span_count as i64, start));
                 }
                 let written = if let Some(br) = eff_branch
                     && br != crate::storage::branching::MAIN_BRANCH
@@ -6685,63 +6680,38 @@ pub(crate) fn execute_statement_inner(
                             "new row violates row-level security policy for table '{table}'"
                         )));
                     }
-                    if let Some((shard_id, raft_index, step_ordinal)) = raft_step {
-                        let has_score_identity = [
-                            "score_id",
-                            "id",
-                            "idempotency_key",
-                            "dedup_key",
-                            "version_ns",
-                            "_version",
-                            "_peerdb_version",
-                            "updated_at",
-                            "evaluator_version",
-                            "custom_eval_config_id",
-                            "config_id",
-                            "annotator_id",
-                            "annotator",
-                            "version",
-                        ]
-                        .iter()
-                        .any(|k| match m.get(*k) {
-                            Some(JsonValue::String(s)) => !s.trim().is_empty(),
-                            Some(JsonValue::Null) | None => false,
-                            Some(_) => true,
-                        });
-                        if !has_score_identity {
-                            let h = crate::crypto::blake3::hash(
-                                format!(
-                                    "raft-sql-score-id:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
-                                )
-                                .as_bytes(),
-                            );
-                            let mut sid_bytes = [0u8; 8];
-                            sid_bytes.copy_from_slice(&h[..8]);
-                            m.insert(
-                                "score_id".into(),
-                                JsonValue::String(format!(
-                                    "sc_{}",
-                                    crate::model::ids::SpanId(sid_bytes).to_hex()
-                                )),
-                            );
-                        }
-                        let has_time = ["created_ns", "created_at", "timestamp", "start_time"]
-                            .iter()
-                            .any(|k| m.get(*k).is_some_and(|v| !matches!(v, JsonValue::Null)));
-                        if !has_time {
-                            m.insert(
-                                "created_ns".into(),
-                                JsonValue::Int(
-                                    crate::engine::replicated_apply_or_local_ns() as i64,
-                                ),
-                            );
-                        }
-                    }
-                    scores.push(crate::model::eval::EvalScore::from_json(
-                        &JsonValue::Object(m),
-                    )?);
+                    let score = if let Some((shard_id, raft_index, step_ordinal)) = raft_step {
+                        let h = crate::crypto::blake3::hash(
+                            format!(
+                                "raft-sql-score-id:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
+                            )
+                            .as_bytes(),
+                        );
+                        let mut sid_bytes = [0u8; 8];
+                        sid_bytes.copy_from_slice(&h[..8]);
+                        let default_score_id = format!(
+                            "sc_{}",
+                            crate::model::ids::SpanId(sid_bytes).to_hex()
+                        );
+                        crate::model::eval::EvalScore::from_json_with_defaults(
+                            &JsonValue::Object(m),
+                            crate::engine::replicated_apply_or_local_ns(),
+                            &default_score_id,
+                        )?
+                    } else {
+                        crate::model::eval::EvalScore::from_json(&JsonValue::Object(m))?
+                    };
+                    scores.push(score);
                 }
                 let inserted = scores.len();
+                if db.stage_tx_builtin_write_in(
+                    session_id,
+                    crate::storage::relations::StagedBuiltinWrite::Scores {
+                        scores: scores.clone(),
+                    },
+                )? {
+                    return Ok(ok_status_res("INSERT", inserted as i64, start));
+                }
                 db.put_scores(scores)?;
                 db.bump_data_generation();
                 return Ok(ok_status_res("INSERT", inserted as i64, start));
@@ -103640,9 +103610,10 @@ fn ensure_tx_writable_if_mutating(
                     .ok()
                     .flatten()
                     .is_some();
-            !table.eq_ignore_ascii_case("spans")
-                && resolve_custom_table_name(db, table).is_none()
-                && !is_dict
+            // Built-in span/score inserts and relational `UserTable` inserts are both staged in
+            // `TransactionState` until `COMMIT` (and discarded cleanly on `ROLLBACK` / savepoint
+            // rollback). Custom columnar `.ctseg` tables and dictionaries remain non-transactional.
+            resolve_custom_table_name(db, table).is_none() && !is_dict
         }
         Statement::UpdateTable { table, .. } | Statement::DeleteFrom { table, .. } => {
             !table.eq_ignore_ascii_case("spans")
