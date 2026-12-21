@@ -36750,6 +36750,118 @@ impl TrajectDb {
         tenants.is_empty()
     }
 
+    /// Extract ordered [`BranchPreviewOp`] items from a parsed SQL statement, resolving
+    /// `EXECUTE <prepared>` against both intra-request `PREPARE`/`DEALLOCATE` statements and
+    /// persisted role-scoped prepared statements (`db.prepared_stmts`, always parsed in
+    /// `SqlDialect::Standard` to match `execute_prepared_in_database`).
+    pub(crate) fn extract_branch_ops_from_statement(
+        &self,
+        stmt: &crate::query::ast::Statement,
+        role: Option<&str>,
+        sim_prepared: &mut HashMap<String, Option<String>>,
+        out: &mut Vec<crate::storage::branching::BranchPreviewOp>,
+        depth: usize,
+    ) {
+        use crate::query::ast::Statement;
+        use crate::query::lexer::SqlDialect;
+        use crate::storage::branching::BranchPreviewOp;
+
+        match stmt {
+            Statement::CreateBranch {
+                name,
+                parent,
+                tenant,
+                ..
+            } => {
+                if let Ok(eff_opt) =
+                    crate::query::executor::resolve_merkle_tenant_scope(self, tenant.as_deref(), role)
+                {
+                    let eff = eff_opt.unwrap_or_else(|| {
+                        crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                    });
+                    out.push(BranchPreviewOp::Create {
+                        name: name.clone(),
+                        parent: parent.clone(),
+                        tenant_id: eff,
+                    });
+                }
+            }
+            Statement::DropBranch {
+                name,
+                if_exists,
+                tenant,
+            } => {
+                if let Ok(eff_opt) =
+                    crate::query::executor::resolve_merkle_tenant_scope(self, tenant.as_deref(), role)
+                {
+                    let eff = eff_opt.unwrap_or_else(|| {
+                        crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                    });
+                    out.push(BranchPreviewOp::Drop {
+                        name: name.clone(),
+                        if_exists: *if_exists,
+                        tenant_id: eff,
+                    });
+                }
+            }
+            Statement::MergeBranch {
+                source,
+                target,
+                policy,
+                tenant,
+            } => {
+                if let Ok(eff_opt) =
+                    crate::query::executor::resolve_merkle_tenant_scope(self, tenant.as_deref(), role)
+                {
+                    let eff = eff_opt.unwrap_or_else(|| {
+                        crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                    });
+                    out.push(BranchPreviewOp::Merge {
+                        source: source.clone(),
+                        target: target.clone(),
+                        tenant_id: eff,
+                        policy: *policy,
+                    });
+                }
+            }
+            Statement::PrepareStmt { name, sql_template } => {
+                let key = Self::prepared_stmt_key(role, name);
+                sim_prepared.insert(key, Some(sql_template.clone()));
+            }
+            Statement::DeallocatePrepared { name } => {
+                let key = Self::prepared_stmt_key(role, name);
+                sim_prepared.insert(key, None);
+            }
+            Statement::ExecutePrepared { name, params } if depth < 8 => {
+                let key = Self::prepared_stmt_key(role, name);
+                let template_opt = match sim_prepared.get(&key) {
+                    Some(opt) => opt.clone(),
+                    None => self
+                        .inner
+                        .read()
+                        .ok()
+                        .and_then(|g| g.prepared_stmts.get(&key).cloned()),
+                };
+                if let Some(template) = template_opt
+                    && let Ok(bound_sql) = bind_prepared_params(&template, params)
+                    && let Ok(inner_stmt) = crate::query::parser::parse_query_with_dialect(
+                        &bound_sql,
+                        SqlDialect::Standard,
+                    )
+                {
+                    self.extract_branch_ops_from_statement(
+                        &inner_stmt,
+                        role,
+                        sim_prepared,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Collect trace IDs (and pending in-branch overlay spans) for eval scores that a sequence of
     /// branch operations (`CREATE`/`DROP`/`MERGE BRANCH`) would materialize onto `main`, so the
     /// Multi-Raft leader can resolve and stamp `resolved_trace_tenants` at apply level >= 2 before
@@ -36784,27 +36896,6 @@ impl TrajectDb {
         (tids, overlay_spans)
     }
 
-    /// Collect trace IDs (and pending in-branch overlay spans) for eval scores that Phase 1 of
-    /// `merge_branch(source, target, tenant_id, policy)` would stage onto `main`.
-    pub(crate) fn extract_branch_merge_geo_trace_ids(
-        &self,
-        source: &str,
-        target: &str,
-        tenant_id: &str,
-        policy: MergeConflictPolicy,
-    ) -> (HashSet<TraceId>, Vec<Span>) {
-        if target.trim() != MAIN_BRANCH {
-            return (HashSet::new(), Vec::new());
-        }
-        let op = crate::storage::branching::BranchPreviewOp::Merge {
-            source: source.to_string(),
-            target: target.to_string(),
-            tenant_id: tenant_id.to_string(),
-            policy,
-        };
-        self.extract_branch_ops_geo_trace_ids(std::slice::from_ref(&op))
-    }
-
     /// Pre-check geo-residency at Multi-Raft propose time ONLY for the pending spans and eval
     /// scores that a sequence of branch operations would materialize onto `main`, using the
     /// leader-stamped `resolved_trace_tenants` map for eval scores without explicit tenant
@@ -36833,27 +36924,6 @@ impl TrajectDb {
             self.enforce_geo_residency_for_scores_with_stamped(&staged_evals, stamped)?;
         }
         Ok(())
-    }
-
-    /// Pre-check geo-residency at Multi-Raft propose time for a single `merge_branch` operation.
-    pub(crate) fn precheck_branch_merge_geo_with_stamped(
-        &self,
-        source: &str,
-        target: &str,
-        tenant_id: &str,
-        policy: MergeConflictPolicy,
-        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
-    ) -> Result<()> {
-        if target.trim() != MAIN_BRANCH || !self.geo_residency_enforcement_active() {
-            return Ok(());
-        }
-        let op = crate::storage::branching::BranchPreviewOp::Merge {
-            source: source.to_string(),
-            target: target.to_string(),
-            tenant_id: tenant_id.to_string(),
-            policy,
-        };
-        self.precheck_branch_ops_geo_with_stamped(std::slice::from_ref(&op), stamped)
     }
 
     fn lookup_stamped_trace_tenant(

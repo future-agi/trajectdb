@@ -11235,12 +11235,8 @@ impl ShardRaftGroup {
         let mut geo_precheck_scores: Option<Vec<crate::model::eval::EvalScore>> = None;
         let mut geo_precheck_http: Option<(HttpRequest, crate::engine::AuthenticatedPrincipal)> =
             None;
-        let mut geo_precheck_branch_merge: Option<(
-            String,
-            String,
-            String,
-            crate::storage::branching::MergeConflictPolicy,
-        )> = None;
+        let mut geo_precheck_branch_ops: Vec<crate::storage::branching::BranchPreviewOp> =
+            Vec::new();
         // A computed value for a `Vector(N)` column that only an apply-time check could verify.
         // The statement is refused below, under the runtime lock, when the entry will not be
         // stamped for strict value checks.
@@ -11333,27 +11329,20 @@ impl ShardRaftGroup {
                     &stmt,
                     dml_role.as_deref(),
                 )?;
-                if let crate::query::ast::Statement::MergeBranch {
-                    ref source,
-                    ref target,
-                    policy,
-                    ref tenant,
-                } = stmt
-                    && let Ok(eff_opt) = crate::query::executor::resolve_merkle_tenant_scope(
-                        &self.db,
-                        tenant.as_deref(),
-                        caller_role.as_deref(),
-                    )
-                {
-                    let eff = eff_opt
-                        .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-                    let (btids, bspans) =
-                        self.db
-                            .extract_branch_merge_geo_trace_ids(source, target, &eff, policy);
+                let mut ddl_branch_ops = Vec::new();
+                let mut ddl_sim_prepared = HashMap::new();
+                self.db.extract_branch_ops_from_statement(
+                    &stmt,
+                    caller_role.as_deref(),
+                    &mut ddl_sim_prepared,
+                    &mut ddl_branch_ops,
+                    0,
+                );
+                if !ddl_branch_ops.is_empty() {
+                    let (btids, bspans) = self.db.extract_branch_ops_geo_trace_ids(&ddl_branch_ops);
                     geo_trace_ids.extend(btids);
                     geo_overlay_spans.extend(bspans);
-                    geo_precheck_branch_merge =
-                        Some((source.clone(), target.clone(), eff, policy));
+                    geo_precheck_branch_ops = ddl_branch_ops;
                 }
                 // Materialize volatile functions (`now()`, `now64(...)`, `generateUUIDv4()`)
                 // once on the leader before proposing so all replicas apply identical values
@@ -11848,14 +11837,9 @@ impl ShardRaftGroup {
                         self.db
                             .enforce_geo_residency_for_scores_with_stamped(scores, stamped.as_ref())?;
                     }
-                    if let Some((ref source, ref target, ref eff_tenant, policy)) =
-                        geo_precheck_branch_merge
-                    {
-                        self.db.precheck_branch_merge_geo_with_stamped(
-                            source,
-                            target,
-                            eff_tenant,
-                            policy,
+                    if !geo_precheck_branch_ops.is_empty() {
+                        self.db.precheck_branch_ops_geo_with_stamped(
+                            &geo_precheck_branch_ops,
                             stamped.as_ref(),
                         )?;
                     }
@@ -12088,7 +12072,7 @@ impl ShardRaftGroup {
                     || (!ran_level2_geo_precheck
                         && (geo_precheck_scores.is_some()
                             || geo_precheck_http.is_some()
-                            || geo_precheck_branch_merge.is_some())))
+                            || !geo_precheck_branch_ops.is_empty())))
             {
                 return Err(DbError::ResourceExhausted(format!(
                     "shard {} advanced to apply level {stamp_level} while resolving geo trace tenants; retry proposal",

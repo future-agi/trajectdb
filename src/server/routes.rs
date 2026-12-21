@@ -9078,7 +9078,7 @@ fn decode_clickhouse_http_score_rows(db: &TrajectDb, req: &HttpRequest) -> Optio
     Some(rows_json)
 }
 
-/// SQL dialect honored by `handle_query` and MCP SQL handlers for a request: ClickHouse when the
+/// SQL dialect honored by `handle_query_impl` for a request: ClickHouse when the
 /// `x-trajectdb-sql-dialect` header says `clickhouse`, otherwise Standard.
 fn request_sql_dialect(req: &HttpRequest) -> crate::query::lexer::SqlDialect {
     if req
@@ -9092,18 +9092,67 @@ fn request_sql_dialect(req: &HttpRequest) -> crate::query::lexer::SqlDialect {
     }
 }
 
-/// Extract ordered branch operations (`CREATE BRANCH`, `DROP BRANCH`, `MERGE BRANCH`) triggered
-/// by an HTTP request across REST `/api/v1/branches/merge`, MCP `manage_branch` /
-/// `trajectdb_query_sql`, `/api/v1/query`, `/api/v1/admin/migrations/record` (skipping versions
-/// already recorded, reading `statements` array else `sql` string),
-/// `/api/v1/admin/migrations/rollback` (`inverse_sqls` array), and ClickHouse `POST /`
-/// (query-param + body SQL with `param_*` substitution in `SqlDialect::ClickHouse`).
+/// Build the exact SQL string that `handle_clickhouse_http` parses and executes for a ClickHouse
+/// HTTP `POST /` request: join `query` param + body, strip trailing `FORMAT`/`SETTINGS`, apply
+/// `qualify_create_table_with_database` + `replace_current_database_calls` when a non-default
+/// active database is selected (returning `None` if that database does not exist), and THEN run
+/// `substitute_clickhouse_params`.
+fn clickhouse_http_effective_sql(db: &TrajectDb, req: &HttpRequest) -> Option<String> {
+    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+        Some(ce) => std::borrow::Cow::Owned(
+            crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .ok()?,
+        ),
+        None => std::borrow::Cow::Borrowed(&req.body),
+    };
+    let mut sql = parse_query_param(&req.query, "query").unwrap_or_default();
+    if parse_clickhouse_http_insert(&sql, &body).is_some() {
+        return None;
+    }
+    let trimmed = std::str::from_utf8(&body).ok()?.trim();
+    if !trimmed.is_empty() {
+        if !sql.is_empty() {
+            sql.push(' ');
+        }
+        sql.push_str(trimmed);
+    }
+    let (stripped, _) = strip_trailing_clickhouse_format(&sql);
+    let mut effective = stripped;
+    let (active_db, _) = resolve_clickhouse_http_database(req).ok()?;
+    if !active_db.eq_ignore_ascii_case("default") {
+        if !active_db.eq_ignore_ascii_case("system")
+            && !is_database_ddl_statement(&effective)
+            && !db
+                .list_databases()
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&active_db))
+        {
+            return None;
+        }
+        let qualified = qualify_create_table_with_database(&effective, &active_db);
+        effective = replace_current_database_calls(&qualified, &active_db, true);
+    }
+    let ch_params = extract_clickhouse_query_params(&req.query);
+    substitute_clickhouse_params(&effective, &ch_params).ok()
+}
+
+/// Extract ordered branch operations (`CREATE BRANCH`, `DROP BRANCH`, `MERGE BRANCH`, including
+/// via `EXECUTE <prepared>`) triggered by an HTTP request across REST `/api/v1/branches/merge`,
+/// MCP `manage_branch` / `trajectdb_query_sql` (Standard SQL), `/api/v1/query` (honoring
+/// `x-trajectdb-sql-dialect` and non-default `database()` rewrite),
+/// `/api/v1/admin/migrations/record` (skipping versions already recorded, reading `statements`
+/// array else `sql` string), `/api/v1/admin/migrations/rollback` (`inverse_sqls` array), and
+/// ClickHouse `POST /` (query-param + body SQL, non-default `database()` rewrite, and `param_*`
+/// substitution in `SqlDialect::ClickHouse`).
 fn extract_branch_ops_from_http(
     db: &TrajectDb,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> Vec<crate::storage::branching::BranchPreviewOp> {
-    use crate::query::ast::Statement;
     use crate::query::lexer::SqlDialect;
     use crate::storage::branching::BranchPreviewOp;
 
@@ -9116,63 +9165,8 @@ fn extract_branch_ops_from_http(
     } else {
         principal.resolved_role.as_deref()
     };
-    let mut push_branch_stmt = |stmt: Statement| match stmt {
-        Statement::CreateBranch {
-            name,
-            parent,
-            tenant,
-            ..
-        } => {
-            if let Ok(eff_opt) =
-                crate::query::executor::resolve_merkle_tenant_scope(db, tenant.as_deref(), role)
-            {
-                let eff = eff_opt
-                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-                out.push(BranchPreviewOp::Create {
-                    name,
-                    parent,
-                    tenant_id: eff,
-                });
-            }
-        }
-        Statement::DropBranch {
-            name,
-            if_exists,
-            tenant,
-        } => {
-            if let Ok(eff_opt) =
-                crate::query::executor::resolve_merkle_tenant_scope(db, tenant.as_deref(), role)
-            {
-                let eff = eff_opt
-                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-                out.push(BranchPreviewOp::Drop {
-                    name,
-                    if_exists,
-                    tenant_id: eff,
-                });
-            }
-        }
-        Statement::MergeBranch {
-            source,
-            target,
-            policy,
-            tenant,
-        } => {
-            if let Ok(eff_opt) =
-                crate::query::executor::resolve_merkle_tenant_scope(db, tenant.as_deref(), role)
-            {
-                let eff = eff_opt
-                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-                out.push(BranchPreviewOp::Merge {
-                    source,
-                    target,
-                    tenant_id: eff,
-                    policy,
-                });
-            }
-        }
-        _ => {}
-    };
+    let mut sim_prepared: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     match req.path.trim_end_matches('/') {
         "/api/v1/branches/merge" => {
             if let Ok(val) = parse_http_json_object_or_empty(req)
@@ -9226,16 +9220,24 @@ fn extract_branch_ops_from_http(
                         }
                     }
                     Some("trajectdb_query_sql") => {
+                        // `handle_mcp_rpc` always executes `trajectdb_query_sql` in
+                        // `SqlDialect::Standard` (never reading `x-trajectdb-sql-dialect`).
                         if let Some(sql) = args
                             .get("query")
                             .or_else(|| args.get("sql"))
                             .and_then(JsonValue::as_str)
                             && let Ok(stmt) = crate::query::parser::parse_query_with_dialect(
                                 sql,
-                                request_sql_dialect(req),
+                                SqlDialect::Standard,
                             )
                         {
-                            push_branch_stmt(stmt);
+                            db.extract_branch_ops_from_statement(
+                                &stmt,
+                                role,
+                                &mut sim_prepared,
+                                &mut out,
+                                0,
+                            );
                         }
                     }
                     _ => {}
@@ -9252,14 +9254,43 @@ fn extract_branch_ops_from_http(
                         .map(str::to_string),
                     Err(_) => Some(s.trim().to_string()),
                 };
-                if let Some(sql) = sql_opt
+                if let Some(mut sql) = sql_opt
                     && !sql.is_empty()
-                    && let Ok(stmt) = crate::query::parser::parse_query_with_dialect(
-                        &sql,
-                        request_sql_dialect(req),
-                    )
+                    && let Ok((active_db, has_explicit_db)) = resolve_clickhouse_http_database(req)
                 {
-                    push_branch_stmt(stmt);
+                    let dialect = request_sql_dialect(req);
+                    let clickhouse_dialect = dialect == SqlDialect::ClickHouse;
+                    let mut db_ok = true;
+                    if has_explicit_db && !active_db.eq_ignore_ascii_case("default") {
+                        if !active_db.eq_ignore_ascii_case("system")
+                            && !is_database_ddl_statement(&sql)
+                            && !db
+                                .list_databases()
+                                .iter()
+                                .any(|d| d.eq_ignore_ascii_case(&active_db))
+                        {
+                            db_ok = false;
+                        } else {
+                            let qualified = qualify_create_table_with_database(&sql, &active_db);
+                            sql = replace_current_database_calls(
+                                &qualified,
+                                &active_db,
+                                clickhouse_dialect,
+                            );
+                        }
+                    }
+                    if db_ok
+                        && let Ok(stmt) =
+                            crate::query::parser::parse_query_with_dialect(&sql, dialect)
+                    {
+                        db.extract_branch_ops_from_statement(
+                            &stmt,
+                            role,
+                            &mut sim_prepared,
+                            &mut out,
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -9299,8 +9330,14 @@ fn extract_branch_ops_from_http(
                     }
                 }
                 if all_ok {
-                    for stmt in parsed {
-                        push_branch_stmt(stmt);
+                    for stmt in &parsed {
+                        db.extract_branch_ops_from_statement(
+                            stmt,
+                            role,
+                            &mut sim_prepared,
+                            &mut out,
+                            0,
+                        );
                     }
                 }
             }
@@ -9338,18 +9375,24 @@ fn extract_branch_ops_from_http(
                     }
                 }
                 if all_ok {
-                    for stmt in parsed {
-                        push_branch_stmt(stmt);
+                    for stmt in &parsed {
+                        db.extract_branch_ops_from_statement(
+                            stmt,
+                            role,
+                            &mut sim_prepared,
+                            &mut out,
+                            0,
+                        );
                     }
                 }
             }
         }
         "" => {
-            if let Some((_, Some(prepared))) = clickhouse_http_request_sql(req)
+            if let Some(effective) = clickhouse_http_effective_sql(db, req)
                 && let Ok(stmt) =
-                    crate::query::parser::parse_query_with_dialect(&prepared, SqlDialect::ClickHouse)
+                    crate::query::parser::parse_query_with_dialect(&effective, SqlDialect::ClickHouse)
             {
-                push_branch_stmt(stmt);
+                db.extract_branch_ops_from_statement(&stmt, role, &mut sim_prepared, &mut out, 0);
             }
         }
         _ => {}
