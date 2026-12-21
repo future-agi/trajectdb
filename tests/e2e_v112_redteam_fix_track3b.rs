@@ -484,6 +484,14 @@ fn seed_large_doget_spans(db: &TrajectDb, count: usize) {
 /// Send `DoGet` on stream 1 and drain initial HEADERS + 65,535 bytes of DATA WITHOUT sending any
 /// `WINDOW_UPDATE`, leaving the server blocked inside `wait_for_send_window(stream_id = 1)`.
 fn enter_wait_for_send_window(s: &mut TcpStream, api_key: &str) {
+    let prev_read_timeout = s.read_timeout().unwrap();
+    let drain_timeout = match prev_read_timeout {
+        Some(t) if t >= Duration::from_secs(5) => Some(t),
+        None => None,
+        Some(_) => Some(Duration::from_secs(5)),
+    };
+    s.set_read_timeout(drain_timeout).unwrap();
+
     let ticket = pb_ticket(b"SELECT name, output_text FROM spans");
     let body = pack_grpc_msg_raw(0, &ticket);
     let auth = format!("Bearer {api_key}");
@@ -501,10 +509,16 @@ fn enter_wait_for_send_window(s: &mut TcpStream, api_key: &str) {
             Some((FRAME_DATA, _, 1, payload)) => received_data += payload.len(),
             Some((FRAME_HEADERS, _, 1, _)) => {}
             Some((FRAME_WINDOW_UPDATE, _, _, _)) => {}
-            Some((ftype, _, sid, _)) => panic!("unexpected frame {ftype} on sid {sid} before window exhaustion"),
-            None => panic!("EOF before exhausting 65,535 send window (got {received_data})"),
+            Some((ftype, _, sid, _)) => {
+                panic!("unexpected frame {ftype} on sid {sid} before window exhaustion")
+            }
+            None => panic!(
+                "EOF or read timeout before exhausting 65,535 send window (got {received_data})"
+            ),
         }
     }
+
+    s.set_read_timeout(prev_read_timeout).unwrap();
 }
 
 fn read_until_goaway(s: &mut TcpStream) -> Option<(u32, String)> {

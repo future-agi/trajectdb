@@ -310,15 +310,66 @@ impl ScopedWorkerPool {
             return;
         }
 
-        // Helper threads do not share the caller's thread-locals. When a custom-table worker cap
-        // override (or a test cap) is active, carry the caller's resolved cap over to every task
-        // so nested `ct_worker_count()` calls agree with the caller. In the default configuration
-        // nothing is pinned and `f` runs unwrapped.
-        match crate::storage::custom_tables::ct_worker_cap_to_pin() {
-            None => self.dispatch_to_helpers(eff_workers, num_tasks, f),
-            Some(cap) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
+        // Helper threads do not share the caller's thread-locals. Carry over any active
+        // custom-table worker cap pin, apply-level / replicated-apply state, and active query
+        // cancel/deadline probe so nested `ct_worker_count()` and
+        // `apply_level::replicated_apply_below(...)` checks on worker threads agree with the
+        // caller and parallel segment/tile workers observe the same limits as the caller thread.
+        // In the default direct-query configuration none is active and `f` runs unwrapped.
+        let cap = crate::storage::custom_tables::ct_worker_cap_to_pin();
+        let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+        let qcheck_opt = crate::query::executor::active_query_check_to_pin();
+        match (cap, apply_ctx.is_active(), qcheck_opt) {
+            (None, false, None) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
+            (Some(cap), false, None) => {
+                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
+                })
+            }
+            (None, true, None) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                crate::cluster::apply_level::with_apply_context(apply_ctx, || f(task_idx))
             }),
+            (Some(cap), true, None) => {
+                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
+                        crate::cluster::apply_level::with_apply_context(apply_ctx, || f(task_idx))
+                    })
+                })
+            }
+            (None, false, Some(ref qcheck)) => {
+                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                    crate::query::executor::with_pinned_active_query_check(qcheck, || f(task_idx))
+                })
+            }
+            (Some(cap), false, Some(ref qcheck)) => {
+                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
+                        crate::query::executor::with_pinned_active_query_check(qcheck, || {
+                            f(task_idx)
+                        })
+                    })
+                })
+            }
+            (None, true, Some(ref qcheck)) => {
+                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                    crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                        crate::query::executor::with_pinned_active_query_check(qcheck, || {
+                            f(task_idx)
+                        })
+                    })
+                })
+            }
+            (Some(cap), true, Some(ref qcheck)) => {
+                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
+                        crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                            crate::query::executor::with_pinned_active_query_check(qcheck, || {
+                                f(task_idx)
+                            })
+                        })
+                    })
+                })
+            }
         }
     }
 
@@ -417,13 +468,35 @@ pub fn run_scoped<F>(num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    // Pool workers evaluate custom-table aggregates and level-gated predicates for the caller, so
-    // they inherit both `ct_int_expr_legacy` and the caller's forwarded apply level.
+    // Pool workers evaluate custom-table aggregates and query tasks for the caller, so they
+    // inherit whether the caller applies a replicated log entry (see `ct_int_expr_legacy`), the
+    // caller's dedicated replicated-apply compatibility flags, forwarded apply level, and any
+    // active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
+    let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
+    let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
+    let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
+    let budget = crate::storage::custom_tables::current_ct_query_budget();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
-        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-            crate::cluster::apply_level::with_forwarded_apply_level(fwd_level, || f(idx))
+        let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
+        crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
+            crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
+                crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
+                    crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
+                        crate::query::lexer::with_backtick_quoted_ident_legacy(
+                            backtick_legacy,
+                            || {
+                                crate::cluster::apply_level::with_forwarded_apply_level(
+                                    fwd_level,
+                                    || f(idx),
+                                )
+                            },
+                        )
+                    })
+                })
+            })
         })
     });
 }
@@ -440,9 +513,29 @@ where
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
+    let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
+    let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
+    let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
+    let budget = crate::storage::custom_tables::current_ct_query_budget();
     let task = |idx: usize| {
-        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-            crate::cluster::apply_level::with_forwarded_apply_level(fwd_level, || f(idx))
+        let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
+        crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
+            crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
+                crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
+                    crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
+                        crate::query::lexer::with_backtick_quoted_ident_legacy(
+                            backtick_legacy,
+                            || {
+                                crate::cluster::apply_level::with_forwarded_apply_level(
+                                    fwd_level,
+                                    || f(idx),
+                                )
+                            },
+                        )
+                    })
+                })
+            })
         })
     };
     let cpu_pool = ScopedWorkerPool::global();

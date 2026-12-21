@@ -419,6 +419,56 @@ LIMIT 20;
 EXPORT LEROBOT 'droid_ep_42';
 ```
 
+### Replaying a Checkpoint onto a CoW Data Branch (`BRANCH`)
+
+`REPLAY` returns both `checkpoint.trace_id` (the source trace ID) and `suggested_fork_trace_id` (a fresh trace ID for creating a separate trace on `main`). When you instead create a Copy-on-Write branch (`POST /api/v1/branches`, returning `branch_id` and `name`), you can write an alternate turn directly onto that branch while keeping the original `trace_id` intact—`main` stays untouched until merge:
+
+- **HTTP branch ingest:** `POST /api/v1/branches/<branch>/spans` (or `?branch=<branch>`, `X-TrajectDB-Branch: <branch>`, or `"branch": "<branch>"` in `/api/v1/spans` / `/api/v1/spans/batch` / `/v1/traces`).
+- **SQL branch write/read:** `INSERT INTO spans BRANCH '<branch>' (...) VALUES (...)` and `SELECT ... FROM spans BRANCH '<branch>'`.
+- **MCP:** `manage_branch` actions `write_spans` and `spans`.
+
+<!-- test -->
+```bash
+url="${TDB_URL:-http://127.0.0.1:4318}"
+curl -fsS "$url/api/v1/spans/batch" -H "Content-Type: application/json" -d '{
+  "spans": [
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000001","project_id":"acme_prod","name":"step_1","kind":"LLM","step_index":1,"start_ns":1700100001000,"end_ns":1700100002000,"status":"OK","output_text":"step 1"},
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000002","project_id":"acme_prod","name":"step_2","kind":"TOOL","tool_name":"lookup","step_index":2,"start_ns":1700100003000,"end_ns":1700100004000,"status":"OK"},
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000003","project_id":"acme_prod","name":"step_3","kind":"LLM","step_index":3,"start_ns":1700100005000,"end_ns":1700100006000,"status":"OK","output_text":"checkpoint 3"},
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000004","project_id":"acme_prod","name":"step_4","kind":"LLM","step_index":4,"start_ns":1700100007000,"end_ns":1700100008000,"status":"OK","output_text":"original step 4"},
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000005","project_id":"acme_prod","name":"step_5","kind":"LLM","step_index":5,"start_ns":1700100009000,"end_ns":1700100010000,"status":"OK","output_text":"original step 5"}
+  ]
+}'
+curl -fsS -X POST "$url/api/v1/replay/5a00112233445566778899aabbccddee/3" >/dev/null
+curl -fsS "$url/api/v1/branches" -H "Content-Type: application/json" -d '{"name":"alt","parent":"main"}' >/dev/null
+curl -fsS "$url/api/v1/branches/alt/spans" -H "Content-Type: application/json" -d '{
+  "spans":[{"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000004","project_id":"acme_prod","name":"step_4","kind":"LLM","step_index":4,"start_ns":1700100007000,"end_ns":1700100008000,"status":"OK","output_text":"alternate step 4 on alt","forked_from_trace":"5a00112233445566778899aabbccddee","forked_from_step":3}]
+}' >/dev/null
+curl -fsS "$url/api/v1/branches/diff" -H "Content-Type: application/json" -d '{"base":"main","target":"alt"}' | grep -q '"modified_spans":1'
+```
+
+<!-- test -->
+```sql
+-- Main stays unchanged before merge; branch alt sees alternate step 4
+-- expect [{"output_text":"original step 4"}]
+SELECT output_text FROM spans WHERE trace_id = '5a00112233445566778899aabbccddee' AND step_index = 4;
+
+-- expect [{"output_text":"alternate step 4 on alt"}]
+SELECT output_text FROM spans BRANCH 'alt' WHERE trace_id = '5a00112233445566778899aabbccddee' AND step_index = 4;
+
+-- Write directly via SQL onto branch alt
+INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, kind, model, output_text, step_index, status)
+VALUES ('5a00112233445566778899aabbccddee', '000000000000004b', 'step_4b', 'LLM', 'sample', 'alt branch follow-up', 4, 'OK');
+```
+
+<!-- test -->
+```bash
+url="${TDB_URL:-http://127.0.0.1:4318}"
+curl -fsS "$url/api/v1/branches/merge" -H "Content-Type: application/json" \
+  -d '{"source":"alt","target":"main","policy":"source_wins"}' | grep -q '"spans_merged":2'
+curl -fsS "$url/api/v1/traces/5a00112233445566778899aabbccddee/spans" | grep -q "alternate step 4 on alt"
+```
+
 ---
 
 ## Limits

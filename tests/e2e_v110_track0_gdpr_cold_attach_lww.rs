@@ -475,7 +475,8 @@ fn tier_two_segments_cold(
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
-        created_ns: BASE_NS,
+        rules: Vec::new(),
+            created_ns: BASE_NS,
     })
     .unwrap();
     let ret = db
@@ -930,6 +931,7 @@ fn test_th13530_pending_only_lww_delete_survives_compaction_cold_attach_and_reco
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -1081,6 +1083,7 @@ fn test_th13530_unflushed_pending_only_lww_delete_survives_crash_wal_replay() {
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -1248,6 +1251,7 @@ fn test_th13529_31_40_failed_cold_purge_in_ingest_spans_lww_switches_dedup_on_du
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -1464,17 +1468,14 @@ fn test_th13528_legacy_manifest_deferred_purge_migrates_to_encrypted_ledger() {
         ],
     );
 
-    // Inject legacy plaintext `deferred_purge_*` lines into MANIFEST as produced by pre-v1.10.0
-    // (which did not write a trailing `manifest_crc=` checksum line).
+    // Inject legacy plaintext `deferred_purge_*` lines into a genuine footerless pre-v1.10.0 MANIFEST.
     let manifest_p = dir.join("segments").join("MANIFEST");
-    let raw = fs::read_to_string(&manifest_p).unwrap();
-    let mut m = String::new();
-    for line in raw.lines() {
-        if !line.trim().starts_with("manifest_crc=") {
-            m.push_str(line);
-            m.push('\n');
-        }
-    }
+    let mut m: String = fs::read_to_string(&manifest_p)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("checksum_blake3="))
+        .map(|l| format!("{l}\n"))
+        .collect();
     m.push_str(&format!(
         "deferred_purge_user={victim_user}\ndeferred_purge_trace={}\n",
         victim_trace.to_hex()
@@ -1543,6 +1544,7 @@ fn test_th13530_cow_branch_pinned_compaction_retains_tombstones_while_cold_pendi
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();

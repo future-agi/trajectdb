@@ -744,6 +744,7 @@ fn handle_pg_session(
     // 1. Startup / SSLRequest / CancelRequest handshake
     let mut requested_user: Option<String> = None;
     let mut database_name = "trajectdb".to_string();
+    let mut active_database: Option<String> = None;
     let mut startup_gucs: Vec<(String, String)> = Vec::new();
     let mut saw_ssl_request = false;
     loop {
@@ -902,6 +903,14 @@ fn handle_pg_session(
 
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
+    // Validate client_encoding before recording auth.pgwire.success or sending AuthenticationOk,
+    // so refused non-UTF-8 startups never emit a login-success audit record or ParameterStatus.
+    if let Err(msg) = validate_pg_startup_client_encoding(&startup_gucs) {
+        send_error(&mut stream, "22023", msg)?;
+        let _ = stream.flush();
+        return Ok(());
+    }
+
     // 3. Startup Completion: AuthenticationOk + full PostgreSQL ParameterStatus + random BackendKeyData
     let role_name = verified_role;
     let success_labels =
@@ -976,6 +985,10 @@ fn handle_pg_session(
                 "transaction_read_only" | "default_transaction_read_only"
             )
         {
+            continue;
+        }
+        if is_pg_client_encoding_key(&gk) {
+            session_params.insert("client_encoding".into(), "UTF8".into());
             continue;
         }
         session_params.insert(gk, gv);
@@ -1186,6 +1199,7 @@ fn handle_pg_session(
                                 backend_pid,
                                 session_id: &session_guard.session_id,
                                 database_name: &database_name,
+                                active_database: active_database.as_deref(),
                                 described_types: &[],
                             },
                             &mut session_params,
@@ -1210,7 +1224,12 @@ fn handle_pg_session(
                             Ok(PgExecOutcome::Command {
                                 tag: tag_str,
                                 param_updates,
+                                database_update,
                             }) => {
+                                if let Some(new_db) = database_update {
+                                    database_name = new_db.clone();
+                                    active_database = Some(new_db);
+                                }
                                 for (pk, pv) in &param_updates {
                                     send_param(&mut stream, pk, pv)?;
                                 }
@@ -1353,10 +1372,11 @@ fn handle_pg_session(
                             // Only this call expands `SELECT *` over a JOIN from the catalog; the
                             // portal checks the executed names against `join_star`.
                             let mut join_star = None;
-                            if let Some((cols, oids)) = describe_prepared_statement(
+                            if let Some((cols, oids)) = describe_prepared_statement_in_database(
                                 &db,
                                 &ps.sql,
                                 role_name.as_deref(),
+                                active_database.as_deref(),
                                 Some(&mut join_star),
                             ) {
                                 let oids = bare_param_select_result_types(&ps.sql, &ps.param_oids)
@@ -1409,12 +1429,15 @@ fn handle_pg_session(
                                     // transaction/session control, EXPLAIN ANALYZE, or writable
                                     // CTEs during Describe('P') without an explicit Execute!
                                     let mut join_star = None;
-                                    if let Some((cols, oids)) = describe_prepared_statement(
-                                        &db,
-                                        eval_sql,
-                                        role_name.as_deref(),
-                                        Some(&mut join_star),
-                                    ) {
+                                    if let Some((cols, oids)) =
+                                        describe_prepared_statement_in_database(
+                                            &db,
+                                            eval_sql,
+                                            role_name.as_deref(),
+                                            active_database.as_deref(),
+                                            Some(&mut join_star),
+                                        )
+                                    {
                                         portal.columns = cols;
                                         portal.col_types = oids;
                                         portal.join_star = join_star;
@@ -1433,6 +1456,7 @@ fn handle_pg_session(
                                             backend_pid,
                                             session_id: &session_guard.session_id,
                                             database_name: &database_name,
+                                            active_database: active_database.as_deref(),
                                             described_types: &portal.col_types,
                                         },
                                         &mut session_params,
@@ -1452,10 +1476,11 @@ fn handle_pg_session(
                                                 && portal.col_types.len() == columns.len()
                                                 && portal.join_star_differs(&columns)
                                             {
-                                                infer_result_column_types_with_schema(
+                                                infer_result_column_types_with_schema_in_database(
                                                     &db,
                                                     eval_sql,
                                                     role_name.as_deref(),
+                                                    active_database.as_deref(),
                                                     &columns,
                                                     &rows,
                                                 )
@@ -1476,7 +1501,12 @@ fn handle_pg_session(
                                         Ok(PgExecOutcome::Command {
                                             tag: tag_str,
                                             param_updates,
+                                            database_update,
                                         }) => {
+                                            if let Some(new_db) = database_update {
+                                                database_name = new_db.clone();
+                                                active_database = Some(new_db);
+                                            }
                                             portal.executed = true;
                                             portal.returns_rows = false;
                                             portal.command_tag = tag_str;
@@ -1555,6 +1585,7 @@ fn handle_pg_session(
                             backend_pid,
                             session_id: &session_guard.session_id,
                             database_name: &database_name,
+                            active_database: active_database.as_deref(),
                             described_types: &portal.col_types,
                         },
                         &mut session_params,
@@ -1583,7 +1614,12 @@ fn handle_pg_session(
                         Ok(PgExecOutcome::Command {
                             tag: tag_str,
                             param_updates,
+                            database_update,
                         }) => {
+                            if let Some(new_db) = database_update {
+                                database_name = new_db.clone();
+                                active_database = Some(new_db);
+                            }
                             portal.executed = true;
                             portal.returns_rows = false;
                             portal.command_tag = tag_str;
@@ -3457,6 +3493,7 @@ enum PgExecOutcome {
     Command {
         tag: String,
         param_updates: Vec<(String, String)>,
+        database_update: Option<String>,
     },
 }
 
@@ -3466,6 +3503,7 @@ struct PgSessionCtx<'a> {
     backend_pid: u32,
     session_id: &'a str,
     database_name: &'a str,
+    active_database: Option<&'a str>,
     described_types: &'a [PgResultType],
 }
 
@@ -3473,7 +3511,63 @@ fn pg_command_ok(tag: impl Into<String>) -> PgExecOutcome {
     PgExecOutcome::Command {
         tag: tag.into(),
         param_updates: Vec::new(),
+        database_update: None,
     }
+}
+
+fn pg_command_with_params(
+    tag: impl Into<String>,
+    param_updates: Vec<(String, String)>,
+) -> PgExecOutcome {
+    PgExecOutcome::Command {
+        tag: tag.into(),
+        param_updates,
+        database_update: None,
+    }
+}
+
+fn extract_pg_use_database_target(sql: &str) -> Option<String> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let mut parts = trimmed.split_whitespace();
+    let kw = parts.next()?;
+    if !kw.eq_ignore_ascii_case("USE") {
+        return None;
+    }
+    let target = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let clean = target
+        .trim_matches(|c| c == '`' || c == '"' || c == '\'')
+        .trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn is_traject_show_statement(p: &str) -> bool {
+    p == "tree"
+        || p.strip_prefix("tree")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        || p == "timeline"
+        || p.strip_prefix("timeline")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        || matches!(
+            p,
+            "databases"
+                | "tables"
+                | "lineage"
+                | "views"
+                | "materialized views"
+                | "tiers"
+                | "roles"
+                | "policies"
+                | "triggers"
+                | "indexes"
+                | "query_log"
+        )
 }
 
 fn pg_read_only(value: &str) -> bool {
@@ -4025,7 +4119,12 @@ pub fn pg_sqlstate(error: &DbError, cancelled: bool) -> &'static str {
             _ => pg_missing_object_state(msg),
         },
         DbError::PermissionDenied(msg) => pg_permission_state(msg),
-        DbError::Timeout(_) => "57014",
+        DbError::Timeout(_)
+            if crate::cluster::multi_raft::ShardLeaderRouter::is_propose_outcome_unknown(error) =>
+        {
+            "40003"
+        }
+        DbError::Timeout(_) | DbError::QueryCancelled(_) => "57014",
         DbError::Conflict(_) => "40001",
         DbError::ResourceExhausted(_) => "53200",
         // statement_completion_unknown: the write may or may not have been applied.
@@ -4036,7 +4135,7 @@ pub fn pg_sqlstate(error: &DbError, cancelled: bool) -> &'static str {
         DbError::Io(e) if crate::error::is_storage_full_io(e) => "53100",
         // A local read or write that did not complete, or an object store or peer that kept
         // failing: PostgreSQL's io_error. A code decoded from a relayed shard body wins.
-        DbError::Io(_) => "58030",
+        DbError::Io(_) | DbError::Storage(_) => "58030",
         DbError::Http(msg) => match pg_shard_sqlstate(msg) {
             Some(state) if state != "42000" => state,
             _ => "58030",
@@ -4218,7 +4317,10 @@ fn pg_relayed_error_state(status: Option<&str>, error: &str, retry_hint: bool) -
         "57P03"
     } else if error.starts_with("Data corruption: ") {
         "XX001"
-    } else if error.starts_with("I/O error: ") || error.starts_with("HTTP error: ") {
+    } else if error.starts_with("I/O error: ")
+        || error.starts_with("HTTP error: ")
+        || error.starts_with("Storage error: ")
+    {
         "58030"
     } else {
         pg_statement_state(
@@ -4258,6 +4360,96 @@ pub fn pg_timezone_error(sql: &str) -> Option<&'static str> {
     let stripped = strip_pg_sql_comments(sql);
     let normalized = normalize_pg_whitespace(stripped.trim().trim_end_matches(';'));
     pg_set_timezone(&normalized.to_ascii_uppercase())?.err()
+}
+
+fn strip_pg_single_quote_pair(value: &str) -> &str {
+    let s = value.trim();
+    if s.len() >= 2
+        && ((s.starts_with('\'') && s.ends_with('\''))
+            || (s.starts_with('"') && s.ends_with('"')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn is_pg_client_encoding_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("client_encoding") || key.eq_ignore_ascii_case("client-encoding")
+}
+
+/// Validates a PGwire `client_encoding` value.
+/// TrajectDB exchanges UTF-8 exclusively on the wire; `SQL_ASCII` (sent by `psql` in C/POSIX
+/// locales) is accepted as UTF-8-compatible and canonicalized to `UTF8`. Any other encoding is
+/// rejected rather than echoed back while continuing to send and parse UTF-8 bytes.
+pub fn pg_validate_client_encoding(value: &str) -> std::result::Result<&'static str, &'static str> {
+    let trimmed = strip_pg_single_quote_pair(value);
+    if trimmed.eq_ignore_ascii_case("UTF8")
+        || trimmed.eq_ignore_ascii_case("UTF-8")
+        || trimmed.eq_ignore_ascii_case("UTF_8")
+        || trimmed.eq_ignore_ascii_case("UNICODE")
+        || trimmed.eq_ignore_ascii_case("SQL_ASCII")
+        || trimmed.eq_ignore_ascii_case("SQLASCII")
+        || trimmed.eq_ignore_ascii_case("DEFAULT")
+    {
+        Ok("UTF8")
+    } else {
+        Err("invalid value for parameter \"client_encoding\": TrajectDB supports UTF8 only")
+    }
+}
+
+/// Validates every `client_encoding` startup parameter (including `-c client_encoding=...`
+/// and `-c client-encoding=...` inside `options`). Accepts only UTF-8 / `SQL_ASCII` spellings;
+/// rejects any other encoding with an error message for SQLSTATE `22023`.
+pub fn validate_pg_startup_client_encoding(
+    startup_gucs: &[(String, String)],
+) -> std::result::Result<(), &'static str> {
+    for (k, v) in startup_gucs {
+        if is_pg_client_encoding_key(k) {
+            pg_validate_client_encoding(v)?;
+        } else if k.eq_ignore_ascii_case("options") {
+            for (ok, ov) in parse_pg_startup_options(v) {
+                if is_pg_client_encoding_key(&ok) {
+                    pg_validate_client_encoding(&ov)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pg_set_client_encoding(upper: &str) -> Option<std::result::Result<&'static str, &'static str>> {
+    let rest = upper.strip_prefix("SET ")?;
+    let rest = rest
+        .strip_prefix("SESSION ")
+        .or_else(|| rest.strip_prefix("LOCAL "))
+        .unwrap_or(rest);
+    if let Some(after_names) = rest
+        .strip_prefix("NAMES")
+        .filter(|after| after.is_empty() || after.starts_with([' ', '\'', '"']))
+    {
+        let trimmed = after_names.trim();
+        if trimmed.is_empty() {
+            // Bare `SET NAMES` is equivalent to `SET NAMES DEFAULT` in PostgreSQL.
+            return Some(Ok("UTF8"));
+        }
+        return Some(pg_validate_client_encoding(trimmed));
+    }
+    let (word, after_word) = rest.split_at(rest.find([' ', '=', '\'']).unwrap_or(rest.len()));
+    if word.trim_matches('"') != "CLIENT_ENCODING" {
+        return None;
+    }
+    let after_word = after_word.trim_start();
+    let value = if let Some(val) = after_word.strip_prefix('=') {
+        val
+    } else if let Some(val) = pg_starts_with_kw(after_word, "TO") {
+        val
+    } else {
+        return Some(Err(
+            "invalid value for parameter \"client_encoding\": TrajectDB supports UTF8 only",
+        ));
+    };
+    Some(pg_validate_client_encoding(value))
 }
 fn starts_with_pg_session_keyword(upper: &str) -> bool {
     for kw in ["SET", "RESET"] {
@@ -4351,15 +4543,14 @@ pub fn coordinator_driver_setting(
     if let Some(zone) = pg_set_timezone(&upper) {
         return Some(zone.map(|_| ()).map_err(|msg| ("22023", msg)));
     }
+    if let Some(enc) = pg_set_client_encoding(&upper) {
+        return Some(enc.map(|_| ()).map_err(|msg| ("22023", msg)));
+    }
     let rest = rest
         .strip_prefix("SESSION ")
         .or_else(|| rest.strip_prefix("LOCAL "))
         .unwrap_or(rest);
-    let (name, value) = if let Some(encoding) = rest.strip_prefix("NAMES ") {
-        ("CLIENT_ENCODING", encoding)
-    } else if let Some(pair) = rest.split_once('=').or_else(|| rest.split_once(" TO ")) {
-        pair
-    } else {
+    let Some((name, value)) = rest.split_once('=').or_else(|| rest.split_once(" TO ")) else {
         return unsupported;
     };
     let value = value.trim();
@@ -4369,10 +4560,6 @@ pub fn coordinator_driver_setting(
     match name.trim().trim_matches('"') {
         "EXTRA_FLOAT_DIGITS" | "APPLICATION_NAME" | "DATESTYLE" | "INTERVALSTYLE"
         | "CLIENT_MIN_MESSAGES" => Some(Ok(())),
-        "CLIENT_ENCODING" => match value.trim_matches(['\'', '"']) {
-            "UTF8" | "UTF-8" | "DEFAULT" => Some(Ok(())),
-            _ => Some(Err(("22023", "the coordinator supports UTF8 only"))),
-        },
         "STANDARD_CONFORMING_STRINGS" => match value.trim_matches(['\'', '"']) {
             "ON" | "TRUE" | "1" | "DEFAULT" => Some(Ok(())),
             _ => Some(Err(("22023", "the coordinator uses standard SQL strings"))),
@@ -4450,6 +4637,132 @@ fn tra339_coordinator_driver_settings_have_explicit_outcomes() {
         coordinator_driver_setting("-- note\nSELECT 'SET ROLE'"),
         None
     );
+}
+
+#[cfg(test)]
+#[test]
+fn pg_client_encoding_validation_and_set_utf8_only() {
+    for ok in [
+        "UTF8",
+        "utf8",
+        "UTF-8",
+        "utf-8",
+        "UTF_8",
+        "UNICODE",
+        "unicode",
+        "SQL_ASCII",
+        "sql_ascii",
+        "SQLASCII",
+        "DEFAULT",
+        "'UTF8'",
+        "'utf-8'",
+        "'UNICODE'",
+        "'SQL_ASCII'",
+        "\"UTF8\"",
+    ] {
+        assert_eq!(pg_validate_client_encoding(ok), Ok("UTF8"), "{ok}");
+    }
+    for bad in [
+        "",
+        "   ",
+        "''",
+        "LATIN1",
+        "'LATIN1'",
+        "WIN1252",
+        "ISO_8859_1",
+        "LATIN9",
+        "EUC_JP",
+        "' UTF8 '",
+        "''UTF8''",
+        "'UTF8\"",
+        "'UTF8', 'LATIN1'",
+    ] {
+        assert!(pg_validate_client_encoding(bad).is_err(), "{bad}");
+    }
+
+    assert!(validate_pg_startup_client_encoding(&[
+        ("user".into(), "trajectdb".into()),
+        ("client_encoding".into(), "utf-8".into()),
+        ("options".into(), "-c client_encoding=UNICODE -c client-encoding=SQL_ASCII".into()),
+    ])
+    .is_ok());
+    let bad_startups: &[&[(&str, &str)]] = &[
+        &[("client_encoding", "LATIN1")],
+        &[("CLIENT_ENCODING", "WIN1252")],
+        &[("client-encoding", "LATIN1")],
+        &[("options", "-c client_encoding=LATIN1")],
+        &[("options", "-c client-encoding=LATIN1")],
+        &[("options", "--client-encoding=WIN1252")],
+        &[
+            ("client_encoding", "UTF8"),
+            ("options", "-c client_encoding=ISO_8859_1"),
+        ],
+    ];
+    for bad_startup in bad_startups {
+        let pairs: Vec<(String, String)> = bad_startup
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        assert!(
+            validate_pg_startup_client_encoding(&pairs).is_err(),
+            "{bad_startup:?}"
+        );
+    }
+
+    for sql in [
+        "SET client_encoding TO 'UTF8'",
+        "SET client_encoding = 'utf-8'",
+        "SET SESSION client_encoding = 'UNICODE'",
+        "SET client_encoding = 'SQL_ASCII'",
+        "SET LOCAL client_encoding TO DEFAULT",
+        "SET NAMES",
+        "SET SESSION NAMES",
+        "SET NAMES 'UTF8'",
+        "SET NAMES 'utf-8'",
+        "SET NAMES 'UNICODE'",
+        "SET NAMES 'SQL_ASCII'",
+        "SET NAMES DEFAULT",
+    ] {
+        assert_eq!(
+            pg_set_client_encoding(&sql.to_ascii_uppercase()),
+            Some(Ok("UTF8")),
+            "{sql}"
+        );
+        assert_eq!(coordinator_driver_setting(sql), Some(Ok(())), "{sql}");
+    }
+    for sql in [
+        "SET client_encoding TO 'LATIN1'",
+        "SET client_encoding = 'WIN1252'",
+        "SET SESSION client_encoding TO 'ISO_8859_1'",
+        "SET LOCAL \"client_encoding\" = 'LATIN9'",
+        "SET client_encoding TO 'a=b'",
+        "SET NAMES 'LATIN1'",
+        "SET NAMES LATIN1",
+        "SET NAMES'LATIN1'",
+    ] {
+        assert!(
+            matches!(
+                pg_set_client_encoding(&sql.to_ascii_uppercase()),
+                Some(Err(_))
+            ),
+            "{sql}"
+        );
+        assert!(
+            matches!(coordinator_driver_setting(sql), Some(Err(("22023", _)))),
+            "{sql}"
+        );
+    }
+    for unrelated in [
+        "SET application_name = 'client_encoding = LATIN1'",
+        "SET names_extra = 'foo'",
+        "SET TimeZone = 'UTC'",
+    ] {
+        assert_eq!(
+            pg_set_client_encoding(&unrelated.to_ascii_uppercase()),
+            None,
+            "{unrelated}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4943,10 +5256,7 @@ fn exec_pg_sql(
             } else if rest_norm_up.contains("READ COMMITTED") {
                 session_params.insert("default_transaction_isolation".into(), "read committed".into());
             }
-            return Ok(PgExecOutcome::Command {
-                tag: "SET".into(),
-                param_updates,
-            });
+            return Ok(pg_command_with_params("SET", param_updates));
         }
         if rest_norm_up.starts_with("TRANSACTION ")
             || rest_norm_up.starts_with("LOCAL TRANSACTION ")
@@ -4974,10 +5284,7 @@ fn exec_pg_sql(
                 pg_make_tx_read_only(db, ctx.session_id, tx_state)?;
             }
             apply_pg_tx_modifiers(&rest_norm_up, session_params, db_read_only);
-            return Ok(PgExecOutcome::Command {
-                tag: "SET".into(),
-                param_updates,
-            });
+            return Ok(pg_command_with_params("SET", param_updates));
         }
         let rest = if rest_norm_up.starts_with("SESSION ") {
             &rest["SESSION ".len()..]
@@ -4986,7 +5293,6 @@ fn exec_pg_sql(
         } else {
             rest
         };
-        let rest_up = rest.to_ascii_uppercase();
         if let Some(zone) = pg_set_timezone(&upper) {
             let zone = zone.map_err(|msg| {
                 if *tx_state == PgTxState::InTx {
@@ -4995,10 +5301,15 @@ fn exec_pg_sql(
                 ("22023".to_string(), msg.to_string())
             })?;
             param_updates.push(("TimeZone".into(), zone.into()));
-        } else if rest_up.starts_with("NAMES ") {
-            let v = rest["NAMES ".len()..].trim().trim_matches('\'');
-            session_params.insert("client_encoding".into(), v.to_string());
-            param_updates.push(("client_encoding".into(), v.to_string()));
+        } else if let Some(enc) = pg_set_client_encoding(&upper) {
+            let enc = enc.map_err(|msg| {
+                if *tx_state == PgTxState::InTx {
+                    *tx_state = PgTxState::Failed;
+                }
+                ("22023".to_string(), msg.to_string())
+            })?;
+            session_params.insert("client_encoding".into(), enc.into());
+            param_updates.push(("client_encoding".into(), enc.into()));
         } else if let Some((k, v)) = rest
             .split_once('=')
             .or_else(|| rest.split_once(" TO "))
@@ -5060,10 +5371,7 @@ fn exec_pg_sql(
             }
             session_params.insert(key, val);
         }
-        return Ok(PgExecOutcome::Command {
-            tag: "SET".into(),
-            param_updates,
-        });
+        return Ok(pg_command_with_params("SET", param_updates));
     }
 
     if upper == "DISCARD ALL" || upper == "RESET ALL" {
@@ -5094,14 +5402,14 @@ fn exec_pg_sql(
                 param_updates.push((wire_name.into(), def_v.into()));
             }
         }
-        return Ok(PgExecOutcome::Command {
-            tag: if upper == "DISCARD ALL" {
-                "DISCARD ALL".into()
+        return Ok(pg_command_with_params(
+            if upper == "DISCARD ALL" {
+                "DISCARD ALL"
             } else {
-                "RESET".into()
+                "RESET"
             },
             param_updates,
-        });
+        ));
     }
 
     // `RESET <single_param>` (NEVER bypass `RESET ROLE` or `RESET SESSION AUTHORIZATION`!)
@@ -5134,10 +5442,7 @@ fn exec_pg_sql(
         } else {
             session_params.remove(&key);
         }
-        return Ok(PgExecOutcome::Command {
-            tag: "RESET".into(),
-            param_updates,
-        });
+        return Ok(pg_command_with_params("RESET", param_updates));
     }
 
     if upper.starts_with("DEALLOCATE") {
@@ -5215,19 +5520,7 @@ fn exec_pg_sql(
                 command_tag: "SHOW".into(),
             });
         }
-        let is_traject_show = matches!(
-            p.as_str(),
-            "tables"
-                | "lineage"
-                | "views"
-                | "materialized views"
-                | "tiers"
-                | "roles"
-                | "policies"
-                | "triggers"
-                | "indexes"
-                | "query_log"
-        );
+        let is_traject_show = is_traject_show_statement(&p);
         if !is_traject_show {
             let val = session_params
                 .get(&p)
@@ -5235,6 +5528,7 @@ fn exec_pg_sql(
                 .unwrap_or_else(|| match p.as_str() {
                     "server_version_num" => "150000".into(),
                     "server_version" => format!("15.0 (TrajectDB {})", env!("CARGO_PKG_VERSION")),
+                    "client_encoding" | "server_encoding" => "UTF8".into(),
                     "standard_conforming_strings" => "on".into(),
                     "transaction_read_only" | "default_transaction_read_only" => {
                         if db_read_only { "on".into() } else { "off".into() }
@@ -5311,12 +5605,13 @@ fn exec_pg_sql(
     };
 
     // 4. Execute against TrajectDB core engine with cooperative cancellation & PostgreSQL dialect!
-    let qr = match db.query_with_cancel_pg_dialect_and_mode(
+    let qr = match db.query_with_cancel_pg_dialect_and_mode_in_database(
         trimmed,
         ctx.role,
         ctx.session_id,
         Some(cancel_flag.clone()),
         read_only_request,
+        ctx.active_database,
     ) {
         Ok(r) => {
             crate::server::http::record_query_duration(exec_start.elapsed());
@@ -5339,6 +5634,19 @@ fn exec_pg_sql(
         session_params.insert("transaction_read_only".into(), idle_ro.into());
     }
 
+    if let Some(target_db) = extract_pg_use_database_target(&strip_pg_sql_comments(trimmed)) {
+        let canonical = db
+            .list_databases()
+            .into_iter()
+            .find(|d| d.eq_ignore_ascii_case(&target_db))
+            .unwrap_or(target_db);
+        return Ok(PgExecOutcome::Command {
+            tag: "USE".into(),
+            param_updates: Vec::new(),
+            database_update: Some(canonical),
+        });
+    }
+
     let returns_rows = stmt_returns_rows(&upper) && !qr.columns.is_empty();
     let tag = compute_command_tag(&upper, &qr);
     if returns_rows {
@@ -5347,7 +5655,14 @@ fn exec_pg_sql(
         // A description of another width cannot be reused: type the executed shape and let
         // the caller decide whether it may replace the description (Describe('P')) or not.
         let col_types = if ctx.described_types.len() != qr.columns.len() {
-            infer_result_column_types_with_schema(db, trimmed, ctx.role, &qr.columns, &qr.rows)
+            infer_result_column_types_with_schema_in_database(
+                db,
+                trimmed,
+                ctx.role,
+                ctx.active_database,
+                &qr.columns,
+                &qr.rows,
+            )
         } else {
             ctx.described_types.to_vec()
         };
@@ -6441,7 +6756,7 @@ fn find_top_level_sql_keyword(sql: &str, keyword: &str) -> Option<usize> {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        if bytes[i] == b'\'' || bytes[i] == b'"' {
+        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
             let q = bytes[i];
             i += 1;
             while i < bytes.len() {
@@ -6567,9 +6882,12 @@ fn strip_outer_parens(mut s: &str) -> &str {
 }
 
 fn normalize_catalog_ident(raw: &str) -> String {
-    let t = raw.trim().trim_matches('"');
+    let t = raw.trim().trim_matches('"').trim_matches('`');
     let last = t.rsplit('.').next().unwrap_or(t);
-    last.trim().trim_matches('"').to_ascii_lowercase()
+    last.trim()
+        .trim_matches('"')
+        .trim_matches('`')
+        .to_ascii_lowercase()
 }
 
 fn strip_pg_type_cast(raw: &str) -> (&str, Option<&str>) {
@@ -7255,7 +7573,11 @@ fn split_select_item_alias(item: &str) -> (&str, Option<String>) {
         && trimmed.is_char_boundary(ap + 4)
     {
         let expr = trimmed[..ap].trim();
-        let alias = trimmed[ap + 4..].trim().trim_matches('"').to_string();
+        let alias = trimmed[ap + 4..]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('`')
+            .to_string();
         if !alias.is_empty() {
             return (expr, Some(alias));
         }
@@ -7296,7 +7618,7 @@ fn split_select_item_alias(item: &str) -> (&str, Option<String>) {
     {
         let left = trimmed[..ws].trim_end();
         let right = trimmed[ws..].trim();
-        let right_unq = right.trim_matches('"');
+        let right_unq = right.trim_matches('"').trim_matches('`');
         let left_ends_op = left.ends_with('+')
             || left.ends_with('-')
             || left.ends_with('*')
@@ -7305,16 +7627,27 @@ fn split_select_item_alias(item: &str) -> (&str, Option<String>) {
             || left.ends_with('|')
             || left.ends_with(':')
             || left.ends_with(',');
+        let right_is_quoted = (right.starts_with('"') && right.ends_with('"') && right.len() >= 2)
+            || (right.starts_with('`') && right.ends_with('`') && right.len() >= 2);
         let right_is_simple_ident = !right_unq.is_empty()
-            && (right.starts_with('"') && right.ends_with('"')
-                || (right_unq.as_bytes()[0].is_ascii_alphabetic() || right_unq.as_bytes()[0] == b'_')
+            && (right_is_quoted
+                || ((right_unq.as_bytes()[0].is_ascii_alphabetic() || right_unq.as_bytes()[0] == b'_')
                     && right_unq
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-            && !matches!(
-                right_unq.to_ascii_uppercase().as_str(),
-                "END" | "NULL" | "TRUE" | "FALSE" | "AND" | "OR" | "NOT" | "THEN" | "ELSE" | "WHEN"
-            );
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !matches!(
+                        right_unq.to_ascii_uppercase().as_str(),
+                        "END"
+                            | "NULL"
+                            | "TRUE"
+                            | "FALSE"
+                            | "AND"
+                            | "OR"
+                            | "NOT"
+                            | "THEN"
+                            | "ELSE"
+                            | "WHEN"
+                    )));
         if !left.is_empty() && !left_ends_op && right_is_simple_ident {
             return (left, Some(right_unq.to_string()));
         }
@@ -7859,6 +8192,7 @@ fn eval_pg_scalar_probe_expr(
             .unwrap_or_else(|| match key.as_str() {
                 "server_version_num" => "150000".into(),
                 "server_version" => format!("15.0 (TrajectDB {})", env!("CARGO_PKG_VERSION")),
+                "client_encoding" | "server_encoding" => "UTF8".into(),
                 "standard_conforming_strings" => "on".into(),
                 "timezone" => "UTC".into(),
                 "extra_float_digits" => "1".into(),
@@ -9789,8 +10123,8 @@ fn build_pg_type_catalog_rows() -> Vec<Vec<JsonValue>> {
 // Execute the original SQL so that string literals retain their exact contents.
 fn stmt_returns_rows(upper: &str) -> bool {
     [
-        "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "MINE", "RECALL", "DIFF",
-        "FIND", "VERIFY", "EXECUTE",
+        "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "MINE", "RECALL", "DIFF",
+        "FIND", "VERIFY", "EXECUTE", "REPLAY",
     ]
     .iter()
     .any(|kw| pg_starts_with_kw(upper, kw).is_some())
@@ -9824,6 +10158,8 @@ fn compute_command_tag(up: &str, qr: &QueryResult) -> String {
         "RELEASE".into()
     } else if up.starts_with("SET ") {
         "SET".into()
+    } else if up.starts_with("USE ") {
+        "USE".into()
     } else if up.starts_with("RESET ") {
         "RESET".into()
     } else if up.starts_with("CREATE TABLE") {
@@ -9884,6 +10220,9 @@ fn pg_value_compatible_with_oid(val: &JsonValue, oid: u32) -> bool {
         (OID_INT4, JsonValue::Int(i)) => i32::try_from(*i).is_ok(),
         (OID_OID | OID_REGCLASS | OID_REGPROC, JsonValue::Int(i)) => u32::try_from(*i).is_ok(),
         (OID_INT8, JsonValue::Int(_)) => true,
+        (OID_INT8, JsonValue::Float(f)) => {
+            f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < 9223372036854775808.0
+        }
         (OID_NUMERIC, v) => pg_numeric_binary(v, None).is_some(),
         (OID_CHAR, JsonValue::String(s)) => s.len() == 1,
         (OID_FLOAT4 | OID_FLOAT8, JsonValue::Float(_) | JsonValue::Int(_)) => true,
@@ -9905,6 +10244,15 @@ fn resolve_table_pg_columns(
     table_raw: &str,
     catalog_access: &PgCatalogAccess,
 ) -> Option<Vec<(String, PgResultType)>> {
+    resolve_table_pg_columns_in_database(db, table_raw, None, catalog_access)
+}
+
+fn resolve_table_pg_columns_in_database(
+    db: &TrajectDb,
+    table_raw: &str,
+    active_database: Option<&str>,
+    catalog_access: &PgCatalogAccess,
+) -> Option<Vec<(String, PgResultType)>> {
     let low = table_raw.trim().trim_matches('"').to_ascii_lowercase();
     let short = low.rsplit('.').next().unwrap_or(&low);
 
@@ -9914,8 +10262,22 @@ fn resolve_table_pg_columns(
 
     // Live TrajectDB tables (built-in, user, custom, MVs)
     let rels = collect_pg_catalog_relations(db, catalog_access);
+    if let Some(adb) = active_database.filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("default"))
+        && !low.contains('.')
+    {
+        let qualified = format!("{}.{low}", adb.to_ascii_lowercase());
+        return rels
+            .into_iter()
+            .find(|r| r.name.eq_ignore_ascii_case(&qualified))
+            .map(|r| {
+                r.columns
+                    .into_iter()
+                    .map(|c| (c.name, PgResultType { oid: c.oid, scale: c.scale }))
+                    .collect()
+            });
+    }
     rels.into_iter()
-        .find(|r| r.name.eq_ignore_ascii_case(short))
+        .find(|r| r.name.eq_ignore_ascii_case(&low) || r.name.eq_ignore_ascii_case(short))
         .map(|r| r.columns.into_iter().map(|c| (c.name, PgResultType { oid: c.oid, scale: c.scale })).collect())
 }
 
@@ -10011,10 +10373,22 @@ fn virtual_pg_columns(low: &str, short: &str) -> Option<Vec<(String, u32)>> {
     None
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn infer_result_column_types_with_schema(
     db: &TrajectDb,
     sql: &str,
     role: Option<&str>,
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+) -> Vec<PgResultType> {
+    infer_result_column_types_with_schema_in_database(db, sql, role, None, cols, rows)
+}
+
+fn infer_result_column_types_with_schema_in_database(
+    db: &TrajectDb,
+    sql: &str,
+    role: Option<&str>,
+    active_database: Option<&str>,
     cols: &[String],
     rows: &[Vec<JsonValue>],
 ) -> Vec<PgResultType> {
@@ -10027,21 +10401,39 @@ fn infer_result_column_types_with_schema(
     // (`x.*, y.*` lists the first table twice), so those positions must carry the executed
     // names too, or every column is typed from its values.
     let mut star_names = None;
-    let planned = describe_statement_columns(db, sql, role, false, Some(&mut star_names))
-        .map(|(_, types)| types)
-        .filter(|types| types.len() == cols.len())
-        .filter(|_| star_names.as_ref().is_none_or(|shape| shape.matches(cols)));
+    let planned = describe_statement_columns_detailed(
+        db,
+        sql,
+        role,
+        active_database,
+        false,
+        Some(&mut star_names),
+    )
+    .map(|(_, types, known)| (types, known))
+    .filter(|(types, _)| types.len() == cols.len())
+    .filter(|_| star_names.as_ref().is_none_or(|shape| shape.matches(cols)));
 
     cols.iter()
         .enumerate()
         .map(|(ci, cname)| {
-            let schema_oid = planned.as_ref().map(|types| types[ci]);
+            let schema_info = planned.as_ref().map(|(types, known)| (types[ci], known[ci]));
             let first_non_null = rows
                 .iter()
                 .filter_map(|r| r.get(ci))
                 .find(|v| !matches!(v, JsonValue::Null));
-            if let Some(soid) = schema_oid
-                && first_non_null.is_none_or(|v| pg_value_compatible_with_oid(v, soid.oid))
+            let values_compatible = |oid: u32| -> bool {
+                if oid == OID_INT8 {
+                    rows.iter()
+                        .filter_map(|r| r.get(ci))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .all(|v| pg_value_compatible_with_oid(v, oid))
+                } else {
+                    first_non_null.is_none_or(|v| pg_value_compatible_with_oid(v, oid))
+                }
+            };
+            if let Some((soid, is_known)) = schema_info
+                && is_known
+                && values_compatible(soid.oid)
             {
                 return soid;
             }
@@ -10053,7 +10445,11 @@ fn infer_result_column_types_with_schema(
                     JsonValue::Float(_) => OID_FLOAT8,
                     JsonValue::Object(_) | JsonValue::Array(_) => OID_JSONB,
                     JsonValue::String(_) => OID_TEXT,
-                }.into();
+                }
+                .into();
+            }
+            if let Some((soid, _)) = schema_info {
+                return soid;
             }
             infer_col_oid_by_name(cname).into()
         })
@@ -10077,9 +10473,60 @@ fn find_outer_select_offset(sql: &str) -> Option<usize> {
     find_top_level_sql_keyword(sql, "SELECT")
 }
 
+fn merge_pg_branch_types(
+    types: impl IntoIterator<Item = Option<PgResultType>>,
+) -> Option<PgResultType> {
+    let mut acc: Option<PgResultType> = None;
+    for ty_opt in types {
+        // Never drop an untyped branch and claim the merged result type is known.
+        let ty = ty_opt?;
+        acc = Some(match acc {
+            None => ty,
+            Some(prev) if prev.oid == ty.oid => {
+                if prev.scale == ty.scale {
+                    prev
+                } else {
+                    PgResultType {
+                        oid: prev.oid,
+                        scale: None,
+                    }
+                }
+            }
+            Some(prev)
+                if matches!(prev.oid, OID_INT2 | OID_INT4 | OID_INT8)
+                    && matches!(ty.oid, OID_INT2 | OID_INT4 | OID_INT8) =>
+            {
+                OID_INT8.into()
+            }
+            Some(prev)
+                if matches!(prev.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
+                    && matches!(ty.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC) =>
+            {
+                OID_NUMERIC.into()
+            }
+            Some(prev)
+                if matches!(
+                    prev.oid,
+                    OID_INT2 | OID_INT4 | OID_INT8 | OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC
+                ) && matches!(
+                    ty.oid,
+                    OID_INT2 | OID_INT4 | OID_INT8 | OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC
+                ) =>
+            {
+                OID_FLOAT8.into()
+            }
+            Some(_) => OID_TEXT.into(),
+        });
+    }
+    acc
+}
+
 /// Resolve computed projection types without executing the SELECT. In particular,
 /// aggregate aliases carry the type of the argument, not the spelling of the alias.
-fn projected_pg_type(expr: &crate::query::ast::Expr, columns: &HashMap<String, PgResultType>) -> Option<PgResultType> {
+fn projected_pg_type(
+    expr: &crate::query::ast::Expr,
+    columns: &HashMap<String, PgResultType>,
+) -> Option<PgResultType> {
     use crate::query::ast::{BinOp, Expr, Literal};
     match expr {
         Expr::Column(name) => columns.get(&normalize_catalog_ident(name)).copied(),
@@ -10087,30 +10534,345 @@ fn projected_pg_type(expr: &crate::query::ast::Expr, columns: &HashMap<String, P
         Expr::Literal(Literal::Int(_)) | Expr::CountDistinct(_) => Some(OID_INT8.into()),
         Expr::Literal(Literal::Float(_)) => Some(OID_FLOAT8.into()),
         Expr::Literal(Literal::Bool(_)) => Some(OID_BOOL.into()),
+        Expr::Literal(Literal::Str(_)) => Some(OID_TEXT.into()),
+        Expr::Literal(Literal::Null) => None,
         Expr::UnaryNeg(value) => projected_pg_type(value, columns),
-        Expr::Function { name, args } => match name.as_str() {
-            "MIN" | "MAX" | "ANY" | "COALESCE" | "ARGMIN" | "ARGMAX" =>
-                projected_pg_type(args.first()?, columns),
-            "COUNT" | "COUNTIF" | "COUNT_IF" => Some(OID_INT8.into()),
-            "AVG" | "ROUND" | "ABS" | "SQRT" => Some(OID_FLOAT8.into()),
+        Expr::IsNull { .. }
+        | Expr::Not(_)
+        | Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::NotInList { .. }
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. } => Some(OID_BOOL.into()),
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            let mut branch_types: Vec<Option<PgResultType>> = branches
+                .iter()
+                .map(|(_, then_expr)| projected_pg_type(then_expr, columns))
+                .collect();
+            if let Some(el) = else_expr {
+                branch_types.push(projected_pg_type(el, columns));
+            }
+            merge_pg_branch_types(branch_types)
+        }
+        Expr::Window { func, args, .. } => match func.to_ascii_uppercase().as_str() {
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => Some(OID_INT8.into()),
+            "SUM" => match args.first().and_then(|a| projected_pg_type(a, columns)) {
+                Some(ty) if matches!(ty.oid, OID_INT2 | OID_INT4 | OID_BOOL) => {
+                    Some(OID_INT8.into())
+                }
+                Some(ty) if ty.oid == OID_INT8 => Some(OID_NUMERIC.into()),
+                Some(ty) if matches!(ty.oid, OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC) => {
+                    Some(OID_FLOAT8.into())
+                }
+                _ => None,
+            },
+            "AVG" | "PERCENT_RANK" | "CUME_DIST" => Some(OID_FLOAT8.into()),
+            "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" | "LAG" | "LEAD" | "MIN" | "MAX" => {
+                projected_pg_type(args.first()?, columns)
+            }
             _ => None,
         },
-        Expr::Binary { op, left, right } => Some(match op {
-            BinOp::Div => OID_FLOAT8,
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                let lhs = projected_pg_type(left, columns)?;
-                let rhs = projected_pg_type(right, columns)?;
-                if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
-                    && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
-                {
-                    OID_INT8
-                } else {
-                    OID_FLOAT8
+        Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
+            "MIN" | "MAX" | "MINIF" | "MIN_IF" | "MAXIF" | "MAX_IF" | "MINORNULL" | "MAXORNULL"
+            | "MINMERGE" | "MAXMERGE" | "ANY" | "ANYLAST" | "ANY_LAST" | "ANYHEAVY" | "ANYIF"
+            | "ANY_IF" | "ANYLASTIF" | "ANY_LAST_IF" | "ARGMIN" | "ARG_MIN" | "ARGMAX"
+            | "ARG_MAX" | "ARGMINIF" | "ARG_MIN_IF" | "ARGMAXIF" | "ARG_MAX_IF" | "NULLIF" => {
+                projected_pg_type(args.first()?, columns)
+            }
+            // Preserve v1.12.0 COALESCE/IFNULL typing (first argument type, so FLOAT4/NUMERIC/TIMESTAMPTZ stay intact).
+            "COALESCE" | "IFNULL" => args.first().and_then(|a| projected_pg_type(a, columns)),
+            "IF" if args.len() >= 3 => merge_pg_branch_types([
+                projected_pg_type(&args[1], columns),
+                projected_pg_type(&args[2], columns),
+            ]),
+            "MULTIIF" if args.len() >= 3 && args.len() % 2 == 1 => {
+                let mut branch_types = Vec::with_capacity(args.len() / 2 + 1);
+                let mut i = 1;
+                while i + 1 < args.len() {
+                    branch_types.push(projected_pg_type(&args[i], columns));
+                    i += 2;
+                }
+                branch_types.push(projected_pg_type(args.last()?, columns));
+                merge_pg_branch_types(branch_types)
+            }
+            "SUM" | "SUMIF" | "SUM_IF" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
+            | "SUM_DISTINCT" | "SUM_DISTINCT_IF" | "SUMARRAY" | "SUMMERGE" => {
+                match args.first().and_then(|a| projected_pg_type(a, columns)) {
+                    Some(ty) if matches!(ty.oid, OID_INT2 | OID_INT4 | OID_BOOL) => {
+                        Some(OID_INT8.into())
+                    }
+                    Some(ty) if ty.oid == OID_INT8 => Some(OID_NUMERIC.into()),
+                    Some(ty) if matches!(ty.oid, OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC) => {
+                        Some(OID_FLOAT8.into())
+                    }
+                    _ => None,
                 }
             }
-            BinOp::Concat => OID_TEXT,
-            _ => OID_BOOL,
-        }.into()),
+            "ABS" => match args.first().and_then(|a| projected_pg_type(a, columns)) {
+                Some(ty) if matches!(ty.oid, OID_INT2 | OID_INT4 | OID_INT8) => {
+                    Some(OID_INT8.into())
+                }
+                _ => Some(OID_FLOAT8.into()),
+            },
+            "COUNT"
+            | "COUNTIF"
+            | "COUNT_IF"
+            | "COUNTMERGE"
+            | "COUNTARRAY"
+            | "UNIQ"
+            | "UNIQEXACT"
+            | "UNIQ_EXACT"
+            | "UNIQCOMBINED"
+            | "UNIQCOMBINED64"
+            | "UNIQHLL12"
+            | "UNIQIF"
+            | "UNIQ_IF"
+            | "UNIQCOMBINEDIF"
+            | "UNIQCOMBINED64IF"
+            | "UNIQHLL12IF"
+            | "UNIQEXACTIF"
+            | "UNIQ_EXACT_IF"
+            | "UNIQARRAY"
+            | "UNIQMERGE"
+            | "UNIQEXACTMERGE"
+            | "PASS_TOTAL"
+            | "PASS_COUNT"
+            | "INTDIV"
+            | "INTDIVORZERO"
+            | "TOINT64"
+            | "TOINT32"
+            | "TOINT16"
+            | "TOINT8"
+            | "TOUINT64"
+            | "TOUINT32"
+            | "TOUINT16"
+            | "TOUINT8"
+            | "TOINT64ORZERO"
+            | "TOINT32ORZERO"
+            | "TOUINT64ORZERO"
+            | "TOUINT32ORZERO"
+            | "TOINT64ORNULL"
+            | "TOINT32ORNULL"
+            | "TOUINT64ORNULL"
+            | "TOUINT32ORNULL"
+            | "LENGTH"
+            | "STRLEN"
+            | "OCTET_LENGTH"
+            | "BYTE_LENGTH"
+            | "BYTELENGTH"
+            | "CHAR_LENGTH"
+            | "CHARACTER_LENGTH"
+            | "LENGTHUTF8"
+            | "CHARLENGTH"
+            | "LEN"
+            | "ARRAYLENGTH"
+            | "ARRAY_LENGTH"
+            | "POSITION"
+            | "POSITIONUTF8"
+            | "POSITIONCASEINSENSITIVE"
+            | "POSITIONCASEINSENSITIVEUTF8"
+            | "STRPOS"
+            | "INSTR"
+            | "DAMERAULEVENSHTEINDISTANCE"
+            | "TOYEAR"
+            | "TOMONTH"
+            | "TODAYOFMONTH"
+            | "TODAYOFWEEK"
+            | "TODAYOFYEAR"
+            | "TOQUARTER"
+            | "TOHOUR"
+            | "TOMINUTE"
+            | "TOSECOND"
+            | "TOYYYYMM"
+            | "TOYYYYMMDD"
+            | "TOUNIXTIMESTAMP"
+            | "TOUNIXTIMESTAMP64MICRO"
+            | "TOUNIXTIMESTAMP64MILLI"
+            | "TOUNIXTIMESTAMP64NANO"
+            | "DATEDIFF"
+            | "DATE_DIFF"
+            | "UPTIME"
+            | "REVISION" => Some(OID_INT8.into()),
+            "ISNULL"
+            | "ISNOTNULL"
+            | "EMPTY"
+            | "ISEMPTY"
+            | "NOTEMPTY"
+            | "ISNOTEMPTY"
+            | "MAPCONTAINS"
+            | "MAPCONTAINS_COLUMN"
+            | "HAS"
+            | "ARRAY_CONTAINS"
+            | "HAS_ANY"
+            | "HASANY"
+            | "HAS_ALL"
+            | "HASALL"
+            | "CONTAINS"
+            | "STARTS_WITH"
+            | "STARTSWITH"
+            | "ENDS_WITH"
+            | "ENDSWITH"
+            | "JSONHAS"
+            | "MATCH"
+            | "REGEXP_LIKE"
+            | "LIKE"
+            | "ILIKE"
+            | "NOTLIKE"
+            | "NOTILIKE"
+            | "HASTOKEN"
+            | "HASALLTOKENS"
+            | "HASANYTOKENS"
+            | "MATCHPHRASE"
+            | "MATCHPROXIMITY"
+            | "SEARCH_TEXT"
+            | "TEXT_SEARCH"
+            | "ANY_ATTR_CONTAINS"
+            | "SEARCH_ALL_ATTRS"
+            | "PHRASE_SEARCH"
+            | "FUZZY_SEARCH"
+            | "ST_DWITHIN"
+            | "ST_WITHIN_BBOX"
+            | "ST_BBOX_INTERSECTS" => Some(OID_BOOL.into()),
+            "AVG"
+            | "AVGIF"
+            | "AVG_IF"
+            | "AVGORNULL"
+            | "AVGORNULLIF"
+            | "AVGIFORNULL"
+            | "AVG_DISTINCT"
+            | "AVG_DISTINCT_IF"
+            | "AVGARRAY"
+            | "AVGMERGE"
+            | "P25"
+            | "P50"
+            | "P75"
+            | "P90"
+            | "P95"
+            | "P99"
+            | "MEDIAN"
+            | "QUANTILE"
+            | "QUANTILEEXACT"
+            | "QUANTILETDIGEST"
+            | "QUANTILEIF"
+            | "QUANTILEEXACTIF"
+            | "QUANTILETDIGESTIF"
+            | "QUANTILEEXACTWEIGHTED"
+            | "QUANTILEEXACTWEIGHTEDIF"
+            | "QUANTILEMERGE"
+            | "QUANTILETDIGESTMERGE"
+            | "QUANTILEEXACTMERGE"
+            | "STDDEV"
+            | "STDDEVPOP"
+            | "STDDEV_POP"
+            | "STDDEVSAMP"
+            | "STDDEV_SAMP"
+            | "VAR"
+            | "VARPOP"
+            | "VAR_POP"
+            | "VARSAMP"
+            | "VAR_SAMP"
+            | "VARIANCE"
+            | "CORR"
+            | "COVARPOP"
+            | "COVAR_POP"
+            | "COVARSAMP"
+            | "COVAR_SAMP"
+            | "ROUND"
+            | "CEIL"
+            | "CEILING"
+            | "FLOOR"
+            | "SQRT"
+            | "LN"
+            | "LOG"
+            | "LOG2"
+            | "LOG10"
+            | "EXP"
+            | "POWER"
+            | "POW"
+            | "TOFLOAT64"
+            | "TOFLOAT32"
+            | "COSINEDISTANCE"
+            | "COSINE_DISTANCE"
+            | "L2_DISTANCE"
+            | "L2DISTANCE"
+            | "EUCLIDEAN_DISTANCE"
+            | "DOT_PRODUCT"
+            | "DOTPRODUCT"
+            | "INNER_PRODUCT"
+            | "RRF"
+            | "RECIPROCAL_RANK_FUSION"
+            | "PASS_AT_K"
+            | "PASS_POW_K"
+            | "BM25_SCORE"
+            | "BM25"
+            | "ST_DISTANCE"
+            | "ST_IOU_3D"
+            | "DIVIDE" => Some(OID_FLOAT8.into()),
+            "TOSTRING"
+            | "TOUUID"
+            | "LOWER"
+            | "LOWERUTF8"
+            | "UPPER"
+            | "UPPERUTF8"
+            | "TRIM"
+            | "LTRIM"
+            | "RTRIM"
+            | "REPLACE"
+            | "REPLACEALL"
+            | "REPLACEONE"
+            | "SUBSTR"
+            | "SUBSTRING"
+            | "SUBSTRINGUTF8"
+            | "CONCAT"
+            | "CONCAT_WS"
+            | "SPLIT_PART"
+            | "STRING_AGG"
+            | "GROUP_CONCAT"
+            | "HEX"
+            | "FORMATDATETIME"
+            | "TOTYPENAME"
+            | "VERSION"
+            | "CURRENT_DATABASE"
+            | "CURRENTDATABASE"
+            | "CURRENT_SCHEMA"
+            | "CURRENT_USER"
+            | "CURRENTUSER"
+            | "TIMEZONE"
+            | "SERVERTIMEZONE"
+            | "SERVER_TIMEZONE"
+            | "JSONEXTRACTSTRING" => Some(OID_TEXT.into()),
+            _ => None,
+        },
+        Expr::Binary { op, left, right } => Some(
+            match op {
+                BinOp::Div => OID_FLOAT8,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
+                    let lhs = projected_pg_type(left, columns)?;
+                    let rhs = projected_pg_type(right, columns)?;
+                    if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
+                        && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
+                    {
+                        OID_INT8
+                    } else if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
+                        && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
+                    {
+                        OID_NUMERIC
+                    } else {
+                        OID_FLOAT8
+                    }
+                }
+                BinOp::Concat => OID_TEXT,
+                _ => OID_BOOL,
+            }
+            .into(),
+        ),
         _ => None,
     }
 }
@@ -10331,27 +11093,51 @@ fn bare_param_select_result_types(sql: &str, param_oids: &[u32]) -> Option<Vec<P
 /// joined table, as the executor expands them (see `describe_join_star_columns`), and the names
 /// announced for every `*` and `t.*` over a JOIN are stored there for the portal to check.
 /// Without it, `*` lists the first `FROM` table only.
+#[cfg_attr(not(test), allow(dead_code))]
 fn describe_prepared_statement(
     db: &TrajectDb,
     sql: &str,
     role: Option<&str>,
     join_star_out: Option<&mut Option<JoinStarShape>>,
 ) -> Option<(Vec<String>, Vec<PgResultType>)> {
+    describe_prepared_statement_in_database(db, sql, role, None, join_star_out)
+}
+
+fn describe_prepared_statement_in_database(
+    db: &TrajectDb,
+    sql: &str,
+    role: Option<&str>,
+    active_database: Option<&str>,
+    join_star_out: Option<&mut Option<JoinStarShape>>,
+) -> Option<(Vec<String>, Vec<PgResultType>)> {
     let expand_join_star = join_star_out.is_some();
-    describe_statement_columns(db, sql, role, expand_join_star, join_star_out)
+    describe_statement_columns_detailed(
+        db,
+        sql,
+        role,
+        active_database,
+        expand_join_star,
+        join_star_out,
+    )
+    .map(|(cols, oids, _)| (cols, oids))
 }
 
 /// The body of `describe_prepared_statement`. Only `expand_join_star` expands `*` and `t.*` over
 /// a JOIN over every joined table; without it they list one table's columns. Either way the
 /// names listed for a `*` or `t.*` over a JOIN are stored in `join_star_out`, so a caller that
 /// types executed columns by position can first check that they are the listed ones.
-fn describe_statement_columns(
+///
+/// The third vector marks whether each column's OID was resolved statically from schema, casts,
+/// or expression typing (`true`) versus an untyped fallback guess (`false`), so execution-time
+/// typing can fall back to observed row values for untyped expressions without masking them.
+fn describe_statement_columns_detailed(
     db: &TrajectDb,
     sql: &str,
     role: Option<&str>,
+    active_database: Option<&str>,
     expand_join_star: bool,
     join_star_out: Option<&mut Option<JoinStarShape>>,
-) -> Option<(Vec<String>, Vec<PgResultType>)> {
+) -> Option<(Vec<String>, Vec<PgResultType>, Vec<bool>)> {
     let cleaned = strip_pg_sql_comments(sql);
     let trimmed = cleaned.trim().trim_end_matches(';').trim();
     let up = normalize_pg_whitespace(trimmed).to_ascii_uppercase();
@@ -10359,7 +11145,9 @@ fn describe_statement_columns(
         return None;
     }
     if is_pg_typeinfo_tree_query(&up) {
-        return Some(pg_typeinfo_tree_description());
+        let (cols, oids) = pg_typeinfo_tree_description();
+        let known = vec![true; cols.len()];
+        return Some((cols, oids, known));
     }
     if let Some(param_raw) = up.strip_prefix("SHOW ") {
         let p = param_raw.trim().trim_matches('"').to_ascii_lowercase();
@@ -10367,14 +11155,86 @@ fn describe_statement_columns(
             return Some((
                 vec!["name".into(), "setting".into()],
                 vec![OID_TEXT.into(), OID_TEXT.into()],
+                vec![true, true],
             ));
         }
-        return Some((vec![p], vec![OID_TEXT.into()]));
+        if p == "tree" || p.starts_with("tree ") {
+            return Some((
+                vec![
+                    "trace_id".into(),
+                    "spans".into(),
+                    "depth".into(),
+                    "duration_ms".into(),
+                    "cost_usd".into(),
+                ],
+                vec![
+                    OID_TEXT.into(),
+                    OID_INT8.into(),
+                    OID_INT8.into(),
+                    OID_FLOAT8.into(),
+                    OID_FLOAT8.into(),
+                ],
+                vec![true; 5],
+            ));
+        }
+        if p == "timeline" || p.starts_with("timeline ") {
+            return Some((
+                vec![
+                    "timestamp_ns".into(),
+                    "step_index".into(),
+                    "category".into(),
+                    "entity_id".into(),
+                    "summary".into(),
+                    "linked_media".into(),
+                ],
+                vec![
+                    OID_INT8.into(),
+                    OID_INT8.into(),
+                    OID_TEXT.into(),
+                    OID_TEXT.into(),
+                    OID_TEXT.into(),
+                    OID_TEXT.into(),
+                ],
+                vec![true; 6],
+            ));
+        }
+        if p == "databases" {
+            return Some((vec!["name".into()], vec![OID_TEXT.into()], vec![true]));
+        }
+        if p == "tables" {
+            return Some((
+                vec!["table_name".into(), "engine".into(), "description".into()],
+                vec![OID_TEXT.into(), OID_TEXT.into(), OID_TEXT.into()],
+                vec![true, true, true],
+            ));
+        }
+        if !is_traject_show_statement(&p) {
+            return Some((vec![p], vec![OID_TEXT.into()], vec![true]));
+        }
+    }
+    if pg_starts_with_kw(&up, "REPLAY").is_some() {
+        return Some((
+            vec![
+                "checkpoint_id".into(),
+                "step".into(),
+                "reconstructed_msgs".into(),
+                "remaining_cassettes".into(),
+                "fork_trace_id".into(),
+            ],
+            vec![
+                OID_TEXT.into(),
+                OID_INT8.into(),
+                OID_INT8.into(),
+                OID_INT8.into(),
+                OID_TEXT.into(),
+            ],
+            vec![true; 5],
+        ));
     }
     if up.starts_with("EXPLAIN ") {
-        return Some((vec!["QUERY PLAN".into()], vec![OID_TEXT.into()]));
+        return Some((vec!["QUERY PLAN".into()], vec![OID_TEXT.into()], vec![true]));
     }
-    if up.starts_with("DESCRIBE ")
+    if (up.starts_with("DESCRIBE ") || up.starts_with("DESC "))
         && let Ok(crate::query::ast::Statement::DescribeTable { table, .. }) =
             crate::query::parser::parse_query(trimmed)
     {
@@ -10395,10 +11255,11 @@ fn describe_statement_columns(
             cols.push("encryption".to_string());
         }
         let oids: Vec<PgResultType> = vec![OID_TEXT.into(); cols.len()];
-        return Some((cols, oids));
+        let known = vec![true; cols.len()];
+        return Some((cols, oids, known));
     }
     let Some(sel_pos) = find_outer_select_offset(trimmed) else {
-        return Some((vec!["result".into()], vec![OID_TEXT.into()]));
+        return Some((vec!["result".into()], vec![OID_TEXT.into()], vec![false]));
     };
     let after_sel = trimmed.get(sel_pos + 6..)?.trim_start();
     let from_pos = find_top_level_sql_keyword(after_sel, "FROM");
@@ -10425,7 +11286,9 @@ fn describe_statement_columns(
     let mut table_schemas: Vec<(String, Vec<(String, PgResultType)>)> = Vec::new();
     let mut col_oid_map: HashMap<String, PgResultType> = HashMap::new();
     for tbl in &from_tables {
-        if let Some(tcols) = resolve_table_pg_columns(db, tbl, &catalog_access) {
+        if let Some(tcols) =
+            resolve_table_pg_columns_in_database(db, tbl, active_database, &catalog_access)
+        {
             for (cname, oid) in &tcols {
                 col_oid_map.entry(cname.to_ascii_lowercase()).or_insert(*oid);
             }
@@ -10435,13 +11298,13 @@ fn describe_statement_columns(
 
     let items = split_top_level_commas(proj_clean);
     if items.is_empty() {
-        return Some((vec!["result".into()], vec![OID_TEXT.into()]));
+        return Some((vec!["result".into()], vec![OID_TEXT.into()], vec![false]));
     }
 
     use crate::query::ast::{SelectItem, Statement};
     // Whether the outer SELECT joins tables.
     let mut has_join = false;
-    let (projections, mut join_star) = match crate::query::parser::parse_query(trimmed) {
+    let (mut projections, mut join_star) = match crate::query::parser::parse_query(trimmed) {
         Ok(Statement::Select(select)) => {
             has_join = !select.joins.is_empty();
             let join_star = if expand_join_star {
@@ -10457,13 +11320,16 @@ fn describe_statement_columns(
         let it = item.trim();
         it == "*" || it.ends_with(".*")
     });
-    if join_star.is_none() && has_star {
-        if let Some(select) = parse_select_with_null_params(trimmed) {
+    if projections.is_empty() || (join_star.is_none() && has_star) {
+        if let Some((select, used_null_params)) = parse_select_with_null_params_detailed(trimmed) {
             has_join |= !select.joins.is_empty();
-            if expand_join_star {
+            if join_star.is_none() && has_star && expand_join_star {
                 join_star = describe_join_star_columns(db, &select, &catalog_access);
             }
-        } else if count_sql_placeholders(trimmed).is_ok_and(|count| count > 0) {
+            if projections.is_empty() && used_null_params {
+                projections = select.projections;
+            }
+        } else if has_star && count_sql_placeholders(trimmed).is_ok_and(|count| count > 0) {
             // The statement has placeholders and parses with neither substitution, so the
             // joins are read from its text. The name check below then still applies.
             has_join |= sql_text_joins_tables(trimmed);
@@ -10477,6 +11343,7 @@ fn describe_statement_columns(
     let check_star_names = has_join;
     let mut out_cols: Vec<String> = Vec::new();
     let mut out_oids = Vec::new();
+    let mut out_known: Vec<bool> = Vec::new();
     let mut star_positions: Vec<usize> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let it = item.trim();
@@ -10492,6 +11359,7 @@ fn describe_statement_columns(
                     star_positions.push(out_cols.len());
                     out_cols.push(cname.clone());
                     out_oids.push(*oid);
+                    out_known.push(true);
                 }
             }
             continue;
@@ -10500,7 +11368,11 @@ fn describe_statement_columns(
             let expanded: Option<&[(String, PgResultType)]> = if it == "*" {
                 table_schemas.first().map(|(_, c)| c.as_slice())
             } else {
-                let prefix = it.trim_end_matches(".*").trim().trim_matches('"');
+                let prefix = it
+                    .trim_end_matches(".*")
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('`');
                 table_schemas
                     .iter()
                     .find(|(t, _)| {
@@ -10519,6 +11391,7 @@ fn describe_statement_columns(
                     }
                     out_cols.push(cname.clone());
                     out_oids.push(*oid);
+                    out_known.push(true);
                 }
             } else {
                 for (cname, _, oid) in built_in_catalog_tables().into_iter().next().unwrap().1 {
@@ -10527,6 +11400,7 @@ fn describe_statement_columns(
                     }
                     out_cols.push(cname.into());
                     out_oids.push(oid.into());
+                    out_known.push(false);
                 }
             }
             continue;
@@ -10537,97 +11411,114 @@ fn describe_statement_columns(
         let expr_clean = strip_outer_parens(expr_nc);
         let expr_up = expr_clean.to_ascii_uppercase();
 
-        let (default_name, inferred_oid): (String, u32) = if expr_up == "PG_BACKEND_PID()" {
-            ("pg_backend_pid".into(), OID_INT4)
-        } else if expr_up == "VERSION()" || expr_up == "PG_CATALOG.VERSION()" {
-            ("version".into(), OID_TEXT)
-        } else if expr_up == "CURRENT_DATABASE()" || expr_up == "PG_CATALOG.CURRENT_DATABASE()" {
-            ("current_database".into(), OID_TEXT)
-        } else if expr_up == "CURRENT_SCHEMA()" || expr_up == "CURRENT_SCHEMA" {
-            ("current_schema".into(), OID_TEXT)
-        } else if matches!(
-            expr_up.as_str(),
-            "CURRENT_USER" | "CURRENT_USER()" | "USER" | "SESSION_USER"
-        ) {
-            (expr_clean.to_ascii_lowercase(), OID_TEXT)
-        } else if expr_up.starts_with("CURRENT_SETTING(") {
-            ("current_setting".into(), OID_TEXT)
-        } else if expr_up.starts_with("SET_CONFIG(")
-            || expr_up.starts_with("PG_CATALOG.SET_CONFIG(")
-        {
-            ("set_config".into(), OID_TEXT)
-        } else if expr_up.starts_with("COUNT(") || expr_up.starts_with("COUNT_IF(") {
-            ("count".into(), OID_INT8)
-        } else if expr_up.starts_with("AVG(")
-            || expr_up.starts_with("SUM(")
-            || expr_up.starts_with("P50(")
-            || expr_up.starts_with("P95(")
-            || expr_up.starts_with("P99(")
-            || expr_up.starts_with("ROUND(")
-        {
-            let fn_name = expr_clean
-                .split('(')
-                .next()
-                .unwrap_or("expr")
-                .trim()
-                .to_ascii_lowercase();
-            (fn_name, OID_FLOAT8)
-        } else if let Some(inner_cast) = strip_ci_wrapper(expr_clean, "CAST")
-            && let Some(as_pos) = find_top_level_sql_keyword(inner_cast, "AS")
-        {
-            let target_ty = inner_cast[as_pos + 2..].trim();
-            let base_name = normalize_catalog_ident(&inner_cast[..as_pos]);
-            let cname = if base_name.is_empty() {
-                "cast".into()
+        let (default_name, inferred_oid, inferred_known): (String, u32, bool) =
+            if expr_up == "PG_BACKEND_PID()" {
+                ("pg_backend_pid".into(), OID_INT4, true)
+            } else if expr_up == "VERSION()" || expr_up == "PG_CATALOG.VERSION()" {
+                ("version".into(), OID_TEXT, true)
+            } else if expr_up == "CURRENT_DATABASE()"
+                || expr_up == "PG_CATALOG.CURRENT_DATABASE()"
+            {
+                ("current_database".into(), OID_TEXT, true)
+            } else if expr_up == "CURRENT_SCHEMA()" || expr_up == "CURRENT_SCHEMA" {
+                ("current_schema".into(), OID_TEXT, true)
+            } else if matches!(
+                expr_up.as_str(),
+                "CURRENT_USER" | "CURRENT_USER()" | "USER" | "SESSION_USER"
+            ) {
+                (expr_clean.to_ascii_lowercase(), OID_TEXT, true)
+            } else if expr_up.starts_with("CURRENT_SETTING(") {
+                ("current_setting".into(), OID_TEXT, true)
+            } else if expr_up.starts_with("SET_CONFIG(")
+                || expr_up.starts_with("PG_CATALOG.SET_CONFIG(")
+            {
+                ("set_config".into(), OID_TEXT, true)
+            } else if expr_up.starts_with("COUNT(") || expr_up.starts_with("COUNT_IF(") {
+                ("count".into(), OID_INT8, true)
+            } else if expr_up.starts_with("SUM(") {
+                ("sum".into(), OID_FLOAT8, false)
+            } else if expr_up.starts_with("AVG(")
+                || expr_up.starts_with("P50(")
+                || expr_up.starts_with("P95(")
+                || expr_up.starts_with("P99(")
+                || expr_up.starts_with("ROUND(")
+            {
+                let fn_name = expr_clean
+                    .split('(')
+                    .next()
+                    .unwrap_or("expr")
+                    .trim()
+                    .to_ascii_lowercase();
+                (fn_name, OID_FLOAT8, true)
+            } else if let Some(inner_cast) = strip_ci_wrapper(expr_clean, "CAST")
+                && let Some(as_pos) = find_top_level_sql_keyword(inner_cast, "AS")
+            {
+                let target_ty = inner_cast[as_pos + 2..].trim();
+                let base_name = normalize_catalog_ident(&inner_cast[..as_pos]);
+                let cname = if base_name.is_empty() {
+                    "cast".into()
+                } else {
+                    base_name
+                };
+                (cname, pg_cast_type_to_oid(target_ty), true)
+            } else if expr_up == "TRUE" || expr_up == "FALSE" {
+                ("bool".into(), OID_BOOL, true)
+            } else if expr_clean.parse::<i64>().is_ok() {
+                ("?column?".into(), OID_INT8, true)
+            } else if expr_clean.parse::<f64>().is_ok() {
+                ("?column?".into(), OID_FLOAT8, true)
+            } else if expr_clean.starts_with('\'') && expr_clean.ends_with('\'') {
+                ("?column?".into(), OID_TEXT, true)
+            } else if let Some(lp) = expr_clean.find('(') {
+                let fn_name = expr_clean[..lp]
+                    .trim()
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("?column?")
+                    .trim()
+                    .to_ascii_lowercase();
+                let (oid, known) = if fn_name == "coalesce" {
+                    // Infer from first column argument inside COALESCE(col, ...)
+                    match strip_ci_wrapper(expr_clean, "COALESCE")
+                        .and_then(|inner| split_top_level_commas(inner).into_iter().next())
+                        .and_then(|first| col_oid_map.get(&normalize_catalog_ident(&first)).map(|t| t.oid))
+                    {
+                        Some(o) => (o, true),
+                        None => (OID_TEXT, false),
+                    }
+                } else {
+                    (OID_TEXT, false)
+                };
+                (fn_name, oid, known)
             } else {
-                base_name
+                let cname = normalize_catalog_ident(expr_clean);
+                match col_oid_map.get(&cname).map(|t| t.oid) {
+                    Some(oid) => (cname, oid, true),
+                    None => {
+                        let oid = infer_col_oid_by_name(&cname);
+                        (cname, oid, false)
+                    }
+                }
             };
-            (cname, pg_cast_type_to_oid(target_ty))
-        } else if expr_up == "TRUE" || expr_up == "FALSE" {
-            ("bool".into(), OID_BOOL)
-        } else if expr_clean.parse::<i64>().is_ok() {
-            ("?column?".into(), OID_INT8)
-        } else if expr_clean.parse::<f64>().is_ok() {
-            ("?column?".into(), OID_FLOAT8)
-        } else if expr_clean.starts_with('\'') && expr_clean.ends_with('\'') {
-            ("?column?".into(), OID_TEXT)
-        } else if let Some(lp) = expr_clean.find('(') {
-            let fn_name = expr_clean[..lp]
-                .trim()
-                .rsplit('.')
-                .next()
-                .unwrap_or("?column?")
-                .trim()
-                .to_ascii_lowercase();
-            let oid = if fn_name == "coalesce" {
-                // Infer from first column argument inside COALESCE(col, ...)
-                strip_ci_wrapper(expr_clean, "COALESCE")
-                    .and_then(|inner| split_top_level_commas(inner).into_iter().next())
-                    .and_then(|first| col_oid_map.get(&normalize_catalog_ident(&first)).map(|t| t.oid))
-                    .unwrap_or(OID_TEXT)
-            } else {
-                OID_TEXT
-            };
-            (fn_name, oid)
-        } else {
-            let cname = normalize_catalog_ident(expr_clean);
-            let oid = col_oid_map
-                .get(&cname)
-                .map(|t| t.oid)
-                .unwrap_or_else(|| infer_col_oid_by_name(&cname));
-            (cname, oid)
-        };
 
         let projected = match projections.get(index) {
             Some(SelectItem::Expr { expr, .. }) => projected_pg_type(expr, &col_oid_map),
             _ => None,
         };
-        let final_type = cast_opt.map(PgResultType::from_cast).or(projected)
-            .or_else(|| col_oid_map.get(&normalize_catalog_ident(expr_clean)).copied())
-            .unwrap_or_else(|| inferred_oid.into());
+        let col_match = col_oid_map.get(&normalize_catalog_ident(expr_clean)).copied();
+        let (final_type, final_known) = if let Some(cast) = cast_opt {
+            (PgResultType::from_cast(cast), true)
+        } else if let Some(ty) = projected {
+            (ty, true)
+        } else if let Some(ty) = col_match {
+            (ty, true)
+        } else {
+            (inferred_oid.into(), inferred_known)
+        };
         let final_name = alias_opt.unwrap_or(default_name);
         out_cols.push(final_name);
         out_oids.push(final_type);
+        out_known.push(final_known);
     }
 
     if let Some(out) = join_star_out
@@ -10644,9 +11535,9 @@ fn describe_statement_columns(
     }
 
     if out_cols.is_empty() {
-        Some((vec!["result".into()], vec![OID_TEXT.into()]))
+        Some((vec!["result".into()], vec![OID_TEXT.into()], vec![false]))
     } else {
-        Some((out_cols, out_oids))
+        Some((out_cols, out_oids, out_known))
     }
 }
 
@@ -10657,15 +11548,20 @@ fn describe_statement_columns(
 /// so when that does not parse, every placeholder is replaced by `1` instead. Returns `None`
 /// for a statement without placeholders, which the caller has already parsed as written, and
 /// for a statement that parses with neither substitution.
-fn parse_select_with_null_params(sql: &str) -> Option<crate::query::ast::SelectStmt> {
+fn parse_select_with_null_params_detailed(sql: &str) -> Option<(crate::query::ast::SelectStmt, bool)> {
     let count = count_sql_placeholders(sql).ok().filter(|count| *count > 0)?;
-    ["NULL", "1"].into_iter().find_map(|value| {
+    [("NULL", true), ("1", false)].into_iter().find_map(|(value, is_null)| {
         let bound = substitute_pg_params(sql, &vec![value.to_string(); count]).ok()?;
         match crate::query::parser::parse_query(&bound) {
-            Ok(crate::query::ast::Statement::Select(select)) => Some(select),
+            Ok(crate::query::ast::Statement::Select(select)) => Some((select, is_null)),
             _ => None,
         }
     })
+}
+
+#[cfg(test)]
+fn parse_select_with_null_params(sql: &str) -> Option<crate::query::ast::SelectStmt> {
+    parse_select_with_null_params_detailed(sql).map(|(select, _)| select)
 }
 
 /// Whether the text of a statement joins tables: a top-level `JOIN` after the outer `FROM`, or
@@ -11069,6 +11965,14 @@ fn encode_pg_binary_cell(out: &mut Vec<u8>, oid: u32, val: &JsonValue) -> std::i
         OID_INT8 => {
             let iv = match val {
                 JsonValue::Int(i) => Some(*i),
+                JsonValue::Float(f)
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && *f >= i64::MIN as f64
+                        && *f < 9223372036854775808.0 =>
+                {
+                    Some(*f as i64)
+                }
                 JsonValue::String(s) => s.trim().parse::<i64>().ok(),
                 _ => None,
             };
@@ -11206,6 +12110,17 @@ fn send_data_row(
                 let text = format!("{{{}}}", items.join(","));
                 b.extend_from_slice(&(text.len() as i32).to_be_bytes());
                 b.extend_from_slice(text.as_bytes());
+            }
+            JsonValue::Float(f)
+                if oid == OID_INT8
+                    && f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= i64::MIN as f64
+                    && *f < 9223372036854775808.0 =>
+            {
+                let s = (*f as i64).to_string();
+                b.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                b.extend_from_slice(s.as_bytes());
             }
             other => {
                 let s = format_text_cell(other);
@@ -11796,6 +12711,7 @@ fn tra129_engine_transaction_mode_tracks_pgwire() {
                 backend_pid: 1,
                 session_id: sid,
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             &mut settings,
@@ -11844,6 +12760,7 @@ fn tra15_multi_raft_replica_pg_guard_uses_parser_allow_list() {
                 backend_pid: 1,
                 session_id: "local_pg_tra15_guard",
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             &mut settings,
@@ -11895,6 +12812,7 @@ fn pg_role_changes_that_cannot_apply_are_refused() {
                 backend_pid: 1,
                 session_id: "local_pg_role_change",
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             settings,
@@ -12057,6 +12975,7 @@ fn tra129_and_no_chain_tx_end_keeps_wire_state_in_step_with_engine() {
                 backend_pid: 1,
                 session_id: sid,
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             &mut settings,
@@ -12306,6 +13225,7 @@ fn pgwire_negative_numeric_params_never_form_sql_comment_or_break_precedence() {
                 backend_pid: 1,
                 session_id: sid,
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             &mut settings,
@@ -12448,4 +13368,131 @@ fn pgwire_bound_negative_numeric_parses_in_execute_settings_and_rollout_forest()
         },
         other => panic!("expected SELECT, got {other:?}"),
     }
+}
+
+#[test]
+fn describe_limit_placeholder_does_not_type_select_param_as_int8() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pgwire_limit_param_desc_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Arc::new(crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap());
+    db.query("CREATE TABLE t (id Int64, qty Int64, price Decimal(10, 2))")
+        .unwrap();
+
+    let (_, types_v, _) = describe_statement_columns_detailed(
+        &db,
+        "SELECT $1 AS v FROM t LIMIT $2",
+        None,
+        None,
+        false,
+        None,
+    )
+    .expect("describe SELECT $1 LIMIT $2");
+    assert_eq!(types_v.len(), 1);
+    assert_eq!(
+        types_v[0].oid, OID_TEXT,
+        "1-substituted LIMIT fallback must not type SELECT $1 as INT8"
+    );
+
+    let (_, types_mul, _) = describe_statement_columns_detailed(
+        &db,
+        "SELECT qty * $1 FROM t ORDER BY id LIMIT $2",
+        None,
+        None,
+        false,
+        None,
+    )
+    .expect("describe SELECT qty * $1 LIMIT $2");
+    assert_eq!(types_mul.len(), 1);
+    assert_eq!(
+        types_mul[0].oid, OID_TEXT,
+        "1-substituted LIMIT fallback must not type SELECT qty * $1 as INT8"
+    );
+
+    let (_, types_where, _) = describe_statement_columns_detailed(
+        &db,
+        "SELECT price * qty FROM t WHERE id = $1",
+        None,
+        None,
+        false,
+        None,
+    )
+    .expect("describe SELECT price * qty WHERE id = $1");
+    assert_eq!(types_where.len(), 1);
+    assert_eq!(
+        types_where[0].oid, OID_NUMERIC,
+        "NULL-substituted WHERE $1 parse must still type Decimal * Int64 as NUMERIC"
+    );
+
+    // Literal-only placeholder positions (LIMIT, SAMPLE, AS OF SNAPSHOT) fall back to
+    // the name-based heuristic on Describe('S').
+    for (sql, expected_oid, label) in [
+        ("SELECT sum(qty) FROM t LIMIT $1", OID_FLOAT8, "LIMIT $1 sum(qty)"),
+        ("SELECT sum(qty) FROM t SAMPLE $1", OID_FLOAT8, "SAMPLE $1 sum(qty)"),
+        (
+            "SELECT sum(qty) FROM t AS OF SNAPSHOT $1",
+            OID_FLOAT8,
+            "AS OF SNAPSHOT $1 sum(qty)",
+        ),
+        (
+            "SELECT price * qty FROM t AS OF SNAPSHOT $1",
+            OID_TEXT,
+            "AS OF SNAPSHOT $1 price * qty",
+        ),
+        (
+            "SELECT count(*) * price FROM t LIMIT $1",
+            OID_INT8,
+            "LIMIT $1 count(*) * price",
+        ),
+    ] {
+        let (_, types, _) = describe_statement_columns_detailed(&db, sql, None, None, false, None)
+            .unwrap_or_else(|| panic!("describe {label}"));
+        assert_eq!(types.len(), 1, "{label}");
+        assert_eq!(types[0].oid, expected_oid, "{label}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn infer_result_types_checks_all_rows_for_int8_float_compatibility() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pgwire_int8_all_rows_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Arc::new(crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap());
+    db.query("CREATE TABLE t (price Float64)").unwrap();
+
+    let sql = "SELECT price * 100::BIGINT FROM t";
+    let cols = vec!["price * 100".to_string()];
+
+    let mixed_rows = vec![
+        vec![crate::codec::json::JsonValue::Float(1200.0)],
+        vec![crate::codec::json::JsonValue::Float(1234.5)],
+    ];
+    let mixed_types = infer_result_column_types_with_schema(&db, sql, None, &cols, &mixed_rows);
+    assert_eq!(
+        mixed_types[0].oid, OID_FLOAT8,
+        "non-integral float in a later row must fall back from INT8 to FLOAT8"
+    );
+
+    let integral_rows = vec![
+        vec![crate::codec::json::JsonValue::Float(1200.0)],
+        vec![crate::codec::json::JsonValue::Float(1300.0)],
+    ];
+    let integral_types =
+        infer_result_column_types_with_schema(&db, sql, None, &cols, &integral_rows);
+    assert_eq!(
+        integral_types[0].oid, OID_INT8,
+        "all-integral float rows within Int64 range should keep INT8"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

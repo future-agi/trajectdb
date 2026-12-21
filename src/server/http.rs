@@ -23,7 +23,7 @@ use crate::error::Result;
 use crate::storage::compactor::RaftCheckpoint;
 
 #[cfg(unix)]
-mod poll_sys {
+pub(crate) mod poll_sys {
     use std::os::raw::{c_int, c_short};
 
     pub const POLLIN: c_short = 0x0001;
@@ -299,6 +299,7 @@ impl HttpResponse {
             408 | 504 => 4, // DEADLINE_EXCEEDED
             409 => 10, // ABORTED
             413 | 429 => 8, // RESOURCE_EXHAUSTED
+            499 => 1, // CANCELLED
             502 | 503 => 14, // UNAVAILABLE
             _ => 13, // INTERNAL
         };
@@ -351,9 +352,11 @@ pub(crate) fn reason_phrase(code: u16) -> &'static str {
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        414 => "URI Too Long",
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        499 => "Client Closed Request",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -422,15 +425,65 @@ impl RateLimiter {
 /// the exact serving origin (`http(s)://<host>:<serving_port>`) and operator-configured
 /// allowlist origins (`--cors-allow-origin` / `TRAJECTDB_CORS_ALLOW_ORIGINS`), NEVER
 /// arbitrary loopback ports or cross-site web pages.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HttpSecurityPolicy {
     pub cors_allow_origins: Vec<String>,
     pub serving_port: Option<u16>,
     pub use_tls: bool,
+    /// True when the HTTP listener enforces mutual TLS (`--tls-client-ca`) client certificate verification.
+    pub require_client_auth: bool,
+    /// Optional shared cluster peer secret (`--raft-peer-token` / `TRAJECTDB_RAFT_PEER_TOKEN`)
+    /// authenticating internal coordinator-to-shard requests (e.g. `/api/v1/internal/dremel/query`).
+    pub internal_peer_token: Option<String>,
     /// Request bodies this listener decoded according to their `Content-Encoding`. Kept per
     /// listener (and read through [`ServerHandle::body_decompression_count`]) so a check that a
     /// refused request cost no decode is not affected by other servers in the same process.
     pub body_decompressions: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for HttpSecurityPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpSecurityPolicy")
+            .field("cors_allow_origins", &self.cors_allow_origins)
+            .field("serving_port", &self.serving_port)
+            .field("use_tls", &self.use_tls)
+            .field("require_client_auth", &self.require_client_auth)
+            .field(
+                "internal_peer_token",
+                &self.internal_peer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("body_decompressions", &self.body_decompressions)
+            .finish()
+    }
+}
+
+pub(crate) fn ct_eq_token(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn internal_dremel_peer_authenticated(
+    req: &HttpRequest,
+    policy: &HttpSecurityPolicy,
+) -> bool {
+    if let Some(ref expected) = policy.internal_peer_token {
+        return req
+            .headers
+            .get("x-trajectdb-cluster-token")
+            .or_else(|| req.headers.get("x-trajectdb-raft-peer-token"))
+            .is_some_and(|supplied| ct_eq_token(supplied.trim(), expected.trim()));
+    }
+    // Without an explicit shared peer token, same-CA mTLS alone does NOT authorize internal
+    // dremel queries; callers must satisfy `principal.is_admin`.
+    false
 }
 
 /// Validate a single explicit `--cors-allow-origin` value (`http(s)://host[:port]`).
@@ -469,6 +522,9 @@ pub struct HttpServerConfig {
     pub prebound_health: Option<EarlyHealthProbeHandle>,
     pub workers: usize,
     pub tls: Option<TlsServerConfig>,
+    /// Optional shared cluster peer secret (`--raft-peer-token` / `TRAJECTDB_RAFT_PEER_TOKEN`)
+    /// authenticating internal coordinator-to-shard routes such as `/api/v1/internal/dremel/query`.
+    pub internal_peer_token: Option<String>,
     /// Optional per-API-key / per-peer rate limit in requests/sec (`429 Too Many Requests` + `Retry-After`).
     pub rate_limit_rps: Option<u64>,
     /// Optional multi-shard reader map (`shard_id -> TrajectDb`) for `X-TrajectDB-Target-Shard`
@@ -509,6 +565,7 @@ impl HttpServerConfig {
             prebound_health: None,
             workers: 32,
             tls: None,
+            internal_peer_token: None,
             rate_limit_rps: None,
             shard_dbs: None,
             cors_allow_origins: Vec::new(),
@@ -2200,6 +2257,8 @@ fn spawn_with_groups(
             .collect(),
         serving_port: Some(local_sock.port()),
         use_tls: cfg.tls.is_some(),
+        require_client_auth: cfg.tls.as_ref().is_some_and(|t| t.require_client_auth),
+        internal_peer_token: cfg.internal_peer_token.clone(),
         body_decompressions: Arc::new(AtomicU64::new(0)),
     });
     let body_decompressions = Arc::clone(&security_policy.body_decompressions);
@@ -4600,6 +4659,11 @@ fn handle_request_auth_then_decompress(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    if let Some(err_resp) =
+        crate::server::routes::enforce_internal_dremel_auth(req, &principal, policy)
+    {
+        return err_resp;
+    }
     if crate::server::routes::is_public_probe_or_ui_request(req) {
         // Public probe/UI GETs run as the anonymous principal and never read the body, so an
         // unauthenticated caller must not make the server inflate one (`TRA-100`). Drop it.
@@ -4961,6 +5025,7 @@ fn serve_single_http_request(
         Err((status, msg)) => {
             let err_resp = HttpResponse::error_json(status, &msg);
             let _ = write_http_response(conn.reader.get_mut(), err_resp, false, None);
+            close_http_error_conn(conn.reader.get_mut());
             return false;
         }
     };
@@ -4969,6 +5034,29 @@ fn serve_single_http_request(
     let mut req = parsed.req;
     conn.note_request(&req);
     let peer_ip = conn.peer_ip.as_str();
+    // Strip internal Dremel coordinator headers at the HTTP listener edge on all public routes
+    // and on any unauthenticated external caller to `/api/v1/internal/dremel/query`.
+    let is_internal_dremel_path =
+        req.method == "POST" && req.path.trim_end_matches('/') == "/api/v1/internal/dremel/query";
+    if !is_internal_dremel_path {
+        req.headers.remove("x-trajectdb-internal-dremel");
+        req.headers.remove("x-trajectdb-cluster-token");
+    } else {
+        let peer_is_loopback = peer_ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+        let edge_allowed = if policy.internal_peer_token.is_some() {
+            internal_dremel_peer_authenticated(&req, policy)
+        } else if policy.require_client_auth {
+            true
+        } else {
+            peer_is_loopback
+        };
+        if !edge_allowed {
+            req.headers.remove("x-trajectdb-internal-dremel");
+            req.headers.remove("x-trajectdb-cluster-token");
+        }
+    }
     let client_wants_keepalive = parsed.keep_alive
         && !shutdown.load(Ordering::Acquire)
         && !draining.load(Ordering::Acquire)
@@ -5702,13 +5790,41 @@ pub(crate) fn read_http_request_from_reader(
     Ok(Some(parsed))
 }
 
+pub(crate) const MAX_HTTP_REQUEST_LINE_BYTES: usize = 8192;
+
+/// After sending a `Connection: close` HTTP parse error (such as `414 URI Too Long` or `400 Bad
+/// Request`) before the entire request was read, half-close the write side and drain a bounded
+/// amount of any unread request bytes so closing the socket does not emit a TCP RST that could
+/// race ahead of the error response.
+pub(crate) fn close_http_error_conn(stream: &mut MaybeTlsStream) {
+    if let MaybeTlsStream::Plain(s) = stream {
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let mut scratch = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < 64 * 1024 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = s.set_read_timeout(Some(remaining.min(Duration::from_millis(20))));
+            match s.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    }
+}
+
 pub(crate) fn read_http_request_from_reader_raw(
     reader: &mut BufReader<MaybeTlsStream>,
     first_line_timeout: Duration,
     is_keepalive_idle: bool,
 ) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
     let first_deadline = Instant::now() + first_line_timeout;
-    let request_line = match read_bounded_line(reader, 8192, first_deadline) {
+    let request_line = match read_bounded_line(reader, MAX_HTTP_REQUEST_LINE_BYTES, first_deadline) {
         Ok(line) => line,
         Err(ref e)
             if is_keepalive_idle
@@ -5722,6 +5838,17 @@ pub(crate) fn read_http_request_from_reader_raw(
         Err(e) => {
             if e.kind() == std::io::ErrorKind::TimedOut {
                 return Err((408, "request header timeout".into()));
+            }
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                if e.to_string().contains("too long") {
+                    return Err((
+                        414,
+                        format!(
+                            "request URI exceeds {MAX_HTTP_REQUEST_LINE_BYTES}-byte (8 KiB) request-line limit; send large SQL queries in a POST body"
+                        ),
+                    ));
+                }
+                return Err((400, format!("malformed HTTP request line: {e}")));
             }
             return Ok(None);
         }
@@ -7584,5 +7711,81 @@ mod non_unix_listener_tests {
             .checked_sub(KEEPALIVE_IDLE_TIMEOUT + Duration::from_secs(1))
             .expect("the clock is past the keep-alive idle timeout");
         assert_eq!(non_unix_first_line_timeout(&conn, &queue), Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod internal_dremel_auth_tests {
+    use super::*;
+
+    #[test]
+    fn internal_dremel_mtls_without_token_requires_admin_and_debug_redacts_token() {
+        let mut headers = HashMap::new();
+        headers.insert("x-trajectdb-internal-dremel".to_string(), "1".to_string());
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/api/v1/internal/dremel/query".to_string(),
+            query: String::new(),
+            headers,
+            body: Vec::new(),
+        };
+
+        let mtls_no_token = HttpSecurityPolicy {
+            use_tls: true,
+            require_client_auth: true,
+            internal_peer_token: None,
+            ..Default::default()
+        };
+        let reader = crate::engine::AuthenticatedPrincipal {
+            actor: "reader".to_string(),
+            resolved_role: Some("reader".to_string()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: false,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        let admin = crate::engine::AuthenticatedPrincipal {
+            actor: "admin".to_string(),
+            resolved_role: Some("admin".to_string()),
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+
+        let denied = crate::server::routes::enforce_internal_dremel_auth(&req, &reader, &mtls_no_token)
+            .expect("same-CA mTLS without --raft-peer-token MUST refuse non-admin");
+        assert_eq!(denied.status, 403);
+        assert!(
+            crate::server::routes::enforce_internal_dremel_auth(&req, &admin, &mtls_no_token)
+                .is_none(),
+            "same-CA mTLS without --raft-peer-token must allow admin"
+        );
+
+        let mtls_with_token = HttpSecurityPolicy {
+            use_tls: true,
+            require_client_auth: true,
+            internal_peer_token: Some("super-secret-peer-tok".to_string()),
+            ..Default::default()
+        };
+        let dbg = format!("{mtls_with_token:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("super-secret-peer-tok"));
+
+        let mut req_tok = req.clone();
+        req_tok
+            .headers
+            .insert("x-trajectdb-cluster-token".to_string(), "super-secret-peer-tok".to_string());
+        assert!(
+            crate::server::routes::enforce_internal_dremel_auth(&req_tok, &reader, &mtls_with_token)
+                .is_none(),
+            "matching cluster peer token must authorize internal dremel request"
+        );
     }
 }

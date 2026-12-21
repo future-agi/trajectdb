@@ -548,6 +548,7 @@ fn a_view_filled_while_cold_segments_are_detached_refuses_reads_until_the_cold_s
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -602,6 +603,7 @@ fn spans_in_cold_segments(dir: &Directory, cold_dir: &Directory) -> Arc<dyn Obje
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
+        rules: Vec::new(),
         created_ns: BASE_NS,
     })
     .unwrap();

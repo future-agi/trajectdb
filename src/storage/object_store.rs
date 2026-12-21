@@ -1059,6 +1059,7 @@ pub type S3ObjectStore = S3HttpObjectStore;
 /// Status code, response headers and body of one S3 HTTP response.
 type S3HttpResponse = (u16, HashMap<String, String>, Vec<u8>);
 
+#[derive(Debug)]
 enum RequestFailure {
     BeforeSend(DbError),
     AfterSend(DbError),
@@ -1068,6 +1069,58 @@ impl RequestFailure {
     fn into_error(self) -> DbError {
         match self {
             Self::BeforeSend(error) | Self::AfterSend(error) => error,
+        }
+    }
+}
+
+fn write_request_bytes_tracking_sent<W: Write>(
+    stream: &mut W,
+    head: &[u8],
+    body: &[u8],
+) -> std::result::Result<(), RequestFailure> {
+    let mut request_sent = false;
+    for bytes in [head, body] {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            match stream.write(&bytes[offset..]) {
+                Ok(0) => {
+                    let error = DbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "S3 request stream accepted no bytes",
+                    ));
+                    return Err(if request_sent {
+                        RequestFailure::AfterSend(error)
+                    } else {
+                        RequestFailure::BeforeSend(error)
+                    });
+                }
+                Ok(written) => {
+                    offset += written;
+                    request_sent = true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let failure = if request_sent {
+                        RequestFailure::AfterSend(DbError::Io(error))
+                    } else {
+                        RequestFailure::BeforeSend(DbError::Io(error))
+                    };
+                    return Err(failure);
+                }
+            }
+        }
+    }
+    loop {
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(if request_sent {
+                    RequestFailure::AfterSend(DbError::Io(error))
+                } else {
+                    RequestFailure::BeforeSend(DbError::Io(error))
+                });
+            }
         }
     }
 }
@@ -1461,40 +1514,7 @@ impl S3HttpObjectStore {
             "{method} {req_target} HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Date: {amz_date}\r\nX-Amz-Content-Sha256: {payload_hash}\r\n{st_line}Authorization: {auth}\r\n{inm_line}{range_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        let mut request_sent = false;
-        for bytes in [req_head.as_bytes(), body] {
-            let mut offset = 0;
-            while offset < bytes.len() {
-                match stream.write(&bytes[offset..]) {
-                    Ok(0) => {
-                        let error = DbError::Io(std::io::Error::new(
-                            std::io::ErrorKind::WriteZero,
-                            "S3 request stream accepted no bytes",
-                        ));
-                        return Err(if request_sent {
-                            RequestFailure::AfterSend(error)
-                        } else {
-                            RequestFailure::BeforeSend(error)
-                        });
-                    }
-                    Ok(written) => {
-                        offset += written;
-                        request_sent = true;
-                    }
-                    Err(error) => {
-                        let failure = if request_sent {
-                            RequestFailure::AfterSend(DbError::Io(error))
-                        } else {
-                            RequestFailure::BeforeSend(DbError::Io(error))
-                        };
-                        return Err(failure);
-                    }
-                }
-            }
-        }
-        stream
-            .flush()
-            .map_err(|error| RequestFailure::AfterSend(DbError::Io(error)))?;
+        write_request_bytes_tracking_sent(&mut stream, req_head.as_bytes(), body)?;
 
         let mut raw = Vec::new();
         stream
@@ -2516,10 +2536,215 @@ mod tests {
         }
     }
 
+    struct MockHttpRequest {
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+    }
+
+    fn read_mock_http_request(sock: &mut TcpStream) -> MockHttpRequest {
+        sock.set_nonblocking(false).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        let header_end = loop {
+            match sock.read(&mut buf) {
+                Ok(0) => break raw.len(),
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("read request failed: {error}"),
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]);
+        let first_line = head.lines().next().unwrap_or("");
+        let mut fields = first_line.split_whitespace();
+        let method = fields.next().unwrap_or("").to_string();
+        let target = fields.next().unwrap_or("").to_string();
+        let mut headers = HashMap::new();
+        for line in head.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        let content_len = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body_read = raw.len().saturating_sub(header_end);
+        while body_read < content_len {
+            let remaining = content_len - body_read;
+            let to_read = remaining.min(buf.len());
+            match sock.read(&mut buf[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => body_read += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("read request body failed: {error}"),
+            }
+        }
+        MockHttpRequest {
+            method,
+            target,
+            headers,
+        }
+    }
+
+    fn mock_query_param<'a>(target: &'a str, name: &str) -> Option<&'a str> {
+        let query = target.split_once('?')?.1;
+        query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == name).then_some(v)
+        })
+    }
+
+    fn render_list_multipart_uploads_xml(key: &str, upload_ids: &[String]) -> String {
+        let mut xml = String::from("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>");
+        for id in upload_ids {
+            xml.push_str(&format!(
+                "<Upload><Key>{key}</Key><UploadId>{id}</UploadId></Upload>"
+            ));
+        }
+        xml.push_str("</ListMultipartUploadsResult>");
+        xml
+    }
+
+    #[test]
+    fn test_s3_request_write_retries_interrupted_and_tracks_sent_state() {
+        use std::collections::VecDeque;
+
+        enum WriteStep {
+            Interrupted,
+            Partial(usize),
+            Zero,
+            Err(std::io::ErrorKind),
+        }
+
+        struct ScriptedWriter {
+            write_steps: VecDeque<WriteStep>,
+            flush_steps: VecDeque<std::io::Result<()>>,
+            written: Vec<u8>,
+            flushed: usize,
+        }
+
+        impl Write for ScriptedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match self.write_steps.pop_front() {
+                    Some(WriteStep::Interrupted) => {
+                        Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr"))
+                    }
+                    Some(WriteStep::Partial(max_bytes)) => {
+                        let n = buf.len().min(max_bytes);
+                        self.written.extend_from_slice(&buf[..n]);
+                        Ok(n)
+                    }
+                    Some(WriteStep::Zero) => Ok(0),
+                    Some(WriteStep::Err(kind)) => Err(std::io::Error::new(kind, "write failed")),
+                    None => {
+                        self.written.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                match self.flush_steps.pop_front() {
+                    Some(Ok(())) | None => {
+                        self.flushed += 1;
+                        Ok(())
+                    }
+                    Some(Err(error)) => Err(error),
+                }
+            }
+        }
+
+        // 1. Interrupted before first byte, mid-head, mid-body, and during flush all retry cleanly.
+        let mut ok_writer = ScriptedWriter {
+            write_steps: VecDeque::from([
+                WriteStep::Interrupted,
+                WriteStep::Partial(4),
+                WriteStep::Interrupted,
+                WriteStep::Partial(64),
+                WriteStep::Interrupted,
+                WriteStep::Partial(2),
+                WriteStep::Interrupted,
+            ]),
+            flush_steps: VecDeque::from([
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr")),
+                Ok(()),
+            ]),
+            written: Vec::new(),
+            flushed: 0,
+        };
+        write_request_bytes_tracking_sent(&mut ok_writer, b"POST /tdb/k HTTP/1.1\r\n\r\n", b"body")
+            .expect("Interrupted errors must be retried like Write::write_all");
+        assert_eq!(ok_writer.written, b"POST /tdb/k HTTP/1.1\r\n\r\nbody");
+        assert_eq!(ok_writer.flushed, 1);
+
+        // 2. Interrupted followed by a real error before any byte is written stays BeforeSend.
+        let mut before_writer = ScriptedWriter {
+            write_steps: VecDeque::from([
+                WriteStep::Interrupted,
+                WriteStep::Err(std::io::ErrorKind::BrokenPipe),
+            ]),
+            flush_steps: VecDeque::new(),
+            written: Vec::new(),
+            flushed: 0,
+        };
+        let before_err = write_request_bytes_tracking_sent(&mut before_writer, b"HEAD", b"")
+            .expect_err("BrokenPipe must fail");
+        assert!(
+            matches!(before_err, RequestFailure::BeforeSend(_)),
+            "expected BeforeSend before any byte was written, got {before_err:?}"
+        );
+
+        // 3. Partial write followed by Interrupted then BrokenPipe is AfterSend.
+        let mut after_writer = ScriptedWriter {
+            write_steps: VecDeque::from([
+                WriteStep::Partial(2),
+                WriteStep::Interrupted,
+                WriteStep::Err(std::io::ErrorKind::BrokenPipe),
+            ]),
+            flush_steps: VecDeque::new(),
+            written: Vec::new(),
+            flushed: 0,
+        };
+        let after_err = write_request_bytes_tracking_sent(&mut after_writer, b"HEAD", b"")
+            .expect_err("BrokenPipe after partial write must fail");
+        assert!(
+            matches!(after_err, RequestFailure::AfterSend(_)),
+            "expected AfterSend after bytes were written, got {after_err:?}"
+        );
+
+        // 4. WriteZero before and after sending preserves BeforeSend vs AfterSend.
+        let mut zero_before = ScriptedWriter {
+            write_steps: VecDeque::from([WriteStep::Zero]),
+            flush_steps: VecDeque::new(),
+            written: Vec::new(),
+            flushed: 0,
+        };
+        assert!(matches!(
+            write_request_bytes_tracking_sent(&mut zero_before, b"HEAD", b"").unwrap_err(),
+            RequestFailure::BeforeSend(_)
+        ));
+        let mut zero_after = ScriptedWriter {
+            write_steps: VecDeque::from([WriteStep::Partial(1), WriteStep::Zero]),
+            flush_steps: VecDeque::new(),
+            written: Vec::new(),
+            flushed: 0,
+        };
+        assert!(matches!(
+            write_request_bytes_tracking_sent(&mut zero_after, b"HEAD", b"").unwrap_err(),
+            RequestFailure::AfterSend(_)
+        ));
+    }
+
     #[test]
     fn test_s3_multipart_failed_create_never_aborts_unknown_uploads() {
         use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
         use std::time::Instant;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2530,12 +2755,16 @@ mod tests {
             "preexisting-later".to_string(),
         ]));
         let seen_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let done = Arc::new(AtomicBool::new(false));
         let active_srv = Arc::clone(&active_uploads);
         let targets_srv = Arc::clone(&seen_targets);
+        let done_srv = Arc::clone(&done);
 
         // The explicit paginated list call verifies continuation signing. The multipart create
         // itself must not require that permission: it is accepted but its response is lost, and
-        // because no upload ID is recorded, no list-discovered ID is deleted.
+        // because no upload ID is recorded, no list-discovered ID is deleted. The mock server
+        // stays alive for the whole client call and genuinely mutates `active_uploads` on any
+        // extra POST create or DELETE abort so cleanup/retry regressions fail the assertion.
         let srv = std::thread::spawn(move || {
             let signing_store = S3ObjectStore::new(S3HttpConfig {
                 endpoint_host: "127.0.0.1".into(),
@@ -2550,9 +2779,9 @@ mod tests {
                 tls_config: None,
             });
             let deadline = Instant::now() + Duration::from_secs(30);
-            let mut grace_deadline = None;
-            let mut request_no = 0;
-            while Instant::now() < grace_deadline.unwrap_or(deadline) {
+            let mut request_no = 0usize;
+            let mut orphan_seq = 0usize;
+            while !done_srv.load(Ordering::SeqCst) && Instant::now() < deadline {
                 let (mut sock, _) = match listener.accept() {
                     Ok(connection) => connection,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2561,38 +2790,13 @@ mod tests {
                     }
                     Err(error) => panic!("accept failed: {error}"),
                 };
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 1024];
-                loop {
-                    let n = sock.read(&mut buf).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let first_line = String::from_utf8_lossy(&raw)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let mut fields = first_line.split_whitespace();
-                let method = fields.next().unwrap_or("");
-                let target = fields.next().unwrap_or("").to_string();
-                let mut headers = HashMap::new();
-                for line in String::from_utf8_lossy(&raw).lines().skip(1) {
-                    if let Some((name, value)) = line.split_once(':') {
-                        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-                    }
-                }
-                targets_srv.lock().unwrap().push(target.clone());
+                let req = read_mock_http_request(&mut sock);
+                targets_srv.lock().unwrap().push(req.target.clone());
 
                 match request_no {
                     0 => {
-                        assert_eq!(method, "GET");
-                        assert!(target.contains("prefix=segments%2Fambiguous.tseg&uploads="));
+                        assert_eq!(req.method, "GET");
+                        assert!(req.target.contains("prefix=segments%2Fambiguous.tseg&uploads="));
                         let body = "<ListMultipartUploadsResult><IsTruncated>true</IsTruncated><NextKeyMarker>segments/ambiguous.tseg</NextKeyMarker><NextUploadIdMarker>writer-id</NextUploadIdMarker><Upload><Key>segments/ambiguous.tseg</Key><UploadId>writer-id</UploadId></Upload></ListMultipartUploadsResult>";
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2601,13 +2805,13 @@ mod tests {
                         sock.write_all(response.as_bytes()).unwrap();
                     }
                     1 => {
-                        assert_eq!(method, "GET");
-                        assert!(target.contains(
+                        assert_eq!(req.method, "GET");
+                        assert!(req.target.contains(
                             "?key-marker=segments%2Fambiguous.tseg&prefix=segments%2Fambiguous.tseg&upload-id-marker=writer-id&uploads="
                         ));
-                        let query = target.split_once('?').unwrap().1;
-                        let amz_date = headers.get("x-amz-date").unwrap();
-                        let authorization = headers.get("authorization").unwrap();
+                        let query = req.target.split_once('?').unwrap().1;
+                        let amz_date = req.headers.get("x-amz-date").unwrap();
+                        let authorization = req.headers.get("authorization").unwrap();
                         let (expected, _) = signing_store.sign_sigv4(
                             "GET",
                             "/tdb",
@@ -2624,11 +2828,47 @@ mod tests {
                         );
                         sock.write_all(response.as_bytes()).unwrap();
                     }
-                    2 => {
-                        assert_eq!(method, "POST");
-                        assert!(target.ends_with("/tdb/segments/ambiguous.tseg?uploads="));
-                        active_srv.lock().unwrap().push("orphan-1".into());
+                    _ if req.method == "POST" && req.target.ends_with("?uploads=") => {
+                        assert!(req.target.ends_with("/tdb/segments/ambiguous.tseg?uploads="));
+                        orphan_seq += 1;
+                        active_srv
+                            .lock()
+                            .unwrap()
+                            .push(format!("orphan-{orphan_seq}"));
                         // Simulate S3 accepting the create and dropping the response.
+                    }
+                    _ if req.method == "GET" && req.target.contains("uploads=") => {
+                        let current = active_srv.lock().unwrap().clone();
+                        let body = render_list_multipart_uploads_xml(
+                            "segments/ambiguous.tseg",
+                            &current,
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
+                    }
+                    _ if req.method == "DELETE" => {
+                        let removed = if let Some(upload_id) =
+                            mock_query_param(&req.target, "uploadId")
+                        {
+                            let mut active = active_srv.lock().unwrap();
+                            let before = active.len();
+                            active.retain(|id| id != upload_id);
+                            active.len() != before
+                        } else {
+                            false
+                        };
+                        let status_line = if removed {
+                            "204 No Content"
+                        } else {
+                            "404 Not Found"
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
                     }
                     _ => {
                         let response =
@@ -2637,9 +2877,6 @@ mod tests {
                     }
                 }
                 request_no += 1;
-                if request_no == 3 {
-                    grace_deadline = Some(Instant::now() + Duration::from_millis(200));
-                }
             }
         });
 
@@ -2665,6 +2902,7 @@ mod tests {
         assert!(store
             .put_multipart_with_part_size("/segments/ambiguous.tseg", b"part", 1)
             .is_err());
+        done.store(true, Ordering::SeqCst);
         srv.join().unwrap();
 
         let targets = seen_targets.lock().unwrap();
@@ -2680,15 +2918,179 @@ mod tests {
 
     #[test]
     fn test_multipart_key_lock_is_shared_across_store_instances() {
+        use std::net::TcpListener;
+        use std::sync::{mpsc, Condvar};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tdb_in_flight = Arc::new(AtomicUsize::new(0));
+        let tdb_max_concurrent = Arc::new(AtomicUsize::new(0));
+        let tdb_create_seq = Arc::new(AtomicUsize::new(0));
+        let other_create_seq = Arc::new(AtomicUsize::new(0));
+        let (first_part_tx, first_part_rx) = mpsc::channel::<()>();
+        let (second_create_tx, second_create_rx) = mpsc::channel::<()>();
+
+        let done_srv = Arc::clone(&done);
+        let release_srv = Arc::clone(&release_gate);
+        let events_srv = Arc::clone(&events);
+        let tdb_in_flight_srv = Arc::clone(&tdb_in_flight);
+        let tdb_max_srv = Arc::clone(&tdb_max_concurrent);
+        let tdb_seq_srv = Arc::clone(&tdb_create_seq);
+        let other_seq_srv = Arc::clone(&other_create_seq);
+        let first_part_tx = Arc::new(Mutex::new(Some(first_part_tx)));
+        let second_create_tx = Arc::new(Mutex::new(Some(second_create_tx)));
+
+        let srv = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut handlers = Vec::new();
+            while !done_srv.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                };
+                let release_h = Arc::clone(&release_srv);
+                let events_h = Arc::clone(&events_srv);
+                let in_flight_h = Arc::clone(&tdb_in_flight_srv);
+                let max_h = Arc::clone(&tdb_max_srv);
+                let tdb_seq_h = Arc::clone(&tdb_seq_srv);
+                let other_seq_h = Arc::clone(&other_seq_srv);
+                let first_part_h = Arc::clone(&first_part_tx);
+                let second_create_h = Arc::clone(&second_create_tx);
+
+                handlers.push(std::thread::spawn(move || {
+                    let req = read_mock_http_request(&mut sock);
+                    if req.target.starts_with("/tdb/segments/shared.tseg") {
+                        if req.method == "POST" && req.target.ends_with("?uploads=") {
+                            let seq = tdb_seq_h.fetch_add(1, Ordering::SeqCst) + 1;
+                            let upload_id = format!("tdb-{seq}");
+                            let active = in_flight_h.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_h.fetch_max(active, Ordering::SeqCst);
+                            events_h.lock().unwrap().push(format!("create:{upload_id}"));
+                            if seq == 2
+                                && let Some(tx) = second_create_h.lock().unwrap().take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            let body = format!(
+                                "<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+                            );
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            sock.write_all(response.as_bytes()).unwrap();
+                        } else if req.method == "PUT" {
+                            let upload_id = mock_query_param(&req.target, "uploadId")
+                                .unwrap_or("unknown")
+                                .to_string();
+                            events_h.lock().unwrap().push(format!("part:{upload_id}"));
+                            if upload_id == "tdb-1" {
+                                if let Some(tx) = first_part_h.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                let (lock, cvar) = &*release_h;
+                                let mut released = lock.lock().unwrap();
+                                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                                while !*released {
+                                    let rem =
+                                        wait_deadline.saturating_duration_since(Instant::now());
+                                    assert!(
+                                        !rem.is_zero(),
+                                        "timed out waiting to release first upload"
+                                    );
+                                    let (guard, _) = cvar.wait_timeout(released, rem).unwrap();
+                                    released = guard;
+                                }
+                            }
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nETag: etag-{upload_id}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            sock.write_all(response.as_bytes()).unwrap();
+                        } else if req.method == "POST" && req.target.contains("uploadId=") {
+                            let upload_id = mock_query_param(&req.target, "uploadId")
+                                .unwrap_or("unknown")
+                                .to_string();
+                            events_h
+                                .lock()
+                                .unwrap()
+                                .push(format!("complete:{upload_id}"));
+                            in_flight_h.fetch_sub(1, Ordering::SeqCst);
+                            sock.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .unwrap();
+                        } else {
+                            panic!("unexpected request for tdb: {} {}", req.method, req.target);
+                        }
+                    } else if req.target.starts_with("/tdb-other/segments/shared.tseg") {
+                        if req.method == "POST" && req.target.ends_with("?uploads=") {
+                            let seq = other_seq_h.fetch_add(1, Ordering::SeqCst) + 1;
+                            let upload_id = format!("other-{seq}");
+                            events_h.lock().unwrap().push(format!("create:{upload_id}"));
+                            let body = format!(
+                                "<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+                            );
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            sock.write_all(response.as_bytes()).unwrap();
+                        } else if req.method == "PUT" {
+                            let upload_id = mock_query_param(&req.target, "uploadId")
+                                .unwrap_or("unknown")
+                                .to_string();
+                            events_h.lock().unwrap().push(format!("part:{upload_id}"));
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nETag: etag-{upload_id}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            sock.write_all(response.as_bytes()).unwrap();
+                        } else if req.method == "POST" && req.target.contains("uploadId=") {
+                            let upload_id = mock_query_param(&req.target, "uploadId")
+                                .unwrap_or("unknown")
+                                .to_string();
+                            events_h
+                                .lock()
+                                .unwrap()
+                                .push(format!("complete:{upload_id}"));
+                            sock.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .unwrap();
+                        } else {
+                            panic!(
+                                "unexpected request for tdb-other: {} {}",
+                                req.method, req.target
+                            );
+                        }
+                    } else {
+                        panic!("unexpected target: {} {}", req.method, req.target);
+                    }
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap();
+            }
+        });
+
         let cfg = S3HttpConfig {
             endpoint_host: "127.0.0.1".into(),
-            endpoint_port: 9000,
+            endpoint_port: port,
             bucket: "tdb".into(),
             region: "us-east-1".into(),
             access_key: "ak".into(),
             secret_key: "sk".into(),
             session_token: None,
-            timeout_secs: 1,
+            timeout_secs: 5,
             use_tls: false,
             tls_config: None,
         };
@@ -2697,88 +3099,157 @@ mod tests {
         let first = S3ObjectStore::new(cfg.clone());
         let second = S3ObjectStore::new(cfg);
         let other = S3ObjectStore::new(other_bucket_cfg);
-        let first_lock = first.multipart_key_lock("segments/shared.tseg");
-        let second_lock = second.multipart_key_lock("segments/shared.tseg");
-        assert!(std::sync::Arc::ptr_eq(&first_lock, &second_lock));
-        // The same key in another bucket gets its own lock.
-        let other_lock = other.multipart_key_lock("segments/shared.tseg");
-        assert!(!std::sync::Arc::ptr_eq(&first_lock, &other_lock));
+
+        // Start a real multipart upload on `first` and wait until it is mid-flight in PUT.
+        let first_worker = std::thread::spawn(move || {
+            first
+                .put_multipart_with_part_size("segments/shared.tseg", b"a", 1)
+                .unwrap();
+        });
+        first_part_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first upload must reach PUT part 1");
+
+        // The same key in another bucket must complete without waiting on `first`'s lock.
+        other
+            .put_multipart_with_part_size("segments/shared.tseg", b"b", 1)
+            .expect("multipart upload to a different bucket must not block on tdb's key lock");
+
+        // A second store instance targeting the same endpoint, bucket, and key must wait until
+        // `first` completes its multipart upload.
+        let second_worker = std::thread::spawn(move || {
+            second
+                .put_multipart_with_part_size("segments/shared.tseg", b"c", 1)
+                .unwrap();
+        });
+        assert!(
+            second_create_rx
+                .recv_timeout(Duration::from_millis(60))
+                .is_err(),
+            "a second S3ObjectStore instance must not start CreateMultipartUpload while the first upload for the same key is still in flight"
+        );
+
+        {
+            let (lock, cvar) = &*release_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        second_create_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second store instance should start after the first upload completes");
+        first_worker.join().unwrap();
+        second_worker.join().unwrap();
+        done.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+
+        assert_eq!(tdb_max_concurrent.load(Ordering::SeqCst), 1);
+        let log = events.lock().unwrap();
+        let tdb_events: Vec<&str> = log
+            .iter()
+            .filter(|e| e.contains(":tdb-"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            tdb_events.as_slice(),
+            &[
+                "create:tdb-1",
+                "part:tdb-1",
+                "complete:tdb-1",
+                "create:tdb-2",
+                "part:tdb-2",
+                "complete:tdb-2",
+            ]
+        );
+        let other_complete = log
+            .iter()
+            .position(|e| e == "complete:other-1")
+            .expect("other-bucket upload must complete");
+        let first_complete = log
+            .iter()
+            .position(|e| e == "complete:tdb-1")
+            .expect("first tdb upload must complete");
+        assert!(
+            other_complete < first_complete,
+            "different-bucket upload must complete while first tdb upload is still held: {log:?}"
+        );
     }
 
     #[test]
     fn test_s3_multipart_create_failure_does_not_retry() {
         use std::net::TcpListener;
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let saw_create = Arc::new(AtomicUsize::new(0));
-        let saw_list = Arc::new(AtomicUsize::new(0));
-        let saw_create_srv = Arc::clone(&saw_create);
-        let saw_list_srv = Arc::clone(&saw_list);
-        let srv = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let mut request_no = 0;
-            while request_no < 1 && Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut sock, _)) => {
-                        let mut raw = Vec::new();
-                        let mut buf = [0u8; 1024];
-                        loop {
-                            let n = sock.read(&mut buf).unwrap();
-                            if n == 0 {
-                                break;
+        for non_retry_status in [500u16, 502u16, 504u16] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let create_requests = Arc::new(AtomicUsize::new(0));
+            let list_requests = Arc::new(AtomicUsize::new(0));
+            let other_requests = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            let create_srv = Arc::clone(&create_requests);
+            let list_srv = Arc::clone(&list_requests);
+            let other_srv = Arc::clone(&other_requests);
+            let done_srv = Arc::clone(&done);
+
+            // Keep the listener alive across multiple requests until `put_multipart_with_part_size`
+            // returns, so any retry attempt is accepted and increments `create_requests`.
+            let srv = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !done_srv.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut sock, _)) => {
+                            let req = read_mock_http_request(&mut sock);
+                            if req.method == "POST" && req.target.ends_with("?uploads=") {
+                                create_srv.fetch_add(1, Ordering::SeqCst);
+                            } else if req.method == "GET" {
+                                list_srv.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                other_srv.fetch_add(1, Ordering::SeqCst);
                             }
-                            raw.extend_from_slice(&buf[..n]);
-                            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
+                            let response = format!(
+                                "HTTP/1.1 {non_retry_status} Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            sock.write_all(response.as_bytes()).unwrap();
                         }
-                        let raw_text = String::from_utf8_lossy(&raw);
-                        let first_line = raw_text.lines().next().unwrap_or("").to_string();
-                        if first_line.starts_with("POST ") {
-                            saw_create_srv.fetch_add(1, Ordering::SeqCst);
-                        } else {
-                            assert!(first_line.starts_with("GET "));
-                            saw_list_srv.fetch_add(1, Ordering::SeqCst);
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
                         }
-                        sock.write_all(
-                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .unwrap();
-                        request_no += 1;
+                        Err(error) => panic!("accept failed: {error}"),
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("accept failed: {error}"),
                 }
-            }
-        });
+            });
 
-        let store = S3ObjectStore::new(S3HttpConfig {
-            endpoint_host: "127.0.0.1".into(),
-            endpoint_port: port,
-            bucket: "tdb".into(),
-            region: "us-east-1".into(),
-            access_key: "ak".into(),
-            secret_key: "sk".into(),
-            session_token: None,
-            timeout_secs: 1,
-            use_tls: false,
-            tls_config: None,
-        });
-        assert!(store
-            .put_multipart_with_part_size("segments/no-snapshot.tseg", b"part", 1)
-            .is_err());
-        srv.join().unwrap();
-        assert_eq!(saw_create.load(Ordering::SeqCst), 1);
-        assert_eq!(saw_list.load(Ordering::SeqCst), 0);
+            let store = S3ObjectStore::new(S3HttpConfig {
+                endpoint_host: "127.0.0.1".into(),
+                endpoint_port: port,
+                bucket: "tdb".into(),
+                region: "us-east-1".into(),
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                session_token: None,
+                timeout_secs: 1,
+                use_tls: false,
+                tls_config: None,
+            });
+            let err = store
+                .put_multipart_with_part_size("segments/no-snapshot.tseg", b"part", 1)
+                .expect_err("ambiguous 5xx CreateMultipartUpload must fail");
+            done.store(true, Ordering::SeqCst);
+            srv.join().unwrap();
+
+            assert!(
+                err.to_string().contains(&format!("HTTP {non_retry_status}")),
+                "expected HTTP {non_retry_status} error, got {err}"
+            );
+            assert_eq!(
+                create_requests.load(Ordering::SeqCst),
+                1,
+                "CreateMultipartUpload must not retry HTTP {non_retry_status}"
+            );
+            assert_eq!(list_requests.load(Ordering::SeqCst), 0);
+            assert_eq!(other_requests.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]
@@ -2988,7 +3459,6 @@ mod tests {
     #[test]
     fn test_s3_multipart_empty_upload_id_is_left_for_lifecycle() {
         use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
         use std::time::Instant;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2996,60 +3466,80 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let active_uploads = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let done = Arc::new(AtomicBool::new(false));
         let active_srv = Arc::clone(&active_uploads);
         let targets_srv = Arc::clone(&seen_targets);
+        let done_srv = Arc::clone(&done);
 
         let srv = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(30);
-            let mut grace_deadline = None;
-            let mut request_no = 0;
-            while Instant::now() < grace_deadline.unwrap_or(deadline) {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
+            let mut create_seq = 0usize;
+            while !done_srv.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
                 };
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 1024];
-                loop {
-                    let n = sock.read(&mut buf).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let target = String::from_utf8_lossy(&raw)
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("")
-                    .to_string();
-                targets_srv.lock().unwrap().push(target.clone());
-                match request_no {
-                    0 => {
-                        assert!(target.ends_with("/tdb/segments/empty-id.tseg?uploads="));
-                        active_srv.lock().unwrap().push("orphan-empty".into());
-                        let body = "<InitiateMultipartUploadResult><UploadId>   </UploadId></InitiateMultipartUploadResult>";
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        sock.write_all(response.as_bytes()).unwrap();
-                    }
-                    _ => {
-                        let response =
-                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        sock.write_all(response).unwrap();
-                    }
-                }
-                request_no += 1;
-                if request_no == 1 {
-                    grace_deadline = Some(Instant::now() + Duration::from_millis(200));
+                let req = read_mock_http_request(&mut sock);
+                targets_srv.lock().unwrap().push(req.target.clone());
+                if req.method == "POST" && req.target.ends_with("?uploads=") {
+                    assert!(req.target.ends_with("/tdb/segments/empty-id.tseg?uploads="));
+                    create_seq += 1;
+                    let orphan_id = if create_seq == 1 {
+                        "orphan-empty".to_string()
+                    } else {
+                        format!("orphan-empty-{create_seq}")
+                    };
+                    active_srv.lock().unwrap().push(orphan_id);
+                    let body = "<InitiateMultipartUploadResult><UploadId>   </UploadId></InitiateMultipartUploadResult>";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(response.as_bytes()).unwrap();
+                } else if req.method == "GET" && req.target.contains("uploads=") {
+                    let current = active_srv.lock().unwrap().clone();
+                    let body = render_list_multipart_uploads_xml(
+                        "segments/empty-id.tseg",
+                        &current,
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(response.as_bytes()).unwrap();
+                } else if req.method == "DELETE" {
+                    let removed =
+                        if let Some(upload_id) = mock_query_param(&req.target, "uploadId") {
+                            let mut active = active_srv.lock().unwrap();
+                            let before = active.len();
+                            active.retain(|id| id != upload_id);
+                            active.len() != before
+                        } else {
+                            false
+                        };
+                    let status_line = if removed {
+                        "204 No Content"
+                    } else {
+                        "404 Not Found"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(response.as_bytes()).unwrap();
+                } else {
+                    let response =
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(response).unwrap();
                 }
             }
-            assert_eq!(request_no, 1, "exactly one create request may use an empty UploadId");
+            assert_eq!(
+                create_seq, 1,
+                "exactly one create request may use an empty UploadId"
+            );
         });
 
         let store = S3ObjectStore::new(S3HttpConfig {
@@ -3068,6 +3558,7 @@ mod tests {
         assert!(store
             .put_multipart_with_part_size("segments/empty-id.tseg", b"part", 1)
             .is_err());
+        done.store(true, Ordering::SeqCst);
         srv.join().unwrap();
         assert_eq!(active_uploads.lock().unwrap().as_slice(), &["orphan-empty"]);
         let targets = seen_targets.lock().unwrap();
@@ -3083,12 +3574,15 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
+        let active_uploads = Arc::new(Mutex::new(vec!["other-writer-id".to_string()]));
+        let done = Arc::new(AtomicBool::new(false));
+        let active_srv = Arc::clone(&active_uploads);
+        let done_srv = Arc::clone(&done);
+
         let srv = std::thread::spawn(move || {
-            // Generous: the loop ends as soon as the expected requests are served, and a short
-            // deadline makes the mock server exit before a loaded test runner's client connects.
             let deadline = Instant::now() + Duration::from_secs(30);
-            let mut request_no = 0;
-            while request_no < 3 && Instant::now() < deadline {
+            let mut request_no = 0usize;
+            while !done_srv.load(Ordering::SeqCst) && Instant::now() < deadline {
                 let (mut sock, _) = match listener.accept() {
                     Ok(connection) => connection,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -3097,30 +3591,10 @@ mod tests {
                     }
                     Err(error) => panic!("accept failed: {error}"),
                 };
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 1024];
-                loop {
-                    let n = sock.read(&mut buf).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let first_line = String::from_utf8_lossy(&raw)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let mut fields = first_line.split_whitespace();
-                let method = fields.next().unwrap_or("");
-                let target = fields.next().unwrap_or("");
-                match request_no {
-                    0 => {
-                        assert_eq!(method, "POST");
-                        assert!(target.ends_with("/tdb/segments/known.tseg?uploads="));
+                let req = read_mock_http_request(&mut sock);
+                match (req.method.as_str(), req.target.as_str()) {
+                    ("POST", target) if target.ends_with("/tdb/segments/known.tseg?uploads=") => {
+                        active_srv.lock().unwrap().push("known-id".into());
                         let body = "<InitiateMultipartUploadResult><UploadId>known-id</UploadId></InitiateMultipartUploadResult>";
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -3128,27 +3602,41 @@ mod tests {
                         );
                         sock.write_all(response.as_bytes()).unwrap();
                     }
-                    1 => {
-                        assert_eq!(method, "PUT");
-                        assert!(target.contains("partNumber=1&uploadId=known-id"));
+                    ("PUT", target) if target.contains("partNumber=1&uploadId=known-id") => {
+                        // Missing ETag forces abort of this writer's upload ID.
                         sock.write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         )
                         .unwrap();
                     }
-                    2 => {
-                        assert_eq!(method, "DELETE");
-                        assert!(target.contains("uploadId=known-id"));
-                        sock.write_all(
-                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .unwrap();
+                    ("DELETE", target) => {
+                        let removed = if let Some(upload_id) = mock_query_param(target, "uploadId")
+                        {
+                            let mut active = active_srv.lock().unwrap();
+                            let before = active.len();
+                            active.retain(|id| id != upload_id);
+                            active.len() != before
+                        } else {
+                            false
+                        };
+                        let status_line = if removed {
+                            "204 No Content"
+                        } else {
+                            "404 Not Found"
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
                     }
-                    _ => unreachable!(),
+                    _ => panic!("unexpected request: {} {}", req.method, req.target),
                 }
                 request_no += 1;
             }
-            assert_eq!(request_no, 3, "the returned upload ID must be aborted on part failure");
+            assert_eq!(
+                request_no, 3,
+                "the returned upload ID must be aborted on part failure"
+            );
         });
 
         let store = S3ObjectStore::new(S3HttpConfig {
@@ -3166,7 +3654,13 @@ mod tests {
         assert!(store
             .put_multipart_with_part_size("/segments/known.tseg", b"part", 1)
             .is_err());
+        done.store(true, Ordering::SeqCst);
         srv.join().unwrap();
+        assert_eq!(
+            active_uploads.lock().unwrap().as_slice(),
+            &["other-writer-id"],
+            "abort must remove only this writer's upload ID and keep other writers' uploads intact"
+        );
     }
 
     #[test]
@@ -3392,39 +3886,188 @@ mod tests {
 
     #[test]
     fn test_s3_multipart_same_key_lock_serializes_concurrent_operations() {
-        use std::sync::mpsc;
+        use std::net::TcpListener;
+        use std::sync::{mpsc, Condvar};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let (first_part_tx, first_part_rx) = mpsc::channel::<()>();
+        let (second_create_tx, second_create_rx) = mpsc::channel::<()>();
+
+        let done_srv = Arc::clone(&done);
+        let release_srv = Arc::clone(&release_gate);
+        let events_srv = Arc::clone(&events);
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_srv = Arc::clone(&max_concurrent);
+        let seq_srv = Arc::clone(&create_seq);
+        let first_part_tx = Arc::new(Mutex::new(Some(first_part_tx)));
+        let second_create_tx = Arc::new(Mutex::new(Some(second_create_tx)));
+
+        // Accept connections concurrently so only the client's same-key lock can serialize the two
+        // real `put_multipart_with_part_size` calls.
+        let srv = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut handlers = Vec::new();
+            while !done_srv.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                };
+                let release_h = Arc::clone(&release_srv);
+                let events_h = Arc::clone(&events_srv);
+                let in_flight_h = Arc::clone(&in_flight_srv);
+                let max_h = Arc::clone(&max_srv);
+                let seq_h = Arc::clone(&seq_srv);
+                let first_part_h = Arc::clone(&first_part_tx);
+                let second_create_h = Arc::clone(&second_create_tx);
+
+                handlers.push(std::thread::spawn(move || {
+                    let req = read_mock_http_request(&mut sock);
+                    assert!(
+                        req.target.starts_with("/tdb/segments/race.tseg"),
+                        "unexpected target: {}",
+                        req.target
+                    );
+                    if req.method == "POST" && req.target.ends_with("?uploads=") {
+                        let seq = seq_h.fetch_add(1, Ordering::SeqCst) + 1;
+                        let upload_id = format!("u{seq}");
+                        let active = in_flight_h.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_h.fetch_max(active, Ordering::SeqCst);
+                        events_h.lock().unwrap().push(format!("create:{upload_id}"));
+                        if seq == 2
+                            && let Some(tx) = second_create_h.lock().unwrap().take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        let body = format!(
+                            "<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
+                    } else if req.method == "PUT" {
+                        let upload_id = mock_query_param(&req.target, "uploadId")
+                            .unwrap_or("unknown")
+                            .to_string();
+                        events_h.lock().unwrap().push(format!("part:{upload_id}"));
+                        if upload_id == "u1" {
+                            if let Some(tx) = first_part_h.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let (lock, cvar) = &*release_h;
+                            let mut released = lock.lock().unwrap();
+                            let wait_deadline = Instant::now() + Duration::from_secs(5);
+                            while !*released {
+                                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                                assert!(!rem.is_zero(), "timed out waiting to release u1");
+                                let (guard, _) = cvar.wait_timeout(released, rem).unwrap();
+                                released = guard;
+                            }
+                        }
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nETag: etag-{upload_id}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
+                    } else if req.method == "POST" && req.target.contains("uploadId=") {
+                        let upload_id = mock_query_param(&req.target, "uploadId")
+                            .unwrap_or("unknown")
+                            .to_string();
+                        events_h
+                            .lock()
+                            .unwrap()
+                            .push(format!("complete:{upload_id}"));
+                        in_flight_h.fetch_sub(1, Ordering::SeqCst);
+                        sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    } else {
+                        panic!("unexpected request: {} {}", req.method, req.target);
+                    }
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap();
+            }
+        });
 
         let store = Arc::new(S3ObjectStore::new(S3HttpConfig {
             endpoint_host: "127.0.0.1".into(),
-            endpoint_port: 9000,
+            endpoint_port: port,
             bucket: "tdb".into(),
             region: "us-east-1".into(),
             access_key: "ak".into(),
             secret_key: "sk".into(),
             session_token: None,
-            timeout_secs: 1,
+            timeout_secs: 5,
             use_tls: false,
             tls_config: None,
         }));
-        let key_lock = store.multipart_key_lock("segments/race.tseg");
-        let held = key_lock.lock().unwrap();
-        let (started_tx, started_rx) = mpsc::channel();
-        let store2 = Arc::clone(&store);
-        let worker = std::thread::spawn(move || {
-            let lock = store2.multipart_key_lock("/segments/race.tseg");
-            let _guard = lock.lock().unwrap();
-            started_tx.send(()).unwrap();
-        });
 
+        let store1 = Arc::clone(&store);
+        let worker1 = std::thread::spawn(move || {
+            store1
+                .put_multipart_with_part_size("segments/race.tseg", b"p", 1)
+                .unwrap();
+        });
+        first_part_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first put_multipart must reach PUT part 1");
+
+        // Second upload uses a leading slash to verify canonical key locking across both forms.
+        let store2 = Arc::clone(&store);
+        let worker2 = std::thread::spawn(move || {
+            store2
+                .put_multipart_with_part_size("/segments/race.tseg", b"q", 1)
+                .unwrap();
+        });
         assert!(
-            started_rx.recv_timeout(Duration::from_millis(25)).is_err(),
-            "a same-key multipart operation must wait for the active operation"
+            second_create_rx
+                .recv_timeout(Duration::from_millis(60))
+                .is_err(),
+            "a concurrent same-key put_multipart must wait before sending CreateMultipartUpload"
         );
-        drop(held);
-        started_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("waiting multipart operation should proceed after the active operation");
-        worker.join().unwrap();
+
+        {
+            let (lock, cvar) = &*release_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        second_create_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiting put_multipart should proceed after the active upload completes");
+        worker1.join().unwrap();
+        worker2.join().unwrap();
+        done.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[
+                "create:u1",
+                "part:u1",
+                "complete:u1",
+                "create:u2",
+                "part:u2",
+                "complete:u2",
+            ]
+        );
     }
 
     #[test]
