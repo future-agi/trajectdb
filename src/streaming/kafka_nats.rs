@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,9 +28,9 @@ use crate::ingest::otlp::{parse_otlp_json_value_with_id_flags, parse_otlp_protob
 use crate::model::ids::now_unix_nanos;
 use crate::model::span::Span;
 use crate::streaming::{
-    connect_validated_stream, load_sealed_envelope, parse_host_port, save_sealed_envelope,
-    validate_endpoint_host_syntax_and_policy, NetworkEndpointPolicy, SecretString,
-    MAX_STREAMING_STATE_FILE_BYTES,
+    connect_validated_stream_with_deadline_cancel, load_sealed_envelope, parse_host_port,
+    save_sealed_envelope, validate_endpoint_host_syntax_and_policy, NetworkEndpointPolicy,
+    SecretString, MAX_STREAMING_STATE_FILE_BYTES,
 };
 
 /// Hard upper bound on any single Kafka request or response wire frame (16 MiB).
@@ -2269,17 +2269,31 @@ impl KafkaWireClient {
         cfg: &KafkaClientConfig,
         tls_cfg: Option<&TlsClientConfig>,
     ) -> Result<Self> {
+        Self::connect_with_deadline_cancel(cfg, tls_cfg, None, None)
+    }
+
+    /// Connect to a Kafka/Redpanda broker enforcing one overall wall-clock `deadline` and polling
+    /// optional `cancel` across connect, TLS handshake, and SASL PLAIN authentication.
+    pub fn connect_with_deadline_cancel(
+        cfg: &KafkaClientConfig,
+        tls_cfg: Option<&TlsClientConfig>,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
         let (host, port) = parse_host_port(&cfg.broker, Some(9092))?;
         let policy = NetworkEndpointPolicy {
             allow_private_endpoints_for_test: cfg.allow_private_endpoints_for_test,
         };
-        let stream = connect_validated_stream(
+        let eff_deadline =
+            deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(cfg.timeout_ms.max(100)));
+        let stream = connect_validated_stream_with_deadline_cancel(
             &host,
             port,
             cfg.use_tls,
             cfg.tls_server_name.as_deref(),
             tls_cfg,
-            Duration::from_millis(cfg.timeout_ms.max(100)),
+            eff_deadline,
+            cancel,
             &policy,
         )?;
         let mut client = Self {
@@ -2292,14 +2306,14 @@ impl KafkaWireClient {
             next_corr_id: 1,
         };
         if let Some(ref creds) = cfg.sasl_plain {
-            let mechs = client.sasl_handshake("PLAIN")?;
+            let mechs = client.sasl_handshake_with_io("PLAIN", Some(eff_deadline), cancel)?;
             if !mechs.iter().any(|m| m.eq_ignore_ascii_case("PLAIN")) {
                 return Err(DbError::PermissionDenied(format!(
                     "Kafka broker does not advertise SASL/PLAIN (supported: {:?})",
                     mechs
                 )));
             }
-            client.sasl_authenticate_plain(creds)?;
+            client.sasl_authenticate_plain_with_io(creds, Some(eff_deadline), cancel)?;
         }
         Ok(client)
     }
@@ -2313,12 +2327,14 @@ impl KafkaWireClient {
         }
     }
 
-    fn send_request_only(
+    fn send_request_only_with_io(
         &mut self,
         api_key: i16,
         api_version: i16,
         body: &[u8],
         zeroize_frame: bool,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<i32> {
         let corr_id = self.next_corr_id;
         self.next_corr_id = self.next_corr_id.wrapping_add(1).max(1);
@@ -2343,9 +2359,12 @@ impl KafkaWireClient {
         let len_prefix = (payload.len() as i32).to_be_bytes();
         let write_res = self
             .stream
-            .write_all(&len_prefix)
-            .and_then(|()| self.stream.write_all(&payload))
-            .and_then(|()| self.stream.flush());
+            .write_all_with_deadline_cancel(&len_prefix, deadline, cancel)
+            .and_then(|()| {
+                self.stream
+                    .write_all_with_deadline_cancel(&payload, deadline, cancel)
+            })
+            .and_then(|()| self.stream.flush_with_deadline_cancel(deadline, cancel));
         if zeroize_frame {
             zeroize_bytes(&mut payload);
         }
@@ -2360,10 +2379,30 @@ impl KafkaWireClient {
         body: &[u8],
         zeroize_frame: bool,
     ) -> Result<Vec<u8>> {
-        let corr_id = self.send_request_only(api_key, api_version, body, zeroize_frame)?;
+        self.send_rpc_with_io(api_key, api_version, body, zeroize_frame, None, None)
+    }
+
+    fn send_rpc_with_io(
+        &mut self,
+        api_key: i16,
+        api_version: i16,
+        body: &[u8],
+        zeroize_frame: bool,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>> {
+        let corr_id = self.send_request_only_with_io(
+            api_key,
+            api_version,
+            body,
+            zeroize_frame,
+            deadline,
+            cancel,
+        )?;
 
         let mut resp_len_buf = [0u8; 4];
-        self.stream.read_exact(&mut resp_len_buf)?;
+        self.stream
+            .read_exact_with_deadline_cancel(&mut resp_len_buf, deadline, cancel)?;
         let resp_len = i32::from_be_bytes(resp_len_buf);
         if resp_len < 4 {
             return Err(DbError::Codec(format!(
@@ -2376,7 +2415,8 @@ impl KafkaWireClient {
             )));
         }
         let mut resp = vec![0u8; resp_len as usize];
-        self.stream.read_exact(&mut resp)?;
+        self.stream
+            .read_exact_with_deadline_cancel(&mut resp, deadline, cancel)?;
         let resp_corr = i32::from_be_bytes(resp[0..4].try_into().unwrap());
         if resp_corr != corr_id {
             return Err(DbError::Codec(format!(
@@ -2726,7 +2766,25 @@ impl KafkaWireClient {
         timeout_ms: i32,
         records: &[KafkaProduceRecord],
     ) -> Result<KafkaProducePartitionResponse> {
-        self.produce_with_version(3, topic, partition, acks, timeout_ms, records)
+        self.produce_with_version_io(3, topic, partition, acks, timeout_ms, records, None, None)
+    }
+
+    /// `Produce` (API key `0`, v3) enforcing one overall wall-clock `deadline` and polling
+    /// optional `cancel` during writes and response reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn produce_with_deadline_cancel(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        acks: i16,
+        timeout_ms: i32,
+        records: &[KafkaProduceRecord],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<KafkaProducePartitionResponse> {
+        self.produce_with_version_io(
+            3, topic, partition, acks, timeout_ms, records, deadline, cancel,
+        )
     }
 
     /// `Produce` (API key `0`, v3 or v7) encoding a valid CRC32C Kafka RecordBatch v2.
@@ -2738,6 +2796,30 @@ impl KafkaWireClient {
         acks: i16,
         timeout_ms: i32,
         records: &[KafkaProduceRecord],
+    ) -> Result<KafkaProducePartitionResponse> {
+        self.produce_with_version_io(
+            api_version,
+            topic,
+            partition,
+            acks,
+            timeout_ms,
+            records,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn produce_with_version_io(
+        &mut self,
+        api_version: i16,
+        topic: &str,
+        partition: i32,
+        acks: i16,
+        timeout_ms: i32,
+        records: &[KafkaProduceRecord],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<KafkaProducePartitionResponse> {
         if api_version != 3 && api_version != 7 {
             return Err(DbError::InvalidArgument(format!(
@@ -2755,10 +2837,15 @@ impl KafkaWireClient {
             )));
         }
         let batch = encode_record_batch_v2(0, records)?;
+        let broker_timeout_ms = if deadline.is_some() {
+            timeout_ms.max(1)
+        } else {
+            timeout_ms.max(100)
+        };
         let mut w = KafkaWireWriter::with_capacity(64 + topic.len() + batch.len());
         w.write_nullable_string(None)?; // transactional_id
         w.write_i16(acks);
-        w.write_i32(timeout_ms.max(100));
+        w.write_i32(broker_timeout_ms);
         w.write_i32(1); // 1 topic
         w.write_string(topic)?;
         w.write_i32(1); // 1 partition
@@ -2767,7 +2854,14 @@ impl KafkaWireClient {
 
         // Per Kafka wire protocol, acks=0 produces no broker response frame.
         if acks == 0 {
-            self.send_request_only(KAFKA_API_PRODUCE, api_version, w.as_slice(), false)?;
+            self.send_request_only_with_io(
+                KAFKA_API_PRODUCE,
+                api_version,
+                w.as_slice(),
+                false,
+                deadline,
+                cancel,
+            )?;
             return Ok(KafkaProducePartitionResponse {
                 topic: topic.to_string(),
                 partition,
@@ -2777,7 +2871,14 @@ impl KafkaWireClient {
             });
         }
 
-        let resp = self.send_rpc(KAFKA_API_PRODUCE, api_version, w.as_slice(), false)?;
+        let resp = self.send_rpc_with_io(
+            KAFKA_API_PRODUCE,
+            api_version,
+            w.as_slice(),
+            false,
+            deadline,
+            cancel,
+        )?;
         let mut r = KafkaWireReader::new(&resp);
         let t_count = r.read_array_len()?;
         for _ in 0..t_count {
@@ -2814,9 +2915,19 @@ impl KafkaWireClient {
 
     /// `SaslHandshake` (API key `17`, v1).
     pub fn sasl_handshake(&mut self, mechanism: &str) -> Result<Vec<String>> {
+        self.sasl_handshake_with_io(mechanism, None, None)
+    }
+
+    fn sasl_handshake_with_io(
+        &mut self,
+        mechanism: &str,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<String>> {
         let mut w = KafkaWireWriter::new();
         w.write_string(mechanism)?;
-        let resp = self.send_rpc(KAFKA_API_SASL_HANDSHAKE, 1, w.as_slice(), false)?;
+        let resp =
+            self.send_rpc_with_io(KAFKA_API_SASL_HANDSHAKE, 1, w.as_slice(), false, deadline, cancel)?;
         let mut r = KafkaWireReader::new(&resp);
         let error_code = r.read_i16()?;
         let n = r.read_array_len()?;
@@ -2835,6 +2946,15 @@ impl KafkaWireClient {
     /// `SaslAuthenticate` (API key `36`, v1) for SASL PLAIN (`\0user\0pass`).
     /// Zeroizes all wire authentication buffers immediately after sending.
     pub fn sasl_authenticate_plain(&mut self, creds: &KafkaSaslPlain) -> Result<()> {
+        self.sasl_authenticate_plain_with_io(creds, None, None)
+    }
+
+    fn sasl_authenticate_plain_with_io(
+        &mut self,
+        creds: &KafkaSaslPlain,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         let user_bytes = creds.username.as_bytes();
         let pass_bytes = creds.password.expose().as_bytes();
         let mut auth_bytes = Vec::with_capacity(2 + user_bytes.len() + pass_bytes.len());
@@ -2848,7 +2968,8 @@ impl KafkaWireClient {
         zeroize_bytes(&mut auth_bytes);
 
         let mut body = w.into_bytes();
-        let resp_res = self.send_rpc(KAFKA_API_SASL_AUTHENTICATE, 1, &body, true);
+        let resp_res =
+            self.send_rpc_with_io(KAFKA_API_SASL_AUTHENTICATE, 1, &body, true, deadline, cancel);
         zeroize_bytes(&mut body);
         let resp = resp_res?;
 
@@ -3090,19 +3211,32 @@ impl NatsJetStreamClient {
         cfg: &NatsClientConfig,
         tls_cfg: Option<&TlsClientConfig>,
     ) -> Result<Self> {
+        Self::connect_with_deadline_cancel(cfg, tls_cfg, None, None)
+    }
+
+    /// Connect to a NATS / JetStream server enforcing one overall wall-clock `deadline` and
+    /// polling optional `cancel` across TCP connect, TLS handshake, `INFO`, `CONNECT`, and
+    /// `PING`/`PONG`.
+    pub fn connect_with_deadline_cancel(
+        cfg: &NatsClientConfig,
+        tls_cfg: Option<&TlsClientConfig>,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
         let (host, port) = parse_host_port(&cfg.addr, Some(4222))?;
         let policy = NetworkEndpointPolicy {
             allow_private_endpoints_for_test: cfg.allow_private_endpoints_for_test,
         };
         let timeout = Duration::from_millis(cfg.timeout_ms.max(100));
-        let deadline = Instant::now() + timeout;
-        let stream = connect_validated_stream(
+        let eff_deadline = deadline.unwrap_or_else(|| Instant::now() + timeout);
+        let stream = connect_validated_stream_with_deadline_cancel(
             &host,
             port,
             cfg.use_tls,
             cfg.tls_server_name.as_deref(),
             tls_cfg,
-            timeout,
+            eff_deadline,
+            cancel,
             &policy,
         )?;
         let mut client = Self {
@@ -3114,7 +3248,7 @@ impl NatsJetStreamClient {
             timeout,
         };
         // 1. Read server INFO line within connect wall-clock deadline
-        let info_line = client.read_line_with_deadline(deadline)?;
+        let info_line = client.read_line_with_deadline_cancel(eff_deadline, cancel)?;
         let info_json_str = info_line
             .strip_prefix("INFO ")
             .or_else(|| info_line.strip_prefix("info "))
@@ -3193,15 +3327,19 @@ impl NatsJetStreamClient {
         .into_bytes();
         let write_res = client
             .stream
-            .write_all(&connect_wire)
-            .and_then(|()| client.stream.flush());
+            .write_all_with_deadline_cancel(&connect_wire, Some(eff_deadline), cancel)
+            .and_then(|()| {
+                client
+                    .stream
+                    .flush_with_deadline_cancel(Some(eff_deadline), cancel)
+            });
         if has_secret {
             zeroize_bytes(&mut connect_wire);
         }
         write_res?;
 
         // 3. PING / PONG verification within connect deadline
-        client.ping_with_deadline(deadline)?;
+        client.ping_with_deadline_cancel(eff_deadline, cancel)?;
         Ok(client)
     }
 
@@ -3221,34 +3359,31 @@ impl NatsJetStreamClient {
         }
     }
 
-    fn fill_buf_with_deadline(&mut self, deadline: Instant) -> Result<usize> {
-        let Some(rem) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-        else {
-            return Err(DbError::Timeout("NATS read deadline exceeded".into()));
-        };
-        let _ = self.stream.set_read_timeout(Some(rem));
+    fn fill_buf_with_deadline_cancel(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
         self.compact_buf();
         let mut chunk = [0u8; 4096];
-        match self.stream.read(&mut chunk) {
-            Ok(n) => {
-                if n > 0 {
-                    self.read_buf.extend_from_slice(&chunk[..n]);
-                }
-                Ok(n)
-            }
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-            {
-                Err(DbError::Timeout("NATS read timed out".into()))
-            }
-            Err(e) => Err(DbError::Io(e)),
+        let n = self
+            .stream
+            .read_chunk_with_deadline_cancel(&mut chunk, Some(deadline), cancel)?;
+        if n > 0 {
+            self.read_buf.extend_from_slice(&chunk[..n]);
         }
+        Ok(n)
     }
 
-    fn read_line_with_deadline(&mut self, deadline: Instant) -> Result<String> {
+    fn read_line_with_deadline_cancel(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String> {
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(DbError::QueryCancelled("NATS read cancelled".into()));
+            }
             let slice = &self.read_buf[self.read_pos..];
             if let Some(rel_nl) = slice.iter().position(|&b| b == b'\n') {
                 if rel_nl > MAX_NATS_LINE_BYTES {
@@ -3272,7 +3407,7 @@ impl NatsJetStreamClient {
                     "NATS control line exceeds MAX_NATS_LINE_BYTES".into(),
                 ));
             }
-            let n = self.fill_buf_with_deadline(deadline)?;
+            let n = self.fill_buf_with_deadline_cancel(deadline, cancel)?;
             if n == 0 {
                 return Err(DbError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -3282,7 +3417,12 @@ impl NatsJetStreamClient {
         }
     }
 
-    fn read_exact_bytes_with_deadline(&mut self, len: usize, deadline: Instant) -> Result<Vec<u8>> {
+    fn read_exact_bytes_with_deadline_cancel(
+        &mut self,
+        len: usize,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>> {
         if len > MAX_NATS_PAYLOAD_BYTES {
             return Err(DbError::PayloadTooLarge(format!(
                 "NATS payload ({len} bytes) exceeds MAX_NATS_PAYLOAD_BYTES"
@@ -3290,13 +3430,16 @@ impl NatsJetStreamClient {
         }
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(DbError::QueryCancelled("NATS read cancelled".into()));
+            }
             let avail = self.read_buf.len().saturating_sub(self.read_pos);
             if avail > 0 {
                 let take = avail.min(len - out.len());
                 out.extend_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
                 self.read_pos += take;
             } else {
-                let n = self.fill_buf_with_deadline(deadline)?;
+                let n = self.fill_buf_with_deadline_cancel(deadline, cancel)?;
                 if n == 0 {
                     return Err(DbError::Io(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -3308,8 +3451,12 @@ impl NatsJetStreamClient {
         Ok(out)
     }
 
-    fn consume_crlf_with_deadline(&mut self, deadline: Instant) -> Result<()> {
-        let crlf = self.read_exact_bytes_with_deadline(2, deadline)?;
+    fn consume_crlf_with_deadline_cancel(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        let crlf = self.read_exact_bytes_with_deadline_cancel(2, deadline, cancel)?;
         if crlf != b"\r\n" {
             return Err(DbError::Codec("expected CRLF terminator after NATS payload".into()));
         }
@@ -3319,18 +3466,28 @@ impl NatsJetStreamClient {
     /// Send `PING\r\n` and wait for `PONG\r\n` (ensuring server processed prior commands).
     pub fn ping(&mut self) -> Result<()> {
         let deadline = Instant::now() + self.timeout;
-        self.ping_with_deadline(deadline)
+        self.ping_with_deadline_cancel(deadline, None)
     }
 
-    fn ping_with_deadline(&mut self, deadline: Instant) -> Result<()> {
-        self.stream.write_all(b"PING\r\n")?;
-        self.stream.flush()?;
+    /// Send `PING\r\n` and wait for `PONG\r\n` enforcing `deadline` and optional `cancel`.
+    pub fn ping_with_deadline_cancel(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        self.stream
+            .write_all_with_deadline_cancel(b"PING\r\n", Some(deadline), cancel)?;
+        self.stream
+            .flush_with_deadline_cancel(Some(deadline), cancel)?;
         let mut non_pong_frames = 0usize;
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(DbError::QueryCancelled("NATS PING cancelled".into()));
+            }
             if Instant::now() >= deadline {
                 return Err(DbError::Timeout("NATS PING deadline exceeded".into()));
             }
-            let line = self.read_line_with_deadline(deadline)?;
+            let line = self.read_line_with_deadline_cancel(deadline, cancel)?;
             let trimmed = trim_nats_ascii_ws(&line);
             if trimmed.eq_ignore_ascii_case("PONG") {
                 return Ok(());
@@ -3349,8 +3506,10 @@ impl NatsJetStreamClient {
                         "NATS server exceeded PING control frame limit".into(),
                     ));
                 }
-                self.stream.write_all(b"PONG\r\n")?;
-                self.stream.flush()?;
+                self.stream
+                    .write_all_with_deadline_cancel(b"PONG\r\n", Some(deadline), cancel)?;
+                self.stream
+                    .flush_with_deadline_cancel(Some(deadline), cancel)?;
             } else if trimmed.len() >= 4
                 && trimmed[..4].eq_ignore_ascii_case("-ERR")
                 && (trimmed.len() == 4 || matches!(trimmed.as_bytes()[4], b' ' | b'\t'))
@@ -3374,6 +3533,18 @@ impl NatsJetStreamClient {
         reply_to: Option<&str>,
         payload: &[u8],
     ) -> Result<()> {
+        self.publish_with_deadline_cancel(subject, reply_to, payload, None, None)
+    }
+
+    /// Publish a core NATS `PUB` message enforcing `deadline` and optional `cancel`.
+    pub fn publish_with_deadline_cancel(
+        &mut self,
+        subject: &str,
+        reply_to: Option<&str>,
+        payload: &[u8],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         validate_nats_publish_subject("subject", subject)?;
         if let Some(r) = reply_to {
             validate_nats_publish_subject("reply_to", r)?;
@@ -3388,10 +3559,13 @@ impl NatsJetStreamClient {
             Some(r) => format!("PUB {subject} {r} {}\r\n", payload.len()),
             None => format!("PUB {subject} {}\r\n", payload.len()),
         };
-        self.stream.write_all(header.as_bytes())?;
-        self.stream.write_all(payload)?;
-        self.stream.write_all(b"\r\n")?;
-        self.stream.flush()?;
+        self.stream
+            .write_all_with_deadline_cancel(header.as_bytes(), deadline, cancel)?;
+        self.stream
+            .write_all_with_deadline_cancel(payload, deadline, cancel)?;
+        self.stream
+            .write_all_with_deadline_cancel(b"\r\n", deadline, cancel)?;
+        self.stream.flush_with_deadline_cancel(deadline, cancel)?;
         Ok(())
     }
 
@@ -3402,6 +3576,22 @@ impl NatsJetStreamClient {
         reply_to: Option<&str>,
         headers: &BTreeMap<String, String>,
         payload: &[u8],
+    ) -> Result<()> {
+        self.publish_with_headers_with_deadline_cancel(
+            subject, reply_to, headers, payload, None, None,
+        )
+    }
+
+    /// Publish a NATS `HPUB` message with `NATS/1.0` headers enforcing `deadline` and optional `cancel`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_with_headers_with_deadline_cancel(
+        &mut self,
+        subject: &str,
+        reply_to: Option<&str>,
+        headers: &BTreeMap<String, String>,
+        payload: &[u8],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<()> {
         validate_nats_publish_subject("subject", subject)?;
         if let Some(r) = reply_to {
@@ -3437,16 +3627,30 @@ impl NatsJetStreamClient {
             Some(r) => format!("HPUB {subject} {r} {} {total}\r\n", hdr_bytes.len()),
             None => format!("HPUB {subject} {} {total}\r\n", hdr_bytes.len()),
         };
-        self.stream.write_all(cmd.as_bytes())?;
-        self.stream.write_all(hdr_bytes)?;
-        self.stream.write_all(payload)?;
-        self.stream.write_all(b"\r\n")?;
-        self.stream.flush()?;
+        self.stream
+            .write_all_with_deadline_cancel(cmd.as_bytes(), deadline, cancel)?;
+        self.stream
+            .write_all_with_deadline_cancel(hdr_bytes, deadline, cancel)?;
+        self.stream
+            .write_all_with_deadline_cancel(payload, deadline, cancel)?;
+        self.stream
+            .write_all_with_deadline_cancel(b"\r\n", deadline, cancel)?;
+        self.stream.flush_with_deadline_cancel(deadline, cancel)?;
         Ok(())
     }
 
     /// Subscribe to `subject` (with optional `queue_group`), returning the assigned `sid`.
     pub fn subscribe(&mut self, subject: &str, queue_group: Option<&str>) -> Result<String> {
+        self.subscribe_with_deadline_cancel(subject, queue_group, None, None)
+    }
+
+    fn subscribe_with_deadline_cancel(
+        &mut self,
+        subject: &str,
+        queue_group: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String> {
         validate_nats_subscribe_subject("subject", subject)?;
         let sid = self.next_sid.to_string();
         self.next_sid = self.next_sid.wrapping_add(1);
@@ -3457,20 +3661,32 @@ impl NatsJetStreamClient {
             }
             None => format!("SUB {subject} {sid}\r\n"),
         };
-        self.stream.write_all(cmd.as_bytes())?;
-        self.stream.flush()?;
+        self.stream
+            .write_all_with_deadline_cancel(cmd.as_bytes(), deadline, cancel)?;
+        self.stream.flush_with_deadline_cancel(deadline, cancel)?;
         Ok(sid)
     }
 
     /// Unsubscribe `sid` (immediately or after `max_msgs`).
     pub fn unsubscribe(&mut self, sid: &str, max_msgs: Option<u64>) -> Result<()> {
+        self.unsubscribe_with_deadline_cancel(sid, max_msgs, None, None)
+    }
+
+    fn unsubscribe_with_deadline_cancel(
+        &mut self,
+        sid: &str,
+        max_msgs: Option<u64>,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         validate_nats_token("sid", sid)?;
         let cmd = match max_msgs {
             Some(m) => format!("UNSUB {sid} {m}\r\n"),
             None => format!("UNSUB {sid}\r\n"),
         };
-        self.stream.write_all(cmd.as_bytes())?;
-        self.stream.flush()?;
+        self.stream
+            .write_all_with_deadline_cancel(cmd.as_bytes(), deadline, cancel)?;
+        self.stream.flush_with_deadline_cancel(deadline, cancel)?;
         Ok(())
     }
 
@@ -3478,18 +3694,30 @@ impl NatsJetStreamClient {
     /// Returns `Ok(None)` cleanly on socket read timeout / wall-clock deadline.
     pub fn next_message(&mut self) -> Result<Option<NatsMessage>> {
         let deadline = Instant::now() + self.timeout;
-        self.next_message_with_deadline(deadline)
+        self.next_message_with_deadline_cancel(deadline, None)
     }
 
     fn next_message_with_deadline(&mut self, deadline: Instant) -> Result<Option<NatsMessage>> {
+        self.next_message_with_deadline_cancel(deadline, None)
+    }
+
+    fn next_message_with_deadline_cancel(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<NatsMessage>> {
         let mut non_data_frames = 0usize;
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(DbError::QueryCancelled("NATS read cancelled".into()));
+            }
             if Instant::now() >= deadline {
                 return Ok(None);
             }
-            let line = match self.read_line_with_deadline(deadline) {
+            let line = match self.read_line_with_deadline_cancel(deadline, cancel) {
                 Ok(l) => l,
                 Err(DbError::Timeout(_)) => return Ok(None),
+                Err(DbError::QueryCancelled(e)) => return Err(DbError::QueryCancelled(e)),
                 Err(DbError::Io(ref e))
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut =>
@@ -3518,8 +3746,10 @@ impl NatsJetStreamClient {
                         "NATS server exceeded PING control frame limit".into(),
                     ));
                 }
-                self.stream.write_all(b"PONG\r\n")?;
-                self.stream.flush()?;
+                self.stream
+                    .write_all_with_deadline_cancel(b"PONG\r\n", Some(deadline), cancel)?;
+                self.stream
+                    .flush_with_deadline_cancel(Some(deadline), cancel)?;
                 continue;
             }
             if trimmed.len() >= 4
@@ -3560,8 +3790,9 @@ impl NatsJetStreamClient {
                 let nbytes: usize = len_str
                     .parse()
                     .map_err(|_| DbError::Codec(format!("invalid NATS MSG length '{len_str}'")))?;
-                let payload = self.read_exact_bytes_with_deadline(nbytes, deadline)?;
-                self.consume_crlf_with_deadline(deadline)?;
+                let payload =
+                    self.read_exact_bytes_with_deadline_cancel(nbytes, deadline, cancel)?;
+                self.consume_crlf_with_deadline_cancel(deadline, cancel)?;
                 return Ok(Some(NatsMessage {
                     subject: subject.to_string(),
                     sid: sid.to_string(),
@@ -3596,8 +3827,9 @@ impl NatsJetStreamClient {
                         "invalid or oversized NATS HMSG lengths".into(),
                     ));
                 }
-                let raw = self.read_exact_bytes_with_deadline(total_len, deadline)?;
-                self.consume_crlf_with_deadline(deadline)?;
+                let raw =
+                    self.read_exact_bytes_with_deadline_cancel(total_len, deadline, cancel)?;
+                self.consume_crlf_with_deadline_cancel(deadline, cancel)?;
                 let (status_code, headers) = parse_nats_headers(&raw[..hdr_len])?;
                 let payload = raw[hdr_len..].to_vec();
                 return Ok(Some(NatsMessage {
@@ -3627,27 +3859,75 @@ impl NatsJetStreamClient {
         headers: Option<&BTreeMap<String, String>>,
         payload: &[u8],
     ) -> Result<JetStreamPubAck> {
+        self.jetstream_publish_with_deadline_cancel(subject, headers, payload, None, None)
+    }
+
+    /// Publish to a NATS JetStream subject and verify the broker's JSON `PubAck`, clamping the
+    /// overall wall-clock deadline to `min(now + self.timeout, caller_deadline)` and polling
+    /// optional `cancel` across every write and read step.
+    pub fn jetstream_publish_with_deadline_cancel(
+        &mut self,
+        subject: &str,
+        headers: Option<&BTreeMap<String, String>>,
+        payload: &[u8],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<JetStreamPubAck> {
         validate_nats_publish_subject("subject", subject)?;
-        let deadline = Instant::now() + self.timeout;
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(DbError::QueryCancelled(
+                "NATS JetStream publish cancelled".into(),
+            ));
+        }
+        let now = Instant::now();
+        let eff_deadline = match deadline {
+            Some(dl) => {
+                if now >= dl {
+                    return Err(DbError::Timeout(format!(
+                        "timed out before NATS JetStream publish on '{subject}'"
+                    )));
+                }
+                (now + self.timeout).min(dl)
+            }
+            None => now + self.timeout,
+        };
         let inbox = Self::next_inbox();
-        let sid = self.subscribe(&inbox, None)?;
-        self.unsubscribe(&sid, Some(1))?;
+        let sid = self.subscribe_with_deadline_cancel(&inbox, None, Some(eff_deadline), cancel)?;
+        self.unsubscribe_with_deadline_cancel(&sid, Some(1), Some(eff_deadline), cancel)?;
         match headers {
             Some(h) if !h.is_empty() => {
-                self.publish_with_headers(subject, Some(&inbox), h, payload)?;
+                self.publish_with_headers_with_deadline_cancel(
+                    subject,
+                    Some(&inbox),
+                    h,
+                    payload,
+                    Some(eff_deadline),
+                    cancel,
+                )?;
             }
             _ => {
-                self.publish(subject, Some(&inbox), payload)?;
+                self.publish_with_deadline_cancel(
+                    subject,
+                    Some(&inbox),
+                    payload,
+                    Some(eff_deadline),
+                    cancel,
+                )?;
             }
         }
         let mut skipped_non_matching = 0usize;
         loop {
-            if Instant::now() >= deadline {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(DbError::QueryCancelled(
+                    "NATS JetStream publish cancelled".into(),
+                ));
+            }
+            if Instant::now() >= eff_deadline {
                 return Err(DbError::Timeout(format!(
                     "timed out waiting for NATS JetStream PubAck on '{subject}'"
                 )));
             }
-            let Some(msg) = self.next_message_with_deadline(deadline)? else {
+            let Some(msg) = self.next_message_with_deadline_cancel(eff_deadline, cancel)? else {
                 return Err(DbError::Timeout(format!(
                     "timed out waiting for NATS JetStream PubAck on '{subject}'"
                 )));
