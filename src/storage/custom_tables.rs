@@ -11043,6 +11043,11 @@ pub struct CustomTableStore {
     /// file, an offline CLI command, a node-local publish) only merges and sorts segments, so it
     /// cannot remove rows the other replicas keep. See [`Self::set_multi_raft_member`].
     multi_raft_member: std::sync::atomic::AtomicBool,
+    /// Highest active apply level registered by each Multi-Raft shard attached to this store
+    /// (monotonic per shard). Used by node-local maintenance rewrites (`compact_snapshot`,
+    /// `upgrade_to_tde_key_ring`) running outside a Raft entry so a level-1 shard never persists
+    /// level-2 coercion of evolved columns ahead of its peers.
+    shard_apply_levels: RwLock<BTreeMap<u32, u32>>,
     tables: ct_registry::Registry,
     /// `tables.write_count()` covered by the last object-store publish (`TRA-392`).
     published_writes: AtomicU64,
@@ -11987,6 +11992,7 @@ impl CustomTableStore {
             key_ring: RwLock::new(key_ring),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
+            shard_apply_levels: RwLock::new(BTreeMap::new()),
             catalog_log,
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
@@ -12610,6 +12616,7 @@ impl CustomTableStore {
             key_ring: RwLock::new(key_ring),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
+            shard_apply_levels: RwLock::new(BTreeMap::new()),
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
             corrupt_unavailable_tables: RwLock::new(HashMap::new()),
@@ -13016,9 +13023,13 @@ impl CustomTableStore {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let old_kr = self.key_ring_clone();
+        let legacy_coercion = self.node_local_legacy_relational_coercion();
         let mut snapshots: Vec<(String, Vec<StoredRow>, bool)> = Vec::with_capacity(guard.len());
         for (tname, state_ref) in guard.iter() {
-            let rows = read_all_rows_evolved_locked(state_ref, true, old_kr.as_ref())?;
+            let rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                legacy_coercion,
+                || read_all_rows_evolved_locked(state_ref, true, old_kr.as_ref()),
+            )?;
             snapshots.push((tname.clone(), rows, state_ref.clean_deduped));
         }
         #[cfg(test)]
@@ -23103,10 +23114,14 @@ impl CustomTableStore {
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
                 if seg.is_remote() && a_ok && b_ok {
                     let cap_pin = ct_worker_cap_to_pin();
+                    let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+                    let legacy_array_temporal =
+                        crate::query::executor::array_temporal_norm_legacy_to_pin();
+                    let qcheck_opt = crate::query::executor::active_query_check_to_pin();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
-                                with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
+                                let run_b = || -> Result<Vec<usize>> {
                                     let mut b_file = seg.open_reader()?;
                                     let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
                                     filter_segment_surviving_rows_plan(
@@ -23122,6 +23137,24 @@ impl CustomTableStore {
                                         kr_ref,
                                         bc_ref,
                                     )
+                                };
+                                let run_qcheck = || match qcheck_opt.as_ref() {
+                                    Some(qc) => crate::query::executor::with_pinned_active_query_check(
+                                        qc, run_b,
+                                    ),
+                                    None => run_b(),
+                                };
+                                let run_arr = || {
+                                    if legacy_array_temporal {
+                                        crate::query::executor::with_pinned_array_temporal_norm_legacy(
+                                            run_qcheck,
+                                        )
+                                    } else {
+                                        run_qcheck()
+                                    }
+                                };
+                                crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                                    with_ct_worker_cap_pin(cap_pin, run_arr)
                                 })
                             });
                             let a_out = (|| -> Result<Vec<usize>> {
@@ -27558,6 +27591,71 @@ impl CustomTableStore {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Record the active apply level of a Multi-Raft shard hosted on this store (monotonic per
+    /// shard). Called by `ShardRaftGroup` on open, level adoption, and snapshot install.
+    pub fn set_shard_apply_level(&self, shard_id: u32, level: u32) {
+        if let Ok(mut levels) = self.shard_apply_levels.write() {
+            levels
+                .entry(shard_id)
+                .and_modify(|cur| *cur = (*cur).max(level))
+                .or_insert(level);
+        }
+    }
+
+    /// Returns `true` when a node-local maintenance rewrite (`compact_snapshot`,
+    /// `upgrade_to_tde_key_ring`) must coerce evolved columns under level-1 legacy rules so a
+    /// replica on a level-1 Multi-Raft shard (live or offline) never persists level-2 coercion
+    /// ahead of its peers or earlier releases.
+    fn node_local_legacy_relational_coercion(&self) -> bool {
+        if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        if let Ok(levels) = self.shard_apply_levels.read()
+            && !levels.is_empty()
+        {
+            return levels
+                .values()
+                .any(|&lvl| lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION);
+        }
+        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+            return false;
+        }
+        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
+            return true;
+        };
+        let Ok(entries) = fs::read_dir(&mr_dir) else {
+            return true;
+        };
+        let mut saw_shard = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("shard_") {
+                continue;
+            }
+            saw_shard = true;
+            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                Ok(Some(lvl))
+                    if lvl >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION => {}
+                _ => return true,
+            }
+        }
+        !saw_shard
+    }
+
     /// Compact `table` with explicit TTL and delete-row options.
     ///
     /// Inside a Multi-Raft apply, the compaction records the entry's step in the table manifest
@@ -27770,7 +27868,11 @@ impl CustomTableStore {
         let kr = self.key_ring_clone();
         validate_table_read_access(state, None, kr.as_ref())?;
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
-        let all_rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
+        let legacy_coercion = self.node_local_legacy_relational_coercion();
+        let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+            legacy_coercion,
+            || read_all_rows_evolved_locked(state, true, kr.as_ref()),
+        )?;
         let rows_read = all_rows.len();
         let rmt_delete_col = match &state.schema.engine {
             CustomTableEngine::ReplacingMergeTree { is_deleted_col, .. } => {
@@ -65259,22 +65361,25 @@ fn execute_segment_ctidx_agg(
         let mut prefetched_blocks: HashMap<u32, Arc<Vec<u8>>> =
             HashMap::with_capacity(prefetch_cids.len());
         let cap_pin = ct_worker_cap_to_pin();
+        let apply_ctx = crate::cluster::apply_level::capture_apply_context();
         let (doc_ids_res, prefetch_res): (Result<Vec<u32>>, Result<()>) =
             std::thread::scope(|scope| {
                 let prefetch_handle = scope.spawn(|| -> Result<()> {
-                    with_ct_worker_cap_pin(cap_pin, || -> Result<()> {
-                        let mut pfile = seg.open_reader()?;
-                        read_ctseg_raw_blocks_selective(
-                            &mut pfile,
-                            seg,
-                            &prefetch_cids,
-                            None,
-                            row_count,
-                            &mut prefetched_blocks,
-                            schema,
-                            key_ring,
-                            block_cache,
-                        )
+                    crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                        with_ct_worker_cap_pin(cap_pin, || -> Result<()> {
+                            let mut pfile = seg.open_reader()?;
+                            read_ctseg_raw_blocks_selective(
+                                &mut pfile,
+                                seg,
+                                &prefetch_cids,
+                                None,
+                                row_count,
+                                &mut prefetched_blocks,
+                                schema,
+                                key_ring,
+                                block_cache,
+                            )
+                        })
                     })
                 });
                 let docs = if let Some(ref eff_ranges) = eff_ranges_owned {
@@ -102365,6 +102470,12 @@ fn wal_named_col_aad(table_name: &str, col_id: u32, write_seq: u64, key_name: &s
     format!("ctwal:v1:{table_name}:{col_id}:{write_seq}:named:{key_name}").into_bytes()
 }
 
+/// Non-JSON magic prefix byte sealed inside the AEAD plaintext of a `NamedKey` WAL column value
+/// when (and ONLY when) `StoredRow::non_finite_encode_enabled()` is true and the value contains
+/// at least one non-finite IEEE float (`NaN`, `+/-Infinity`). Valid canonical JSON never starts
+/// with `0x02`, so level-1 WAL frames and literal user JSON/Map/Dynamic objects (even objects
+/// containing the sentinel key names) never trigger tag decoding and always round-trip verbatim.
+const WAL_NAMED_NON_FINITE_MAGIC: u8 = 0x02;
 const WAL_NAMED_NON_FINITE_F64_KEY: &str = "__tdb_non_finite_f64__";
 const WAL_NAMED_NON_FINITE_VAL_KEY: &str = "__tdb_non_finite_val__";
 
@@ -102384,44 +102495,62 @@ fn encode_wal_named_col_plaintext(val: &JsonValue) -> Vec<u8> {
             WAL_NAMED_NON_FINITE_F64_KEY.into(),
             JsonValue::String(tag.into()),
         );
-        return JsonValue::Object(m).to_canonical_string().into_bytes();
+        let body = JsonValue::Object(m).to_canonical_string();
+        let mut out = Vec::with_capacity(1 + body.len());
+        out.push(WAL_NAMED_NON_FINITE_MAGIC);
+        out.extend_from_slice(body.as_bytes());
+        return out;
     }
     let nf = crate::codec::json::collect_non_finite_floats(val);
     if !nf.is_empty() {
         let mut m = BTreeMap::new();
         m.insert(WAL_NAMED_NON_FINITE_VAL_KEY.into(), val.clone());
         m.insert("non_finite_floats".into(), JsonValue::Array(nf));
-        return JsonValue::Object(m).to_canonical_string().into_bytes();
+        let body = JsonValue::Object(m).to_canonical_string();
+        let mut out = Vec::with_capacity(1 + body.len());
+        out.push(WAL_NAMED_NON_FINITE_MAGIC);
+        out.extend_from_slice(body.as_bytes());
+        return out;
     }
     val.to_canonical_string().into_bytes()
 }
 
-fn decode_wal_named_col_plaintext(pt_str: &str) -> Result<JsonValue> {
-    let mut parsed = json::parse(pt_str)?;
-    if let JsonValue::Object(ref mut m) = parsed {
-        if m.len() == 1
-            && let Some(JsonValue::String(tag)) = m.get(WAL_NAMED_NON_FINITE_F64_KEY)
-        {
-            match tag.as_str() {
-                "NaN" => return Ok(JsonValue::Float(f64::NAN)),
-                "Infinity" => return Ok(JsonValue::Float(f64::INFINITY)),
-                "-Infinity" => return Ok(JsonValue::Float(f64::NEG_INFINITY)),
-                _ => {}
+fn decode_wal_named_col_plaintext(pt: &[u8]) -> Result<JsonValue> {
+    if let Some(rest) = pt.strip_prefix(&[WAL_NAMED_NON_FINITE_MAGIC]) {
+        let body_str =
+            std::str::from_utf8(rest).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let mut parsed = json::parse(body_str)?;
+        if let JsonValue::Object(ref mut m) = parsed {
+            if m.len() == 1
+                && let Some(JsonValue::String(tag)) = m.get(WAL_NAMED_NON_FINITE_F64_KEY)
+            {
+                return match tag.as_str() {
+                    "NaN" => Ok(JsonValue::Float(f64::NAN)),
+                    "Infinity" => Ok(JsonValue::Float(f64::INFINITY)),
+                    "-Infinity" => Ok(JsonValue::Float(f64::NEG_INFINITY)),
+                    other => Err(DbError::Corruption(format!(
+                        "invalid tagged non-finite float marker '{other}' in WAL"
+                    ))),
+                };
+            }
+            if m.len() == 2
+                && m.contains_key(WAL_NAMED_NON_FINITE_VAL_KEY)
+                && let Some(JsonValue::Array(nf)) = m.get("non_finite_floats")
+                && !nf.is_empty()
+            {
+                let nf = nf.clone();
+                if let Some(mut inner) = m.remove(WAL_NAMED_NON_FINITE_VAL_KEY) {
+                    crate::codec::json::restore_non_finite_floats(&mut inner, &nf);
+                    return Ok(inner);
+                }
             }
         }
-        if m.len() == 2
-            && m.contains_key(WAL_NAMED_NON_FINITE_VAL_KEY)
-            && let Some(JsonValue::Array(nf)) = m.get("non_finite_floats")
-            && !nf.is_empty()
-        {
-            let nf = nf.clone();
-            if let Some(mut inner) = m.remove(WAL_NAMED_NON_FINITE_VAL_KEY) {
-                crate::codec::json::restore_non_finite_floats(&mut inner, &nf);
-                return Ok(inner);
-            }
-        }
+        return Err(DbError::Corruption(
+            "malformed tagged non-finite WAL NamedKey plaintext envelope".into(),
+        ));
     }
-    Ok(parsed)
+    let pt_str = std::str::from_utf8(pt).map_err(|e| DbError::Corruption(e.to_string()))?;
+    json::parse(pt_str)
 }
 
 fn encode_wal_batch_rows_json(
@@ -102657,9 +102786,7 @@ fn decode_wal_frame_rows(
                 let ct = base64_decode(ct_b64)?;
                 let aad = wal_named_col_aad(table_name, col_id, sr.write_seq, key_name);
                 let pt = kr.decrypt_named(key_name, &aad, &ct)?;
-                let pt_str =
-                    std::str::from_utf8(&pt).map_err(|e| DbError::Corruption(e.to_string()))?;
-                let unsealed_val = decode_wal_named_col_plaintext(pt_str)?;
+                let unsealed_val = decode_wal_named_col_plaintext(&pt)?;
                 row_data.insert(col_name.to_string(), unsealed_val);
                 changed = true;
             }
@@ -117059,5 +117186,328 @@ mod scan_perf_tests {
             drop(store);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn named_key_wal_literal_tag_object_never_collides_at_level1_or_level2() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+        use crate::crypto::aead::derive_key_from_secret;
+
+        for use_master in [false, true] {
+            let tag = if use_master {
+                "named_key_tag_nocollide_master"
+            } else {
+                "named_key_tag_nocollide_sealed"
+            };
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_{tag}_{}",
+                generate_table_uuid()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let kr = if use_master {
+                KeyRing::new(1, derive_key_from_secret("named-nocollide-master"))
+            } else {
+                KeyRing::new_named_vault_only()
+            };
+            kr.register_named_key("pii", derive_key_from_secret("named-nocollide-pii"))
+                .unwrap();
+
+            let make_schema = |name: &str| {
+                CustomTableSchema::new(
+                    name,
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("j_pii", CustomColType::Json)
+                            .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+                        CustomColDef::new(
+                            "m_pii",
+                            CustomColType::Map(
+                                Box::new(CustomColType::String),
+                                Box::new(CustomColType::String),
+                            ),
+                        )
+                        .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+                        CustomColDef::new("f_pii", CustomColType::Float64)
+                            .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                )
+            };
+
+            let crafted_inf = json::parse(r#"{"__tdb_non_finite_f64__":"Infinity"}"#).unwrap();
+            let crafted_nan = json::parse(r#"{"__tdb_non_finite_f64__":"NaN"}"#).unwrap();
+            let crafted_nested = json::parse(
+                r#"{"__tdb_non_finite_val__":null,"non_finite_floats":[[[],"NaN"]]}"#,
+            )
+            .unwrap();
+            let crafted_map = json::parse(r#"{"__tdb_non_finite_f64__":"-Infinity"}"#).unwrap();
+
+            let make_rows = || -> Vec<CustomRow> {
+                let mut r1 = BTreeMap::new();
+                r1.insert("id".into(), JsonValue::Int(1));
+                r1.insert("j_pii".into(), crafted_inf.clone());
+                r1.insert("m_pii".into(), crafted_map.clone());
+                r1.insert("f_pii".into(), JsonValue::Float(f64::NAN));
+                let mut r2 = BTreeMap::new();
+                r2.insert("id".into(), JsonValue::Int(2));
+                r2.insert("j_pii".into(), crafted_nan.clone());
+                r2.insert("m_pii".into(), crafted_map.clone());
+                r2.insert("f_pii".into(), JsonValue::Float(f64::INFINITY));
+                let mut r3 = BTreeMap::new();
+                r3.insert("id".into(), JsonValue::Int(3));
+                r3.insert("j_pii".into(), crafted_nested.clone());
+                r3.insert("m_pii".into(), crafted_map.clone());
+                r3.insert("f_pii".into(), JsonValue::Float(1.25));
+                vec![r1, r2, r3]
+            };
+
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            store.create_table(make_schema("t_lvl1"), false).unwrap();
+            store.create_table(make_schema("t_lvl2"), false).unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 101, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                store.insert_rows("t_lvl1", make_rows()).unwrap();
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 102, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                store.insert_rows("t_lvl2", make_rows()).unwrap();
+            });
+
+            let check_table = |store: &CustomTableStore, tbl: &str, expect_nf_float: bool, stage: &str| {
+                let mut rows = store.scan_rows(tbl, false).unwrap();
+                rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+                assert_eq!(rows.len(), 3, "{tbl} {stage}");
+                assert_eq!(rows[0].get("j_pii"), Some(&crafted_inf), "{tbl} {stage} row 1 j_pii");
+                assert_eq!(rows[1].get("j_pii"), Some(&crafted_nan), "{tbl} {stage} row 2 j_pii");
+                assert_eq!(rows[2].get("j_pii"), Some(&crafted_nested), "{tbl} {stage} row 3 j_pii");
+                for row in &rows {
+                    assert_eq!(row.get("m_pii"), Some(&crafted_map), "{tbl} {stage} m_pii");
+                }
+                if expect_nf_float {
+                    assert!(
+                        matches!(rows[0].get("f_pii"), Some(JsonValue::Float(f)) if f.is_nan()),
+                        "{tbl} {stage}: expected NaN"
+                    );
+                    assert_eq!(rows[1].get("f_pii"), Some(&JsonValue::Float(f64::INFINITY)), "{tbl} {stage}");
+                } else {
+                    assert_eq!(rows[0].get("f_pii"), Some(&JsonValue::Null), "{tbl} {stage}");
+                    assert_eq!(rows[1].get("f_pii"), Some(&JsonValue::Null), "{tbl} {stage}");
+                }
+                assert_eq!(rows[2].get("f_pii"), Some(&JsonValue::Float(1.25)), "{tbl} {stage}");
+            };
+
+            // Reopen BEFORE flush: WAL replay must keep crafted objects verbatim at both levels.
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            check_table(&store, "t_lvl1", false, "wal replay before flush");
+            check_table(&store, "t_lvl2", true, "wal replay before flush");
+
+            // Flush to .ctseg and reopen: must match WAL replay identically.
+            store.flush_table("t_lvl1").unwrap();
+            store.flush_table("t_lvl2").unwrap();
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            check_table(&store, "t_lvl1", false, "after flush and reopen");
+            check_table(&store, "t_lvl2", true, "after flush and reopen");
+
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn level1_replicated_remote_self_join_side_b_uses_legacy_evolved_coercion() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION,
+            legacy_relational_type_coercion_active,
+        };
+        use crate::storage::object_store::InMemoryObjectStore;
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        type WorkerObs = (ThreadId, bool, bool, JsonValue);
+        struct SpyObjectStore {
+            inner: InMemoryObjectStore,
+            obs: Mutex<Vec<WorkerObs>>,
+        }
+        impl SpyObjectStore {
+            fn record(&self) {
+                let entry = (
+                    std::thread::current().id(),
+                    legacy_relational_type_coercion_active(),
+                    crate::query::executor::array_temporal_norm_legacy_to_pin(),
+                    CustomColType::Float64.coerce_value(&JsonValue::String("NaN".into())),
+                );
+                self.obs.lock().unwrap().push(entry);
+            }
+            fn take_obs(&self) -> Vec<WorkerObs> {
+                std::mem::take(&mut *self.obs.lock().unwrap())
+            }
+        }
+        impl ObjectStore for SpyObjectStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.record();
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.record();
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_remote_self_join_lvl1_{}",
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "sj_evo",
+            vec![
+                CustomColDef::new("k", CustomColType::String),
+                CustomColDef::new("svc_a", CustomColType::String),
+                CustomColDef::new("svc_b", CustomColType::String),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["k".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        let mk = |k: &str, a: &str, b: &str| -> CustomRow {
+            let mut m = BTreeMap::new();
+            m.insert("k".into(), JsonValue::String(k.into()));
+            m.insert("svc_a".into(), JsonValue::String(a.into()));
+            m.insert("svc_b".into(), JsonValue::String(b.into()));
+            m
+        };
+        store
+            .insert_rows(
+                "sj_evo",
+                vec![
+                    mk("k1", "alpha", "beta"),
+                    mk("k2", "alpha", "gamma"),
+                    mk("k3", "delta", "beta"),
+                ],
+            )
+            .unwrap();
+        store.flush_table("sj_evo").unwrap();
+
+        // Back the flushed segment with `SpyObjectStore` so `seg.is_remote()` is true and
+        // `execute_self_join_distinct_str_keys` spawns Side B in `std::thread::scope`.
+        let spy = Arc::new(SpyObjectStore {
+            inner: InMemoryObjectStore::new(),
+            obs: Mutex::new(Vec::new()),
+        });
+        let obj_store: Arc<dyn ObjectStore> = spy.clone();
+        {
+            let lease = store.tables.lease("sj_evo", false).unwrap();
+            let mut state = lease.edit("sj_evo").unwrap();
+            assert_eq!(state.segments.len(), 1);
+            let seg = &mut state.segments[0];
+            let local_path = match &seg.source {
+                CtsegSource::Local(p) => p.clone(),
+                CtsegSource::Remote { .. } => panic!("expected local segment before remote swap"),
+            };
+            let bytes = fs::read(&local_path).unwrap();
+            let key = "ct/sj_evo/seg_1.ctseg".to_string();
+            obj_store.put(&key, &bytes).unwrap();
+            seg.source = CtsegSource::Remote {
+                store: Arc::clone(&obj_store),
+                object_key: key,
+            };
+            assert!(seg.is_remote());
+        }
+
+        let caller_tid = std::thread::current().id();
+        let a_preds = vec![CtColPred::EqStr("svc_a".into(), "alpha".into())];
+        let b_preds = vec![CtColPred::EqStr("svc_b".into(), "beta".into())];
+
+        // Level 1: Side B spawned worker thread MUST observe legacy relational coercion,
+        // legacy array-temporal normalization, and legacy Float64('NaN') -> String("NaN").
+        store.block_cache.clear();
+        let _ = spy.take_obs();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 103, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            let cnt = store
+                .execute_self_join_distinct_str_keys("sj_evo", false, &a_preds, &b_preds, "k", true)
+                .unwrap();
+            assert_eq!(cnt, Some(1));
+        });
+        let lvl1_obs = spy.take_obs();
+        let lvl1_worker_obs: Vec<&WorkerObs> =
+            lvl1_obs.iter().filter(|(tid, ..)| *tid != caller_tid).collect();
+        assert!(
+            !lvl1_worker_obs.is_empty(),
+            "expected Side B to execute on a distinct std::thread::scope worker thread"
+        );
+        for (tid, got_rel_legacy, got_arr_legacy, coerced_nan) in lvl1_worker_obs {
+            assert!(
+                *got_rel_legacy,
+                "Side B worker {tid:?} must inherit legacy_relational_type_coercion_active at level 1"
+            );
+            assert!(
+                *got_arr_legacy,
+                "Side B worker {tid:?} must inherit array_temporal_norm_legacy at level 1"
+            );
+            assert_eq!(
+                *coerced_nan,
+                JsonValue::String("NaN".into()),
+                "Side B worker {tid:?} must keep legacy String('NaN') coercion at level 1"
+            );
+        }
+
+        // Level 2: Side B spawned worker thread observes level-2 coercion (`Float(NaN)`).
+        store.block_cache.clear();
+        let _ = spy.take_obs();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 104, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let cnt = store
+                .execute_self_join_distinct_str_keys("sj_evo", false, &a_preds, &b_preds, "k", true)
+                .unwrap();
+            assert_eq!(cnt, Some(1));
+        });
+        let lvl2_obs = spy.take_obs();
+        let lvl2_worker_obs: Vec<&WorkerObs> =
+            lvl2_obs.iter().filter(|(tid, ..)| *tid != caller_tid).collect();
+        assert!(
+            !lvl2_worker_obs.is_empty(),
+            "expected Side B to execute on a distinct std::thread::scope worker thread at level 2"
+        );
+        for (tid, got_rel_legacy, got_arr_legacy, coerced_nan) in lvl2_worker_obs {
+            assert!(
+                !*got_rel_legacy,
+                "Side B worker {tid:?} must disable legacy_relational_type_coercion_active at level 2"
+            );
+            assert!(
+                !*got_arr_legacy,
+                "Side B worker {tid:?} must disable array_temporal_norm_legacy at level 2"
+            );
+            assert!(
+                matches!(coerced_nan, JsonValue::Float(f) if f.is_nan()),
+                "Side B worker {tid:?} must coerce 'NaN' to Float(NaN) at level 2, got {coerced_nan:?}"
+            );
+        }
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

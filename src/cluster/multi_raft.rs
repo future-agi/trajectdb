@@ -6216,6 +6216,9 @@ impl ShardRaftGroup {
                 raft_node.last_log_index() == 0 && raft_node.snapshot_index == 0,
             )?,
         };
+        cfg.db
+            .custom_tables()
+            .set_shard_apply_level(cfg.shard_id, active_apply_level);
 
         let fencing_guard = Arc::new(FencingGuard::open(Some(
             persist_dir.join("fencing_guard.json"),
@@ -7931,6 +7934,9 @@ impl ShardRaftGroup {
                 let ok = resp.success;
                 let persisted_owned = if ok {
                     rt.active_apply_level = rt.active_apply_level.max(snap_apply_level);
+                    self.db
+                        .custom_tables()
+                        .set_shard_apply_level(self.shard_id, rt.active_apply_level);
                     rt.persisted_applied_index =
                         rt.persisted_applied_index.max(req.last_included_index);
                     rt.applied_terms
@@ -8333,6 +8339,9 @@ impl ShardRaftGroup {
             let mut features_to_persist = None;
             if ok {
                 rt.active_apply_level = rt.active_apply_level.max(session.apply_level);
+                self.db
+                    .custom_tables()
+                    .set_shard_apply_level(self.shard_id, rt.active_apply_level);
                 rt.persisted_applied_index =
                     rt.persisted_applied_index.max(req.last_included_index);
                 rt.applied_terms
@@ -9546,6 +9555,9 @@ impl ShardRaftGroup {
         if level > rt.active_apply_level {
             rt.active_apply_level = level;
         }
+        self.db
+            .custom_tables()
+            .set_shard_apply_level(self.shard_id, rt.active_apply_level);
         Ok(())
     }
 
@@ -41823,6 +41835,144 @@ mod routed_replication_tests {
             drop(leader);
             let _ = fs::remove_dir_all(&dir);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn level1_shard_node_local_compaction_and_tde_rewrite_preserve_legacy_evolved_coercion()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
+            LEVEL_RELATIONAL_TYPE_COERCION, encode_apply_level_state,
+        };
+        use crate::crypto::aead::derive_key_from_secret;
+        use crate::storage::custom_tables::CompactionOptions;
+
+        // 1. Live level-1 Multi-Raft shard: node-local layout-only compaction and TDE upgrade
+        //    rewrite run outside any Raft entry, yet must keep legacy level-1 coercion of evolved
+        //    columns so this replica never diverges from peers or earlier releases.
+        let dir = temp_dir("lvl1_node_local_compact_tde");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut lcfg = ShardRaftConfig::new(
+            7,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &dir,
+            Arc::clone(&db),
+        );
+        lcfg.preserve_downgrade = true;
+        let group = ShardRaftGroup::open(lcfg)?;
+        assert_eq!(group.apply_level(), APPLY_LEVEL_MIN);
+
+        db.query(
+            "CREATE TABLE evo_cmp (id Int64, raw String, amt String) ENGINE = MergeTree ORDER BY id",
+        )?;
+        // Two separate flushed segments force `compact_snapshot` onto the evolved row path.
+        db.query("INSERT INTO evo_cmp VALUES (1, 'NaN', '12345678901234567890.123456')")?;
+        db.custom_tables().flush_table("evo_cmp")?;
+        db.query("INSERT INTO evo_cmp VALUES (2, 'Infinity', '2.5')")?;
+        db.custom_tables().flush_table("evo_cmp")?;
+        db.query("ALTER TABLE evo_cmp MODIFY COLUMN raw Float64")?;
+        db.query("ALTER TABLE evo_cmp MODIFY COLUMN amt Decimal(38, 6)")?;
+
+        // Node-local layout-only compaction outside any Raft entry.
+        db.custom_tables()
+            .compact_table_with("evo_cmp", CompactionOptions::layout_only())?;
+
+        let assert_legacy_persisted = |db: &TrajectDb, stage: &str| {
+            with_raft_apply_entry_for_test(7, 50, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                let rows = db
+                    .query("SELECT id, raw, amt FROM evo_cmp ORDER BY id")
+                    .unwrap()
+                    .rows;
+                assert_eq!(rows.len(), 2, "{stage}");
+                assert_eq!(
+                    rows[0][1],
+                    JsonValue::String("NaN".into()),
+                    "{stage}: level-1 shard must keep String('NaN'), got {:?}",
+                    rows[0]
+                );
+                assert_eq!(
+                    rows[1][1],
+                    JsonValue::String("Infinity".into()),
+                    "{stage}: level-1 shard must keep String('Infinity'), got {:?}",
+                    rows[1]
+                );
+                assert!(
+                    matches!(rows[0][2], JsonValue::Float(_)),
+                    "{stage}: level-1 shard must keep legacy Decimal Float, got {:?}",
+                    rows[0]
+                );
+            });
+        };
+        assert_legacy_persisted(&db, "after live level-1 node-local compaction");
+
+        // TDE upgrade rewrite outside any Raft entry on the same level-1 shard.
+        let master = derive_key_from_secret("lvl1-tde-upgrade-test");
+        db.custom_tables()
+            .upgrade_to_tde_key_ring(|| Ok(KeyRing::new(1, master)))?;
+        assert_legacy_persisted(&db, "after live level-1 TDE upgrade rewrite");
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Offline CLI data-dir compaction (no ShardRaftGroup open): inspect persisted
+        //    `<data_dir>/multi_raft/shard_*/apply_level.state` to keep level-1 semantics on a
+        //    level-1 shard while applying level-2 coercion once every shard adopted level 2.
+        for level in [APPLY_LEVEL_MIN, LEVEL_RELATIONAL_TYPE_COERCION] {
+            let off_dir = temp_dir(&format!("offline_compact_lvl_{level}"));
+            let shard_dir = off_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&shard_dir)?;
+            fs::write(
+                shard_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )?;
+
+            let off_db = TrajectDb::open(DbConfig::new(&off_dir))?;
+            off_db.custom_tables().set_multi_raft_member(true);
+            off_db.query(
+                "CREATE TABLE evo_off (id Int64, raw String) ENGINE = MergeTree ORDER BY id",
+            )?;
+            off_db.query("INSERT INTO evo_off VALUES (1, 'NaN')")?;
+            off_db.custom_tables().flush_table("evo_off")?;
+            off_db.query("INSERT INTO evo_off VALUES (2, '3.5')")?;
+            off_db.custom_tables().flush_table("evo_off")?;
+            off_db.query("ALTER TABLE evo_off MODIFY COLUMN raw Float64")?;
+
+            off_db
+                .custom_tables()
+                .compact_table_with("evo_off", CompactionOptions::layout_only())?;
+
+            with_raft_apply_entry_for_test(0, 51, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                let rows = off_db
+                    .query("SELECT id, raw FROM evo_off ORDER BY id")
+                    .unwrap()
+                    .rows;
+                assert_eq!(rows.len(), 2);
+                if level < LEVEL_RELATIONAL_TYPE_COERCION {
+                    assert_eq!(
+                        rows[0][1],
+                        JsonValue::String("NaN".into()),
+                        "offline level-1 compaction must preserve legacy String('NaN')"
+                    );
+                } else {
+                    assert!(
+                        matches!(rows[0][1], JsonValue::Float(f) if f.is_nan()),
+                        "offline level-2 compaction must persist Float(NaN), got {:?}",
+                        rows[0]
+                    );
+                }
+                assert_eq!(rows[1][1], JsonValue::Float(3.5));
+            });
+
+            drop(off_db);
+            let _ = fs::remove_dir_all(&off_dir);
+        }
+
         Ok(())
     }
 }
