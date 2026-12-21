@@ -1740,3 +1740,179 @@ fn pgwire_epoch_boundary_timestamp_casts_and_p78_ns_roundtrip() {
     assert_eq!(near_epoch[0][4].as_i64(), Some(2_678_400_000_000_000));
     assert_eq!(near_epoch[0][5].as_i64(), Some(1_123_456_700));
 }
+
+#[test]
+fn datetime64_tuple_in_subquery_matches_equivalent_instants() {
+    let dir = temp_dir("dt64_tuple_in_subquery");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+    db.query(
+        "CREATE TABLE dt_tuple_lhs (id Int64, k Int64, ev_dt DateTime64(3)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE dt_tuple_rhs (k Int64, ev_dt Nullable(DateTime64(3))) \
+         ENGINE = MergeTree ORDER BY k",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO dt_tuple_lhs VALUES \
+         (1, 10, '2024-01-01 00:00:00'), \
+         (2, 20, '2024-06-15 12:30:00.500'), \
+         (3, 30, 1704067200000), \
+         (4, 40, '2024-01-01 00:00:01')",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO dt_tuple_rhs VALUES \
+         (10, '2024-01-01T00:00:00Z'), \
+         (20, '2024-06-15T14:30:00.5+02:00'), \
+         (30, '2024-01-01T00:00:00.000Z'), \
+         (40, '2024-01-01T00:00:00Z')",
+    )
+    .unwrap();
+
+    let query_ids = |sql: &str| -> Vec<i64> {
+        db.query(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect()
+    };
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("dt_tuple_lhs").unwrap();
+            db.custom_tables().flush_table("dt_tuple_rhs").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+        assert_eq!(
+            query_ids(
+                "SELECT id FROM dt_tuple_lhs \
+                 WHERE (k, ev_dt) IN (SELECT k, ev_dt FROM dt_tuple_rhs) ORDER BY id"
+            ),
+            vec![1, 2, 3],
+            "[{phase}] tuple IN subquery must match equivalent DateTime64 instants"
+        );
+        assert_eq!(
+            query_ids(
+                "SELECT id FROM dt_tuple_lhs \
+                 WHERE (k, ev_dt) NOT IN (SELECT k, ev_dt FROM dt_tuple_rhs) ORDER BY id"
+            ),
+            vec![4],
+            "[{phase}] tuple NOT IN subquery must exclude matching DateTime64 instants"
+        );
+    }
+
+    // Adding `(40, NULL)` makes `(40, '2024-01-01 00:00:01') NOT IN ...` evaluate to UNKNOWN
+    // (excluded from WHERE) while rows 1..3 still match `IN` via instant equality.
+    db.query("INSERT INTO dt_tuple_rhs VALUES (40, NULL)").unwrap();
+    assert_eq!(
+        query_ids(
+            "SELECT id FROM dt_tuple_lhs \
+             WHERE (k, ev_dt) IN (SELECT k, ev_dt FROM dt_tuple_rhs) ORDER BY id"
+        ),
+        vec![1, 2, 3]
+    );
+    assert!(
+        query_ids(
+            "SELECT id FROM dt_tuple_lhs \
+             WHERE (k, ev_dt) NOT IN (SELECT k, ev_dt FROM dt_tuple_rhs) ORDER BY id"
+        )
+        .is_empty(),
+        "tuple NOT IN with (40, NULL) in RHS must yield UNKNOWN for row 4"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn datetime64_tuple_equality_matches_equivalent_instants() {
+    let dir = temp_dir("dt64_tuple_equality");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+    db.query(
+        "CREATE TABLE dt_tuple_eq (id Int64, tag String, ev_dt DateTime64(3)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO dt_tuple_eq VALUES \
+         (1, 'a', '2024-01-01 00:00:00'), \
+         (2, 'b', '2024-06-15 12:30:00.500'), \
+         (3, 'c', 1704067200000), \
+         (4, 'a', '2024-01-01 00:00:01')",
+    )
+    .unwrap();
+
+    let query_ids = |sql: &str| -> Vec<i64> {
+        db.query(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect()
+    };
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("dt_tuple_eq").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+        assert_eq!(
+            query_ids(
+                "SELECT id FROM dt_tuple_eq \
+                 WHERE (tag, ev_dt) = ('a', '2024-01-01T00:00:00Z') ORDER BY id"
+            ),
+            vec![1],
+            "[{phase}] tuple equality space vs ISO-T Z"
+        );
+        assert_eq!(
+            query_ids(
+                "SELECT id FROM dt_tuple_eq \
+                 WHERE (tag, ev_dt) = ('b', '2024-06-15T14:30:00.5+02:00') ORDER BY id"
+            ),
+            vec![2],
+            "[{phase}] tuple equality fractional ms vs timezone offset"
+        );
+        assert_eq!(
+            query_ids(
+                "SELECT id FROM dt_tuple_eq \
+                 WHERE (tag, ev_dt) = ('c', '2024-01-01 00:00:00.000') ORDER BY id"
+            ),
+            vec![3],
+            "[{phase}] tuple equality epoch millis int vs ISO string"
+        );
+        assert_eq!(
+            query_ids(
+                "SELECT id FROM dt_tuple_eq \
+                 WHERE ('a', '2024-01-01T00:00:00.000Z') = (tag, ev_dt) ORDER BY id"
+            ),
+            vec![1],
+            "[{phase}] reversed tuple equality literal tuple = column tuple"
+        );
+        assert_eq!(
+            query_ids(
+                "SELECT id FROM dt_tuple_eq \
+                 WHERE (tag, ev_dt) != ('a', '2024-01-01T00:00:00Z') ORDER BY id"
+            ),
+            vec![2, 3, 4],
+            "[{phase}] tuple inequality != over equivalent DateTime64 instant"
+        );
+        assert_eq!(
+            query_ids(
+                "SELECT id FROM dt_tuple_eq \
+                 WHERE (tag, ev_dt) IN (('a', '2024-01-01T00:00:00Z'), ('b', '2024-06-15T14:30:00.5+02:00')) \
+                 ORDER BY id"
+            ),
+            vec![1, 2],
+            "[{phase}] tuple IN literal list over equivalent DateTime64 instants"
+        );
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

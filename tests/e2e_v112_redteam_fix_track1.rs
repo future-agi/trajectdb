@@ -729,6 +729,8 @@ fn test_rt1_p0_3_and_rt2_p0_3_remote_publish_collision_drop_recreate_tde_and_man
 struct CraftedRangeStore {
     inner: InMemoryObjectStore,
     fake_headers: HashMap<String, Vec<u8>>,
+    /// Half-open `(start, end)` byte ranges requested against keys in `fake_headers`.
+    fake_reads: Mutex<Vec<(u64, u64)>>,
     range_calls: AtomicUsize,
     /// Fails every range read that covers this byte offset, however the reader batches its
     /// reads (one exact read at the offset, or a larger read that includes it).
@@ -742,6 +744,7 @@ impl CraftedRangeStore {
         Self {
             inner: InMemoryObjectStore::new(),
             fake_headers: HashMap::new(),
+            fake_reads: Mutex::new(Vec::new()),
             range_calls: AtomicUsize::new(0),
             fail_range_offset: None,
             fail_range_start: None,
@@ -770,14 +773,27 @@ impl ObjectStore for CraftedRangeStore {
             )));
         }
         if let Some(hdr) = self.fake_headers.get(key) {
-            let s = start as usize;
-            let e = end_inclusive as usize;
-            if e < hdr.len() && s <= e {
-                return Ok(hdr[s..=e].to_vec());
+            if end_inclusive < start {
+                self.fake_reads.lock().unwrap().push((start, start));
+                return Ok(Vec::new());
             }
-            return Err(DbError::Corruption(
-                "unexpected read beyond crafted fake header".into(),
-            ));
+            let req_len = (end_inclusive as u128) - (start as u128) + 1;
+            let end_exclusive = start.saturating_add(u64::try_from(req_len).unwrap_or(u64::MAX));
+            self.fake_reads.lock().unwrap().push((start, end_exclusive));
+            if req_len > 64 * 1024 {
+                return Err(DbError::Io(std::io::Error::other(format!(
+                    "fake header store refused range read of {req_len} bytes at [{start}, {end_exclusive})"
+                ))));
+            }
+            let len = req_len as usize;
+            let mut buf = vec![0u8; len];
+            let hdr_len = hdr.len() as u64;
+            if start < hdr_len {
+                let s = start as usize;
+                let copy_len = ((hdr_len - start) as usize).min(len);
+                buf[..copy_len].copy_from_slice(&hdr[s..s + copy_len]);
+            }
+            return Ok(buf);
         }
         self.inner.get_range(key, start, end_inclusive)
     }
@@ -895,15 +911,39 @@ fn test_rt1_p0_4_ctseg_unbounded_dir_and_offset_overflow_rejected() {
         None,
     );
     let res = CustomTableStore::mount_from_object_store(store_4g.clone(), "p", Some(&mkey));
-    assert!(
-        matches!(res, Err(DbError::Corruption(_))),
-        "4 GiB dir_len MUST be rejected with Corruption"
-    );
+    match res {
+        Err(DbError::Corruption(msg)) => {
+            assert!(
+                msg.contains("directory length") && msg.contains("exceeds safety cap"),
+                "4 GiB dir_len MUST be rejected by the dir_len safety cap, got: {msg}"
+            );
+        }
+        Err(other) => panic!(
+            "4 GiB dir_len MUST be rejected with DbError::Corruption from dir_len safety cap, got: {other:?}"
+        ),
+        Ok(_) => panic!("4 GiB dir_len MUST be rejected with Corruption, but mount succeeded"),
+    }
     assert_eq!(
         store_4g.range_calls.load(Ordering::Relaxed),
-        1,
-        "MUST reject oversized dir_len before issuing directory Range-GET"
+        2,
+        "MUST issue only the fixed header+footer mount prefetch (2 range calls) before rejecting oversized dir_len"
     );
+    let recorded_reads = store_4g.fake_reads.lock().unwrap().clone();
+    assert_eq!(
+        recorded_reads.len(),
+        2,
+        "expected exactly the 2 fixed mount prefetch reads, got: {recorded_reads:?}"
+    );
+    for &(start, end) in &recorded_reads {
+        assert_ne!(
+            start, 64,
+            "MUST NOT issue a directory range read starting at offset 64: {recorded_reads:?}"
+        );
+        assert!(
+            end.saturating_sub(start) <= 8 * 1024,
+            "mount prefetch read [{start}, {end}) exceeded 8 KiB bound: {recorded_reads:?}"
+        );
+    }
 
     // 3B. Unchecked `u64` offset wraparound (`offset = u64::MAX - 16, compressed_len = 64`)
     let mut dir_wrap = Vec::new();
