@@ -2358,3 +2358,234 @@ fn datetime64_order_by_and_window_equal_instant_tie_break_is_deterministic() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn datetime64_storage_topk_zonemap_pruning_and_group_by_temporal_limit() {
+    let dir = temp_dir("dt64_topk_zm_gb_limit");
+    let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+
+    // 1. Storage row Top-K with zone-map segment pruning on declared DateTime64(3), including
+    //    pre-1970 negative epoch values and multi-segment disjoint ranges.
+    db.query(
+        "CREATE TABLE topk_zm_segs (id Int64, ts DateTime64(3)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    // Segment 1: pre-1970 (-86_400_000 ms = 1969-12-31T00:00:00Z)
+    db.query("INSERT INTO topk_zm_segs VALUES (1, -86400000), (2, -43200000)")
+        .unwrap();
+    db.custom_tables().flush_table("topk_zm_segs").unwrap();
+    // Segment 2: 2024
+    db.query("INSERT INTO topk_zm_segs VALUES (3, 1704067200000), (4, 1704153600000)")
+        .unwrap();
+    db.custom_tables().flush_table("topk_zm_segs").unwrap();
+    // Segment 3: 2025
+    db.query("INSERT INTO topk_zm_segs VALUES (5, 1735689600000), (6, 1735776000000)")
+        .unwrap();
+    db.custom_tables().flush_table("topk_zm_segs").unwrap();
+    // Segment 4: 2026
+    db.query("INSERT INTO topk_zm_segs VALUES (7, 1767225600000), (8, 1767312000000)")
+        .unwrap();
+    db.custom_tables().flush_table("topk_zm_segs").unwrap();
+
+    let desc1 = db
+        .query("SELECT id, ts FROM topk_zm_segs ORDER BY ts DESC LIMIT 1")
+        .unwrap()
+        .rows;
+    assert_eq!(desc1.len(), 1);
+    assert_eq!(desc1[0][0].as_i64(), Some(8));
+    let stats_desc = db.custom_tables().table_disk_stats("topk_zm_segs").unwrap();
+    assert_eq!(stats_desc.segment_count, 4);
+    assert!(
+        stats_desc.last_scan_segments_pruned >= 3,
+        "ORDER BY ts DESC LIMIT 1 must use O(k) storage Top-K with zone-map pruning, got pruned={}",
+        stats_desc.last_scan_segments_pruned
+    );
+
+    let asc1 = db
+        .query("SELECT id, ts FROM topk_zm_segs ORDER BY ts ASC LIMIT 1")
+        .unwrap()
+        .rows;
+    assert_eq!(asc1.len(), 1);
+    assert_eq!(asc1[0][0].as_i64(), Some(1), "pre-1970 negative epoch must sort first");
+    let stats_asc = db.custom_tables().table_disk_stats("topk_zm_segs").unwrap();
+    assert!(
+        stats_asc.last_scan_segments_pruned >= 3,
+        "ORDER BY ts ASC LIMIT 1 must prune later segments via signed zone-map bounds, got pruned={}",
+        stats_asc.last_scan_segments_pruned
+    );
+
+    // Multi-segment equal-instant tie-breaking under single-key and multi-key storage Top-K
+    // must match the exact prefix of the unlimited ORDER BY regardless of segment flush order.
+    let s_lo = "1970-01-01 00:00:00";
+    let s_mid = "1970-01-01T00:00:00Z";
+    let s_hi = "1970-01-01T02:00:00+02:00";
+    assert!(s_lo < s_mid && s_mid < s_hi);
+
+    db.query(
+        "CREATE TABLE topk_multi_tie (id Int64, ts DateTime64(3)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(&format!("INSERT INTO topk_multi_tie VALUES (2, '{s_hi}'), (1, '{s_mid}')"))
+        .unwrap();
+    db.custom_tables().flush_table("topk_multi_tie").unwrap();
+    db.query(&format!("INSERT INTO topk_multi_tie VALUES (2, '{s_lo}'), (3, '{s_lo}')"))
+        .unwrap();
+    db.custom_tables().flush_table("topk_multi_tie").unwrap();
+
+    for (base_q, lim) in [
+        ("SELECT id, ts FROM topk_multi_tie ORDER BY ts", 2),
+        ("SELECT id, ts FROM topk_multi_tie ORDER BY ts DESC", 2),
+        ("SELECT id, ts FROM topk_multi_tie ORDER BY ts, id", 2),
+        ("SELECT id, ts FROM topk_multi_tie ORDER BY ts, id", 3),
+        ("SELECT id, ts FROM topk_multi_tie ORDER BY ts DESC, id ASC", 2),
+        ("SELECT id, ts FROM topk_multi_tie ORDER BY ts DESC, id ASC", 3),
+    ] {
+        let full = db.query(base_q).unwrap().rows;
+        let limited = db.query(&format!("{base_q} LIMIT {lim}")).unwrap().rows;
+        assert_eq!(
+            limited,
+            full[..lim].to_vec(),
+            "storage Top-K LIMIT {lim} must match unlimited prefix for: {base_q}"
+        );
+    }
+
+    // 2. GROUP BY <temporal> ORDER BY ... LIMIT must NOT truncate groups in storage by raw
+    //    byte or raw integer order before instant sorting runs.
+    db.query(
+        "CREATE TABLE gb_dt64_str (k String, ts DateTime64(3)) ENGINE = MergeTree ORDER BY k",
+    )
+    .unwrap();
+    // '1970-01-01 02:00:00' (02:00Z) sorts BEFORE '1970-01-01T06:00:00+05:00' (01:00Z) in bytes
+    // (' ' < 'T'), but '1970-01-01T06:00:00+05:00' is an hour EARLIER in chronological instant!
+    db.query(
+        "INSERT INTO gb_dt64_str VALUES \
+         ('late_byte_small', '1970-01-01 02:00:00'), \
+         ('early_byte_large', '1970-01-01T06:00:00+05:00')",
+    )
+    .unwrap();
+
+    db.query(
+        "CREATE TABLE gb_dt_int (k String, ts DateTime) ENGINE = MergeTree ORDER BY k",
+    )
+    .unwrap();
+    // 1_700_000_001 (seconds = 1.700000001e18 ns) is numerically smaller than 1_700_000_000_000
+    // (millis = 1.700000000e18 ns), but 1 second LATER in chronological instant!
+    db.query(
+        "INSERT INTO gb_dt_int VALUES \
+         ('late_int_small', 1700000001), \
+         ('early_int_large', 1700000000000)",
+    )
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("gb_dt64_str").unwrap();
+            db.custom_tables().flush_table("gb_dt_int").unwrap();
+        }
+
+        // String DateTime64(3): GROUP BY ts ORDER BY ts [ASC|DESC] LIMIT 1
+        let str_full_asc = db
+            .query("SELECT ts, count() AS c FROM gb_dt64_str GROUP BY ts ORDER BY ts")
+            .unwrap()
+            .rows;
+        let str_lim_asc = db
+            .query("SELECT ts, count() AS c FROM gb_dt64_str GROUP BY ts ORDER BY ts LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(str_full_asc.len(), 2, "[{phase}] gb_dt64_str full ASC");
+        assert_eq!(
+            str_full_asc[0][0].as_str(),
+            Some("1970-01-01T06:00:00+05:00"),
+            "[{phase}] 01:00Z must sort before 02:00Z"
+        );
+        assert_eq!(
+            str_lim_asc,
+            str_full_asc[..1].to_vec(),
+            "[{phase}] GROUP BY ts ORDER BY ts LIMIT 1 must match unlimited first row"
+        );
+
+        let str_full_desc = db
+            .query("SELECT ts, count() AS c FROM gb_dt64_str GROUP BY ts ORDER BY ts DESC")
+            .unwrap()
+            .rows;
+        let str_lim_desc = db
+            .query("SELECT ts, count() AS c FROM gb_dt64_str GROUP BY ts ORDER BY ts DESC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            str_lim_desc,
+            str_full_desc[..1].to_vec(),
+            "[{phase}] GROUP BY ts ORDER BY ts DESC LIMIT 1 must match unlimited first row"
+        );
+
+        // GROUP BY k ORDER BY min(ts) LIMIT 1 and ORDER BY max(ts) DESC LIMIT 1
+        let min_full = db
+            .query("SELECT k, min(ts) AS m FROM gb_dt64_str GROUP BY k ORDER BY m")
+            .unwrap()
+            .rows;
+        let min_lim = db
+            .query("SELECT k, min(ts) AS m FROM gb_dt64_str GROUP BY k ORDER BY m LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(min_full[0][0].as_str(), Some("early_byte_large"));
+        assert_eq!(
+            min_lim,
+            min_full[..1].to_vec(),
+            "[{phase}] GROUP BY k ORDER BY min(ts) LIMIT 1 must match unlimited first row"
+        );
+
+        let max_full = db
+            .query("SELECT k, max(ts) AS m FROM gb_dt64_str GROUP BY k ORDER BY m DESC")
+            .unwrap()
+            .rows;
+        let max_lim = db
+            .query("SELECT k, max(ts) AS m FROM gb_dt64_str GROUP BY k ORDER BY m DESC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(max_full[0][0].as_str(), Some("late_byte_small"));
+        assert_eq!(
+            max_lim,
+            max_full[..1].to_vec(),
+            "[{phase}] GROUP BY k ORDER BY max(ts) DESC LIMIT 1 must match unlimited first row"
+        );
+
+        // Integer DateTime: GROUP BY ts ORDER BY ts [ASC|DESC] LIMIT 1 and ORDER BY min(ts) LIMIT 1
+        let int_full_asc = db
+            .query("SELECT ts, count() AS c FROM gb_dt_int GROUP BY ts ORDER BY ts")
+            .unwrap()
+            .rows;
+        let int_lim_asc = db
+            .query("SELECT ts, count() AS c FROM gb_dt_int GROUP BY ts ORDER BY ts LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(int_full_asc.len(), 2, "[{phase}] gb_dt_int full ASC");
+        assert_eq!(
+            int_full_asc[0][0].as_i64(),
+            Some(1_700_000_000_000),
+            "[{phase}] 1_700_000_000_000 ms (1.7e18 ns) must sort before 1_700_000_001 s"
+        );
+        assert_eq!(
+            int_lim_asc,
+            int_full_asc[..1].to_vec(),
+            "[{phase}] DateTime int GROUP BY ts ORDER BY ts LIMIT 1 must match unlimited"
+        );
+
+        let int_min_full = db
+            .query("SELECT k, min(ts) AS m FROM gb_dt_int GROUP BY k ORDER BY m")
+            .unwrap()
+            .rows;
+        let int_min_lim = db
+            .query("SELECT k, min(ts) AS m FROM gb_dt_int GROUP BY k ORDER BY m LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(int_min_full[0][0].as_str(), Some("early_int_large"));
+        assert_eq!(
+            int_min_lim,
+            int_min_full[..1].to_vec(),
+            "[{phase}] DateTime int GROUP BY k ORDER BY min(ts) LIMIT 1 must match unlimited"
+        );
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -16168,7 +16168,8 @@ impl CustomTableStore {
                 } else {
                     a.0.cmp(&b.0)
                 };
-                c.then_with(|| a.1.cmp(&b.1))
+                c.then_with(|| cmp_topk_key_temporal_tiebreak(&a.0, &b.0, desc))
+                    .then_with(|| a.1.cmp(&b.1))
             };
             if keyed.len() > limit {
                 keyed.select_nth_unstable_by(limit, cmp);
@@ -16335,7 +16336,10 @@ impl CustomTableStore {
                 } else {
                     key.cmp(&worst.key)
                 };
-                key_cmp.then_with(|| loc.cmp(&worst.loc)) == Ordering::Less
+                key_cmp
+                    .then_with(|| cmp_topk_key_temporal_tiebreak(key, &worst.key, desc))
+                    .then_with(|| loc.cmp(&worst.loc))
+                    == Ordering::Less
             };
 
         let push_candidate = |heap: &mut BinaryHeap<TopKHeapItem>,
@@ -16380,12 +16384,16 @@ impl CustomTableStore {
             }
         }
 
+        let order_temporal_v2 = order_is_temporal && !legacy_ct_temporal_apply();
         // Fix 2B: Detect when compacted (`clean_deduped == true`) segments are strictly sorted
         // ascending by `order_col` on all surviving rows:
         // - Case 1: `order_col == schema.order_by[0]` (case-insensitive)
         // - Case 2: `order_col == schema.order_by[1]` AND `preds` pins `schema.order_by[0]`
         //   with an exact `EqStr` / non-NaN `EqNum` (e.g., `ServiceName = 'cart'` in Q73/Q68/Q72).
+        // Skip for level-2 temporal ordering because on-disk layout sort is context-free and does
+        // not apply signed pre-1970 instant order or raw temporal tie-breaking.
         let sorted_tail_pin_col_idx: Option<Option<usize>> = if state.clean_deduped
+            && !order_temporal_v2
             && !state.schema.order_by.is_empty()
         {
             if state.schema.order_by[0].eq_ignore_ascii_case(&ord_def.name) {
@@ -16456,7 +16464,14 @@ impl CustomTableStore {
                                 si64.fetch_min(wi, AtomicOrdering::Relaxed);
                             }
                         }
-                        TopKKey::TsNs(wns) if order_is_temporal => {
+                        TopKKey::Temporal(Some(wns), _) if order_temporal_v2 => {
+                            if desc {
+                                si64.fetch_max(wns, AtomicOrdering::Relaxed);
+                            } else {
+                                si64.fetch_min(wns, AtomicOrdering::Relaxed);
+                            }
+                        }
+                        TopKKey::TsNs(wns) if order_is_temporal && !order_temporal_v2 => {
                             if desc {
                                 sns.fetch_max(wns, AtomicOrdering::Relaxed);
                             } else {
@@ -16970,7 +16985,33 @@ impl CustomTableStore {
                                         let key = match val_opt {
                                             None => TopKKey::Null,
                                             Some(v) => {
-                                                if order_is_temporal {
+                                                if order_temporal_v2 {
+                                                    let ns_opt = order_tkind.i64_to_ns_signed(v);
+                                                    if let Some(ns) = ns_opt {
+                                                        if (desc && ns < cur_i64_th)
+                                                            || (!desc && ns > cur_i64_th)
+                                                        {
+                                                            return;
+                                                        }
+                                                        if target_heap.len() >= limit
+                                                            && let TopKKey::Temporal(Some(wns), _) =
+                                                                target_heap.peek().unwrap().key
+                                                        {
+                                                            let reject = if desc {
+                                                                ns < wns
+                                                            } else {
+                                                                ns > wns
+                                                            };
+                                                            if reject {
+                                                                return;
+                                                            }
+                                                        }
+                                                    }
+                                                    TopKKey::Temporal(
+                                                        ns_opt,
+                                                        Some(TemporalRawTie::Int(v)),
+                                                    )
+                                                } else if order_is_temporal {
                                                     if let Some(ns) = order_tkind.i64_to_ns_u64(v) {
                                                         if (desc && ns < cur_ns_th)
                                                             || (!desc && ns > cur_ns_th)
@@ -17036,7 +17077,27 @@ impl CustomTableStore {
                                                             cur_i64_th = cur_i64_th.min(wi);
                                                         }
                                                     }
-                                                    TopKKey::TsNs(wns) if order_is_temporal => {
+                                                    TopKKey::Temporal(Some(wns), _)
+                                                        if order_temporal_v2 =>
+                                                    {
+                                                        if desc {
+                                                            si64.fetch_max(
+                                                                wns,
+                                                                AtomicOrdering::Relaxed,
+                                                            );
+                                                            cur_i64_th = cur_i64_th.max(wns);
+                                                        } else {
+                                                            si64.fetch_min(
+                                                                wns,
+                                                                AtomicOrdering::Relaxed,
+                                                            );
+                                                            cur_i64_th = cur_i64_th.min(wns);
+                                                        }
+                                                    }
+                                                    TopKKey::TsNs(wns)
+                                                        if order_is_temporal
+                                                            && !order_temporal_v2 =>
+                                                    {
                                                         if desc {
                                                             sns.fetch_max(
                                                                 wns,
@@ -17091,8 +17152,27 @@ impl CustomTableStore {
 
                                 let workers = ct_worker_count().min(groups.len());
                                 if allow_inner_parallel && workers >= 2 && ord_surviving.len() >= 4096 {
+                                    let init_signed_thresh =
+                                        if order_temporal_v2 && target_heap.len() >= limit {
+                                            if let TopKKey::Temporal(Some(wns), _) =
+                                                target_heap.peek().unwrap().key
+                                            {
+                                                wns
+                                            } else if desc {
+                                                i64::MIN
+                                            } else {
+                                                i64::MAX
+                                            }
+                                        } else if desc {
+                                            i64::MIN
+                                        } else {
+                                            i64::MAX
+                                        };
                                     let init_thresh =
-                                        if order_is_temporal && target_heap.len() >= limit {
+                                        if order_is_temporal
+                                            && !order_temporal_v2
+                                            && target_heap.len() >= limit
+                                        {
                                             if let TopKKey::TsNs(wns) =
                                                 target_heap.peek().unwrap().key
                                             {
@@ -17107,10 +17187,12 @@ impl CustomTableStore {
                                         } else {
                                             u64::MAX
                                         };
+                                    let shared_signed_thresh = AtomicI64::new(init_signed_thresh);
                                     let shared_ns_thresh = AtomicU64::new(init_thresh);
                                     let next_grp = AtomicUsize::new(0);
                                     let view_ref = &view;
                                     let groups_ref = groups.as_slice();
+                                    let signed_thresh_ref = &shared_signed_thresh;
                                     let thresh_ref = &shared_ns_thresh;
                                     let next_ref = &next_grp;
 
@@ -17128,6 +17210,8 @@ impl CustomTableStore {
                                                 }
                                                 let (t, rows_in_tile) = groups_ref[gi];
                                                 cursor.reset_for_tile(view_ref, t, t * tile_rows);
+                                                let mut cur_signed_th =
+                                                    signed_thresh_ref.load(AtomicOrdering::Relaxed);
                                                 let mut cur_thresh =
                                                     thresh_ref.load(AtomicOrdering::Relaxed);
                                                 for &row_idx in rows_in_tile {
@@ -17135,7 +17219,34 @@ impl CustomTableStore {
                                                     let key = match bytes_opt {
                                                         None => TopKKey::Null,
                                                         Some(b) => {
-                                                            if order_is_temporal {
+                                                            if order_temporal_v2 {
+                                                                let s = std::str::from_utf8(b)
+                                                                    .map_err(|e| {
+                                                                        DbError::Corruption(
+                                                                            e.to_string(),
+                                                                        )
+                                                                    })?;
+                                                                let ns_opt =
+                                                                    order_tkind.str_to_ns_signed(s);
+                                                                if let Some(ns) = ns_opt {
+                                                                    if (desc && ns < cur_signed_th)
+                                                                        || (!desc
+                                                                            && ns > cur_signed_th)
+                                                                    {
+                                                                        continue;
+                                                                    }
+                                                                } else if desc
+                                                                    && cur_signed_th > i64::MIN
+                                                                {
+                                                                    continue;
+                                                                }
+                                                                TopKKey::Temporal(
+                                                                    ns_opt,
+                                                                    Some(TemporalRawTie::Str(
+                                                                        s.to_string(),
+                                                                    )),
+                                                                )
+                                                            } else if order_is_temporal {
                                                                 if let Some(ns) =
                                                                     timestamp_bytes_to_ns_fast(
                                                                         b,
@@ -17193,23 +17304,48 @@ impl CustomTableStore {
                                                     };
                                                     if local_heap.len() < limit {
                                                         local_heap.push(item);
-                                                        if order_is_temporal
-                                                            && local_heap.len() == limit
-                                                            && let TopKKey::TsNs(lw) =
-                                                                local_heap.peek().unwrap().key
-                                                        {
-                                                            if desc {
-                                                                thresh_ref.fetch_max(
-                                                                    lw,
-                                                                    AtomicOrdering::Relaxed,
-                                                                );
-                                                                cur_thresh = cur_thresh.max(lw);
-                                                            } else {
-                                                                thresh_ref.fetch_min(
-                                                                    lw,
-                                                                    AtomicOrdering::Relaxed,
-                                                                );
-                                                                cur_thresh = cur_thresh.min(lw);
+                                                        if local_heap.len() == limit {
+                                                            match local_heap.peek().unwrap().key {
+                                                                TopKKey::Temporal(Some(lw), _)
+                                                                    if order_temporal_v2 =>
+                                                                {
+                                                                    if desc {
+                                                                        signed_thresh_ref.fetch_max(
+                                                                            lw,
+                                                                            AtomicOrdering::Relaxed,
+                                                                        );
+                                                                        cur_signed_th =
+                                                                            cur_signed_th.max(lw);
+                                                                    } else {
+                                                                        signed_thresh_ref.fetch_min(
+                                                                            lw,
+                                                                            AtomicOrdering::Relaxed,
+                                                                        );
+                                                                        cur_signed_th =
+                                                                            cur_signed_th.min(lw);
+                                                                    }
+                                                                }
+                                                                TopKKey::TsNs(lw)
+                                                                    if order_is_temporal
+                                                                        && !order_temporal_v2 =>
+                                                                {
+                                                                    if desc {
+                                                                        thresh_ref.fetch_max(
+                                                                            lw,
+                                                                            AtomicOrdering::Relaxed,
+                                                                        );
+                                                                        cur_thresh =
+                                                                            cur_thresh.max(lw);
+                                                                    } else {
+                                                                        thresh_ref.fetch_min(
+                                                                            lw,
+                                                                            AtomicOrdering::Relaxed,
+                                                                        );
+                                                                        cur_thresh =
+                                                                            cur_thresh.min(lw);
+                                                                    }
+                                                                }
+                                                                _ => {}
                                                             }
                                                         }
                                                     } else if let Some(worst) = local_heap.peek()
@@ -17217,23 +17353,47 @@ impl CustomTableStore {
                                                     {
                                                         local_heap.pop();
                                                         local_heap.push(item);
-                                                        if order_is_temporal
-                                                            && let TopKKey::TsNs(lw) =
-                                                                local_heap.peek().unwrap().key
-                                                        {
-                                                            if desc {
-                                                                thresh_ref.fetch_max(
-                                                                    lw,
-                                                                    AtomicOrdering::Relaxed,
-                                                                );
-                                                                cur_thresh = cur_thresh.max(lw);
-                                                            } else {
-                                                                thresh_ref.fetch_min(
-                                                                    lw,
-                                                                    AtomicOrdering::Relaxed,
-                                                                );
-                                                                cur_thresh = cur_thresh.min(lw);
+                                                        match local_heap.peek().unwrap().key {
+                                                            TopKKey::Temporal(Some(lw), _)
+                                                                if order_temporal_v2 =>
+                                                            {
+                                                                if desc {
+                                                                    signed_thresh_ref.fetch_max(
+                                                                        lw,
+                                                                        AtomicOrdering::Relaxed,
+                                                                    );
+                                                                    cur_signed_th =
+                                                                        cur_signed_th.max(lw);
+                                                                } else {
+                                                                    signed_thresh_ref.fetch_min(
+                                                                        lw,
+                                                                        AtomicOrdering::Relaxed,
+                                                                    );
+                                                                    cur_signed_th =
+                                                                        cur_signed_th.min(lw);
+                                                                }
                                                             }
+                                                            TopKKey::TsNs(lw)
+                                                                if order_is_temporal
+                                                                    && !order_temporal_v2 =>
+                                                            {
+                                                                if desc {
+                                                                    thresh_ref.fetch_max(
+                                                                        lw,
+                                                                        AtomicOrdering::Relaxed,
+                                                                    );
+                                                                    cur_thresh =
+                                                                        cur_thresh.max(lw);
+                                                                } else {
+                                                                    thresh_ref.fetch_min(
+                                                                        lw,
+                                                                        AtomicOrdering::Relaxed,
+                                                                    );
+                                                                    cur_thresh =
+                                                                        cur_thresh.min(lw);
+                                                                }
+                                                            }
+                                                            _ => {}
                                                         }
                                                     }
                                                 }
@@ -17259,6 +17419,9 @@ impl CustomTableStore {
                                     let mut ts_cache: Option<([u8; 16], u64)> = None;
                                     for (t, rows_in_tile) in groups {
                                         cursor.reset_for_tile(&view, t, t * tile_rows);
+                                        let mut cur_i64_th = shared_thresh
+                                            .map(|(s, _)| s.load(AtomicOrdering::Relaxed))
+                                            .unwrap_or(if desc { i64::MIN } else { i64::MAX });
                                         let mut cur_ns_th = shared_thresh
                                             .map(|(_, s)| s.load(AtomicOrdering::Relaxed))
                                             .unwrap_or(if desc { 0u64 } else { u64::MAX });
@@ -17267,7 +17430,51 @@ impl CustomTableStore {
                                             let key = match bytes_opt {
                                                 None => TopKKey::Null,
                                                 Some(b) => {
-                                                    if order_is_temporal {
+                                                    if order_temporal_v2 {
+                                                        let s = std::str::from_utf8(b)
+                                                            .map_err(|e| {
+                                                                DbError::Corruption(e.to_string())
+                                                            })?;
+                                                        let ns_opt =
+                                                            order_tkind.str_to_ns_signed(s);
+                                                        if let Some(ns) = ns_opt {
+                                                            if (desc && ns < cur_i64_th)
+                                                                || (!desc && ns > cur_i64_th)
+                                                            {
+                                                                continue;
+                                                            }
+                                                            if target_heap.len() >= limit
+                                                                && let TopKKey::Temporal(
+                                                                    Some(wns),
+                                                                    _,
+                                                                ) =
+                                                                    target_heap.peek().unwrap().key
+                                                            {
+                                                                let reject = if desc {
+                                                                    ns < wns
+                                                                } else {
+                                                                    ns > wns
+                                                                };
+                                                                if reject {
+                                                                    continue;
+                                                                }
+                                                            }
+                                                        } else if desc
+                                                            && target_heap.len() >= limit
+                                                            && matches!(
+                                                                target_heap.peek().unwrap().key,
+                                                                TopKKey::Temporal(Some(_), _)
+                                                            )
+                                                        {
+                                                            continue;
+                                                        }
+                                                        TopKKey::Temporal(
+                                                            ns_opt,
+                                                            Some(TemporalRawTie::Str(
+                                                                s.to_string(),
+                                                            )),
+                                                        )
+                                                    } else if order_is_temporal {
                                                         if let Some(ns) =
                                                             timestamp_bytes_to_ns_fast(
                                                                 b,
@@ -17329,18 +17536,46 @@ impl CustomTableStore {
                                             let loc = TopKLoc::Segment(seg_idx, row_idx);
                                             if can_beat_heap(target_heap, &key, loc, desc) {
                                                 push_candidate(target_heap, key, loc, desc);
-                                                if let Some((_, sns)) = shared_thresh
-                                                    && order_is_temporal
+                                                if let Some((si64, sns)) = shared_thresh
                                                     && target_heap.len() >= limit
-                                                    && let TopKKey::TsNs(wns) =
-                                                        target_heap.peek().unwrap().key
                                                 {
-                                                    if desc {
-                                                        sns.fetch_max(wns, AtomicOrdering::Relaxed);
-                                                        cur_ns_th = cur_ns_th.max(wns);
-                                                    } else {
-                                                        sns.fetch_min(wns, AtomicOrdering::Relaxed);
-                                                        cur_ns_th = cur_ns_th.min(wns);
+                                                    match target_heap.peek().unwrap().key {
+                                                        TopKKey::Temporal(Some(wns), _)
+                                                            if order_temporal_v2 =>
+                                                        {
+                                                            if desc {
+                                                                si64.fetch_max(
+                                                                    wns,
+                                                                    AtomicOrdering::Relaxed,
+                                                                );
+                                                                cur_i64_th = cur_i64_th.max(wns);
+                                                            } else {
+                                                                si64.fetch_min(
+                                                                    wns,
+                                                                    AtomicOrdering::Relaxed,
+                                                                );
+                                                                cur_i64_th = cur_i64_th.min(wns);
+                                                            }
+                                                        }
+                                                        TopKKey::TsNs(wns)
+                                                            if order_is_temporal
+                                                                && !order_temporal_v2 =>
+                                                        {
+                                                            if desc {
+                                                                sns.fetch_max(
+                                                                    wns,
+                                                                    AtomicOrdering::Relaxed,
+                                                                );
+                                                                cur_ns_th = cur_ns_th.max(wns);
+                                                            } else {
+                                                                sns.fetch_min(
+                                                                    wns,
+                                                                    AtomicOrdering::Relaxed,
+                                                                );
+                                                                cur_ns_th = cur_ns_th.min(wns);
+                                                            }
+                                                        }
+                                                        _ => {}
                                                     }
                                                 }
                                             }
@@ -17372,6 +17607,9 @@ impl CustomTableStore {
                                 let mut lex_bound = compute_lex_bound(target_heap);
                                 let mut code_reader = CachedDictCodeBlockReader::new();
                                 let mut ts_cache: Option<([u8; 16], u64)> = None;
+                                let mut cur_i64_th = shared_thresh
+                                    .map(|(s, _)| s.load(AtomicOrdering::Relaxed))
+                                    .unwrap_or(if desc { i64::MIN } else { i64::MAX });
                                 let mut cur_ns_th = shared_thresh
                                     .map(|(_, s)| s.load(AtomicOrdering::Relaxed))
                                     .unwrap_or(if desc { 0u64 } else { u64::MAX });
@@ -17386,7 +17624,44 @@ impl CustomTableStore {
                                                 return Ok(());
                                             }
                                             let b = dict[ci];
-                                            if order_is_temporal {
+                                            if order_temporal_v2 {
+                                                let s = std::str::from_utf8(b).map_err(|e| {
+                                                    DbError::Corruption(e.to_string())
+                                                })?;
+                                                let ns_opt = order_tkind.str_to_ns_signed(s);
+                                                if let Some(ns) = ns_opt {
+                                                    if (desc && ns < cur_i64_th)
+                                                        || (!desc && ns > cur_i64_th)
+                                                    {
+                                                        return Ok(());
+                                                    }
+                                                    if target_heap.len() >= limit
+                                                        && let TopKKey::Temporal(Some(wns), _) =
+                                                            target_heap.peek().unwrap().key
+                                                    {
+                                                        let reject = if desc {
+                                                            ns < wns
+                                                        } else {
+                                                            ns > wns
+                                                        };
+                                                        if reject {
+                                                            return Ok(());
+                                                        }
+                                                    }
+                                                } else if desc
+                                                    && target_heap.len() >= limit
+                                                    && matches!(
+                                                        target_heap.peek().unwrap().key,
+                                                        TopKKey::Temporal(Some(_), _)
+                                                    )
+                                                {
+                                                    return Ok(());
+                                                }
+                                                TopKKey::Temporal(
+                                                    ns_opt,
+                                                    Some(TemporalRawTie::Str(s.to_string())),
+                                                )
+                                            } else if order_is_temporal {
                                                 if let Some(ns) =
                                                     timestamp_bytes_to_ns_fast(b, &mut ts_cache)
                                                 {
@@ -17443,18 +17718,39 @@ impl CustomTableStore {
                                         push_candidate(target_heap, key, loc, desc);
                                         if lex_sorted {
                                             lex_bound = compute_lex_bound(target_heap);
-                                        } else if let Some((_, sns)) = shared_thresh
-                                            && order_is_temporal
+                                        } else if let Some((si64, sns)) = shared_thresh
                                             && target_heap.len() >= limit
-                                            && let TopKKey::TsNs(wns) =
-                                                target_heap.peek().unwrap().key
                                         {
-                                            if desc {
-                                                sns.fetch_max(wns, AtomicOrdering::Relaxed);
-                                                cur_ns_th = cur_ns_th.max(wns);
-                                            } else {
-                                                sns.fetch_min(wns, AtomicOrdering::Relaxed);
-                                                cur_ns_th = cur_ns_th.min(wns);
+                                            match target_heap.peek().unwrap().key {
+                                                TopKKey::Temporal(Some(wns), _)
+                                                    if order_temporal_v2 =>
+                                                {
+                                                    if desc {
+                                                        si64.fetch_max(
+                                                            wns,
+                                                            AtomicOrdering::Relaxed,
+                                                        );
+                                                        cur_i64_th = cur_i64_th.max(wns);
+                                                    } else {
+                                                        si64.fetch_min(
+                                                            wns,
+                                                            AtomicOrdering::Relaxed,
+                                                        );
+                                                        cur_i64_th = cur_i64_th.min(wns);
+                                                    }
+                                                }
+                                                TopKKey::TsNs(wns)
+                                                    if order_is_temporal && !order_temporal_v2 =>
+                                                {
+                                                    if desc {
+                                                        sns.fetch_max(wns, AtomicOrdering::Relaxed);
+                                                        cur_ns_th = cur_ns_th.max(wns);
+                                                    } else {
+                                                        sns.fetch_min(wns, AtomicOrdering::Relaxed);
+                                                        cur_ns_th = cur_ns_th.min(wns);
+                                                    }
+                                                }
+                                                _ => {}
                                             }
                                         }
                                     }
@@ -17475,7 +17771,12 @@ impl CustomTableStore {
                                     let key = match view.f64_at(row_idx) {
                                         None => TopKKey::Null,
                                         Some(f) => {
-                                            if order_is_temporal
+                                            if order_temporal_v2 {
+                                                TopKKey::Temporal(
+                                                    order_tkind.f64_to_ns_signed(f),
+                                                    Some(TemporalRawTie::Float(f)),
+                                                )
+                                            } else if order_is_temporal
                                                 && let Some(ns) = order_tkind.f64_to_ns_u64(f)
                                             {
                                                 TopKKey::TsNs(ns)
@@ -17667,12 +17968,18 @@ impl CustomTableStore {
                     && let TopKKey::Int(wi) = heap.peek().unwrap().key
                 {
                     wi
+                } else if order_temporal_v2
+                    && heap.len() >= limit
+                    && let TopKKey::Temporal(Some(wns), _) = heap.peek().unwrap().key
+                {
+                    wns
                 } else if desc {
                     i64::MIN
                 } else {
                     i64::MAX
                 };
                 let init_ns = if order_is_temporal
+                    && !order_temporal_v2
                     && heap.len() >= limit
                     && let TopKKey::TsNs(wns) = heap.peek().unwrap().key
                 {
@@ -17718,7 +18025,17 @@ impl CustomTableStore {
                             let (seg_idx, ref bound_opt, all_non_null) = cands_ref[cand_pos];
                             if let Some(seg_bound) = bound_opt {
                                 match *seg_bound {
-                                    TopKKey::TsNs(sb) if order_is_temporal => {
+                                    TopKKey::Temporal(Some(sb), _) if order_temporal_v2 => {
+                                        let cur = si64_ref.load(AtomicOrdering::Relaxed);
+                                        if (desc && sb < cur) || (!desc && all_non_null && sb > cur)
+                                        {
+                                            local_pruned += 1;
+                                            continue;
+                                        }
+                                    }
+                                    TopKKey::TsNs(sb)
+                                        if order_is_temporal && !order_temporal_v2 =>
+                                    {
                                         let cur = sns_ref.load(AtomicOrdering::Relaxed);
                                         if (desc && sb < cur) || (!desc && all_non_null && sb > cur)
                                         {
@@ -18012,6 +18329,12 @@ impl CustomTableStore {
                         return c;
                     }
                 }
+                for (i, &(desc, _)) in specs_ref.iter().enumerate() {
+                    let c = cmp_topk_key_temporal_tiebreak(&a.0[i], &b.0[i], desc);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
                 a.1.cmp(&b.1)
             };
             if keyed.len() > limit {
@@ -18046,6 +18369,8 @@ impl CustomTableStore {
         let (desc0, nf0) = specs[0];
         let tkind0 = ord_temporal_kinds[0];
         let is_temp0 = tkind0.is_temporal();
+        let is_temp_v2_all = !legacy_ct_temporal_apply();
+        let is_temp_v2_0 = is_temp0 && is_temp_v2_all;
 
         let proj_set = resolve_needed_col_set(&state.schema, needed_cols);
         let kr = self.key_ring_clone();
@@ -18228,7 +18553,14 @@ impl CustomTableStore {
                                 si64.fetch_min(wi, AtomicOrdering::Relaxed);
                             }
                         }
-                        TopKKey::TsNs(wns) if is_temp0 => {
+                        TopKKey::Temporal(Some(wns), _) if is_temp_v2_0 => {
+                            if desc0 {
+                                si64.fetch_max(wns, AtomicOrdering::Relaxed);
+                            } else {
+                                si64.fetch_min(wns, AtomicOrdering::Relaxed);
+                            }
+                        }
+                        TopKKey::TsNs(wns) if is_temp0 && !is_temp_v2_0 => {
                             if desc0 {
                                 sns.fetch_max(wns, AtomicOrdering::Relaxed);
                             } else {
@@ -18448,7 +18780,36 @@ impl CustomTableStore {
                                         i64_reader.get(&view0, row_idx, row_count)
                                     };
                                     if let Some(v) = val_opt {
-                                        if is_temp0 {
+                                        if is_temp_v2_0 {
+                                            let ns_opt = tkind0.i64_to_ns_signed(v);
+                                            if let Some(ns) = ns_opt {
+                                                if (desc0 && ns < cur_i64_th)
+                                                    || (!desc0 && ns > cur_i64_th)
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(TopKKey::Temporal(Some(wns), _)) =
+                                                    p0_thresh
+                                                {
+                                                    let reject = if desc0 {
+                                                        ns < wns
+                                                    } else {
+                                                        ns > wns
+                                                    };
+                                                    if reject {
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                            maybe_keep_k0(
+                                                &mut p0_thresh,
+                                                row_idx,
+                                                TopKKey::Temporal(
+                                                    ns_opt,
+                                                    Some(TemporalRawTie::Int(v)),
+                                                ),
+                                            );
+                                        } else if is_temp0 {
                                             if let Some(ns) = tkind0.i64_to_ns_u64(v) {
                                                 if (desc0 && ns < cur_ns_th)
                                                     || (!desc0 && ns > cur_ns_th)
@@ -18516,7 +18877,38 @@ impl CustomTableStore {
                                 let key = match cursor.bytes_at(row_idx)? {
                                     None => TopKKey::Null,
                                     Some(b) => {
-                                        if is_temp0
+                                        if is_temp_v2_0 {
+                                            let s = std::str::from_utf8(b)
+                                                .map_err(|e| DbError::Corruption(e.to_string()))?;
+                                            let ns_opt = tkind0.str_to_ns_signed(s);
+                                            if let Some(ns) = ns_opt {
+                                                if (desc0 && ns < cur_i64_th)
+                                                    || (!desc0 && ns > cur_i64_th)
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(TopKKey::Temporal(Some(wns), _)) =
+                                                    p0_thresh
+                                                {
+                                                    let reject =
+                                                        if desc0 { ns < wns } else { ns > wns };
+                                                    if reject {
+                                                        continue;
+                                                    }
+                                                }
+                                            } else if desc0
+                                                && matches!(
+                                                    p0_thresh,
+                                                    Some(TopKKey::Temporal(Some(_), _))
+                                                )
+                                            {
+                                                continue;
+                                            }
+                                            TopKKey::Temporal(
+                                                ns_opt,
+                                                Some(TemporalRawTie::Str(s.to_string())),
+                                            )
+                                        } else if is_temp0
                                             && let Some(ns) =
                                                 timestamp_bytes_to_ns_fast(b, &mut ts_cache)
                                         {
@@ -18566,7 +18958,38 @@ impl CustomTableStore {
                                     None => TopKKey::Null,
                                     Some(ci) => {
                                         let b = dict[ci];
-                                        if is_temp0
+                                        if is_temp_v2_0 {
+                                            let s = std::str::from_utf8(b)
+                                                .map_err(|e| DbError::Corruption(e.to_string()))?;
+                                            let ns_opt = tkind0.str_to_ns_signed(s);
+                                            if let Some(ns) = ns_opt {
+                                                if (desc0 && ns < cur_i64_th)
+                                                    || (!desc0 && ns > cur_i64_th)
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(TopKKey::Temporal(Some(wns), _)) =
+                                                    p0_thresh
+                                                {
+                                                    let reject =
+                                                        if desc0 { ns < wns } else { ns > wns };
+                                                    if reject {
+                                                        continue;
+                                                    }
+                                                }
+                                            } else if desc0
+                                                && matches!(
+                                                    p0_thresh,
+                                                    Some(TopKKey::Temporal(Some(_), _))
+                                                )
+                                            {
+                                                continue;
+                                            }
+                                            TopKKey::Temporal(
+                                                ns_opt,
+                                                Some(TemporalRawTie::Str(s.to_string())),
+                                            )
+                                        } else if is_temp0
                                             && let Some(ns) =
                                                 timestamp_bytes_to_ns_fast(b, &mut ts_cache)
                                         {
@@ -18612,7 +19035,12 @@ impl CustomTableStore {
                                 let key = match view0.f64_at(row_idx) {
                                     None => TopKKey::Null,
                                     Some(f) => {
-                                        if is_temp0
+                                        if is_temp_v2_0 {
+                                            TopKKey::Temporal(
+                                                tkind0.f64_to_ns_signed(f),
+                                                Some(TemporalRawTie::Float(f)),
+                                            )
+                                        } else if is_temp0
                                             && let Some(ns) = tkind0.f64_to_ns_u64(f)
                                         {
                                             TopKKey::TsNs(ns)
@@ -18631,9 +19059,12 @@ impl CustomTableStore {
                                 }) {
                                     TopKKey::Null
                                 } else {
-                                    TopKKey::Bool(
-                                        (val_bm[row_idx >> 3] & (1u8 << (row_idx & 7))) != 0,
-                                    )
+                                    let b = (val_bm[row_idx >> 3] & (1u8 << (row_idx & 7))) != 0;
+                                    if is_temp_v2_0 {
+                                        TopKKey::Temporal(None, Some(TemporalRawTie::Bool(b)))
+                                    } else {
+                                        TopKKey::Bool(b)
+                                    }
                                 };
                                 maybe_keep_k0(&mut p0_thresh, row_idx, key);
                             }
@@ -18756,11 +19187,20 @@ impl CustomTableStore {
                             for (ti, src) in tie_views.iter().enumerate() {
                                 let tk_kind = ord_tkinds_ref[ti + 1];
                                 let is_t = tk_kind.is_temporal();
+                                let is_t_v2 = is_t && is_temp_v2_all;
                                 let tk = match src {
                                     TieColSource::SparseStrs(vals) => match vals[cand_pos] {
                                         None => TopKKey::Null,
                                         Some(b) => {
-                                            if is_t
+                                            if is_t_v2 {
+                                                let s = std::str::from_utf8(b).map_err(|e| {
+                                                    DbError::Corruption(e.to_string())
+                                                })?;
+                                                TopKKey::Temporal(
+                                                    tk_kind.str_to_ns_signed(s),
+                                                    Some(TemporalRawTie::Str(s.to_string())),
+                                                )
+                                            } else if is_t
                                                 && let Some(ns) = timestamp_bytes_to_ns_fast(
                                                     b,
                                                     &mut ts_caches[ti],
@@ -18780,7 +19220,12 @@ impl CustomTableStore {
                                             match v.int_at(row_idx) {
                                                 None => TopKKey::Null,
                                                 Some(iv) => {
-                                                    if is_t
+                                                    if is_t_v2 {
+                                                        TopKKey::Temporal(
+                                                            tk_kind.i64_to_ns_signed(iv),
+                                                            Some(TemporalRawTie::Int(iv)),
+                                                        )
+                                                    } else if is_t
                                                         && let Some(ns) = tk_kind.i64_to_ns_u64(iv)
                                                     {
                                                         TopKKey::TsNs(ns)
@@ -18794,7 +19239,12 @@ impl CustomTableStore {
                                         | CtBlockView::Float64Alp(_) => match v.f64_at(row_idx) {
                                             None => TopKKey::Null,
                                             Some(fv) => {
-                                                if is_t
+                                                if is_t_v2 {
+                                                    TopKKey::Temporal(
+                                                        tk_kind.f64_to_ns_signed(fv),
+                                                        Some(TemporalRawTie::Float(fv)),
+                                                    )
+                                                } else if is_t
                                                     && let Some(ns) = tk_kind.f64_to_ns_u64(fv)
                                                 {
                                                     TopKKey::TsNs(ns)
@@ -18809,17 +19259,35 @@ impl CustomTableStore {
                                             }) {
                                                 TopKKey::Null
                                             } else {
-                                                TopKKey::Bool(
-                                                    (val_bm[row_idx >> 3] & (1u8 << (row_idx & 7)))
-                                                        != 0,
-                                                )
+                                                let b = (val_bm[row_idx >> 3]
+                                                    & (1u8 << (row_idx & 7)))
+                                                    != 0;
+                                                if is_t_v2 {
+                                                    TopKKey::Temporal(
+                                                        None,
+                                                        Some(TemporalRawTie::Bool(b)),
+                                                    )
+                                                } else {
+                                                    TopKKey::Bool(b)
+                                                }
                                             }
                                         }
                                         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
                                             match v.dict_bytes_at(row_idx)? {
                                                 None => TopKKey::Null,
                                                 Some(b) => {
-                                                    if is_t
+                                                    if is_t_v2 {
+                                                        let s =
+                                                            std::str::from_utf8(b).map_err(|e| {
+                                                                DbError::Corruption(e.to_string())
+                                                            })?;
+                                                        TopKKey::Temporal(
+                                                            tk_kind.str_to_ns_signed(s),
+                                                            Some(TemporalRawTie::Str(
+                                                                s.to_string(),
+                                                            )),
+                                                        )
+                                                    } else if is_t
                                                         && let Some(ns) = timestamp_bytes_to_ns_fast(
                                                             b,
                                                             &mut ts_caches[ti],
@@ -18849,7 +19317,18 @@ impl CustomTableStore {
                                             match tie_cursors[ti].1.bytes_at(row_idx)? {
                                                 None => TopKKey::Null,
                                                 Some(b) => {
-                                                    if is_t
+                                                    if is_t_v2 {
+                                                        let s =
+                                                            std::str::from_utf8(b).map_err(|e| {
+                                                                DbError::Corruption(e.to_string())
+                                                            })?;
+                                                        TopKKey::Temporal(
+                                                            tk_kind.str_to_ns_signed(s),
+                                                            Some(TemporalRawTie::Str(
+                                                                s.to_string(),
+                                                            )),
+                                                        )
+                                                    } else if is_t
                                                         && let Some(ns) = timestamp_bytes_to_ns_fast(
                                                             b,
                                                             &mut ts_caches[ti],
@@ -19012,12 +19491,18 @@ impl CustomTableStore {
                     && let TopKKey::Int(wi) = heap.peek().unwrap().keys[0]
                 {
                     wi
+                } else if is_temp_v2_0
+                    && heap.len() >= limit
+                    && let TopKKey::Temporal(Some(wns), _) = heap.peek().unwrap().keys[0]
+                {
+                    wns
                 } else if desc0 {
                     i64::MIN
                 } else {
                     i64::MAX
                 };
                 let init_ns = if is_temp0
+                    && !is_temp_v2_0
                     && heap.len() >= limit
                     && let TopKKey::TsNs(wns) = heap.peek().unwrap().keys[0]
                 {
@@ -19062,7 +19547,22 @@ impl CustomTableStore {
                         let (seg_idx, ref bound_opt, all_non_null0) = cands_ref[cand_pos];
                         if let Some(seg_bound) = bound_opt {
                             match *seg_bound {
-                                TopKKey::TsNs(sb) if is_temp0 => {
+                                TopKKey::Temporal(Some(sb), _) if is_temp_v2_0 => {
+                                    let cur = si64_ref.load(AtomicOrdering::Relaxed);
+                                    let bound_worse = if desc0 { sb < cur } else { sb > cur };
+                                    let nulls_safe = all_non_null0
+                                        || cmp_topk_key_dir(
+                                            &TopKKey::Null,
+                                            &TopKKey::Temporal(Some(cur), None),
+                                            desc0,
+                                            nf0,
+                                        ) == Ordering::Greater;
+                                    if bound_worse && nulls_safe {
+                                        local_pruned += 1;
+                                        continue;
+                                    }
+                                }
+                                TopKKey::TsNs(sb) if is_temp0 && !is_temp_v2_0 => {
                                     let cur = sns_ref.load(AtomicOrdering::Relaxed);
                                     let bound_worse = if desc0 { sb < cur } else { sb > cur };
                                     let nulls_safe = all_non_null0
@@ -47927,6 +48427,32 @@ impl CtTemporalKind {
     }
 
     #[inline]
+    pub(crate) fn f64_to_ns_signed(self, f: f64) -> Option<i64> {
+        if !self.is_temporal() || !f.is_finite() {
+            return None;
+        }
+        if let Some(u) = self.f64_to_ns_u64(f)
+            && let Ok(i) = i64::try_from(u)
+        {
+            return Some(i);
+        }
+        self.i64_to_ns_signed(f as i64)
+    }
+
+    #[inline]
+    pub(crate) fn json_to_ns_signed(self, v: &JsonValue) -> Option<i64> {
+        if !self.is_temporal() {
+            return None;
+        }
+        match v {
+            JsonValue::Int(i) => self.i64_to_ns_signed(*i),
+            JsonValue::Float(f) => self.f64_to_ns_signed(*f),
+            JsonValue::String(s) => self.str_to_ns_signed(s),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub(crate) fn str_to_ns_signed(self, s: &str) -> Option<i64> {
         if !self.is_temporal() {
             return None;
@@ -48070,6 +48596,45 @@ fn temporal_int_ns_bounds_for_mode(
                 let lo = min.checked_mul(factor)?;
                 let hi = max.checked_mul(factor)?;
                 (lo <= hi).then_some((lo as u64, hi as u64))
+            }
+        },
+    }
+}
+
+fn temporal_int_ns_bounds_signed_for_mode(
+    min: i64,
+    max: i64,
+    kind: CtTemporalKind,
+    mode: TemporalZmMode,
+) -> Option<(i64, i64)> {
+    if max < min || !kind.is_temporal() {
+        return None;
+    }
+    match mode {
+        TemporalZmMode::Legacy => {
+            if min < 0 {
+                return None;
+            }
+            let (lo, hi) = temporal_int_ns_bounds_for_mode(min, max, kind, mode)?;
+            let lo_i = i64::try_from(lo).ok()?;
+            let hi_i = i64::try_from(hi).ok()?;
+            (lo_i <= hi_i).then_some((lo_i, hi_i))
+        }
+        TemporalZmMode::CanonicalNs => Some((min, max)),
+        TemporalZmMode::RawTicks => match kind {
+            CtTemporalKind::None => None,
+            CtTemporalKind::DateDays if min > -10_000_000 && max < 10_000_000 => {
+                let lo = min.checked_mul(86_400_000_000_000)?;
+                let hi = max.checked_mul(86_400_000_000_000)?;
+                (lo <= hi).then_some((lo, hi))
+            }
+            CtTemporalKind::DateDays => None,
+            CtTemporalKind::DateTimePrec(7..=9) => Some((min, max)),
+            CtTemporalKind::DateTimePrec(p) => {
+                let factor = 10i64.pow(9 - u32::from(p));
+                let lo = min.checked_mul(factor)?;
+                let hi = max.checked_mul(factor)?;
+                (lo <= hi).then_some((lo, hi))
             }
         },
     }
@@ -99224,6 +99789,81 @@ fn collect_lww_required_cols(schema: &CustomTableSchema, set: &mut HashSet<Strin
     }
 }
 
+/// Raw representation tie-breaker for level-2 declared temporal columns when two rows resolve
+/// to the same instant. Orders identically to `crate::query::executor::compare_json_total`.
+#[derive(Debug, Clone)]
+enum TemporalRawTie {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Other(JsonValue),
+}
+
+impl TemporalRawTie {
+    #[inline]
+    fn from_json(val: &JsonValue) -> Self {
+        match val {
+            JsonValue::Bool(b) => Self::Bool(*b),
+            JsonValue::Int(i) => Self::Int(*i),
+            JsonValue::Float(f) => Self::Float(*f),
+            JsonValue::String(s) => Self::Str(s.clone()),
+            other => Self::Other(other.clone()),
+        }
+    }
+
+    #[inline]
+    fn to_json_value(&self) -> JsonValue {
+        match self {
+            Self::Bool(b) => JsonValue::Bool(*b),
+            Self::Int(i) => JsonValue::Int(*i),
+            Self::Float(f) => JsonValue::Float(*f),
+            Self::Str(s) => JsonValue::String(s.clone()),
+            Self::Other(v) => v.clone(),
+        }
+    }
+
+    #[inline]
+    fn norm_f64(f: f64) -> f64 {
+        if f == 0.0 { 0.0 } else { f }
+    }
+}
+
+impl Ord for TemporalRawTie {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Float(a), Self::Float(b)) => Self::norm_f64(*a).total_cmp(&Self::norm_f64(*b)),
+            (Self::Int(a), Self::Float(b)) => {
+                Self::norm_f64(*a as f64).total_cmp(&Self::norm_f64(*b))
+            }
+            (Self::Float(a), Self::Int(b)) => {
+                Self::norm_f64(*a).total_cmp(&Self::norm_f64(*b as f64))
+            }
+            (Self::Str(a), Self::Str(b)) => a.cmp(b),
+            _ => crate::query::executor::compare_json_total(
+                &self.to_json_value(),
+                &other.to_json_value(),
+            ),
+        }
+    }
+}
+
+impl PartialOrd for TemporalRawTie {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for TemporalRawTie {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TemporalRawTie {}
+
 #[derive(Debug, Clone, PartialEq)]
 enum TopKKey {
     Null,
@@ -99231,6 +99871,11 @@ enum TopKKey {
     Int(i64),
     Num(f64),
     TsNs(u64),
+    /// Level-2 declared temporal sort key: signed nanosecond instant (including pre-1970 and
+    /// `None` for unparseable non-null values) plus optional raw tie-breaker (`None` on zone-map
+    /// bounds). Primary `Ord` compares only instants (falling back to raw when both are `None`);
+    /// equal-instant ties are broken in Pass 2 via `cmp_topk_key_temporal_tiebreak`.
+    Temporal(Option<i64>, Option<TemporalRawTie>),
     Str(String),
 }
 
@@ -99240,12 +99885,30 @@ impl TopKKey {
             TopKKey::Null => 0,
             TopKKey::Bool(_) => 1,
             TopKKey::Int(_) | TopKKey::Num(_) => 2,
-            TopKKey::TsNs(_) => 3,
+            TopKKey::TsNs(_) | TopKKey::Temporal(_, _) => 3,
             TopKKey::Str(_) => 4,
         }
     }
 
     fn from_raw_opt(opt: Option<RawScalarRef<'_>>, tkind: CtTemporalKind) -> Self {
+        if !legacy_ct_temporal_apply() && tkind.is_temporal() {
+            return match opt {
+                None => TopKKey::Null,
+                Some(RawScalarRef::Bool(b)) => {
+                    TopKKey::Temporal(None, Some(TemporalRawTie::Bool(b)))
+                }
+                Some(RawScalarRef::Int(v)) => {
+                    TopKKey::Temporal(tkind.i64_to_ns_signed(v), Some(TemporalRawTie::Int(v)))
+                }
+                Some(RawScalarRef::Float(f)) => {
+                    TopKKey::Temporal(tkind.f64_to_ns_signed(f), Some(TemporalRawTie::Float(f)))
+                }
+                Some(RawScalarRef::Str(s)) => TopKKey::Temporal(
+                    tkind.str_to_ns_signed(s),
+                    Some(TemporalRawTie::Str(s.to_string())),
+                ),
+            };
+        }
         match opt {
             None => TopKKey::Null,
             Some(RawScalarRef::Bool(b)) => TopKKey::Bool(b),
@@ -99300,6 +99963,15 @@ impl TopKKey {
     }
 
     fn from_json(val: &JsonValue, tkind: CtTemporalKind) -> Self {
+        if !legacy_ct_temporal_apply() && tkind.is_temporal() {
+            return match val {
+                JsonValue::Null => TopKKey::Null,
+                other => TopKKey::Temporal(
+                    tkind.json_to_ns_signed(other),
+                    Some(TemporalRawTie::from_json(other)),
+                ),
+            };
+        }
         match val {
             JsonValue::Null => TopKKey::Null,
             JsonValue::Bool(b) => TopKKey::Bool(*b),
@@ -99332,10 +100004,15 @@ impl TopKKey {
         zm_mode: TemporalZmMode,
     ) -> Option<Self> {
         let is_temporal = tkind.is_temporal();
+        let temporal_v2 = is_temporal && !legacy_ct_temporal_apply();
         match zm {
             ZoneMapRange::Int { min, max } => {
                 let v = if desc { *max } else { *min };
-                if is_temporal {
+                if temporal_v2 {
+                    let (lo, hi) =
+                        temporal_int_ns_bounds_signed_for_mode(*min, *max, tkind, zm_mode)?;
+                    Some(TopKKey::Temporal(Some(if desc { hi } else { lo }), None))
+                } else if is_temporal {
                     let (lo, hi) = temporal_int_ns_bounds_for_mode(*min, *max, tkind, zm_mode)?;
                     Some(TopKKey::TsNs(if desc { hi } else { lo }))
                 } else {
@@ -99344,7 +100021,15 @@ impl TopKKey {
             }
             ZoneMapRange::UInt { min, max } => {
                 let v = if desc { *max } else { *min };
-                if is_temporal {
+                if temporal_v2 {
+                    let (lo, hi) = temporal_uint_ns_bounds_for_mode(*min, *max, tkind, zm_mode)?;
+                    let lo_i = i64::try_from(lo).ok()?;
+                    let hi_i = i64::try_from(hi).ok()?;
+                    Some(TopKKey::Temporal(
+                        Some(if desc { hi_i } else { lo_i }),
+                        None,
+                    ))
+                } else if is_temporal {
                     let (lo, hi) = temporal_uint_ns_bounds_for_mode(*min, *max, tkind, zm_mode)?;
                     Some(TopKKey::TsNs(if desc { hi } else { lo }))
                 } else if v <= i64::MAX as u64 {
@@ -99355,7 +100040,17 @@ impl TopKKey {
             }
             ZoneMapRange::Float { min, max } => {
                 let v = if desc { *max } else { *min };
-                if is_temporal {
+                if temporal_v2 {
+                    if !min.is_finite() || !max.is_finite() || *min < 0.0 || *max < *min {
+                        return None;
+                    }
+                    let lo = i64::try_from(tkind.f64_to_ns_u64(*min)?).ok()?;
+                    let hi = i64::try_from(tkind.f64_to_ns_u64(*max)?).ok()?;
+                    if lo > hi {
+                        return None;
+                    }
+                    Some(TopKKey::Temporal(Some(if desc { hi } else { lo }), None))
+                } else if is_temporal {
                     if !min.is_finite() || !max.is_finite() || *min < 0.0 || *max < *min {
                         return None;
                     }
@@ -99393,9 +100088,29 @@ impl Ord for TopKKey {
             (TopKKey::Int(a), TopKKey::Num(b)) => (*a as f64).total_cmp(b),
             (TopKKey::Num(a), TopKKey::Int(b)) => a.total_cmp(&(*b as f64)),
             (TopKKey::TsNs(a), TopKKey::TsNs(b)) => a.cmp(b),
+            (TopKKey::Temporal(na, ra), TopKKey::Temporal(nb, rb)) => match (na, nb) {
+                (Some(x), Some(y)) => x.cmp(y),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (None, None) => match (ra, rb) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    _ => Ordering::Equal,
+                },
+            },
             (TopKKey::Str(a), TopKKey::Str(b)) => a.cmp(b),
             _ => self.tag_rank().cmp(&other.tag_rank()),
         }
+    }
+}
+
+#[inline]
+fn cmp_topk_key_temporal_tiebreak(a: &TopKKey, b: &TopKKey, desc: bool) -> Ordering {
+    match (a, b) {
+        (TopKKey::Temporal(_, Some(ra)), TopKKey::Temporal(_, Some(rb))) => {
+            let ord = ra.cmp(rb);
+            if desc { ord.reverse() } else { ord }
+        }
+        _ => Ordering::Equal,
     }
 }
 
@@ -101227,7 +101942,9 @@ impl Ord for TopKHeapItem {
         } else {
             self.key.cmp(&other.key)
         };
-        key_cmp.then_with(|| self.loc.cmp(&other.loc))
+        key_cmp
+            .then_with(|| cmp_topk_key_temporal_tiebreak(&self.key, &other.key, self.desc))
+            .then_with(|| self.loc.cmp(&other.loc))
     }
 }
 
@@ -101309,6 +102026,12 @@ impl Ord for MultiTopKHeapItem {
     fn cmp(&self, other: &Self) -> Ordering {
         for (i, &(desc, nf)) in self.specs.iter().enumerate() {
             let c = cmp_topk_key_dir(&self.keys[i], &other.keys[i], desc, nf);
+            if c != Ordering::Equal {
+                return c;
+            }
+        }
+        for (i, &(desc, _)) in self.specs.iter().enumerate() {
+            let c = cmp_topk_key_temporal_tiebreak(&self.keys[i], &other.keys[i], desc);
             if c != Ordering::Equal {
                 return c;
             }
@@ -118209,8 +118932,8 @@ mod scan_perf_tests {
             );
             assert_eq!(
                 TopKKey::from_zone_map_bound(&zm_2026, true, tk, TemporalZmMode::CanonicalNs),
-                Some(TopKKey::TsNs(ns_2026 as u64)),
-                "DateTime64({p}) CanonicalNs TopKKey bound must be exact TsNs"
+                Some(TopKKey::Temporal(Some(ns_2026), None)),
+                "DateTime64({p}) CanonicalNs TopKKey bound must be exact level-2 signed Temporal bound"
             );
 
             let raw_2026 = if p >= 7 {

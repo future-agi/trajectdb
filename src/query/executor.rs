@@ -36011,15 +36011,6 @@ fn execute_select_leaf_inner(
                             .iter()
                             .find(|c| c.name.eq_ignore_ascii_case(bare))
                         {
-                            // At apply level 2, declared temporal columns need signed pre-1970
-                            // instant ordering and deterministic raw-value tie-breaking when all
-                            // ORDER BY keys compare equal, so route them through the executor sort.
-                            if !legacy_dml_temporal_apply()
-                                && custom_col_type_is_temporal(&c.col_type)
-                            {
-                                all_ok = false;
-                                break;
-                            }
                             specs.push((c.name.clone(), ob.desc, ob.nulls_first));
                         } else {
                             all_ok = false;
@@ -49152,7 +49143,7 @@ fn eval_regexp_replace_checked(
     }
 }
 
-fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
+pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
     match (a, b) {
         (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
         (JsonValue::Null, _) => Ordering::Less,
@@ -59488,10 +59479,31 @@ fn try_custom_table_fast_agg(
                     order_by: Vec::new(),
                 });
             }
+            let col_is_declared_temporal = |col_name: &str| {
+                schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                    .is_some_and(|c| custom_col_type_is_temporal(&c.col_type))
+            };
             let mut order_by = Vec::with_capacity(order_col_indices.len());
             for &(pos, desc, _) in &order_col_indices {
                 match &out_kinds[pos] {
                     OutKind::GroupKey(g_idx) => {
+                        if !legacy_dml_temporal_apply() {
+                            let is_temp_gk = match group_keys.get(*g_idx) {
+                                Some(
+                                    CustomGroupKey::Column(cn)
+                                    | CustomGroupKey::CaseWhenIntEqAnd { then_col: cn, .. }
+                                    | CustomGroupKey::CaseWhenStrEq { then_col: cn, .. }
+                                    | CustomGroupKey::CaseWhenLike { then_col: cn, .. },
+                                ) => col_is_declared_temporal(cn),
+                                _ => false,
+                            };
+                            if is_temp_gk {
+                                return None;
+                            }
+                        }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
                             is_group_key: true,
                             index: *g_idx,
@@ -59499,6 +59511,15 @@ fn try_custom_table_fast_agg(
                         });
                     }
                     OutKind::Agg(a_idx) => {
+                        if !legacy_dml_temporal_apply()
+                            && matches!(
+                                fast_aggs.get(*a_idx),
+                                Some(CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn))
+                                    if col_is_declared_temporal(cn)
+                            )
+                        {
+                            return None;
+                        }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
                             is_group_key: false,
                             index: *a_idx,
