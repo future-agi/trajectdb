@@ -3847,6 +3847,11 @@ pub struct PgMirrorCheckpoint {
     pub pub_membership_ids: BTreeMap<String, String>,
     /// Per-table column DDL identity state (`type_mods`, `attnums`, `retired_columns`).
     pub table_column_ddl: BTreeMap<String, PgTableColumnDdlState>,
+    /// Pre-reset column lists keyed by `"schema.table"` for non-shared destinations whose
+    /// mid-snapshot crash reset cleared `tables` before dropped-column reconciliation finished in
+    /// `run_initial_snapshot`. Persisted across crashes and retries until every table's
+    /// `DROP COLUMN IF EXISTS` cleanup succeeds.
+    pub pending_drop_reconcile: BTreeMap<String, Vec<String>>,
 }
 
 impl PgMirrorCheckpoint {
@@ -3920,6 +3925,20 @@ impl PgMirrorCheckpoint {
             }
             if !ddl_map.is_empty() {
                 m.insert("table_column_ddl".into(), JsonValue::Object(ddl_map));
+            }
+        }
+        if !self.pending_drop_reconcile.is_empty() {
+            let mut pending = BTreeMap::new();
+            for (k, cols) in &self.pending_drop_reconcile {
+                if !cols.is_empty() {
+                    pending.insert(
+                        k.clone(),
+                        JsonValue::Array(cols.iter().cloned().map(JsonValue::String).collect()),
+                    );
+                }
+            }
+            if !pending.is_empty() {
+                m.insert("pending_drop_reconcile".into(), JsonValue::Object(pending));
             }
         }
         JsonValue::Object(m).to_canonical_string().into_bytes()
@@ -4011,6 +4030,20 @@ impl PgMirrorCheckpoint {
                 table_column_ddl.insert(k.clone(), PgTableColumnDdlState::from_json(dv));
             }
         }
+        let mut pending_drop_reconcile = BTreeMap::new();
+        if let Some(obj) = v.get("pending_drop_reconcile").and_then(|x| x.as_object()) {
+            for (k, arr) in obj {
+                if let Some(items) = arr.as_array() {
+                    let cols: Vec<String> = items
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect();
+                    if !cols.is_empty() {
+                        pending_drop_reconcile.insert(k.clone(), cols);
+                    }
+                }
+            }
+        }
         Ok(Self {
             slot_name,
             publication_name,
@@ -4027,6 +4060,7 @@ impl PgMirrorCheckpoint {
             backfill_snapshots,
             pub_membership_ids,
             table_column_ddl,
+            pending_drop_reconcile,
         })
     }
 
@@ -7439,6 +7473,141 @@ impl PgSlotStatus {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PgPublicationTableFilter {
+    /// `Some(set)` when PostgreSQL 15+ `pg_publication_tables.attnames` lists published columns.
+    /// `None` on PostgreSQL < 15, minimal mock servers, or when any publication entry is unfiltered.
+    published_columns: Option<BTreeSet<String>>,
+    /// `Some(expr)` when PostgreSQL 15+ `pg_publication_tables.rowfilter` restricts published rows.
+    /// Multiple non-null filters for the same table are combined with `OR`; if any publication entry
+    /// has a `NULL` row filter, all rows are published (`None`).
+    row_filter: Option<String>,
+}
+
+fn is_missing_pg15_pub_filter_col_error(err: &DbError) -> bool {
+    let msg = err.to_string();
+    msg.contains("attnames") || msg.contains("rowfilter")
+}
+
+fn parse_pg_pub_attnames(raw: &str) -> Result<BTreeSet<String>> {
+    let val = json::parse(raw).map_err(|e| {
+        DbError::Storage(format!(
+            "failed to parse PostgreSQL publication attnames JSON '{raw}': {e}"
+        ))
+    })?;
+    let arr = val.as_array().ok_or_else(|| {
+        DbError::Storage(format!(
+            "PostgreSQL publication attnames JSON was not an array: '{raw}'"
+        ))
+    })?;
+    let mut cols = BTreeSet::new();
+    for item in arr {
+        let name = item.as_str().ok_or_else(|| {
+            DbError::Storage(format!(
+                "PostgreSQL publication attnames JSON contained non-string element: {item:?}"
+            ))
+        })?;
+        cols.insert(name.to_string());
+    }
+    Ok(cols)
+}
+
+fn merge_pg_publication_table_rows(
+    rows: &[(String, String, Option<String>, Option<String>)],
+) -> Result<BTreeMap<String, PgPublicationTableFilter>> {
+    type PubRuleSpecs<'a> = Vec<(&'a Option<String>, &'a Option<String>)>;
+    let mut grouped: BTreeMap<String, PubRuleSpecs<'_>> = BTreeMap::new();
+    for (schema, table, attnames, rowfilter) in rows {
+        grouped
+            .entry(format!("{schema}.{table}"))
+            .or_default()
+            .push((attnames, rowfilter));
+    }
+    let mut out = BTreeMap::new();
+    for (key, entries) in grouped {
+        let mut published_columns: Option<BTreeSet<String>> = Some(BTreeSet::new());
+        let mut saw_unfiltered_rows = false;
+        let mut row_filters: Vec<String> = Vec::new();
+        for (attnames_opt, rowfilter_opt) in entries {
+            match attnames_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => {
+                    let parsed = parse_pg_pub_attnames(raw)?;
+                    if let Some(ref mut acc) = published_columns {
+                        acc.extend(parsed);
+                    }
+                }
+                None => {
+                    published_columns = None;
+                }
+            }
+            match rowfilter_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(expr) => {
+                    if !row_filters.iter().any(|existing| existing == expr) {
+                        row_filters.push(expr.to_string());
+                    }
+                }
+                None => {
+                    saw_unfiltered_rows = true;
+                }
+            }
+        }
+        let row_filter = if saw_unfiltered_rows || row_filters.is_empty() {
+            None
+        } else if row_filters.len() == 1 {
+            row_filters.into_iter().next()
+        } else {
+            Some(
+                row_filters
+                    .into_iter()
+                    .map(|e| format!("({e})"))
+                    .collect::<Vec<_>>()
+                    .join(" OR "),
+            )
+        };
+        out.insert(
+            key,
+            PgPublicationTableFilter {
+                published_columns,
+                row_filter,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn build_pg_snapshot_copy_sql(
+    schema: &str,
+    pg_table: &str,
+    col_list: &[String],
+    ctid_predicate: Option<&str>,
+    row_filter: Option<&str>,
+) -> String {
+    let cols = col_list.join(", ");
+    let ctid = ctid_predicate.map(str::trim).filter(|s| !s.is_empty());
+    let rf = row_filter.map(str::trim).filter(|s| !s.is_empty());
+    match (ctid, rf) {
+        (None, None) => format!(
+            "COPY (SELECT {cols} FROM \"{schema}\".\"{pg_table}\") TO STDOUT (FORMAT text)"
+        ),
+        (Some(c), None) => format!(
+            "COPY (SELECT {cols} FROM \"{schema}\".\"{pg_table}\" WHERE {c}) TO STDOUT (FORMAT text)"
+        ),
+        (None, Some(f)) => format!(
+            "COPY (SELECT {cols} FROM \"{schema}\".\"{pg_table}\" WHERE ({f})) TO STDOUT (FORMAT text)"
+        ),
+        (Some(c), Some(f)) => format!(
+            "COPY (SELECT {cols} FROM \"{schema}\".\"{pg_table}\" WHERE ({c}) AND ({f})) TO STDOUT (FORMAT text)"
+        ),
+    }
+}
+
+fn build_pg_count_sql(schema: &str, pg_table: &str, row_filter: Option<&str>) -> String {
+    match row_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => format!("SELECT COUNT(*) FROM \"{schema}\".\"{pg_table}\" WHERE ({f})"),
+        None => format!("SELECT COUNT(*) FROM \"{schema}\".\"{pg_table}\""),
+    }
+}
+
 /// Production-hardened PostgreSQL Logical Replication (`pgoutput`) CDC Mirror runner.
 pub struct PgMirrorRunner {
     cfg: PgMirrorConfig,
@@ -7456,6 +7625,11 @@ pub struct PgMirrorRunner {
     attnum_resets_ahead: Mutex<HashMap<String, HashMap<String, i16>>>,
     /// Per-table column DDL identity (`atttypmod`, `attnum`) captured during `introspect_and_create_table`.
     introspected_ddl_cache: Mutex<BTreeMap<String, PgTableColumnDdlState>>,
+    /// True until a PostgreSQL < 15 server reports that `pg_publication_tables` lacks
+    /// `attnames` / `rowfilter` columns.
+    pub_filters_supported: AtomicBool,
+    /// Cached PostgreSQL 15+ publication column lists and row filters keyed by `"schema.table"`.
+    pub_table_filters: Mutex<BTreeMap<String, PgPublicationTableFilter>>,
     /// Tracks whether the DLQ table has already been created lazily.
     dlq_initialized: AtomicBool,
     /// True when the connected PostgreSQL server exposes full `pg_publication.oid` catalog columns
@@ -7582,6 +7756,8 @@ impl PgMirrorRunner {
             dropped_columns: Mutex::new(HashMap::new()),
             attnum_resets_ahead: Mutex::new(HashMap::new()),
             introspected_ddl_cache: Mutex::new(BTreeMap::new()),
+            pub_filters_supported: AtomicBool::new(true),
+            pub_table_filters: Mutex::new(BTreeMap::new()),
             dlq_initialized: AtomicBool::new(false),
             pg_catalog_available: AtomicBool::new(false),
             checkpoint_loaded: AtomicBool::new(checkpoint_loaded),
@@ -8242,6 +8418,30 @@ impl PgMirrorRunner {
             // (`slot_exists`) — never skip target truncation if the slot was already dropped
             // before an earlier crash or failed TRUNCATE (`TRA-93`).
             let needs_reset = slot_exists || !ck.tables.is_empty();
+            // Capture pre-crash column lists for non-shared targets into
+            // `ck.pending_drop_reconcile` before `ck.tables.clear()` and persist them atomically
+            // with the reset save, so mid-snapshot crash recovery drops columns removed in
+            // PostgreSQL during the outage even across subsequent transient errors, retries, or
+            // failed `DROP COLUMN IF EXISTS` calls. Existing pending entries are merged (never
+            // overwritten) across repeated resets.
+            if needs_reset {
+                let mut target_sources: BTreeMap<String, usize> = BTreeMap::new();
+                for (schema, pg_table) in &table_specs {
+                    *target_sources
+                        .entry(self.cfg.destination_table_name(schema, pg_table))
+                        .or_insert(0) += 1;
+                }
+                for (k, meta) in &ck.tables {
+                    if target_sources.get(&meta.target_table).copied().unwrap_or(0) <= 1
+                        && !self.is_shared_destination(&ck, k, &meta.target_table)
+                    {
+                        let entry = ck.pending_drop_reconcile.entry(k.clone()).or_default();
+                        let mut merged: BTreeSet<String> = entry.drain(..).collect();
+                        merged.extend(meta.columns.iter().map(|(c, _, _)| c.clone()));
+                        *entry = merged.into_iter().collect();
+                    }
+                }
+            }
             if needs_reset {
                 if slot_exists && !has_owned_checkpoint {
                     eprintln!(
@@ -8380,6 +8580,7 @@ impl PgMirrorRunner {
                     }
                 }
             }
+            ck.pending_drop_reconcile.clear();
             ck.snapshot_complete = true;
             ck.confirmed_flush_lsn = consistent_lsn;
             self.save_checkpoint_opts(&ck, true)?;
@@ -9150,6 +9351,67 @@ impl PgMirrorRunner {
             .filter(|s| !s.is_empty()))
     }
 
+    fn cached_pub_table_filter(&self, key: &str) -> Option<PgPublicationTableFilter> {
+        self.pub_table_filters
+            .lock()
+            .ok()
+            .and_then(|g| g.get(key).cloned())
+    }
+
+    /// Introspect PostgreSQL 15+ `pg_publication_tables.attnames` (column lists) and `rowfilter`
+    /// (row filters) for `self.cfg.publication_name`, caching the merged per-table filters on
+    /// `self.pub_table_filters`. Gracefully degrades on PostgreSQL < 15 (where those columns do
+    /// not exist) and on minimal scripted mock servers.
+    fn fetch_publication_table_filters(
+        &self,
+        sql_conn: &mut PgWireClient,
+    ) -> Result<BTreeMap<String, PgPublicationTableFilter>> {
+        if !self.pg_catalog_available.load(Ordering::Acquire)
+            || !self.pub_filters_supported.load(Ordering::Acquire)
+        {
+            return Ok(BTreeMap::new());
+        }
+        let q = format!(
+            "SELECT schemaname, tablename, array_to_json(attnames)::text, rowfilter \
+             FROM pg_publication_tables WHERE pubname = '{}' ORDER BY schemaname, tablename",
+            self.cfg.publication_name
+        );
+        let res = match sql_conn.simple_query(&q) {
+            Ok(r) => r,
+            Err(e) if is_missing_pg15_pub_filter_col_error(&e) => {
+                self.pub_filters_supported.store(false, Ordering::Release);
+                if let Ok(mut g) = self.pub_table_filters.lock() {
+                    g.clear();
+                }
+                return Ok(BTreeMap::new());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut raw_rows: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        if let Some(first) = res.first() {
+            for row in &first.rows {
+                if let (Some(Some(s)), Some(Some(t))) = (row.first(), row.get(1)) {
+                    let attnames = if row.len() >= 4 {
+                        row.get(2).and_then(|v| v.clone())
+                    } else {
+                        None
+                    };
+                    let rowfilter = if row.len() >= 4 {
+                        row.get(3).and_then(|v| v.clone())
+                    } else {
+                        None
+                    };
+                    raw_rows.push((s.clone(), t.clone(), attnames, rowfilter));
+                }
+            }
+        }
+        let merged = merge_pg_publication_table_rows(&raw_rows)?;
+        if let Ok(mut g) = self.pub_table_filters.lock() {
+            *g = merged.clone();
+        }
+        Ok(merged)
+    }
+
     fn validate_pg_cdc_metadata_columns_on_conn(
         &self,
         sql_conn: &mut PgWireClient,
@@ -9166,10 +9428,19 @@ impl PgMirrorRunner {
         let Some(first) = columns.first() else {
             return Ok(());
         };
+        let key = format!("{schema}.{pg_table}");
+        let published_cols = self
+            .cached_pub_table_filter(&key)
+            .and_then(|f| f.published_columns);
         let names = first
             .rows
             .iter()
-            .filter_map(|row| row.first().and_then(|value| value.as_deref()));
+            .filter_map(|row| row.first().and_then(|value| value.as_deref()))
+            .filter(|name| {
+                published_cols
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(*name))
+            });
         validate_pg_cdc_metadata_names(schema, pg_table, names, self.cfg.compat_columns)
     }
 
@@ -9237,20 +9508,61 @@ impl PgMirrorRunner {
             for spec in &self.cfg.tables {
                 out.push(parse_schema_table(spec)?);
             }
+            let _ = self.fetch_publication_table_filters(sql_conn)?;
             out
         } else {
-            let res = sql_conn.simple_query(&format!(
+            let pg15_query = format!(
+                "SELECT schemaname, tablename, array_to_json(attnames)::text, rowfilter \
+                 FROM pg_publication_tables WHERE pubname = '{}' ORDER BY schemaname, tablename",
+                self.cfg.publication_name
+            );
+            let pg14_query = format!(
                 "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = '{}' ORDER BY schemaname, tablename",
                 self.cfg.publication_name
-            ))?;
+            );
+            let res = if self.pg_catalog_available.load(Ordering::Acquire)
+                && self.pub_filters_supported.load(Ordering::Acquire)
+            {
+                match sql_conn.simple_query(&pg15_query) {
+                    Ok(r) => r,
+                    Err(e) if is_missing_pg15_pub_filter_col_error(&e) => {
+                        self.pub_filters_supported.store(false, Ordering::Release);
+                        if let Ok(mut g) = self.pub_table_filters.lock() {
+                            g.clear();
+                        }
+                        sql_conn.simple_query(&pg14_query)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                sql_conn.simple_query(&pg14_query)?
+            };
             let mut out = Vec::new();
+            let mut seen_tables: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut filter_rows: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
             if let Some(first) = res.first() {
                 for row in &first.rows {
                     if let (Some(Some(s)), Some(Some(t))) = (row.first(), row.get(1)) {
                         validate_pg_ident(s, "schema")?;
                         validate_pg_ident(t, "table")?;
-                        out.push((s.clone(), t.clone()));
+                        if seen_tables.insert((s.clone(), t.clone())) {
+                            out.push((s.clone(), t.clone()));
+                        }
+                        if row.len() >= 4 {
+                            filter_rows.push((
+                                s.clone(),
+                                t.clone(),
+                                row.get(2).and_then(|v| v.clone()),
+                                row.get(3).and_then(|v| v.clone()),
+                            ));
+                        }
                     }
+                }
+            }
+            if !filter_rows.is_empty() {
+                let merged = merge_pg_publication_table_rows(&filter_rows)?;
+                if let Ok(mut g) = self.pub_table_filters.lock() {
+                    *g = merged;
                 }
             }
             out
@@ -9420,6 +9732,10 @@ impl PgMirrorRunner {
             "a.attname, a.atttypid::bigint, NOT a.attnotnull, a.atttypmod::bigint, a.attnum::bigint, a.attgenerated",
         );
         let cols_res = sql_conn.simple_query(&cols_q)?;
+        let key = format!("{schema}.{pg_table}");
+        let published_cols = self
+            .cached_pub_table_filter(&key)
+            .and_then(|f| f.published_columns);
         let mut columns = Vec::new();
         let mut attribute_names = Vec::new();
         let mut ddl_state = PgTableColumnDdlState::default();
@@ -9429,6 +9745,11 @@ impl PgMirrorRunner {
                     .first()
                     .and_then(|x| x.as_deref())
                     .ok_or_else(|| DbError::Storage("missing attname in pg_attribute".into()))?;
+                if let Some(ref allowed_cols) = published_cols
+                    && !allowed_cols.contains(name)
+                {
+                    continue;
+                }
                 attribute_names.push(name.to_string());
                 // Generated attributes must participate in the reserved-name check, but remain
                 // excluded from the mirrored schema until generated-column replication is handled.
@@ -9586,6 +9907,19 @@ impl PgMirrorRunner {
             self.cfg.compat_columns,
         )?;
         self.sink.execute_ddl(&ddl)?;
+        // When `target_table` already exists (for example after an interrupted initial copy or
+        // warm-restart backfill reset), `CREATE TABLE IF NOT EXISTS` is a no-op; ensure every
+        // currently published non-PK source column exists in the destination table catalog before
+        // copying so `DESCRIBE` and subsequent `RENAME COLUMN` statements match PostgreSQL.
+        for (name, oid, _) in &columns {
+            if pk_columns.contains(name) {
+                continue;
+            }
+            let tdb_ty = pg_oid_to_trajectdb_type(*oid, true);
+            self.sink.execute_ddl(&format!(
+                "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{name}` {tdb_ty}"
+            ))?;
+        }
 
         Ok(PgMirroredTableMeta {
             schema: schema.to_string(),
@@ -9598,6 +9932,7 @@ impl PgMirrorRunner {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_initial_snapshot(
         &self,
         sql_conn: &mut PgWireClient,
@@ -9637,6 +9972,12 @@ impl PgMirrorRunner {
                 .unwrap_or(0),
         );
 
+        let mut target_sources: BTreeMap<String, usize> = BTreeMap::new();
+        for (schema, pg_table) in table_specs {
+            *target_sources
+                .entry(self.cfg.destination_table_name(schema, pg_table))
+                .or_insert(0) += 1;
+        }
         let snap_result: Result<()> = (|| {
             for (schema, pg_table) in table_specs {
                 if shutdown.load(Ordering::Acquire) {
@@ -9644,7 +9985,34 @@ impl PgMirrorRunner {
                 }
                 let key = format!("{schema}.{pg_table}");
                 let mut meta = self.introspect_and_create_table(sql_conn, schema, pg_table)?;
-                self.check_shared_destination_compat(ck, &key, &meta)?;
+                let shared_target = self.check_shared_destination_compat(ck, &key, &meta)?;
+                // Reconcile any persisted pre-reset columns dropped during the outage before
+                // recording `meta` in `ck.tables`. Errors are propagated so `pending_drop_reconcile`
+                // stays persisted on disk and the retry repeats any incomplete `DROP COLUMN`.
+                let mut had_pending_drop = false;
+                if let Some(prev_cols) = ck.pending_drop_reconcile.get(&key) {
+                    had_pending_drop = true;
+                    if !shared_target
+                        && target_sources.get(&meta.target_table).copied().unwrap_or(0) <= 1
+                    {
+                        let cur_col_names: BTreeSet<&str> =
+                            meta.columns.iter().map(|(c, _, _)| c.as_str()).collect();
+                        for old_col in prev_cols {
+                            if !meta.pk_columns.contains(old_col)
+                                && !cur_col_names.contains(old_col.as_str())
+                            {
+                                validate_pg_ident(old_col, "column")?;
+                                self.sink.execute_ddl(&format!(
+                                    "ALTER TABLE `{}` DROP COLUMN IF EXISTS `{old_col}`",
+                                    meta.target_table
+                                ))?;
+                            }
+                        }
+                    }
+                }
+                if had_pending_drop {
+                    ck.pending_drop_reconcile.remove(&key);
+                }
                 // Record table in checkpoint immediately so a mid-table crash knows to truncate it on reset!
                 ck.tables.insert(key.clone(), meta.clone());
                 self.save_checkpoint_opts(ck, false)?;
@@ -9654,6 +10022,9 @@ impl PgMirrorRunner {
                     .iter()
                     .map(|(c, _, _)| format!("\"{c}\""))
                     .collect();
+                let row_filter = self
+                    .cached_pub_table_filter(&key)
+                    .and_then(|f| f.row_filter);
 
                 // Parallel CTID-partitioned multi-worker EXPORT_SNAPSHOT copy when `snapshot_parallelism > 1`!
                 let mut used_parallel = false;
@@ -9686,7 +10057,8 @@ impl PgMirrorRunner {
                         let ranges = compute_ctid_ranges(total_pages, self.cfg.snapshot_parallelism);
                         if ranges.len() > 1 {
                             used_parallel = true;
-                            let col_list_str = col_list.join(", ");
+                            let col_list_ref_slice = col_list.as_slice();
+                            let row_filter_ref = row_filter.as_deref();
                             let meta_ref = &meta;
                             let synced_ref = synced_at.as_str();
                             let total_copied = AtomicU64::new(0);
@@ -9698,7 +10070,6 @@ impl PgMirrorRunner {
 
                             std::thread::scope(|scope| {
                                 for (chunk_idx, &(start_pg, end_pg)) in ranges.iter().enumerate() {
-                                    let col_list_ref = col_list_str.as_str();
                                     scope.spawn(move || {
                                         let run_chunk = || -> Result<u64> {
                                             let mut wconn = PgWireClient::connect(&self.cfg, false)?;
@@ -9712,16 +10083,20 @@ impl PgMirrorRunner {
                                                 wconn.terminate();
                                                 return Err(e);
                                             }
-                                            let where_ctid = match end_pg {
+                                            let ctid_pred = match end_pg {
                                                 Some(end_p) => format!(
-                                                    "WHERE ctid >= '({start_pg},0)'::tid AND ctid < '({end_p},0)'::tid"
+                                                    "ctid >= '({start_pg},0)'::tid AND ctid < '({end_p},0)'::tid"
                                                 ),
                                                 None => format!(
-                                                    "WHERE ctid >= '({start_pg},0)'::tid"
+                                                    "ctid >= '({start_pg},0)'::tid"
                                                 ),
                                             };
-                                            let chunk_copy_sql = format!(
-                                                "COPY (SELECT {col_list_ref} FROM \"{schema}\".\"{pg_table}\" {where_ctid}) TO STDOUT (FORMAT text)"
+                                            let chunk_copy_sql = build_pg_snapshot_copy_sql(
+                                                schema,
+                                                pg_table,
+                                                col_list_ref_slice,
+                                                Some(&ctid_pred),
+                                                row_filter_ref,
                                             );
                                             let mut batch: Vec<CustomRow> =
                                                 Vec::with_capacity(self.cfg.snapshot_batch_rows);
@@ -9878,9 +10253,12 @@ impl PgMirrorRunner {
                 }
 
                 if !used_parallel {
-                    let copy_sql = format!(
-                        "COPY (SELECT {} FROM \"{schema}\".\"{pg_table}\") TO STDOUT (FORMAT text)",
-                        col_list.join(", ")
+                    let copy_sql = build_pg_snapshot_copy_sql(
+                        schema,
+                        pg_table,
+                        &col_list,
+                        None,
+                        row_filter.as_deref(),
                     );
 
                     let mut batch: Vec<CustomRow> = Vec::with_capacity(self.cfg.snapshot_batch_rows);
@@ -10020,6 +10398,12 @@ impl PgMirrorRunner {
             &key,
             &self.cfg.destination_table_name(schema, pg_table),
         )?;
+        let _ = self.fetch_publication_table_filters(sql_conn)?;
+        let prev_cols: Vec<String> = ck
+            .tables
+            .get(&key)
+            .map(|m| m.columns.iter().map(|(c, _, _)| c.clone()).collect())
+            .unwrap_or_default();
         let mut meta = match self.introspect_and_create_table(sql_conn, schema, pg_table) {
             Ok(m) => m,
             Err(DbError::NotFound(msg)) => {
@@ -10041,6 +10425,17 @@ impl PgMirrorRunner {
         // the fail-closed refusal above)!
         ck.tables.insert(key.clone(), meta.clone());
         ck.backfill_snapshots.remove(&key);
+        if let Ok(cache) = self.introspected_ddl_cache.lock()
+            && let Some(fresh_ddl) = cache.get(&key)
+        {
+            let entry = ck.table_column_ddl.entry(key.clone()).or_default();
+            if !fresh_ddl.attnums.is_empty() {
+                entry.attnums = fresh_ddl.attnums.clone();
+            }
+            if !fresh_ddl.type_mods.is_empty() {
+                entry.type_mods = fresh_ddl.type_mods.clone();
+            }
+        }
         // The new entry records where this source writes, superseding any pruned-source token the
         // refusal above let through (one naming another destination, or a now unshared one).
         if ck
@@ -10067,6 +10462,17 @@ impl PgMirrorRunner {
                 Ok(()) | Err(DbError::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
+            let cur_col_names: BTreeSet<&str> =
+                meta.columns.iter().map(|(c, _, _)| c.as_str()).collect();
+            for old_col in &prev_cols {
+                if !cur_col_names.contains(old_col.as_str()) {
+                    validate_pg_ident(old_col, "column")?;
+                    let _ = self.sink.execute_ddl(&format!(
+                        "ALTER TABLE `{}` DROP COLUMN IF EXISTS `{old_col}`",
+                        meta.target_table
+                    ));
+                }
+            }
             // The destination is empty now, so no pruned source's rows remain in it.
             ck.pub_membership_ids.retain(|_, tok| {
                 tok.strip_prefix(PG_PRUNED_SHARED_TARGET_PREFIX) != Some(meta.target_table.as_str())
@@ -10087,9 +10493,15 @@ impl PgMirrorRunner {
             .iter()
             .map(|(c, _, _)| format!("\"{c}\""))
             .collect();
-        let copy_sql = format!(
-            "COPY (SELECT {} FROM \"{schema}\".\"{pg_table}\") TO STDOUT (FORMAT text)",
-            col_list.join(", ")
+        let row_filter = self
+            .cached_pub_table_filter(&key)
+            .and_then(|f| f.row_filter);
+        let copy_sql = build_pg_snapshot_copy_sql(
+            schema,
+            pg_table,
+            &col_list,
+            None,
+            row_filter.as_deref(),
         );
 
         // Capture the table's current publication membership token BEFORE starting the REPEATABLE READ
@@ -12368,9 +12780,15 @@ impl PgMirrorRunner {
                     .iter()
                     .map(|(c, _)| format!("\"{c}\""))
                     .collect();
-                let copy_sql = format!(
-                    "COPY (SELECT {} FROM \"{sib_schema}\".\"{sib_table}\") TO STDOUT (FORMAT text)",
-                    select_cols.join(", ")
+                let sib_row_filter = self
+                    .cached_pub_table_filter(sib_key)
+                    .and_then(|f| f.row_filter);
+                let copy_sql = build_pg_snapshot_copy_sql(
+                    sib_schema,
+                    sib_table,
+                    &select_cols,
+                    None,
+                    sib_row_filter.as_deref(),
                 );
                 sql_conn
                     .copy_out_stream(&copy_sql, |line| {
@@ -12709,7 +13127,7 @@ impl PgMirrorRunner {
                 .iter()
                 .map(|c| c.name.clone())
                 .collect();
-            let has_potential_rename = {
+            let (has_potential_rename, has_new_cols) = {
                 let ex_ref = ck.tables.get(&key).unwrap();
                 let ex_names: BTreeSet<&str> =
                     ex_ref.columns.iter().map(|(c, _, _)| c.as_str()).collect();
@@ -12721,14 +13139,15 @@ impl PgMirrorRunner {
                     .columns
                     .iter()
                     .any(|c| !ex_names.contains(c.name.as_str()));
-                any_missing && any_new
+                (any_missing && any_new, any_new)
             };
 
             // Query live `pg_attribute` attnums when we have tracked attnums (to detect back-to-back
-            // DROP + re-ADD and guard against dropping live columns) OR when columns were
-            // simultaneously removed and added (to distinguish RENAME COLUMN from DROP + ADD).
+            // DROP + re-ADD and guard against dropping live columns), when new columns arrive (so
+            // their live attnums are recorded immediately), OR when columns were simultaneously
+            // removed and added (to distinguish RENAME COLUMN from DROP + ADD).
             let live_attnums_res: Option<Result<BTreeMap<String, i16>>> =
-                if !ddl_state.attnums.is_empty() || has_potential_rename {
+                if !ddl_state.attnums.is_empty() || has_potential_rename || has_new_cols {
                     Some(self.fetch_live_pg_column_attnums(&effective_rel.namespace, &effective_rel.name))
                 } else {
                     None
@@ -12737,12 +13156,12 @@ impl PgMirrorRunner {
                 Some(Ok(m)) if !m.is_empty() => Some(m),
                 Some(Ok(_)) if has_potential_rename => {
                     return Err(DbError::InvalidArgument(format!(
-                        "possible RENAME COLUMN on '{key}' could not be verified: PostgreSQL pg_attribute returned no live columns; manual migration or re-bootstrap is required"
+                        "possible RENAME COLUMN on '{key}' could not be verified: PostgreSQL pg_attribute returned no live columns; manual migration or re-bootstrap is required (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
                     )));
                 }
                 Some(Err(e)) if has_potential_rename => {
                     return Err(DbError::InvalidArgument(format!(
-                        "possible RENAME COLUMN on '{key}' could not be verified against PostgreSQL pg_attribute ({e}); manual migration or re-bootstrap is required"
+                        "possible RENAME COLUMN on '{key}' could not be verified against PostgreSQL pg_attribute ({e}); manual migration or re-bootstrap is required (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
                     )));
                 }
                 _ => None,
@@ -12757,6 +13176,7 @@ impl PgMirrorRunner {
             let mut evolved = false;
             let mut renamed_columns: Vec<(String, String)> = Vec::new();
             let mut cleared_columns: Vec<String> = Vec::new();
+            let mut unverifiable_missing_col: Option<String> = None;
 
             // 0a. Detect RENAME COLUMN (`ALTER TABLE ... RENAME COLUMN old TO new`) via matching `attnum`.
             //     The whole rename plan is validated BEFORE any target DDL runs, and a rename that
@@ -12774,104 +13194,132 @@ impl PgMirrorRunner {
                     .iter()
                     .filter(|c| !known_oids.contains_key(&c.name))
                     .collect();
-                // `(old_name, old_oid, old_attnum, new_name)` per verified rename.
-                let mut rename_plan: Vec<(String, u32, i16, String)> = Vec::new();
+                // `(old_name, old_oid, resolved_attnum, new_name)` per verified rename.
+                let mut rename_plan: Vec<(String, u32, Option<i16>, String)> = Vec::new();
+                let mut claimed_new_names: HashSet<String> = HashSet::new();
                 for (old_name, old_oid) in &missing_cols {
-                    let Some(&old_an) = ddl_state.attnums.get(old_name) else {
-                        return Err(DbError::InvalidArgument(format!(
-                            "possible RENAME COLUMN on '{key}.{old_name}' cannot be verified because checkpoint has no tracked PostgreSQL attnum for '{old_name}'; refusing silent DROP+ADD — manual migration or re-bootstrap is required"
-                        )));
-                    };
-                    let matched_new_col = new_cols
-                        .iter()
-                        .find(|nc| live_an.get(&nc.name).copied() == Some(old_an))
-                        .copied()
-                        .or_else(|| {
-                            // Support chained renames (e.g. a -> b -> c where live catalog is
-                            // already at c while WAL streams b) when unambiguous.
-                            if missing_cols.len() == 1
-                                && new_cols.len() == 1
-                                && live_an.values().any(|&an| an == old_an)
-                                && !live_an.contains_key(&new_cols[0].name)
-                                && pg_oid_to_trajectdb_type(*old_oid, false)
-                                    == pg_oid_to_trajectdb_type(new_cols[0].type_oid, false)
-                            {
-                                Some(new_cols[0])
-                            } else {
-                                None
+                    if let Some(&old_an) = ddl_state.attnums.get(old_name) {
+                        let matched_new_col = new_cols
+                            .iter()
+                            .find(|nc| {
+                                !claimed_new_names.contains(&nc.name)
+                                    && live_an.get(&nc.name).copied() == Some(old_an)
+                            })
+                            .copied()
+                            .or_else(|| {
+                                // Support chained renames (e.g. a -> b -> c where live catalog is
+                                // already at c while WAL streams b) when unambiguous.
+                                if missing_cols.len() == 1
+                                    && new_cols.len() == 1
+                                    && !claimed_new_names.contains(&new_cols[0].name)
+                                    && live_an.values().any(|&an| an == old_an)
+                                    && !live_an.contains_key(&new_cols[0].name)
+                                    && pg_oid_to_trajectdb_type(*old_oid, false)
+                                        == pg_oid_to_trajectdb_type(new_cols[0].type_oid, false)
+                                {
+                                    Some(new_cols[0])
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(new_col) = matched_new_col {
+                            validate_pg_ident(old_name, "column")?;
+                            validate_pg_ident(&new_col.name, "column")?;
+                            if existing.pk_columns.iter().any(|p| p == old_name) {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "cannot rename primary key column '{key}.{old_name}' to '{}' online (ReplacingMergeTree ORDER BY is immutable); manual migration or re-bootstrap is required (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)",
+                                    new_col.name
+                                )));
                             }
-                        });
-                    if let Some(new_col) = matched_new_col {
-                        validate_pg_ident(old_name, "column")?;
-                        validate_pg_ident(&new_col.name, "column")?;
-                        if existing.pk_columns.iter().any(|p| p == old_name) {
+                            claimed_new_names.insert(new_col.name.clone());
+                            rename_plan.push((
+                                old_name.clone(),
+                                *old_oid,
+                                Some(old_an),
+                                new_col.name.clone(),
+                            ));
+                        } else if live_an.values().any(|&an| an == old_an) {
                             return Err(DbError::InvalidArgument(format!(
-                                "cannot rename primary key column '{key}.{old_name}' to '{}' online (ReplacingMergeTree ORDER BY is immutable); manual migration or re-bootstrap is required",
-                                new_col.name
+                                "possible RENAME COLUMN on '{key}.{old_name}' (attnum {old_an} is still live in pg_attribute but no matching target column was resolved); refusing silent DROP+ADD — manual migration or re-bootstrap is required (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
                             )));
                         }
-                        rename_plan.push((
-                            old_name.clone(),
-                            *old_oid,
-                            old_an,
-                            new_col.name.clone(),
-                        ));
-                    } else if live_an.values().any(|&an| an == old_an) {
-                        return Err(DbError::InvalidArgument(format!(
-                            "possible RENAME COLUMN on '{key}.{old_name}' (attnum {old_an} is still live in pg_attribute but no matching target column was resolved); refusing silent DROP+ADD — manual migration or re-bootstrap is required"
-                        )));
+                    } else {
+                        // `old_name` has no tracked attnum in the checkpoint (for example,
+                        // `ADD COLUMN extra` followed by `RENAME COLUMN extra TO extra2` while
+                        // the mirror was behind or stopped, so live `pg_attribute` never held
+                        // `extra` when the ADD Relation was processed). Never guess a rename:
+                        // on a non-shared destination, reconcile via the TRUNCATE + consistent
+                        // re-copy path below; on a shared destination, fail closed.
+                        if existing.pk_columns.iter().any(|p| p == old_name) {
+                            return Err(DbError::InvalidArgument(format!(
+                                "possible RENAME COLUMN on primary key column '{key}.{old_name}' cannot be verified because checkpoint has no tracked PostgreSQL attnum for '{old_name}'; manual migration or re-bootstrap is required (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
+                            )));
+                        }
+                        if unverifiable_missing_col.is_none() {
+                            unverifiable_missing_col = Some(old_name.clone());
+                        }
                     }
                 }
-                if !rename_plan.is_empty() && inflight_spill_holds_target {
+                if unverifiable_missing_col.is_none()
+                    && !rename_plan.is_empty()
+                    && inflight_spill_holds_target
+                {
                     let pairs: Vec<(&str, &str)> = rename_plan
                         .iter()
                         .map(|(old, _, _, new)| (old.as_str(), new.as_str()))
                         .collect();
                     return Err(DbError::InvalidArgument(format!(
-                        "RENAME COLUMN {pairs:?} on '{key}' arrived while an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk under the old column name(s); spilled rows cannot be rewritten, so the target was NOT renamed. Manual migration: stop the mirror, rename the column(s) on '{target_table}' to the new PostgreSQL name(s), then re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint)"
+                        "RENAME COLUMN {pairs:?} on '{key}' arrived while an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk under the old column name(s); spilled rows cannot be rewritten, so the target was NOT renamed. Manual migration: stop the mirror, rename the column(s) on '{target_table}' to the new PostgreSQL name(s), then re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint) (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
                     )));
                 }
-                for (old_name, old_oid, old_an, new_name) in &rename_plan {
-                    let rename_sql = format!(
-                        "ALTER TABLE `{target_table}` RENAME COLUMN `{old_name}` TO `{new_name}`"
-                    );
-                    self.sink.execute_ddl(&rename_sql)?;
-                    if let Some(slot) = existing.columns.iter_mut().find(|(c, _, _)| c == old_name)
-                    {
-                        slot.0 = new_name.clone();
-                    }
-                    known_oids.remove(old_name);
-                    known_oids.insert(new_name.clone(), *old_oid);
-                    ddl_state.attnums.remove(old_name);
-                    ddl_state.attnums.insert(new_name.clone(), *old_an);
-                    if let Some(tm) = ddl_state.type_mods.remove(old_name) {
-                        ddl_state.type_mods.insert(new_name.clone(), tm);
-                    }
-                    for target_name in ddl_state.rename_aliases.values_mut() {
-                        if target_name.as_str() == old_name.as_str() {
-                            *target_name = new_name.clone();
+                if unverifiable_missing_col.is_none() {
+                    for (old_name, old_oid, old_an, new_name) in &rename_plan {
+                        let rename_sql = format!(
+                            "ALTER TABLE `{target_table}` RENAME COLUMN `{old_name}` TO `{new_name}`"
+                        );
+                        self.sink.execute_ddl(&rename_sql)?;
+                        if let Some(slot) = existing.columns.iter_mut().find(|(c, _, _)| c == old_name)
+                        {
+                            slot.0 = new_name.clone();
                         }
+                        known_oids.remove(old_name);
+                        known_oids.insert(new_name.clone(), *old_oid);
+                        ddl_state.attnums.remove(old_name);
+                        if let Some(an) = old_an {
+                            ddl_state.attnums.insert(new_name.clone(), *an);
+                        }
+                        if let Some(tm) = ddl_state.type_mods.remove(old_name) {
+                            ddl_state.type_mods.insert(new_name.clone(), tm);
+                        }
+                        for target_name in ddl_state.rename_aliases.values_mut() {
+                            if target_name.as_str() == old_name.as_str() {
+                                *target_name = new_name.clone();
+                            }
+                        }
+                        ddl_state
+                            .rename_aliases
+                            .insert(old_name.clone(), new_name.clone());
+                        ddl_state.rename_aliases.remove(new_name);
+                        renamed_columns.push((old_name.clone(), new_name.clone()));
+                        self.metrics
+                            .schema_evolutions_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        evolved = true;
                     }
-                    ddl_state
-                        .rename_aliases
-                        .insert(old_name.clone(), new_name.clone());
-                    ddl_state.rename_aliases.remove(new_name);
-                    renamed_columns.push((old_name.clone(), new_name.clone()));
-                    self.metrics
-                        .schema_evolutions_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    evolved = true;
                 }
             }
 
-            // 0. Detect back-to-back DROP + re-ADD of a same-named column via `attnum` change.
-            //    A pgoutput Relation carries no attnum, and PostgreSQL can send one before any
-            //    change of a transaction (after a reconnect or a cache invalidation), so the
-            //    stream cannot place the DROP + re-ADD among the changes buffered around it.
-            //    Re-copy the table instead, as for a non-coercible retype: the copy's snapshot
-            //    already holds the final state of every transaction it sees, the caller drops the
-            //    ops those transactions buffered, and their later ops and Relations are skipped
-            //    at decode. A shared destination fails closed, as a retype does.
+            // 0. Detect back-to-back DROP + re-ADD of a same-named column via `attnum` change,
+            //    or an unverifiable missing-plus-new column pair (e.g. `ADD COLUMN` followed by
+            //    `RENAME COLUMN` while behind or stopped, so the checkpoint has no tracked attnum
+            //    for the missing column). A pgoutput Relation carries no attnum, and PostgreSQL
+            //    can send one before any change of a transaction (after a reconnect or a cache
+            //    invalidation), so the stream cannot place the DDL safely among the changes
+            //    buffered around it. Re-copy the table instead, as for a non-coercible retype:
+            //    the copy's snapshot already holds the final state of every transaction it sees,
+            //    the caller drops the ops those transactions buffered, and their later ops and
+            //    Relations are skipped at decode. A shared destination fails closed, as a retype
+            //    does.
             if let Some(ref live_an) = live_attnums {
                 let readded: Vec<(&PgRelationColumn, i16, i16)> = effective_rel
                     .columns
@@ -12885,15 +13333,23 @@ impl PgMirrorRunner {
                         }
                     })
                     .collect();
-                if let Some(&(first_col, prev_an, cur_an)) = readded.first() {
-                    let first_name = first_col.name.as_str();
+                if !readded.is_empty() || unverifiable_missing_col.is_some() {
                     if self.is_shared_destination(ck, &key, &target_table) {
+                        if let Some(&(first_col, prev_an, cur_an)) = readded.first() {
+                            let first_name = first_col.name.as_str();
+                            return Err(DbError::InvalidArgument(format!(
+                                "PostgreSQL column '{key}.{first_name}' was dropped and re-added (attnum {prev_an} -> {cur_an}) on shared destination '{target_table}'; refusing the automatic TRUNCATE + re-copy that would wipe sibling source tables — re-bootstrap required (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
+                            )));
+                        }
+                        let old_name = unverifiable_missing_col.as_deref().unwrap_or("");
                         return Err(DbError::InvalidArgument(format!(
-                            "PostgreSQL column '{key}.{first_name}' was dropped and re-added (attnum {prev_an} -> {cur_an}) on shared destination '{target_table}'; refusing the automatic TRUNCATE + re-copy that would wipe sibling source tables — re-bootstrap required"
+                            "possible RENAME COLUMN or DROP+ADD on '{key}.{old_name}' cannot be verified because checkpoint has no tracked PostgreSQL attnum for '{old_name}', and shared destination '{target_table}' cannot use automatic TRUNCATE + re-copy without wiping sibling source tables — re-bootstrap required (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
                         )));
                     }
                     let readded_names: Vec<String> =
                         readded.iter().map(|(c, _, _)| c.name.clone()).collect();
+                    let evolutions_count =
+                        readded_names.len().max(usize::from(unverifiable_missing_col.is_some()));
                     for name in &readded_names {
                         validate_pg_ident(name, "column")?;
                     }
@@ -12906,8 +13362,8 @@ impl PgMirrorRunner {
                         .unwrap_or_default();
                     let mut reconciled_drops: Vec<(String, u32)> = Vec::new();
                     // Keep transient network/IO failures retryable: until the re-copy completes,
-                    // the checkpoint still holds the old attnum, so the next Relation for this
-                    // table (sent again after a reconnect) re-copies it again.
+                    // the checkpoint still holds the old attnum (or missing-attnum pair), so the
+                    // next Relation for this table (sent again after a reconnect) re-copies it.
                     let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
                     let resnap_res = (|| -> Result<u64> {
                         sql_conn.simple_query(
@@ -12916,6 +13372,10 @@ impl PgMirrorRunner {
                         // The target column still holds pre-DROP values and the old type, and
                         // this Relation can show the old layout: drop the column and add it back
                         // with its live PostgreSQL type before the copy refills the table.
+                        // Refresh PG 15+ publication column lists and row filters before live
+                        // introspection so online ADD COLUMN changes are never misclassified as
+                        // stale during a DROP+re-ADD re-copy.
+                        let _ = self.fetch_publication_table_filters(&mut sql_conn)?;
                         let live_meta = self.introspect_and_create_table(
                             &mut sql_conn,
                             &effective_rel.namespace,
@@ -12937,7 +13397,7 @@ impl PgMirrorRunner {
                         if !stale.is_empty() && inflight_spill_holds_target {
                             let names: Vec<&str> = stale.iter().map(|(c, _)| c.as_str()).collect();
                             return Err(DbError::InvalidArgument(format!(
-                                "DROP COLUMN {names:?} on '{key}' was found while re-copying the table, and an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows still carry the dropped column values and cannot be rewritten, so the column(s) were NOT dropped on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint)"
+                                "DROP COLUMN {names:?} on '{key}' was found while re-copying the table, and an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows still carry the dropped column values and cannot be rewritten, so the column(s) were NOT dropped on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint) (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
                             )));
                         }
                         for (name, _) in &stale {
@@ -13024,7 +13484,7 @@ impl PgMirrorRunner {
                     self.save_checkpoint_opts(ck, true)?;
                     self.metrics
                         .schema_evolutions_total
-                        .fetch_add(readded_names.len() as u64, Ordering::Relaxed);
+                        .fetch_add(evolutions_count as u64, Ordering::Relaxed);
                     // Ops that open transactions buffered before this Relation can still carry
                     // the dropped columns; the caller strips them, as for a DROP COLUMN.
                     let cleared: Vec<String> =
@@ -13637,9 +14097,12 @@ impl PgMirrorRunner {
         let mut target_pg_totals: HashMap<String, u64> = HashMap::new();
         let mut target_sources_count: HashMap<String, usize> = HashMap::new();
         for (schema, pg_table) in table_specs {
-            let res = sql_conn.simple_query(&format!(
-                "SELECT COUNT(*) FROM \"{schema}\".\"{pg_table}\""
-            ))?;
+            let key = format!("{schema}.{pg_table}");
+            let row_filter = self
+                .cached_pub_table_filter(&key)
+                .and_then(|f| f.row_filter);
+            let count_sql = build_pg_count_sql(&schema, &pg_table, row_filter.as_deref());
+            let res = sql_conn.simple_query(&count_sql)?;
             let raw_cnt = res
                 .first()
                 .and_then(|r| r.rows.first())
@@ -13761,10 +14224,15 @@ impl PgMirrorRunner {
                     meta.columns.iter().map(|(c, _, _)| c.clone()).collect();
                 let pg_cols_sql: Vec<String> =
                     col_names.iter().map(|c| format!("\"{c}\"")).collect();
-
-                let copy_sql = format!(
-                    "COPY (SELECT {} FROM \"{schema}\".\"{pg_table}\") TO STDOUT (FORMAT text)",
-                    pg_cols_sql.join(", ")
+                let row_filter = self
+                    .cached_pub_table_filter(&key)
+                    .and_then(|f| f.row_filter);
+                let copy_sql = build_pg_snapshot_copy_sql(
+                    &schema,
+                    &pg_table,
+                    &pg_cols_sql,
+                    None,
+                    row_filter.as_deref(),
                 );
                 let mut pg_digest = PgRowSetDigest::default();
                 let mut pg_rows: BTreeMap<String, String> = BTreeMap::new();
@@ -13818,9 +14286,15 @@ impl PgMirrorRunner {
                     .iter()
                     .map(|(c, _)| format!("\"{c}\""))
                     .collect();
-                let copy_sql = format!(
-                    "COPY (SELECT {} FROM \"{sib_schema}\".\"{sib_table}\") TO STDOUT (FORMAT text)",
-                    select_cols.join(", ")
+                let sib_row_filter = self
+                    .cached_pub_table_filter(&sib_key)
+                    .and_then(|f| f.row_filter);
+                let copy_sql = build_pg_snapshot_copy_sql(
+                    &sib_schema,
+                    &sib_table,
+                    &select_cols,
+                    None,
+                    sib_row_filter.as_deref(),
                 );
                 let target_set = extra_sibling_pks
                     .entry(sib_meta.target_table.clone())
@@ -14097,16 +14571,21 @@ impl PgMirrorRunner {
         let siblings = self.shared_destination_siblings(&ck, &key, &meta.target_table);
         if !need_upsert.is_empty() || !extra_candidates.is_empty() {
             let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
+            let _ = self.fetch_publication_table_filters(&mut sql_conn)?;
             let _ = sql_conn.simple_query(
                 "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
             );
             sql_conn.simple_query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
             let copy_all_res: Result<()> = (|| {
-                let copy_sql = format!(
-                    "COPY (SELECT {} FROM \"{}\".\"{}\") TO STDOUT (FORMAT text)",
-                    pg_cols_sql.join(", "),
-                    report.schema,
-                    report.pg_table
+                let row_filter = self
+                    .cached_pub_table_filter(&key)
+                    .and_then(|f| f.row_filter);
+                let copy_sql = build_pg_snapshot_copy_sql(
+                    &report.schema,
+                    &report.pg_table,
+                    &pg_cols_sql,
+                    None,
+                    row_filter.as_deref(),
                 );
                 sql_conn
                     .copy_out_stream(&copy_sql, |line| {
@@ -14172,9 +14651,15 @@ impl PgMirrorRunner {
                             .iter()
                             .map(|(c, _, _)| format!("\"{c}\""))
                             .collect();
-                        let sib_copy_sql = format!(
-                            "COPY (SELECT {} FROM \"{sib_schema}\".\"{sib_table}\") TO STDOUT (FORMAT text)",
-                            sib_cols_sql.join(", ")
+                        let sib_row_filter = self
+                            .cached_pub_table_filter(sib_key)
+                            .and_then(|f| f.row_filter);
+                        let sib_copy_sql = build_pg_snapshot_copy_sql(
+                            sib_schema,
+                            sib_table,
+                            &sib_cols_sql,
+                            None,
+                            sib_row_filter.as_deref(),
                         );
                         sql_conn
                             .copy_out_stream(&sib_copy_sql, |line| {
@@ -16617,11 +17102,25 @@ mod tests {
         ck.backfill_snapshots.insert("public.c".into(), snap.clone());
         let rt = PgMirrorCheckpoint::from_json_bytes(&ck.to_json_bytes()).unwrap();
         assert_eq!(rt.backfill_snapshots.get("public.c"), Some(&snap));
+        assert!(rt.pending_drop_reconcile.is_empty());
         assert!(is_covered_by_backfill_snapshot(&rt, "public.c", 749, 0x4000));
         assert!(!is_covered_by_backfill_snapshot(&rt, "public.c", 750, 0x4000));
         // Even under synchronous_commit=off where wal_start > wal_lsn, MVCC xid visibility is authoritative.
         assert!(is_covered_by_backfill_snapshot(&rt, "public.c", 749, 0x6000));
         assert!(!is_covered_by_backfill_snapshot(&rt, "public.a", 749, 0x4000)); // other table
+
+        // Pending dropped-column reconciliation survives checkpoint JSON roundtrips.
+        let mut ck_pending = ck.clone();
+        ck_pending.pending_drop_reconcile.insert(
+            "public.t_rec".into(),
+            vec!["id".into(), "to_drop".into(), "v".into()],
+        );
+        let rt_pending =
+            PgMirrorCheckpoint::from_json_bytes(&ck_pending.to_json_bytes()).unwrap();
+        assert_eq!(
+            rt_pending.pending_drop_reconcile.get("public.t_rec"),
+            Some(&vec!["id".into(), "to_drop".into(), "v".into()])
+        );
 
         // 5. Transient SQL connect error on Relation path MUST remain retryable (not InvalidArgument)!
         let dir = std::env::temp_dir().join(format!(
@@ -20662,5 +21161,150 @@ mod tests {
         tracker.record_and_publish(&metrics, 0x1000 + 100 * MIB, 0x1000 + 100 * MIB, cap);
         assert_eq!(metrics.wal_lag_bytes.load(Ordering::Acquire), 0);
         assert!(!metrics.lag_alert_active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pg_pub_filter_merge_column_lists_and_row_filters() {
+        let rows = vec![
+            (
+                "public".to_string(),
+                "cl".to_string(),
+                Some("[\"id\",\"a\"]".to_string()),
+                None,
+            ),
+            (
+                "public".to_string(),
+                "rf".to_string(),
+                Some("[\"id\",\"region\",\"v\"]".to_string()),
+                Some("(region = 'eu'::text)".to_string()),
+            ),
+            // Multi-publication union: two distinct row filters combine with OR and column lists union.
+            (
+                "public".to_string(),
+                "multi_or".to_string(),
+                Some("[\"id\",\"a\"]".to_string()),
+                Some("(region = 'eu'::text)".to_string()),
+            ),
+            (
+                "public".to_string(),
+                "multi_or".to_string(),
+                Some("[\"id\",\"b\"]".to_string()),
+                Some("(region = 'apac'::text)".to_string()),
+            ),
+            // Multi-publication where one entry has NULL rowfilter: effective row_filter is None.
+            (
+                "public".to_string(),
+                "multi_unfiltered".to_string(),
+                Some("[\"id\",\"a\"]".to_string()),
+                Some("(region = 'eu'::text)".to_string()),
+            ),
+            (
+                "public".to_string(),
+                "multi_unfiltered".to_string(),
+                None,
+                None,
+            ),
+            // PG < 15 / mock fallback: both None.
+            ("public".to_string(), "pg14".to_string(), None, None),
+        ];
+
+        let merged = merge_pg_publication_table_rows(&rows).unwrap();
+
+        let cl = merged.get("public.cl").unwrap();
+        assert_eq!(
+            cl.published_columns,
+            Some(BTreeSet::from(["id".to_string(), "a".to_string()]))
+        );
+        assert_eq!(cl.row_filter, None);
+
+        let rf = merged.get("public.rf").unwrap();
+        assert_eq!(
+            rf.published_columns,
+            Some(BTreeSet::from([
+                "id".to_string(),
+                "region".to_string(),
+                "v".to_string()
+            ]))
+        );
+        assert_eq!(rf.row_filter.as_deref(), Some("(region = 'eu'::text)"));
+
+        let multi_or = merged.get("public.multi_or").unwrap();
+        assert_eq!(
+            multi_or.published_columns,
+            Some(BTreeSet::from([
+                "id".to_string(),
+                "a".to_string(),
+                "b".to_string()
+            ]))
+        );
+        assert_eq!(
+            multi_or.row_filter.as_deref(),
+            Some("((region = 'eu'::text)) OR ((region = 'apac'::text))")
+        );
+
+        let multi_unfiltered = merged.get("public.multi_unfiltered").unwrap();
+        assert_eq!(multi_unfiltered.published_columns, None);
+        assert_eq!(multi_unfiltered.row_filter, None);
+
+        let pg14 = merged.get("public.pg14").unwrap();
+        assert_eq!(pg14.published_columns, None);
+        assert_eq!(pg14.row_filter, None);
+
+        assert!(is_missing_pg15_pub_filter_col_error(&DbError::Storage(
+            "PostgreSQL error: column \"attnames\" does not exist".into()
+        )));
+        assert!(is_missing_pg15_pub_filter_col_error(&DbError::Storage(
+            "PostgreSQL error: column \"rowfilter\" does not exist".into()
+        )));
+        assert!(!is_missing_pg15_pub_filter_col_error(&DbError::Storage(
+            "PostgreSQL error: permission denied".into()
+        )));
+    }
+
+    #[test]
+    fn pg_snapshot_copy_and_count_sql_with_row_filters() {
+        let cols = vec!["\"id\"".to_string(), "\"a\"".to_string()];
+        assert_eq!(
+            build_pg_snapshot_copy_sql("public", "t", &cols, None, None),
+            "COPY (SELECT \"id\", \"a\" FROM \"public\".\"t\") TO STDOUT (FORMAT text)"
+        );
+        assert_eq!(
+            build_pg_snapshot_copy_sql(
+                "public",
+                "t",
+                &cols,
+                None,
+                Some("(region = 'eu'::text)")
+            ),
+            "COPY (SELECT \"id\", \"a\" FROM \"public\".\"t\" WHERE ((region = 'eu'::text))) TO STDOUT (FORMAT text)"
+        );
+        assert_eq!(
+            build_pg_snapshot_copy_sql(
+                "public",
+                "t",
+                &cols,
+                Some("ctid >= '(0,0)'::tid AND ctid < '(10,0)'::tid"),
+                None
+            ),
+            "COPY (SELECT \"id\", \"a\" FROM \"public\".\"t\" WHERE ctid >= '(0,0)'::tid AND ctid < '(10,0)'::tid) TO STDOUT (FORMAT text)"
+        );
+        assert_eq!(
+            build_pg_snapshot_copy_sql(
+                "public",
+                "t",
+                &cols,
+                Some("ctid >= '(0,0)'::tid AND ctid < '(10,0)'::tid"),
+                Some("(region = 'eu'::text)")
+            ),
+            "COPY (SELECT \"id\", \"a\" FROM \"public\".\"t\" WHERE (ctid >= '(0,0)'::tid AND ctid < '(10,0)'::tid) AND ((region = 'eu'::text))) TO STDOUT (FORMAT text)"
+        );
+        assert_eq!(
+            build_pg_count_sql("public", "t", None),
+            "SELECT COUNT(*) FROM \"public\".\"t\""
+        );
+        assert_eq!(
+            build_pg_count_sql("public", "t", Some("(region = 'eu'::text)")),
+            "SELECT COUNT(*) FROM \"public\".\"t\" WHERE ((region = 'eu'::text))"
+        );
     }
 }
