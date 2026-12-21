@@ -9160,9 +9160,11 @@ fn extract_branch_ops_from_http(
     if !req.method.eq_ignore_ascii_case("POST") {
         return Ok(out);
     }
-    // `/api/v1/query` and ClickHouse `POST /` map superusers to `None` inside
-    // `execute_sql_with_database_role_dialect_filter_ro_and_branch`, whereas `handle_mcp_rpc`
-    // and migration handlers pass `principal.resolved_role.as_deref()` directly.
+    // ClickHouse `POST /` and non-default `/api/v1/query` paths (explicit non-default database,
+    // ClickHouse dialect, read-only, non-main branch, or rebalance-exclude filter) execute via
+    // `execute_sql_with_database_role_dialect_filter_ro_and_branch`, which maps superusers to
+    // `None`. Plain `POST /api/v1/query`, `handle_mcp_rpc`, and migration handlers pass
+    // `principal.resolved_role.as_deref()` directly.
     let query_role = if principal.is_superuser {
         None
     } else {
@@ -9250,13 +9252,14 @@ fn extract_branch_ops_from_http(
         }
         "/api/v1/query" => {
             if let Ok(s) = std::str::from_utf8(&req.body) {
-                let sql_opt = match json::parse(s) {
-                    Ok(v) => v
+                let parsed_json_opt = json::parse(s).ok();
+                let sql_opt = match parsed_json_opt {
+                    Some(ref v) => v
                         .get("query")
                         .or_else(|| v.get("sql"))
                         .and_then(JsonValue::as_str)
                         .map(str::to_string),
-                    Err(_) => Some(s.trim().to_string()),
+                    None => Some(s.trim().to_string()),
                 };
                 if let Some(mut sql) = sql_opt
                     && !sql.is_empty()
@@ -9264,8 +9267,10 @@ fn extract_branch_ops_from_http(
                 {
                     let dialect = request_sql_dialect(req);
                     let clickhouse_dialect = dialect == SqlDialect::ClickHouse;
+                    let scoped_db_some =
+                        has_explicit_db && !active_db.eq_ignore_ascii_case("default");
                     let mut db_ok = true;
-                    if has_explicit_db && !active_db.eq_ignore_ascii_case("default") {
+                    if scoped_db_some {
                         if !active_db.eq_ignore_ascii_case("system")
                             && !is_database_ddl_statement(&sql)
                             && !db
@@ -9283,13 +9288,36 @@ fn extract_branch_ops_from_http(
                             );
                         }
                     }
+                    let branch_opt = resolve_request_branch_opt(req, parsed_json_opt.as_ref());
+                    let eff_branch_some = branch_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|b| !b.is_empty() && b != crate::storage::branching::MAIN_BRANCH);
+                    let exclude_migrated_some = req
+                        .headers
+                        .get("x-trajectdb-exclude-migrated-to")
+                        .and_then(|v| {
+                            crate::query::executor::RebalanceExcludeFilter::parse_header(v)
+                        })
+                        .is_some();
+                    let read_only = request_is_read_only(req);
+                    let effective_role = if read_only
+                        || eff_branch_some
+                        || clickhouse_dialect
+                        || exclude_migrated_some
+                        || scoped_db_some
+                    {
+                        query_role
+                    } else {
+                        raw_role
+                    };
                     if db_ok
                         && let Ok(stmt) =
                             crate::query::parser::parse_query_with_dialect(&sql, dialect)
                     {
                         db.extract_branch_ops_from_statement(
                             &stmt,
-                            query_role,
+                            effective_role,
                             &mut sim_prepared,
                             &mut out,
                             0,

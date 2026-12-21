@@ -4870,6 +4870,8 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
         };
         let su_mcp_tid = TraceId::new_random();
         let su_mig_tid = TraceId::new_random();
+        let su_q_tid = TraceId::new_random();
+        let su_qdb_tid = TraceId::new_random();
         let su_denied_tid = TraceId::new_random();
         {
             let sdb = open_su_db(&su_db_dir);
@@ -4878,6 +4880,7 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
                 GeoResidencyPolicy::strict_pinned("eu-corp", eu_reg.clone(), vec![eu_reg]).unwrap(),
             )
             .unwrap();
+            sdb.query("CREATE DATABASE su_db").unwrap();
             sdb.create_role(RoleDef {
                 role_name: "super_ops".into(),
                 is_superuser: true,
@@ -4888,7 +4891,13 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
                 created_ns: now_unix_nanos(),
             })
             .unwrap();
-            for name in ["exp_su_denied", "exp_su_mcp_ok", "exp_su_mig_ok"] {
+            for name in [
+                "exp_su_denied",
+                "exp_su_mcp_ok",
+                "exp_su_mig_ok",
+                "exp_su_q_ok",
+                "exp_su_qdb_ok",
+            ] {
                 sdb.create_branch(name, Some(MAIN_BRANCH), "eu-corp", name)
                     .unwrap();
             }
@@ -4902,30 +4911,17 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
                 mk_unscoped_eval("sc_su_denied", su_denied_tid),
             )
             .unwrap();
-            cat.write_span_to_branch(
-                "exp_su_mcp_ok",
-                "eu-corp",
-                mk_eu_span(su_mcp_tid, "sp_su_mcp_ok"),
-            )
-            .unwrap();
-            cat.write_eval_to_branch(
-                "exp_su_mcp_ok",
-                "eu-corp",
-                mk_unscoped_eval("sc_su_mcp_ok", su_mcp_tid),
-            )
-            .unwrap();
-            cat.write_span_to_branch(
-                "exp_su_mig_ok",
-                "eu-corp",
-                mk_eu_span(su_mig_tid, "sp_su_mig_ok"),
-            )
-            .unwrap();
-            cat.write_eval_to_branch(
-                "exp_su_mig_ok",
-                "eu-corp",
-                mk_unscoped_eval("sc_su_mig_ok", su_mig_tid),
-            )
-            .unwrap();
+            for (br, tid, sp_name, sc_id) in [
+                ("exp_su_mcp_ok", su_mcp_tid, "sp_su_mcp_ok", "sc_su_mcp_ok"),
+                ("exp_su_mig_ok", su_mig_tid, "sp_su_mig_ok", "sc_su_mig_ok"),
+                ("exp_su_q_ok", su_q_tid, "sp_su_q_ok", "sc_su_q_ok"),
+                ("exp_su_qdb_ok", su_qdb_tid, "sp_su_qdb_ok", "sc_su_qdb_ok"),
+            ] {
+                cat.write_span_to_branch(br, "eu-corp", mk_eu_span(tid, sp_name))
+                    .unwrap();
+                cat.write_eval_to_branch(br, "eu-corp", mk_unscoped_eval(sc_id, tid))
+                    .unwrap();
+            }
         }
 
         let sdb = Arc::new(open_su_db(&su_db_dir));
@@ -4976,8 +4972,39 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
             assert_eq!(rec.http_status, Some(200), "{rec:?}");
         }
 
-        // Denied `EXECUTE su_denied` under `super_ops` MUST be refused before Raft log on BOTH
-        // MCP `trajectdb_query_sql` and `/api/v1/admin/migrations/record`!
+        // Also prepare `su_db_denied` and `su_db_ok` via explicit-database `POST /api/v1/query?database=su_db`
+        // under `super_ops` — that path maps superuser to `None` (`__admin__` namespace)!
+        for prep_sql in [
+            "PREPARE su_db_denied AS MERGE BRANCH exp_su_denied INTO main TENANT 'eu-corp'",
+            "PREPARE su_db_ok AS MERGE BRANCH $1 INTO main TENANT $2",
+        ] {
+            let (idx, term, spans) = sgroup
+                .propose_cmd_local(
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: "database=su_db".into(),
+                        body_b64: trajectdb::codec::base64::base64_encode(
+                            format!(r#"{{"query":"{prep_sql}"}}"#).as_bytes(),
+                        ),
+                        headers: BTreeMap::new(),
+                        auth_token: Some("key-super-ops".into()),
+                        principal: None,
+                    },
+                    None,
+                )
+                .expect("propose super_ops PREPARE via /api/v1/query?database=su_db")
+                .expect("leader accepted");
+            let rec = sgroup
+                .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                .expect("commit super_ops explicit-db PREPARE");
+            assert_eq!(rec.http_status, Some(200), "{rec:?}");
+        }
+
+        // Denied `EXECUTE` under `super_ops` MUST be refused before Raft log on MCP,
+        // `/api/v1/admin/migrations/record`, plain `POST /api/v1/query` (`raw_role`), AND
+        // explicit-db `POST /api/v1/query?database=su_db` (`query_role`)!
         let su_log_before = sgroup.status().unwrap().log_len;
         for (label, cmd) in [
             (
@@ -5010,6 +5037,36 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
                     principal: None,
                 },
             ),
+            (
+                "plain POST /api/v1/query superuser-role EXECUTE su_denied (raw_role)",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: trajectdb::codec::base64::base64_encode(
+                        br#"{"query":"EXECUTE su_denied"}"#,
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: Some("key-super-ops".into()),
+                    principal: None,
+                },
+            ),
+            (
+                "explicit-db POST /api/v1/query?database=su_db superuser-role EXECUTE su_db_denied (query_role)",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: "database=su_db".into(),
+                    body_b64: trajectdb::codec::base64::base64_encode(
+                        br#"{"query":"EXECUTE su_db_denied"}"#,
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: Some("key-super-ops".into()),
+                    principal: None,
+                },
+            ),
         ] {
             let res = sgroup.propose_cmd_local(cmd, None);
             assert!(
@@ -5020,10 +5077,11 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
         assert_eq!(
             sgroup.status().unwrap().log_len,
             su_log_before,
-            "denied superuser-role MCP/migration EXECUTEs must not append to Raft log"
+            "denied superuser-role EXECUTEs must not append to Raft log"
         );
 
-        // Allowed superuser-role MCP + migration EXECUTEs MUST stamp and store their evals!
+        // Allowed superuser-role MCP, migration, plain `/api/v1/query`, and explicit-db
+        // `/api/v1/query?database=su_db` EXECUTEs MUST stamp and store their evals!
         for (label, cmd) in [
             (
                 "MCP superuser-role EXECUTE su_ok('exp_su_mcp_ok', 'eu-corp')",
@@ -5055,6 +5113,36 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
                     principal: None,
                 },
             ),
+            (
+                "plain POST /api/v1/query superuser-role EXECUTE su_ok('exp_su_q_ok', 'eu-corp')",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: trajectdb::codec::base64::base64_encode(
+                        br#"{"query":"EXECUTE su_ok('exp_su_q_ok', 'eu-corp')"}"#,
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: Some("key-super-ops".into()),
+                    principal: None,
+                },
+            ),
+            (
+                "explicit-db POST /api/v1/query?database=su_db superuser-role EXECUTE su_db_ok('exp_su_qdb_ok', 'eu-corp')",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: "database=su_db".into(),
+                    body_b64: trajectdb::codec::base64::base64_encode(
+                        br#"{"query":"EXECUTE su_db_ok('exp_su_qdb_ok', 'eu-corp')"}"#,
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: Some("key-super-ops".into()),
+                    principal: None,
+                },
+            ),
         ] {
             let (idx, term, spans) = sgroup
                 .propose_cmd_local(cmd, None)
@@ -5074,8 +5162,13 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
             .collect();
         assert_eq!(
             su_ids,
-            vec!["sc_su_mcp_ok".to_string(), "sc_su_mig_ok".to_string()],
-            "superuser-role MCP and migration EXECUTEs must stamp and store evals: {su_ids:?}"
+            vec![
+                "sc_su_mcp_ok".to_string(),
+                "sc_su_mig_ok".to_string(),
+                "sc_su_q_ok".to_string(),
+                "sc_su_qdb_ok".to_string(),
+            ],
+            "superuser-role MCP, migration, and /api/v1/query EXECUTEs must stamp and store evals: {su_ids:?}"
         );
     }
 }
