@@ -59,10 +59,14 @@ use crate::crypto::crc32c::crc32c;
 use crate::crypto::tls::{MaybeTlsStream, TlsClientConfig, TlsServerConfig};
 use crate::engine::TrajectDb;
 use crate::error::{DbError, Result};
-use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
+use crate::model::ids::{
+    now_unix_nanos, SpanId, TraceId, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
+    ATTR_RLS_TENANT_SCOPE,
+};
 use crate::model::span::{Span, SpanLwwKey};
 use crate::query::executor::QueryResult;
 use crate::security::ct_bytes_eq;
+use crate::storage::columnar_seg::SpanUserMatch;
 
 /// Binary persistence magic for KMS-encrypted Geo-Residency policy & audit catalog (`TGEO01`).
 pub const TGEO_CATALOG_MAGIC: &[u8; 6] = b"TGEO01";
@@ -2219,6 +2223,98 @@ pub enum WanRecordOp {
         table: String,
         pk: String,
     },
+    /// Local-only placeholder retained in the outbound log after an erasure scrubs an unshipped
+    /// record so dense log sequence numbers stay continuous without retaining erased span data.
+    /// Never transmitted on the `TWAN01` wire.
+    Skipped,
+}
+
+/// Compact identity of a locally erased span queued as a WAN delete tombstone.
+#[derive(Debug, Clone)]
+pub(crate) struct WanSpanDeleteTarget {
+    pub(crate) trace_id: TraceId,
+    pub(crate) span_id: SpanId,
+    pub(crate) tenant_id: String,
+    pub(crate) lww_key: SpanLwwKey,
+    /// Compact payload-free tombstone preserved when the erased span carried a scoped identity
+    /// (`rls_tenant_scope` or `raw_span_id`). Unscoped spans travel as `WanRecordOp::SpanDelete`.
+    pub(crate) scoped_tombstone: Option<Span>,
+}
+
+impl WanSpanDeleteTarget {
+    /// Extract a WAN delete target from a locally erased span. Returns `None` if the span has
+    /// no valid canonical tenant attribute (such spans are never queued for WAN replication).
+    pub(crate) fn from_span(span: &Span) -> Option<Self> {
+        let tenant_id = extract_canonical_span_tenant(span).ok()?;
+        let lww_key = span.lww_key();
+        let scoped_tombstone =
+            if span.rls_tenant_scope().is_some() || span.raw_span_id().is_some() {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("tenant_id".into(), JsonValue::String(tenant_id.clone()));
+                for k in [
+                    ATTR_RAW_TRACE_ID,
+                    ATTR_RAW_SPAN_ID,
+                    ATTR_RAW_PARENT_SPAN_ID,
+                    ATTR_RLS_TENANT_SCOPE,
+                ] {
+                    if let Some(v) = span.attributes.get(k) {
+                        attrs.insert(k.to_string(), v.clone());
+                    }
+                }
+                attrs.insert("is_deleted".into(), JsonValue::Bool(true));
+                Some(Span {
+                    trace_id: span.trace_id,
+                    span_id: span.span_id,
+                    parent_span_id: span.parent_span_id,
+                    start_ns: span.start_ns,
+                    end_ns: span.end_ns,
+                    attributes: attrs,
+                    ..Span::default()
+                })
+            } else {
+                None
+            };
+        Some(Self {
+            trace_id: span.trace_id,
+            span_id: span.span_id,
+            tenant_id,
+            lww_key,
+            scoped_tombstone,
+        })
+    }
+}
+
+/// Filter used during an erasure to scrub matching unshipped `SpanUpsert` records from the
+/// durable outbound log and in-memory peer queues.
+#[derive(Debug, Clone)]
+pub(crate) enum WanOutboundScrubFilter {
+    User { user_id: String },
+    Trace { trace_id: TraceId },
+    SpanKeys { keys: HashSet<SpanLwwKey> },
+}
+
+impl WanOutboundScrubFilter {
+    fn matches_record(&self, rec: &WanWalRecord) -> bool {
+        let WanRecordOp::SpanUpsert { span } = &rec.op else {
+            return false;
+        };
+        if rec.stamp.is_deleted || span.is_lww_deleted() {
+            return false;
+        }
+        match self {
+            Self::User { user_id } => SpanUserMatch::purge(user_id).matches(span),
+            Self::Trace { trace_id } => span.trace_id == *trace_id,
+            Self::SpanKeys { keys } => keys.contains(&span.lww_key()),
+        }
+    }
+}
+
+enum StagedLocalWanEvent {
+    Spans(Vec<Span>),
+    Erasure {
+        scrub: WanOutboundScrubFilter,
+        deletes: Vec<WanSpanDeleteTarget>,
+    },
 }
 
 /// A single replicated WAL record carrying tenant metadata, deterministic LWW stamp, and causal
@@ -2259,6 +2355,11 @@ impl WanWalRecord {
                 table: table.clone(),
                 pk: pk.clone(),
             },
+            WanRecordOp::Skipped => ConflictKey::Span {
+                tenant_id: self.tenant_id.clone(),
+                trace_id: TraceId::ZERO,
+                span_id: SpanId::ZERO,
+            },
         }
     }
 
@@ -2288,6 +2389,9 @@ impl WanWalRecord {
                 m.insert("op".into(), JsonValue::String("table_row_delete".into()));
                 m.insert("table".into(), JsonValue::String(table.clone()));
                 m.insert("pk".into(), JsonValue::String(pk.clone()));
+            }
+            WanRecordOp::Skipped => {
+                m.insert("op".into(), JsonValue::String("skipped".into()));
             }
         }
         JsonValue::Object(m)
@@ -2377,6 +2481,7 @@ impl WanWalRecord {
                     .to_string();
                 WanRecordOp::TableRowDelete { table, pk }
             }
+            "skipped" => WanRecordOp::Skipped,
             other => {
                 return Err(DbError::Corruption(format!(
                     "unknown WanWalRecord op '{other}'"
@@ -4046,10 +4151,10 @@ pub struct WanReplicationStream {
     max_retained_bytes: u64,
     max_conflict_entries: usize,
     state: Mutex<WanStreamState>,
-    /// Committed local LWW changes waiting to be stamped, in commit order. Filled by the engine
-    /// while it holds its LWW import lock (which must not wait on `state`) and drained under
-    /// `state` by [`WanReplicationStream::flush_staged_local_spans`].
-    staged: Mutex<Vec<Span>>,
+    /// Committed local span writes and erasures waiting to be stamped, in commit order. Filled
+    /// by the engine while it holds an engine write/flush gate (which must not wait on `state`)
+    /// and drained under `state` by [`WanReplicationStream::flush_staged_local_spans`].
+    staged: Mutex<Vec<StagedLocalWanEvent>>,
 }
 
 impl Drop for WanReplicationStream {
@@ -4175,37 +4280,280 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_events_locked(&mut st)?;
         self.enqueue_local_spans_locked(&mut st, spans)
     }
 
-    /// Hold committed local LWW changes (live versions and tombstones) for
+    /// Hold committed local span changes (live versions and tombstones) for
     /// [`Self::flush_staged_local_spans`]. Never waits on the stream state, so the engine can
-    /// call it while it holds its LWW import lock; the staging order is the commit order.
+    /// call it while holding its write or flush gates; the staging order is the commit order.
     pub fn stage_local_spans(&self, spans: Vec<Span>) {
         if spans.is_empty() {
             return;
         }
         match self.staged.lock() {
-            Ok(mut q) => q.extend(spans),
-            Err(e) => e.into_inner().extend(spans),
+            Ok(mut q) => q.push(StagedLocalWanEvent::Spans(spans)),
+            Err(e) => e.into_inner().push(StagedLocalWanEvent::Spans(spans)),
         }
     }
 
-    /// Stamp and queue every staged local change in staging order. The staging queue is drained
-    /// while the stream state is held, so concurrent callers stamp changes in commit order.
+    /// Hold a committed local erasure (scrub filter for queued spans plus tombstones for erased
+    /// spans) for [`Self::flush_staged_local_spans`]. Never waits on the stream state, so the
+    /// engine can call it under its exclusive flush gate in exact commit order.
+    pub(crate) fn stage_local_erasure(
+        &self,
+        scrub: WanOutboundScrubFilter,
+        deletes: Vec<WanSpanDeleteTarget>,
+    ) {
+        let ev = StagedLocalWanEvent::Erasure { scrub, deletes };
+        match self.staged.lock() {
+            Ok(mut q) => q.push(ev),
+            Err(e) => e.into_inner().push(ev),
+        }
+    }
+
+    fn take_staged_events(&self) -> Vec<StagedLocalWanEvent> {
+        match self.staged.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(e) => std::mem::take(&mut *e.into_inner()),
+        }
+    }
+
+    fn drain_staged_events_locked(&self, st: &mut WanStreamState) -> Result<usize> {
+        let staged = self.take_staged_events();
+        if staged.is_empty() {
+            return Ok(0);
+        }
+        self.process_staged_events_locked(st, staged)
+    }
+
+    /// Stamp and queue every staged local change and erasure in staging order. The staging queue
+    /// is drained while the stream state is held, so concurrent callers stamp changes in commit
+    /// order.
     pub fn flush_staged_local_spans(&self) -> Result<usize> {
         let mut st = self
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let staged = match self.staged.lock() {
-            Ok(mut q) => std::mem::take(&mut *q),
-            Err(e) => std::mem::take(&mut *e.into_inner()),
-        };
-        if staged.is_empty() {
-            return Ok(0);
+        self.drain_staged_events_locked(&mut st)
+    }
+
+    fn process_staged_events_locked(
+        &self,
+        st: &mut WanStreamState,
+        events: Vec<StagedLocalWanEvent>,
+    ) -> Result<usize> {
+        let mut total = 0usize;
+        for ev in events {
+            match ev {
+                StagedLocalWanEvent::Spans(spans) => {
+                    total = total.saturating_add(self.enqueue_local_spans_locked(st, &spans)?);
+                }
+                StagedLocalWanEvent::Erasure { scrub, deletes } => {
+                    total = total.saturating_add(self.enqueue_erasure_locked(st, scrub, deletes)?);
+                }
+            }
         }
-        self.enqueue_local_spans_locked(&mut st, &staged)
+        Ok(total)
+    }
+
+    /// Scrub unshipped `SpanUpsert` records matching `scrub` from the outbound log and every
+    /// peer's in-memory `pending_queue`, then append compact tombstones for every erased span
+    /// (preserving per-tenant residency filtering and scoped span identity).
+    fn enqueue_erasure_locked(
+        &self,
+        st: &mut WanStreamState,
+        scrub: WanOutboundScrubFilter,
+        mut deletes: Vec<WanSpanDeleteTarget>,
+    ) -> Result<usize> {
+        let mut extra_deletes: Vec<WanSpanDeleteTarget> = Vec::new();
+        let mut scrubbed_any = false;
+
+        // 1. Scrub retained records in the durable/in-memory outbound log so erased span payloads
+        //    are removed from disk and never rebuilt into batches after a restart.
+        let mut wanted: Vec<u64> = Vec::new();
+        for p in st.peers.values() {
+            wanted.push(p.acked_seq);
+            wanted.push(p.scan_seq.saturating_sub(1));
+            wanted.extend(p.inflight.iter().map(|b| b.end_seq));
+        }
+        if let Some((_count, moved)) = st.log.scrub_records(
+            &wanted,
+            |rec| scrub.matches_record(rec),
+            |rec| {
+                if let WanRecordOp::SpanUpsert { span } = &rec.op
+                    && let Some(target) = WanSpanDeleteTarget::from_span(span)
+                {
+                    extra_deletes.push(target);
+                }
+                WanWalRecord {
+                    lsn: rec.lsn,
+                    tenant_id: rec.tenant_id.clone(),
+                    stamp: rec.stamp.clone(),
+                    vector_clock: RegionVectorClock::new(),
+                    op: WanRecordOp::Skipped,
+                }
+            },
+        )? {
+            scrubbed_any = true;
+            for p in st.peers.values_mut() {
+                if let Some(&off) = moved.get(&p.acked_seq) {
+                    p.acked_offset = off;
+                }
+                if let Some(&off) = moved.get(&p.scan_seq.saturating_sub(1)) {
+                    p.scan_offset = off;
+                }
+                for b in p.inflight.iter_mut() {
+                    if let Some(&off) = moved.get(&b.end_seq) {
+                        b.end_offset = off;
+                    }
+                }
+            }
+            let peers: Vec<RegionId> = st.peers.keys().cloned().collect();
+            for peer in peers {
+                if let Err(e) = self.persist_outbound_cursor(st, &peer) {
+                    eprintln!(
+                        "[trajectdb] WAN peer '{peer}': outbound cursor could not be persisted after scrubbing erased records: {e}"
+                    );
+                }
+            }
+        }
+
+        // 2. Scrub any already-framed batches sitting in each peer's in-memory `pending_queue`,
+        //    keeping each batch's `batch_seq` intact so in-order checkpoints never stall.
+        let hmac_required = self.require_hmac || self.hmac_secret.is_some();
+        for (peer_region, p) in st.peers.iter_mut() {
+            for slot in p.pending_queue.iter_mut() {
+                let (_hdr, raw_payload) =
+                    decode_wan_frame(&slot.wire_frame, self.hmac_secret.as_ref(), hmac_required)?;
+                let records = deserialize_wal_batch_payload(&raw_payload)?;
+                let mut surviving = Vec::with_capacity(records.len());
+                let mut removed_any = false;
+                for rec in records {
+                    if matches!(rec.op, WanRecordOp::Skipped) {
+                        removed_any = true;
+                        continue;
+                    }
+                    if scrub.matches_record(&rec) {
+                        if let WanRecordOp::SpanUpsert { span } = &rec.op
+                            && let Some(target) = WanSpanDeleteTarget::from_span(span)
+                        {
+                            extra_deletes.push(target);
+                        }
+                        removed_any = true;
+                    } else {
+                        surviving.push(rec);
+                    }
+                }
+                if !removed_any {
+                    continue;
+                }
+                scrubbed_any = true;
+                let min_lsn = surviving.first().map(|r| r.lsn).unwrap_or(slot.min_lsn);
+                let max_lsn = surviving.last().map(|r| r.lsn).unwrap_or(slot.max_lsn);
+                let new_raw = serialize_wal_batch_payload(&surviving);
+                let meta = WanFrameMeta {
+                    msg_type: WanFrameType::WalBatch,
+                    source_region: self.local_region.clone(),
+                    target_region: peer_region.clone(),
+                    batch_seq: slot.batch_seq,
+                    min_lsn,
+                    max_lsn,
+                    timestamp_ns: slot.created_ns,
+                };
+                let (wire_frame, raw_len, comp_len) = encode_wan_frame(
+                    &meta,
+                    &new_raw,
+                    self.compression,
+                    self.hmac_secret.as_ref(),
+                )?;
+                slot.min_lsn = min_lsn;
+                slot.max_lsn = max_lsn;
+                slot.record_count = surviving.len() as u64;
+                slot.raw_bytes = raw_len as u64;
+                slot.compressed_bytes = comp_len as u64;
+                slot.wire_frame = wire_frame;
+            }
+        }
+
+        // 3. Deduplicate erased targets and queue compact tombstones (updating local conflict
+        //    state even when no outbound peer is registered, so stale peer replays cannot
+        //    resurrect erased rows).
+        deletes.extend(extra_deletes);
+        let mut seen: HashSet<(String, SpanLwwKey)> = HashSet::with_capacity(deletes.len());
+        let queue = !st.peers.is_empty();
+        let mut staged_hlc = st.hlc.clone();
+        let mut staged_vc = st.vector_clock.clone();
+        let mut next_lsn = st.next_local_lsn;
+        let mut staged_conflicts = HashMap::new();
+        let mut staged_stats = st.conflict_stats.clone();
+        let mut records: Vec<WanWalRecord> = Vec::new();
+        for target in deletes {
+            if !seen.insert((target.tenant_id.clone(), target.lww_key.clone())) {
+                continue;
+            }
+            if self
+                .registry
+                .authorize_write(&target.tenant_id, &self.local_region)
+                .is_err()
+            {
+                continue;
+            }
+            let lsn = next_lsn;
+            let hlc_ts = staged_hlc.tick();
+            staged_vc.observe(&self.local_region, lsn);
+            let stamp = LwwStamp {
+                hlc_ts_ns: hlc_ts.physical_ns,
+                hlc_logical: hlc_ts.logical,
+                region_id: self.local_region.clone(),
+                lsn,
+                is_deleted: true,
+            };
+            let op = match target.scoped_tombstone {
+                Some(mut tomb) => {
+                    apply_geo_attrs_to_span(&mut tomb, &stamp);
+                    WanRecordOp::SpanUpsert {
+                        span: Box::new(tomb),
+                    }
+                }
+                None => WanRecordOp::SpanDelete {
+                    trace_id: target.trace_id,
+                    span_id: target.span_id,
+                },
+            };
+            let record = WanWalRecord {
+                lsn,
+                tenant_id: target.tenant_id,
+                stamp,
+                vector_clock: staged_vc.clone(),
+                op,
+            };
+            let _ = resolve_and_prepare_span_staged(
+                &st.conflict_table,
+                &mut staged_conflicts,
+                &mut staged_stats,
+                &record,
+            )?;
+            next_lsn = next_lsn.saturating_add(1);
+            if queue {
+                records.push(record);
+            }
+        }
+        if !records.is_empty() {
+            st.log.append(&records)?;
+        }
+        st.hlc = staged_hlc;
+        st.vector_clock = staged_vc;
+        st.next_local_lsn = next_lsn;
+        st.conflict_stats = staged_stats;
+        for (k, v) in staged_conflicts {
+            st.conflict_table.insert(k, v);
+        }
+        self.bound_conflict_table(st);
+        if !records.is_empty() || scrubbed_any {
+            release_outbound_log(st, self.max_retained_bytes);
+        }
+        Ok(records.len())
     }
 
     fn enqueue_local_spans_locked(&self, st: &mut WanStreamState, spans: &[Span]) -> Result<usize> {
@@ -4301,7 +4649,7 @@ impl WanReplicationStream {
         staged: &mut HashMap<ConflictKey, ResolvedEntry>,
         rec: &WanWalRecord,
     ) {
-        if st.conflict_evictions == 0 {
+        if st.conflict_evictions == 0 && !rec.stamp.is_deleted {
             return;
         }
         let key = rec.conflict_key();
@@ -4493,8 +4841,12 @@ impl WanReplicationStream {
             // Not filtered here: peers can be registered before the residency policies are
             // loaded. `revalidate_pending_head` strips every forbidden record right before the
             // batch is sent. The scan bounds each range by all the records it covers, so the
-            // unfiltered batch fits one frame.
-            let records: Vec<WanWalRecord> = entries.into_iter().map(|e| e.record).collect();
+            // unfiltered batch fits one frame. Scrubbed placeholders never leave the node.
+            let records: Vec<WanWalRecord> = entries
+                .into_iter()
+                .map(|e| e.record)
+                .filter(|r| !matches!(r.op, WanRecordOp::Skipped))
+                .collect();
             let batch = self.encode_batch(&c.peer_region, b.batch_seq, &records, now_unix_nanos())?;
             p.pending_queue.push_back(batch);
             p.inflight.push_back(b.clone());
@@ -4724,6 +5076,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_events_locked(&mut st)?;
         let lsn = st.next_local_lsn;
         let mut staged_hlc = st.hlc.clone();
         let hlc_ts = match explicit_hlc_ts_ns {
@@ -4816,6 +5169,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_events_locked(&mut st)?;
         let lsn = st.next_local_lsn;
         let mut staged_hlc = st.hlc.clone();
         let hlc_ts = match explicit_hlc_ts_ns {
@@ -5030,11 +5384,13 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let Some(p0) = st.peers.get(peer_region) else {
+        if !st.peers.contains_key(peer_region) {
             return Err(DbError::NotFound(format!(
                 "WAN peer region '{peer_region}' is not registered"
             )));
-        };
+        }
+        self.drain_staged_events_locked(&mut st)?;
+        let p0 = st.peers.get(peer_region).unwrap();
         if p0.needs_resync {
             return Ok(0);
         }
@@ -5090,12 +5446,17 @@ impl WanReplicationStream {
                         break;
                     }
                     window_bytes = window_bytes.saturating_add(rec_est);
-                    if self.replication_allowed(&entry.record.tenant_id, peer_region, transport_is_tls)
-                    {
-                        batch_records.push(entry.record);
-                    } else {
-                        filtered_count += 1;
-                        any_violation_audit = true;
+                    if !matches!(entry.record.op, WanRecordOp::Skipped) {
+                        if self.replication_allowed(
+                            &entry.record.tenant_id,
+                            peer_region,
+                            transport_is_tls,
+                        ) {
+                            batch_records.push(entry.record);
+                        } else {
+                            filtered_count += 1;
+                            any_violation_audit = true;
+                        }
                     }
                     next_seq = entry.seq + 1;
                     next_offset = entry.end_offset;
@@ -5191,6 +5552,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_events_locked(&mut st)?;
         let mut any_violation_audit = false;
         let out: Result<Option<QueuedWanBatch>> = (|| {
             let Some(front) = st
@@ -5208,7 +5570,12 @@ impl WanReplicationStream {
             let records = deserialize_wal_batch_payload(&raw_payload)?;
             let mut surviving = Vec::with_capacity(records.len());
             let mut stripped = 0u64;
+            let mut skipped = 0u64;
             for rec in records {
+                if matches!(rec.op, WanRecordOp::Skipped) {
+                    skipped += 1;
+                    continue;
+                }
                 if self
                     .registry
                     .authorize_replicate_with_transport_inner(
@@ -5226,7 +5593,7 @@ impl WanReplicationStream {
                     any_violation_audit = true;
                 }
             }
-            if stripped == 0 {
+            if stripped == 0 && skipped == 0 {
                 return Ok(Some(front));
             }
             let p = st.peers.get_mut(peer_region).unwrap();
@@ -5503,6 +5870,11 @@ impl WanReplicationStream {
 
         let loop_res: Result<()> = (|| {
             for rec in &records {
+                if matches!(rec.op, WanRecordOp::Skipped) {
+                    return Err(DbError::InvalidArgument(
+                        "TWAN01 batch cannot contain local skipped placeholder".into(),
+                    ));
+                }
                 let rec_tenant = validate_tenant_id(&rec.tenant_id)?;
 
                 // RT4-P0-1: Verify SpanUpsert carries a single unambiguous tenant matching `rec.tenant_id`!
@@ -5663,6 +6035,7 @@ impl WanReplicationStream {
                             applied_records += 1;
                         }
                     }
+                    WanRecordOp::Skipped => {}
                 }
                 if staged_stats.conflicts_won > prev_won
                     || staged_stats.conflicts_lost > prev_lost
@@ -6703,12 +7076,21 @@ impl WanReplicationMesh {
         self.stream.enqueue_local_spans(spans)
     }
 
-    /// Hold committed local LWW changes for [`Self::flush_staged_local_spans`].
+    /// Hold committed local span changes for [`Self::flush_staged_local_spans`].
     pub fn stage_local_spans(&self, spans: Vec<Span>) {
         self.stream.stage_local_spans(spans);
     }
 
-    /// Stamp and queue every staged local LWW change, in commit order.
+    /// Hold a committed local erasure for [`Self::flush_staged_local_spans`].
+    pub(crate) fn stage_local_erasure(
+        &self,
+        scrub: WanOutboundScrubFilter,
+        deletes: Vec<WanSpanDeleteTarget>,
+    ) {
+        self.stream.stage_local_erasure(scrub, deletes);
+    }
+
+    /// Stamp and queue every staged local change and erasure, in commit order.
     pub fn flush_staged_local_spans(&self) -> Result<usize> {
         self.stream.flush_staged_local_spans()
     }
@@ -9454,5 +9836,310 @@ mod tests {
         drop(mesh);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_erasure_replicates_delete_user_purge_trace_and_delete_spans_with_residency() {
+        let dir_a = tra85_dir("wan_erase_rep_a");
+        let dir_b = tra85_dir("wan_erase_rep_b");
+        let db_a = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir_a)).unwrap());
+        let db_b = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir_b)).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+
+        let make_reg = || {
+            let reg = Arc::new(GeoResidencyRegistry::new());
+            reg.upsert_policy(
+                GeoResidencyPolicy::active_active("global-saas", us.clone(), vec![eu.clone()])
+                    .unwrap(),
+            )
+            .unwrap();
+            reg.upsert_policy(
+                GeoResidencyPolicy::strict_pinned("us-strict", us.clone(), vec![us.clone()])
+                    .unwrap(),
+            )
+            .unwrap();
+            reg
+        };
+
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                make_reg(),
+                WanStreamConfig::new(us.clone())
+                    .with_outbound_log_dir(dir_a.join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                make_reg(),
+                WanStreamConfig::new(eu.clone())
+                    .with_outbound_log_dir(dir_b.join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        let make_span = |tenant: &str, user: &str, name: &str| {
+            let mut sp = tra85_span(1, false);
+            sp.user_id = user.into();
+            sp.name = name.into();
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String(tenant.into()));
+            sp
+        };
+
+        // 1. Ingest active-active spans (including one scoped via raw_span_id + rls_tenant_scope)
+        //    and one strict-pinned US-only span.
+        let sp_user = make_span("global-saas", "alice", "erase_user");
+        let mut sp_user_scoped = make_span("global-saas", "alice", "erase_user_scoped");
+        sp_user_scoped.attributes.insert(
+            ATTR_RAW_SPAN_ID.into(),
+            JsonValue::String("custom-raw-span-id-alice".into()),
+        );
+        sp_user_scoped.attributes.insert(
+            ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("tenant_id=global-saas".into()),
+        );
+        let sp_trace = make_span("global-saas", "bob", "erase_trace");
+        let trace_tid = sp_trace.trace_id;
+        let sp_sql_pred = make_span("global-saas", "carol", "erase_sql_pred");
+        let sp_keep = make_span("global-saas", "dave", "keep_span");
+        let sp_strict = make_span("us-strict", "alice", "strict_only");
+
+        db_a.ingest_spans(vec![
+            sp_user,
+            sp_user_scoped,
+            sp_trace,
+            sp_sql_pred,
+            sp_keep,
+            sp_strict,
+        ])
+        .unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+
+        let count_b = |sql: &str| -> i64 {
+            db_b.query(sql).unwrap().rows[0][0].as_i64().unwrap()
+        };
+        assert_eq!(count_b("SELECT COUNT(*) FROM spans"), 5);
+        assert_eq!(
+            count_b("SELECT COUNT(*) FROM spans WHERE user_id = 'alice'"),
+            2
+        );
+        assert_eq!(
+            count_b("SELECT COUNT(*) FROM spans WHERE name = 'strict_only'"),
+            0
+        );
+
+        // 2. DELETE USER replicates to B (removing both unscoped and scoped spans) while strict
+        //    tombstones are filtered out by residency.
+        db_a.delete_user_data("alice").unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+        assert_eq!(
+            count_b("SELECT COUNT(*) FROM spans WHERE user_id = 'alice'"),
+            0,
+            "DELETE USER must delete both unscoped and scoped spans on peer B"
+        );
+        assert_eq!(count_b("SELECT COUNT(*) FROM spans"), 3);
+
+        // 3. PURGE TRACE replicates to B.
+        db_a.purge_trace(&trace_tid).unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+        assert_eq!(
+            count_b("SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"),
+            0,
+            "PURGE TRACE must remove trace spans on peer B"
+        );
+        assert_eq!(count_b("SELECT COUNT(*) FROM spans"), 2);
+
+        // 4. SQL DELETE FROM spans with general WHERE predicate replicates to B.
+        db_a.query("DELETE FROM spans WHERE name = 'erase_sql_pred'")
+            .unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+        assert_eq!(
+            count_b("SELECT COUNT(*) FROM spans WHERE name = 'erase_sql_pred'"),
+            0,
+            "DELETE FROM spans must remove matched spans on peer B"
+        );
+        assert_eq!(
+            count_b("SELECT COUNT(*) FROM spans WHERE name = 'keep_span'"),
+            1,
+            "unrelated span must remain intact on peer B"
+        );
+
+        drop(mesh_a);
+        drop(mesh_b);
+        drop(db_a);
+        drop(db_b);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn wan_erasure_scrubs_queued_spans_for_offline_peer_and_survives_sender_restart() {
+        let dir_a = tra85_dir("wan_erase_offline_a");
+        let dir_b = tra85_dir("wan_erase_offline_b");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let ckpt_a = dir_a.join("wan_checkpoint.twnc");
+        let out_a = dir_a.join("wan_outbound");
+
+        let db_b = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir_b)).unwrap());
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                tra85_registry(&us, &eu),
+                WanStreamConfig::new(eu.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+        let b_addr = mesh_b.local_addr().unwrap().to_string();
+
+        let secret_marker = "OFFLINE_ERASED_USER_SECRET_MARKER_7741";
+        {
+            let db_a = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir_a)).unwrap());
+            let mesh_a = Arc::new(
+                WanReplicationMesh::start(
+                    "127.0.0.1:0",
+                    Arc::clone(&db_a),
+                    tra85_registry(&us, &eu),
+                    WanStreamConfig::new(us.clone())
+                        .with_checkpoint(&ckpt_a, None)
+                        .with_outbound_log_dir(&out_a),
+                    WanAuthConfig::default(),
+                )
+                .unwrap(),
+            );
+            mesh_a
+                .add_peer(eu.clone(), &b_addr, WanAuthConfig::default())
+                .unwrap();
+            mesh_a.set_peer_partitioned(&eu, true).unwrap();
+            db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+
+            let mut erased = tra85_span(1, false);
+            erased.user_id = "offline-alice".into();
+            erased.name = "offline_erased".into();
+            erased.output_text = secret_marker.into();
+            let mut kept = tra85_span(2, false);
+            kept.user_id = "offline-bob".into();
+            kept.name = "offline_kept".into();
+
+            db_a.ingest_spans(vec![erased, kept]).unwrap();
+            // Build an in-flight pending batch while peer B is unreachable/partitioned.
+            let _ = mesh_a.sync_peer(&eu);
+            assert!(
+                mesh_a
+                    .stream()
+                    .peek_pending_batch(&eu)
+                    .unwrap()
+                    .is_some(),
+                "batch must be queued in pending_queue while peer is partitioned"
+            );
+
+            // Positive control: before erasure, the durable outbound log holds the secret marker.
+            let log_contains_secret = || {
+                fs::read_dir(&out_a)
+                    .unwrap()
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("twol"))
+                    .any(|p| {
+                        fs::read(&p)
+                            .unwrap()
+                            .windows(secret_marker.len())
+                            .any(|w| w == secret_marker.as_bytes())
+                    })
+            };
+            assert!(
+                log_contains_secret(),
+                "positive control: durable outbound log must hold the queued span before erasure"
+            );
+
+            // Erase offline-alice on A while B is still unreachable.
+            db_a.delete_user_data("offline-alice").unwrap();
+
+            // Verify the queued pending batch no longer carries offline-alice's secret marker.
+            let head = mesh_a
+                .stream()
+                .peek_pending_batch(&eu)
+                .unwrap()
+                .expect("head batch stays numbered for in-order checkpointing");
+            let (_, raw_head) = decode_wan_frame(&head.wire_frame, None, false).unwrap();
+            let head_text = String::from_utf8(raw_head).unwrap();
+            assert!(
+                !head_text.contains(secret_marker) && !head_text.contains("offline_erased"),
+                "pending_queue batch must not retain erased user's span"
+            );
+            assert!(
+                head_text.contains("offline_kept"),
+                "unrelated span in the same pending batch must remain"
+            );
+
+            // Verify the durable outbound log on disk no longer contains the erased payload.
+            assert!(
+                !log_contains_secret(),
+                "durable outbound log segments must not retain erased payload after DELETE USER"
+            );
+            db_a.detach_wan_mesh();
+        }
+
+        // Restart sender A from disk, reconnect to B, and sync: B must receive ONLY offline_kept
+        // and never see offline-alice.
+        let db_a2 = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir_a)).unwrap());
+        let mesh_a2 = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a2),
+                tra85_registry(&us, &eu),
+                WanStreamConfig::new(us.clone())
+                    .with_checkpoint(&ckpt_a, None)
+                    .with_outbound_log_dir(&out_a),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a2
+            .add_peer(eu.clone(), &b_addr, WanAuthConfig::default())
+            .unwrap();
+        db_a2.attach_wan_mesh(Arc::clone(&mesh_a2)).unwrap();
+
+        mesh_a2.sync_peer(&eu).unwrap();
+        let cnt_erased = db_b
+            .query("SELECT COUNT(*) FROM spans WHERE user_id = 'offline-alice'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        let cnt_kept = db_b
+            .query("SELECT COUNT(*) FROM spans WHERE user_id = 'offline-bob'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(cnt_erased, 0, "erased offline user must never appear on peer B");
+        assert_eq!(cnt_kept, 1, "unrelated offline user must still replicate to peer B");
+
+        drop(mesh_a2);
+        drop(mesh_b);
+        drop(db_a2);
+        drop(db_b);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

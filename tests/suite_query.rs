@@ -12,6 +12,8 @@ mod e2e_ivf_delta_tenant_isolation;
 mod e2e_pgwire_copy_relations_ndarrays_dates;
 #[path = "e2e_query_limits_cancel_and_arrayjoin_count.rs"]
 mod e2e_query_limits_cancel_and_arrayjoin_count;
+#[path = "e2e_quoted_keyword_identifiers.rs"]
+mod e2e_quoted_keyword_identifiers;
 #[path = "e2e_tra07_clickhouse_native_utf8.rs"]
 mod e2e_tra07_clickhouse_native_utf8;
 #[path = "e2e_tra08_correlated_subquery_errors.rs"]
@@ -165,6 +167,8 @@ mod exact_rank_selection;
 mod flat_boolean_filters;
 #[path = "function_inventory.rs"]
 mod function_inventory;
+#[path = "group_by_attr_agg_memory_budget.rs"]
+mod group_by_attr_agg_memory_budget;
 #[path = "postgres_clickhouse_sql.rs"]
 mod postgres_clickhouse_sql;
 #[path = "query_atql.rs"]
@@ -183,5 +187,7 @@ mod statement_function_validation;
 mod tra195_create_retry;
 #[path = "tra287_mv_ingest.rs"]
 mod tra287_mv_ingest;
+#[path = "e2e_lww_mixed_fast_count.rs"]
+mod e2e_lww_mixed_fast_count;
 #[path = "tra287_mv_work_stats.rs"]
 mod tra287_mv_work_stats;

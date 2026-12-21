@@ -4352,6 +4352,12 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     } else {
         None
     };
+    let cdc_shutdown = Arc::new(AtomicBool::new(false));
+    let cdc_sink_handle = if multi_raft_setup.is_none() {
+        Some(db.spawn_cdc_sink_worker(cdc_shutdown.clone()))
+    } else {
+        None
+    };
 
     let mut http_cfg = http_admission_overrides(&parsed, HttpServerConfig::new(&bind))?;
     http_cfg.health_bind_addr = if early_health.is_some() {
@@ -4690,6 +4696,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         eprintln!("[trajectdb] signal received — entering graceful drain ({drain_secs}s)...");
     }
     scrub_shutdown.store(true, Ordering::Release);
+    db.cancel_cdc_dlq_replays();
     http_handle.begin_drain();
     if let Some(ref ch) = ch_tcp_handle {
         ch.begin_drain();
@@ -4735,9 +4742,18 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let _ = audit_recovery_handle.join();
     if wal_fault_exit {
         // No final flush: the WAL refuses writes, and recovery after the restart replays only
-        // what reached the disk.
+        // what reached the disk. Do not block exit(1) on outbound CDC network sockets.
+        cdc_shutdown.store(true, Ordering::Release);
+        db.notify_cdc_sink_worker();
         eprintln!("[trajectdb] exiting with status 1 after a WAL storage fault");
         std::process::exit(1);
+    }
+    // Listeners and stream consumers have stopped, so no new spans can be enqueued; signal
+    // the CDC workers to finish promptly and persist any remaining queued records to DLQ.
+    cdc_shutdown.store(true, Ordering::Release);
+    db.notify_cdc_sink_worker();
+    if let Some(ch) = cdc_sink_handle {
+        let _ = ch.join();
     }
     eprintln!("[trajectdb] flushing memtable, Merkle-DAG, Eval LSM, WAL fsync & S3 sync...");
     flush_then_checkpoint_audit(|| db.flush(), db.audit_logger())?;
@@ -11459,7 +11475,9 @@ fn cmd_quickstart(args: &[String]) -> Result<()> {
 
     install_signal_handlers();
     let qs_shutdown = Arc::new(AtomicBool::new(false));
+    let qs_cdc_shutdown = Arc::new(AtomicBool::new(false));
     let qs_stream_handle = db.spawn_stream_consumers(qs_shutdown.clone());
+    let qs_cdc_sink_handle = db.spawn_cdc_sink_worker(qs_cdc_shutdown.clone());
     let mut http_cfg = HttpServerConfig::new(&bind);
     http_cfg.workers = 8;
     http_cfg.allowed_origins = parsed
@@ -11493,12 +11511,16 @@ fn cmd_quickstart(args: &[String]) -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     qs_shutdown.store(true, Ordering::Release);
+    db.cancel_cdc_dlq_replays();
     http_srv.begin_drain();
     if let Some(pg) = pg_srv {
         pg.stop();
     }
     http_srv.stop();
     let _ = qs_stream_handle.join();
+    qs_cdc_shutdown.store(true, Ordering::Release);
+    db.notify_cdc_sink_worker();
+    let _ = qs_cdc_sink_handle.join();
     let _ = db.flush();
     Ok(())
 }

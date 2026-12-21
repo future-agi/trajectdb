@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -354,12 +354,48 @@ pub fn connect_validated_stream(
     timeout: Duration,
     policy: &NetworkEndpointPolicy,
 ) -> Result<MaybeTlsStream> {
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(100));
+    connect_validated_stream_with_deadline_cancel(
+        host,
+        port,
+        use_tls,
+        tls_server_name,
+        tls_cfg,
+        deadline,
+        None,
+        policy,
+    )
+}
+
+/// DNS-rebinding-safe TCP/TLS connector enforcing one overall wall-clock `deadline` (without
+/// flooring short remaining budgets at 100 ms) and checking optional `cancel` before/after DNS
+/// resolution, before TCP connect, and in 50 ms slices during TLS handshake.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_validated_stream_with_deadline_cancel(
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    tls_server_name: Option<&str>,
+    tls_cfg: Option<&TlsClientConfig>,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+    policy: &NetworkEndpointPolicy,
+) -> Result<MaybeTlsStream> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(DbError::QueryCancelled("connection cancelled".into()));
+    }
+    if Instant::now() >= deadline {
+        return Err(DbError::Timeout(format!(
+            "TCP connect to '{host}:{port}' exceeded deadline"
+        )));
+    }
     let addrs = resolve_and_validate_socket_addrs(host, port, policy)?;
-    let timeout = timeout.max(Duration::from_millis(100));
-    let deadline = Instant::now() + timeout;
     let mut tcp_opt = None;
     let mut last_err = None;
     for sa in addrs {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(DbError::QueryCancelled("connection cancelled".into()));
+        }
         if is_permanently_blocked_ssrf_ip(sa.ip())
             || (!policy.allow_private_endpoints_for_test && is_forbidden_ssrf_ip(sa.ip()))
         {
@@ -368,10 +404,15 @@ pub fn connect_validated_stream(
                 sa.ip()
             )));
         }
-        let rem = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        match TcpStream::connect_timeout(&sa, rem) {
+        let Some(rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(DbError::Timeout(format!(
+                "TCP connect to '{host}:{port}' exceeded deadline"
+            )));
+        };
+        match TcpStream::connect_timeout(&sa, rem.max(Duration::from_millis(1))) {
             Ok(s) => {
                 tcp_opt = Some(s);
                 break;
@@ -383,6 +424,24 @@ pub fn connect_validated_stream(
         }
     }
     let tcp = tcp_opt.ok_or_else(|| {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return DbError::QueryCancelled("connection cancelled".into());
+        }
+        if Instant::now() >= deadline
+            || last_err.as_ref().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            })
+        {
+            return DbError::Timeout(format!(
+                "TCP connect to '{host}:{port}' timed out: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "deadline exceeded".into())
+            ));
+        }
         DbError::Http(format!(
             "TCP connect to '{host}:{port}' failed: {}",
             last_err
@@ -390,16 +449,28 @@ pub fn connect_validated_stream(
                 .unwrap_or_else(|| "timeout".into())
         ))
     })?;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(DbError::QueryCancelled("connection cancelled".into()));
+    }
+    let Some(rem_after_connect) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(DbError::Timeout(format!(
+            "connection to '{host}:{port}' exceeded deadline"
+        )));
+    };
+    let sock_timeout = rem_after_connect.max(Duration::from_millis(1));
     let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
+    let _ = tcp.set_read_timeout(Some(sock_timeout));
+    let _ = tcp.set_write_timeout(Some(sock_timeout));
     if use_tls {
         let sni = tls_server_name.unwrap_or(host);
         let tls = match tls_cfg {
             Some(c) => c.clone(),
             None => TlsClientConfig::from_pem_files(None, None, None)?,
         };
-        tls.connect_with_deadline(sni, tcp, deadline)
+        tls.connect_with_deadline_cancel(sni, tcp, deadline, cancel)
     } else {
         Ok(MaybeTlsStream::Plain(tcp))
     }
