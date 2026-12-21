@@ -14105,12 +14105,14 @@ impl CustomTableStore {
             .collect();
 
         // Build `perm: Vec<usize>` sorted by `schema.order_by` (NULLs first, matching `TopKKey`!).
-        let ob_specs: Vec<(usize, CtTemporalKind)> = schema
+        // Layout sort is strictly context-free (never reads thread-local apply-level state) so
+        // background flush/compaction and replicated apply threads produce identical segment order.
+        let ob_specs: Vec<(usize, bool)> = schema
             .order_by
             .iter()
             .filter_map(|ob| {
                 let ci = find_schema_col_index(&schema, ob)?;
-                Some((ci, CtTemporalKind::from_col_type(&schema.columns[ci].col_type)))
+                Some((ci, schema.columns[ci].col_type.is_temporal()))
             })
             .collect();
 
@@ -14120,8 +14122,8 @@ impl CustomTableStore {
             // Pre-parse temporal string `order_by` columns once (O(N)) to avoid O(N log N) string parsing!
             let ob_ts_cache: Vec<Option<Vec<Option<u64>>>> = ob_specs
                 .iter()
-                .map(|&(ci, tkind)| {
-                    if tkind.is_temporal()
+                .map(|&(ci, is_temporal)| {
+                    if is_temporal
                         && let BulkColumnInput::Str { values, null_bm } = &col_inputs[ci]
                     {
                         let parsed = (0..row_count)
@@ -14144,7 +14146,7 @@ impl CustomTableStore {
                 .collect();
 
             let cmp_rows = |a: usize, b: usize| -> Ordering {
-                for (ob_i, &(ci, tkind)) in ob_specs.iter().enumerate() {
+                for (ob_i, &(ci, is_temporal)) in ob_specs.iter().enumerate() {
                     let inp = &col_inputs[ci];
                     let na = inp.is_null_at(a);
                     let nb = inp.is_null_at(b);
@@ -14156,9 +14158,9 @@ impl CustomTableStore {
                             BulkColumnInput::Int64 { values, .. } => {
                                 let va = values[a];
                                 let vb = values[b];
-                                if tkind.is_temporal()
+                                if is_temporal
                                     && let (Some(ta), Some(tb)) =
-                                        (tkind.i64_to_ns_u64(va), tkind.i64_to_ns_u64(vb))
+                                        (epoch_i64_to_ns(va), epoch_i64_to_ns(vb))
                                 {
                                     ta.cmp(&tb)
                                 } else {
@@ -14168,9 +14170,9 @@ impl CustomTableStore {
                             BulkColumnInput::Float64 { values, .. } => {
                                 let va = values[a];
                                 let vb = values[b];
-                                if tkind.is_temporal()
+                                if is_temporal
                                     && let (Some(ta), Some(tb)) =
-                                        (tkind.f64_to_ns_u64(va), tkind.f64_to_ns_u64(vb))
+                                        (epoch_f64_to_ns(va), epoch_f64_to_ns(vb))
                                 {
                                     ta.cmp(&tb)
                                 } else {
@@ -73674,13 +73676,15 @@ fn sort_stored_rows_by_order_by(rows: &mut [StoredRow], schema: &CustomTableSche
     if rows.len() < 2 || schema.order_by.is_empty() {
         return;
     }
-    let key_defs: Vec<(String, CtTemporalKind)> = schema
+    // Layout sort is strictly context-free (never reads thread-local apply-level state) so
+    // background flush/compaction and replicated apply threads produce identical segment order.
+    let key_defs: Vec<(String, bool)> = schema
         .order_by
         .iter()
         .filter_map(|ob| {
             let ci = find_schema_col_index(schema, ob)?;
             let col = &schema.columns[ci];
-            Some((col.name.clone(), CtTemporalKind::from_col_type(&col.col_type)))
+            Some((col.name.clone(), col.col_type.is_temporal()))
         })
         .collect();
     if key_defs.is_empty() {
@@ -73692,8 +73696,11 @@ fn sort_stored_rows_by_order_by(rows: &mut [StoredRow], schema: &CustomTableSche
         .map(|(i, r)| {
             let ks = key_defs
                 .iter()
-                .map(|(cn, tkind)| {
-                    TopKKey::from_json(r.data.get(cn).unwrap_or(&JsonValue::Null), *tkind)
+                .map(|(cn, is_temporal)| {
+                    TopKKey::from_json_layout(
+                        r.data.get(cn).unwrap_or(&JsonValue::Null),
+                        *is_temporal,
+                    )
                 })
                 .collect();
             (ks, i)
@@ -99183,6 +99190,35 @@ impl TopKKey {
         }
     }
 
+    /// Context-free key builder for on-disk segment layout sorting (`flush`, `compact`,
+    /// `ingest_columnar_segment_no_wal`). Never reads thread-local apply-level state so
+    /// background maintenance threads and replicated apply threads always sort identically.
+    fn from_json_layout(val: &JsonValue, is_temporal: bool) -> Self {
+        match val {
+            JsonValue::Null => TopKKey::Null,
+            JsonValue::Bool(b) => TopKKey::Bool(*b),
+            JsonValue::Int(v) => {
+                if is_temporal && let Some(ns) = epoch_i64_to_ns(*v) {
+                    return TopKKey::TsNs(ns);
+                }
+                TopKKey::Int(*v)
+            }
+            JsonValue::Float(f) => {
+                if is_temporal && let Some(ns) = epoch_f64_to_ns(*f) {
+                    return TopKKey::TsNs(ns);
+                }
+                TopKKey::Num(*f)
+            }
+            JsonValue::String(s) => {
+                if is_temporal && let Some(ns) = parse_timestamp_str_to_ns(s) {
+                    return TopKKey::TsNs(ns);
+                }
+                TopKKey::Str(s.clone())
+            }
+            other => TopKKey::Str(other.to_canonical_string()),
+        }
+    }
+
     fn from_json(val: &JsonValue, tkind: CtTemporalKind) -> Self {
         match val {
             JsonValue::Null => TopKKey::Null,
@@ -114844,6 +114880,7 @@ mod tests {
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
+
 }
 
 #[cfg(test)]
@@ -116362,6 +116399,7 @@ mod compaction_rules_tests {
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
+
 }
 
 /// Two tables, `a_tbl` and `b_tbl`, each holding rows 1 and 2, in a new store under `dir/src`.
@@ -118454,6 +118492,237 @@ mod scan_perf_tests {
                 "pre-upgrade shifted zone map on {col} must never prune matching 2026 row"
             );
         }
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datetime64_flush_compaction_and_ingest_sort_order_matches_dev_across_threads() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
+
+        // Values chosen so exact DateTime64(3) scaling (`* 1e6`) and dev's `epoch_i64_to_ns`
+        // heuristic disagree completely in sort order:
+        //   id=1: 5_000_000_000     -> exact 5e15 ns  vs dev 5e18 ns (< 1e10 scales as seconds)
+        //   id=2: 1_700_000_000_000 -> exact 1.7e18   vs dev 1.7e18
+        //   id=3: 10_000_000_001    -> exact 1e16+1e6 vs dev 1e16+1e6
+        //   id=4: 20_000_000_000    -> exact 2e16     vs dev 2e16
+        // Dev order on {1, 2, 3} is [3, 2, 1]; exact precision order would be [1, 3, 2].
+        // Dev order on {1, 2, 3, 4} is [3, 4, 2, 1]; exact precision order would be [1, 3, 4, 2].
+        let make_row = |id: i64, dt: i64| -> CustomRow {
+            let mut r = CustomRow::new();
+            r.insert("id".into(), JsonValue::Int(id));
+            r.insert("part_ts".into(), JsonValue::String("2024-01-01 00:00:00".into()));
+            r.insert("ts".into(), JsonValue::Int(dt));
+            r
+        };
+        let make_schema = |name: &str, engine: CustomTableEngine, partitioned: bool| {
+            let mut schema = CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("part_ts", CustomColType::DateTime(None)),
+                    CustomColDef::new("ts", CustomColType::DateTime64(3)),
+                ],
+                engine,
+                vec!["ts".into()],
+            );
+            if partitioned {
+                schema.partition_by = Some("toYYYYMM(part_ts)".into());
+            }
+            schema
+        };
+        let rmt_engine = || CustomTableEngine::ReplacingMergeTree {
+            version_col: None,
+            is_deleted_col: None,
+        };
+        let read_ids = |store: &CustomTableStore, tbl: &str| -> Vec<i64> {
+            store
+                .read_rows_filtered(tbl, &[], None, None)
+                .unwrap()
+                .iter()
+                .map(|r| r.get("id").and_then(JsonValue::as_i64).unwrap())
+                .collect()
+        };
+
+        let dir = tdir("dt64_layout_sort_thread_parity");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        for (tbl, eng, part) in [
+            ("bg_part", CustomTableEngine::MergeTree, true),
+            ("apply_part", CustomTableEngine::MergeTree, true),
+            ("bg_rmt", rmt_engine(), false),
+            ("apply_rmt", rmt_engine(), false),
+            ("ingest_bg", CustomTableEngine::MergeTree, false),
+            ("ingest_apply", CustomTableEngine::MergeTree, false),
+        ] {
+            store.create_table(make_schema(tbl, eng, part), false).unwrap();
+        }
+
+        // 1. Partitioned flush (`sort_stored_rows_by_order_by` inside flush) + columnar MergeTree
+        //    compaction on a background thread (no apply scope) vs a level-1 replicated apply thread.
+        for tbl in ["bg_part", "apply_part"] {
+            store
+                .insert_rows(
+                    tbl,
+                    vec![
+                        make_row(1, 5_000_000_000),
+                        make_row(2, 1_700_000_000_000),
+                        make_row(3, 10_000_000_001),
+                    ],
+                )
+                .unwrap();
+        }
+        let store_bg = Arc::clone(&store);
+        std::thread::spawn(move || {
+            store_bg.flush_table("bg_part").unwrap();
+        })
+        .join()
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 101, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            store.flush_table("apply_part").unwrap();
+        });
+        assert_eq!(
+            read_ids(&store, "bg_part"),
+            vec![3, 2, 1],
+            "background partitioned flush must match dev layout order"
+        );
+        assert_eq!(
+            read_ids(&store, "apply_part"),
+            vec![3, 2, 1],
+            "level-1 apply partitioned flush must match background flush order"
+        );
+
+        for tbl in ["bg_part", "apply_part"] {
+            store
+                .insert_rows(tbl, vec![make_row(4, 20_000_000_000)])
+                .unwrap();
+        }
+        let store_bg2 = Arc::clone(&store);
+        std::thread::spawn(move || {
+            store_bg2.flush_table("bg_part").unwrap();
+            store_bg2.compact_table("bg_part").unwrap();
+        })
+        .join()
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 102, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            store.flush_table("apply_part").unwrap();
+            store.compact_table("apply_part").unwrap();
+        });
+        // Columnar MergeTree compaction compares raw i64 keys identically to dev on every thread.
+        assert_eq!(
+            read_ids(&store, "bg_part"),
+            vec![1, 3, 4, 2],
+            "background columnar MergeTree compaction must match dev order"
+        );
+        assert_eq!(
+            read_ids(&store, "apply_part"),
+            vec![1, 3, 4, 2],
+            "level-1 apply columnar MergeTree compaction must match background thread order"
+        );
+
+        // 2. Row-based compaction (`sort_stored_rows_by_order_by` inside `compact_table`, exercised
+        //    by ReplacingMergeTree) on background thread vs level-1 replicated apply thread.
+        for tbl in ["bg_rmt", "apply_rmt"] {
+            store
+                .insert_rows(
+                    tbl,
+                    vec![
+                        make_row(1, 5_000_000_000),
+                        make_row(2, 1_700_000_000_000),
+                        make_row(3, 10_000_000_001),
+                    ],
+                )
+                .unwrap();
+        }
+        let store_bg3 = Arc::clone(&store);
+        std::thread::spawn(move || {
+            store_bg3.flush_table("bg_rmt").unwrap();
+            store_bg3
+                .insert_rows("bg_rmt", vec![make_row(4, 20_000_000_000)])
+                .unwrap();
+            store_bg3.flush_table("bg_rmt").unwrap();
+            store_bg3.compact_table("bg_rmt").unwrap();
+        })
+        .join()
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 103, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            store.flush_table("apply_rmt").unwrap();
+            store
+                .insert_rows("apply_rmt", vec![make_row(4, 20_000_000_000)])
+                .unwrap();
+            store.flush_table("apply_rmt").unwrap();
+            store.compact_table("apply_rmt").unwrap();
+        });
+        assert_eq!(
+            read_ids(&store, "bg_rmt"),
+            vec![3, 4, 2, 1],
+            "background row-based compaction must match dev layout order"
+        );
+        assert_eq!(
+            read_ids(&store, "apply_rmt"),
+            vec![3, 4, 2, 1],
+            "level-1 apply row-based compaction must match background compaction order"
+        );
+
+        // 3. Direct `ingest_columnar_segment_no_wal` on background thread vs level-1 apply thread.
+        let make_cols = || {
+            vec![
+                (
+                    "id".to_string(),
+                    BulkColumnInput::Int64 {
+                        values: vec![1, 2, 3],
+                        null_bm: None,
+                    },
+                ),
+                (
+                    "part_ts".to_string(),
+                    BulkColumnInput::Str {
+                        values: vec![
+                            "2024-01-01 00:00:00".to_string(),
+                            "2024-01-01 00:00:00".to_string(),
+                            "2024-01-01 00:00:00".to_string(),
+                        ],
+                        null_bm: None,
+                    },
+                ),
+                (
+                    "ts".to_string(),
+                    BulkColumnInput::Int64 {
+                        values: vec![5_000_000_000, 1_700_000_000_000, 10_000_000_001],
+                        null_bm: None,
+                    },
+                ),
+            ]
+        };
+        let store_ing = Arc::clone(&store);
+        std::thread::spawn(move || {
+            store_ing
+                .ingest_columnar_segment_no_wal("ingest_bg", 3, make_cols())
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 104, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            store
+                .ingest_columnar_segment_no_wal("ingest_apply", 3, make_cols())
+                .unwrap();
+        });
+        assert_eq!(
+            read_ids(&store, "ingest_bg"),
+            vec![3, 2, 1],
+            "background ingest_columnar_segment_no_wal must match dev layout order"
+        );
+        assert_eq!(
+            read_ids(&store, "ingest_apply"),
+            vec![3, 2, 1],
+            "level-1 apply ingest_columnar_segment_no_wal must match background thread order"
+        );
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);

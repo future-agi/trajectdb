@@ -5850,9 +5850,16 @@ pub(crate) fn execute_statement_inner(
                                 }));
                             }
                             if !legacy_temporal {
-                                ctx.bind_subscript_types(&schema, &actual_name);
-                                if !table.eq_ignore_ascii_case(&actual_name) {
-                                    ctx.bind_subscript_types(&schema, &table);
+                                if custom_map_subscript_binding_skipped() {
+                                    ctx.bind_temporal_subscript_types(&schema, &actual_name);
+                                    if !table.eq_ignore_ascii_case(&actual_name) {
+                                        ctx.bind_temporal_subscript_types(&schema, &table);
+                                    }
+                                } else {
+                                    ctx.bind_subscript_types(&schema, &actual_name);
+                                    if !table.eq_ignore_ascii_case(&actual_name) {
+                                        ctx.bind_subscript_types(&schema, &table);
+                                    }
                                 }
                             }
                             bind_alter_custom_map_subscripts(
@@ -5921,9 +5928,16 @@ pub(crate) fn execute_statement_inner(
                                 }));
                             }
                             if !legacy_temporal {
-                                ctx.bind_subscript_types(&schema, &actual_name);
-                                if !table.eq_ignore_ascii_case(&actual_name) {
-                                    ctx.bind_subscript_types(&schema, &table);
+                                if custom_map_subscript_binding_skipped() {
+                                    ctx.bind_temporal_subscript_types(&schema, &actual_name);
+                                    if !table.eq_ignore_ascii_case(&actual_name) {
+                                        ctx.bind_temporal_subscript_types(&schema, &table);
+                                    }
+                                } else {
+                                    ctx.bind_subscript_types(&schema, &actual_name);
+                                    if !table.eq_ignore_ascii_case(&actual_name) {
+                                        ctx.bind_subscript_types(&schema, &table);
+                                    }
                                 }
                             }
                             bind_alter_custom_map_subscripts(
@@ -13013,6 +13027,24 @@ impl EvalContext {
                 .get_or_insert_with(Default::default),
         );
         for col in &schema.columns {
+            let name = col.name.to_ascii_lowercase();
+            types.insert(format!("{qual_low}.{name}"), col.col_type.clone());
+            types.entry(name).or_insert_with(|| col.col_type.clone());
+        }
+    }
+
+    fn bind_temporal_subscript_types(&mut self, schema: &CustomTableSchema, qualifier: &str) {
+        let qual_low = qualifier.to_ascii_lowercase();
+        for col in &schema.columns {
+            if !custom_col_type_is_temporal(&col.col_type) {
+                continue;
+            }
+            let extras = self.extras.get_or_insert_with(Default::default);
+            let types = Arc::make_mut(
+                extras
+                    .subscript_column_types
+                    .get_or_insert_with(Default::default),
+            );
             let name = col.name.to_ascii_lowercase();
             types.insert(format!("{qual_low}.{name}"), col.col_type.clone());
             types.entry(name).or_insert_with(|| col.col_type.clone());
@@ -107539,6 +107571,45 @@ mod tests {
                 .unwrap()
                 .rows
                 .is_empty()
+        );
+
+        // Level-2 replicated ALTER TABLE UPDATE / DELETE WHERE must bind ONLY temporal column
+        // types when `custom_map_subscript_binding_skipped()` is true, keeping non-temporal
+        // Array/Map subscript types unbound (matching dev's replicated ALTER semantics).
+        db.query(
+            "CREATE TABLE dt_alter_scope (id Int64, event_time DateTime64(3), arr Array(Int64), marker String) \
+             ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO dt_alter_scope VALUES \
+             (1, '2026-03-08 07:30:00', [], 'orig'), \
+             (2, '2026-03-08 08:00:00', [], 'orig')",
+        )
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 39, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+            // Temporal comparison matches row 1 while `arr[1]` stays unbound (NULL, not 0).
+            db.query(
+                "ALTER TABLE dt_alter_scope UPDATE marker = 'temporal_only' \
+                 WHERE event_time = '2026-03-08T02:30:00-05:00' AND arr[1] IS NULL",
+            )
+            .unwrap();
+            // `arr[1] = 0` must NOT match during replicated ALTER TABLE DELETE WHERE.
+            db.query("ALTER TABLE dt_alter_scope DELETE WHERE arr[1] = 0")
+                .unwrap();
+        });
+        let scope_rows: Vec<(i64, String)> = db
+            .query("SELECT id, marker FROM dt_alter_scope ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            scope_rows,
+            vec![(1, "temporal_only".into()), (2, "orig".into())],
+            "replicated level-2 ALTER TABLE must bind only temporal types, not Array/Map"
         );
 
         drop(db);
