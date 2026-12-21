@@ -29805,6 +29805,15 @@ impl CustomTableStore {
     /// memtable rows) as deterministic JSON bytes for stateless S3 state-object
     /// persistence.
     pub fn export_state_bytes(&self) -> Result<Vec<u8>> {
+        self.export_state_bytes_with_internal_floats(true)
+    }
+
+    /// [`Self::export_state_bytes`], choosing whether non-finite floats use lossless internal
+    /// JSON tags (`use_internal_floats = true`) or legacy canonical RFC-8259 JSON (`false`).
+    pub fn export_state_bytes_with_internal_floats(
+        &self,
+        use_internal_floats: bool,
+    ) -> Result<Vec<u8>> {
         let guard = self
             .tables
             .read()
@@ -29849,7 +29858,13 @@ impl CustomTableStore {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(2));
         root.insert("tables".into(), JsonValue::Array(entries));
-        Ok(JsonValue::Object(root).to_internal_string().into_bytes())
+        let root_val = JsonValue::Object(root);
+        let text = if use_internal_floats {
+            root_val.to_internal_string()
+        } else {
+            root_val.to_canonical_string()
+        };
+        Ok(text.into_bytes())
     }
 
     /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`],

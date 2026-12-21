@@ -3765,11 +3765,36 @@ struct ShardSnapshotPayload {
     dictionaries_json: Option<String>,
 }
 
+/// Whether a Multi-Raft snapshot at `apply_level` with `active_features` encodes and decodes
+/// non-finite floats using lossless internal JSON tags (`true`) rather than legacy canonical
+/// RFC-8259 JSON (`false`). Enabled whenever either [`NON_FINITE_FLOAT_FEATURE`] has activated OR
+/// `apply_level >= LEVEL_NON_NULLABLE_FLOAT_CHECKS` (level-2 SQL writes can persist non-finite
+/// floats without activating [`NON_FINITE_FLOAT_FEATURE`], e.g. with an unheard peer or
+/// `preserve_downgrade` set after adoption).
+#[inline]
+fn snapshot_uses_internal_floats(
+    active_features: &BTreeMap<String, u64>,
+    apply_level: u32,
+) -> bool {
+    active_features.contains_key(NON_FINITE_FLOAT_FEATURE)
+        || apply_level >= crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS
+}
+
 #[allow(dead_code)]
 impl ShardSnapshotPayload {
     fn to_bytes(&self) -> Vec<u8> {
+        self.to_bytes_at_level(None)
+    }
+
+    fn to_bytes_at_level(&self, apply_level: Option<u32>) -> Vec<u8> {
         let mut m = BTreeMap::new();
         m.insert("format".into(), JsonValue::String(SNAPSHOT_FORMAT_TAG.into()));
+        if let Some(level) = apply_level {
+            m.insert(
+                crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(),
+                JsonValue::Int(i64::from(level)),
+            );
+        }
         // Earlier decoders ignore unknown keys, so the marker is safe to add.
         m.insert(
             "snapshot_format_version".into(),
@@ -3834,7 +3859,15 @@ impl ShardSnapshotPayload {
                 JsonValue::String(dict_json.clone()),
             );
         }
-        let raw = JsonValue::Object(m).to_canonical_string().into_bytes();
+        let effective_level =
+            apply_level.unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED);
+        let root = JsonValue::Object(m);
+        let raw = if effective_level >= crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS
+        {
+            root.to_internal_string().into_bytes()
+        } else {
+            root.to_canonical_string().into_bytes()
+        };
         // LZ4-compress snapshot payloads (`TRLZ4\x01` + framed LZ4) to cut network & disk footprint
         // by ~3x-6x; fall back to raw JSON if uncompressed payload exceeds LZ4's 256 MiB block cap.
         if raw.len() <= MAX_UNCOMPRESSED_SNAPSHOT_BYTES {
@@ -3853,6 +3886,14 @@ impl ShardSnapshotPayload {
     }
 
     fn from_bytes_with_level(bytes: &[u8], expected_shard_id: u32) -> Result<(Self, u32)> {
+        Self::from_bytes_with_level_and_floats(bytes, expected_shard_id)
+            .map(|(payload, level, _)| (payload, level))
+    }
+
+    fn from_bytes_with_level_and_floats(
+        bytes: &[u8],
+        expected_shard_id: u32,
+    ) -> Result<(Self, u32, bool)> {
         let decompressed: std::borrow::Cow<'_, [u8]> = if bytes.starts_with(SNAPSHOT_LZ4_MAGIC) {
             let raw = crate::codec::lz4::decompress_bounded(
                 &bytes[SNAPSHOT_LZ4_MAGIC.len()..],
@@ -3864,7 +3905,21 @@ impl ShardSnapshotPayload {
         };
         let s = std::str::from_utf8(decompressed.as_ref())
             .map_err(|_| DbError::Corruption("non-utf8 multi-raft snapshot".into()))?;
-        let v = json::parse(s)?;
+        let mut v = json::parse(s)?;
+        let has_feature = v
+            .get("active_features")
+            .and_then(|x| x.as_object())
+            .is_some_and(|obj| obj.contains_key(NON_FINITE_FLOAT_FEATURE));
+        let snap_level_raw = v
+            .get(crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY)
+            .and_then(|x| x.as_u64())
+            .unwrap_or(u64::from(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED));
+        let use_internal_floats = has_feature
+            || snap_level_raw
+                >= u64::from(crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        if use_internal_floats {
+            v = json::parse_internal(s)?;
+        }
         let fmt = v
             .get("format")
             .and_then(|x| x.as_str())
@@ -3959,6 +4014,7 @@ impl ShardSnapshotPayload {
                 dictionaries_json,
             },
             apply_level,
+            use_internal_floats,
         ))
     }
 }
@@ -4299,7 +4355,9 @@ impl SnapshotStreamChunk {
             );
         }
         let root = JsonValue::Object(m);
-        if self.active_features.contains_key(NON_FINITE_FLOAT_FEATURE) {
+        let effective_level =
+            apply_level.unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED);
+        if snapshot_uses_internal_floats(&self.active_features, effective_level) {
             root.to_internal_string().into_bytes()
         } else {
             root.to_canonical_string().into_bytes()
@@ -4351,12 +4409,14 @@ impl From<StreamChunkDecodeError> for DbError {
 }
 
 impl SnapshotStreamChunk {
+    #[cfg(test)]
     fn try_from_bytes(bytes: &[u8], expected_shard_id: u32) -> Result<Option<Self>> {
         Self::decode(bytes, expected_shard_id).map_err(DbError::from)
     }
 
     /// [`Self::try_from_bytes`], telling a chunk this build cannot read apart from a malformed
     /// one ([`StreamChunkDecodeError`]).
+    #[cfg(test)]
     fn decode(
         bytes: &[u8],
         expected_shard_id: u32,
@@ -4410,10 +4470,16 @@ impl SnapshotStreamChunk {
         let Ok(mut v) = json::parse(s) else {
             return Ok(None);
         };
-        let use_internal_floats = v
+        let has_feature = v
             .get("active_features")
             .and_then(|x| x.as_object())
             .is_some_and(|obj| obj.contains_key(NON_FINITE_FLOAT_FEATURE));
+        let chunk_level = v
+            .get(crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY)
+            .and_then(|x| x.as_u64())
+            .unwrap_or(u64::from(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED));
+        let use_internal_floats = has_feature
+            || chunk_level >= u64::from(crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS);
         if use_internal_floats {
             let Ok(internal_v) = json::parse_internal(s) else {
                 return Ok(None);
@@ -7945,8 +8011,8 @@ impl ShardRaftGroup {
     ) -> Result<(InstallSnapshotResp, Option<u64>)> {
         let _supported_levels = self.supported_apply_level_scope();
         // 1. Validate snapshot bytes BEFORE acquiring locks or mutating Raft/DB state!
-        let (parsed, snap_apply_level) =
-            match ShardSnapshotPayload::from_bytes_with_level(&req.data, self.shard_id) {
+        let (parsed, snap_apply_level, snap_use_internal_floats) =
+            match ShardSnapshotPayload::from_bytes_with_level_and_floats(&req.data, self.shard_id) {
                 Ok(p) => p,
                 Err(e) if crate::cluster::apply_level::is_apply_level_refusal(&e) => {
                     return Ok((self.refuse_snapshot_apply_level(&e), None));
@@ -8045,7 +8111,11 @@ impl ShardRaftGroup {
                 // 3. Reconcile ONLY this shard's owned traces in local TrajectDb atomically under
                 // both locks BEFORE committing Raft snapshot metadata (if DB install fails, Raft
                 // state remains untouched; other shard groups sharing `self.db` are NEVER touched!).
-                let next_owned = self.install_snapshot_into_db(&parsed, &rt.owned_traces)?;
+                let next_owned = self.install_snapshot_into_db_with_internal_floats(
+                    &parsed,
+                    &rt.owned_traces,
+                    snap_use_internal_floats,
+                )?;
                 let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
                 if req.term >= rt.node.current_term {
                     rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
@@ -8350,7 +8420,7 @@ impl ShardRaftGroup {
             // Keyed state goes first, as in a single-payload install: it adds the leader's live
             // overlay keys to `seen_eval_keys`, which the trace purge below must keep.
             for &seq in &session.keyed_chunks {
-                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                let (part, _) = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                 if let Some(ref kt_json) = part.keyed_tables_json {
                     self.db
                         .import_snapshot_keys(kt_json, Some(&mut session.seen_eval_keys))?;
@@ -8404,7 +8474,7 @@ impl ShardRaftGroup {
             // Spans and scores replay after the purge, so the surviving spans of a partially
             // deleted trace come back with the rest of the snapshot.
             for &seq in &session.data_chunks {
-                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                let (part, _) = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                 if !part.spans.is_empty() {
                     self.db.import_stored_spans(part.spans)?;
                 }
@@ -8417,8 +8487,10 @@ impl ShardRaftGroup {
             // are rebuilt one chunk at a time and installed together after the last of them.
             let mut catalog_import = StreamCatalogImport::default();
             for &seq in &session.catalog_chunks {
-                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                self.apply_stream_snapshot_catalog(&part, &mut catalog_import)?;
+                let (part, part_apply_level) =
+                    self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                let effective_level = part_apply_level.max(session.apply_level);
+                self.apply_stream_snapshot_catalog(&part, effective_level, &mut catalog_import)?;
             }
             self.finish_stream_snapshot_catalog(catalog_import)?;
 
@@ -8518,7 +8590,7 @@ impl ShardRaftGroup {
         staging_dir: &Path,
         snap_applied_idx: u64,
         seq: usize,
-    ) -> Result<SnapshotStreamChunk> {
+    ) -> Result<(SnapshotStreamChunk, u32)> {
         let raw = fs::read(staging_dir.join(format!("chunk_{seq:06}.bin")))?;
         let bytes = decrypt_snapshot_chunk_from_disk(
             self.shard_id,
@@ -8527,9 +8599,15 @@ impl ShardRaftGroup {
             &raw,
             self.key_ring.as_ref(),
         )?;
-        SnapshotStreamChunk::try_from_bytes(&bytes, self.shard_id)?.ok_or_else(|| {
-            DbError::Corruption(format!("staged snapshot chunk {seq} is not a stream chunk"))
-        })
+        let (chunk, stamped_level) = SnapshotStreamChunk::decode_with_level(&bytes, self.shard_id)
+            .map_err(DbError::from)?
+            .ok_or_else(|| {
+                DbError::Corruption(format!("staged snapshot chunk {seq} is not a stream chunk"))
+            })?;
+        Ok((
+            chunk,
+            stamped_level.unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED),
+        ))
     }
 
     /// Apply the catalog parts of one staged stream chunk, in the order a single chunk always
@@ -8540,6 +8618,7 @@ impl ShardRaftGroup {
     fn apply_stream_snapshot_catalog(
         &self,
         part: &SnapshotStreamChunk,
+        apply_level: u32,
         import: &mut StreamCatalogImport,
     ) -> Result<()> {
         match &part.catalog_part {
@@ -8588,7 +8667,8 @@ impl ShardRaftGroup {
                     .add_part(p.as_bytes())?;
             }
         }
-        let use_internal_floats = part.active_features.contains_key(NON_FINITE_FLOAT_FEATURE);
+        let use_internal_floats =
+            snapshot_uses_internal_floats(&part.active_features, apply_level);
         if let Some(ref ct_json) = part.custom_tables_json {
             self.db
                 .custom_tables()
@@ -8638,10 +8718,20 @@ impl ShardRaftGroup {
         Ok(())
     }
 
+    #[cfg(test)]
     fn install_snapshot_into_db(
         &self,
         snap: &ShardSnapshotPayload,
         owned_traces: &HashSet<TraceId>,
+    ) -> Result<HashSet<TraceId>> {
+        self.install_snapshot_into_db_with_internal_floats(snap, owned_traces, false)
+    }
+
+    fn install_snapshot_into_db_with_internal_floats(
+        &self,
+        snap: &ShardSnapshotPayload,
+        owned_traces: &HashSet<TraceId>,
+        use_internal_floats: bool,
     ) -> Result<HashSet<TraceId>> {
         // Reconcile STRICTLY within this shard's trace ownership (`owned_traces ∪ snap_all_traces`)
         // at exact `SpanLwwKey` granularity (tenant_scope + trace_id + span_id + raw_span_id) so:
@@ -8742,7 +8832,7 @@ impl ShardRaftGroup {
         if let Some(ref ct_json) = snap.custom_tables_json {
             self.db
                 .custom_tables()
-                .import_state_bytes_with_internal_floats(ct_json.as_bytes(), false)?;
+                .import_state_bytes_with_internal_floats(ct_json.as_bytes(), use_internal_floats)?;
             self.db.bump_data_generation();
         }
         if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
@@ -20059,7 +20149,8 @@ fn compact_snapshot_io(
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir)?;
 
-    let snapshot_use_internal_floats = active_features.contains_key(NON_FINITE_FLOAT_FEATURE);
+    let snapshot_use_internal_floats =
+        snapshot_uses_internal_floats(&active_features, snapshot_apply_level);
     let mut chunk_count = 0usize;
     let mut cur_spans: Vec<Span> = Vec::new();
     let mut cur_scores: Vec<EvalScore> = Vec::new();
@@ -40043,6 +40134,371 @@ mod tests {
         drop(snap_db);
         drop(leader);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_level2_without_non_finite_feature_preserves_floats_in_stream_and_single_snapshots()
+    {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_LOG_KEY, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+        };
+
+        let dir = temp_dir("mr_lvl2_no_feat_snap_nf");
+        let leader_db = span_parts_db(&dir.join("leader"));
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19992".to_string());
+        peers.insert(3u64, "127.0.0.1:19993".to_string());
+
+        // 1. Adopt apply level 2 cleanly with zero active replicated-entry features.
+        let leader_init = {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers.clone(),
+                dir.join("leader").join("raft"),
+                leader_db.clone(),
+            );
+            cfg.preserve_downgrade = false;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let rv = leader_init.trigger_election().unwrap().unwrap();
+        assert!(leader_init.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        let noop_idx = leader_init.runtime.lock().unwrap().leader_noop_index;
+        commit_through(&leader_init, noop_idx);
+        let full_caps = PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: APPLY_LEVEL_MIN,
+            apply_level_max: APPLY_LEVEL_MAX,
+        };
+        leader_init.record_peer_supported_ops(2, full_caps.clone());
+        leader_init.record_peer_supported_ops(3, full_caps.clone());
+        assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
+        let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
+        commit_through(&leader_init, adopt_idx);
+        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert!(leader_init.status().unwrap().active_features.is_empty());
+        drop(leader_init);
+
+        // 2. Reopen the leader with `preserve_downgrade = true` after level-2 adoption: level 2
+        // remains durable while `non_finite_float_v1` cannot activate.
+        let leader = {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers.clone(),
+                dir.join("leader").join("raft"),
+                leader_db.clone(),
+            );
+            cfg.preserve_downgrade = true;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let rv2 = leader.trigger_election().unwrap().unwrap();
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv2.term,
+                vote_granted: true,
+            },
+        ));
+        let noop_idx2 = leader.runtime.lock().unwrap().leader_noop_index;
+        commit_through(&leader, noop_idx2);
+        leader.record_peer_supported_ops(2, full_caps.clone());
+        leader.record_peer_supported_ops(3, full_caps);
+        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert!(leader.status().unwrap().active_features.is_empty());
+
+        // 3. Write +inf, -inf, and NaN via both level-2 `ExecuteDdl` and level-2 SQL
+        // `ApplyLocalHttpWrite` without activating `non_finite_float_v1`.
+        let ddl = "CREATE TABLE mr_lvl2_nf (\
+            id UInt64, \
+            pos Float64, \
+            neg Float64, \
+            nan_v Float64, \
+            nf_null Nullable(Float64)\
+        ) ENGINE = MergeTree ORDER BY id";
+        let (ddl_idx, _, _) = leader
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, ddl.into(), None), None)
+            .unwrap()
+            .unwrap();
+        commit_through(&leader, ddl_idx);
+        let (ins_ddl_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "INSERT INTO mr_lvl2_nf VALUES (1, inf, -inf, nan, inf)".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let http_body = br#"{"query":"INSERT INTO mr_lvl2_nf VALUES (2, toFloat64('inf'), toFloat64('-inf'), toFloat64('nan'), toFloat64('-inf'))"}"#;
+        let http_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(http_body),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: None,
+        };
+        let (ins_http_idx, _, _) = leader.propose_cmd_local(http_cmd, None).unwrap().unwrap();
+        assert!(ins_http_idx > ins_ddl_idx && ins_ddl_idx > ddl_idx);
+        commit_through(&leader, ins_http_idx);
+
+        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert!(
+            leader.status().unwrap().active_features.is_empty(),
+            "non_finite_float_v1 must remain inactive under preserve_downgrade"
+        );
+
+        let assert_custom_rows = |label: &str, db: &TrajectDb| {
+            let qr = db
+                .query("SELECT id, pos, neg, nan_v, nf_null FROM mr_lvl2_nf ORDER BY id")
+                .unwrap();
+            assert_eq!(qr.rows.len(), 2, "{label}: row count");
+            for (row_idx, expected_null_sign_pos) in [(0usize, true), (1usize, false)] {
+                let row = &qr.rows[row_idx];
+                let pos = row[1]
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("{label}: row {row_idx} pos turned into {:?}", row[1]));
+                let neg = row[2]
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("{label}: row {row_idx} neg turned into {:?}", row[2]));
+                let nan_v = row[3].as_f64().unwrap_or_else(|| {
+                    panic!("{label}: row {row_idx} nan_v turned into {:?}", row[3])
+                });
+                let nf_null = row[4].as_f64().unwrap_or_else(|| {
+                    panic!("{label}: row {row_idx} nf_null turned into {:?}", row[4])
+                });
+                assert!(pos.is_infinite() && pos.is_sign_positive(), "{label}: row {row_idx} +inf");
+                assert!(neg.is_infinite() && neg.is_sign_negative(), "{label}: row {row_idx} -inf");
+                assert!(nan_v.is_nan(), "{label}: row {row_idx} NaN");
+                assert!(
+                    nf_null.is_infinite()
+                        && (nf_null.is_sign_positive() == expected_null_sign_pos),
+                    "{label}: row {row_idx} nullable inf sign"
+                );
+            }
+        };
+        assert_custom_rows("leader", &leader_db);
+
+        // 4. Streamed snapshot at level 2 without `non_finite_float_v1` must preserve all floats.
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        assert!(snap_idx >= ins_http_idx);
+        let (term, manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                rt.node.current_term,
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("stream snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let follower_stream_db = span_parts_db(&dir.join("follower_stream"));
+        let mut f_peers = HashMap::new();
+        f_peers.insert(1u64, "127.0.0.1:19991".to_string());
+        f_peers.insert(3u64, "127.0.0.1:19993".to_string());
+        let follower_stream = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            f_peers.clone(),
+            dir.join("follower_stream").join("raft"),
+            follower_stream_db.clone(),
+        ))
+        .unwrap();
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let chunk_json = stream_chunk_json(&bytes);
+            assert_eq!(
+                chunk_json.get(APPLY_LEVEL_LOG_KEY).and_then(JsonValue::as_u64),
+                Some(u64::from(LEVEL_NON_NULLABLE_FLOAT_CHECKS)),
+                "stream chunk {seq} must carry apply_level=2"
+            );
+            assert!(
+                chunk_json
+                    .get("active_features")
+                    .and_then(JsonValue::as_object)
+                    .is_none_or(|af| !af.contains_key(NON_FINITE_FLOAT_FEATURE)),
+                "stream chunk {seq} must not claim non_finite_float_v1 active"
+            );
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest.chunk_count;
+            assert!(
+                follower_stream
+                    .handle_install_snapshot_chunk(&req, seq, manifest.chunk_count, is_done)
+                    .unwrap()
+                    .success,
+                "stream chunk {seq} install must succeed"
+            );
+        }
+        assert_eq!(follower_stream.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert!(follower_stream.status().unwrap().active_features.is_empty());
+        assert_custom_rows("follower_stream", &follower_stream_db);
+
+        // 5. Single-payload snapshot (`ShardSnapshotPayload`) at level 2 without
+        // `non_finite_float_v1` must preserve both span attributes and custom-table rows.
+        let nan_payload = f64::from_bits(0x7ff8_0000_0000_0123);
+        let tid = TraceId::new_random();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("pos_inf".into(), JsonValue::Float(f64::INFINITY));
+        attrs.insert("neg_inf".into(), JsonValue::Float(f64::NEG_INFINITY));
+        attrs.insert("nan_p".into(), JsonValue::Float(nan_payload));
+        let nf_span = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "lvl2_single_snap_span".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            attributes: attrs,
+            ..Span::default()
+        };
+        let ct_state_internal =
+            String::from_utf8(leader_db.custom_tables().export_state_bytes().unwrap()).unwrap();
+        let single_payload = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: snap_idx,
+            fencing_term: term,
+            fencing_leader_id: 1,
+            spans: vec![nf_span.clone()],
+            scores: Vec::new(),
+            custom_tables_json: Some(ct_state_internal),
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+        };
+        let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
+        let follower_single_db = span_parts_db(&dir.join("follower_single"));
+        let follower_single = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            f_peers,
+            dir.join("follower_single").join("raft"),
+            follower_single_db.clone(),
+        ))
+        .unwrap();
+        let single_req = InstallSnapshotReq {
+            term,
+            leader_id: 1,
+            last_included_index: snap_idx,
+            last_included_term: snap_term,
+            data: single_bytes,
+        };
+        assert!(
+            follower_single
+                .handle_install_snapshot(&single_req)
+                .unwrap()
+                .success
+        );
+        assert_eq!(follower_single.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert!(follower_single.status().unwrap().active_features.is_empty());
+        assert_custom_rows("follower_single", &follower_single_db);
+        let installed_spans = follower_single_db
+            .get_trace_spans_hydrated_by_str(&tid.to_hex())
+            .unwrap();
+        assert_eq!(installed_spans.len(), 1);
+        assert_eq!(
+            installed_spans[0].attributes["pos_inf"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            f64::INFINITY.to_bits()
+        );
+        assert_eq!(
+            installed_spans[0].attributes["neg_inf"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            f64::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(
+            installed_spans[0].attributes["nan_p"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            nan_payload.to_bits()
+        );
+
+        // 6. Level-1 snapshots without `non_finite_float_v1` remain pure canonical JSON for
+        // backward compatibility with v1.12.0.
+        let ct_state_canonical = String::from_utf8(
+            leader_db
+                .custom_tables()
+                .export_state_bytes_with_internal_floats(false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!ct_state_canonical.contains("__tdb_f64_bits"));
+        assert!(!ct_state_canonical.contains("__tdb_esc_"));
+        let lvl1_single = ShardSnapshotPayload {
+            custom_tables_json: Some(ct_state_canonical),
+            ..single_payload
+        };
+        let lvl1_single_raw = crate::codec::lz4::decompress_bounded(
+            &lvl1_single.to_bytes_at_level(Some(APPLY_LEVEL_MIN))[SNAPSHOT_LZ4_MAGIC.len()..],
+            MAX_UNCOMPRESSED_SNAPSHOT_BYTES,
+        )
+        .unwrap();
+        let lvl1_single_text = String::from_utf8(lvl1_single_raw).unwrap();
+        assert!(!lvl1_single_text.contains("__tdb_f64_bits"));
+        assert!(!lvl1_single_text.contains("__tdb_esc_"));
+
+        let lvl1_chunk = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: 0,
+            total_chunks: 1,
+            applied_index: snap_idx,
+            fencing_term: term,
+            fencing_leader_id: 1,
+            spans: vec![nf_span],
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+        };
+        let lvl1_chunk_text =
+            String::from_utf8(lvl1_chunk.to_raw_json_at_level(Some(APPLY_LEVEL_MIN))).unwrap();
+        assert!(!lvl1_chunk_text.contains("__tdb_f64_bits"));
+        assert!(!lvl1_chunk_text.contains("__tdb_esc_"));
+
+        drop(follower_single);
+        drop(follower_single_db);
+        drop(follower_stream);
+        drop(follower_stream_db);
+        drop(leader);
+        drop(leader_db);
         let _ = fs::remove_dir_all(&dir);
     }
 
