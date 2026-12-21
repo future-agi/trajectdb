@@ -8,6 +8,8 @@ use super::*;
 // server ingest limits.
 const PAGE_BYTES: usize = MAX_EDGE_WAL_FRAME_BYTES * 3 / 4;
 const PAGE_MAX_CHUNKS: usize = 4_096;
+const PAGE_MAX_BLOBS: usize = 16_384;
+const PAGE_MAX_MERKLE_NODES: usize = 40_000;
 const PAGE_MAX_SPANS: usize = 10_000;
 const PAGE_MAX_MEMORIES: usize = 4_096;
 const PAGE_MAX_CHUNK_RAW_BYTES: usize = MAX_EDGE_WAL_FRAME_BYTES;
@@ -367,7 +369,8 @@ impl TrajectEdgeDb {
                 } else {
                     192 + 67 * blob.chunk_hashes.len()
                 };
-                if page.accepts(cost, 0) {
+                let count = page.delta.blobs.len();
+                if page.accepts_budgeted(cost, 0, 0, 0, count, PAGE_MAX_BLOBS) {
                     let mut chunk_hashes = Vec::with_capacity(blob.chunk_hashes.len());
                     for h in &blob.chunk_hashes {
                         chunk_hashes.push(hex_encode(h));
@@ -382,7 +385,15 @@ impl TrajectEdgeDb {
                 }
             }
             for (hash, node) in nodes {
-                if page.accepts(448 + escaped(self.strings.resolve(node.role_id)), 0) {
+                let count = page.delta.merkle_nodes.len();
+                if page.accepts_budgeted(
+                    448 + escaped(self.strings.resolve(node.role_id)),
+                    0,
+                    0,
+                    0,
+                    count,
+                    PAGE_MAX_MERKLE_NODES,
+                ) {
                     page.delta.merkle_nodes.push(self.node_to_sync(hash, node));
                 } else if page.delta.has_more {
                     break 'emit;

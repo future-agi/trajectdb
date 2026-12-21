@@ -15774,6 +15774,7 @@ pub(crate) fn strip_edge_sync_blob_fields_for_legacy_compat(val: &mut JsonValue)
     };
     map.remove("blobs");
     map.remove("merkle_nodes");
+    map.remove("derived_chunks");
     if let Some(JsonValue::Array(spans)) = map.get_mut("spans") {
         for sp in spans {
             if let JsonValue::Object(m) = sp {
@@ -16745,9 +16746,20 @@ fn handle_edge_sync(
         return HttpResponse::error_json(400, "missing required string field 'mode' ('manifest' or 'push')");
     };
 
+    // A Raft-control-plane coordinator from v1.12.0 stamps `x-trajectdb-topology-epoch` on every
+    // forwarded shard request without `X-TrajectDB-Edge-Sync-Resolution: 1`. Running those
+    // requests in v1.12.0 compatibility mode allows shards to upgrade ahead of the coordinator
+    // (Order A) without cross-shard missing-blob 400s or partial commits.
+    let legacy_coord_compat = req
+        .headers
+        .contains_key(crate::server::route_fence::ROUTE_EPOCH_HEADER)
+        && !req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("x-trajectdb-edge-sync-resolution") && v.trim() == "1"
+        });
+
     match mode {
         "manifest" => handle_edge_sync_manifest(db, &val, principal),
-        "push" => handle_edge_sync_push(db, &val, principal),
+        "push" => handle_edge_sync_push_with_compat(db, &val, principal, legacy_coord_compat),
         other => HttpResponse::error_json(
             400,
             &format!("unsupported edge sync mode '{other}' (expected 'manifest' or 'push')"),
@@ -17021,17 +17033,28 @@ pub(crate) fn check_replicated_edge_sync_owner(
     Ok(edge_sync_chunk_owner(&val, principal)?.is_some())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn handle_edge_sync_push(
     db: &TrajectDb,
     val: &JsonValue,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
-    // Replicated Multi-Raft apply below `LEVEL_EDGE_SYNC_BLOB_RESOLUTION` preserves the earlier
-    // release's exact behaviour so mixed-version replicas never diverge. Direct single-node HTTP,
-    // sharded coordinator pushes, and level >= 2 Multi-Raft entries run full blob resolution.
-    let resolve_blobs = crate::cluster::apply_level::apply_semantics_at_least(
-        crate::cluster::apply_level::LEVEL_EDGE_SYNC_BLOB_RESOLUTION,
-    );
+    handle_edge_sync_push_with_compat(db, val, principal, false)
+}
+
+fn handle_edge_sync_push_with_compat(
+    db: &TrajectDb,
+    val: &JsonValue,
+    principal: &AuthenticatedPrincipal,
+    legacy_coord_compat: bool,
+) -> HttpResponse {
+    // Replicated Multi-Raft apply below `LEVEL_EDGE_SYNC_BLOB_RESOLUTION`, and forwarded pushes
+    // from an earlier Raft-control-plane coordinator (`legacy_coord_compat`), preserve earlier
+    // release behaviour so mixed-version clusters never diverge or return cross-shard 400s.
+    let resolve_blobs = !legacy_coord_compat
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_EDGE_SYNC_BLOB_RESOLUTION,
+        );
 
     // Phase 1: Validate & cryptographically verify ALL uploaded chunks BEFORE any mutation!
     let verified_chunks: Vec<(Hash256, Vec<u8>)> =

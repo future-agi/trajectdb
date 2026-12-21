@@ -2300,6 +2300,14 @@ fn edge_sync_order_b_rolling_upgrade_v112_mixed_and_upgraded_shards() {
     );
     let (sm, rm) = http_post_json(&coord2.addr, "/api/v1/edge/sync", &mixed_s0_span);
     assert_eq!(sm, 200, "mixed span on upgraded shard 0 must 200: {rm}");
+    // In mixed compat mode, client-supplied derived_chunks must also be stripped cleanly
+    // rather than causing a partial commit against the upgraded shard.
+    let mixed_derived = format!(
+        r#"{{"mode":"push","derived_chunks":[{{"hash":"{sample_blob}","data_b64":"AA=="}}],"spans":[{{"trace_id":"{s0_trace}","span_id":"e000000000000002","name":"mixed_dc","kind":"llm","status":"ok","start_ns":1765300000000000001,"output_text":"ok"}}],"memories":[]}}"#
+    );
+    let (sdm, rdm) = http_post_json(&coord2.addr, "/api/v1/edge/sync", &mixed_derived);
+    assert_eq!(sdm, 200, "mixed compat mode must strip derived_chunks without partial commit: {rdm}");
+    assert!(!rdm.contains("\"partial_commit\":true"));
     coord2.stop();
     v1_stop.store(true, Ordering::Relaxed);
     let _ = v1_thr.join();
@@ -2335,13 +2343,15 @@ fn edge_sync_order_b_rolling_upgrade_v112_mixed_and_upgraded_shards() {
     // Re-pushing the earlier mixed-stage empty span on shard 0 repairs it in place at _version=0.
     let (sr, rr) = http_post_json(&coord3.addr, "/api/v1/edge/sync", &mixed_s0_span);
     assert_eq!(sr, 200, "stage 3 repair push failed: {rr}");
-    let repaired = s0
+    let mut repaired = s0
         .db
         .get_trace_spans_hydrated(&TraceId::parse_flexible(&s0_trace).unwrap())
         .unwrap();
-    assert_eq!(repaired.len(), 1);
+    repaired.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(repaired.len(), 2);
     assert_eq!(repaired[0].lww_version(), 0);
     assert_eq!(repaired[0].output_text, "Waypoint alpha-7 verified safe.");
+    assert_eq!(repaired[1].output_text, "ok");
 
     coord3.stop();
     h0.stop();
@@ -2511,4 +2521,148 @@ fn edge_sync_equal_version_repair_preserves_existing_metadata_and_attrs() {
         Some("acme")
     );
     assert_eq!(spans[0].output_text, "filled from edge blob");
+}
+
+/// Rolling upgrade Order A (shards upgraded ahead of a `v1.12.0` Raft-control-plane coordinator):
+/// Stage 1: A `v1.12.0` coordinator stamps `x-trajectdb-topology-epoch` without
+///          `X-TrajectDB-Edge-Sync-Resolution: 1` and splits chunks/spans across 2 upgraded shards
+///          while copying `blobs`/`merkle_nodes` to both. Both shards stay in `v1.12.0` compat
+///          mode and return 200 with zero 400s or partial commits (while a direct single-node push
+///          without `x-trajectdb-topology-epoch` referencing a missing blob still returns 400).
+/// Stage 2: Once the coordinator is upgraded and stamps `X-TrajectDB-Edge-Sync-Resolution: 1`,
+///          cross-shard resolution activates and re-pushing repairs the Stage 1 empty-payload
+///          spans in place at `_version = 0`.
+#[test]
+fn edge_sync_order_a_rolling_upgrade_v112_raft_coordinator_with_upgraded_shards() {
+    use trajectdb::cluster::route_classes::split_edge_sync_push;
+
+    let http_post_json_hdrs = |addr: &str, path: &str, body: &str, extra_hdrs: &[(&str, &str)]| -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("http connect");
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(60))).unwrap();
+        let mut hdr_block = String::new();
+        for (k, v) in extra_hdrs {
+            hdr_block.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{hdr_block}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_part = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or("");
+        (status, body_part.to_string())
+    };
+
+    let s0 = TempDb::open("order_a_s0");
+    let s1 = TempDb::open("order_a_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn upgraded s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn upgraded s1");
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+
+    let (edge, trace_id, big_output) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let full = delta_to_push_json(&delta);
+    let mut page1 = full.clone();
+    if let JsonValue::Object(ref mut m) = page1 {
+        m.insert("spans".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+    let mut page2_spans = full.clone();
+    if let JsonValue::Object(ref mut m) = page2_spans {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+
+    let route_key = |k: &str| ring.route(k).map(|sg| sg.shard_id);
+    let span_key = |sp: &JsonValue| {
+        sp.get("trace_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // Stage 1: Simulate exact v1.12.0 Raft-control-plane coordinator split (`split_edge_sync_push`
+    // + `x-trajectdb-topology-epoch: 1`, without `X-TrajectDB-Edge-Sync-Resolution: 1`).
+    for (page_label, page_val) in [("page1", &page1), ("page2", &page2_spans)] {
+        let parts = split_edge_sync_push(page_val, span_key, route_key).expect("split push");
+        assert!(!parts.is_empty(), "{page_label} must route to shards");
+        for (sid, part) in parts {
+            let addr = if sid == 0 { &h0.addr } else { &h1.addr };
+            let (st, resp) = http_post_json_hdrs(
+                addr,
+                "/api/v1/edge/sync",
+                &part.to_canonical_string(),
+                &[("x-trajectdb-topology-epoch", "1")],
+            );
+            assert_eq!(
+                st, 200,
+                "Order A Stage 1 {page_label} on upgraded shard {sid} must return 200: {resp}"
+            );
+        }
+    }
+
+    // Control: Direct single-node push (NO `x-trajectdb-topology-epoch`) with a missing blob on an
+    // upgraded shard MUST still return 400.
+    let direct_missing = format!(
+        r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"f000000000000001","name":"missing","kind":"llm","status":"ok","start_ns":1765400000000000000,"output_blob":"{}"}}]}}"#,
+        "ab".repeat(32)
+    );
+    let (st_direct, resp_direct) = http_post_json(&h0.addr, "/api/v1/edge/sync", &direct_missing);
+    assert_eq!(
+        st_direct, 400,
+        "direct single-node push with missing blob must still return 400: {resp_direct}"
+    );
+    // Upgraded coordinator header with topology epoch must ALSO enforce strict resolution.
+    let (st_upgraded_hdr, resp_upgraded_hdr) = http_post_json_hdrs(
+        &h0.addr,
+        "/api/v1/edge/sync",
+        &direct_missing,
+        &[
+            ("x-trajectdb-topology-epoch", "1"),
+            ("X-TrajectDB-Edge-Sync-Resolution", "1"),
+        ],
+    );
+    assert_eq!(
+        st_upgraded_hdr, 400,
+        "upgraded coordinator header must enforce strict shard verification: {resp_upgraded_hdr}"
+    );
+
+    // Stage 2: Upgraded coordinator in front of the same 2 shards repairs Stage 1 spans in place.
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn upgraded coord");
+    let (st_s2, resp_s2) =
+        http_post_json(&coord.addr, "/api/v1/edge/sync", &full.to_canonical_string());
+    assert_eq!(st_s2, 200, "Order A Stage 2 upgraded coordinator sync failed: {resp_s2}");
+
+    let tid = TraceId::parse_flexible(&trace_id).unwrap();
+    let mut got = s0.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    if got.is_empty() {
+        got = s1.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    }
+    got.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].lww_version(), 0);
+    assert_eq!(got[0].input_messages.len(), 2);
+    assert_eq!(got[2].lww_version(), 0);
+    assert_eq!(got[2].output_text, big_output);
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
 }

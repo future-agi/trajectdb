@@ -8063,7 +8063,11 @@ fn route_edge_sync_push(
         } else {
             req.body.clone()
         };
-        return match send_shard_write(state, *sid, eps, "POST", &path, &empty_body, fwd_hdrs) {
+        let mut hdrs = fwd_hdrs.to_vec();
+        if resolve_blobs_on_coord {
+            hdrs.push(("X-TrajectDB-Edge-Sync-Resolution".into(), "1".into()));
+        }
+        return match send_shard_write(state, *sid, eps, "POST", &path, &empty_body, &hdrs) {
             Ok((status, body)) => {
                 HttpResponse::bytes(status, "application/json; charset=utf-8", body)
             }
@@ -8292,7 +8296,10 @@ fn route_edge_sync_push(
     let mut failed: Vec<String> = Vec::new();
     let mut first_err_code: Option<u16> = None;
     for (sid, eps, body, is_rebalance_copy, ignore_counts) in jobs {
-        let hdrs = derive_shard_headers(fwd_hdrs, sid);
+        let mut hdrs = derive_shard_headers(fwd_hdrs, sid);
+        if resolve_blobs_on_coord {
+            hdrs.push(("X-TrajectDB-Edge-Sync-Resolution".into(), "1".into()));
+        }
         match send_shard_write(state, sid, &eps, "POST", &path, &body, &hdrs) {
             Ok((status, resp)) if (200..300).contains(&status) => {
                 if !is_rebalance_copy {
