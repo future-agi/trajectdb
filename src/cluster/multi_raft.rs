@@ -5120,14 +5120,10 @@ impl AppliedEntryError {
         {
             return false;
         }
-        let level2_geo_deterministic = !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
-        ) && low.contains("geo_residency_violation:");
         low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
             || low.contains("cannot shadow materialized view")
             || low.contains("cross-tenant ")
             || low.contains("belongs to another tenant")
-            || level2_geo_deterministic
     }
 
     /// Return `true` when `err` can depend on local replica state (missing custom table/view/object,
@@ -6121,9 +6117,6 @@ fn classify_local_http_write_response(
             // request / cross-tenant scope). NEVER allowlist local RBAC role/grant denials: if a
             // leader-authorized write hits an RBAC 403 on a follower, the follower's RBAC catalog
             // diverged and apply MUST halt rather than silently skipping committed writes.
-            let level2_geo_deterministic = !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
-            ) && low.contains("geo_residency_violation:");
             let is_deterministic_403 = resp.status == 403
                 && !low.contains("unknown role")
                 && !low.contains("unknown caller_role")
@@ -6139,8 +6132,7 @@ fn classify_local_http_write_response(
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
                     || low.contains("cross-tenant ")
-                    || low.contains("belongs to another tenant")
-                    || level2_geo_deterministic);
+                    || low.contains("belongs to another tenant"));
             let is_deterministic_404 = resp.status == 404
                 && (err_class.as_deref() == Some("deterministic_client")
                     || low.contains("route not found")
@@ -11243,6 +11235,7 @@ impl ShardRaftGroup {
         let mut geo_precheck_scores: Option<Vec<crate::model::eval::EvalScore>> = None;
         let mut geo_precheck_http: Option<(HttpRequest, crate::engine::AuthenticatedPrincipal)> =
             None;
+        let mut geo_precheck_branch_merge: Option<(String, String, String)> = None;
         // A computed value for a `Vector(N)` column that only an apply-time check could verify.
         // The statement is refused below, under the runtime lock, when the entry will not be
         // stamped for strict value checks.
@@ -11354,6 +11347,7 @@ impl ShardRaftGroup {
                             .extract_branch_merge_geo_trace_ids(source, target, &eff);
                     geo_trace_ids.extend(btids);
                     geo_overlay_spans.extend(bspans);
+                    geo_precheck_branch_merge = Some((source.clone(), target.clone(), eff));
                 }
                 // Materialize volatile functions (`now()`, `now64(...)`, `generateUUIDv4()`)
                 // once on the leader before proposing so all replicas apply identical values
@@ -11848,6 +11842,16 @@ impl ShardRaftGroup {
                         self.db
                             .enforce_geo_residency_for_scores_with_stamped(scores, stamped.as_ref())?;
                     }
+                    if let Some((ref source, ref target, ref eff_tenant)) =
+                        geo_precheck_branch_merge
+                    {
+                        self.db.precheck_branch_merge_geo_with_stamped(
+                            source,
+                            target,
+                            eff_tenant,
+                            stamped.as_ref(),
+                        )?;
+                    }
                     if let Some((ref http_req, ref http_principal)) = geo_precheck_http {
                         crate::server::routes::precheck_replicated_http_geo_residency(
                             &self.db,
@@ -12075,7 +12079,9 @@ impl ShardRaftGroup {
                 && geo_enforcement_active
                 && ((!geo_trace_ids.is_empty() && resolved_trace_tenants.is_none())
                     || (!ran_level2_geo_precheck
-                        && (geo_precheck_scores.is_some() || geo_precheck_http.is_some())))
+                        && (geo_precheck_scores.is_some()
+                            || geo_precheck_http.is_some()
+                            || geo_precheck_branch_merge.is_some())))
             {
                 return Err(DbError::ResourceExhausted(format!(
                     "shard {} advanced to apply level {stamp_level} while resolving geo trace tenants; retry proposal",
@@ -42193,21 +42199,20 @@ mod routed_replication_tests {
                 index: 10 + idx_off as u64,
                 command: sc_bytes,
             };
-            let out_deny = group
-                .apply_single_entry(&entry_deny, false)
-                .expect("level-2 stamped geo denial must NOT halt follower apply");
-            assert_eq!(out_deny.applied_count, 0);
+            // Geo-residency policy is node-local config, so if a committed entry ever hits
+            // `geo_residency_violation` on a follower it MUST fail closed (halt) rather than
+            // silently skipping a committed write — AND it must NOT fall back to local cache to
+            // write the row!
+            let res = group.apply_single_entry(&entry_deny, false);
             assert!(
-                matches!(
-                    out_deny.apply_error,
-                    Some(AppliedEntryError::PermissionDenied(_))
-                ),
-                "follower must record deterministic PermissionDenied on stamped Unresolved/Contested score"
+                matches!(res, Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+                "follower must fail closed on stamped Unresolved/Contested score despite warm local cache: {:?}",
+                res.err()
             );
         }
 
-        // 3. Follower applies a level-2 POST /api/v1/memories with NO tenant/trace (empty tenant):
-        //    MUST return Ok with HTTP 403 and NOT halt follower apply!
+        // 3. Follower directly applying a committed level-2 POST /api/v1/memories with NO
+        //    tenant/trace MUST ALSO fail closed (halt, not silently skip) and write ZERO rows!
         let empty_mem_bytes = MultiRaftCmd::ApplyLocalHttpWrite {
             fencing_term: 1,
             method: "POST".into(),
@@ -42234,17 +42239,19 @@ mod routed_replication_tests {
             None,
             LogEnvelopeFlags::default(),
         );
-        let out_empty_mem = group
-            .apply_single_entry(
-                &RaftLogEntry {
-                    term: 1,
-                    index: 20,
-                    command: empty_mem_bytes,
-                },
-                false,
-            )
-            .expect("level-2 empty-tenant memory denial must NOT halt follower apply");
-        assert_eq!(out_empty_mem.http_response.as_ref().map(|r| r.0), Some(403));
+        let empty_mem_res = group.apply_single_entry(
+            &RaftLogEntry {
+                term: 1,
+                index: 20,
+                command: empty_mem_bytes,
+            },
+            false,
+        );
+        assert!(
+            matches!(empty_mem_res, Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "follower must fail closed on committed empty-tenant memory geo denial: {:?}",
+            empty_mem_res.err()
+        );
 
         // Verify ONLY `m_ok` was written and ZERO denied scores or memories were written.
         let mems = db.query("SELECT memory_id FROM memories").unwrap();

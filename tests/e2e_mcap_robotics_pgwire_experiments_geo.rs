@@ -3083,6 +3083,10 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
     let main_tid = TraceId::new_random();
     let http_branch_tid = TraceId::new_random();
     let sql_branch_tid = TraceId::new_random();
+    let mcp_branch_tid = TraceId::new_random();
+    let mig_branch_tid = TraceId::new_random();
+    let ch_branch_tid = TraceId::new_random();
+    let missing_branch_tid = TraceId::new_random();
 
     let mk_eu_span = |tid: TraceId, name: &str| {
         let mut attrs = BTreeMap::new();
@@ -3122,9 +3126,10 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
         TrajectDb::open(cfg).expect("open geo db")
     };
 
-    // 1. Seed `main_tid` on `main` (flushed to storage) and create two branches holding unscoped
-    //    eval scores referencing both in-branch spans (`http_branch_tid`, `sql_branch_tid`) and
-    //    `main_tid`.
+    // 1. Seed `main_tid` on `main` (flushed to storage) and create branches covering every
+    //    replicated merge route: HTTP `/api/v1/branches/merge`, `ExecuteDdl` `MERGE BRANCH`,
+    //    MCP `trajectdb_query_sql`, multi-statement `/api/v1/admin/migrations/record`, split
+    //    ClickHouse `POST /`, plus a denied branch whose eval references an unresolved trace.
     {
         let db = open_geo_db(&db_dir);
         let eu = RegionId::new("eu-west-1").unwrap();
@@ -3135,10 +3140,17 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
         db.ingest_spans(vec![mk_eu_span(main_tid, "main_eu_span")])
             .unwrap();
         db.flush().unwrap();
-        db.create_branch("exp_http", Some(MAIN_BRANCH), "eu-corp", "http merge")
-            .unwrap();
-        db.create_branch("exp_sql", Some(MAIN_BRANCH), "eu-corp", "sql merge")
-            .unwrap();
+        for name in [
+            "exp_http",
+            "exp_sql",
+            "exp_mcp_sql",
+            "exp_mig",
+            "exp_ch_split",
+            "exp_denied",
+        ] {
+            db.create_branch(name, Some(MAIN_BRANCH), "eu-corp", name)
+                .unwrap();
+        }
     }
 
     // Write branch overlay spans + unscoped eval scores into the branch catalog before reopen.
@@ -3167,6 +3179,49 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
             mk_unscoped_eval("sc_br_sql_overlay", sql_branch_tid),
         )
         .unwrap();
+
+        cat.write_span_to_branch(
+            "exp_mcp_sql",
+            "eu-corp",
+            mk_eu_span(mcp_branch_tid, "br_mcp_sql"),
+        )
+        .unwrap();
+        cat.write_eval_to_branch(
+            "exp_mcp_sql",
+            "eu-corp",
+            mk_unscoped_eval("sc_br_mcp_sql", mcp_branch_tid),
+        )
+        .unwrap();
+
+        cat.write_span_to_branch("exp_mig", "eu-corp", mk_eu_span(mig_branch_tid, "br_mig"))
+            .unwrap();
+        cat.write_eval_to_branch(
+            "exp_mig",
+            "eu-corp",
+            mk_unscoped_eval("sc_br_mig", mig_branch_tid),
+        )
+        .unwrap();
+
+        cat.write_span_to_branch(
+            "exp_ch_split",
+            "eu-corp",
+            mk_eu_span(ch_branch_tid, "br_ch_split"),
+        )
+        .unwrap();
+        cat.write_eval_to_branch(
+            "exp_ch_split",
+            "eu-corp",
+            mk_unscoped_eval("sc_br_ch_split", ch_branch_tid),
+        )
+        .unwrap();
+
+        // Denied branch: unscoped eval referencing a trace with NO spans anywhere!
+        cat.write_eval_to_branch(
+            "exp_denied",
+            "eu-corp",
+            mk_unscoped_eval("sc_br_denied", missing_branch_tid),
+        )
+        .unwrap();
     }
 
     // 2. Reopen DB (empty `trace_tenant_cache`) and open a real Multi-Raft shard at apply level 2.
@@ -3190,8 +3245,7 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
     group.apply_committed().expect("apply adopt level 2");
     assert_eq!(group.status().unwrap().apply_level, 2);
 
-    // 3. Merge `exp_http` via replicated HTTP `POST /api/v1/branches/merge`: leader must stamp
-    //    both `http_branch_tid` (from branch overlay spans) and `main_tid` (from durable storage).
+    // 3. Merge `exp_http` via replicated HTTP `POST /api/v1/branches/merge`.
     let http_merge = MultiRaftCmd::ApplyLocalHttpWrite {
         fencing_term: 0,
         method: "POST".into(),
@@ -3217,8 +3271,7 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
         "level-2 HTTP branch merge must succeed with stamped eval trace tenants: {http_rec:?}"
     );
 
-    // 4. Merge `exp_sql` via replicated `ExecuteDdl` (`MERGE BRANCH ...`): leader must stamp
-    //    `sql_branch_tid` from the branch's overlay spans.
+    // 4. Merge `exp_sql` via replicated `ExecuteDdl` (`MERGE BRANCH ...`).
     let (idx, term, spans) = group
         .propose_cmd_local(
             MultiRaftCmd::execute_ddl(
@@ -3234,6 +3287,145 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
         .wait_for_commit(idx, term, spans, Duration::from_secs(5))
         .expect("wait_for_commit SQL MERGE BRANCH");
 
+    // 5. Merge `exp_mcp_sql` via MCP `tools/call` `trajectdb_query_sql`.
+    let mcp_sql_merge = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/mcp".into(),
+        query: String::new(),
+        body_b64: trajectdb::codec::base64::base64_encode(
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"MERGE BRANCH exp_mcp_sql INTO main WITH CONFLICT SOURCE_WINS TENANT 'eu-corp'"}}}"#,
+        ),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: None,
+    };
+    let (idx, term, spans) = group
+        .propose_cmd_local(mcp_sql_merge, None)
+        .expect("propose MCP trajectdb_query_sql MERGE BRANCH")
+        .expect("leader accepted");
+    let mcp_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("wait_for_commit MCP MERGE BRANCH");
+    assert_eq!(mcp_rec.http_status, Some(200), "{mcp_rec:?}");
+    let mcp_body = String::from_utf8(
+        trajectdb::codec::base64::base64_decode(mcp_rec.http_body_b64.as_deref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !mcp_body.contains("\"isError\":true"),
+        "MCP trajectdb_query_sql MERGE BRANCH must succeed: {mcp_body}"
+    );
+
+    // 6. Merge `exp_mig` via multi-statement `POST /api/v1/admin/migrations/record` `sql`.
+    let mig_merge = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/api/v1/admin/migrations/record".into(),
+        query: String::new(),
+        body_b64: trajectdb::codec::base64::base64_encode(
+            br#"{"version":"v999_merge_branch","description":"multi stmt branch merge","sql":"CREATE TABLE IF NOT EXISTS mig_branch_marker (id Int64) ENGINE = MergeTree ORDER BY id; MERGE BRANCH exp_mig INTO main WITH CONFLICT SOURCE_WINS TENANT 'eu-corp'"}"#,
+        ),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: None,
+    };
+    let (idx, term, spans) = group
+        .propose_cmd_local(mig_merge, None)
+        .expect("propose multi-statement migrations/record MERGE BRANCH")
+        .expect("leader accepted");
+    let mig_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("wait_for_commit migrations/record MERGE BRANCH");
+    assert!(
+        matches!(mig_rec.http_status, Some(200 | 201)),
+        "multi-statement migrations/record MERGE BRANCH must succeed: {mig_rec:?}"
+    );
+
+    // 7. Merge `exp_ch_split` via ClickHouse `POST /` split across `query` param + HTTP body
+    //    (with a trailing `FORMAT JSONEachRow` clause).
+    let ch_split_merge = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/".into(),
+        query: "query=MERGE%20BRANCH%20exp_ch_split".into(),
+        body_b64: trajectdb::codec::base64::base64_encode(
+            b"INTO main WITH CONFLICT SOURCE_WINS TENANT 'eu-corp' FORMAT JSONEachRow",
+        ),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: None,
+    };
+    let (idx, term, spans) = group
+        .propose_cmd_local(ch_split_merge, None)
+        .expect("propose split ClickHouse POST / MERGE BRANCH")
+        .expect("leader accepted");
+    let ch_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("wait_for_commit split ClickHouse MERGE BRANCH");
+    assert_eq!(
+        ch_rec.http_status,
+        Some(200),
+        "split ClickHouse POST / MERGE BRANCH must succeed: {ch_rec:?}"
+    );
+
+    // 8. Denied branch merge (`exp_denied` holds an eval for an unresolved trace) MUST be
+    //    refused at leader propose time BEFORE entering the Raft log across REST, ExecuteDdl,
+    //    and MCP `trajectdb_query_sql`!
+    let log_len_before = group.status().unwrap().log_len;
+    for (label, cmd) in [
+        (
+            "REST /api/v1/branches/merge",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/branches/merge".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    br#"{"source":"exp_denied","target":"main","tenant_id":"eu-corp","policy":"source_wins"}"#,
+                ),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "ExecuteDdl MERGE BRANCH",
+            MultiRaftCmd::execute_ddl(
+                0,
+                "MERGE BRANCH exp_denied INTO main WITH CONFLICT SOURCE_WINS TENANT 'eu-corp'"
+                    .into(),
+                None,
+            ),
+        ),
+        (
+            "MCP trajectdb_query_sql MERGE BRANCH",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"MERGE BRANCH exp_denied INTO main WITH CONFLICT SOURCE_WINS TENANT 'eu-corp'"}}}"#,
+                ),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+    ] {
+        let res = group.propose_cmd_local(cmd, None);
+        assert!(
+            matches!(res, Err(trajectdb::DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "{label} for unresolved branch eval must be refused before Raft log: {res:?}"
+        );
+    }
+    assert_eq!(
+        group.status().unwrap().log_len,
+        log_len_before,
+        "denied branch merges must not append to the Raft log"
+    );
+
     assert!(group.status().unwrap().last_apply_error.is_none());
     let scores = db.query("SELECT score_id FROM scores ORDER BY score_id").unwrap();
     let score_ids: Vec<String> = scores
@@ -3244,10 +3436,270 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
     assert_eq!(
         score_ids,
         vec![
+            "sc_br_ch_split".to_string(),
             "sc_br_http_main".to_string(),
             "sc_br_http_overlay".to_string(),
+            "sc_br_mcp_sql".to_string(),
+            "sc_br_mig".to_string(),
             "sc_br_sql_overlay".to_string(),
         ],
-        "all merged branch eval scores must be stored on main at apply level 2: {score_ids:?}"
+        "all allowed merged branch eval scores must be stored on main at apply level 2: {score_ids:?}"
+    );
+}
+
+// ============================================================================
+// Test 15: Level-2 leader pre-log geo-residency precheck for annotations,
+//          ClickHouse INSERT INTO scores, and RLS-scoped /api/v1/scores
+// ============================================================================
+
+#[test]
+fn multiraft_level2_geo_precheck_refuses_annotations_ch_scores_and_rls_scores_before_log() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let dir = TempDir::new("multiraft_l2_geo_precheck_all_routes");
+    let db_dir = dir.0.join("db");
+    let eu_tid = TraceId::new_random();
+    let missing_tid = TraceId::new_random();
+
+    let open_db = |path: &std::path::Path| {
+        let mut cfg = DbConfig::new(path).with_geo_default_deny_unregistered(true);
+        cfg.region_id = Some("eu-west-1".into());
+        cfg.api_keys = vec!["admin-secret-key".into()];
+        TrajectDb::open(cfg).expect("open geo auth db")
+    };
+
+    {
+        let db = open_db(&db_dir);
+        let eu = RegionId::new("eu-west-1").unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+        )
+        .unwrap();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String("eu-corp".into()));
+        db.ingest_spans(vec![Span {
+            trace_id: eu_tid,
+            span_id: SpanId::new_random(),
+            name: "eu_root".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: now_unix_nanos(),
+            end_ns: now_unix_nanos() + 1_000,
+            attributes: attrs,
+            ..Span::default()
+        }])
+        .unwrap();
+        db.flush().unwrap();
+
+        // Role 1: RLS-scoped to forbidden tenant `us-other`.
+        db.create_role(RoleDef {
+            role_name: "rls_us_role".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key-rls-us".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_rls_us_scores".into(),
+            role_name: "rls_us_role".into(),
+            table_name: "scores".into(),
+            filter_column: "project_id".into(),
+            filter_value: "us-other".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Role 2: RLS-scoped to non-tenant column `name = 'acc'` (leaves tenant empty on missing_tid).
+        db.create_role(RoleDef {
+            role_name: "rls_name_role".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key-rls-name".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_rls_name_scores".into(),
+            role_name: "rls_name_role".into(),
+            table_name: "scores".into(),
+            filter_column: "name".into(),
+            filter_value: "acc".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Role 3: RLS-scoped to allowed tenant `eu-corp`.
+        db.create_role(RoleDef {
+            role_name: "rls_eu_role".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key-rls-eu".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_rls_eu_scores".into(),
+            role_name: "rls_eu_role".into(),
+            table_name: "scores".into(),
+            filter_column: "org_id".into(),
+            filter_value: "eu-corp".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+
+    // Reopen DB (empty `trace_tenant_cache`) and open a Multi-Raft shard at apply level 2.
+    let db = Arc::new(open_db(&db_dir));
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        dir.0.join("raft"),
+        Arc::clone(&db),
+    ))
+    .expect("open ShardRaftGroup");
+    group.trigger_election().expect("elect leader");
+    group.apply_committed().expect("apply election noop");
+    assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
+    group.apply_committed().expect("apply adopt l2");
+    assert_eq!(group.status().unwrap().apply_level, 2);
+
+    let mk_cmd = |path: &str, query: &str, body: &str, token: &str| {
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: trajectdb::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: Some(token.into()),
+            principal: None,
+        }
+    };
+
+    // 1. Denied writes MUST be refused BEFORE entering the Raft log (log_len unchanged!).
+    let log_len_before = group.status().unwrap().log_len;
+    for (label, cmd) in [
+        (
+            "POST /api/v1/annotations (unresolved trace)",
+            mk_cmd(
+                "/api/v1/annotations",
+                "",
+                &format!(r#"{{"trace_id":"{}","name":"human_review","score":0.8}}"#, missing_tid.to_hex()),
+                "admin-secret-key",
+            ),
+        ),
+        (
+            "ClickHouse POST / INSERT INTO scores (unresolved trace)",
+            mk_cmd(
+                "/",
+                "query=INSERT%20INTO%20scores%20FORMAT%20JSONEachRow",
+                &format!(r#"{{"score_id":"ch_deny","trace_id":"{}","name":"acc","value_num":0.5}}"#, missing_tid.to_hex()),
+                "admin-secret-key",
+            ),
+        ),
+        (
+            "POST /api/v1/scores (RLS forbidden tenant us-other)",
+            mk_cmd(
+                "/api/v1/scores",
+                "",
+                &format!(r#"{{"score_id":"rls_us_deny","trace_id":"{}","name":"acc","value_num":0.5}}"#, missing_tid.to_hex()),
+                "key-rls-us",
+            ),
+        ),
+        (
+            "POST /api/v1/scores (RLS non-tenant filter + unresolved trace)",
+            mk_cmd(
+                "/api/v1/scores",
+                "",
+                &format!(r#"{{"score_id":"rls_name_deny","trace_id":"{}","name":"acc","value_num":0.5}}"#, missing_tid.to_hex()),
+                "key-rls-name",
+            ),
+        ),
+    ] {
+        let res = group.propose_cmd_local(cmd, None);
+        assert!(
+            matches!(res, Err(trajectdb::DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "{label} must be refused before Raft log with geo_residency_violation: {res:?}"
+        );
+    }
+    assert_eq!(
+        group.status().unwrap().log_len,
+        log_len_before,
+        "denied annotations / ClickHouse scores / RLS scores must not append to the Raft log"
+    );
+
+    // 2. Allowed writes on the exact same routes MUST succeed via leader stamping / RLS!
+    for (label, cmd, expected_statuses) in [
+        (
+            "POST /api/v1/annotations (EU trace)",
+            mk_cmd(
+                "/api/v1/annotations",
+                "",
+                &format!(r#"{{"annotation_id":"ann_eu_ok","trace_id":"{}","name":"human_review","score":0.9}}"#, eu_tid.to_hex()),
+                "admin-secret-key",
+            ),
+            vec![200u16, 201],
+        ),
+        (
+            "ClickHouse POST / INSERT INTO scores (EU trace)",
+            mk_cmd(
+                "/",
+                "query=INSERT%20INTO%20scores%20FORMAT%20JSONEachRow",
+                &format!(r#"{{"score_id":"ch_eu_ok","trace_id":"{}","name":"acc","value_num":0.95}}"#, eu_tid.to_hex()),
+                "admin-secret-key",
+            ),
+            vec![200u16],
+        ),
+        (
+            "POST /api/v1/scores (RLS allowed tenant eu-corp on EU trace)",
+            mk_cmd(
+                "/api/v1/scores",
+                "",
+                &format!(r#"{{"score_id":"rls_eu_ok","trace_id":"{}","name":"acc","value_num":0.85}}"#, eu_tid.to_hex()),
+                "key-rls-eu",
+            ),
+            vec![201u16],
+        ),
+    ] {
+        let (idx, term, spans) = group
+            .propose_cmd_local(cmd, None)
+            .unwrap_or_else(|e| panic!("{label} propose failed: {e}"))
+            .expect("leader accepted");
+        let rec = group
+            .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{label} wait_for_commit failed: {e}"));
+        assert!(
+            rec.http_status.is_some_and(|s| expected_statuses.contains(&s)),
+            "{label} expected one of {expected_statuses:?}, got {rec:?}"
+        );
+    }
+
+    assert!(group.status().unwrap().last_apply_error.is_none());
+    let scores = db.query("SELECT score_id FROM scores ORDER BY score_id").unwrap();
+    let score_ids: Vec<String> = scores
+        .rows
+        .iter()
+        .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+        .collect();
+    assert_eq!(
+        score_ids,
+        vec![
+            "ann_eu_ok".to_string(),
+            "ch_eu_ok".to_string(),
+            "rls_eu_ok".to_string(),
+        ],
+        "expected only the 3 allowed scores: {score_ids:?}"
     );
 }

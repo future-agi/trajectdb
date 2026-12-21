@@ -36785,6 +36785,42 @@ impl TrajectDb {
         (tids, overlay_spans)
     }
 
+    /// Pre-check geo-residency at Multi-Raft propose time for a branch merge onto `main` using
+    /// the leader-stamped `resolved_trace_tenants` map for eval scores without explicit tenant
+    /// metadata.
+    pub(crate) fn precheck_branch_merge_geo_with_stamped(
+        &self,
+        source: &str,
+        target: &str,
+        tenant_id: &str,
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if target.trim() != MAIN_BRANCH || !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let Ok(src_meta) = self.branches.get_branch(source, tenant_id) else {
+            return Ok(());
+        };
+        if !src_meta.overlay_spans.is_empty() {
+            let spans: Vec<Span> = src_meta
+                .overlay_spans
+                .values()
+                .map(|sp| {
+                    let mut cloned = sp.clone();
+                    cloned.attributes.remove("is_deleted");
+                    cloned.attributes.remove("_peerdb_is_deleted");
+                    cloned
+                })
+                .collect();
+            self.enforce_geo_residency_for_spans(&spans)?;
+        }
+        if !src_meta.overlay_evals.is_empty() {
+            let evals: Vec<EvalScore> = src_meta.overlay_evals.values().cloned().collect();
+            self.enforce_geo_residency_for_scores_with_stamped(&evals, stamped)?;
+        }
+        Ok(())
+    }
+
     fn lookup_stamped_trace_tenant(
         stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
         trace_id: &TraceId,

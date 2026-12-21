@@ -9022,9 +9022,197 @@ pub(crate) fn precheck_clickhouse_http_insert_target(
     Ok(())
 }
 
+/// Decode ClickHouse HTTP `POST /` `INSERT INTO scores` rows (both `JSONEachRow` and `Native`,
+/// decompressing `Content-Encoding` when present and applying built-in score column extensions)
+/// for Multi-Raft leader trace-tenant stamping and geo-residency pre-checks.
+fn decode_clickhouse_http_score_rows(db: &TrajectDb, req: &HttpRequest) -> Option<Vec<JsonValue>> {
+    let body_cow: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+        Some(ce) => std::borrow::Cow::Owned(
+            crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .ok()?,
+        ),
+        None => std::borrow::Cow::Borrowed(req.body.as_slice()),
+    };
+    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    let parsed = parse_clickhouse_http_insert(&q_param, body_cow.as_ref())?;
+    let (resolved, _) =
+        resolve_clickhouse_http_insert_target(db, &parsed.target, &parsed.table_name);
+    if resolved != Some(ClickHouseHttpInsertTarget::Scores) {
+        return None;
+    }
+    let mut rows_json = Vec::new();
+    match parsed.format {
+        ClickHouseHttpInsertFormat::JsonEachRow => {
+            let txt = std::str::from_utf8(parsed.payload_bytes).ok()?;
+            for line in txt.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(mut v) = json::parse(trimmed) {
+                    strip_spoofed_internal_raw_id_attrs(&mut v);
+                    rows_json.push(v);
+                }
+            }
+        }
+        ClickHouseHttpInsertFormat::Native => {
+            let (decoded_cols, mut decoded_rows) =
+                crate::server::clickhouse_tcp::decode_http_native_blocks(parsed.payload_bytes)
+                    .ok()?;
+            remap_native_rows_to_explicit_cols(
+                &decoded_cols,
+                &parsed.explicit_cols,
+                &mut decoded_rows,
+            );
+            for mut row_map in decoded_rows {
+                strip_spoofed_internal_raw_id_attrs_map(&mut row_map);
+                rows_json.push(JsonValue::Object(row_map));
+            }
+        }
+    }
+    apply_score_builtin_extensions(db, &mut rows_json);
+    Some(rows_json)
+}
+
+/// Extract `(source, target, eff_tenant)` tuples for every branch merge triggered by an HTTP
+/// request (REST `/api/v1/branches/merge`, MCP `manage_branch` / `trajectdb_query_sql`,
+/// `/api/v1/query`, `/api/v1/admin/migrations/record` including multi-statement `sql`, and
+/// ClickHouse `POST /` including query-param + body SQL).
+fn extract_branch_merge_targets_from_http(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return out;
+    }
+    let role = if principal.is_superuser {
+        None
+    } else {
+        principal.resolved_role.as_deref()
+    };
+    let mut push_merge_stmt = |sql: &str| {
+        if let Ok(crate::query::ast::Statement::MergeBranch {
+            source,
+            target,
+            tenant,
+            ..
+        }) = crate::query::parser::parse_query(sql)
+            && let Ok(eff_opt) =
+                crate::query::executor::resolve_merkle_tenant_scope(db, tenant.as_deref(), role)
+        {
+            let eff = eff_opt
+                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+            out.push((source, target, eff));
+        }
+    };
+    match req.path.trim_end_matches('/') {
+        "/api/v1/branches/merge" => {
+            if let Ok(val) = parse_http_json_object_or_empty(req)
+                && let Ok(source) = json_req_str(&val, &["source", "source_branch"], "source")
+                && let Ok(target) = json_req_str(&val, &["target", "target_branch"], "target")
+                && let Ok(req_tenant) = json_opt_tenant(&val)
+                && let Ok(eff_tenant) =
+                    resolve_v190_tenant_required(db, principal, req_tenant.as_deref())
+            {
+                out.push((source.to_string(), target.to_string(), eff_tenant));
+            }
+        }
+        "/mcp" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && val.get("method").and_then(JsonValue::as_str) == Some("tools/call")
+                && let Some(params) = val.get("params")
+                && let Some(args) = params.get("arguments")
+            {
+                match params.get("name").and_then(JsonValue::as_str) {
+                    Some("manage_branch")
+                        if args
+                            .get("action")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|a| a.trim().eq_ignore_ascii_case("merge")) =>
+                    {
+                        if let Ok(source) =
+                            json_req_str(args, &["source", "source_branch"], "source")
+                            && let Ok(target) =
+                                json_req_str(args, &["target", "target_branch"], "target")
+                            && let Ok(req_tenant) = json_opt_tenant(args)
+                            && let Ok(eff_tenant) = resolve_v190_tenant_required(
+                                db,
+                                principal,
+                                req_tenant.as_deref(),
+                            )
+                        {
+                            out.push((source.to_string(), target.to_string(), eff_tenant));
+                        }
+                    }
+                    Some("trajectdb_query_sql") => {
+                        if let Some(sql) = args
+                            .get("query")
+                            .or_else(|| args.get("sql"))
+                            .and_then(JsonValue::as_str)
+                        {
+                            push_merge_stmt(sql);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "/api/v1/query" => {
+            if let Ok(s) = std::str::from_utf8(&req.body) {
+                let sql_opt = if let Ok(JsonValue::Object(obj)) = json::parse(s) {
+                    obj.get("query")
+                        .or_else(|| obj.get("sql"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                } else {
+                    Some(s.to_string())
+                };
+                if let Some(sql) = sql_opt {
+                    push_merge_stmt(&sql);
+                }
+            }
+        }
+        "/api/v1/admin/migrations/record" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+            {
+                let mut sqls: Vec<String> = Vec::new();
+                if let Some(arr) = val.get("statements").and_then(JsonValue::as_array) {
+                    sqls.extend(
+                        arr.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| !t.is_empty()),
+                    );
+                } else if let Some(sql) = val.get("sql").and_then(JsonValue::as_str) {
+                    sqls.extend(crate::storage::migrations::split_sql_statements(sql));
+                }
+                for sql in &sqls {
+                    push_merge_stmt(sql);
+                }
+            }
+        }
+        "" => {
+            if let Some(sql) = clickhouse_http_handler_sql(req) {
+                push_merge_stmt(&sql);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Extract the set of `TraceId`s whose owning tenant may be needed by geo-residency write gates
 /// when applying a replicated HTTP write at apply level >= `LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`,
-/// along with any in-batch spans carried in the same request (for `POST /api/v1/edge/sync`).
+/// along with any in-batch spans carried in the same request (for `POST /api/v1/edge/sync` and
+/// branch merges onto `main`).
 ///
 /// The shard leader resolves these trace IDs authoritatively from storage at propose time and
 /// stamps the results into the Raft log envelope (`resolved_trace_tenants`), so level-2 apply
@@ -9038,6 +9226,11 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
     let mut overlay_spans = Vec::new();
     if !req.method.eq_ignore_ascii_case("POST") {
         return (tids, overlay_spans);
+    }
+    for (source, target, eff_tenant) in extract_branch_merge_targets_from_http(db, req, principal) {
+        let (btids, bspans) = db.extract_branch_merge_geo_trace_ids(&source, &target, &eff_tenant);
+        tids.extend(btids);
+        overlay_spans.extend(bspans);
     }
     let norm_path = req.path.trim_end_matches('/');
     match norm_path {
@@ -9129,134 +9322,13 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
                 && let Ok(val) = json::parse(s)
                 && val.get("method").and_then(JsonValue::as_str) == Some("tools/call")
                 && let Some(params) = val.get("params")
+                && params.get("name").and_then(JsonValue::as_str) == Some("trajectdb_store_memory")
                 && let Some(args) = params.get("arguments")
+                && let Ok(mem) = MemoryRecord::from_json(args)
+                && db.memory_needs_trace_tenant_geo_lookup(&mem)
+                && let Some(tid) = mem.source_trace_id
             {
-                match params.get("name").and_then(JsonValue::as_str) {
-                    Some("trajectdb_store_memory") => {
-                        if let Ok(mem) = MemoryRecord::from_json(args)
-                            && db.memory_needs_trace_tenant_geo_lookup(&mem)
-                            && let Some(tid) = mem.source_trace_id
-                        {
-                            tids.insert(tid);
-                        }
-                    }
-                    Some("manage_branch")
-                        if args
-                            .get("action")
-                            .and_then(JsonValue::as_str)
-                            .is_some_and(|a| a.trim().eq_ignore_ascii_case("merge")) =>
-                    {
-                        if let Ok(source) = json_req_str(args, &["source", "source_branch"], "source")
-                            && let Ok(target) =
-                                json_req_str(args, &["target", "target_branch"], "target")
-                            && let Ok(req_tenant) = json_opt_tenant(args)
-                            && let Ok(eff_tenant) = resolve_v190_tenant_required(
-                                db,
-                                principal,
-                                req_tenant.as_deref(),
-                            )
-                        {
-                            let (btids, bspans) =
-                                db.extract_branch_merge_geo_trace_ids(source, target, &eff_tenant);
-                            tids.extend(btids);
-                            overlay_spans.extend(bspans);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        "/api/v1/branches/merge" => {
-            if let Ok(val) = parse_http_json_object_or_empty(req)
-                && let Ok(source) = json_req_str(&val, &["source", "source_branch"], "source")
-                && let Ok(target) = json_req_str(&val, &["target", "target_branch"], "target")
-                && let Ok(req_tenant) = json_opt_tenant(&val)
-                && let Ok(eff_tenant) =
-                    resolve_v190_tenant_required(db, principal, req_tenant.as_deref())
-            {
-                let (btids, bspans) =
-                    db.extract_branch_merge_geo_trace_ids(source, target, &eff_tenant);
-                tids.extend(btids);
-                overlay_spans.extend(bspans);
-            }
-        }
-        "/api/v1/query" => {
-            if let Ok(s) = std::str::from_utf8(&req.body) {
-                let sql_opt = if let Ok(JsonValue::Object(obj)) = json::parse(s) {
-                    obj.get("query")
-                        .or_else(|| obj.get("sql"))
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_string)
-                } else {
-                    Some(s.to_string())
-                };
-                if let Some(sql) = sql_opt
-                    && let Ok(crate::query::ast::Statement::MergeBranch {
-                        source,
-                        target,
-                        tenant,
-                        ..
-                    }) = crate::query::parser::parse_query(&sql)
-                {
-                    let role = if principal.is_superuser {
-                        None
-                    } else {
-                        principal.resolved_role.as_deref()
-                    };
-                    if let Ok(eff_opt) = crate::query::executor::resolve_merkle_tenant_scope(
-                        db,
-                        tenant.as_deref(),
-                        role,
-                    ) {
-                        let eff = eff_opt.unwrap_or_else(|| {
-                            crate::storage::branching::DEFAULT_TENANT_ID.to_string()
-                        });
-                        let (btids, bspans) =
-                            db.extract_branch_merge_geo_trace_ids(&source, &target, &eff);
-                        tids.extend(btids);
-                        overlay_spans.extend(bspans);
-                    }
-                }
-            }
-        }
-        "/api/v1/admin/migrations/record" => {
-            if let Ok(s) = std::str::from_utf8(&req.body)
-                && let Ok(val) = json::parse(s)
-            {
-                let mut sqls: Vec<&str> = Vec::new();
-                if let Some(arr) = val.get("statements").and_then(JsonValue::as_array) {
-                    sqls.extend(arr.iter().filter_map(JsonValue::as_str));
-                }
-                if let Some(sql) = val.get("sql").and_then(JsonValue::as_str) {
-                    sqls.push(sql);
-                }
-                let role = if principal.is_superuser {
-                    None
-                } else {
-                    principal.resolved_role.as_deref()
-                };
-                for sql in sqls {
-                    if let Ok(crate::query::ast::Statement::MergeBranch {
-                        source,
-                        target,
-                        tenant,
-                        ..
-                    }) = crate::query::parser::parse_query(sql)
-                        && let Ok(eff_opt) = crate::query::executor::resolve_merkle_tenant_scope(
-                            db,
-                            tenant.as_deref(),
-                            role,
-                        )
-                    {
-                        let eff = eff_opt.unwrap_or_else(|| {
-                            crate::storage::branching::DEFAULT_TENANT_ID.to_string()
-                        });
-                        let (btids, bspans) =
-                            db.extract_branch_merge_geo_trace_ids(&source, &target, &eff);
-                        tids.extend(btids);
-                        overlay_spans.extend(bspans);
-                    }
-                }
+                tids.insert(tid);
             }
         }
         "/api/v1/media" => {
@@ -9275,7 +9347,7 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
         "/api/v1/media/image" => {
             if let Ok(s) = std::str::from_utf8(&req.body)
                 && let Ok(val) = json::parse(s)
-                && let Ok(Some(owner)) = raw_image_owner(&val, principal)
+                && let Ok(Some(owner)) = resolve_raw_image_owner(&val, principal)
                 && let Some(tid) = owner.trace_id
                 && db.media_needs_trace_tenant_geo_lookup(&BTreeMap::new(), &owner.user_id)
             {
@@ -9308,91 +9380,12 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
             }
         }
         "" => {
-            // ClickHouse HTTP `POST /`: check for `INSERT INTO scores` (JsonEachRow or Native)
-            // as well as SQL `MERGE BRANCH` statements.
-            if !req.headers.contains_key("content-encoding") {
-                let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
-                if let Some(parsed) = parse_clickhouse_http_insert(&q_param, &req.body) {
-                    let (resolved, _) = resolve_clickhouse_http_insert_target(
-                        db,
-                        &parsed.target,
-                        &parsed.table_name,
-                    );
-                    if resolved == Some(ClickHouseHttpInsertTarget::Scores) {
-                        match parsed.format {
-                            ClickHouseHttpInsertFormat::JsonEachRow => {
-                                if let Ok(txt) = std::str::from_utf8(parsed.payload_bytes) {
-                                    for line in txt.lines() {
-                                        let trimmed = line.trim();
-                                        if trimmed.is_empty() {
-                                            continue;
-                                        }
-                                        if let Ok(v) = json::parse(trimmed)
-                                            && let Ok(sc) =
-                                                crate::model::eval::EvalScore::from_json(&v)
-                                            && db.score_needs_trace_tenant_geo_lookup(&sc)
-                                        {
-                                            tids.insert(sc.trace_id);
-                                        }
-                                    }
-                                }
-                            }
-                            ClickHouseHttpInsertFormat::Native => {
-                                if let Ok((decoded_cols, mut decoded_rows)) =
-                                    crate::server::clickhouse_tcp::decode_http_native_blocks(
-                                        parsed.payload_bytes,
-                                    )
-                                {
-                                    remap_native_rows_to_explicit_cols(
-                                        &decoded_cols,
-                                        &parsed.explicit_cols,
-                                        &mut decoded_rows,
-                                    );
-                                    for row_map in decoded_rows {
-                                        let v = JsonValue::Object(row_map);
-                                        if let Ok(sc) =
-                                            crate::model::eval::EvalScore::from_json(&v)
-                                            && db.score_needs_trace_tenant_geo_lookup(&sc)
-                                        {
-                                            tids.insert(sc.trace_id);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let sql_text = if !q_param.trim().is_empty() {
-                        Some(q_param)
-                    } else {
-                        std::str::from_utf8(&req.body).ok().map(str::to_string)
-                    };
-                    if let Some(sql) = sql_text
-                        && let Ok(crate::query::ast::Statement::MergeBranch {
-                            source,
-                            target,
-                            tenant,
-                            ..
-                        }) = crate::query::parser::parse_query(&sql)
+            if let Some(rows_json) = decode_clickhouse_http_score_rows(db, req) {
+                for row in &rows_json {
+                    if let Ok(sc) = crate::model::eval::EvalScore::from_json(row)
+                        && db.score_needs_trace_tenant_geo_lookup(&sc)
                     {
-                        let role = if principal.is_superuser {
-                            None
-                        } else {
-                            principal.resolved_role.as_deref()
-                        };
-                        if let Ok(eff_opt) = crate::query::executor::resolve_merkle_tenant_scope(
-                            db,
-                            tenant.as_deref(),
-                            role,
-                        ) {
-                            let eff = eff_opt.unwrap_or_else(|| {
-                                crate::storage::branching::DEFAULT_TENANT_ID.to_string()
-                            });
-                            let (btids, bspans) =
-                                db.extract_branch_merge_geo_trace_ids(&source, &target, &eff);
-                            tids.extend(btids);
-                            overlay_spans.extend(bspans);
-                        }
+                        tids.insert(sc.trace_id);
                     }
                 }
             }
@@ -9404,8 +9397,8 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
 
 /// Leader propose-time geo-residency pre-check for replicated HTTP writes at apply level >= 2
 /// (`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`). Refuses deterministic geo-residency violations
-/// before appending to the Raft log so rejected writes return 403 cleanly without entering the
-/// log or causing followers to process denied entries.
+/// across every stamped HTTP route before appending to the Raft log so rejected writes return 403
+/// cleanly without entering the log or halting followers.
 pub(crate) fn precheck_replicated_http_geo_residency(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -9414,6 +9407,9 @@ pub(crate) fn precheck_replicated_http_geo_residency(
 ) -> crate::error::Result<()> {
     if !db.geo_residency_enforcement_active() || !req.method.eq_ignore_ascii_case("POST") {
         return Ok(());
+    }
+    for (source, target, eff_tenant) in extract_branch_merge_targets_from_http(db, req, principal) {
+        db.precheck_branch_merge_geo_with_stamped(&source, &target, &eff_tenant, stamped)?;
     }
     let norm_path = req.path.trim_end_matches('/');
     let precheck_memory = |val: &JsonValue| -> crate::error::Result<()> {
@@ -9440,6 +9436,22 @@ pub(crate) fn precheck_replicated_http_geo_residency(
             }
         }
         db.enforce_geo_residency_for_memory_with_stamped(&mem, stamped)
+    };
+    let precheck_score_rows = |rows: &[JsonValue]| -> crate::error::Result<()> {
+        let mut scores = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Ok(sc) = crate::model::eval::EvalScore::from_json(row) else {
+                return Ok(());
+            };
+            scores.push(sc);
+        }
+        if db
+            .validate_score_json_write_scope(rows, &mut scores, principal.resolved_role.as_deref())
+            .is_err()
+        {
+            return Ok(());
+        }
+        db.enforce_geo_residency_for_scores_with_stamped(&scores, stamped)
     };
 
     match norm_path {
@@ -9508,27 +9520,47 @@ pub(crate) fn precheck_replicated_http_geo_residency(
             }
         }
         "/api/v1/scores" => {
-            let has_rls_preds = !principal.is_superuser
-                && resolve_ingest_rls_predicates(db, principal, "scores")
-                    .is_ok_and(|p| !p.is_empty());
-            if !has_rls_preds
-                && let Ok(s) = std::str::from_utf8(&req.body)
+            if let Ok(s) = std::str::from_utf8(&req.body)
                 && let Ok(val) = json::parse(s)
             {
-                let rows: Vec<&JsonValue> = if let Some(arr) = val.as_array() {
-                    arr.iter().collect()
+                let rows: Vec<JsonValue> = if let Some(arr) = val.as_array() {
+                    arr.to_vec()
                 } else if let Some(arr) = val.get("scores").and_then(JsonValue::as_array) {
-                    arr.iter().collect()
+                    arr.to_vec()
                 } else {
-                    vec![&val]
+                    vec![val]
                 };
-                let mut scores = Vec::with_capacity(rows.len());
-                for row in rows {
-                    if let Ok(sc) = crate::model::eval::EvalScore::from_json(row) {
-                        scores.push(sc);
-                    }
-                }
-                db.enforce_geo_residency_for_scores_with_stamped(&scores, stamped)?;
+                precheck_score_rows(&rows)?;
+            }
+        }
+        "/api/v1/annotations" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Some(tid_s) = val.get("trace_id").and_then(JsonValue::as_str)
+                && let Ok(tid) = TraceId::parse_flexible(tid_s)
+            {
+                let comment = val
+                    .get("comment")
+                    .or_else(|| val.get("rationale"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let sc = crate::model::eval::EvalScore {
+                    score_id: String::new(),
+                    trace_id: tid,
+                    span_id: None,
+                    name: "annotation".into(),
+                    value_num: None,
+                    value_bool: None,
+                    value_cat: None,
+                    source: crate::model::eval::ScoreSource::Human,
+                    evaluator_version: "human".into(),
+                    rationale: comment.to_string(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: 0,
+                    version_ns: 0,
+                };
+                db.enforce_geo_residency_for_scores_with_stamped(&[sc], stamped)?;
             }
         }
         "/api/v1/media" => {
@@ -9568,6 +9600,11 @@ pub(crate) fn precheck_replicated_http_geo_residency(
                         db.enforce_geo_residency_for_memory_with_stamped(&mem, stamped)?;
                     }
                 }
+            }
+        }
+        "" => {
+            if let Some(rows_json) = decode_clickhouse_http_score_rows(db, req) {
+                precheck_score_rows(&rows_json)?;
             }
         }
         _ => {}
