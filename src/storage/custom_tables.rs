@@ -28112,11 +28112,16 @@ impl CustomTableStore {
         };
         let (mut compacted, engine_dropped, mut delete_rows_kept) =
             if state.schema.engine.has_final_merge_semantics() {
-                resolve_engine_final_for_compaction(
-                    &all_rows,
-                    &state.schema,
-                    &state.col_types,
-                    opts.keep_delete_rows,
+                crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                    legacy_coercion,
+                    || {
+                        resolve_engine_final_for_compaction(
+                            &all_rows,
+                            &state.schema,
+                            &state.col_types,
+                            opts.keep_delete_rows,
+                        )
+                    },
                 )
             } else {
                 (all_rows, 0, 0)
@@ -101218,11 +101223,56 @@ fn row_version(row: &CustomRow, version_col: Option<&str>) -> VersionKey {
     VersionKey::from_value(val)
 }
 
+fn write_order_by_key_part(v: &JsonValue, out: &mut String) {
+    match v {
+        JsonValue::Float(f) if !f.is_finite() => {
+            if f.is_nan() {
+                out.push_str("\0nan");
+            } else if f.is_sign_positive() {
+                out.push_str("\0+inf");
+            } else {
+                out.push_str("\0-inf");
+            }
+        }
+        JsonValue::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_order_by_key_part(item, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(map) => {
+            out.push('{');
+            for (i, (k, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json::write_escaped_str(k, out);
+                out.push(':');
+                write_order_by_key_part(val, out);
+            }
+            out.push('}');
+        }
+        other => other.write_compact(out),
+    }
+}
+
+fn json_value_to_order_by_key_part(v: &JsonValue) -> String {
+    let mut out = String::new();
+    write_order_by_key_part(v, &mut out);
+    out
+}
+
 fn order_by_key_canonical(
     row: &CustomRow,
     order_by: &[String],
     col_types: &HashMap<String, CustomColType>,
 ) -> String {
+    let preserve_non_finite =
+        !crate::cluster::apply_level::legacy_relational_type_coercion_active();
     let mut parts = Vec::with_capacity(order_by.len());
     for col in order_by {
         let raw = row.get(col).unwrap_or(&JsonValue::Null);
@@ -101230,7 +101280,11 @@ fn order_by_key_canonical(
             Some(ct) => ct.coerce_value(raw),
             None => raw.clone(),
         };
-        parts.push(normalized.to_canonical_string());
+        if preserve_non_finite {
+            parts.push(json_value_to_order_by_key_part(&normalized));
+        } else {
+            parts.push(normalized.to_canonical_string());
+        }
     }
     parts.join("\x1f")
 }
@@ -119397,6 +119451,390 @@ mod scan_perf_tests {
                 }
             }
         });
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_order_by_key_canonical_keeps_non_finite_floats_and_null_distinct() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        // 1. Direct canonical key checks across scalars, containers, Variant, and level-1 parity.
+        let mut col_types = HashMap::new();
+        col_types.insert(
+            "x".to_string(),
+            CustomColType::Nullable(Box::new(CustomColType::Float64)),
+        );
+        col_types.insert(
+            "arr".to_string(),
+            CustomColType::Array(Box::new(CustomColType::Nullable(Box::new(
+                CustomColType::Float64,
+            )))),
+        );
+        col_types.insert(
+            "mp".to_string(),
+            CustomColType::Map(
+                Box::new(CustomColType::String),
+                Box::new(CustomColType::Nullable(Box::new(CustomColType::Float64))),
+            ),
+        );
+        col_types.insert(
+            "v".to_string(),
+            CustomColType::Variant(vec![CustomColType::String, CustomColType::Float64]),
+        );
+
+        let key_of = |col: &str, val: JsonValue| -> String {
+            let mut row = BTreeMap::new();
+            row.insert(col.to_string(), val);
+            order_by_key_canonical(&row, &[col.to_string()], &col_types)
+        };
+
+        let k_nan = key_of("x", JsonValue::Float(f64::NAN));
+        let k_neg_nan = key_of("x", JsonValue::Float(-f64::NAN));
+        let k_payload_nan = key_of("x", JsonValue::Float(f64::from_bits(0x7ff8_0000_0000_0042)));
+        let k_legacy_nan = key_of("x", JsonValue::String("NaN".into()));
+        let k_pos_inf = key_of("x", JsonValue::Float(f64::INFINITY));
+        let k_neg_inf = key_of("x", JsonValue::Float(f64::NEG_INFINITY));
+        let k_null = key_of("x", JsonValue::Null);
+        assert_eq!(k_nan, k_neg_nan);
+        assert_eq!(k_nan, k_payload_nan);
+        assert_eq!(k_nan, k_legacy_nan);
+        let distinct_scalar: HashSet<&str> = [
+            k_nan.as_str(),
+            k_pos_inf.as_str(),
+            k_neg_inf.as_str(),
+            k_null.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(distinct_scalar.len(), 4);
+
+        // Variant string values (including raw "\0nan") never collide with non-finite floats.
+        let kv_nan = key_of("v", JsonValue::Float(f64::NAN));
+        let kv_str_nan = key_of("v", JsonValue::String("NaN".into()));
+        let kv_str_nul = key_of("v", JsonValue::String("\0nan".into()));
+        assert_ne!(kv_nan, kv_str_nan);
+        assert_ne!(kv_nan, kv_str_nul);
+
+        // Nested Array and Map keys stay pairwise distinct across NaN / +Inf / -Inf / NULL.
+        let arr_keys: HashSet<String> = [
+            key_of("arr", JsonValue::Array(vec![JsonValue::Float(f64::NAN)])),
+            key_of("arr", JsonValue::Array(vec![JsonValue::Float(f64::INFINITY)])),
+            key_of("arr", JsonValue::Array(vec![JsonValue::Float(f64::NEG_INFINITY)])),
+            key_of("arr", JsonValue::Array(vec![JsonValue::Null])),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(arr_keys.len(), 4);
+
+        let map_key = |v: JsonValue| -> String {
+            let mut m = BTreeMap::new();
+            m.insert("k".to_string(), v);
+            key_of("mp", JsonValue::Object(m))
+        };
+        let map_keys: HashSet<String> = [
+            map_key(JsonValue::Float(f64::NAN)),
+            map_key(JsonValue::Float(f64::INFINITY)),
+            map_key(JsonValue::Float(f64::NEG_INFINITY)),
+            map_key(JsonValue::Null),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(map_keys.len(), 4);
+
+        // Level-1 parity: legacy coercion keeps strings intact and uses to_canonical_string.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 501, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            assert_eq!(key_of("x", JsonValue::String("NaN".into())), "\"NaN\"");
+            assert_eq!(
+                key_of("x", JsonValue::String("Infinity".into())),
+                "\"Infinity\""
+            );
+        });
+
+        // 2. End-to-end ReplacingMergeTree + SummingMergeTree across memtable, flush, FINAL,
+        //    compaction, legacy level-1 upgrade, and RMT DELETE.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_lvl2_order_by_nf_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_rows(1024);
+
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "rmt_f64",
+                    vec![
+                        CustomColDef::new("x", CustomColType::Float64),
+                        CustomColDef::new("ver", CustomColType::Int64),
+                        CustomColDef::new("tag", CustomColType::String),
+                    ],
+                    CustomTableEngine::ReplacingMergeTree {
+                        version_col: Some("ver".into()),
+                        is_deleted_col: None,
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "rmt_nf64",
+                    vec![
+                        CustomColDef::new(
+                            "x",
+                            CustomColType::Nullable(Box::new(CustomColType::Float64)),
+                        ),
+                        CustomColDef::new("ver", CustomColType::Int64),
+                        CustomColDef::new("tag", CustomColType::String),
+                    ],
+                    CustomTableEngine::ReplacingMergeTree {
+                        version_col: Some("ver".into()),
+                        is_deleted_col: None,
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "sum_nf64",
+                    vec![
+                        CustomColDef::new(
+                            "x",
+                            CustomColType::Nullable(Box::new(CustomColType::Float64)),
+                        ),
+                        CustomColDef::new("v", CustomColType::Int64),
+                    ],
+                    CustomTableEngine::SummingMergeTree {
+                        cols: vec!["v".into()],
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+
+        let rmt_row = |x: JsonValue, ver: i64, tag: &str| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), x);
+            r.insert("ver".into(), JsonValue::Int(ver));
+            r.insert("tag".into(), JsonValue::String(tag.into()));
+            r
+        };
+        let sum_row = |x: JsonValue, v: i64| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), x);
+            r.insert("v".into(), JsonValue::Int(v));
+            r
+        };
+
+        // Seed `rmt_f64` with legacy level-1 strings first, then adopt level 2 and insert a
+        // newer NaN version to prove existing v1.12 data stays distinct and upgrades cleanly.
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION - 1);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 502, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            store
+                .insert_rows(
+                    "rmt_f64",
+                    vec![
+                        rmt_row(JsonValue::String("NaN".into()), 1, "nan_v1"),
+                        rmt_row(JsonValue::String("Infinity".into()), 1, "pos_inf_v1"),
+                        rmt_row(JsonValue::String("-Infinity".into()), 1, "neg_inf_v1"),
+                    ],
+                )
+                .unwrap();
+            store.flush_table("rmt_f64").unwrap();
+        });
+
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION);
+        store
+            .insert_rows(
+                "rmt_f64",
+                vec![rmt_row(JsonValue::Float(-f64::NAN), 2, "nan_v2")],
+            )
+            .unwrap();
+
+        // Populate `rmt_nf64` with NaN (v1 + v2), +Inf, -Inf, and NULL.
+        store
+            .insert_rows(
+                "rmt_nf64",
+                vec![
+                    rmt_row(JsonValue::Float(f64::NAN), 1, "nan_v1"),
+                    rmt_row(JsonValue::Float(f64::INFINITY), 1, "pos_inf_v1"),
+                    rmt_row(JsonValue::Float(f64::NEG_INFINITY), 1, "neg_inf_v1"),
+                    rmt_row(JsonValue::Null, 1, "null_v1"),
+                    rmt_row(JsonValue::Float(f64::NAN), 2, "nan_v2"),
+                ],
+            )
+            .unwrap();
+
+        // Populate `sum_nf64` with two NaN rows, two +Inf rows, one -Inf row, one NULL row.
+        store
+            .insert_rows(
+                "sum_nf64",
+                vec![
+                    sum_row(JsonValue::Float(f64::NAN), 10),
+                    sum_row(JsonValue::Float(f64::INFINITY), 20),
+                    sum_row(JsonValue::Float(f64::NEG_INFINITY), 7),
+                    sum_row(JsonValue::Null, 9),
+                    sum_row(JsonValue::Float(-f64::NAN), 5),
+                    sum_row(JsonValue::Float(f64::INFINITY), 3),
+                ],
+            )
+            .unwrap();
+
+        let classify = |v: Option<&JsonValue>| -> &'static str {
+            match v {
+                None | Some(JsonValue::Null) => "null",
+                Some(JsonValue::Float(f)) if f.is_nan() => "nan",
+                Some(JsonValue::Float(f)) if *f == f64::INFINITY => "+inf",
+                Some(JsonValue::Float(f)) if *f == f64::NEG_INFINITY => "-inf",
+                other => panic!("unexpected key value: {other:?}"),
+            }
+        };
+
+        let assert_rmt_state = |tbl: &str, expected: &[(&str, &str)], phase: &str| {
+            let rows = store.scan_rows(tbl, true).unwrap();
+            let actual: BTreeMap<&str, &str> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        classify(r.get("x")),
+                        r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                    )
+                })
+                .collect();
+            let exp: BTreeMap<&str, &str> = expected.iter().copied().collect();
+            assert_eq!(actual, exp, "{tbl} ({phase}) rows={rows:?}");
+        };
+
+        let assert_sum_state = |phase: &str| {
+            let rows = store.scan_rows("sum_nf64", true).unwrap();
+            let actual: BTreeMap<&str, i64> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        classify(r.get("x")),
+                        r.get("v").and_then(JsonValue::as_i64).unwrap(),
+                    )
+                })
+                .collect();
+            let exp: BTreeMap<&str, i64> = [
+                ("nan", 15),
+                ("+inf", 23),
+                ("-inf", 7),
+                ("null", 9),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(actual, exp, "sum_nf64 ({phase}) rows={rows:?}");
+        };
+
+        // Memtable FINAL
+        assert_rmt_state(
+            "rmt_f64",
+            &[("nan", "nan_v2"), ("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "memtable FINAL",
+        );
+        assert_rmt_state(
+            "rmt_nf64",
+            &[
+                ("nan", "nan_v2"),
+                ("+inf", "pos_inf_v1"),
+                ("-inf", "neg_inf_v1"),
+                ("null", "null_v1"),
+            ],
+            "memtable FINAL",
+        );
+        assert_sum_state("memtable FINAL");
+
+        // Flush -> FINAL
+        for tbl in ["rmt_f64", "rmt_nf64", "sum_nf64"] {
+            store.flush_table(tbl).unwrap();
+        }
+        assert_rmt_state(
+            "rmt_f64",
+            &[("nan", "nan_v2"), ("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "flushed FINAL",
+        );
+        assert_rmt_state(
+            "rmt_nf64",
+            &[
+                ("nan", "nan_v2"),
+                ("+inf", "pos_inf_v1"),
+                ("-inf", "neg_inf_v1"),
+                ("null", "null_v1"),
+            ],
+            "flushed FINAL",
+        );
+        assert_sum_state("flushed FINAL");
+
+        // Compaction -> FINAL
+        for tbl in ["rmt_f64", "rmt_nf64", "sum_nf64"] {
+            store.compact_table(tbl).unwrap();
+        }
+        assert_rmt_state(
+            "rmt_f64",
+            &[("nan", "nan_v2"), ("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "compacted FINAL",
+        );
+        assert_rmt_state(
+            "rmt_nf64",
+            &[
+                ("nan", "nan_v2"),
+                ("+inf", "pos_inf_v1"),
+                ("-inf", "neg_inf_v1"),
+                ("null", "null_v1"),
+            ],
+            "compacted FINAL",
+        );
+        assert_sum_state("compacted FINAL");
+
+        // RMT DELETE targeting ONLY NULL on `rmt_nf64` must leave NaN / +Inf / -Inf intact.
+        let deleted_null = store
+            .delete_where("rmt_nf64", |row| {
+                matches!(row.get("x"), None | Some(JsonValue::Null))
+            })
+            .unwrap();
+        assert_eq!(deleted_null, 1);
+        assert_rmt_state(
+            "rmt_nf64",
+            &[("nan", "nan_v2"), ("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "after DELETE NULL",
+        );
+
+        // RMT DELETE targeting ONLY NaN on `rmt_nf64` must leave +Inf / -Inf intact.
+        let deleted_nan = store
+            .delete_where("rmt_nf64", |row| {
+                matches!(row.get("x"), Some(JsonValue::Float(f)) if f.is_nan())
+            })
+            .unwrap();
+        assert_eq!(deleted_nan, 1);
+        assert_rmt_state(
+            "rmt_nf64",
+            &[("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "after DELETE NaN",
+        );
+
+        // RMT DELETE targeting ONLY +Inf on `rmt_f64` must leave NaN (v2) and -Inf intact.
+        let deleted_pos_inf = store
+            .delete_where("rmt_f64", |row| {
+                matches!(row.get("x"), Some(JsonValue::Float(f)) if *f == f64::INFINITY)
+            })
+            .unwrap();
+        assert_eq!(deleted_pos_inf, 1);
+        assert_rmt_state(
+            "rmt_f64",
+            &[("nan", "nan_v2"), ("-inf", "neg_inf_v1")],
+            "after DELETE +Inf",
+        );
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
