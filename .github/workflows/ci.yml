@@ -191,10 +191,11 @@ jobs:
       - uses: azure/setup-helm@v5
       - name: Lint Helm Chart (--strict)
         run: helm lint deploy/helm/trajectdb --strict && helm template trajectdb deploy/helm/trajectdb >/dev/null
-      - name: Helm Security/Upgrade & ClickHouse Migration Pagination Unit Tests
+      - name: Helm Security/Upgrade, ClickHouse Migration & Sandbox Validation Unit Tests
         run: |
           python3 -m unittest discover -s deploy/helm -p 'test_*.py' -v
           python3 -m unittest discover -s deploy/migration -p 'test_*.py' -v
+          python3 -m unittest discover -s deploy/sandbox -p 'test_*.py' -v
       - name: Verify Helm & Sandbox Image Tags Match Release Workflows (TRA-51)
         run: |
           python3 - << 'PYEOF'

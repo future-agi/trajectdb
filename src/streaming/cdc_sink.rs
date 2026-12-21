@@ -16,9 +16,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,9 +35,9 @@ use crate::streaming::kafka_nats::{
     KafkaSaslPlain, KafkaWireClient, NatsClientConfig, NatsJetStreamClient,
 };
 use crate::streaming::{
-    connect_validated_stream, load_sealed_envelope, parse_host_port, save_sealed_envelope,
-    validate_endpoint_host_syntax_and_policy, NetworkEndpointPolicy, SecretString,
-    MAX_STREAMING_STATE_FILE_BYTES,
+    connect_validated_stream_with_deadline_cancel, load_sealed_envelope, parse_host_port,
+    save_sealed_envelope, validate_endpoint_host_syntax_and_policy, NetworkEndpointPolicy,
+    SecretString, MAX_STREAMING_STATE_FILE_BYTES,
 };
 
 /// Binary magic header for durable CDC sink catalog, cursors, and DLQ (`TCDC01`).
@@ -48,6 +48,13 @@ const CDC_SINK_AAD: &[u8] = b"trajectdb.streaming.cdc.v1";
 pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Default maximum DLQ entries retained in memory and on disk.
 pub const DEFAULT_MAX_DLQ_ENTRIES: usize = 10_000;
+/// Default maximum serialized DLQ payload bytes retained in memory and on disk (48 MiB),
+/// keeping `cdc_sinks.tcdc` strictly below `MAX_STREAMING_STATE_FILE_BYTES` (64 MiB)
+/// with headroom for sink definitions, metadata, and AEAD envelope framing.
+pub const DEFAULT_MAX_DLQ_BYTES: usize = 48 * 1024 * 1024;
+/// Hard serialized catalog payload ceiling before AEAD envelope framing (64 MiB - 64 KiB)
+/// so `cdc_sinks.tcdc` can never exceed `MAX_STREAMING_STATE_FILE_BYTES` on reopen.
+const MAX_PERSISTED_CDC_CATALOG_BYTES: usize = MAX_STREAMING_STATE_FILE_BYTES - 64 * 1024;
 /// Maximum exponential backoff cap per retry attempt (5 seconds).
 const MAX_BACKOFF_MS: u64 = 5_000;
 
@@ -822,6 +829,8 @@ pub struct CdcSinkState {
     pub delivered_records: u64,
     pub failed_deliveries: u64,
     pub dlq_entries: u64,
+    pub dlq_evicted_entries: u64,
+    pub dlq_evicted_records: u64,
 }
 
 impl CdcSinkState {
@@ -852,6 +861,14 @@ impl CdcSinkState {
             JsonValue::Int(self.failed_deliveries as i64),
         );
         m.insert("dlq_entries".into(), JsonValue::Int(self.dlq_entries as i64));
+        m.insert(
+            "dlq_evicted_entries".into(),
+            JsonValue::Int(self.dlq_evicted_entries as i64),
+        );
+        m.insert(
+            "dlq_evicted_records".into(),
+            JsonValue::Int(self.dlq_evicted_records as i64),
+        );
         JsonValue::Object(m)
     }
 
@@ -878,6 +895,14 @@ impl CdcSinkState {
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0),
             dlq_entries: v.get("dlq_entries").and_then(|x| x.as_u64()).unwrap_or(0),
+            dlq_evicted_entries: v
+                .get("dlq_evicted_entries")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            dlq_evicted_records: v
+                .get("dlq_evicted_records")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
         })
     }
 }
@@ -898,6 +923,10 @@ pub struct DlqEntry {
 }
 
 impl DlqEntry {
+    pub fn encoded_byte_len(&self) -> usize {
+        self.to_json().to_canonical_string().len()
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert(
@@ -992,6 +1021,42 @@ pub struct CdcDeliveryReport {
     pub http_status: Option<u16>,
     pub dlq_enqueued: bool,
     pub last_delivered_seq: u64,
+    pub last_error: Option<String>,
+}
+
+/// Read-only snapshot of an enabled CDC sink for off-lock delivery execution.
+#[derive(Debug, Clone)]
+pub struct EnabledCdcSinkSnapshot {
+    pub sink_id: String,
+    pub tenant_id: String,
+    pub batch_size: usize,
+    pub last_delivered_seq: u64,
+    pub target: CdcSinkTarget,
+}
+
+/// Completed off-lock DLQ replay attempt ready to commit back into [`CdcSinkManager`].
+#[derive(Debug, Clone)]
+pub struct CdcDlqReplayResult {
+    pub sink_id: String,
+    pub tenant_id: String,
+    pub delivery_id: String,
+    pub ok: bool,
+    pub attempts: u32,
+    pub http_status: Option<u16>,
+    pub last_error: Option<String>,
+}
+/// Completed off-lock delivery outcome ready to commit back into [`CdcSinkManager`].
+#[derive(Debug, Clone)]
+pub struct CdcUnlockedDeliveryOutcome {
+    pub delivery_id: String,
+    pub sink_id: String,
+    pub tenant_id: String,
+    pub batch_start_seq: u64,
+    pub batch_end_seq: u64,
+    pub records: Vec<CdcRecord>,
+    pub delivered: bool,
+    pub attempts: u32,
+    pub http_status: Option<u16>,
     pub last_error: Option<String>,
 }
 
@@ -1132,9 +1197,10 @@ fn send_webhook_once(
     headers: &BTreeMap<String, String>,
     secret_headers: &BTreeMap<String, SecretString>,
     body: &[u8],
-    timeout_ms: u64,
+    deadline: Instant,
     allow_private_endpoints_for_test: bool,
     tls_cfg: Option<&TlsClientConfig>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<WebhookAttemptOutcome> {
     // Validate URL, delivery_id, and ALL headers/secret_headers BEFORE connecting or writing
     // any bytes into `req` so invalid configs fail cleanly with zero leaked secret bytes.
@@ -1147,24 +1213,45 @@ fn send_webhook_once(
         validate_custom_http_header(k, v.expose())?;
     }
 
-    let timeout = Duration::from_millis(timeout_ms.max(100));
-    let deadline = Instant::now() + timeout;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(WebhookAttemptOutcome {
+            status_code: None,
+            retryable: false,
+            err_msg: Some("webhook delivery cancelled".into()),
+        });
+    }
+    if Instant::now() >= deadline {
+        return Ok(WebhookAttemptOutcome {
+            status_code: None,
+            retryable: true,
+            err_msg: Some("webhook delivery timed out (wall-clock deadline exceeded)".into()),
+        });
+    }
+
     let policy = NetworkEndpointPolicy {
         allow_private_endpoints_for_test,
     };
     // SSRF + DNS-rebinding check occurs BEFORE connecting; PermissionDenied propagates immediately!
-    let mut stream = match connect_validated_stream(
+    let mut stream = match connect_validated_stream_with_deadline_cancel(
         &parsed.host,
         parsed.port,
         parsed.use_tls,
         Some(&parsed.host),
         tls_cfg,
-        timeout,
+        deadline,
+        cancel,
         &policy,
     ) {
         Ok(s) => s,
         Err(e @ DbError::PermissionDenied(_)) | Err(e @ DbError::InvalidArgument(_)) => {
             return Err(e);
+        }
+        Err(DbError::QueryCancelled(msg)) => {
+            return Ok(WebhookAttemptOutcome {
+                status_code: None,
+                retryable: false,
+                err_msg: Some(msg),
+            });
         }
         Err(e) => {
             return Ok(WebhookAttemptOutcome {
@@ -1210,49 +1297,27 @@ fn send_webhook_once(
     req.extend_from_slice(b"\r\n");
     req.extend_from_slice(body);
 
-    let Some(write_rem) = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-    else {
-        if has_secret_wire {
-            zeroize_bytes(&mut req);
-        }
-        return Ok(WebhookAttemptOutcome {
-            status_code: None,
-            retryable: true,
-            err_msg: Some("webhook write timed out (wall-clock deadline exceeded)".into()),
-        });
-    };
-    let _ = stream.set_write_timeout(Some(write_rem));
-    let write_res = stream.write_all(&req).and_then(|()| stream.flush());
+    let write_res = stream
+        .write_all_with_deadline_cancel(&req, Some(deadline), cancel)
+        .and_then(|()| stream.flush_with_deadline_cancel(Some(deadline), cancel));
     if has_secret_wire {
         zeroize_bytes(&mut req);
     }
     if let Err(e) = write_res {
         return Ok(WebhookAttemptOutcome {
             status_code: None,
-            retryable: true,
+            retryable: !matches!(e, DbError::QueryCancelled(_)),
             err_msg: Some(format!("webhook write failed: {e}")),
         });
     }
 
     // Read bounded response status line + headers within overall wall-clock deadline
-    // (never follow redirects!).
+    // (never follow redirects!), polling in 50ms slices when `cancel` is provided so
+    // graceful shutdown or request cancellation interrupts black-holed sockets promptly.
     let mut resp = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     loop {
-        let Some(rem) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-        else {
-            return Ok(WebhookAttemptOutcome {
-                status_code: None,
-                retryable: true,
-                err_msg: Some("webhook read timed out (wall-clock deadline exceeded)".into()),
-            });
-        };
-        let _ = stream.set_read_timeout(Some(rem));
-        match stream.read(&mut chunk) {
+        match stream.read_chunk_with_deadline_cancel(&mut chunk, Some(deadline), cancel) {
             Ok(0) => break,
             Ok(n) => {
                 let prev_len = resp.len();
@@ -1266,6 +1331,13 @@ fn send_webhook_once(
                 if resp[scan_start..].windows(4).any(|w| w == b"\r\n\r\n") {
                     break;
                 }
+            }
+            Err(DbError::QueryCancelled(msg)) => {
+                return Ok(WebhookAttemptOutcome {
+                    status_code: None,
+                    retryable: false,
+                    err_msg: Some(msg),
+                });
             }
             Err(e) => {
                 return Ok(WebhookAttemptOutcome {
@@ -1337,7 +1409,11 @@ fn parse_http_status_code(resp: &[u8]) -> Option<u16> {
 pub struct CdcSinkManager {
     sinks: BTreeMap<String, CdcSinkState>,
     dlq: VecDeque<DlqEntry>,
+    dlq_approx_bytes: usize,
     max_dlq_entries: usize,
+    max_dlq_bytes: usize,
+    dlq_evicted_entries: u64,
+    dlq_evicted_records: u64,
 }
 
 impl Default for CdcSinkManager {
@@ -1348,10 +1424,18 @@ impl Default for CdcSinkManager {
 
 impl CdcSinkManager {
     pub fn new(max_dlq_entries: usize) -> Self {
+        Self::new_with_limits(max_dlq_entries, DEFAULT_MAX_DLQ_BYTES)
+    }
+
+    pub fn new_with_limits(max_dlq_entries: usize, max_dlq_bytes: usize) -> Self {
         Self {
             sinks: BTreeMap::new(),
             dlq: VecDeque::new(),
+            dlq_approx_bytes: 0,
             max_dlq_entries: max_dlq_entries.max(1),
+            max_dlq_bytes: max_dlq_bytes.clamp(1, DEFAULT_MAX_DLQ_BYTES),
+            dlq_evicted_entries: 0,
+            dlq_evicted_records: 0,
         }
     }
 
@@ -1377,6 +1461,8 @@ impl CdcSinkManager {
                 delivered_records: 0,
                 failed_deliveries: 0,
                 dlq_entries: 0,
+                dlq_evicted_entries: 0,
+                dlq_evicted_records: 0,
             },
         );
         Ok(())
@@ -1387,10 +1473,89 @@ impl CdcSinkManager {
             let tenant_id = removed.def.tenant_id;
             self.dlq
                 .retain(|e| !(e.sink_id == sink_id && e.tenant_id == tenant_id));
+            self.recompute_dlq_bytes();
             true
         } else {
             false
         }
+    }
+
+    fn recompute_dlq_bytes(&mut self) {
+        self.dlq_approx_bytes = self.dlq.iter().map(DlqEntry::encoded_byte_len).sum();
+    }
+
+    pub fn dlq_bytes(&self) -> usize {
+        self.dlq_approx_bytes
+    }
+
+    pub fn max_dlq_entries(&self) -> usize {
+        self.max_dlq_entries
+    }
+
+    pub fn max_dlq_bytes(&self) -> usize {
+        self.max_dlq_bytes
+    }
+
+    pub fn dlq_evicted_entries(&self) -> u64 {
+        self.dlq_evicted_entries
+    }
+
+    pub fn dlq_evicted_records(&self) -> u64 {
+        self.dlq_evicted_records
+    }
+
+    fn record_dlq_eviction(&mut self, sink_id: &str, tenant_id: &str, records_lost: usize, reason: &str) {
+        let recs = records_lost as u64;
+        self.dlq_evicted_entries = self.dlq_evicted_entries.saturating_add(1);
+        self.dlq_evicted_records = self.dlq_evicted_records.saturating_add(recs);
+        if let Some(st) = self.sinks.get_mut(sink_id)
+            && st.def.tenant_id == tenant_id
+        {
+            st.dlq_evicted_entries = st.dlq_evicted_entries.saturating_add(1);
+            st.dlq_evicted_records = st.dlq_evicted_records.saturating_add(recs);
+        }
+        if self.dlq_evicted_entries == 1 || self.dlq_evicted_entries.is_multiple_of(100) {
+            eprintln!(
+                "[trajectdb][cdc-sink] DLQ eviction ({reason}): sink='{sink_id}' records={recs} (cumulative_evicted_entries={}, cumulative_evicted_records={})",
+                self.dlq_evicted_entries, self.dlq_evicted_records
+            );
+        }
+    }
+
+    fn push_dlq_entry(&mut self, entry: DlqEntry) -> bool {
+        let entry_bytes = entry.encoded_byte_len();
+        if entry_bytes > self.max_dlq_bytes {
+            self.record_dlq_eviction(
+                &entry.sink_id,
+                &entry.tenant_id,
+                entry.records.len(),
+                "single entry exceeds max_dlq_bytes",
+            );
+            return false;
+        }
+        while !self.dlq.is_empty()
+            && (self.dlq.len() >= self.max_dlq_entries
+                || self.dlq_approx_bytes.saturating_add(entry_bytes) > self.max_dlq_bytes)
+        {
+            if let Some(evicted) = self.dlq.pop_front() {
+                let evicted_bytes = evicted.encoded_byte_len();
+                self.dlq_approx_bytes = self.dlq_approx_bytes.saturating_sub(evicted_bytes);
+                let reason = if self.dlq.len() + 1 >= self.max_dlq_entries {
+                    "max_dlq_entries cap"
+                } else {
+                    "max_dlq_bytes cap"
+                };
+                self.record_dlq_eviction(
+                    &evicted.sink_id,
+                    &evicted.tenant_id,
+                    evicted.records.len(),
+                    reason,
+                );
+            }
+        }
+        self.dlq_approx_bytes = self.dlq_approx_bytes.saturating_add(entry_bytes);
+        self.dlq.push_back(entry);
+        true
     }
 
     pub fn get_sink(&self, sink_id: &str) -> Option<&CdcSinkState> {
@@ -1419,6 +1584,268 @@ impl CdcSinkManager {
             .collect()
     }
 
+    /// Return `true` when at least one registered sink is enabled.
+    pub fn has_enabled_sinks(&self) -> bool {
+        self.sinks.values().any(|s| s.def.enabled)
+    }
+
+    /// Return `true` when at least one entry is currently queued in the DLQ.
+    pub fn has_dlq_entries(&self) -> bool {
+        !self.dlq.is_empty()
+    }
+
+    /// Return `true` when at least one DLQ entry belongs to `sink_id`.
+    pub fn has_dlq_entries_for(&self, sink_id: &str) -> bool {
+        self.dlq.iter().any(|e| e.sink_id == sink_id)
+    }
+
+    /// Highest CDC record sequence number recorded across all sink cursors and DLQ entries,
+    /// so freshly opened engines assign post-restart sequence numbers strictly above all
+    /// previously delivered or dead-lettered batches.
+    pub fn max_seen_seq(&self) -> u64 {
+        let sink_max = self
+            .sinks
+            .values()
+            .map(|s| s.last_delivered_seq)
+            .max()
+            .unwrap_or(0);
+        let dlq_max = self
+            .dlq
+            .iter()
+            .map(|e| e.batch_end_seq)
+            .max()
+            .unwrap_or(0);
+        sink_max.max(dlq_max)
+    }
+
+    /// Snapshot all enabled sinks so network delivery can execute completely off-lock.
+    pub fn enabled_sink_snapshots(&self) -> Vec<EnabledCdcSinkSnapshot> {
+        self.sinks
+            .values()
+            .filter(|s| s.def.enabled)
+            .map(|s| EnabledCdcSinkSnapshot {
+                sink_id: s.def.sink_id.clone(),
+                tenant_id: s.def.tenant_id.clone(),
+                batch_size: s.def.batch_size.max(1),
+                last_delivered_seq: s.last_delivered_seq,
+                target: s.def.target.clone(),
+            })
+            .collect()
+    }
+
+    /// Snapshot a single enabled sink so per-sink workers can deliver completely off-lock.
+    pub fn enabled_sink_snapshot(&self, sink_id: &str) -> Option<EnabledCdcSinkSnapshot> {
+        self.sinks
+            .get(sink_id)
+            .filter(|s| s.def.enabled)
+            .map(|s| EnabledCdcSinkSnapshot {
+                sink_id: s.def.sink_id.clone(),
+                tenant_id: s.def.tenant_id.clone(),
+                batch_size: s.def.batch_size.max(1),
+                last_delivered_seq: s.last_delivered_seq,
+                target: s.def.target.clone(),
+            })
+    }
+
+    /// Execute one batch delivery against `snapshot.target` completely off-lock.
+    pub fn deliver_snapshot_batch_unlocked(
+        snapshot: &EnabledCdcSinkSnapshot,
+        records: &[CdcRecord],
+        tls_cfg: Option<&TlsClientConfig>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<CdcUnlockedDeliveryOutcome> {
+        let delivery_id = format!(
+            "cdc-{}-{:x}-{}",
+            snapshot.sink_id,
+            now_unix_nanos(),
+            DELIVERY_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let batch_start_seq = records.iter().map(|r| r.seq).min().unwrap_or(0);
+        let batch_end_seq = records.iter().map(|r| r.seq).max().unwrap_or(0);
+        let (delivered, attempts, http_status, last_error) = Self::execute_target_delivery(
+            &snapshot.sink_id,
+            &snapshot.tenant_id,
+            &delivery_id,
+            batch_start_seq,
+            batch_end_seq,
+            records,
+            &snapshot.target,
+            tls_cfg,
+            cancel,
+            None,
+        )?;
+        Ok(CdcUnlockedDeliveryOutcome {
+            delivery_id,
+            sink_id: snapshot.sink_id.clone(),
+            tenant_id: snapshot.tenant_id.clone(),
+            batch_start_seq,
+            batch_end_seq,
+            records: records.to_vec(),
+            delivered,
+            attempts,
+            http_status,
+            last_error,
+        })
+    }
+
+    /// Apply a completed off-lock delivery outcome to sink stats, cursor, and DLQ.
+    /// Returns `None` if the sink was removed or replaced by a different tenant while in flight.
+    pub fn apply_delivery_outcome(
+        &mut self,
+        outcome: CdcUnlockedDeliveryOutcome,
+    ) -> Option<CdcDeliveryReport> {
+        {
+            let state_ref = self.sinks.get(&outcome.sink_id)?;
+            if state_ref.def.tenant_id != outcome.tenant_id {
+                return None;
+            }
+        }
+        let mut dlq_enqueued = false;
+        let record_count = outcome.records.len();
+        if outcome.delivered {
+            let state_mut = self.sinks.get_mut(&outcome.sink_id)?;
+            state_mut.last_delivered_seq =
+                state_mut.last_delivered_seq.max(outcome.batch_end_seq);
+            state_mut.delivered_batches = state_mut.delivered_batches.saturating_add(1);
+            state_mut.delivered_records = state_mut
+                .delivered_records
+                .saturating_add(record_count as u64);
+        } else {
+            if let Some(state_mut) = self.sinks.get_mut(&outcome.sink_id) {
+                state_mut.failed_deliveries = state_mut.failed_deliveries.saturating_add(1);
+            }
+            let entry = DlqEntry {
+                delivery_id: outcome.delivery_id.clone(),
+                sink_id: outcome.sink_id.clone(),
+                tenant_id: outcome.tenant_id.clone(),
+                failed_at_ns: now_unix_nanos(),
+                attempts: outcome.attempts,
+                http_status: outcome.http_status,
+                last_error: outcome
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "CDC delivery failed".into()),
+                batch_start_seq: outcome.batch_start_seq,
+                batch_end_seq: outcome.batch_end_seq,
+                records: outcome.records,
+            };
+            if self.push_dlq_entry(entry) {
+                if let Some(state_mut) = self.sinks.get_mut(&outcome.sink_id) {
+                    state_mut.dlq_entries = state_mut.dlq_entries.saturating_add(1);
+                }
+                dlq_enqueued = true;
+            }
+        }
+        let last_delivered_seq = self
+            .sinks
+            .get(&outcome.sink_id)
+            .map(|s| s.last_delivered_seq)
+            .unwrap_or(0);
+        Some(CdcDeliveryReport {
+            delivery_id: outcome.delivery_id,
+            sink_id: outcome.sink_id,
+            delivered: outcome.delivered,
+            records_sent: if outcome.delivered { record_count } else { 0 },
+            skipped_already_delivered: 0,
+            attempts: outcome.attempts,
+            http_status: outcome.http_status,
+            dlq_enqueued,
+            last_delivered_seq,
+            last_error: outcome.last_error,
+        })
+    }
+
+    /// Snapshot DLQ entries eligible for off-lock replay (optionally filtered to one `sink_id`).
+    pub fn snapshot_dlq_for_replay(
+        &self,
+        sink_id_filter: Option<&str>,
+    ) -> Result<Vec<(DlqEntry, CdcSinkTarget)>> {
+        if let Some(sid) = sink_id_filter
+            && !self.sinks.contains_key(sid)
+        {
+            return Err(DbError::NotFound(format!("CDC sink '{sid}' not found")));
+        }
+        let mut out = Vec::new();
+        for entry in &self.dlq {
+            if let Some(sid) = sink_id_filter
+                && entry.sink_id != sid
+            {
+                continue;
+            }
+            if let Some(st) = self.sinks.get(&entry.sink_id)
+                && st.def.enabled
+                && st.def.tenant_id == entry.tenant_id
+            {
+                out.push((entry.clone(), st.def.target.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Attempt off-lock delivery of a single DLQ entry.
+    pub fn replay_dlq_entry_unlocked(
+        entry: &DlqEntry,
+        target: &CdcSinkTarget,
+        tls_cfg: Option<&TlsClientConfig>,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<(bool, u32, Option<u16>, Option<String>)> {
+        Self::execute_target_delivery(
+            &entry.sink_id,
+            &entry.tenant_id,
+            &entry.delivery_id,
+            entry.batch_start_seq,
+            entry.batch_end_seq,
+            &entry.records,
+            target,
+            tls_cfg,
+            cancel,
+            deadline,
+        )
+    }
+
+    /// Apply the result of an off-lock DLQ replay attempt by `delivery_id`.
+    /// Returns `true` if a matching DLQ entry was found and updated/removed.
+    pub fn apply_dlq_replay_result(&mut self, res: CdcDlqReplayResult) -> bool {
+        let Some(pos) = self.dlq.iter().position(|e| {
+            e.delivery_id == res.delivery_id
+                && e.sink_id == res.sink_id
+                && e.tenant_id == res.tenant_id
+        }) else {
+            return false;
+        };
+        if res.ok {
+            if let Some(entry) = self.dlq.remove(pos) {
+                self.dlq_approx_bytes = self
+                    .dlq_approx_bytes
+                    .saturating_sub(entry.encoded_byte_len());
+                if let Some(st) = self.sinks.get_mut(&res.sink_id)
+                    && st.def.tenant_id == res.tenant_id
+                {
+                    st.last_delivered_seq = st.last_delivered_seq.max(entry.batch_end_seq);
+                    st.delivered_batches = st.delivered_batches.saturating_add(1);
+                    st.delivered_records = st
+                        .delivered_records
+                        .saturating_add(entry.records.len() as u64);
+                }
+            }
+        } else if let Some(entry) = self.dlq.get_mut(pos) {
+            let old_len = entry.encoded_byte_len();
+            entry.attempts = entry.attempts.saturating_add(res.attempts);
+            entry.http_status = res.http_status;
+            if let Some(e) = res.last_error {
+                entry.last_error = e;
+            }
+            entry.failed_at_ns = now_unix_nanos();
+            let new_len = entry.encoded_byte_len();
+            self.dlq_approx_bytes = self
+                .dlq_approx_bytes
+                .saturating_sub(old_len)
+                .saturating_add(new_len);
+        }
+        true
+    }
+
     pub fn contains_secrets(&self) -> bool {
         self.sinks.values().any(|s| s.def.contains_secrets())
     }
@@ -1441,6 +1868,18 @@ impl CdcSinkManager {
             JsonValue::Int(self.max_dlq_entries as i64),
         );
         root.insert(
+            "max_dlq_bytes".into(),
+            JsonValue::Int(self.max_dlq_bytes as i64),
+        );
+        root.insert(
+            "dlq_evicted_entries".into(),
+            JsonValue::Int(self.dlq_evicted_entries as i64),
+        );
+        root.insert(
+            "dlq_evicted_records".into(),
+            JsonValue::Int(self.dlq_evicted_records as i64),
+        );
+        root.insert(
             "sinks".into(),
             JsonValue::Array(
                 self.sinks
@@ -1456,6 +1895,54 @@ impl CdcSinkManager {
         JsonValue::Object(root)
     }
 
+    fn serialize_bounded_mut(&mut self, include_secrets: bool) -> Vec<u8> {
+        let mut raw = self
+            .to_json_inner(include_secrets)
+            .to_canonical_string()
+            .into_bytes();
+        while raw.len() > MAX_PERSISTED_CDC_CATALOG_BYTES && !self.dlq.is_empty() {
+            if let Some(evicted) = self.dlq.pop_front() {
+                let evicted_bytes = evicted.encoded_byte_len();
+                self.dlq_approx_bytes = self.dlq_approx_bytes.saturating_sub(evicted_bytes);
+                self.record_dlq_eviction(
+                    &evicted.sink_id,
+                    &evicted.tenant_id,
+                    evicted.records.len(),
+                    "cdc_sinks.tcdc 64 MiB state-file ceiling",
+                );
+            }
+            if include_secrets {
+                zeroize_bytes(&mut raw);
+            }
+            raw = self
+                .to_json_inner(include_secrets)
+                .to_canonical_string()
+                .into_bytes();
+        }
+        raw
+    }
+
+    /// Persist sink definitions, cursors (`last_delivered_seq`), and DLQ atomically (`0600`,
+    /// `TCDC01` + CRC32C + KMS `KeyRing` AEAD), trimming oldest DLQ entries if needed so the
+    /// serialized payload stays strictly below `MAX_STREAMING_STATE_FILE_BYTES` (64 MiB).
+    /// Refuses to write plaintext secrets without a `KeyRing`.
+    pub fn save_to_path_bounded(&mut self, path: &Path, keyring: Option<&KeyRing>) -> Result<()> {
+        let has_secrets = self.contains_secrets();
+        let mut raw = self.serialize_bounded_mut(keyring.is_some());
+        let res = save_sealed_envelope(
+            path,
+            CDC_SINK_MAGIC,
+            CDC_SINK_AAD,
+            &raw,
+            keyring,
+            has_secrets,
+        );
+        if has_secrets {
+            zeroize_bytes(&mut raw);
+        }
+        res
+    }
+
     /// Persist sink definitions, cursors (`last_delivered_seq`), and DLQ atomically (`0600`,
     /// `TCDC01` + CRC32C + KMS `KeyRing` AEAD). Refuses to write plaintext secrets without a `KeyRing`.
     pub fn save_to_path(&self, path: &Path, keyring: Option<&KeyRing>) -> Result<()> {
@@ -1464,6 +1951,13 @@ impl CdcSinkManager {
             .to_json_inner(keyring.is_some())
             .to_canonical_string()
             .into_bytes();
+        if raw.len() > MAX_PERSISTED_CDC_CATALOG_BYTES && !self.dlq.is_empty() {
+            if has_secrets {
+                zeroize_bytes(&mut raw);
+            }
+            let mut bounded = self.clone();
+            return bounded.save_to_path_bounded(path, keyring);
+        }
         let res = save_sealed_envelope(
             path,
             CDC_SINK_MAGIC,
@@ -1495,6 +1989,18 @@ impl CdcSinkManager {
                 .get("max_dlq_entries")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(DEFAULT_MAX_DLQ_ENTRIES as u64) as usize;
+            let max_dlq_bytes = val
+                .get("max_dlq_bytes")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(DEFAULT_MAX_DLQ_BYTES as u64) as usize;
+            let dlq_evicted_entries = val
+                .get("dlq_evicted_entries")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let dlq_evicted_records = val
+                .get("dlq_evicted_records")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
             let mut sinks = BTreeMap::new();
             if let Some(arr) = val.get("sinks").and_then(|x| x.as_array()) {
                 for item in arr {
@@ -1503,15 +2009,22 @@ impl CdcSinkManager {
                 }
             }
             let mut dlq = VecDeque::new();
+            let mut dlq_approx_bytes = 0usize;
             if let Some(arr) = val.get("dlq").and_then(|x| x.as_array()) {
                 for item in arr {
-                    dlq.push_back(DlqEntry::from_json(item)?);
+                    let entry = DlqEntry::from_json(item)?;
+                    dlq_approx_bytes = dlq_approx_bytes.saturating_add(entry.encoded_byte_len());
+                    dlq.push_back(entry);
                 }
             }
             Ok(Self {
                 sinks,
                 dlq,
+                dlq_approx_bytes,
                 max_dlq_entries: max_dlq_entries.max(1),
+                max_dlq_bytes: max_dlq_bytes.clamp(1, DEFAULT_MAX_DLQ_BYTES),
+                dlq_evicted_entries,
+                dlq_evicted_records,
             })
         })();
         zeroize_bytes(&mut raw);
@@ -1590,19 +2103,22 @@ impl CdcSinkManager {
             &eligible,
             &target,
             tls_cfg,
+            None,
+            None,
         )?;
 
-        let state_mut = self.sinks.get_mut(sink_id).unwrap();
         let mut dlq_enqueued = false;
         if delivered {
+            let state_mut = self.sinks.get_mut(sink_id).unwrap();
             state_mut.last_delivered_seq = state_mut.last_delivered_seq.max(batch_end_seq);
             state_mut.delivered_batches = state_mut.delivered_batches.saturating_add(1);
             state_mut.delivered_records = state_mut
                 .delivered_records
                 .saturating_add(eligible.len() as u64);
         } else {
-            state_mut.failed_deliveries = state_mut.failed_deliveries.saturating_add(1);
-            state_mut.dlq_entries = state_mut.dlq_entries.saturating_add(1);
+            if let Some(state_mut) = self.sinks.get_mut(sink_id) {
+                state_mut.failed_deliveries = state_mut.failed_deliveries.saturating_add(1);
+            }
             let entry = DlqEntry {
                 delivery_id: delivery_id.clone(),
                 sink_id: sink_id.to_string(),
@@ -1617,13 +2133,14 @@ impl CdcSinkManager {
                 batch_end_seq,
                 records: eligible.clone(),
             };
-            if self.dlq.len() >= self.max_dlq_entries {
-                self.dlq.pop_front();
+            if self.push_dlq_entry(entry) {
+                if let Some(state_mut) = self.sinks.get_mut(sink_id) {
+                    state_mut.dlq_entries = state_mut.dlq_entries.saturating_add(1);
+                }
+                dlq_enqueued = true;
             }
-            self.dlq.push_back(entry);
-            dlq_enqueued = true;
         }
-        let new_cursor = state_mut.last_delivered_seq;
+        let new_cursor = self.sinks.get(sink_id).unwrap().last_delivered_seq;
 
         Ok(CdcDeliveryReport {
             delivery_id,
@@ -1671,12 +2188,15 @@ impl CdcSinkManager {
                 &entry.records,
                 &target,
                 tls_cfg,
+                None,
+                None,
             ) {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     remaining.push_back(entry);
                     remaining.append(&mut self.dlq);
                     self.dlq = remaining;
+                    self.recompute_dlq_bytes();
                     return Err(e);
                 }
             };
@@ -1701,6 +2221,7 @@ impl CdcSinkManager {
             }
         }
         self.dlq = remaining;
+        self.recompute_dlq_bytes();
         Ok((replayed_ok, remaining_failed))
     }
 
@@ -1714,7 +2235,24 @@ impl CdcSinkManager {
         records: &[CdcRecord],
         target: &CdcSinkTarget,
         tls_cfg: Option<&TlsClientConfig>,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Result<(bool, u32, Option<u16>, Option<String>)> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let deadline_reached = || deadline.is_some_and(|d| Instant::now() >= d);
+        let compute_attempt_deadline = |timeout_ms: u64| -> Option<Instant> {
+            let now = Instant::now();
+            match deadline {
+                Some(dl) => {
+                    if now >= dl {
+                        None
+                    } else {
+                        Some((now + Duration::from_millis(timeout_ms.max(1))).min(dl))
+                    }
+                }
+                None => Some(now + Duration::from_millis(timeout_ms.max(100))),
+            }
+        };
         let mut envelope = BTreeMap::new();
         envelope.insert("delivery_id".into(), JsonValue::String(delivery_id.into()));
         envelope.insert("sink_id".into(), JsonValue::String(sink_id.into()));
@@ -1747,6 +2285,22 @@ impl CdcSinkManager {
                 let mut last_status = None;
                 let mut last_err = None;
                 for attempt in 0..total_attempts {
+                    if is_cancelled() {
+                        return Ok((
+                            false,
+                            attempts,
+                            last_status,
+                            Some("delivery cancelled during shutdown".into()),
+                        ));
+                    }
+                    let Some(attempt_deadline) = compute_attempt_deadline(*timeout_ms) else {
+                        return Ok((
+                            false,
+                            attempts,
+                            last_status,
+                            Some("delivery deadline exceeded".into()),
+                        ));
+                    };
                     attempts += 1;
                     let outcome = send_webhook_once(
                         url,
@@ -1755,19 +2309,24 @@ impl CdcSinkManager {
                         headers,
                         secret_headers,
                         &body_bytes,
-                        *timeout_ms,
+                        attempt_deadline,
                         *allow_private_endpoints_for_test,
                         tls_cfg,
+                        cancel,
                     )?;
                     last_status = outcome.status_code;
                     if outcome.err_msg.is_none() {
                         return Ok((true, attempts, last_status, None));
                     }
                     last_err = outcome.err_msg;
-                    if !outcome.retryable || attempt + 1 >= total_attempts {
+                    if !outcome.retryable
+                        || attempt + 1 >= total_attempts
+                        || is_cancelled()
+                        || deadline_reached()
+                    {
                         break;
                     }
-                    sleep_backoff(*initial_backoff_ms, attempt);
+                    sleep_backoff_cancelable(*initial_backoff_ms, attempt, cancel, deadline);
                 }
                 Ok((false, attempts, last_status, last_err))
             }
@@ -1802,27 +2361,68 @@ impl CdcSinkManager {
                         ],
                     })
                     .collect();
-                let cfg = KafkaClientConfig {
-                    broker: broker.clone(),
-                    client_id: format!("trajectdb-cdc-{sink_id}"),
-                    use_tls: *use_tls,
-                    tls_server_name: tls_server_name.clone(),
-                    sasl_plain: sasl_plain.clone(),
-                    timeout_ms: *timeout_ms,
-                    allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
-                };
                 let total_attempts = max_retries.saturating_add(1).max(1);
                 let mut attempts = 0u32;
                 let mut last_err = None;
                 for attempt in 0..total_attempts {
+                    if is_cancelled() {
+                        return Ok((
+                            false,
+                            attempts,
+                            None,
+                            Some("delivery cancelled during shutdown".into()),
+                        ));
+                    }
+                    let Some(attempt_deadline) = compute_attempt_deadline(*timeout_ms) else {
+                        return Ok((
+                            false,
+                            attempts,
+                            None,
+                            Some("delivery deadline exceeded".into()),
+                        ));
+                    };
+                    let eff_timeout_ms = attempt_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(1, u64::MAX as u128) as u64;
+                    let cfg = KafkaClientConfig {
+                        broker: broker.clone(),
+                        client_id: format!("trajectdb-cdc-{sink_id}"),
+                        use_tls: *use_tls,
+                        tls_server_name: tls_server_name.clone(),
+                        sasl_plain: sasl_plain.clone(),
+                        timeout_ms: eff_timeout_ms,
+                        allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
+                    };
                     attempts += 1;
-                    let res = KafkaWireClient::connect(&cfg, tls_cfg).and_then(|mut c| {
-                        c.produce(
+                    let res = KafkaWireClient::connect_with_deadline_cancel(
+                        &cfg,
+                        tls_cfg,
+                        Some(attempt_deadline),
+                        cancel,
+                    )
+                    .and_then(|mut c| {
+                        if is_cancelled() {
+                            return Err(DbError::QueryCancelled(
+                                "delivery cancelled during shutdown".into(),
+                            ));
+                        }
+                        let Some(rem) = attempt_deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|d| !d.is_zero())
+                        else {
+                            return Err(DbError::Timeout("delivery deadline exceeded".into()));
+                        };
+                        let prod_timeout_ms =
+                            rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+                        c.produce_with_deadline_cancel(
                             topic,
                             *partition,
                             *acks,
-                            (*timeout_ms).min(i32::MAX as u64) as i32,
+                            prod_timeout_ms,
                             &produce_recs,
+                            Some(attempt_deadline),
+                            cancel,
                         )
                     });
                     match res {
@@ -1831,8 +2431,16 @@ impl CdcSinkManager {
                         | Err(e @ DbError::InvalidArgument(_)) => return Err(e),
                         Err(e) => {
                             last_err = Some(e.to_string());
+                            if is_cancelled() || deadline_reached() {
+                                break;
+                            }
                             if attempt + 1 < total_attempts {
-                                sleep_backoff(*initial_backoff_ms, attempt);
+                                sleep_backoff_cancelable(
+                                    *initial_backoff_ms,
+                                    attempt,
+                                    cancel,
+                                    deadline,
+                                );
                             }
                         }
                     }
@@ -1853,17 +2461,6 @@ impl CdcSinkManager {
                 initial_backoff_ms,
                 allow_private_endpoints_for_test,
             } => {
-                let cfg = NatsClientConfig {
-                    addr: addr.clone(),
-                    client_name: format!("trajectdb-cdc-{sink_id}"),
-                    auth_token: auth_token.clone(),
-                    username: username.clone(),
-                    password: password.clone(),
-                    use_tls: *use_tls,
-                    tls_server_name: tls_server_name.clone(),
-                    timeout_ms: *timeout_ms,
-                    allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
-                };
                 let mut nats_hdrs = BTreeMap::new();
                 nats_hdrs.insert("Nats-Msg-Id".into(), delivery_id.to_string());
                 nats_hdrs.insert("X-TrajectDB-Sink-Id".into(), sink_id.to_string());
@@ -1872,13 +2469,71 @@ impl CdcSinkManager {
                 let mut attempts = 0u32;
                 let mut last_err = None;
                 for attempt in 0..total_attempts {
+                    if is_cancelled() {
+                        return Ok((
+                            false,
+                            attempts,
+                            None,
+                            Some("delivery cancelled during shutdown".into()),
+                        ));
+                    }
+                    let Some(attempt_deadline) = compute_attempt_deadline(*timeout_ms) else {
+                        return Ok((
+                            false,
+                            attempts,
+                            None,
+                            Some("delivery deadline exceeded".into()),
+                        ));
+                    };
+                    let eff_timeout_ms = attempt_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(1, u64::MAX as u128) as u64;
+                    let cfg = NatsClientConfig {
+                        addr: addr.clone(),
+                        client_name: format!("trajectdb-cdc-{sink_id}"),
+                        auth_token: auth_token.clone(),
+                        username: username.clone(),
+                        password: password.clone(),
+                        use_tls: *use_tls,
+                        tls_server_name: tls_server_name.clone(),
+                        timeout_ms: eff_timeout_ms,
+                        allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
+                    };
                     attempts += 1;
-                    let res = NatsJetStreamClient::connect(&cfg, tls_cfg).and_then(|mut c| {
+                    let res = NatsJetStreamClient::connect_with_deadline_cancel(
+                        &cfg,
+                        tls_cfg,
+                        Some(attempt_deadline),
+                        cancel,
+                    )
+                    .and_then(|mut c| {
+                        if is_cancelled() {
+                            return Err(DbError::QueryCancelled(
+                                "delivery cancelled during shutdown".into(),
+                            ));
+                        }
+                        if Instant::now() >= attempt_deadline {
+                            return Err(DbError::Timeout("delivery deadline exceeded".into()));
+                        }
                         if *jetstream_ack {
-                            c.jetstream_publish(subject, Some(&nats_hdrs), &body_bytes)?;
+                            c.jetstream_publish_with_deadline_cancel(
+                                subject,
+                                Some(&nats_hdrs),
+                                &body_bytes,
+                                Some(attempt_deadline),
+                                cancel,
+                            )?;
                         } else {
-                            c.publish_with_headers(subject, None, &nats_hdrs, &body_bytes)?;
-                            c.ping()?;
+                            c.publish_with_headers_with_deadline_cancel(
+                                subject,
+                                None,
+                                &nats_hdrs,
+                                &body_bytes,
+                                Some(attempt_deadline),
+                                cancel,
+                            )?;
+                            c.ping_with_deadline_cancel(attempt_deadline, cancel)?;
                         }
                         Ok(())
                     });
@@ -1888,8 +2543,16 @@ impl CdcSinkManager {
                         | Err(e @ DbError::InvalidArgument(_)) => return Err(e),
                         Err(e) => {
                             last_err = Some(e.to_string());
+                            if is_cancelled() || deadline_reached() {
+                                break;
+                            }
                             if attempt + 1 < total_attempts {
-                                sleep_backoff(*initial_backoff_ms, attempt);
+                                sleep_backoff_cancelable(
+                                    *initial_backoff_ms,
+                                    attempt,
+                                    cancel,
+                                    deadline,
+                                );
                             }
                         }
                     }
@@ -1900,11 +2563,585 @@ impl CdcSinkManager {
     }
 }
 
-fn sleep_backoff(initial_ms: u64, attempt: u32) {
+fn sleep_backoff_cancelable(
+    initial_ms: u64,
+    attempt: u32,
+    cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) {
     let shift = attempt.min(10);
-    let ms = initial_ms
+    let total_ms = initial_ms
         .max(1)
         .saturating_mul(1u64 << shift)
         .min(MAX_BACKOFF_MS);
-    thread::sleep(Duration::from_millis(ms));
+    let mut slept = Duration::ZERO;
+    let total = Duration::from_millis(total_ms);
+    while slept < total {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
+        let mut step = (total - slept).min(Duration::from_millis(25));
+        if let Some(dl) = deadline {
+            let Some(rem) = dl
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                break;
+            };
+            step = step.min(rem);
+        }
+        thread::sleep(step);
+        slept = slept.saturating_add(step);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    fn sample_dlq_entry(sink_id: &str) -> DlqEntry {
+        DlqEntry {
+            delivery_id: format!("dlq-{sink_id}-1"),
+            sink_id: sink_id.to_string(),
+            tenant_id: String::new(),
+            failed_at_ns: now_unix_nanos(),
+            attempts: 1,
+            http_status: None,
+            last_error: "prior failure".into(),
+            batch_start_seq: 1,
+            batch_end_seq: 1,
+            records: vec![CdcRecord {
+                seq: 1,
+                timestamp_ns: 1_700_000_000_000_000_000,
+                tenant_id: String::new(),
+                table: "spans".into(),
+                op: CdcOp::Insert,
+                payload: JsonValue::Object(BTreeMap::new()),
+            }],
+        }
+    }
+
+    #[test]
+    fn cdc_replay_webhook_enforces_wall_clock_deadline_and_cancel_on_stalled_and_dripping_peer() {
+        // 1. Slow-dripping peer: drips 1 byte every 20 ms without finishing headers.
+        //    Overall wall-clock deadline must NOT be reset by partial reads.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let srv = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                let mut conns = Vec::new();
+                while !stop_srv.load(Ordering::Acquire) {
+                    if let Ok((mut s, _)) = listener.accept() {
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf);
+                        let stop_drip = Arc::clone(&stop_srv);
+                        conns.push(thread::spawn(move || {
+                            let bytes = b"HTTP/1.1 200 OK\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                            for b in bytes {
+                                if stop_drip.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if s.write_all(&[*b]).is_err() {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }));
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                for h in conns {
+                    let _ = h.join();
+                }
+            });
+
+            let entry = sample_dlq_entry("wh_drip");
+            let target = CdcSinkTarget::Webhook {
+                url: format!("http://{addr}/hook"),
+                hmac_secret: None,
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
+                timeout_ms: 30_000,
+                max_retries: 2,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            };
+            let t0 = Instant::now();
+            let (ok, _attempts, _status, _err) = CdcSinkManager::replay_dlq_entry_unlocked(
+                &entry,
+                &target,
+                None,
+                None,
+                Some(Instant::now() + Duration::from_millis(140)),
+            )
+            .unwrap();
+            let elapsed = t0.elapsed();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+            assert!(!ok, "dripping peer must fail on wall-clock deadline");
+            assert!(
+                elapsed < Duration::from_millis(700),
+                "dripping webhook peer overshot wall-clock deadline: {elapsed:?}"
+            );
+        }
+
+        // 2. Short remaining budget (< 100 ms) must NOT be floored at 100 ms.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let srv = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                let mut held = Vec::new();
+                while !stop_srv.load(Ordering::Acquire) {
+                    if let Ok((s, _)) = listener.accept() {
+                        held.push(s);
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+
+            let entry = sample_dlq_entry("wh_short");
+            let target = CdcSinkTarget::Webhook {
+                url: format!("http://{addr}/hook"),
+                hmac_secret: None,
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
+                timeout_ms: 30_000,
+                max_retries: 0,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            };
+            let t0 = Instant::now();
+            for _ in 0..4 {
+                let (ok, _attempts, _status, _err) = CdcSinkManager::replay_dlq_entry_unlocked(
+                    &entry,
+                    &target,
+                    None,
+                    None,
+                    Some(Instant::now() + Duration::from_millis(20)),
+                )
+                .unwrap();
+                assert!(!ok);
+            }
+            let elapsed = t0.elapsed();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+            assert!(
+                elapsed < Duration::from_millis(350),
+                "4 x 20ms budgets were floored at >=100ms each: {elapsed:?}"
+            );
+        }
+
+        // 3. Stalled peer during large write & response read responds promptly to shutdown cancel
+        //    even when timeout_ms and deadline are 30 s.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let accepted = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let accepted_srv = Arc::clone(&accepted);
+            let srv = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                let mut held = Vec::new();
+                while !stop_srv.load(Ordering::Acquire) {
+                    if let Ok((s, _)) = listener.accept() {
+                        accepted_srv.store(true, Ordering::Release);
+                        // Intentionally never read so large writes hit socket backpressure.
+                        held.push(s);
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            let url = format!("http://{addr}/hook");
+            let big_body = vec![b'x'; 16 * 1024 * 1024];
+            // 3a. Wall-clock deadline bounds stalled writes even without cancel.
+            let t_wdl = Instant::now();
+            let dl_outcome = send_webhook_once(
+                &url,
+                "dlq-write-deadline-1",
+                None,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &big_body,
+                Instant::now() + Duration::from_millis(160),
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+            let wdl_elapsed = t_wdl.elapsed();
+            assert!(dl_outcome.err_msg.is_some());
+            assert!(
+                wdl_elapsed < Duration::from_millis(800),
+                "stalled webhook write overshot wall-clock deadline: {wdl_elapsed:?}"
+            );
+
+            // 3b. Shutdown cancel interrupts stalled write promptly under a 30 s deadline.
+            accepted.store(false, Ordering::Release);
+            let h = thread::spawn(move || {
+                send_webhook_once(
+                    &url,
+                    "dlq-write-cancel-1",
+                    None,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &big_body,
+                    Instant::now() + Duration::from_secs(30),
+                    true,
+                    None,
+                    Some(&cancel_bg),
+                )
+            });
+
+            let wait_start = Instant::now();
+            while !accepted.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(5)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(accepted.load(Ordering::Acquire), "mock webhook never accepted");
+            thread::sleep(Duration::from_millis(40));
+            let t_cancel = Instant::now();
+            cancel.store(true, Ordering::Release);
+            let outcome = h.join().unwrap().unwrap();
+            let after_cancel = t_cancel.elapsed();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+            assert!(outcome.err_msg.is_some());
+            assert!(!outcome.retryable, "cancelled write must be non-retryable");
+            assert!(
+                after_cancel < Duration::from_millis(800),
+                "cancelled webhook stalled-write took {after_cancel:?} after cancel"
+            );
+        }
+    }
+
+    #[test]
+    fn cdc_replay_kafka_enforces_wall_clock_deadline_and_cancel_on_stalled_broker() {
+        // Helper to read a Kafka request frame and extract (api_key, corr_id).
+        fn read_kafka_frame(stream: &mut std::net::TcpStream) -> std::io::Result<(i16, i32)> {
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf)?;
+            let len = i32::from_be_bytes(len_buf) as usize;
+            let mut frame = vec![0u8; len];
+            stream.read_exact(&mut frame)?;
+            let api_key = i16::from_be_bytes([frame[0], frame[1]]);
+            let corr_id = i32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
+            Ok((api_key, corr_id))
+        }
+
+        // 1. Multi-phase SASL + Produce cumulative wall-clock deadline:
+        //    SaslHandshake sleeps 180 ms before replying; SaslAuthenticate stalls forever.
+        //    With a 260 ms overall deadline, total elapsed must stay near ~260 ms (< 420 ms),
+        //    NOT restart a fresh 260 ms socket timeout for SaslAuthenticate (~440+ ms).
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let srv = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                let mut held = Vec::new();
+                while !stop_srv.load(Ordering::Acquire) {
+                    if let Ok((mut s, _)) = listener.accept() {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        if let Ok((17, corr_id)) = read_kafka_frame(&mut s) {
+                            thread::sleep(Duration::from_millis(180));
+                            // SaslHandshake v1 response: corr_id, err=0, array[1]="PLAIN"
+                            let mut body = Vec::new();
+                            body.extend_from_slice(&corr_id.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&5i16.to_be_bytes());
+                            body.extend_from_slice(b"PLAIN");
+                            let _ = s.write_all(&(body.len() as i32).to_be_bytes());
+                            let _ = s.write_all(&body);
+                            let _ = s.flush();
+                            // Read SaslAuthenticate request and intentionally stall without replying.
+                            let _ = read_kafka_frame(&mut s);
+                        }
+                        held.push(s);
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+
+            let entry = sample_dlq_entry("kf_dl");
+            let target = CdcSinkTarget::KafkaProduce {
+                broker: addr.to_string(),
+                topic: "tdb.cdc".into(),
+                partition: 0,
+                acks: 1,
+                sasl_plain: Some(KafkaSaslPlain {
+                    username: "u".into(),
+                    password: SecretString::new("p"),
+                }),
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms: 30_000,
+                max_retries: 2,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            };
+            let t0 = Instant::now();
+            let (ok, _attempts, _status, _err) = CdcSinkManager::replay_dlq_entry_unlocked(
+                &entry,
+                &target,
+                None,
+                None,
+                Some(Instant::now() + Duration::from_millis(260)),
+            )
+            .unwrap();
+            let elapsed = t0.elapsed();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+            assert!(!ok, "stalled Kafka broker must fail on wall-clock deadline");
+            assert!(
+                elapsed < Duration::from_millis(420),
+                "Kafka multi-phase replay restarted per-phase timeout: {elapsed:?}"
+            );
+        }
+
+        // 2. Shutdown cancel while stalled waiting for Kafka Produce response with 30 s budget.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let req_seen = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let req_seen_srv = Arc::clone(&req_seen);
+            let srv = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                let mut held = Vec::new();
+                while !stop_srv.load(Ordering::Acquire) {
+                    if let Ok((mut s, _)) = listener.accept() {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        if read_kafka_frame(&mut s).is_ok() {
+                            req_seen_srv.store(true, Ordering::Release);
+                        }
+                        held.push(s);
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            let entry = sample_dlq_entry("kf_cancel");
+            let target = CdcSinkTarget::KafkaProduce {
+                broker: addr.to_string(),
+                topic: "tdb.cdc".into(),
+                partition: 0,
+                acks: 1,
+                sasl_plain: None,
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms: 30_000,
+                max_retries: 2,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            };
+            let h = thread::spawn(move || {
+                CdcSinkManager::replay_dlq_entry_unlocked(
+                    &entry,
+                    &target,
+                    None,
+                    Some(&cancel_bg),
+                    Some(Instant::now() + Duration::from_secs(30)),
+                )
+            });
+
+            let wait_start = Instant::now();
+            while !req_seen.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(5)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(req_seen.load(Ordering::Acquire), "mock Kafka broker never saw Produce");
+            let t_cancel = Instant::now();
+            cancel.store(true, Ordering::Release);
+            let (ok, _attempts, _status, _err) = h.join().unwrap().unwrap();
+            let after_cancel = t_cancel.elapsed();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+            assert!(!ok);
+            assert!(
+                after_cancel < Duration::from_millis(800),
+                "cancelled Kafka Produce replay took {after_cancel:?} after cancel"
+            );
+        }
+    }
+
+    #[test]
+    fn cdc_replay_nats_enforces_wall_clock_deadline_and_cancel_on_stalled_broker() {
+        fn spawn_mock_nats(
+            connect_pong_delay: Duration,
+            stop: Arc<AtomicBool>,
+            pub_seen: Arc<AtomicBool>,
+        ) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let h = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok((s, _)) = listener.accept() {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut writer = s.try_clone().unwrap();
+                        let _ = writer.write_all(
+                            b"INFO {\"server_id\":\"mock\",\"version\":\"2.10.0\",\"max_payload\":1048576,\"headers\":true,\"jetstream\":true}\r\n",
+                        );
+                        let _ = writer.flush();
+                        let mut reader = BufReader::new(s);
+                        let mut line = String::new();
+                        let mut pong_sent = false;
+                        while !stop.load(Ordering::Acquire) {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let trimmed = line.trim();
+                                    if !pong_sent && trimmed.eq_ignore_ascii_case("PING") {
+                                        if !connect_pong_delay.is_zero() {
+                                            thread::sleep(connect_pong_delay);
+                                        }
+                                        let _ = writer.write_all(b"PONG\r\n");
+                                        let _ = writer.flush();
+                                        pong_sent = true;
+                                    } else if trimmed.starts_with("HPUB ") || trimmed.starts_with("PUB ") {
+                                        pub_seen.store(true, Ordering::Release);
+                                        // Intentionally never send JetStream PubAck.
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        held.push((reader, writer));
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+            (addr, h)
+        }
+
+        // 1. Cumulative wall-clock deadline across NATS connect (200 ms) + JetStream PubAck stall:
+        //    With a 300 ms overall deadline, jetstream_publish must clamp to the caller deadline
+        //    (not start a fresh 300 ms timeout after connect!), finishing in < 460 ms.
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let pub_seen = Arc::new(AtomicBool::new(false));
+            let (addr, srv) = spawn_mock_nats(
+                Duration::from_millis(200),
+                Arc::clone(&stop),
+                Arc::clone(&pub_seen),
+            );
+
+            let entry = sample_dlq_entry("nats_dl");
+            let target = CdcSinkTarget::NatsPublish {
+                addr: addr.to_string(),
+                subject: "tdb.cdc".into(),
+                jetstream_ack: true,
+                auth_token: None,
+                username: None,
+                password: None,
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms: 30_000,
+                max_retries: 2,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            };
+            let t0 = Instant::now();
+            let (ok, _attempts, _status, _err) = CdcSinkManager::replay_dlq_entry_unlocked(
+                &entry,
+                &target,
+                None,
+                None,
+                Some(Instant::now() + Duration::from_millis(300)),
+            )
+            .unwrap();
+            let elapsed = t0.elapsed();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+            assert!(pub_seen.load(Ordering::Acquire), "NATS mock never received HPUB");
+            assert!(!ok, "stalled JetStream PubAck must fail on wall-clock deadline");
+            assert!(
+                elapsed < Duration::from_millis(460),
+                "NATS jetstream_publish started a fresh timeout instead of clamping to caller deadline: {elapsed:?}"
+            );
+        }
+
+        // 2. Shutdown cancel while stalled waiting for JetStream PubAck with 30 s budget.
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let pub_seen = Arc::new(AtomicBool::new(false));
+            let (addr, srv) =
+                spawn_mock_nats(Duration::ZERO, Arc::clone(&stop), Arc::clone(&pub_seen));
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            let entry = sample_dlq_entry("nats_cancel");
+            let target = CdcSinkTarget::NatsPublish {
+                addr: addr.to_string(),
+                subject: "tdb.cdc".into(),
+                jetstream_ack: true,
+                auth_token: None,
+                username: None,
+                password: None,
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms: 30_000,
+                max_retries: 2,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            };
+            let h = thread::spawn(move || {
+                CdcSinkManager::replay_dlq_entry_unlocked(
+                    &entry,
+                    &target,
+                    None,
+                    Some(&cancel_bg),
+                    Some(Instant::now() + Duration::from_secs(30)),
+                )
+            });
+
+            let wait_start = Instant::now();
+            while !pub_seen.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(5)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(pub_seen.load(Ordering::Acquire), "NATS mock never received HPUB");
+            let t_cancel = Instant::now();
+            cancel.store(true, Ordering::Release);
+            let (ok, _attempts, _status, _err) = h.join().unwrap().unwrap();
+            let after_cancel = t_cancel.elapsed();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+            assert!(!ok);
+            assert!(
+                after_cancel < Duration::from_millis(800),
+                "cancelled NATS JetStream replay took {after_cancel:?} after cancel"
+            );
+        }
+    }
 }

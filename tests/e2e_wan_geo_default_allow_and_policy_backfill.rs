@@ -2858,3 +2858,134 @@ fn wan_geo_mismatched_oidc_column_unregistered_and_non_tenant_values_deliver_und
         mesh_eu.shutdown();
     }
 }
+
+#[test]
+fn wan_geo_underscore_prefixed_custom_oidc_column_delivers_across_mismatched_receiver() {
+    let dir = TempDirGuard::new("wan_underscore_oidc_col");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let make_oidc = |col: &str| OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: col.into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    };
+
+    // Sender uses an underscore-prefixed custom OIDC column `_tenant`, while receiver uses a
+    // different custom OIDC column `org_unit`, with `default_deny = true` on both sides.
+    let mut cfg_a = DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1");
+    cfg_a.oidc_config = Some(make_oidc("_tenant"));
+    let mut cfg_b = DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1");
+    cfg_b.oidc_config = Some(make_oidc("org_unit"));
+    let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+    let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+
+    let aa = GeoResidencyPolicy::active_active("acme-eu", us.clone(), vec![eu.clone()]).unwrap();
+    let strict =
+        GeoResidencyPolicy::strict_pinned("eu-secret", us.clone(), vec![us.clone()]).unwrap();
+    for db in [&db_a, &db_b] {
+        db.set_geo_residency_policy(aa.clone()).unwrap();
+        db.set_geo_residency_policy(strict.clone()).unwrap();
+        db.set_geo_default_deny_unregistered(true).unwrap();
+    }
+
+    let mesh_a = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_a),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_a
+        .add_peer(
+            eu,
+            mesh_b.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    let mut bg_a = mesh_a
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+
+    // Allowed span carrying ONLY the sender's `_tenant` custom OIDC attribute (no standard tenant
+    // key) plus a harmless value in receiver's `org_unit`.
+    let mut allowed = make_span(None, "underscore_oidc_allowed", 1);
+    allowed
+        .attributes
+        .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+    allowed
+        .attributes
+        .insert("org_unit".into(), JsonValue::String("harmless-tag".into()));
+
+    // Denied span carrying `_tenant = eu-secret` (STRICT-pinned to us-east-1) must never replicate.
+    let mut denied = make_span(None, "underscore_oidc_strict_denied", 2);
+    denied
+        .attributes
+        .insert("_tenant".into(), JsonValue::String("eu-secret".into()));
+
+    // Allowed `_tenant` but receiver's `org_unit` carries a STRICT-pinned tenant -> must be blocked.
+    let mut denied_rx_col = make_span(None, "underscore_oidc_rx_strict_denied", 3);
+    denied_rx_col
+        .attributes
+        .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+    denied_rx_col
+        .attributes
+        .insert("org_unit".into(), JsonValue::String("eu-secret".into()));
+
+    db_a.ingest_spans(vec![allowed, denied, denied_rx_col])
+        .unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        "underscore-prefixed `_tenant` span delivers across mismatched-OIDC receiver",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'underscore_oidc_allowed'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(1)
+        },
+    );
+    let arrived: Vec<String> = db_b
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(arrived, vec!["underscore_oidc_allowed"]);
+    assert_eq!(
+        mesh_b.stream().inbound_records_quarantined(),
+        0,
+        "`_tenant` custom OIDC column must declare its wire column and deliver without quarantine"
+    );
+
+    bg_a.stop();
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+}
