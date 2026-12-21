@@ -3885,6 +3885,7 @@ impl TrajectDb {
         let lww_reconciled_path = storage_root.join("lww_reconciled");
         let unversioned_dup_checked_path = storage_root.join("unversioned_dup_checked");
         let mut object_store_manifest_mounted = false;
+        let mut mounted_manifest_span_dedup: Option<bool> = None;
         let mut cold_segments_mounted_at_open = 0usize;
         let mut initial_catalog_v3: Option<Arc<crate::storage::catalog_v3::CatalogV3>> = None;
         let (mut wal, wal_entries, recovery_report) = if read_only {
@@ -3977,6 +3978,7 @@ impl TrajectDb {
                 )?;
                 object_store_manifest_mounted = true;
                 if let Some(manifest) = mounted {
+                    mounted_manifest_span_dedup = manifest.span_dedup_needed;
                     if read_only && let Some(cp) = manifest.raft_checkpoint {
                         let _ = raft_checkpoint.set(RaftCheckpointState::with_captured(
                             cp.shard_id,
@@ -4535,16 +4537,25 @@ impl TrajectDb {
         let lww_derive_needed = !lww_reconciled_path.exists()
             || object_store_manifest_mounted
             || cold_segments_mounted_at_open > 0;
-        let unversioned_dup_check_needed = !unversioned_dup_checked_path.exists();
+        let unversioned_dup_check_needed = !unversioned_dup_checked_path.exists()
+            || (object_store_manifest_mounted && mounted_manifest_span_dedup != Some(false));
         let mut open_dup_scan_rows = 0u64;
         if !lww_read_dedup_init && (lww_derive_needed || unversioned_dup_check_needed) {
-            let needs_dedup = if store_may_hold_lww_rows(&columnar) {
+            let needs_dedup = if store_may_hold_lww_rows(&columnar)
+                || mounted_manifest_span_dedup == Some(true)
+                || (object_store_manifest_mounted
+                    && columnar
+                        .segments
+                        .iter()
+                        .any(|s| s.is_cold_remote() && s.zonemap.may_have_duplicate_span_ids))
+            {
                 true
             } else if unversioned_dup_check_needed {
                 let (may_dup, scanned) = store_may_have_duplicate_span_ids(
                     &columnar,
                     read_only,
                     open_dup_scan_row_cap(&storage_root),
+                    mounted_manifest_span_dedup,
                 );
                 open_dup_scan_rows = scanned;
                 may_dup
@@ -4555,13 +4566,13 @@ impl TrajectDb {
                 lww_read_dedup_init = true;
                 if !read_only {
                     persist_lww_unreconciled_marker(&lww_unreconciled_path, &lww_reconciled_path);
-                    if unversioned_dup_check_needed {
+                    if !unversioned_dup_checked_path.exists() {
                         let _ = write_lww_marker_durable(&unversioned_dup_checked_path);
                     }
                 }
             } else if !read_only {
                 let _ = write_lww_marker_durable(&lww_reconciled_path);
-                if unversioned_dup_check_needed {
+                if !unversioned_dup_checked_path.exists() {
                     let _ = write_lww_marker_durable(&unversioned_dup_checked_path);
                 }
             }
@@ -10022,10 +10033,19 @@ impl TrajectDb {
                 .iter()
                 .any(|s| !before_ids.contains(&(s.zonemap.segment_id, s.path.clone())));
             db.columnar.segments = combined;
-            if mounted_new
-                && (db.memtable_has_lww_attrs()
-                    || !db.lww_tombstones.is_empty()
-                    || store_may_hold_lww_rows(&db.columnar))
+            if manifest.span_dedup_needed == Some(true)
+                || (mounted_new
+                    && (db.memtable_has_lww_attrs()
+                        || !db.lww_tombstones.is_empty()
+                        || store_may_hold_lww_rows(&db.columnar)
+                        || db
+                            .columnar
+                            .segments
+                            .iter()
+                            .any(|s| s.is_cold_remote() && s.zonemap.may_have_duplicate_span_ids)
+                        || (manifest.span_dedup_needed.is_none()
+                            && !(db.columnar.segments.len() == 1
+                                && !db.columnar.segments[0].zonemap.may_have_duplicate_span_ids))))
             {
                 if self.read_only {
                     db.lww_read_dedup_needed.store(true, Ordering::Release);
@@ -24964,7 +24984,7 @@ impl TrajectDb {
                         return Err(e);
                     }
                 };
-                let columnar_plan = match db
+                let mut columnar_plan = match db
                     .columnar
                     .prepare_offlock_publish(store.clone(), &prefix)
                 {
@@ -24977,6 +24997,14 @@ impl TrajectDb {
                         return Err(e);
                     }
                 };
+                let span_dedup_needed = db.lww_read_dedup_needed.load(Ordering::Acquire)
+                    || store_may_hold_lww_rows(&db.columnar)
+                    || db
+                        .columnar
+                        .segments
+                        .iter()
+                        .any(|s| s.zonemap.may_have_duplicate_span_ids);
+                columnar_plan.span_dedup_needed = Some(span_dedup_needed);
                 let local_sst_uploads = collect_local_eval_sst_uploads(&db.config.data_dir);
                 Some(OffLockUploadCtx {
                     store,
@@ -25150,6 +25178,7 @@ impl TrajectDb {
                     retired_segments: base.retired_segments,
                     catalog_v3_root_key: base.catalog_v3_root_key,
                     custom_tables_manifest_key: Some(ct_manifest_key.clone()),
+                    span_dedup_needed: base.span_dedup_needed,
                 };
                 if manifest_catalog.try_commit(&next)? {
                     // The committed manifest carries these custom-table changes, so the
@@ -29293,8 +29322,13 @@ fn store_may_hold_lww_rows(columnar: &ColumnarStore) -> bool {
 ///
 /// Strictly bounded in both CPU and RAM:
 /// - Empty stores return `(false, 0)` in O(1).
-/// - `read_only` opens and stores with cold remote segments never scan rows and return `(true, 0)`
-///   conservatively so reads stay duplicate-safe with zero I/O or RAM overhead.
+/// - A single segment whose zonemap proves unique `(trace_id, span_id)` pairs returns `(false, 0)`
+///   with zero I/O (including for `read_only` and stateless remote opens).
+/// - Remote object-store manifests that attest `span_dedup_needed == Some(false)` with every
+///   mounted segment proven intra-segment unique return `(false, 0)` with zero S3 reads, keeping
+///   stateless compute pods on the vectorized columnar and metadata fast paths.
+/// - `read_only` opens and stores with unattested cold remote segments never scan rows and return
+///   `(true, 0)` conservatively so reads stay duplicate-safe with zero I/O or RAM overhead.
 /// - Local stores whose live row count exceeds `scan_row_cap` return `(true, 0)` immediately
 ///   without decoding any rows, enabling read-time dedup and persisting the checked marker so
 ///   large stores never stall or OOM at startup (compaction reconciles and clears dedup later).
@@ -29304,8 +29338,23 @@ fn store_may_have_duplicate_span_ids(
     columnar: &ColumnarStore,
     read_only: bool,
     scan_row_cap: u64,
+    remote_manifest_dedup_needed: Option<bool>,
 ) -> (bool, u64) {
     if columnar.segments.is_empty() {
+        return (false, 0);
+    }
+    if remote_manifest_dedup_needed == Some(true) {
+        return (true, 0);
+    }
+    if columnar.segments.len() == 1 && !columnar.segments[0].zonemap.may_have_duplicate_span_ids {
+        return (false, 0);
+    }
+    if remote_manifest_dedup_needed == Some(false)
+        && columnar
+            .segments
+            .iter()
+            .all(|seg| seg.is_cold_remote() && !seg.zonemap.may_have_duplicate_span_ids)
+    {
         return (false, 0);
     }
     if read_only {

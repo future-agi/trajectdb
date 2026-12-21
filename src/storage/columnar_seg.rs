@@ -341,6 +341,11 @@ pub struct SegmentZoneMap {
     /// Defaults to `false` on segments without TLV tag 11. Text filters that can match input
     /// text are not pruned through the payload Bloom of such segments.
     pub payload_bloom_effective_text: bool,
+    /// `true` if this segment may contain duplicate `(trace_id, span_id)` pairs internally.
+    /// Computed exactly at segment write time (`false` when all rows in this segment have
+    /// distinct `(trace_id, span_id)` pairs). Defaults to `true` on legacy segments without
+    /// TLV tag 12.
+    pub may_have_duplicate_span_ids: bool,
 }
 
 /// Returns `true` if `s` contains any non-ASCII character whose Unicode uppercase mapping expands
@@ -431,6 +436,10 @@ const LEGACY_USER_INDEX_TAG: u8 = 8;
 /// Zonemap TLV tag of [`SegmentZoneMap::payload_bloom_effective_text`] (one byte). Readers that
 /// predate it skip it, like any unknown tag.
 const PAYLOAD_EFFECTIVE_TEXT_TAG: u8 = 11;
+
+/// Zonemap TLV tag of [`SegmentZoneMap::may_have_duplicate_span_ids`] (one byte). Readers that
+/// predate it skip it, like any unknown tag.
+const MAY_HAVE_DUP_SPAN_IDS_TAG: u8 = 12;
 
 #[derive(Clone)]
 enum LegacyUserIndex {
@@ -703,6 +712,9 @@ impl SegmentZoneMap {
             &[u8::from(self.has_upper_case_expansion), UPPER_FLAG_COVERS_OFFLOADED],
             &mut out,
         );
+        // Written before tag 11 and tag 10, which stay the last two TLVs.
+        out.push(MAY_HAVE_DUP_SPAN_IDS_TAG);
+        write_bytes(&[u8::from(self.may_have_duplicate_span_ids)], &mut out);
         // Written before tag 10, which stays the last TLV.
         out.push(PAYLOAD_EFFECTIVE_TEXT_TAG);
         write_bytes(&[u8::from(self.payload_bloom_effective_text)], &mut out);
@@ -760,6 +772,7 @@ impl SegmentZoneMap {
         let mut has_upper_case_expansion = true;
         let mut unicode_folded_blooms = false;
         let mut payload_bloom_effective_text = false;
+        let mut may_have_duplicate_span_ids = true;
         while pos < data.len() {
             let tag = data[pos];
             pos += 1;
@@ -804,6 +817,10 @@ impl SegmentZoneMap {
                 PAYLOAD_EFFECTIVE_TEXT_TAG => {
                     let bytes = read_bytes(data, &mut pos)?;
                     payload_bloom_effective_text = bytes.first().copied().unwrap_or(0) != 0;
+                }
+                MAY_HAVE_DUP_SPAN_IDS_TAG => {
+                    let bytes = read_bytes(data, &mut pos)?;
+                    may_have_duplicate_span_ids = bytes.first().copied().unwrap_or(1) != 0;
                 }
                 0 => break,
                 _ => {
@@ -851,6 +868,7 @@ impl SegmentZoneMap {
             has_upper_case_expansion,
             unicode_folded_blooms,
             payload_bloom_effective_text,
+            may_have_duplicate_span_ids,
         };
         Ok((zonemap, legacy_users))
     }
@@ -1734,8 +1752,23 @@ impl ColumnarSegment {
 
         // Trace index (trace_id -> (start_row, count))
         let mut trace_row_ranges: BTreeMap<TraceId, (u32, u32)> = BTreeMap::new();
+        // Because `sorted` groups all rows of each `trace_id` contiguously, tracking seen
+        // `span_id`s for the current `trace_id` detects intra-segment duplicates in O(n) time
+        // and O(spans-per-trace) memory.
+        let mut may_have_duplicate_span_ids = false;
+        let mut cur_dup_trace: Option<TraceId> = None;
+        let mut cur_dup_spans: HashSet<SpanId> = HashSet::new();
 
         for (idx, s) in sorted.iter().enumerate() {
+            if !may_have_duplicate_span_ids {
+                if cur_dup_trace != Some(s.trace_id) {
+                    cur_dup_trace = Some(s.trace_id);
+                    cur_dup_spans.clear();
+                    cur_dup_spans.insert(s.span_id);
+                } else if !cur_dup_spans.insert(s.span_id) {
+                    may_have_duplicate_span_ids = true;
+                }
+            }
             span_bloom.insert(&s.span_id.0);
             for field in [
                 s.name.as_str(),
@@ -2172,6 +2205,7 @@ impl ColumnarSegment {
             has_upper_case_expansion,
             unicode_folded_blooms: true,
             payload_bloom_effective_text: true,
+            may_have_duplicate_span_ids,
         };
 
         // Encode trace index section + pre-computed O(1) `trace_id_hll` sketch (~6 KiB LZ4) so
@@ -5912,6 +5946,7 @@ fn segment_to_catalog_input(
 /// Phase 2 uploads `.tseg` + `.tidx` files to `ObjectStore` in parallel and commits CAS manifest!
 pub struct OffLockColumnarPublishPlan {
     pub(crate) raft_publish: Option<(crate::storage::compactor::RaftCheckpoint, bool)>,
+    pub(crate) span_dedup_needed: Option<bool>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     flushed_lsn: u64,
@@ -5946,6 +5981,7 @@ impl OffLockColumnarPublishPlan {
 
         let mut catalog = ManifestCatalog::new(self.store.clone(), &self.prefix);
         catalog.raft_publish = self.raft_publish;
+        catalog.span_dedup_needed = self.span_dedup_needed;
         if !self.staged.is_empty() {
             let upload_res: Result<()> = if self.staged.len() == 1 {
                 let item = &self.staged[0];
@@ -8070,6 +8106,7 @@ impl ColumnarStore {
 
         Ok(OffLockColumnarPublishPlan {
             raft_publish: None,
+            span_dedup_needed: None,
             store,
             prefix: prefix.to_string(),
             flushed_lsn: self.flushed_lsn,

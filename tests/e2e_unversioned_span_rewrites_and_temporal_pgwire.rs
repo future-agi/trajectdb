@@ -467,6 +467,141 @@ fn test_unversioned_span_rewrites_reconcile_consistently_across_all_query_shapes
     assert_all_shapes_see_only_v2(&db_reopen, "reopen_after_checked_marker");
 
     drop(db_reopen);
+
+    // Stage 7: Object-store-primary clean manifests keep vectorized columnar queries on the L1
+    // decoded-column buffer pool for fresh stateless pods, while publishing an unversioned rewrite
+    // flips `span_dedup_needed` so both live-refreshed and fresh readers reconcile consistently.
+    let s3_store_dir = dir.join("obj_store");
+    let s3_writer_dir = dir.join("obj_writer");
+    let s3_reader_live_dir = dir.join("obj_reader_live");
+    let s3_reader_fresh_dir = dir.join("obj_reader_fresh");
+    fs::create_dir_all(&s3_store_dir).unwrap();
+    let obj_store: std::sync::Arc<dyn trajectdb::storage::object_store::ObjectStore> =
+        std::sync::Arc::new(
+            trajectdb::storage::object_store::LocalFsObjectStore::new(&s3_store_dir).unwrap(),
+        );
+    let prefix = "unversioned_s3_prefix";
+    let mut w_cfg = test_cfg(&s3_writer_dir);
+    w_cfg.cold_store = Some(std::sync::Arc::clone(&obj_store));
+    w_cfg.object_store_primary = true;
+    w_cfg.object_store_prefix = prefix.into();
+    let writer = TrajectDb::open(w_cfg).unwrap();
+
+    let s3_tid = TraceId::new_random();
+    let s3_sid = SpanId::new_random();
+    for seg_i in 0..3u64 {
+        let mut batch = Vec::with_capacity(2);
+        for j in 0..2u64 {
+            let (t, s) = if seg_i == 0 && j == 0 {
+                (s3_tid, s3_sid)
+            } else {
+                (TraceId::new_random(), SpanId::new_random())
+            };
+            batch.push(Span {
+                trace_id: t,
+                span_id: s,
+                name: format!("clean_{seg_i}_{j}"),
+                kind: SpanKind::Llm,
+                start_ns: BASE_NS + (seg_i * 2 + j) * 1_000,
+                end_ns: BASE_NS + (seg_i * 2 + j) * 1_000 + 500,
+                status: SpanStatus::Ok,
+                model: if j == 0 {
+                    "clean_model_a".into()
+                } else {
+                    "clean_model_b".into()
+                },
+                input_tokens: if j == 0 { 10 } else { 20 },
+                output_text: format!("clean_text_{seg_i}_{j}"),
+                ..Span::default()
+            });
+        }
+        writer.ingest_spans(batch).unwrap();
+        writer.flush().unwrap();
+    }
+    let catalog = trajectdb::storage::compactor::ManifestCatalog::new(
+        std::sync::Arc::clone(&obj_store),
+        prefix,
+    );
+    let clean_manifest = catalog.load_latest().unwrap().unwrap();
+    assert_eq!(
+        clean_manifest.span_dedup_needed,
+        Some(false),
+        "clean object-store-primary flushes must record span_dedup_needed = Some(false)"
+    );
+
+    let mut r_live_cfg = test_cfg(&s3_reader_live_dir);
+    r_live_cfg.cold_store = Some(std::sync::Arc::clone(&obj_store));
+    r_live_cfg.object_store_primary = true;
+    r_live_cfg.object_store_prefix = prefix.into();
+    r_live_cfg.read_only = true;
+    let reader_live = TrajectDb::open(r_live_cfg).unwrap();
+
+    let agg_sql =
+        "SELECT model, COUNT(*), SUM(input_tokens) FROM spans GROUP BY model ORDER BY model";
+    let r1 = reader_live.query(agg_sql).unwrap();
+    assert_eq!(r1.rows.len(), 2);
+    assert_eq!(r1.rows[0][0], JsonValue::String("clean_model_a".into()));
+    assert_eq!(r1.rows[0][1], JsonValue::Int(3));
+    assert_eq!(r1.rows[0][2], JsonValue::Int(30));
+    assert_eq!(r1.rows[1][0], JsonValue::String("clean_model_b".into()));
+    assert_eq!(r1.rows[1][1], JsonValue::Int(3));
+    assert_eq!(r1.rows[1][2], JsonValue::Int(60));
+    let (col_hits_before, _, _) = trajectdb::storage::columnar_seg::column_cache_stats();
+    let r2 = reader_live.query(agg_sql).unwrap();
+    assert_eq!(r2.rows, r1.rows);
+    let (col_hits_after, _, _) = trajectdb::storage::columnar_seg::column_cache_stats();
+    assert!(
+        col_hits_after > col_hits_before,
+        "clean stateless reader must serve repeated vectorized queries from the L1 column cache"
+    );
+
+    // Publish an unversioned rewrite of (s3_tid, s3_sid) and flush to object storage.
+    writer
+        .ingest_span(Span {
+            trace_id: s3_tid,
+            span_id: s3_sid,
+            name: "rewritten_0".into(),
+            kind: SpanKind::Llm,
+            start_ns: BASE_NS + 10_000,
+            end_ns: BASE_NS + 10_500,
+            status: SpanStatus::Ok,
+            model: "rewritten_model".into(),
+            input_tokens: 40,
+            output_text: "rewritten_text_0".into(),
+            ..Span::default()
+        })
+        .unwrap();
+    writer.flush().unwrap();
+    let dirty_manifest = catalog.load_latest().unwrap().unwrap();
+    assert_eq!(
+        dirty_manifest.span_dedup_needed,
+        Some(true),
+        "unversioned rewrite flush must record span_dedup_needed = Some(true)"
+    );
+
+    // Live-refreshed reader reconciles the unversioned rewrite (6 total spans, 30-10+40+60 = 120 tokens).
+    let _ = reader_live.refresh_object_store_manifest().unwrap();
+    let live_agg = reader_live
+        .query("SELECT COUNT(*), SUM(input_tokens) FROM spans")
+        .unwrap();
+    assert_eq!(live_agg.rows[0][0], JsonValue::Int(6));
+    assert_eq!(live_agg.rows[0][1], JsonValue::Int(120));
+
+    // Brand-new reader booting from the updated manifest also reconciles consistently.
+    let mut r_fresh_cfg = test_cfg(&s3_reader_fresh_dir);
+    r_fresh_cfg.cold_store = Some(std::sync::Arc::clone(&obj_store));
+    r_fresh_cfg.object_store_primary = true;
+    r_fresh_cfg.object_store_prefix = prefix.into();
+    let reader_fresh = TrajectDb::open(r_fresh_cfg).unwrap();
+    let fresh_agg = reader_fresh
+        .query("SELECT COUNT(*), SUM(input_tokens) FROM spans")
+        .unwrap();
+    assert_eq!(fresh_agg.rows[0][0], JsonValue::Int(6));
+    assert_eq!(fresh_agg.rows[0][1], JsonValue::Int(120));
+
+    drop(reader_fresh);
+    drop(reader_live);
+    drop(writer);
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -253,6 +253,14 @@ pub struct ObjectStoreManifest {
     /// Optional object-store custom tables manifest key (`{prefix}/custom_tables/...`) protected from GC
     /// while referenced by surviving epochs within the reader grace window.
     pub custom_tables_manifest_key: Option<String>,
+    /// Whether segments under this manifest may require read-time span deduplication (LWW versions,
+    /// tombstones, or unversioned duplicate `(trace_id, span_id)` rewrites).
+    /// - `Some(false)`: every writer publishing to this manifest tracked unversioned rewrites and
+    ///   observed zero duplicates or LWW rows.
+    /// - `Some(true)`: at least one writer observed an LWW row or unversioned duplicate rewrite;
+    ///   stateless readers must enable read-time dedup.
+    /// - `None`: legacy manifest written before this field existed (unknown duplicate state).
+    pub span_dedup_needed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -311,6 +319,27 @@ impl ObjectStoreManifest {
             retired_segments: Vec::new(),
             catalog_v3_root_key: None,
             custom_tables_manifest_key: None,
+            span_dedup_needed: Some(false),
+        }
+    }
+
+    /// Combine this manifest's `span_dedup_needed` state with a newly appended batch whose writer
+    /// reports `writer_dedup_needed`:
+    /// - `Some(true)` if either side needs dedup.
+    /// - `Some(false)` only when `self` is empty or `Some(false)` and `writer_dedup_needed` is
+    ///   `Some(false)`.
+    /// - `None` otherwise (preserving unknown status for legacy non-empty manifests or unchecked
+    ///   writers).
+    pub fn merge_span_dedup_needed(&self, writer_dedup_needed: Option<bool>) -> Option<bool> {
+        if self.span_dedup_needed == Some(true) || writer_dedup_needed == Some(true) {
+            return Some(true);
+        }
+        let base_known_clean = self.span_dedup_needed == Some(false)
+            || (self.segments.is_empty() && self.segment_list_refs.is_empty());
+        if base_known_clean && writer_dedup_needed == Some(false) {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -436,6 +465,9 @@ impl ObjectStoreManifest {
                 JsonValue::String(ct_key.clone()),
             );
         }
+        if let Some(dedup) = self.span_dedup_needed {
+            m.insert("span_dedup_needed".into(), JsonValue::Bool(dedup));
+        }
         JsonValue::Object(m).to_canonical_string().into_bytes()
     }
 
@@ -523,6 +555,7 @@ impl ObjectStoreManifest {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let span_dedup_needed = v.get("span_dedup_needed").and_then(|x| x.as_bool());
         Ok(Self {
             epoch,
             parent_epoch,
@@ -539,6 +572,7 @@ impl ObjectStoreManifest {
             retired_segments,
             catalog_v3_root_key,
             custom_tables_manifest_key,
+            span_dedup_needed,
         })
     }
 }
@@ -548,6 +582,8 @@ impl ObjectStoreManifest {
 pub struct ManifestCatalog {
     /// Pending writer checkpoint and whether custom tables still need to be published.
     pub(crate) raft_publish: Option<(RaftCheckpoint, bool)>,
+    /// Writer-reported span deduplication status for the segments appended in the next commit.
+    pub(crate) span_dedup_needed: Option<bool>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     key_ring: Option<KeyRing>,
@@ -559,6 +595,7 @@ impl ManifestCatalog {
         let clean = prefix.into().trim_matches('/').to_string();
         Self {
             raft_publish: None,
+            span_dedup_needed: None,
             store,
             prefix: if clean.is_empty() {
                 "trajectdb".into()
@@ -1158,6 +1195,7 @@ impl ManifestCatalog {
                 base.catalog_v3_root_key.clone()
             };
 
+            let span_dedup_needed = base.merge_span_dedup_needed(self.span_dedup_needed);
             let next = ObjectStoreManifest {
                 epoch: next_epoch,
                 parent_epoch: base.epoch,
@@ -1174,6 +1212,7 @@ impl ManifestCatalog {
                 retired_segments: base.retired_segments,
                 catalog_v3_root_key,
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
+                span_dedup_needed,
             };
             if self.try_commit(&next)? {
                 if let Some((ref cat, _)) = published_catv3 {
@@ -1355,6 +1394,7 @@ impl ManifestCatalog {
                 retired_segments: next_retired,
                 catalog_v3_root_key,
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
+                span_dedup_needed: base.span_dedup_needed,
             };
             if self.try_commit(&next)? {
                 if let Some((ref cat, _)) = published_catv3 {
@@ -2731,6 +2771,7 @@ impl StatelessCompactor {
             retired_segments: next_retired,
             catalog_v3_root_key: Some(catv3_root_key.clone()),
             custom_tables_manifest_key: base.custom_tables_manifest_key,
+            span_dedup_needed: base.span_dedup_needed,
         };
 
         // Atomic S3 Conditional CAS commit with commit_nonce ambiguity resolution!
@@ -2818,6 +2859,7 @@ impl StatelessCompactor {
             retired_segments: keep_retired,
             catalog_v3_root_key: base.catalog_v3_root_key,
             custom_tables_manifest_key: base.custom_tables_manifest_key,
+            span_dedup_needed: base.span_dedup_needed,
         };
         if !self.catalog.try_commit(&next)? {
             return Ok(Vec::new());
