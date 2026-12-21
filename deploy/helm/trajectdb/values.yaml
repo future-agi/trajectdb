@@ -50,6 +50,7 @@ allowInsecureBind: false
 # For stricter per-pod private key isolation, set `meshTls.csi.enabled=true` (requires `cert-manager-csi-driver`).
 # When `tls.enabled=true` and `multiRaft.enabled=true`, Helm enforces `meshTls.perPodCerts=true` and
 # dedicated non-empty role Secrets distinct from `existingSecret` so non-peer pods can never authenticate as Raft peers.
+# Upgrading from v1.12.0 (shared `tls.crt`/`tls.key` in `existingSecret`)? See docs/operations/upgrades.md#mesh-tls.
 meshTls:
   existingSecret: "trajectdb-mesh-tls"
   perPodCerts: true

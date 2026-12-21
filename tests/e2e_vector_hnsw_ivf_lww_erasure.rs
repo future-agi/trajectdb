@@ -3528,3 +3528,391 @@ fn multi_raft_level2_snapshot_transfers_purged_trace_durable_tombstones() {
     n2.stop();
     n1.stop();
 }
+
+/// Regression: Tombstone-only trace IDs in level-2 streamed snapshots must stay out of
+/// `seen_traces` / `owned_traces` so a lagging follower that still holds stale score rows for a
+/// purged trace purges those stale scores on snapshot install while preserving the durable LWW
+/// tombstone fence.
+#[test]
+fn level2_streamed_snapshot_purges_stale_scores_of_purged_trace_while_keeping_tombstone() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use trajectdb::cluster::apply_level::{APPLY_LEVEL_MAX, LEVEL_DURABLE_LWW_TOMBSTONES};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardRaftConfig,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+
+    let tmp = TempDirGuard::new("l2_snap_purged_scores");
+    let pick_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
+        l.local_addr().unwrap().port()
+    };
+    let addrs: Vec<(u64, String)> = (1..=3u64)
+        .map(|id| (id, format!("127.0.0.1:{}", pick_port())))
+        .collect();
+
+    let spawn_node = |node_id: u64, bind_addr: &str| {
+        let raft_dir = tmp.path().join(format!("node_{node_id}"));
+        let db_dir = tmp.path().join(format!("db_{node_id}"));
+        let mut cfg = DbConfig::new(&db_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_sketch_embeddings = false;
+        let db = Arc::new(TrajectDb::open(cfg).expect("open db"));
+
+        let mut peers = HashMap::new();
+        for &(pid, ref paddr) in &addrs {
+            if pid != node_id {
+                peers.insert(pid, paddr.clone());
+            }
+        }
+        let mut ncfg = MultiRaftNodeConfig::new(node_id, bind_addr, raft_dir.clone());
+        ncfg.heartbeat_ms = 25;
+        ncfg.election_timeout_ms = 140;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn node");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node_id,
+            bind_addr.to_string(),
+            peers,
+            raft_dir,
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        scfg.snapshot_threshold = 10_000;
+        node.add_shard_with_config(scfg).expect("open shard 0");
+        (node, db)
+    };
+
+    let (n1, db1) = spawn_node(1, &addrs[0].1);
+    let (n2, db2) = spawn_node(2, &addrs[1].1);
+    let (n3_init, db3_init) = spawn_node(3, &addrs[2].1);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while [&n1, &n2, &n3_init].iter().any(|n| {
+        n.shard_status(0)
+            .map(|s| s.apply_level)
+            .unwrap_or(0)
+            < APPLY_LEVEL_MAX
+    }) {
+        assert!(Instant::now() < deadline, "timed out waiting for level-2 adoption");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let commit_cmd = |nodes: &[&Arc<MultiRaftClusterNode>], cmd_fn: &dyn Fn(u64) -> MultiRaftCmd| -> u64 {
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            for n in nodes {
+                if let Ok(st) = n.shard_status(0)
+                    && st.role == RaftRole::Leader
+                    && let Some(g) = n.shard_group(0)
+                    && let Ok(Ok((idx, term, notify))) =
+                        g.propose_cmd_local(cmd_fn(st.current_term), None)
+                    && g.wait_for_commit(idx, term, notify, Duration::from_secs(5)).is_ok()
+                {
+                    return idx;
+                }
+            }
+            assert!(Instant::now() < dl, "failed to commit MultiRaftCmd on quorum");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let wait_applied = |nodes: &[&Arc<MultiRaftClusterNode>], target: u64| {
+        let dl = Instant::now() + Duration::from_secs(10);
+        while nodes.iter().any(|n| {
+            n.shard_status(0)
+                .map(|s| s.last_applied)
+                .unwrap_or(0)
+                < target
+        }) {
+            assert!(Instant::now() < dl, "timed out waiting for apply {target}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let tid_purged = TraceId::new_random();
+    let tid_purged_hex = tid_purged.to_hex();
+    let sid_purged = SpanId::new_random();
+    let sid_purged_hex = sid_purged.to_hex();
+    let tid_live = TraceId::new_random();
+    let sid_live = SpanId::new_random();
+
+    // 1. Write span v1 + eval score on all 3 nodes, then delete span v2 and compact on all 3 so
+    //    node 3 has NO span rows for `tid_purged` while retaining its score row.
+    let sp_v1 = mk_span(tid_purged, sid_purged, "u1", "p_v1", None, 1_000, Some(1), None);
+    let i1 = commit_cmd(&[&n1, &n2, &n3_init], &|t| {
+        MultiRaftCmd::from_spans(t, std::slice::from_ref(&sp_v1))
+    });
+    wait_applied(&[&n1, &n2, &n3_init], i1);
+    let score = EvalScore {
+        score_id: "sc-purged-1".into(),
+        trace_id: tid_purged,
+        span_id: Some(sid_purged),
+        name: "faithfulness".into(),
+        value_num: Some(0.9),
+        value_bool: None,
+        value_cat: Some("good".into()),
+        source: ScoreSource::LlmJudge,
+        evaluator_version: String::new(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 1_200,
+        version_ns: 1_200,
+    };
+    let i_sc = commit_cmd(&[&n1, &n2, &n3_init], &|t| {
+        MultiRaftCmd::from_scores(t, std::slice::from_ref(&score))
+    });
+    wait_applied(&[&n1, &n2, &n3_init], i_sc);
+    let sp_del = mk_span(tid_purged, sid_purged, "u1", "p_del", None, 1_500, Some(2), Some(1));
+    let i2 = commit_cmd(&[&n1, &n2, &n3_init], &|t| {
+        MultiRaftCmd::from_spans(t, std::slice::from_ref(&sp_del))
+    });
+    wait_applied(&[&n1, &n2, &n3_init], i2);
+    for db in [&db1, &db2, &db3_init] {
+        db.flush().unwrap();
+        let _ = db.compact().unwrap();
+    }
+    assert_eq!(
+        db3_init
+            .query(&format!(
+                "SELECT count() FROM scores WHERE trace_id = '{tid_purged_hex}'"
+            ))
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(1),
+        "node 3 must hold the score row before going offline"
+    );
+
+    // 2. Take node 3 offline WITHOUT wiping it (keeps stale score row + zero span rows).
+    n3_init.stop();
+    drop(db3_init);
+
+    // 3. On leader/n2, purge `tid_purged` (removes the score), write a live span on `tid_live`,
+    //    and force compact snapshots so node 3 must catch up via streamed level-2 snapshot.
+    let i_purge = commit_cmd(&[&n1, &n2], &|t| MultiRaftCmd::DeleteByFilter {
+        fencing_term: t,
+        trace_id: Some(tid_purged_hex.clone()),
+        user_id: None,
+    });
+    wait_applied(&[&n1, &n2], i_purge);
+    let sp_live = mk_span(tid_live, sid_live, "u1", "live_v1", None, 2_000, Some(1), None);
+    let i3 = commit_cmd(&[&n1, &n2], &|t| {
+        MultiRaftCmd::from_spans(t, std::slice::from_ref(&sp_live))
+    });
+    wait_applied(&[&n1, &n2], i3);
+    let s1 = n1.force_compact_snapshot(0).expect("compact n1");
+    let s2 = n2.force_compact_snapshot(0).expect("compact n2");
+    assert!(s1 >= i3 && s2 >= i3);
+
+    // 4. Restart lagging node 3: streamed snapshot install must purge node 3's stale score for
+    //    `tid_purged` AND preserve `tid_purged`'s durable tombstone!
+    let (n3, db3) = spawn_node(3, &addrs[2].1);
+    let dl2 = Instant::now() + Duration::from_secs(15);
+    while n3
+        .shard_status(0)
+        .map(|s| s.apply_level < LEVEL_DURABLE_LWW_TOMBSTONES || s.last_applied < i3)
+        .unwrap_or(true)
+    {
+        assert!(Instant::now() < dl2, "node 3 did not catch up: {:?}", n3.shard_status(0));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    for (idx, db) in [&db1, &db2, &db3].iter().enumerate() {
+        let sc_cnt = db
+            .query(&format!(
+                "SELECT count() FROM scores WHERE trace_id = '{tid_purged_hex}'"
+            ))
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            sc_cnt,
+            0,
+            "node {} must have purged stale score of purged trace after streamed snapshot",
+            idx + 1
+        );
+    }
+
+    // Stale v1 write for `tid_purged` must STILL be rejected on all 3 nodes.
+    let sp_stale = mk_span(tid_purged, sid_purged, "u1", "stale_v1", None, 3_000, Some(1), None);
+    let i_stale = commit_cmd(&[&n1, &n2, &n3], &|t| {
+        MultiRaftCmd::from_spans(t, std::slice::from_ref(&sp_stale))
+    });
+    wait_applied(&[&n1, &n2, &n3], i_stale);
+    for (idx, db) in [&db1, &db2, &db3].iter().enumerate() {
+        let rows = db
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_purged_hex}'"))
+            .unwrap()
+            .rows;
+        assert!(
+            rows.is_empty(),
+            "node {} must keep durable tombstone fence for purged trace: {rows:?}",
+            idx + 1
+        );
+    }
+
+    n3.stop();
+    n2.stop();
+    n1.stop();
+}
+
+/// Regression: When durable mode is active and a level-1 delete writes WAL frames, the durable
+/// tombstone floor LSN is checkpointed BEFORE the WAL append (so even a failure or simulated
+/// crash immediately after WAL append never replays the level-1 delete into the durable store on
+/// reopen). Level-1 live-only writes also advance the floor before WAL append.
+#[test]
+fn level1_delete_and_live_writes_advance_durable_floor_before_wal_append() {
+    use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_DURABLE_LWW_TOMBSTONES};
+
+    let tmp = TempDirGuard::new("l1_pre_wal_floor");
+    let db_dir = tmp.path().join("db");
+    let open_db = || {
+        let mut cfg = DbConfig::new(&db_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_sketch_embeddings = false;
+        TrajectDb::open(cfg).expect("open db")
+    };
+
+    let tid = TraceId::new_random();
+    let sid_del = SpanId::new_random();
+    let sid_del_hex = sid_del.to_hex();
+    let sid_live = SpanId::new_random();
+
+    {
+        let db = open_db();
+        assert!(db.use_durable_lww_tombstones_for_test());
+        db.ingest_spans_lww(vec![mk_span(
+            tid,
+            sid_del,
+            "u1",
+            "v1",
+            None,
+            1_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+        db.flush().unwrap();
+
+        {
+            let _l1 = ApplyLevelScope::enter(LEVEL_DURABLE_LWW_TOMBSTONES - 1);
+            let del_sp = mk_span(tid, sid_del, "u1", "l1_del", None, 1_500, Some(5), Some(1));
+            let _ = db.ingest_spans_lww(vec![del_sp]);
+            let live_sp = mk_span(tid, sid_live, "u1", "l1_live", None, 1_600, Some(1), None);
+            db.ingest_spans_lww(vec![live_sp]).unwrap();
+        }
+        db.flush().unwrap();
+        let _ = db.compact().unwrap();
+        drop(db);
+    }
+
+    let db2 = open_db();
+    let stale_after_reopen = mk_span(
+        tid,
+        sid_del,
+        "u1",
+        "v2_after_reopen",
+        None,
+        2_000,
+        Some(2),
+        None,
+    );
+    db2.ingest_spans_lww(vec![stale_after_reopen]).unwrap();
+    let rows = db2
+        .query(&format!("SELECT name FROM spans WHERE span_id = '{sid_del_hex}'"))
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows.len(),
+        1,
+        "level-1 delete must not enter durable level-2 store across reopen: {rows:?}"
+    );
+    assert_eq!(rows[0][0].as_str(), Some("v2_after_reopen"));
+}
+
+/// Regression: Upgrading an existing Multi-Raft store that already has `apply_level.state = 2`
+/// (from a pre-durable-tombstone build with no `lww_tombstones/MANIFEST`) must NOT seed the
+/// durable tombstone store from node-local retained WAL frames, so replicas with different WAL
+/// retention histories converge identically.
+#[test]
+fn upgrade_from_level2_multiraft_without_tombstone_manifest_does_not_seed_from_wal() {
+    use trajectdb::cluster::apply_level::{
+        APPLY_LEVEL_STATE_FILE, LEVEL_DURABLE_LWW_TOMBSTONES, encode_apply_level_state,
+    };
+
+    let tmp = TempDirGuard::new("upgrade_mr_l2_no_manifest");
+    let dir_a = tmp.path().join("replica_a");
+    let dir_b = tmp.path().join("replica_b");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let sid_hex = sid.to_hex();
+
+    for (dir, prune_wal) in [(&dir_a, false), (&dir_b, true)] {
+        let mut cfg = DbConfig::new(dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).expect("open seed db");
+        db.ingest_spans_lww(vec![mk_span(tid, sid, "u1", "v1", None, 1_000, Some(1), None)])
+            .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans_lww(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "del_v5",
+            None,
+            1_500,
+            Some(5),
+            Some(1),
+        )])
+        .unwrap();
+        if prune_wal {
+            db.flush().unwrap();
+            let _ = db.compact().unwrap();
+        }
+        drop(db);
+
+        let _ = fs::remove_dir_all(dir.join("lww_tombstones"));
+        let shard_dir = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_dir).unwrap();
+        fs::write(
+            shard_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_DURABLE_LWW_TOMBSTONES),
+        )
+        .unwrap();
+    }
+
+    let open_upgraded = |dir: &std::path::Path| {
+        let mut cfg = DbConfig::new(dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).expect("open upgraded db");
+        db.flush().unwrap();
+        let _ = db.compact().unwrap();
+        db
+    };
+    let db_a = open_upgraded(&dir_a);
+    let db_b = open_upgraded(&dir_b);
+
+    let sp_v2 = mk_span(tid, sid, "u1", "post_upgrade_v2", None, 2_000, Some(2), None);
+    db_a.ingest_spans_lww(vec![sp_v2.clone()]).unwrap();
+    db_b.ingest_spans_lww(vec![sp_v2]).unwrap();
+
+    let rows_a = db_a
+        .query(&format!("SELECT name FROM spans WHERE span_id = '{sid_hex}'"))
+        .unwrap()
+        .rows;
+    let rows_b = db_b
+        .query(&format!("SELECT name FROM spans WHERE span_id = '{sid_hex}'"))
+        .unwrap()
+        .rows;
+    assert_eq!(rows_a.len(), 1, "replica A must not seed durable store from pre-upgrade WAL: {rows_a:?}");
+    assert_eq!(rows_b.len(), 1, "replica B must accept v2: {rows_b:?}");
+    assert_eq!(rows_a, rows_b);
+}

@@ -780,7 +780,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let mut store = LwwTombstoneStore::open(Some(dir.clone()), None, true).unwrap();
         let tid = TraceId::new_random();
-        let keys: Vec<(SpanLwwKey, u64)> = (1..=12u64)
+        let keys: Vec<(SpanLwwKey, u64)> = (1..=10u64)
             .map(|i| {
                 (
                     SpanLwwKey {
@@ -793,8 +793,10 @@ mod tests {
                 )
             })
             .collect();
-        // Use a small spill threshold (4) with a 12-key batch sharing LSN 77: ALL 12 keys must
-        // be spilled together alongside `last_mutation_lsn = 77` so none are dropped on reopen.
+        // Use a small spill threshold (4) with a 10-key batch (not a multiple of 4) sharing LSN
+        // 77: per-key spilling would flush at 4 and 8 leaving 2 hot keys, whereas deferred
+        // `apply_batch` inserts all 10 keys before spilling once, ending with `hot_len() == 0`
+        // and persisting all 10 keys alongside `last_mutation_lsn = 77`.
         store
             .apply_batch_with_spill_threshold(
                 std::iter::empty(),
@@ -805,7 +807,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.last_mutation_lsn(), 77);
-        assert_eq!(store.hot_len(), 0, "all 12 keys must be spilled together");
+        assert_eq!(store.hot_len(), 0, "all 10 keys must be spilled together");
         drop(store);
 
         let reopened = LwwTombstoneStore::open(Some(dir.clone()), None, true).unwrap();
