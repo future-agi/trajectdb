@@ -17764,8 +17764,35 @@ pub(crate) fn rewrite_volatile_sql_calls_with_dialect(
     out
 }
 
-type PendingTemporalOverlay =
-    HashMap<String, Vec<(String, Option<crate::storage::custom_tables::TemporalColKind>)>>;
+#[derive(Clone)]
+enum PendingTableState {
+    /// Table exists in this migration with these exact columns.
+    Known(Vec<(String, Option<crate::storage::custom_tables::TemporalColKind>)>),
+    /// Table was dropped or renamed away earlier in this migration.
+    Dropped,
+    /// Table exists in this migration without an explicit column list (e.g. `CREATE ... AS` or a
+    /// view/dictionary); never fall back to a stale pre-migration catalog or overwrite on
+    /// `IF NOT EXISTS`.
+    Unknown,
+}
+
+type PendingTemporalOverlay = HashMap<String, PendingTableState>;
+
+fn table_exists_in_overlay_or_db(
+    db: &TrajectDb,
+    table: &str,
+    pending_tables: &PendingTemporalOverlay,
+) -> bool {
+    let (_, bare) = crate::query::namespace::split_name(table, "default");
+    match pending_tables.get(&bare.to_ascii_lowercase()) {
+        Some(PendingTableState::Known(_) | PendingTableState::Unknown) => true,
+        Some(PendingTableState::Dropped) => false,
+        None => {
+            db.custom_tables().table_temporal_columns(bare).is_some()
+                || db.user_table_columns(bare).is_some()
+        }
+    }
+}
 
 /// Look up declared `(column_name, Option<TemporalColKind>)` for a custom table or relational
 /// `UserTable` (checking any earlier-in-migration `pending_tables` overlay first) in O(1) by
@@ -17778,8 +17805,11 @@ fn lookup_table_temporal_columns_with_overlay(
 ) -> Option<Vec<(String, Option<crate::storage::custom_tables::TemporalColKind>)>> {
     use crate::storage::custom_tables::temporal_kind_for_type_name;
     let (_, bare) = crate::query::namespace::split_name(table, "default");
-    if let Some(cols) = pending_tables.get(&bare.to_ascii_lowercase()) {
-        return Some(cols.clone());
+    if let Some(state) = pending_tables.get(&bare.to_ascii_lowercase()) {
+        return match state {
+            PendingTableState::Known(cols) => Some(cols.clone()),
+            PendingTableState::Dropped | PendingTableState::Unknown => None,
+        };
     }
     if let Some(cols) = db.custom_tables().table_temporal_columns(bare) {
         return Some(cols);
@@ -17791,10 +17821,10 @@ fn lookup_table_temporal_columns_with_overlay(
     })
 }
 
-/// Record any `CREATE TABLE` / `ALTER TABLE ADD|MODIFY|DROP|RENAME COLUMN` DDL statement from an
-/// in-flight migration into `pending_tables` so later `INSERT`/`UPDATE` statements in the SAME
-/// migration body can resolve exact column positions and temporal types for tables created or
-/// altered earlier in that migration.
+/// Record any `CREATE TABLE` / `DROP TABLE` / `RENAME TABLE` / `ALTER TABLE ADD|MODIFY|DROP|RENAME
+/// COLUMN` DDL statement from an in-flight migration into `pending_tables` so later `INSERT`/
+/// `UPDATE` statements in the SAME migration body resolve exact column positions and temporal
+/// types without falling through to a stale pre-migration catalog.
 fn track_migration_pending_table_ddl(
     db: &TrajectDb,
     sql: &str,
@@ -17813,25 +17843,68 @@ fn track_migration_pending_table_ddl(
             columns,
             ..
         } => {
-            if if_not_exists
-                && lookup_table_temporal_columns_with_overlay(db, &name, pending_tables).is_some()
-            {
+            if if_not_exists && table_exists_in_overlay_or_db(db, &name, pending_tables) {
                 return;
             }
             let (_, bare) = crate::query::namespace::split_name(&name, "default");
-            let cols = columns
-                .into_iter()
-                .map(|c| (c.name, temporal_kind_for_type_name(&c.ch_type)))
-                .collect();
-            pending_tables.insert(bare.to_ascii_lowercase(), cols);
+            let state = if columns.is_empty() {
+                PendingTableState::Unknown
+            } else {
+                PendingTableState::Known(
+                    columns
+                        .into_iter()
+                        .map(|c| (c.name, temporal_kind_for_type_name(&c.ch_type)))
+                        .collect(),
+                )
+            };
+            pending_tables.insert(bare.to_ascii_lowercase(), state);
         }
         Statement::CreateTable { name, columns } => {
             let (_, bare) = crate::query::namespace::split_name(&name, "default");
-            let cols = columns
-                .into_iter()
-                .map(|c| (c.name, temporal_kind_for_type_name(&c.col_type)))
-                .collect();
-            pending_tables.insert(bare.to_ascii_lowercase(), cols);
+            let state = if columns.is_empty() {
+                PendingTableState::Unknown
+            } else {
+                PendingTableState::Known(
+                    columns
+                        .into_iter()
+                        .map(|c| (c.name, temporal_kind_for_type_name(&c.col_type)))
+                        .collect(),
+                )
+            };
+            pending_tables.insert(bare.to_ascii_lowercase(), state);
+        }
+        Statement::DropTable { name, .. } => {
+            let (_, bare) = crate::query::namespace::split_name(&name, "default");
+            pending_tables.insert(bare.to_ascii_lowercase(), PendingTableState::Dropped);
+        }
+        Statement::RenameTable {
+            old_name, new_name, ..
+        } => {
+            let (_, old_bare) = crate::query::namespace::split_name(&old_name, "default");
+            let (_, new_bare) = crate::query::namespace::split_name(&new_name, "default");
+            let old_key = old_bare.to_ascii_lowercase();
+            let new_key = new_bare.to_ascii_lowercase();
+            if old_key == new_key {
+                return;
+            }
+            let moved_state = match pending_tables.get(&old_key).cloned() {
+                Some(state) => state,
+                None => match lookup_table_temporal_columns_with_overlay(db, &old_name, pending_tables) {
+                    Some(cols) => PendingTableState::Known(cols),
+                    None => PendingTableState::Dropped,
+                },
+            };
+            pending_tables.insert(old_key, PendingTableState::Dropped);
+            if !matches!(moved_state, PendingTableState::Dropped) {
+                pending_tables.insert(new_key, moved_state);
+            }
+        }
+        Statement::CreateView { name, .. }
+        | Statement::CreateMaterializedView { name, .. }
+        | Statement::CreateClickHouseMv { name, .. }
+        | Statement::CreateDictionary { name, .. } => {
+            let (_, bare) = crate::query::namespace::split_name(&name, "default");
+            pending_tables.insert(bare.to_ascii_lowercase(), PendingTableState::Unknown);
         }
         Statement::AlterTable { table, actions, .. } => {
             let (_, bare) = crate::query::namespace::split_name(&table, "default");
@@ -17854,9 +17927,7 @@ fn track_migration_pending_table_ddl(
                             match position {
                                 AlterColumnPosition::First => cols.insert(0, entry),
                                 AlterColumnPosition::After(target) => {
-                                    if let Some(pos) =
-                                        cols.iter().position(|(n, _)| n.eq_ignore_ascii_case(&target))
-                                    {
+                                    if let Some(pos) = cols.iter().position(|(n, _)| n == &target) {
                                         cols.insert(pos + 1, entry);
                                     } else {
                                         cols.push(entry);
@@ -17897,7 +17968,7 @@ fn track_migration_pending_table_ddl(
                 }
             }
             if touched {
-                pending_tables.insert(key, cols);
+                pending_tables.insert(key, PendingTableState::Known(cols));
             }
         }
         _ => {}
@@ -17948,6 +18019,7 @@ fn skip_sql_ws_and_comments(s: &str, mut i: usize) -> usize {
 
 fn parse_bare_single_quoted_relative_keyword(
     lit: &str,
+    dialect: crate::query::lexer::SqlDialect,
 ) -> Option<crate::storage::custom_tables::RelativeTemporalKeyword> {
     let stripped = lit
         .strip_prefix(['E', 'e'])
@@ -17956,8 +18028,21 @@ fn parse_bare_single_quoted_relative_keyword(
     if stripped.len() < 2 || !stripped.starts_with('\'') || !stripped.ends_with('\'') {
         return None;
     }
-    let inner = &stripped[1..stripped.len() - 1];
-    match crate::storage::custom_tables::parse_strict_temporal_detailed(inner) {
+    let raw_inner = &stripped[1..stripped.len() - 1];
+    let decoded = if raw_inner.contains('\\') || raw_inner.contains('\'') {
+        match crate::query::lexer::tokenize_query_with_dialect(lit, dialect)
+            .ok()?
+            .as_slice()
+        {
+            [crate::query::lexer::Token::StringLit(s), crate::query::lexer::Token::Eof] => {
+                std::borrow::Cow::Owned(s.clone())
+            }
+            _ => return None,
+        }
+    } else {
+        std::borrow::Cow::Borrowed(raw_inner)
+    };
+    match crate::storage::custom_tables::parse_strict_temporal_detailed(&decoded) {
         Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => Some(kw),
         _ => None,
     }
@@ -18081,7 +18166,7 @@ fn rewrite_insert_values_temporal_keywords(
                 && slot_start
                 && ends_slot
                 && let Some(Some(kind)) = slot_kinds.get(slot)
-                && let Some(kw) = parse_bare_single_quoted_relative_keyword(tok)
+                && let Some(kw) = parse_bare_single_quoted_relative_keyword(tok, dialect)
             {
                 out.push_str(&format_materialized_temporal_keyword(kw, *kind, utc_ns_now));
                 slot_start = false;
@@ -18224,7 +18309,7 @@ fn rewrite_update_assignments_temporal_keywords(
                         });
                 if ends_rhs
                     && let Some(kind) = current_kind
-                    && let Some(kw) = parse_bare_single_quoted_relative_keyword(tok)
+                    && let Some(kw) = parse_bare_single_quoted_relative_keyword(tok, dialect)
                 {
                     out.push_str(&format_materialized_temporal_keyword(kw, kind, utc_ns_now));
                     after_eq = false;
@@ -32029,6 +32114,117 @@ mod tests {
             JsonValue::String("now".into()),
             "String column note must remain literal 'now' after ADD COLUMN FIRST/AFTER and IF NOT EXISTS"
         );
+
+        // DROP TABLE + CREATE TABLE IF NOT EXISTS with a different schema in ONE migration:
+        // overlay MUST record a Dropped tombstone so CREATE IF NOT EXISTS does NOT fall back to
+        // the stale pre-migration catalog and corrupt String column `label`'s `'now'`.
+        db2.query(
+            "CREATE TABLE mig_drop_r10 (ts DateTime64(6), id Int64) ENGINE=MergeTree ORDER BY id",
+        )?;
+        let drop_recreate_body = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("v_r10_drop_recreate".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("DROP TABLE IF EXISTS mig_drop_r10".into()),
+                    JsonValue::String(
+                        "CREATE TABLE IF NOT EXISTS mig_drop_r10 (label String, id Int64) \
+                         ENGINE=MergeTree ORDER BY id"
+                            .into(),
+                    ),
+                    JsonValue::String("INSERT INTO mig_drop_r10 VALUES ('now', 1)".into()),
+                ]),
+            ),
+        ]))
+        .to_canonical_string();
+        assert!(
+            materialize_migration_temporal_keywords_body(&db2, drop_recreate_body.as_bytes())
+                .is_none(),
+            "DROP + CREATE IF NOT EXISTS into String column must leave 'now' untouched"
+        );
+        let drop_recreate_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: drop_recreate_body.into_bytes(),
+                },
+            )
+        };
+        assert_eq!(
+            drop_recreate_resp.status,
+            200,
+            "DROP + CREATE IF NOT EXISTS migration must apply cleanly at level 2: {}",
+            String::from_utf8_lossy(&drop_recreate_resp.body)
+        );
+        let drop_rows = db2
+            .query("SELECT label, id FROM mig_drop_r10 WHERE id = 1")?
+            .rows;
+        assert_eq!(drop_rows.len(), 1);
+        assert_eq!(
+            drop_rows[0][0],
+            JsonValue::String("now".into()),
+            "DROP + CREATE IF NOT EXISTS must not corrupt String column 'now' using stale catalog"
+        );
+
+        // RENAME TABLE + INSERT into renamed table in ONE migration under level-2 apply, plus
+        // backslash-escaped E'n\\ow' literal materialization parity with the lexer.
+        db2.query(
+            "CREATE TABLE mig_ren_a_r10 (id Int64, ts DateTime64(6)) ENGINE=MergeTree ORDER BY id",
+        )?;
+        let ren_mig_body = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("v_r10_rename_insert".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("RENAME TABLE mig_ren_a_r10 TO mig_ren_b_r10".into()),
+                    JsonValue::String("INSERT INTO mig_ren_b_r10 VALUES (1, 'now')".into()),
+                    JsonValue::String("INSERT INTO mig_ren_b_r10 VALUES (2, E'n\\ow')".into()),
+                ]),
+            ),
+        ]))
+        .to_canonical_string();
+        let ren_mig_mat =
+            materialize_migration_temporal_keywords_body(&db2, ren_mig_body.as_bytes())
+                .expect("RENAME TABLE + INSERT migration must materialize temporal keywords");
+        let ren_mig_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: ren_mig_mat,
+                },
+            )
+        };
+        assert_eq!(
+            ren_mig_resp.status,
+            200,
+            "RENAME TABLE + INSERT migration must apply cleanly at level 2: {}",
+            String::from_utf8_lossy(&ren_mig_resp.body)
+        );
+        let ren_rows = db2
+            .query("SELECT id, ts FROM mig_ren_b_r10 ORDER BY id")?
+            .rows;
+        assert_eq!(ren_rows.len(), 2);
+        for row in &ren_rows {
+            assert!(
+                row[1].as_str().is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+                "renamed table temporal column must materialize to ISO UTC timestamp: {:?}",
+                row
+            );
+        }
 
         // Create-and-seed in ONE Multi-Raft migration body + checksum-less retry returning
         // `200 already_applied` (never `409 checksum drift`), while a modified body returns 409.
