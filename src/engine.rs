@@ -4068,6 +4068,13 @@ impl TrajectDb {
                 let _ = columnar.forget_missing_held_remote_segments(cs);
             }
         }
+        if initial_manifest_epoch == 0
+            && let Some(ref s3_eng) = stateless_s3
+            && let Ok(Some(m)) = s3_eng.refresh_manifest()
+        {
+            initial_manifest_epoch = m.version;
+            initial_manifest_created_ns = m.created_ns;
+        }
         let custom_tables = if read_only
             && let Some(ref cs) = effective_cold_store
         {
@@ -9654,6 +9661,29 @@ impl TrajectDb {
             .manifest_refresh_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(ref s3_eng) = self.stateless_s3 {
+            let prev_ver = self.reader_manifest_epoch.load(Ordering::Acquire);
+            let refreshed = s3_eng.refresh_manifest().inspect_err(|_| {
+                self.reader_refresh_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+            })?;
+            if let Some(m) = refreshed {
+                self.reader_manifest_epoch
+                    .store(m.version, Ordering::Release);
+                self.reader_manifest_created_ns
+                    .store(m.created_ns, Ordering::Release);
+                if m.version > prev_ver {
+                    self.bump_data_generation();
+                    if let Ok(db) = self.inner.read()
+                        && let Ok(mut qc) = db.query_cache.lock()
+                    {
+                        qc.clear();
+                    }
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         let (
             store,
             prefix,

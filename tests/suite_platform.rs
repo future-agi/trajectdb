@@ -14,6 +14,8 @@ mod concurrency_stress;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_stateless_reader_sql_insert_promote_and_ui.rs"]
+mod e2e_stateless_reader_sql_insert_promote_and_ui;
 #[path = "e2e_branch_writes_lake_refresh_retention.rs"]
 mod e2e_branch_writes_lake_refresh_retention;
 #[cfg(unix)]

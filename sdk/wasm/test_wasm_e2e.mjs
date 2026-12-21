@@ -345,6 +345,34 @@ async function testOpfsPersistence(runtime) {
     assert.equal(s5.walStats().frames_since_checkpoint, 1);
     s5.close();
 
+    // Session 6: uncommitted WAL frames flush automatically on pagehide and close() without an
+    // explicit saveWalToOpfs() call, surviving a reopen on the same origin.
+    const autoFile = "e2e-opfs-autoflush.tedge";
+    const s6 = await runtime.openFromOpfsWithWal(autoFile, null);
+    ingest(s6, "opfs_auto_pagehide");
+    await firePageHide();
+    const s6Reopen = await runtime.openFromOpfsWithWal(autoFile, null);
+    assert.deepEqual(
+      spanIds(s6Reopen),
+      ["opfs_auto_pagehide"],
+      "uncommitted WAL frames must flush on pagehide and survive reload"
+    );
+    s6.close();
+    s6Reopen.close();
+
+    const closeFile = "e2e-opfs-autoclose.tedge";
+    const s7 = await runtime.openFromOpfsWithWal(closeFile, { autoFlushOnPageHide: false });
+    ingest(s7, "opfs_auto_close");
+    assert.equal(s7.close(), undefined, "close() must stay synchronous while scheduling OPFS WAL flush");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const s7Reopen = await runtime.openFromOpfsWithWal(closeFile, { autoFlushOnPageHide: false });
+    assert.deepEqual(
+      spanIds(s7Reopen),
+      ["opfs_auto_close"],
+      "uncommitted WAL frames must flush on close() and survive reopen"
+    );
+    s7Reopen.close();
+
     // An existing 0-byte snapshot, as left by a crash after getFileHandle({ create: true }).
     const emptyFile = "e2e-opfs-empty.tedge";
     opfs.files.set(emptyFile, new Uint8Array(0));

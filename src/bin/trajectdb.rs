@@ -1645,6 +1645,7 @@ fn print_reader_usage() {
            --object-store-dir DIR               Local filesystem object store directory (env: TRAJECTDB_OBJECT_STORE_DIR)\n\
            --object-store-prefix PREFIX         Object store prefix (env: TRAJECTDB_OBJECT_STORE_PREFIX)\n\
            --object-store-prefixes LIST         P0,P1,... or ID=PREFIX,... (repeat ID for Raft replicas; env: TRAJECTDB_OBJECT_STORE_PREFIXES)\n\
+           --stateless-s3                       Read stateless-S3 manifests (auto-detected when classic manifests are absent; env: TRAJECTDB_STATELESS_S3)\n\
            --s3-endpoint URL                    Custom S3 endpoint URL (env: TRAJECTDB_S3_ENDPOINT)\n\
            --s3-bucket BUCKET                   S3 bucket name (env: TRAJECTDB_S3_BUCKET)\n\
            --s3-region REGION                   S3 region (env: TRAJECTDB_S3_REGION)\n\
@@ -4785,6 +4786,44 @@ fn flush_then_checkpoint_audit(
     flushed
 }
 
+fn detect_reader_stateless_s3(
+    store: &Arc<dyn trajectdb::storage::object_store::ObjectStore>,
+    shard_prefix: &str,
+    keyring: Option<&trajectdb::crypto::aead::KeyRing>,
+    explicit_stateless_s3: bool,
+) -> bool {
+    if explicit_stateless_s3 {
+        return true;
+    }
+    let classic_cat = trajectdb::storage::compactor::ManifestCatalog::new(
+        Arc::clone(store),
+        shard_prefix,
+    )
+    .with_key_ring(keyring.cloned());
+    if classic_cat.load_latest().ok().flatten().is_some() {
+        return false;
+    }
+    let clean_p = shard_prefix.trim_matches('/');
+    let current_key = if clean_p.is_empty() {
+        "stateless_manifests/CURRENT".to_string()
+    } else {
+        format!("{clean_p}/stateless_manifests/CURRENT")
+    };
+    let v1_key = trajectdb::storage::stateless_ingest::stateless_manifest_key(shard_prefix, 1);
+    if store.exists(&current_key).unwrap_or(false) || store.exists(&v1_key).unwrap_or(false) {
+        return true;
+    }
+    let stateless_dir = if clean_p.is_empty() {
+        "stateless_manifests/".to_string()
+    } else {
+        format!("{clean_p}/stateless_manifests/")
+    };
+    store
+        .list(&stateless_dir)
+        .map(|keys| !keys.is_empty())
+        .unwrap_or(false)
+}
+
 fn cmd_reader(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_reader_usage();
@@ -4873,6 +4912,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--oidc-allow-loopback-jwks",
             "--run-crypto-post",
             "--object-store-primary",
+            "--stateless-s3",
             "--disable-query-cache",
             "--audit-ephemeral",
         ],
@@ -5037,6 +5077,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         None
     };
     let run_crypto_post = parsed.bool_or_env("--run-crypto-post", "TRAJECTDB_RUN_CRYPTO_POST");
+    let explicit_stateless_s3 = parsed.bool_or_env("--stateless-s3", "TRAJECTDB_STATELESS_S3");
     let disable_query_cache =
         parsed.bool_or_env("--disable-query-cache", "TRAJECTDB_DISABLE_QUERY_CACHE");
     let allow_loopback_jwks = oidc_allow_loopback_jwks(&parsed);
@@ -5116,9 +5157,27 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         } else {
             format!("{node_id}-shard-{shard_idx}")
         };
-        cfg.cold_store = Some(Arc::clone(&store));
-        cfg.object_store_primary = true;
-        cfg.object_store_prefix = shard_prefix.clone();
+        let use_stateless_s3 = detect_reader_stateless_s3(
+            &store,
+            shard_prefix,
+            keyring.as_ref(),
+            explicit_stateless_s3,
+        );
+        if use_stateless_s3 {
+            let s3_cfg = trajectdb::storage::stateless_ingest::StatelessS3Config::new(
+                shard_prefix.clone(),
+                shard_scratch.join("stateless_cache"),
+            )
+            .with_manifest_poll_ttl_ms(manifest_poll_ms);
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = false;
+            cfg.object_store_prefix = shard_prefix.clone();
+            cfg = cfg.with_stateless_s3(Arc::clone(&store), s3_cfg);
+        } else {
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = shard_prefix.clone();
+        }
         cfg.pq_tls_enabled = tls.is_some();
         cfg.key_ring = keyring.clone();
         cfg.oidc_config = oidc_cfg.clone();
@@ -14652,5 +14711,53 @@ mod tests {
             .expect("non-AWS S3-compatible endpoint must pass");
         validate_s3_endpoint_region("s3.amazonaws.com", "eu-west-1")
             .expect("global s3.amazonaws.com endpoint has no region label and must pass");
+    }
+
+    #[test]
+    fn test_detect_reader_stateless_s3_auto_and_explicit() {
+        use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "cluster-v3/shard-0";
+
+        // Empty prefix defaults to classic unless explicitly flagged.
+        assert!(!detect_reader_stateless_s3(&store, prefix, None, false));
+        assert!(detect_reader_stateless_s3(&store, prefix, None, true));
+
+        // Stateless CURRENT marker triggers auto-detection.
+        store
+            .put("cluster-v3/shard-0/stateless_manifests/CURRENT", b"1")
+            .unwrap();
+        assert!(detect_reader_stateless_s3(&store, prefix, None, false));
+
+        // Stateless compacted prefix without CURRENT or v1 still triggers auto-detection via list.
+        let store2: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let v5_key = trajectdb::storage::stateless_ingest::stateless_manifest_key(prefix, 5);
+        store2.put(&v5_key, b"{}").unwrap();
+        assert!(detect_reader_stateless_s3(&store2, prefix, None, false));
+
+        // Classic manifest takes precedence when auto-detecting.
+        let store3: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let cat = trajectdb::storage::compactor::ManifestCatalog::new(Arc::clone(&store3), prefix);
+        let manifest = trajectdb::storage::compactor::ObjectStoreManifest {
+            epoch: 1,
+            parent_epoch: 0,
+            raft_checkpoint: None,
+            flushed_lsn: 1,
+            next_segment_id: 1,
+            created_ns: 1,
+            writer_id: "writer-0".into(),
+            owner_id: None,
+            commit_nonce: "nonce-1".into(),
+            segments: Vec::new(),
+            segment_list_refs: Vec::new(),
+            eval_ssts: Vec::new(),
+            retired_segments: Vec::new(),
+            catalog_v3_root_key: None,
+            custom_tables_manifest_key: None,
+        };
+        assert!(cat.try_commit(&manifest).unwrap());
+        assert!(!detect_reader_stateless_s3(&store3, prefix, None, false));
+        assert!(detect_reader_stateless_s3(&store3, prefix, None, true));
     }
 }

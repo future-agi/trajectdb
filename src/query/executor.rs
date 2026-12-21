@@ -6448,14 +6448,68 @@ pub(crate) fn execute_statement_inner(
                 db.bump_data_generation();
                 return Ok(ok_status_res("INSERT", inserted as i64, start));
             }
-            if !database.eq_ignore_ascii_case("default") {
+            let legacy_builtin_insert = crate::cluster::apply_level::replicated_apply_below(2);
+            let norm_table = table
+                .trim()
+                .trim_matches('"')
+                .trim_matches('`')
+                .to_ascii_lowercase();
+            let base_table = if legacy_builtin_insert {
+                norm_table.as_str()
+            } else {
+                norm_table
+                    .strip_prefix("public.")
+                    .or_else(|| norm_table.strip_prefix("default."))
+                    .unwrap_or(&norm_table)
+            };
+            // SQL writes into the built-in span and score tables do not enforce per-row tenant
+            // write scope or row-level security policies (declared on `spans` / `scores` and
+            // covering their aliases), so tenant-scoped and policy-restricted roles must use the
+            // dedicated ingest APIs instead.
+            let builtin_canonical = if legacy_builtin_insert {
+                None
+            } else {
+                match base_table {
+                    "spans"
+                    | "observations"
+                    | "tracer_observation_span"
+                    | "tracer_observation_span_v2" => Some("spans"),
+                    "scores" | "annotations" | "tracer_eval_logger" => Some("scores"),
+                    _ => None,
+                }
+            };
+            let is_builtin_db = database.eq_ignore_ascii_case("default")
+                || (!legacy_builtin_insert
+                    && database.eq_ignore_ascii_case("public")
+                    && builtin_canonical.is_some());
+            if !is_builtin_db {
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
             }
-            if table.eq_ignore_ascii_case("spans")
-                || table.eq_ignore_ascii_case("observations")
-                || table.eq_ignore_ascii_case("tracer_observation_span")
+            if let Some(canonical) = builtin_canonical
+                && (caller.tenant_scope.is_some()
+                    || !rls_policies.is_empty()
+                    || !check_dml_table_and_rls(db, active_role, canonical)?.is_empty())
             {
+                return Err(DbError::PermissionDenied(format!(
+                    "SQL INSERT INTO built-in table '{table}' is not available to a tenant-scoped or \
+                     policy-restricted role; write spans and scores through the ingest API"
+                )));
+            }
+            let is_builtin_spans = if legacy_builtin_insert {
+                table.eq_ignore_ascii_case("spans")
+                    || table.eq_ignore_ascii_case("observations")
+                    || table.eq_ignore_ascii_case("tracer_observation_span")
+            } else {
+                matches!(
+                    base_table,
+                    "spans"
+                        | "observations"
+                        | "tracer_observation_span"
+                        | "tracer_observation_span_v2"
+                )
+            };
+            if is_builtin_spans {
                 let eff_branch = branch.as_deref().or(qctx.branch.as_deref());
                 let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
@@ -6473,8 +6527,14 @@ pub(crate) fn execute_statement_inner(
                 } else {
                     columns.clone()
                 };
+                let raft_entry = if legacy_builtin_insert {
+                    None
+                } else {
+                    crate::cluster::multi_raft::current_raft_apply_entry()
+                };
                 let mut spans = Vec::with_capacity(values.len());
-                for tuple in values {
+                let mut has_lww_cols = false;
+                for (row_idx, tuple) in values.into_iter().enumerate() {
                     if tuple.len() > target_cols.len() {
                         return Err(DbError::InvalidArgument(format!(
                             "INSERT INTO {table}: row has {} values for {} columns",
@@ -6484,11 +6544,79 @@ pub(crate) fn execute_statement_inner(
                     }
                     let mut obj = BTreeMap::new();
                     for (col, expr) in target_cols.iter().zip(tuple.iter()) {
+                        let col_key = if legacy_builtin_insert {
+                            col.clone()
+                        } else {
+                            let low = col.to_ascii_lowercase();
+                            if matches!(
+                                low.as_str(),
+                                "_version"
+                                    | "_peerdb_version"
+                                    | "is_deleted"
+                                    | "_peerdb_is_deleted"
+                            ) {
+                                has_lww_cols = true;
+                            }
+                            low
+                        };
                         let val = eval_expr(expr, &empty_row, &empty_ctx);
-                        obj.insert(col.clone(), val);
+                        obj.insert(col_key, val);
                     }
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
+                    }
+                    // Keep replicated Multi-Raft SQL span inserts deterministic when IDs or
+                    // timestamps are omitted so every replica stores identical rows.
+                    if let Some((shard_id, raft_index)) = raft_entry {
+                        let has_tid = obj
+                            .get("trace_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let has_sid = ["span_id", "id"].iter().any(|k| {
+                            obj.get(*k)
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.trim().is_empty())
+                        });
+                        if !has_tid {
+                            let h = crate::crypto::blake3::hash(
+                                format!("raft-sql-span-tid:{shard_id}:{raft_index}:{row_idx}")
+                                    .as_bytes(),
+                            );
+                            let mut tid_bytes = [0u8; 16];
+                            tid_bytes.copy_from_slice(&h[..16]);
+                            obj.insert(
+                                "trace_id".into(),
+                                JsonValue::String(crate::model::ids::TraceId(tid_bytes).to_hex()),
+                            );
+                        }
+                        if !has_sid {
+                            let h = crate::crypto::blake3::hash(
+                                format!("raft-sql-span-sid:{shard_id}:{raft_index}:{row_idx}")
+                                    .as_bytes(),
+                            );
+                            let mut sid_bytes = [0u8; 8];
+                            sid_bytes.copy_from_slice(&h[..8]);
+                            obj.insert(
+                                "span_id".into(),
+                                JsonValue::String(crate::model::ids::SpanId(sid_bytes).to_hex()),
+                            );
+                        }
+                        let has_time = [
+                            "start_ns",
+                            "start_time",
+                            "start_time_unix_nano",
+                            "timestamp",
+                        ]
+                        .iter()
+                        .any(|k| obj.get(*k).is_some_and(|v| !matches!(v, JsonValue::Null)));
+                        if !has_time {
+                            obj.insert(
+                                "start_ns".into(),
+                                JsonValue::Int(
+                                    1_000_000_000i64.saturating_add(raft_index as i64),
+                                ),
+                            );
+                        }
                     }
                     let span = crate::model::span::Span::from_json(&JsonValue::Object(obj))?;
                     spans.push(span);
@@ -6498,6 +6626,8 @@ pub(crate) fn execute_statement_inner(
                 {
                     db.write_spans_to_branch_as_role(br, &eff_tenant, spans, active_role)?
                         .len()
+                } else if has_lww_cols {
+                    db.ingest_spans_lww_as_role(spans, active_role)?
                 } else {
                     db.ingest_spans_dedup_as_role(spans, active_role)?.len()
                 };
@@ -6508,6 +6638,68 @@ pub(crate) fn execute_statement_inner(
                 return Err(DbError::InvalidArgument(format!(
                     "INSERT INTO ... BRANCH is currently supported on 'spans' (got '{table}')"
                 )));
+            }
+            if !legacy_builtin_insert
+                && matches!(base_table, "scores" | "annotations" | "tracer_eval_logger")
+            {
+                let target_cols: Vec<String> = if columns.is_empty() {
+                    vec![
+                        "trace_id".into(),
+                        "span_id".into(),
+                        "name".into(),
+                        "value".into(),
+                        "label".into(),
+                        "comment".into(),
+                    ]
+                } else {
+                    columns
+                };
+                let raft_entry = crate::cluster::multi_raft::current_raft_apply_entry();
+                let mut scores = Vec::with_capacity(values.len());
+                for tuple in values {
+                    if tuple.len() > target_cols.len() {
+                        return Err(DbError::InvalidArgument(format!(
+                            "INSERT INTO {table}: row has {} values for {} columns",
+                            tuple.len(),
+                            target_cols.len()
+                        )));
+                    }
+                    let mut m = BTreeMap::new();
+                    for (c, expr) in target_cols.iter().zip(tuple.iter()) {
+                        m.insert(
+                            c.to_ascii_lowercase(),
+                            eval_expr(expr, &empty_row, &empty_ctx),
+                        );
+                    }
+                    if let Some(err) = empty_ctx.take_eval_error() {
+                        return Err(err);
+                    }
+                    if !rls_policies.is_empty() && !row_satisfies_rls(&m, &rls_policies) {
+                        return Err(DbError::PermissionDenied(format!(
+                            "new row violates row-level security policy for table '{table}'"
+                        )));
+                    }
+                    if let Some((_, raft_index)) = raft_entry {
+                        let has_time = ["created_ns", "created_at", "timestamp", "start_time"]
+                            .iter()
+                            .any(|k| m.get(*k).is_some_and(|v| !matches!(v, JsonValue::Null)));
+                        if !has_time {
+                            m.insert(
+                                "created_ns".into(),
+                                JsonValue::Int(
+                                    1_000_000_000i64.saturating_add(raft_index as i64),
+                                ),
+                            );
+                        }
+                    }
+                    scores.push(crate::model::eval::EvalScore::from_json(
+                        &JsonValue::Object(m),
+                    )?);
+                }
+                let inserted = scores.len();
+                db.put_scores(scores)?;
+                db.bump_data_generation();
+                return Ok(ok_status_res("INSERT", inserted as i64, start));
             }
             if let Some(dict_def) = db
                 .dictionaries()

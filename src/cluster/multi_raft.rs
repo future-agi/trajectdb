@@ -9623,6 +9623,20 @@ impl ShardRaftGroup {
                 .and_then(|v| v.as_str())
                 .unwrap_or("golden");
             crate::DatasetSnapshot::validate_name(name)?;
+            let has_selector = value
+                .get("filter")
+                .or_else(|| value.get("where"))
+                .or_else(|| value.get("query"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_selector {
+                return Err(DbError::InvalidArgument(
+                    "POST /api/v1/datasets/promote selector ('filter', 'where', or 'query') is not \
+                     supported on replicated Multi-Raft shards; pass explicit 'trace_ids' or use \
+                     SQL PROMOTE TO DATASET"
+                        .into(),
+                ));
+            }
             return Ok(());
         }
         if path != "/api/v1/datasets" {

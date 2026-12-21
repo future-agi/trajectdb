@@ -383,6 +383,7 @@ export interface EnableWalOptions {
 
 export interface OpenSnapshotOptions {
   encryptionKeyHex?: string;
+  autoFlushOnPageHide?: boolean;
 }
 
 export type EdgeCompactionMode = "exact_llm" | "full_lossless" | `at_turn:${number}`;

@@ -125,7 +125,27 @@ impl Binder<'_> {
                 | SystemCommand::StopMerges { table: Some(table) }
                 | SystemCommand::SyncReplica { table: Some(table) }) => self.table(table)?,
             Statement::InsertInto { database, table, values, .. } => {
-                self.check(table, database.as_deref())?;
+                let is_builtin_insert = matches!(
+                    table.trim().trim_matches('"').trim_matches('`').to_ascii_lowercase().as_str(),
+                    "spans"
+                        | "observations"
+                        | "tracer_observation_span"
+                        | "tracer_observation_span_v2"
+                        | "scores"
+                        | "annotations"
+                        | "tracer_eval_logger"
+                );
+                let eff_db = match database.as_deref() {
+                    Some(db)
+                        if db.eq_ignore_ascii_case("public")
+                            && is_builtin_insert
+                            && !crate::cluster::apply_level::replicated_apply_below(2) =>
+                    {
+                        Some("default")
+                    }
+                    other => other,
+                };
+                self.check(table, eff_db)?;
                 for row in values {
                     for value in row { self.expr(value)?; }
                 }
