@@ -39384,7 +39384,7 @@ fn compare_json_for_expr(a: &JsonValue, b: &JsonValue, expr: &Expr, ctx: &EvalCo
             temporal_operand_to_unix_ns(a, ty, ty, raw_ns),
             temporal_operand_to_unix_ns(b, ty, ty, raw_ns),
         ) {
-            return na.cmp(&nb);
+            return na.cmp(&nb).then_with(|| compare_json_total(a, b));
         }
     }
     compare_json_total(a, b)

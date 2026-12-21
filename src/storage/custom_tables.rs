@@ -14514,6 +14514,7 @@ impl CustomTableStore {
                     let mut min_ts_ns: Option<i64> = None;
                     let mut max_ts_ns: Option<i64> = None;
                     let mut all_ts_ok = true;
+                    let mut all_canonical_ts = true;
 
                     if let Some(nbm) = null_bm.as_deref() {
                         for (i, s) in values.iter().enumerate() {
@@ -14522,6 +14523,9 @@ impl CustomTableStore {
                                 if is_temporal {
                                     if all_ts_ok {
                                         if let Some(ns) = parse_temporal_str_ns_for_zm(s) {
+                                            if !is_canonical_calendar_temporal_str(s) {
+                                                all_canonical_ts = false;
+                                            }
                                             min_ts_ns =
                                                 Some(min_ts_ns.map_or(ns, |cur| cur.min(ns)));
                                             max_ts_ns =
@@ -14545,6 +14549,9 @@ impl CustomTableStore {
                         if is_temporal {
                             for s in values {
                                 if let Some(ns) = parse_temporal_str_ns_for_zm(s) {
+                                    if !is_canonical_calendar_temporal_str(s) {
+                                        all_canonical_ts = false;
+                                    }
                                     min_ts_ns = Some(min_ts_ns.map_or(ns, |cur| cur.min(ns)));
                                     max_ts_ns = Some(max_ts_ns.map_or(ns, |cur| cur.max(ns)));
                                 } else {
@@ -14597,7 +14604,7 @@ impl CustomTableStore {
                         },
                         profile,
                     );
-                    let zm_mode = if is_temporal && zm.is_some() {
+                    let zm_mode = if is_temporal && zm.is_some() && all_canonical_ts {
                         TemporalZmMode::CanonicalNs
                     } else {
                         TemporalZmMode::Legacy
@@ -29067,18 +29074,23 @@ impl CustomTableStore {
                 let is_temporal = col.col_type.is_temporal();
                 let want_str_zm =
                     matches!(col.col_type.zone_map_kind(), Some(ZoneMapKind::Str)) && !is_temporal;
+                let mut all_canonical_ts = true;
                 let zm = if is_temporal && non_null > 0 {
                     let mut min_ns: Option<i64> = None;
                     let mut max_ns: Option<i64> = None;
                     let mut all_ok = true;
                     for b in refs.iter().flatten() {
-                        let Some(ns) = std::str::from_utf8(b)
-                            .ok()
-                            .and_then(parse_temporal_str_ns_for_zm)
-                        else {
+                        let Ok(s) = std::str::from_utf8(b) else {
                             all_ok = false;
                             break;
                         };
+                        let Some(ns) = parse_temporal_str_ns_for_zm(s) else {
+                            all_ok = false;
+                            break;
+                        };
+                        if !is_canonical_calendar_temporal_str(s) {
+                            all_canonical_ts = false;
+                        }
                         min_ns = Some(min_ns.map_or(ns, |cur| cur.min(ns)));
                         max_ns = Some(max_ns.map_or(ns, |cur| cur.max(ns)));
                     }
@@ -29126,7 +29138,7 @@ impl CustomTableStore {
                     |i| refs[sort_perm_ref.map_or(i, |p| p[i] as usize)],
                     profile,
                 );
-                let zm_mode = if is_temporal && zm.is_some() {
+                let zm_mode = if is_temporal && zm.is_some() && all_canonical_ts {
                     TemporalZmMode::CanonicalNs
                 } else {
                     TemporalZmMode::Legacy
@@ -34144,6 +34156,7 @@ fn compute_zone_map(
             let mut min_v: Option<i64> = None;
             let mut max_v: Option<i64> = None;
             let mut all_int = true;
+            let mut all_json_int = true;
             for v in values {
                 if matches!(v, JsonValue::Null) {
                     continue;
@@ -34152,6 +34165,9 @@ fn compute_zone_map(
                     all_int = false;
                     break;
                 };
+                if !matches!(v, JsonValue::Int(_)) {
+                    all_json_int = false;
+                }
                 min_v = Some(min_v.map_or(n, |cur| cur.min(n)));
                 max_v = Some(max_v.map_or(n, |cur| cur.max(n)));
             }
@@ -34159,7 +34175,7 @@ fn compute_zone_map(
                 let zm = min_v
                     .zip(max_v)
                     .map(|(min, max)| ZoneMapRange::Int { min, max });
-                let mode = if col_type.is_temporal() && zm.is_some() {
+                let mode = if col_type.is_temporal() && zm.is_some() && all_json_int {
                     TemporalZmMode::RawTicks
                 } else {
                     TemporalZmMode::Legacy
@@ -34167,16 +34183,33 @@ fn compute_zone_map(
                 (zm, mode)
             } else if col_type.is_temporal() {
                 // Temporal columns (`DateTime64`, `DateTime`, `Date`) often store ISO/ClickHouse
-                // timestamp strings; emit a chronological UTC-nanosecond `ZoneMapRange::Int` only
-                // when 100% of non-null values are parseable calendar/ISO timestamp strings (never
-                // mix raw integer ticks and parsed strings in one zone map).
+                // timestamp strings (or mixed int+string values). Preserve exact on-disk
+                // `ZoneMapRange::Int` parity with pre-change segments so compaction bucket checks
+                // behave identically across versions, and record `TemporalZmMode::CanonicalNs`
+                // ONLY when 100% of non-null values are canonical calendar/ISO timestamp strings
+                // (never numeric epoch strings or mixed int+string blocks).
                 let mut min_ns: Option<i64> = None;
                 let mut max_ns: Option<i64> = None;
+                let mut all_canonical_ts = true;
                 for v in values {
                     if matches!(v, JsonValue::Null) {
                         continue;
                     }
-                    let Some(ns) = v.as_str().and_then(parse_temporal_str_ns_for_zm) else {
+                    let ns_opt = if let Some(s) = v.as_str() {
+                        if !is_canonical_calendar_temporal_str(s) {
+                            all_canonical_ts = false;
+                        }
+                        parse_temporal_str_ns_for_zm(s)
+                    } else {
+                        all_canonical_ts = false;
+                        v.as_i64()
+                            .and_then(epoch_i64_to_ns)
+                            .filter(|&ns| {
+                                ns >= 10_000_000_000_000_000 && ns <= i64::MAX as u64
+                            })
+                            .map(|ns| ns as i64)
+                    };
+                    let Some(ns) = ns_opt else {
                         return (None, non_null, TemporalZmMode::Legacy);
                     };
                     min_ns = Some(min_ns.map_or(ns, |cur| cur.min(ns)));
@@ -34185,7 +34218,7 @@ fn compute_zone_map(
                 let zm = min_ns
                     .zip(max_ns)
                     .map(|(min, max)| ZoneMapRange::Int { min, max });
-                let mode = if zm.is_some() {
+                let mode = if zm.is_some() && all_canonical_ts {
                     TemporalZmMode::CanonicalNs
                 } else {
                     TemporalZmMode::Legacy
@@ -34198,6 +34231,7 @@ fn compute_zone_map(
         ZoneMapKind::UInt => {
             let mut min_v: Option<u64> = None;
             let mut max_v: Option<u64> = None;
+            let mut all_json_int = true;
             for v in values {
                 if matches!(v, JsonValue::Null) {
                     continue;
@@ -34205,13 +34239,16 @@ fn compute_zone_map(
                 let Some(n) = v.as_u64() else {
                     return (None, non_null, TemporalZmMode::Legacy);
                 };
+                if !matches!(v, JsonValue::Int(_)) {
+                    all_json_int = false;
+                }
                 min_v = Some(min_v.map_or(n, |cur| cur.min(n)));
                 max_v = Some(max_v.map_or(n, |cur| cur.max(n)));
             }
             let zm = min_v
                 .zip(max_v)
                 .map(|(min, max)| ZoneMapRange::UInt { min, max });
-            let mode = if col_type.is_temporal() && zm.is_some() {
+            let mode = if col_type.is_temporal() && zm.is_some() && all_json_int {
                 TemporalZmMode::RawTicks
             } else {
                 TemporalZmMode::Legacy
@@ -44255,6 +44292,7 @@ fn encode_parsed_chunks_to_ctseg_blocks(
                 let mut min_ts_ns: Option<i64> = None;
                 let mut max_ts_ns: Option<i64> = None;
                 let mut all_ts_ok = true;
+                let mut all_canonical_ts_total = true;
                 let is_temporal = col.col_type.is_temporal();
                 let want_str_zm =
                     matches!(col.col_type.zone_map_kind(), Some(ZoneMapKind::Str)) && !is_temporal;
@@ -44268,16 +44306,19 @@ fn encode_parsed_chunks_to_ctseg_blocks(
                     else {
                         unreachable!()
                     };
+                    let mut all_canonical_ts = true;
                     if !has_nulls {
                         non_null += ch.rows as u32;
                         if is_temporal {
                             if all_ts_ok {
                                 for i in 0..ch.rows {
                                     let b = &data[offsets[i]..offsets[i + 1]];
-                                    if let Some(ns) = std::str::from_utf8(b)
-                                        .ok()
-                                        .and_then(parse_temporal_str_ns_for_zm)
+                                    if let Ok(s) = std::str::from_utf8(b)
+                                        && let Some(ns) = parse_temporal_str_ns_for_zm(s)
                                     {
+                                        if !is_canonical_calendar_temporal_str(s) {
+                                            all_canonical_ts = false;
+                                        }
                                         min_ts_ns = Some(min_ts_ns.map_or(ns, |cur| cur.min(ns)));
                                         max_ts_ns = Some(max_ts_ns.map_or(ns, |cur| cur.max(ns)));
                                     } else {
@@ -44300,10 +44341,12 @@ fn encode_parsed_chunks_to_ctseg_blocks(
                                 if is_temporal {
                                     if all_ts_ok {
                                         let b = &data[offsets[i]..offsets[i + 1]];
-                                        if let Some(ns) = std::str::from_utf8(b)
-                                            .ok()
-                                            .and_then(parse_temporal_str_ns_for_zm)
+                                        if let Ok(s) = std::str::from_utf8(b)
+                                            && let Some(ns) = parse_temporal_str_ns_for_zm(s)
                                         {
+                                            if !is_canonical_calendar_temporal_str(s) {
+                                                all_canonical_ts = false;
+                                            }
                                             min_ts_ns =
                                                 Some(min_ts_ns.map_or(ns, |cur| cur.min(ns)));
                                             max_ts_ns =
@@ -44321,6 +44364,9 @@ fn encode_parsed_chunks_to_ctseg_blocks(
                                 }
                             }
                         }
+                    }
+                    if !all_canonical_ts {
+                        all_canonical_ts_total = false;
                     }
                 }
                 let zm = if is_temporal {
@@ -44348,7 +44394,7 @@ fn encode_parsed_chunks_to_ctseg_blocks(
                     },
                     profile,
                 );
-                let zm_mode = if is_temporal && zm.is_some() {
+                let zm_mode = if is_temporal && zm.is_some() && all_canonical_ts_total {
                     TemporalZmMode::CanonicalNs
                 } else {
                     TemporalZmMode::Legacy
@@ -47901,7 +47947,7 @@ impl CtTemporalKind {
             && let (Ok(sa), Ok(sb)) = (std::str::from_utf8(a), std::str::from_utf8(b))
             && let (Some(na), Some(nb)) = (self.str_to_ns_u64(sa), self.str_to_ns_u64(sb))
         {
-            return na.cmp(&nb);
+            return na.cmp(&nb).then_with(|| a.cmp(b));
         }
         a.cmp(b)
     }
@@ -48103,17 +48149,20 @@ fn temporal_uint_ns_bounds(min: u64, max: u64) -> Option<(u64, u64)> {
     if lo <= hi { Some((lo, hi)) } else { None }
 }
 
-/// Parse a calendar/ISO temporal string into unambiguous UTC nanoseconds for chronological
-/// `ZoneMapRange::Int`. Rejects purely numeric epoch strings (whose unit depends on column
-/// precision vs legacy band scaling) and requires `ns >= 10_000_000_000_000_000` (1970-04-26+)
-/// and `ns <= i64::MAX` so all readers agree on the exact instant.
+/// Returns `true` when `s` is a canonical calendar/ISO temporal string (not a purely numeric
+/// epoch string whose unit depends on column precision vs legacy band scaling).
+#[inline]
+fn is_canonical_calendar_temporal_str(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && !t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Parse a temporal string into unambiguous UTC nanoseconds for chronological `ZoneMapRange::Int`.
+/// Requires `ns >= 10_000_000_000_000_000` (1970-04-26+) and `ns <= i64::MAX` so `epoch_i64_to_ns`
+/// round-trips cleanly without magnitude-tier ambiguity.
 #[inline]
 fn parse_temporal_str_ns_for_zm(s: &str) -> Option<i64> {
-    let t = s.trim();
-    if t.is_empty() || t.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return None;
-    }
-    let ns = parse_timestamp_str_to_ns(t)?;
+    let ns = parse_timestamp_str_to_ns(s)?;
     if ns >= 10_000_000_000_000_000 && ns <= i64::MAX as u64 {
         Some(ns as i64)
     } else {
@@ -59758,7 +59807,7 @@ impl CtGlobalAcc {
                             temporal_kind.i64_to_ns_signed(v),
                             temporal_kind.i64_to_ns_signed(cur),
                         ) {
-                            (Some(vn), Some(cn)) => vn < cn,
+                            (Some(vn), Some(cn)) => (vn, v) < (cn, cur),
                             _ => v < cur,
                         },
                     };
@@ -59788,7 +59837,7 @@ impl CtGlobalAcc {
                             temporal_kind.i64_to_ns_signed(v),
                             temporal_kind.i64_to_ns_signed(cur),
                         ) {
-                            (Some(vn), Some(cn)) => vn > cn,
+                            (Some(vn), Some(cn)) => (vn, v) > (cn, cur),
                             _ => v > cur,
                         },
                     };
@@ -60077,7 +60126,7 @@ impl CtGlobalAcc {
                         let replace = match *iva {
                             None => true,
                             Some(cur) => match (tk.i64_to_ns_signed(ib), tk.i64_to_ns_signed(cur)) {
-                                (Some(bn), Some(an)) => bn < an,
+                                (Some(bn), Some(an)) => (bn, ib) < (an, cur),
                                 _ => ib < cur,
                             },
                         };
@@ -60145,7 +60194,7 @@ impl CtGlobalAcc {
                         let replace = match *iva {
                             None => true,
                             Some(cur) => match (tk.i64_to_ns_signed(ib), tk.i64_to_ns_signed(cur)) {
-                                (Some(bn), Some(an)) => bn > an,
+                                (Some(bn), Some(an)) => (bn, ib) > (an, cur),
                                 _ => ib > cur,
                             },
                         };
@@ -60218,7 +60267,12 @@ impl CtGlobalAcc {
                         temporal_kind.i64_to_ns_signed(*iv),
                         temporal_kind.str_to_ns_signed(s),
                     ) {
-                        (Some(in_ns), Some(sn_ns)) if sn_ns < in_ns => JsonValue::String(s.clone()),
+                        (Some(in_ns), Some(sn_ns))
+                            if sn_ns < in_ns
+                                || (sn_ns == in_ns && s.as_str() < iv.to_string().as_str()) =>
+                        {
+                            JsonValue::String(s.clone())
+                        }
                         _ => JsonValue::Int(*iv),
                     }
                 } else if let Some(iv) = int_val {
@@ -60248,7 +60302,12 @@ impl CtGlobalAcc {
                         temporal_kind.i64_to_ns_signed(*iv),
                         temporal_kind.str_to_ns_signed(s),
                     ) {
-                        (Some(in_ns), Some(sn_ns)) if sn_ns > in_ns => JsonValue::String(s.clone()),
+                        (Some(in_ns), Some(sn_ns))
+                            if sn_ns > in_ns
+                                || (sn_ns == in_ns && s.as_str() > iv.to_string().as_str()) =>
+                        {
+                            JsonValue::String(s.clone())
+                        }
                         _ => JsonValue::Int(*iv),
                     }
                 } else if let Some(iv) = int_val {
@@ -118157,14 +118216,59 @@ mod scan_perf_tests {
             );
         }
 
-        // Purely numeric strings must never emit CanonicalNs zone maps (their unit depends on
-        // column precision vs legacy band scaling), while ISO/ClickHouse strings emit exact ns.
-        assert_eq!(parse_temporal_str_ns_for_zm("1767225600000"), None);
-        assert_eq!(parse_temporal_str_ns_for_zm("1767225600.5"), None);
+        // Purely numeric strings and mixed int+string blocks keep dev's `ZoneMapRange::Int`
+        // values (for compaction bucket parity) but MUST emit `TemporalZmMode::Legacy` (never
+        // `CanonicalNs`), while canonical ISO/ClickHouse strings emit `TemporalZmMode::CanonicalNs`.
+        assert!(!is_canonical_calendar_temporal_str("1767225600000"));
+        assert!(!is_canonical_calendar_temporal_str("1767225600.5"));
+        assert!(is_canonical_calendar_temporal_str("2026-01-01 00:00:00.000000000"));
+        assert_eq!(parse_temporal_str_ns_for_zm("1767225600000"), Some(ns_2026));
         assert_eq!(
             parse_temporal_str_ns_for_zm("2026-01-01 00:00:00.000000000"),
             Some(ns_2026)
         );
+        let v_num_str = JsonValue::String("1767225600000".into());
+        let v_dot_str = JsonValue::String("1767225600.5".into());
+        let v_iso_str = JsonValue::String("2026-01-01 00:00:00.000000000".into());
+        let v_int = JsonValue::Int(1_767_225_600_000);
+        let (zm_num, _, mode_num) =
+            compute_zone_map(&[&v_num_str], &CustomColType::DateTime64(3));
+        assert_eq!(
+            zm_num,
+            Some(ZoneMapRange::Int {
+                min: 1_767_225_600_000,
+                max: 1_767_225_600_000,
+            })
+        );
+        assert_eq!(mode_num, TemporalZmMode::Legacy);
+        let (zm_dot, _, mode_dot) =
+            compute_zone_map(&[&v_dot_str], &CustomColType::DateTime64(3));
+        assert_eq!(
+            zm_dot,
+            Some(ZoneMapRange::Int {
+                min: 1_767_225_600_500_000_000,
+                max: 1_767_225_600_500_000_000,
+            })
+        );
+        assert_eq!(mode_dot, TemporalZmMode::Legacy);
+        let (zm_mixed, _, mode_mixed) =
+            compute_zone_map(&[&v_int, &v_iso_str], &CustomColType::DateTime64(3));
+        assert_eq!(zm_mixed, Some(ZoneMapRange::Int { min: ns_2026, max: ns_2026 }));
+        assert_eq!(mode_mixed, TemporalZmMode::Legacy);
+        let (zm_int_only, _, mode_int_only) =
+            compute_zone_map(&[&v_int], &CustomColType::DateTime64(3));
+        assert_eq!(
+            zm_int_only,
+            Some(ZoneMapRange::Int {
+                min: 1_767_225_600_000,
+                max: 1_767_225_600_000,
+            })
+        );
+        assert_eq!(mode_int_only, TemporalZmMode::RawTicks);
+        let (zm_iso, _, mode_iso) =
+            compute_zone_map(&[&v_iso_str], &CustomColType::DateTime64(3));
+        assert_eq!(zm_iso, Some(ZoneMapRange::Int { min: ns_2026, max: ns_2026 }));
+        assert_eq!(mode_iso, TemporalZmMode::CanonicalNs);
 
         // Manifest provenance persists CanonicalNs across close/reopen, and an older manifest
         // lacking `temporal_zm_modes` falls back safely to `Legacy` (never false-pruning).
@@ -118723,6 +118827,159 @@ mod scan_perf_tests {
             vec![3, 2, 1],
             "level-1 apply ingest_columnar_segment_no_wal must match background thread order"
         );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datetime64_numeric_string_partition_compaction_matches_dev() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
+
+        // Concrete case: partitioned `MergeTree` (`PARTITION BY toYYYYMM(part_ts)`, `ORDER BY ts`)
+        // where `part_ts` is stored as a dotted numeric string `'1704067200.5'` (preserved as a
+        // string by `coerce_i64_or_preserve`, 2024-01-01 00:00:00.5 UTC) or mixed int+ISO string.
+        // `compute_zone_map` MUST keep dev's Int ns zone map (with `TemporalZmMode::Legacy`) so
+        // `compact_table` sees a single time bucket and takes the exact same columnar fast path
+        // and row order `[1, 3, 4, 2]` as dev on both background and level-1 apply threads.
+        let make_row = |id: i64, part_val: JsonValue, dt: i64| -> CustomRow {
+            let mut r = CustomRow::new();
+            r.insert("id".into(), JsonValue::Int(id));
+            r.insert("part_ts".into(), part_val);
+            r.insert("ts".into(), JsonValue::Int(dt));
+            r
+        };
+        let make_schema = |name: &str| {
+            let mut schema = CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("part_ts", CustomColType::DateTime64(3)),
+                    CustomColDef::new("ts", CustomColType::DateTime64(3)),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["ts".into()],
+            );
+            schema.partition_by = Some("toYYYYMM(part_ts)".into());
+            schema
+        };
+        let read_ids = |store: &CustomTableStore, tbl: &str| -> Vec<i64> {
+            store
+                .read_rows_filtered(tbl, &[], None, None)
+                .unwrap()
+                .iter()
+                .map(|r| r.get("id").and_then(JsonValue::as_i64).unwrap())
+                .collect()
+        };
+
+        let dir = tdir("dt64_num_str_part_compact");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        let p_num_str = || JsonValue::String("1704067200.5".into());
+        for tbl in ["num_bg", "num_apply"] {
+            store.create_table(make_schema(tbl), false).unwrap();
+            store
+                .insert_rows(
+                    tbl,
+                    vec![
+                        make_row(1, p_num_str(), 5_000_000_000),
+                        make_row(2, p_num_str(), 1_700_000_000_000),
+                        make_row(3, p_num_str(), 10_000_000_001),
+                    ],
+                )
+                .unwrap();
+        }
+        // Also verify mixed int + ISO string temporal partition column keeps dev's Int ns zone map
+        // with `TemporalZmMode::Legacy` and takes the exact same columnar compaction path.
+        store.create_table(make_schema("mixed_apply"), false).unwrap();
+        store
+            .insert_rows(
+                "mixed_apply",
+                vec![
+                    make_row(1, JsonValue::Int(1_704_067_200), 5_000_000_000),
+                    make_row(2, JsonValue::String("2024-01-01 00:00:00".into()), 1_700_000_000_000),
+                    make_row(3, JsonValue::Int(1_704_067_200), 10_000_000_001),
+                ],
+            )
+            .unwrap();
+
+        let store_bg = Arc::clone(&store);
+        std::thread::spawn(move || {
+            store_bg.flush_table("num_bg").unwrap();
+            store_bg
+                .insert_rows("num_bg", vec![make_row(4, JsonValue::String("1704067200.5".into()), 20_000_000_000)])
+                .unwrap();
+            store_bg.flush_table("num_bg").unwrap();
+            store_bg.compact_table("num_bg").unwrap();
+        })
+        .join()
+        .unwrap();
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 105, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            store.flush_table("num_apply").unwrap();
+            store
+                .insert_rows("num_apply", vec![make_row(4, p_num_str(), 20_000_000_000)])
+                .unwrap();
+            store.flush_table("num_apply").unwrap();
+            store.compact_table("num_apply").unwrap();
+
+            store.flush_table("mixed_apply").unwrap();
+            store
+                .insert_rows(
+                    "mixed_apply",
+                    vec![make_row(4, JsonValue::String("2024-01-01 00:00:00".into()), 20_000_000_000)],
+                )
+                .unwrap();
+            store.flush_table("mixed_apply").unwrap();
+            store.compact_table("mixed_apply").unwrap();
+        });
+
+        // All three must take dev's columnar fast path -> exact row order `[1, 3, 4, 2]`.
+        assert_eq!(
+            read_ids(&store, "num_bg"),
+            vec![1, 3, 4, 2],
+            "background compaction with numeric-string partition col must match dev columnar path"
+        );
+        assert_eq!(
+            read_ids(&store, "num_apply"),
+            vec![1, 3, 4, 2],
+            "level-1 apply compaction with numeric-string partition col must match dev columnar path"
+        );
+        assert_eq!(
+            read_ids(&store, "mixed_apply"),
+            vec![1, 3, 4, 2],
+            "level-1 apply compaction with mixed int+string partition col must match dev columnar path"
+        );
+
+        // Verify `part_ts` carries dev's Int ns zone map AND `TemporalZmMode::Legacy` (never
+        // `CanonicalNs`, so level-2 query pruning stays sound on numeric-string and mixed blocks).
+        let tables = store.tables.read().unwrap();
+        for (tbl, expected_ns) in [
+            ("num_bg", 1_704_067_200_500_000_000i64),
+            ("num_apply", 1_704_067_200_500_000_000i64),
+            ("mixed_apply", 1_704_067_200_000_000_000i64),
+        ] {
+            let state = tables.get(tbl).unwrap();
+            assert_eq!(state.segments.len(), 1);
+            let pcol_id = state.schema.columns[1].col_id;
+            let ent = &state.segments[0].cols_by_id[&pcol_id];
+            assert_eq!(
+                ent.zone_map,
+                Some(ZoneMapRange::Int {
+                    min: expected_ns,
+                    max: expected_ns,
+                }),
+                "{tbl} part_ts zone map must match dev"
+            );
+            assert_eq!(
+                ent.temporal_zm_mode,
+                TemporalZmMode::Legacy,
+                "{tbl} numeric-string/mixed part_ts must stay TemporalZmMode::Legacy"
+            );
+        }
+        drop(tables);
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);

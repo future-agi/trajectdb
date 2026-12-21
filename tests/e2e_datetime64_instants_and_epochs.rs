@@ -1916,3 +1916,82 @@ fn datetime64_tuple_equality_matches_equivalent_instants() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn datetime64_min_max_equal_instant_raw_text_is_identical_before_and_after_flush() {
+    let dir = temp_dir("dt64_min_max_tie_raw_text");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+    // Four distinct string representations of the exact same instant `2026-03-08 07:30:00 UTC`.
+    // Lexicographical byte order:
+    //   "2026-03-08 07:30:00"       (' ' = 0x20, smallest)
+    //   "2026-03-08T02:30:00-05:00" ('T', '0', '2')
+    //   "2026-03-08T07:30:00+00:00" ('T', '0', '7', '+')
+    //   "2026-03-08T07:30:00Z"      ('T', '0', '7', 'Z', largest)
+    let expected_min = "2026-03-08 07:30:00";
+    let expected_max = "2026-03-08T07:30:00Z";
+
+    // Two tables with opposite insertion orders so memtable order differs from flushed ORDER BY.
+    for (tbl, rows_sql) in [
+        (
+            "dt_tie_fwd",
+            "(1, 1, '2026-03-08T07:30:00Z'), \
+             (2, 1, '2026-03-08T07:30:00+00:00'), \
+             (3, 1, '2026-03-08T02:30:00-05:00'), \
+             (4, 1, '2026-03-08 07:30:00')",
+        ),
+        (
+            "dt_tie_rev",
+            "(1, 1, '2026-03-08 07:30:00'), \
+             (2, 1, '2026-03-08T02:30:00-05:00'), \
+             (3, 1, '2026-03-08T07:30:00+00:00'), \
+             (4, 1, '2026-03-08T07:30:00Z')",
+        ),
+    ] {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, k Int64, ts DateTime64(3)) \
+             ENGINE = MergeTree ORDER BY (ts, id)"
+        ))
+        .unwrap();
+        db.query(&format!("INSERT INTO {tbl} VALUES {rows_sql}"))
+            .unwrap();
+    }
+
+    let check_raw_min_max = |tbl: &str, phase: &str| {
+        for (label, sql) in [
+            ("global", format!("SELECT min(ts), max(ts) FROM {tbl}")),
+            (
+                "grouped",
+                format!("SELECT min(ts), max(ts) FROM {tbl} GROUP BY k"),
+            ),
+            (
+                "row_fallback_minif_maxif",
+                format!("SELECT minIf(ts, id > 0), maxIf(ts, id > 0) FROM {tbl}"),
+            ),
+        ] {
+            let rows = db.query(&sql).unwrap().rows;
+            assert_eq!(rows.len(), 1, "[{tbl}/{phase}/{label}] expected 1 row");
+            assert_eq!(
+                rows[0][0].as_str(),
+                Some(expected_min),
+                "[{tbl}/{phase}/{label}] raw min(ts) text must break equal-instant ties by bytes"
+            );
+            assert_eq!(
+                rows[0][1].as_str(),
+                Some(expected_max),
+                "[{tbl}/{phase}/{label}] raw max(ts) text must break equal-instant ties by bytes"
+            );
+        }
+    };
+
+    for tbl in ["dt_tie_fwd", "dt_tie_rev"] {
+        check_raw_min_max(tbl, "memtable");
+        db.custom_tables().flush_table(tbl).unwrap();
+        check_raw_min_max(tbl, "flushed");
+        db.custom_tables().compact_table(tbl).unwrap();
+        check_raw_min_max(tbl, "compacted");
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
