@@ -6196,7 +6196,7 @@ pub enum AddColumnPosition {
 /// integer blocks) so zone-map and Top-K pruning work across all precisions while preserving
 /// raw ticks on disk for rollback and level-1 apply compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum TemporalZmMode {
+pub enum TemporalZmMode {
     #[default]
     Legacy,
     CanonicalNs,
@@ -10045,6 +10045,7 @@ pub struct RemoteCtsegEntry {
     pub tde_encrypted: bool,
     pub text_index_object_keys: BTreeMap<u32, String>,
     pub text_index_ts_col_id: Option<u32>,
+    pub temporal_zm_modes: BTreeMap<u32, TemporalZmMode>,
 }
 
 impl RemoteCtsegEntry {
@@ -10070,6 +10071,17 @@ impl RemoteCtsegEntry {
                 "text_index_ts_col_id".into(),
                 JsonValue::Int(ts_cid as i64),
             );
+        }
+        if !self.temporal_zm_modes.is_empty() {
+            let mut zm_map = BTreeMap::new();
+            for (&cid, &mode) in &self.temporal_zm_modes {
+                if let Some(tag) = mode.as_tag() {
+                    zm_map.insert(cid.to_string(), JsonValue::String(tag.into()));
+                }
+            }
+            if !zm_map.is_empty() {
+                m.insert("temporal_zm_modes".into(), JsonValue::Object(zm_map));
+            }
         }
         JsonValue::Object(m)
     }
@@ -10122,6 +10134,17 @@ impl RemoteCtsegEntry {
             .get("text_index_ts_col_id")
             .and_then(|x| x.as_u64())
             .and_then(|u| u32::try_from(u).ok());
+        let mut temporal_zm_modes = BTreeMap::new();
+        if let Some(obj) = v.get("temporal_zm_modes").and_then(|x| x.as_object()) {
+            for (k_str, val) in obj {
+                if let (Ok(cid), Some(tag)) = (k_str.parse::<u32>(), val.as_str()) {
+                    let mode = TemporalZmMode::from_tag(tag);
+                    if mode != TemporalZmMode::Legacy {
+                        temporal_zm_modes.insert(cid, mode);
+                    }
+                }
+            }
+        }
         Ok(Self {
             seg_id,
             object_key,
@@ -10131,6 +10154,7 @@ impl RemoteCtsegEntry {
             tde_encrypted,
             text_index_object_keys,
             text_index_ts_col_id,
+            temporal_zm_modes,
         })
     }
 }
@@ -10396,17 +10420,32 @@ struct TableManifest {
     temporal_zm_modes: BTreeMap<u64, BTreeMap<u32, TemporalZmMode>>,
 }
 
+fn collect_seg_temporal_zm_modes(seg: &CtsegMeta) -> BTreeMap<u32, TemporalZmMode> {
+    let mut cols = BTreeMap::new();
+    for (&cid, ent) in &seg.cols_by_id {
+        if ent.zone_map.is_some() && ent.temporal_zm_mode != TemporalZmMode::Legacy {
+            cols.insert(cid, ent.temporal_zm_mode);
+        }
+    }
+    cols
+}
+
+fn apply_seg_temporal_zm_modes(meta: &mut CtsegMeta, modes: &BTreeMap<u32, TemporalZmMode>) {
+    for (&cid, &mode) in modes {
+        if let Some(ent) = meta.cols_by_id.get_mut(&cid)
+            && ent.zone_map.is_some()
+        {
+            ent.temporal_zm_mode = mode;
+        }
+    }
+}
+
 fn collect_temporal_zm_modes<'a>(
     segments: impl IntoIterator<Item = &'a CtsegMeta>,
 ) -> BTreeMap<u64, BTreeMap<u32, TemporalZmMode>> {
     let mut out = BTreeMap::new();
     for seg in segments {
-        let mut cols = BTreeMap::new();
-        for (&cid, ent) in &seg.cols_by_id {
-            if ent.zone_map.is_some() && ent.temporal_zm_mode != TemporalZmMode::Legacy {
-                cols.insert(cid, ent.temporal_zm_mode);
-            }
-        }
+        let cols = collect_seg_temporal_zm_modes(seg);
         if !cols.is_empty() {
             out.insert(seg.seg_id, cols);
         }
@@ -12126,7 +12165,18 @@ impl CustomTableStore {
         };
 
         let pinned = self.tables.get(table)?;
-        let (schema, local_path, seg_id, row_count, tde_encrypted, dir_crc, text_indexes, min_ts, max_ts) = {
+        let (
+            schema,
+            local_path,
+            seg_id,
+            row_count,
+            tde_encrypted,
+            dir_crc,
+            text_indexes,
+            temporal_zm_modes,
+            min_ts,
+            max_ts,
+        ) = {
             let state = &*pinned;
             if state.segments.len() != 1 {
                 return Err(DbError::Storage(format!(
@@ -12171,6 +12221,7 @@ impl CustomTableStore {
                 seg.tde_encrypted,
                 seg.dir_crc,
                 tidxs,
+                collect_seg_temporal_zm_modes(seg),
                 min_ts,
                 max_ts,
             )
@@ -12251,6 +12302,7 @@ impl CustomTableStore {
                 tde_encrypted,
                 text_index_object_keys,
                 text_index_ts_col_id,
+                temporal_zm_modes,
             },
             ctidx_bytes,
             min_ts,
@@ -12307,6 +12359,7 @@ impl CustomTableStore {
             tde_encrypted: bool,
             dir_crc: u32,
             text_indexes: Vec<(u32, Option<String>, Option<u32>)>,
+            temporal_zm_modes: BTreeMap<u32, TemporalZmMode>,
         }
         struct TableSnap {
             schema: CustomTableSchema,
@@ -12352,6 +12405,7 @@ impl CustomTableStore {
                             tde_encrypted: seg.tde_encrypted,
                             dir_crc: seg.dir_crc,
                             text_indexes,
+                            temporal_zm_modes: collect_seg_temporal_zm_modes(seg),
                         }
                     })
                     .collect();
@@ -12492,6 +12546,7 @@ impl CustomTableStore {
                     tde_encrypted: seg.tde_encrypted,
                     text_index_object_keys,
                     text_index_ts_col_id,
+                    temporal_zm_modes: seg.temporal_zm_modes.clone(),
                 });
             }
 
@@ -12697,7 +12752,7 @@ impl CustomTableStore {
             }
 
             let open_one = |rseg: &RemoteCtsegEntry| {
-                open_ctseg_meta_remote(
+                let mut meta = open_ctseg_meta_remote(
                     Arc::clone(store),
                     rseg.object_key.clone(),
                     rseg.file_len,
@@ -12709,7 +12764,9 @@ impl CustomTableStore {
                     rseg.text_index_ts_col_id,
                     rseg.tde_encrypted,
                     kr.as_ref(),
-                )
+                )?;
+                apply_seg_temporal_zm_modes(&mut meta, &rseg.temporal_zm_modes);
+                Ok(meta)
             };
             // Segments added since the last refresh are independent objects. With two or more,
             // open them together, at most 64 at a time as the initial mount does, so a refresh
@@ -12741,7 +12798,9 @@ impl CustomTableStore {
                             rseg.object_key
                         )));
                     }
-                    segs.push(prev.clone());
+                    let mut reused = prev.clone();
+                    apply_seg_temporal_zm_modes(&mut reused, &rseg.temporal_zm_modes);
+                    segs.push(reused);
                 } else {
                     seg_set_changed = true;
                     let meta = match opened.next() {
@@ -44592,7 +44651,7 @@ fn build_remote_table_states(
             }
         }
         let open_one = |rseg: &RemoteCtsegEntry| -> Result<CtsegMeta> {
-            let meta = open_ctseg_meta_remote(
+            let mut meta = open_ctseg_meta_remote(
                 Arc::clone(store),
                 rseg.object_key.clone(),
                 rseg.file_len,
@@ -44605,6 +44664,7 @@ fn build_remote_table_states(
                 rseg.tde_encrypted,
                 key_ring,
             )?;
+            apply_seg_temporal_zm_modes(&mut meta, &rseg.temporal_zm_modes);
             if rseg.tde_encrypted && !meta.tde_encrypted {
                 return Err(DbError::Corruption(format!(
                     "plaintext downgrade rejected: remote manifest marks .ctseg '{}' as tde_encrypted=true, but segment is unencrypted",

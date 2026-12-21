@@ -705,6 +705,7 @@ fn test_rt1_p0_3_and_rt2_p0_3_remote_publish_collision_drop_recreate_tde_and_man
                 tde_encrypted: false,
                 text_index_object_keys: std::collections::BTreeMap::new(),
                 text_index_ts_col_id: None,
+                temporal_zm_modes: std::collections::BTreeMap::new(),
             }],
         }],
     };
@@ -860,6 +861,7 @@ fn put_single_seg_manifest(
                 tde_encrypted,
                 text_index_object_keys: std::collections::BTreeMap::new(),
                 text_index_ts_col_id: None,
+                temporal_zm_modes: std::collections::BTreeMap::new(),
             }],
         }],
     };
