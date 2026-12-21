@@ -3676,6 +3676,105 @@ impl FencingGuard {
 
 // ── State Machine Snapshot Payload ────────────────────────────────────────────────────────────────
 
+fn encode_lww_tombstones_json(entries: &[(SpanLwwKey, u64)]) -> JsonValue {
+    JsonValue::Array(
+        entries
+            .iter()
+            .map(|(k, ver)| {
+                let mut obj = BTreeMap::new();
+                if !k.tenant_scope.is_empty() {
+                    obj.insert("t".into(), JsonValue::String(k.tenant_scope.clone()));
+                }
+                obj.insert("tr".into(), JsonValue::String(k.trace_id.to_hex()));
+                obj.insert("sp".into(), JsonValue::String(k.span_id.to_hex()));
+                if let Some(ref raw) = k.raw_span_id {
+                    obj.insert("r".into(), JsonValue::String(raw.clone()));
+                }
+                if *ver <= i64::MAX as u64 {
+                    obj.insert("v".into(), JsonValue::Int(*ver as i64));
+                } else {
+                    obj.insert("v".into(), JsonValue::String(ver.to_string()));
+                }
+                JsonValue::Object(obj)
+            })
+            .collect(),
+    )
+}
+
+fn decode_lww_tombstones_json(v: &JsonValue, what: &str) -> Result<Vec<(SpanLwwKey, u64)>> {
+    let Some(raw) = v.get("lww_tombstones") else {
+        return Ok(Vec::new());
+    };
+    let arr = raw.as_array().ok_or_else(|| {
+        DbError::Corruption(format!("{what} lww_tombstones field is not an array"))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let tenant_scope = match item.get("t") {
+            None => String::new(),
+            Some(s) => s
+                .as_str()
+                .ok_or_else(|| {
+                    DbError::Corruption(format!("{what} lww_tombstones entry 't' is not a string"))
+                })?
+                .to_string(),
+        };
+        let tr_hex = item
+            .get("tr")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                DbError::Corruption(format!("{what} lww_tombstones entry missing 'tr'"))
+            })?;
+        let trace_id = TraceId::from_hex(tr_hex).map_err(|_| {
+            DbError::Corruption(format!("{what} lww_tombstones entry has invalid 'tr'"))
+        })?;
+        let sp_hex = item
+            .get("sp")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                DbError::Corruption(format!("{what} lww_tombstones entry missing 'sp'"))
+            })?;
+        let span_id = SpanId::from_hex(sp_hex).map_err(|_| {
+            DbError::Corruption(format!("{what} lww_tombstones entry has invalid 'sp'"))
+        })?;
+        let raw_span_id = match item.get("r") {
+            None => None,
+            Some(s) => Some(
+                s.as_str()
+                    .ok_or_else(|| {
+                        DbError::Corruption(format!(
+                            "{what} lww_tombstones entry 'r' is not a string"
+                        ))
+                    })?
+                    .to_string(),
+            ),
+        };
+        let ver = match item.get("v") {
+            Some(val) => val
+                .as_u64()
+                .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()))
+                .ok_or_else(|| {
+                    DbError::Corruption(format!("{what} lww_tombstones entry has invalid 'v'"))
+                })?,
+            None => {
+                return Err(DbError::Corruption(format!(
+                    "{what} lww_tombstones entry missing 'v'"
+                )));
+            }
+        };
+        out.push((
+            SpanLwwKey {
+                tenant_scope,
+                trace_id,
+                span_id,
+                raw_span_id,
+            },
+            ver,
+        ));
+    }
+    Ok(out)
+}
+
 #[allow(dead_code)]
 struct ShardSnapshotPayload {
     /// Payload format version. A payload without the marker decodes as `1`.
@@ -3692,6 +3791,7 @@ struct ShardSnapshotPayload {
     databases_json: Option<String>,
     mv_catalog_json: Option<String>,
     dictionaries_json: Option<String>,
+    lww_tombstones: Vec<(SpanLwwKey, u64)>,
 }
 
 #[allow(dead_code)]
@@ -3761,6 +3861,12 @@ impl ShardSnapshotPayload {
             m.insert(
                 "dictionaries_state".into(),
                 JsonValue::String(dict_json.clone()),
+            );
+        }
+        if !self.lww_tombstones.is_empty() {
+            m.insert(
+                "lww_tombstones".into(),
+                encode_lww_tombstones_json(&self.lww_tombstones),
             );
         }
         let raw = JsonValue::Object(m).to_canonical_string().into_bytes();
@@ -3871,6 +3977,7 @@ impl ShardSnapshotPayload {
             .get("dictionaries_state")
             .and_then(|x| x.as_str())
             .map(|s| s.to_string());
+        let lww_tombstones = decode_lww_tombstones_json(&v, "multi-raft snapshot")?;
         Ok((
             Self {
                 snapshot_format_version,
@@ -3886,6 +3993,7 @@ impl ShardSnapshotPayload {
                 databases_json,
                 mv_catalog_json,
                 dictionaries_json,
+                lww_tombstones,
             },
             apply_level,
         ))
@@ -4005,6 +4113,9 @@ struct SnapshotStreamChunk {
     /// [`SNAPSHOT_STREAM_CHUNK_V3_TAG`] and is sent only to peers that advertise
     /// [`SNAPSHOT_STREAM_V3_CAPABILITY`].
     catalog_part: Option<SnapshotCatalogPart>,
+    /// Durable LWW span tombstone watermarks `(key, deleted_version)` carried by level-2+
+    /// snapshots so catch-up replicas converge on the exact durable tombstone store.
+    lww_tombstones: Vec<(SpanLwwKey, u64)>,
 }
 
 /// MV catalog and dictionary state split into a definitions document and bounded parts,
@@ -4227,6 +4338,12 @@ impl SnapshotStreamChunk {
                 JsonValue::String(part.json().to_string()),
             );
         }
+        if !self.lww_tombstones.is_empty() {
+            m.insert(
+                "lww_tombstones".into(),
+                encode_lww_tombstones_json(&self.lww_tombstones),
+            );
+        }
         JsonValue::Object(m).to_canonical_string().into_bytes()
     }
 }
@@ -4447,6 +4564,7 @@ impl SnapshotStreamChunk {
                     .collect()
             })
             .unwrap_or_default();
+        let lww_tombstones = decode_lww_tombstones_json(&v, "stream snapshot chunk")?;
         let chunk = Self {
             snapshot_format_version,
             shard_id,
@@ -4466,6 +4584,7 @@ impl SnapshotStreamChunk {
             dictionaries_json,
             active_features,
             catalog_part,
+            lww_tombstones,
         };
         Ok(Some((chunk, stamped_level)))
     }
@@ -4561,6 +4680,7 @@ fn legacy_catalog_chunks_from_parts(
             dictionaries_json,
             active_features: template.active_features.clone(),
             catalog_part: None,
+            lww_tombstones: Vec::new(),
         };
         let raw = chunk.to_raw_json_at_level(template_apply_level);
         if raw.len() > max_raw_bytes {
@@ -6108,6 +6228,9 @@ struct PendingStreamInstall {
     /// Sequence numbers of staged chunks that carry spans or scores, replayed in this order
     /// once the last chunk has arrived (`TRA-15`).
     data_chunks: Vec<usize>,
+    /// Sequence numbers of staged chunks that carry durable LWW tombstones, replayed once the
+    /// last chunk has arrived.
+    tombstone_chunks: Vec<usize>,
     fencing_term: u64,
     fencing_leader_id: u64,
     apply_level: u32,
@@ -6263,6 +6386,9 @@ impl ShardRaftGroup {
                     }
                     for sc in &snap.scores {
                         rebuilt.insert(sc.trace_id);
+                    }
+                    for (k, _) in &snap.lww_tombstones {
+                        rebuilt.insert(k.trace_id);
                     }
                 }
                 for e in &raft_node.log {
@@ -7924,7 +8050,11 @@ impl ShardRaftGroup {
                 // 3. Reconcile ONLY this shard's owned traces in local TrajectDb atomically under
                 // both locks BEFORE committing Raft snapshot metadata (if DB install fails, Raft
                 // state remains untouched; other shard groups sharing `self.db` are NEVER touched!).
-                let next_owned = self.install_snapshot_into_db(&parsed, &rt.owned_traces)?;
+                let next_owned = self.install_snapshot_into_db_at_level(
+                    &parsed,
+                    &rt.owned_traces,
+                    snap_apply_level,
+                )?;
                 let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
                 if req.term >= rt.node.current_term {
                     rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
@@ -8104,6 +8234,7 @@ impl ShardRaftGroup {
                     catalog_chunks: Vec::new(),
                     keyed_chunks: Vec::new(),
                     data_chunks: Vec::new(),
+                    tombstone_chunks: Vec::new(),
                     fencing_term: chunk.fencing_term,
                     fencing_leader_id: chunk.fencing_leader_id,
                     apply_level: chunk_apply_level,
@@ -8170,6 +8301,9 @@ impl ShardRaftGroup {
         if !chunk.spans.is_empty() || !chunk.scores.is_empty() {
             session.data_chunks.push(chunk.chunk_seq);
         }
+        if !chunk.lww_tombstones.is_empty() {
+            session.tombstone_chunks.push(chunk.chunk_seq);
+        }
 
         // Track trace ownership and the snapshot's keys now, but keep every write staged until
         // the last chunk: a sender that disconnects or is superseded must not leave a partial
@@ -8182,6 +8316,9 @@ impl ShardRaftGroup {
         for sc in &chunk.scores {
             session.seen_traces.insert(sc.trace_id);
             session.seen_eval_keys.insert(snapshot_score_key(sc));
+        }
+        for (k, _) in &chunk.lww_tombstones {
+            session.seen_traces.insert(k.trace_id);
         }
         // Every chunk of a stream carries the same activated features and shard apply level;
         // the last one installs them.
@@ -8281,6 +8418,29 @@ impl ShardRaftGroup {
 
             for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
                 self.db.purge_trace_except(tid, Some(&session.seen_eval_keys))?;
+            }
+
+            // Reconcile durable LWW tombstones for this shard BEFORE replaying data chunks so
+            // stale local tombstones never reject live snapshot rows and snapshot tombstones are
+            // checkpointed to disk before Raft commits snapshot metadata.
+            if session.apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+                let mut snap_tombs: HashMap<SpanLwwKey, u64> = HashMap::new();
+                for &seq in &session.tombstone_chunks {
+                    let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                    for (k, v) in part.lww_tombstones {
+                        snap_tombs
+                            .entry(k)
+                            .and_modify(|cur| *cur = (*cur).max(v))
+                            .or_insert(v);
+                    }
+                }
+                let mut tomb_traces: HashSet<TraceId> = rt.owned_traces.clone();
+                tomb_traces.extend(session.seen_traces.iter().copied());
+                self.db.replace_shard_lww_tombstones_from_snapshot(
+                    &tomb_traces,
+                    &snap_tombs,
+                    session.apply_level,
+                )?;
             }
 
             // Spans and scores replay after the purge, so the surviving spans of a partially
@@ -8525,10 +8685,24 @@ impl ShardRaftGroup {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn install_snapshot_into_db(
         &self,
         snap: &ShardSnapshotPayload,
         owned_traces: &HashSet<TraceId>,
+    ) -> Result<HashSet<TraceId>> {
+        self.install_snapshot_into_db_at_level(
+            snap,
+            owned_traces,
+            crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+        )
+    }
+
+    fn install_snapshot_into_db_at_level(
+        &self,
+        snap: &ShardSnapshotPayload,
+        owned_traces: &HashSet<TraceId>,
+        snap_apply_level: u32,
     ) -> Result<HashSet<TraceId>> {
         // Reconcile STRICTLY within this shard's trace ownership (`owned_traces ∪ snap_all_traces`)
         // at exact `SpanLwwKey` granularity (tenant_scope + trace_id + span_id + raw_span_id) so:
@@ -8556,6 +8730,9 @@ impl ShardRaftGroup {
         let snap_score_traces: HashSet<TraceId> = snap.scores.iter().map(|s| s.trace_id).collect();
         let mut snap_all_traces: HashSet<TraceId> = snap_span_traces.clone();
         snap_all_traces.extend(snap_score_traces.iter().copied());
+        for (k, _) in &snap.lww_tombstones {
+            snap_all_traces.insert(k.trace_id);
+        }
 
         let existing_spans = export_all_hydrated_spans(&self.db)?;
         let mut existing_keys: HashSet<SpanLwwKey> =
@@ -8607,6 +8784,23 @@ impl ShardRaftGroup {
             for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
                 self.db.purge_trace_except(tid, Some(&seen_eval_keys))?;
             }
+        }
+
+        if snap_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+            let mut snap_tombs: HashMap<SpanLwwKey, u64> = HashMap::new();
+            for (k, v) in &snap.lww_tombstones {
+                snap_tombs
+                    .entry(k.clone())
+                    .and_modify(|cur| *cur = (*cur).max(*v))
+                    .or_insert(*v);
+            }
+            let mut tomb_traces: HashSet<TraceId> = owned_traces.clone();
+            tomb_traces.extend(snap_all_traces.iter().copied());
+            self.db.replace_shard_lww_tombstones_from_snapshot(
+                &tomb_traces,
+                &snap_tombs,
+                snap_apply_level,
+            )?;
         }
 
         // Insert spans missing locally PLUS surviving spans from any purged partial-delete trace!
@@ -9154,9 +9348,6 @@ impl ShardRaftGroup {
         // its TTL cutoff and delete-row rule from the entry.
         let _apply_level =
             crate::cluster::apply_level::ApplyLevelScope::enter(envelope.apply_level);
-        if envelope.apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
-            self.db.drain_legacy_lww_tombstones_if_durable()?;
-        }
         let _semantics_level = ScopedRaftApplySemanticsLevel::enter(envelope.semantics_level);
         // Image and edge-sync owners are recorded only for entries the leader marked.
         let _owner_resolved = ScopedRaftApplyOwnerResolved::enter(envelope.owner_resolved);
@@ -19586,6 +19777,7 @@ fn compact_snapshot_io(
          builtin_schema_extensions_json: Option<String>,
          databases_json: Option<String>,
          catalog_part: Option<SnapshotCatalogPart>,
+         lww_tombstones: Vec<(SpanLwwKey, u64)>,
          seq: usize|
          -> Result<()> {
             // Every chunk carries at least the keyed-delete format that upgraded followers
@@ -19619,6 +19811,7 @@ fn compact_snapshot_io(
                 dictionaries_json: None,
                 active_features: active_features.clone(),
                 catalog_part,
+                lww_tombstones,
             };
             let bytes = chunk.to_bytes_at_level(Some(snapshot_apply_level));
             let disk_bytes = encrypt_snapshot_chunk_for_disk(
@@ -19667,6 +19860,7 @@ fn compact_snapshot_io(
             None,
             None,
             None,
+            Vec::new(),
             seq,
         )
     };
@@ -19832,6 +20026,32 @@ fn compact_snapshot_io(
         Ok(())
     })?;
 
+    // Stream durable LWW span tombstones for this shard in bounded ~1 MiB chunks on level-2+
+    // snapshots so followers catching up via snapshot converge on the exact durable store.
+    if snapshot_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+        const SNAPSHOT_STREAM_TOMBSTONE_CHUNK_RAW_BYTES: usize = 1024 * 1024;
+        db.stream_durable_lww_tombstones_chunks(
+            &owned_traces,
+            SNAPSHOT_STREAM_TOMBSTONE_CHUNK_RAW_BYTES,
+            |batch| {
+                write_chunk_file_with_catalog(
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    batch,
+                    chunk_count,
+                )?;
+                chunk_count += 1;
+                Ok(())
+            },
+        )?;
+    }
+
     // Emit each catalog component in its own dedicated chunk so large MV state, dictionaries,
     // databases, and built-in schema extensions never share a single combined chunk budget.
     let builtin_ext_json = db.export_builtin_schema_extensions_json()?;
@@ -19845,6 +20065,7 @@ fn compact_snapshot_io(
         Some(builtin_ext_json),
         Some(databases_json),
         None,
+        Vec::new(),
         chunk_count,
     )?;
     chunk_count += 1;
@@ -19863,6 +20084,7 @@ fn compact_snapshot_io(
             None,
             None,
             Some(part),
+            Vec::new(),
             chunk_count,
         )?;
         chunk_count += 1;
@@ -20598,6 +20820,7 @@ mod tests {
             dictionaries_json: None,
             active_features: BTreeMap::new(),
             catalog_part: None,
+            lww_tombstones: Vec::new(),
         };
         InstallSnapshotReq {
             term,
@@ -20796,6 +21019,7 @@ mod tests {
                         keyed_tables_json: None, builtin_schema_extensions_json: None,
                         databases_json: None, mv_catalog_json: None, dictionaries_json: None,
                         active_features: BTreeMap::new(), catalog_part: None,
+                        lww_tombstones: Vec::new(),
                     }
                     .to_bytes()
                 } else {
@@ -20807,6 +21031,7 @@ mod tests {
                         custom_tables_json: None, keyed_tables_json: None,
                         builtin_schema_extensions_json: None, databases_json: None,
                         mv_catalog_json: None, dictionaries_json: None,
+                        lww_tombstones: Vec::new(),
                     }
                     .to_bytes()
                 }
@@ -23266,6 +23491,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(), catalog_part: None,
+                    lww_tombstones: Vec::new(),
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -23280,6 +23506,7 @@ mod tests {
                     custom_tables_json: None, keyed_tables_json: None,
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
+                    lww_tombstones: Vec::new(),
                 };
                 group.install_snapshot_into_db(&snap, &HashSet::new())?;
             }
@@ -23340,6 +23567,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(), catalog_part: None,
+                    lww_tombstones: Vec::new(),
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -23354,6 +23582,7 @@ mod tests {
                     custom_tables_json: None, keyed_tables_json: None,
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
+                    lww_tombstones: Vec::new(),
                 };
                 group.install_snapshot_into_db(&snap, &HashSet::new())?;
             }
@@ -23399,6 +23628,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(), catalog_part: None,
+                    lww_tombstones: Vec::new(),
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -23413,6 +23643,7 @@ mod tests {
                     spans: Vec::new(), scores: Vec::new(), custom_tables_json: None, keyed_tables_json,
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
+                    lww_tombstones: Vec::new(),
                 };
                 group.install_snapshot_into_db(&snap, &HashSet::from([tid]))?;
                 assert!(db.get_trace_spans(&tid)?.is_empty());
@@ -23505,6 +23736,7 @@ mod tests {
             builtin_schema_extensions_json: None, databases_json: None,
             mv_catalog_json: None, dictionaries_json: None,
             active_features: BTreeMap::new(), catalog_part: None,
+            lww_tombstones: Vec::new(),
         };
         let req = InstallSnapshotReq {
             term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -23622,6 +23854,7 @@ mod tests {
                 builtin_schema_extensions_json: None, databases_json: None,
                 mv_catalog_json: None, dictionaries_json: None,
                 snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                lww_tombstones: Vec::new(),
             };
             group.install_snapshot_into_db(&snap, &HashSet::from([k_tid]))?;
             let after = db.stats()?;
@@ -23697,6 +23930,7 @@ mod tests {
                 builtin_schema_extensions_json: None, databases_json: None,
                 mv_catalog_json: None, dictionaries_json: None,
                 active_features: BTreeMap::new(), catalog_part: None,
+                lww_tombstones: Vec::new(),
             };
             InstallSnapshotReq {
                 term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -23824,6 +24058,7 @@ mod tests {
             builtin_schema_extensions_json: None, databases_json: None,
             mv_catalog_json: None, dictionaries_json: None, active_features: BTreeMap::new(),
             catalog_part,
+            lww_tombstones: Vec::new(),
         };
         // A receiver that only knows the v2 tag cannot read a chunk that carries a part.
         let raw = String::from_utf8(chunk(1, Some(parts[0].clone())).to_raw_json()).unwrap();
@@ -25982,6 +26217,7 @@ mod tests {
                     databases_json: None, mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(),
                     catalog_part: None,
+                    lww_tombstones: Vec::new(),
                 }
                 .to_bytes()
             } else {
@@ -25993,6 +26229,7 @@ mod tests {
                     custom_tables_json: None, keyed_tables_json: None,
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
+                    lww_tombstones: Vec::new(),
                 }
                 .to_bytes()
             };
@@ -26152,6 +26389,7 @@ mod tests {
             custom_tables_json: None, keyed_tables_json: None,
             builtin_schema_extensions_json: None, databases_json: None,
             mv_catalog_json: None, dictionaries_json: None,
+            lww_tombstones: Vec::new(),
         }
         .to_bytes();
         assert_eq!(
@@ -28053,6 +28291,7 @@ mod tests {
             mv_catalog_json: None, dictionaries_json: None,
             active_features: features.iter().map(|(f, i)| ((*f).to_string(), *i)).collect(),
             catalog_part: None,
+            lww_tombstones: Vec::new(),
         };
         // A feature this build does not apply is left out on decode.
         let decoded = SnapshotStreamChunk::try_from_bytes(
@@ -37307,6 +37546,7 @@ mod tests {
             dictionaries_json: None,
             active_features: BTreeMap::new(),
             catalog_part: None,
+            lww_tombstones: Vec::new(),
         };
         let repair_req = InstallSnapshotReq {
             term: 1,
@@ -41655,5 +41895,179 @@ mod routed_replication_tests {
         node.set_partitioned(false);
         node.stop();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_level_2_single_payload_snapshot_transfers_and_reconciles_lww_tombstones() -> Result<()> {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_LOG_KEY, APPLY_LEVEL_MIN, LEVEL_DURABLE_LWW_TOMBSTONES,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_lvl2_single_snap_tombs_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            7,
+            1,
+            "127.0.0.1:0",
+            HashMap::from([(2, "127.0.0.1:1".into())]),
+            dir.join("raft"),
+            Arc::clone(&db),
+        ))?;
+        assert_eq!(group.apply_level(), APPLY_LEVEL_MIN);
+
+        let tid_snap = TraceId::new_random();
+        let sid_snap = SpanId::new_random();
+        let key_snap = SpanLwwKey {
+            tenant_scope: "tenant_a".into(),
+            trace_id: tid_snap,
+            span_id: sid_snap,
+            raw_span_id: None,
+        };
+        // Encode a single-payload level-2 snapshot carrying `key_snap -> 5`.
+        let snap = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 7,
+            applied_index: 4,
+            fencing_term: 1,
+            fencing_leader_id: 2,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: vec![(key_snap.clone(), 5)],
+        };
+        let mut raw_val = {
+            let bytes = snap.to_bytes();
+            let raw = if bytes.starts_with(SNAPSHOT_LZ4_MAGIC) {
+                crate::codec::lz4::decompress_bounded(
+                    &bytes[SNAPSHOT_LZ4_MAGIC.len()..],
+                    MAX_UNCOMPRESSED_SNAPSHOT_BYTES,
+                )?
+            } else {
+                bytes
+            };
+            json::parse(std::str::from_utf8(&raw).unwrap())?
+        };
+        if let JsonValue::Object(ref mut m) = raw_val {
+            m.insert(
+                APPLY_LEVEL_LOG_KEY.into(),
+                JsonValue::Int(i64::from(LEVEL_DURABLE_LWW_TOMBSTONES)),
+            );
+        }
+        let req = InstallSnapshotReq {
+            term: 1,
+            leader_id: 2,
+            last_included_index: 4,
+            last_included_term: 1,
+            data: raw_val.to_canonical_string().into_bytes(),
+        };
+        assert!(group.handle_install_snapshot(&req)?.success);
+        assert_eq!(group.apply_level(), LEVEL_DURABLE_LWW_TOMBSTONES);
+        {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DURABLE_LWW_TOMBSTONES);
+            assert!(db.use_durable_lww_tombstones_for_test());
+        }
+        // Stale v4 must be rejected by the transferred durable tombstone, while v6 supersedes it.
+        let mut stale = Span {
+            trace_id: tid_snap,
+            span_id: sid_snap,
+            name: "stale_v4".into(),
+            start_ns: 1_000,
+            end_ns: 1_100,
+            ..Span::default()
+        };
+        stale.attributes.insert("_version".into(), JsonValue::Int(4));
+        stale
+            .attributes
+            .insert("__trajectdb_rls_scope".into(), JsonValue::String("tenant_a".into()));
+        assert_eq!(db.ingest_spans_lww(vec![stale])?, 0);
+
+        // A second level-2 snapshot without `key_snap` reconciles it away for shard 7's trace
+        // while preserving another shard's tombstone untouched.
+        let other_tid = TraceId::new_random();
+        let other_sid = SpanId::new_random();
+        let other_key = SpanLwwKey {
+            tenant_scope: String::new(),
+            trace_id: other_tid,
+            span_id: other_sid,
+            raw_span_id: None,
+        };
+        {
+            let mut inner = db.inner.write().unwrap();
+            let kr = inner.config.resolved_key_ring();
+            inner
+                .lww_tombstones
+                .record_tombstone(&other_key, 9, 0, kr.as_ref())?;
+        }
+        let snap2 = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 7,
+            applied_index: 8,
+            fencing_term: 1,
+            fencing_leader_id: 2,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+        };
+        let mut raw_val2 = {
+            let bytes = snap2.to_bytes();
+            let raw = if bytes.starts_with(SNAPSHOT_LZ4_MAGIC) {
+                crate::codec::lz4::decompress_bounded(
+                    &bytes[SNAPSHOT_LZ4_MAGIC.len()..],
+                    MAX_UNCOMPRESSED_SNAPSHOT_BYTES,
+                )?
+            } else {
+                bytes
+            };
+            json::parse(std::str::from_utf8(&raw).unwrap())?
+        };
+        if let JsonValue::Object(ref mut m) = raw_val2 {
+            m.insert(
+                APPLY_LEVEL_LOG_KEY.into(),
+                JsonValue::Int(i64::from(LEVEL_DURABLE_LWW_TOMBSTONES)),
+            );
+        }
+        let req2 = InstallSnapshotReq {
+            term: 1,
+            leader_id: 2,
+            last_included_index: 8,
+            last_included_term: 1,
+            data: raw_val2.to_canonical_string().into_bytes(),
+        };
+        assert!(group.handle_install_snapshot(&req2)?.success);
+        {
+            let inner = db.inner.read().unwrap();
+            let kr = inner.config.resolved_key_ring();
+            assert_eq!(
+                inner.lww_tombstones.get(&key_snap, kr.as_ref())?,
+                None,
+                "snapshot without key_snap must clear shard 7's stale tombstone"
+            );
+            assert_eq!(
+                inner.lww_tombstones.get(&other_key, kr.as_ref())?,
+                Some(9),
+                "other shard's durable tombstone must remain untouched"
+            );
+        }
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

@@ -2686,8 +2686,8 @@ fn multi_raft_live_level2_adoption_enables_durable_tombstones_without_restart() 
         drop(group);
     }
 
-    // Reopen and verify BOTH the migrated level-1 tombstone and the new level-2 tombstone
-    // survive restart and reject stale v1 spans.
+    // Reopen and verify the level-2 durable tombstone survives restart and rejects stale v1,
+    // while the volatile level-1 in-memory tombstone was NOT seeded into durable storage.
     {
         let db = open_db();
         let stale_legacy = mk_span(
@@ -2710,17 +2710,23 @@ fn multi_raft_live_level2_adoption_enables_durable_tombstones_without_restart() 
             Some(1),
             None,
         );
-        assert_eq!(db.ingest_spans_lww(vec![stale_legacy, stale_lvl2]).unwrap(), 0);
+        assert_eq!(
+            db.ingest_spans_lww(vec![stale_legacy, stale_lvl2]).unwrap(),
+            1,
+            "only the level-2 tombstone must survive durably; level-1 volatile state must not seed durable store"
+        );
         let sql = db
             .query(&format!(
                 "SELECT span_id FROM spans WHERE span_id IN ('{sid_legacy_hex}', '{sid_lvl2_hex}')"
             ))
             .unwrap();
-        assert!(
-            sql.rows.is_empty(),
-            "migrated legacy and level-2 tombstones must hide stale v1 after restart: {:?}",
+        assert_eq!(
+            sql.rows.len(),
+            1,
+            "level-2 tombstone must hide stale v1 after restart while unseeded level-1 key converges: {:?}",
             sql.rows
         );
+        assert_eq!(sql.rows[0][0].as_str(), Some(sid_legacy_hex.as_str()));
     }
 }
 
@@ -2774,12 +2780,13 @@ fn multi_raft_level2_snapshot_install_enables_durable_tombstones_without_restart
         (node, db, db_dir)
     };
 
-    // Start all 3 nodes so the cluster adopts level 2, then take node 3 down, compact a
-    // level-2 snapshot on the leader, and rejoin a fresh node 3 at level 1 so it catches up
+    // Start all 3 nodes so the cluster adopts level 2, then take node 3 down, apply and flush a
+    // level-2 LWW delete (pruning WAL so only durable `lww_tombstones` holds it), compact a
+    // level-2 snapshot on the surviving quorum, and rejoin a wiped node 3 so it catches up
     // strictly via a level-2 snapshot install.
-    let (n1, _db1, _) = spawn_node(1, &addrs[0].1);
-    let (n2, _db2, _) = spawn_node(2, &addrs[1].1);
-    let (n3_init, _db3_init, _) = spawn_node(3, &addrs[2].1);
+    let (n1, db1, _) = spawn_node(1, &addrs[0].1);
+    let (n2, db2, _) = spawn_node(2, &addrs[1].1);
+    let (n3_init, db3_init, _) = spawn_node(3, &addrs[2].1);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while [&n1, &n2, &n3_init].iter().any(|n| {
@@ -2794,13 +2801,13 @@ fn multi_raft_level2_snapshot_install_enables_durable_tombstones_without_restart
 
     // Take node 3 offline and wipe its state so it rejoins fresh at level 1.
     n3_init.stop();
-    drop(_db3_init);
-    let _ = fs::remove_dir_all(tmp.path().join("node_3"));
-    let _ = fs::remove_dir_all(tmp.path().join("db_3"));
+    drop(db3_init);
+    fs::remove_dir_all(tmp.path().join("node_3")).expect("remove node_3 dir");
+    fs::remove_dir_all(tmp.path().join("db_3")).expect("remove db_3 dir");
 
-    // Commit a span batch on the remaining 2-node quorum and force snapshot compaction on
-    // both surviving nodes so whichever leads must stream a level-2 snapshot to node 3.
     let tid = TraceId::new_random();
+    let sid_snap_del = SpanId::new_random();
+    let sid_snap_del_hex = sid_snap_del.to_hex();
     let sid1 = SpanId::new_random();
     let sid2 = SpanId::new_random();
     let sid2_hex = sid2.to_hex();
@@ -2822,22 +2829,41 @@ fn multi_raft_level2_snapshot_install_enables_durable_tombstones_without_restart
             std::thread::sleep(Duration::from_millis(30));
         }
     };
+    let wait_quorum_applied = |target: u64| {
+        let dl = Instant::now() + Duration::from_secs(10);
+        while [&n1, &n2].iter().any(|n| {
+            n.shard_status(0)
+                .map(|s| s.last_applied)
+                .unwrap_or(0)
+                < target
+        }) {
+            assert!(Instant::now() < dl, "timed out waiting for quorum apply {target}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
 
-    let idx1 = commit_span(&mk_span(tid, sid1, "u1", "before_snap", None, 1_000, Some(1), None));
-    let dl = Instant::now() + Duration::from_secs(10);
-    while [&n1, &n2].iter().any(|n| {
-        n.shard_status(0)
-            .map(|s| s.last_applied)
-            .unwrap_or(0)
-            < idx1
-    }) {
-        assert!(Instant::now() < dl, "timed out waiting for quorum apply");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _ = n1.force_compact_snapshot(0);
-    let _ = n2.force_compact_snapshot(0);
+    // 1. Ingest live v1 for `sid_snap_del` and flush, then commit level-2 delete v2 and flush so
+    //    the WAL is pruned and ONLY durable `lww_tombstones` retains `sid_snap_del -> 2`.
+    let idx_v1 = commit_span(&mk_span(tid, sid_snap_del, "u1", "snap_del_v1", None, 1_000, Some(1), None));
+    wait_quorum_applied(idx_v1);
+    db1.flush().unwrap();
+    db2.flush().unwrap();
 
-    // Rejoin fresh node 3 (starts at level 1 -> catches up via level-2 snapshot without restart).
+    let idx_tomb = commit_span(&mk_span(tid, sid_snap_del, "u1", "snap_del_v2", None, 1_500, Some(2), Some(1)));
+    wait_quorum_applied(idx_tomb);
+    db1.flush().unwrap();
+    db2.flush().unwrap();
+
+    let idx1 = commit_span(&mk_span(tid, sid1, "u1", "before_snap", None, 2_000, Some(1), None));
+    wait_quorum_applied(idx1);
+
+    // Compact snapshot on BOTH surviving nodes and assert both actually compacted up to `idx1`.
+    let snap1 = n1.force_compact_snapshot(0).expect("force_compact_snapshot n1");
+    let snap2 = n2.force_compact_snapshot(0).expect("force_compact_snapshot n2");
+    assert!(snap1 >= idx1, "n1 snapshot index {snap1} < {idx1}");
+    assert!(snap2 >= idx1, "n2 snapshot index {snap2} < {idx1}");
+
+    // Rejoin wiped node 3 (starts at level 1 -> catches up via level-2 snapshot without restart).
     let (n3, db3, db3_dir) = spawn_node(3, &addrs[2].1);
     let dl2 = Instant::now() + Duration::from_secs(15);
     while n3
@@ -2853,7 +2879,8 @@ fn multi_raft_level2_snapshot_install_enables_durable_tombstones_without_restart
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // Without any restart, follower 3 must now have durable LWW tombstones active!
+    // Without any restart, follower 3 must have durable LWW tombstones active AND must already
+    // hold the transferred durable tombstone for `sid_snap_del`!
     {
         let _l2 = ApplyLevelScope::enter(LEVEL_DURABLE_LWW_TOMBSTONES);
         assert!(
@@ -2861,10 +2888,47 @@ fn multi_raft_level2_snapshot_install_enables_durable_tombstones_without_restart
             "follower caught up via level-2 snapshot must enable durable LWW tombstones without restart"
         );
     }
+    assert!(
+        db3_dir.join("lww_tombstones").exists(),
+        "level-2 snapshot install must checkpoint transferred durable tombstones immediately"
+    );
 
-    // Commit a level-2 LWW tombstone after snapshot catch-up and verify follower 3 persists it
-    // to durable `lww_tombstones` without restarting.
-    let idx_del = commit_span(&mk_span(tid, sid2, "u1", "after_snap_del", None, 2_000, Some(2), Some(1)));
+    // Commit a stale v1 for `sid_snap_del` through Raft at level 2: ALL 3 nodes (including
+    // snapshot-installed node 3!) must reject it and converge with 0 rows for `sid_snap_del`.
+    let idx_stale = commit_span(&mk_span(
+        tid,
+        sid_snap_del,
+        "u1",
+        "stale_v1_after_snap",
+        None,
+        2_500,
+        Some(1),
+        None,
+    ));
+    let dl_stale = Instant::now() + Duration::from_secs(10);
+    while [&n1, &n2, &n3].iter().any(|n| {
+        n.shard_status(0)
+            .map(|s| s.last_applied)
+            .unwrap_or(0)
+            < idx_stale
+    }) {
+        assert!(Instant::now() < dl_stale, "cluster did not apply stale v1 entry");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    for (idx, db) in [&db1, &db2, &db3].iter().enumerate() {
+        let rows = db
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_snap_del_hex}'"))
+            .unwrap()
+            .rows;
+        assert!(
+            rows.is_empty(),
+            "node {} must reject stale v1 for snapshot-transferred durable tombstone {sid_snap_del_hex}: {rows:?}",
+            idx + 1
+        );
+    }
+
+    // Commit a post-snapshot level-2 LWW tombstone and verify follower 3 persists it without restart.
+    let idx_del = commit_span(&mk_span(tid, sid2, "u1", "after_snap_del", None, 3_000, Some(2), Some(1)));
     let dl3 = Instant::now() + Duration::from_secs(10);
     while n3
         .shard_status(0)
@@ -2875,12 +2939,8 @@ fn multi_raft_level2_snapshot_install_enables_durable_tombstones_without_restart
         std::thread::sleep(Duration::from_millis(25));
     }
     db3.flush().unwrap();
-    assert!(
-        db3_dir.join("lww_tombstones").exists(),
-        "follower 3 must persist durable lww_tombstones after level-2 snapshot catch-up"
-    );
     assert_eq!(
-        db3.ingest_spans_lww(vec![mk_span(tid, sid2, "u1", "stale_v1", None, 3_000, Some(1), None)])
+        db3.ingest_spans_lww(vec![mk_span(tid, sid2, "u1", "stale_v1", None, 3_500, Some(1), None)])
             .unwrap(),
         0,
         "stale v1 for {sid2_hex} must be rejected by follower 3's durable tombstone store"
@@ -2892,15 +2952,12 @@ fn multi_raft_level2_snapshot_install_enables_durable_tombstones_without_restart
 }
 
 #[test]
-fn multi_raft_reopened_level2_replica_drains_late_level1_tombstones_on_level2_entry() {
-    use trajectdb::cluster::apply_level::{
-        encode_apply_level_state, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
-        LEVEL_DURABLE_LWW_TOMBSTONES,
-    };
+fn multi_raft_level2_adoption_converges_restarted_and_running_replicas() {
+    use trajectdb::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_DURABLE_LWW_TOMBSTONES};
     use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
     use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
 
-    let tmp = TempDirGuard::new("mr_reopen_lvl2_late_lvl1");
+    let tmp = TempDirGuard::new("mr_lvl2_adopt_converge");
     let open_db = |db_dir: &Path| {
         let mut cfg = DbConfig::new(db_dir);
         cfg.vector_dim = 4;
@@ -2921,143 +2978,213 @@ fn multi_raft_reopened_level2_replica_drains_late_level1_tombstones_on_level2_en
     };
 
     let tid = TraceId::new_random();
-    let sid_late = SpanId::new_random();
-    let sid_late_hex = sid_late.to_hex();
-    let sid_other = SpanId::new_random();
+    let sid_k1 = SpanId::new_random();
+    let sid_k1_hex = sid_k1.to_hex();
+    let sid_k2 = SpanId::new_random();
+    let sid_k2_hex = sid_k2.to_hex();
 
-    let v2_late_del = mk_span(tid, sid_late, "u1", "late_l1_del", None, 1_000, Some(2), Some(1));
-    let v1_other = mk_span(tid, sid_other, "u1", "l2_live", None, 2_000, Some(1), None);
+    let k1_v1 = mk_span(tid, sid_k1, "u1", "k1_v1", None, 1_000, Some(1), None);
+    let k1_v2_del = mk_span(tid, sid_k1, "u1", "k1_del", None, 2_000, Some(2), Some(1));
+    let k1_stale_v1 = mk_span(tid, sid_k1, "u1", "k1_stale_v1", None, 3_000, Some(1), None);
+    let k2_v1 = mk_span(tid, sid_k2, "u1", "k2_v1", None, 4_000, Some(1), None);
+    let k2_v2_del = mk_span(tid, sid_k2, "u1", "k2_del", None, 5_000, Some(2), Some(1));
+    let k2_stale_v1 = mk_span(tid, sid_k2, "u1", "k2_stale_v1", None, 6_000, Some(1), None);
 
-    // Replica A: pre-record `apply_level.state = active_level=2` and reopen so `durable_lww_tombstones`
-    // is already `true` at open before it applies a queued level-1 entry, followed by a level-2 entry.
     let db_a_dir = tmp.path().join("replica_a/db");
     let raft_a_dir = tmp.path().join("replica_a/raft");
-    let shard_a_dir = raft_a_dir.join("multi_raft").join("shard_0");
-    fs::create_dir_all(&shard_a_dir).unwrap();
-    fs::write(
-        shard_a_dir.join(APPLY_LEVEL_STATE_FILE),
-        encode_apply_level_state(LEVEL_DURABLE_LWW_TOMBSTONES),
-    )
-    .unwrap();
-
-    // Replica B: starts at level 1 (never restarted), applies the same level-1 entry, then
-    // adopts level 2 and applies the same level-2 entry.
     let db_b_dir = tmp.path().join("replica_b/db");
     let raft_b_dir = tmp.path().join("replica_b/raft");
 
-    {
-        let db_a = open_db(&db_a_dir);
-        let group_a = open_group(&raft_a_dir, Arc::clone(&db_a));
-        assert_eq!(group_a.apply_level(), LEVEL_DURABLE_LWW_TOMBSTONES);
+    let mut db_a = open_db(&db_a_dir);
+    let mut group_a = open_group(&raft_a_dir, Arc::clone(&db_a));
+    let db_b = open_db(&db_b_dir);
+    let group_b = open_group(&raft_b_dir, Arc::clone(&db_b));
+    assert_eq!(group_a.apply_level(), APPLY_LEVEL_MIN);
+    assert_eq!(group_b.apply_level(), APPLY_LEVEL_MIN);
 
-        let db_b = open_db(&db_b_dir);
-        let group_b = open_group(&raft_b_dir, Arc::clone(&db_b));
-        assert_eq!(group_b.apply_level(), APPLY_LEVEL_MIN);
-
-        // Entry 1 (level 1): both replicas write the tombstone into `legacy_lww_tombstones`.
-        let ae1 = AppendEntriesReq {
+    // 1. Entry 1 (level 1): live K1 v1 -> flushed to segment on both replicas.
+    let ae1 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        leader_commit: 1,
+        entries: vec![RaftLogEntry {
+            index: 1,
             term: 1,
-            leader_id: 2,
-            prev_log_index: 0,
-            prev_log_term: 0,
-            leader_commit: 1,
-            entries: vec![RaftLogEntry {
-                index: 1,
-                term: 1,
-                command: stamp_cmd_apply_level(
-                    &MultiRaftCmd::from_spans(1, &[v2_late_del]),
-                    APPLY_LEVEL_MIN,
-                ),
-            }],
-        };
-        assert!(group_a.handle_append_entries(&ae1).unwrap().success);
-        assert!(group_b.handle_append_entries(&ae1).unwrap().success);
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::from_spans(1, std::slice::from_ref(&k1_v1)),
+                APPLY_LEVEL_MIN,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae1).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae1).unwrap().success);
+    db_a.flush().unwrap();
+    db_b.flush().unwrap();
 
-        // Entry 2 on replica B: AdoptApplyLevel(2); Entry 2 on replica A: directly apply a
-        // level-2 entry (no AdoptApplyLevel needed) to verify BOTH the AdoptApplyLevel hook
-        // and the first-level-2-entry drain hook migrate `legacy_lww_tombstones` into durable storage.
-        let ae2_adopt = AppendEntriesReq {
+    // 2. Entry 2 (level 1): delete K1 v2 -> .tdv-deletes K1 v1, records K1 in legacy map,
+    //    and flush prunes WAL on both replicas.
+    let ae2 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 1,
+        prev_log_term: 1,
+        leader_commit: 2,
+        entries: vec![RaftLogEntry {
+            index: 2,
             term: 1,
-            leader_id: 2,
-            prev_log_index: 1,
-            prev_log_term: 1,
-            leader_commit: 2,
-            entries: vec![RaftLogEntry {
-                index: 2,
-                term: 1,
-                command: stamp_cmd_apply_level(
-                    &MultiRaftCmd::AdoptApplyLevel {
-                        level: LEVEL_DURABLE_LWW_TOMBSTONES,
-                    },
-                    LEVEL_DURABLE_LWW_TOMBSTONES,
-                ),
-            }],
-        };
-        assert!(group_b.handle_append_entries(&ae2_adopt).unwrap().success);
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::from_spans(1, std::slice::from_ref(&k1_v2_del)),
+                APPLY_LEVEL_MIN,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae2).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae2).unwrap().success);
+    db_a.flush().unwrap();
+    db_b.flush().unwrap();
 
-        let ae_l2_a = AppendEntriesReq {
+    // 3. Replica A restarts (drops in-memory legacy map) while replica B stays running!
+    drop(group_a);
+    drop(db_a);
+    db_a = open_db(&db_a_dir);
+    group_a = open_group(&raft_a_dir, Arc::clone(&db_a));
+    assert_eq!(group_a.apply_level(), APPLY_LEVEL_MIN);
+
+    // 4. Entry 3: shard adopts level 2 on both replicas. Durable store must NOT be seeded from
+    //    B's volatile legacy map.
+    let ae3 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 2,
+        prev_log_term: 1,
+        leader_commit: 3,
+        entries: vec![RaftLogEntry {
+            index: 3,
             term: 1,
-            leader_id: 2,
-            prev_log_index: 1,
-            prev_log_term: 1,
-            leader_commit: 2,
-            entries: vec![RaftLogEntry {
-                index: 2,
-                term: 1,
-                command: stamp_cmd_apply_level(
-                    &MultiRaftCmd::from_spans(1, std::slice::from_ref(&v1_other)),
-                    LEVEL_DURABLE_LWW_TOMBSTONES,
-                ),
-            }],
-        };
-        let ae_l2_b = AppendEntriesReq {
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::AdoptApplyLevel {
+                    level: LEVEL_DURABLE_LWW_TOMBSTONES,
+                },
+                LEVEL_DURABLE_LWW_TOMBSTONES,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae3).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae3).unwrap().success);
+
+    // 5. Entry 4 (level 2): stale v1 for K1 arrives on BOTH replicas -> A and B MUST converge!
+    let ae4 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 3,
+        prev_log_term: 1,
+        leader_commit: 4,
+        entries: vec![RaftLogEntry {
+            index: 4,
             term: 1,
-            leader_id: 2,
-            prev_log_index: 2,
-            prev_log_term: 1,
-            leader_commit: 3,
-            entries: vec![RaftLogEntry {
-                index: 3,
-                term: 1,
-                command: stamp_cmd_apply_level(
-                    &MultiRaftCmd::from_spans(1, &[v1_other]),
-                    LEVEL_DURABLE_LWW_TOMBSTONES,
-                ),
-            }],
-        };
-        assert!(group_a.handle_append_entries(&ae_l2_a).unwrap().success);
-        assert!(group_b.handle_append_entries(&ae_l2_b).unwrap().success);
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::from_spans(1, std::slice::from_ref(&k1_stale_v1)),
+                LEVEL_DURABLE_LWW_TOMBSTONES,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae4).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae4).unwrap().success);
+    let k1_a = db_a
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_k1_hex}'"))
+        .unwrap()
+        .rows;
+    let k1_b = db_b
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_k1_hex}'"))
+        .unwrap()
+        .rows;
+    assert_eq!(
+        k1_a.len(),
+        k1_b.len(),
+        "restarted replica A and running replica B must converge on post-adoption stale v1 (a={k1_a:?}, b={k1_b:?})"
+    );
+    assert_eq!(k1_a.len(), 1);
 
-        db_a.flush().unwrap();
-        db_b.flush().unwrap();
-        drop(group_a);
-        drop(group_b);
-    }
+    // 6. Entries 5 & 6 (level 2): K2 v1 flushed -> K2 delete v2 -> flushed -> replica A restarts
+    //    while replica B stays running -> stale v1 for K2 arrives -> BOTH reject it durably!
+    let ae5 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 4,
+        prev_log_term: 1,
+        leader_commit: 5,
+        entries: vec![RaftLogEntry {
+            index: 5,
+            term: 1,
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::from_spans(1, std::slice::from_ref(&k2_v1)),
+                LEVEL_DURABLE_LWW_TOMBSTONES,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae5).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae5).unwrap().success);
+    db_a.flush().unwrap();
+    db_b.flush().unwrap();
 
-    // Restart both replicas and verify they hold identical durable tombstone state for `sid_late`.
-    {
-        let db_a = open_db(&db_a_dir);
-        let db_b = open_db(&db_b_dir);
-        let stale_v1 = mk_span(
-            tid,
-            sid_late,
-            "u1",
-            "stale_v1",
-            Some(vec![1.0, 0.0, 0.0, 0.0]),
-            3_000,
-            Some(1),
-            None,
-        );
-        assert_eq!(db_a.ingest_spans_lww(vec![stale_v1.clone()]).unwrap(), 0);
-        assert_eq!(db_b.ingest_spans_lww(vec![stale_v1]).unwrap(), 0);
+    let ae6 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 5,
+        prev_log_term: 1,
+        leader_commit: 6,
+        entries: vec![RaftLogEntry {
+            index: 6,
+            term: 1,
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::from_spans(1, std::slice::from_ref(&k2_v2_del)),
+                LEVEL_DURABLE_LWW_TOMBSTONES,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae6).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae6).unwrap().success);
+    db_a.flush().unwrap();
+    db_b.flush().unwrap();
 
-        let sql_a = db_a
-            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_late_hex}'"))
-            .unwrap();
-        let sql_b = db_b
-            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_late_hex}'"))
-            .unwrap();
-        assert!(sql_a.rows.is_empty(), "replica A must preserve migrated tombstone across restart");
-        assert!(sql_b.rows.is_empty(), "replica B must preserve migrated tombstone across restart");
-    }
+    // Restart replica A after level-2 delete + flush.
+    drop(group_a);
+    drop(db_a);
+    db_a = open_db(&db_a_dir);
+    group_a = open_group(&raft_a_dir, Arc::clone(&db_a));
+    assert_eq!(group_a.apply_level(), LEVEL_DURABLE_LWW_TOMBSTONES);
+
+    let ae7 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 6,
+        prev_log_term: 1,
+        leader_commit: 7,
+        entries: vec![RaftLogEntry {
+            index: 7,
+            term: 1,
+            command: stamp_cmd_apply_level(
+                &MultiRaftCmd::from_spans(1, std::slice::from_ref(&k2_stale_v1)),
+                LEVEL_DURABLE_LWW_TOMBSTONES,
+            ),
+        }],
+    };
+    assert!(group_a.handle_append_entries(&ae7).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae7).unwrap().success);
+
+    let k2_a = db_a
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_k2_hex}'"))
+        .unwrap()
+        .rows;
+    let k2_b = db_b
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_k2_hex}'"))
+        .unwrap()
+        .rows;
+    assert!(k2_a.is_empty(), "restarted level-2 replica A must reject stale K2 v1: {k2_a:?}");
+    assert!(k2_b.is_empty(), "running level-2 replica B must reject stale K2 v1: {k2_b:?}");
+
+    drop(group_a);
+    drop(group_b);
 }

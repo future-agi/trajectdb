@@ -1557,9 +1557,6 @@ pub(crate) struct DbInner {
     /// True for standalone stores and Multi-Raft shards at or above
     /// `LEVEL_DURABLE_LWW_TOMBSTONES`; false on Multi-Raft replicas below that level.
     pub(crate) durable_lww_tombstones: Arc<AtomicBool>,
-    /// Lock-free hint set whenever an entry is recorded in `legacy_lww_tombstones`, so applying a
-    /// level-2 entry can skip acquiring `inner.write()` in the common empty case.
-    pub(crate) legacy_lww_tombstones_nonempty: Arc<AtomicBool>,
     /// True only when direct `ingest_spans` (bypassing `ingest_spans_lww`) or crash-interrupted WAL
     /// replay may have left unreconciled `_version` duplicates or `is_deleted=1` rows in storage.
     /// Also set by replicated WAL apply / PITR and derived at open for marker-less stores. Cleared
@@ -1667,8 +1664,6 @@ impl DbInner {
             .entry(key)
             .and_modify(|cur| *cur = (*cur).max(ver))
             .or_insert(ver);
-        self.legacy_lww_tombstones_nonempty
-            .store(true, Ordering::Release);
     }
 
     /// Look up an RBAC role checking `ephemeral_revoked_roles`, in-memory `ephemeral_roles`
@@ -3358,8 +3353,6 @@ pub struct TrajectDb {
     /// True when Multi-Raft state-machine apply has halted (e.g., unknown or malformed committed
     /// log entry) so `/readyz` reports `503` until upgraded/recovered (`TRA-325`).
     multi_raft_apply_halted: Arc<AtomicBool>,
-    /// Shared hint mirroring whether `DbInner::legacy_lww_tombstones` may be non-empty.
-    legacy_lww_tombstones_nonempty: Arc<AtomicBool>,
     /// One group per guarded writer prefix. On a reader this tracks the installed manifest only.
     raft_checkpoint: Arc<OnceLock<RaftCheckpointState>>,
     /// Latest mounted remote `ObjectStoreManifest` epoch (0 when local-only or empty).
@@ -5444,15 +5437,17 @@ impl TrajectDb {
                             .get(&(sp.trace_id, sp.span_id))
                             .copied()
                             .unwrap_or(replayed_tombstone_max_lsn);
-                        lww_tombstones.record_tombstone(
-                            &sp.lww_key(),
-                            ver,
-                            lsn,
-                            active_master_kr,
-                        )?;
-                        let pair = (sp.trace_id, sp.span_id);
-                        replayed_lww_tombstone_ids.insert(pair);
-                        cleared_tombstone_ids.remove(&pair);
+                        if lsn > tomb_persisted_lsn {
+                            lww_tombstones.record_tombstone(
+                                &sp.lww_key(),
+                                ver,
+                                lsn,
+                                active_master_kr,
+                            )?;
+                            let pair = (sp.trace_id, sp.span_id);
+                            replayed_lww_tombstone_ids.insert(pair);
+                            cleared_tombstone_ids.remove(&pair);
+                        }
                     } else {
                         legacy_lww_tombstones
                             .entry(sp.lww_key())
@@ -5477,12 +5472,14 @@ impl TrajectDb {
                         .get(&(sp.trace_id, sp.span_id))
                         .copied()
                         .unwrap_or(0);
-                    if lww_tombstones.clear_superseded(
-                        &sp.lww_key(),
-                        ver,
-                        lsn,
-                        active_master_kr,
-                    )? {
+                    if lsn > tomb_persisted_lsn
+                        && lww_tombstones.clear_superseded(
+                            &sp.lww_key(),
+                            ver,
+                            lsn,
+                            active_master_kr,
+                        )?
+                    {
                         let pair = (sp.trace_id, sp.span_id);
                         replayed_lww_tombstone_ids.remove(&pair);
                         cleared_tombstone_ids.insert(pair);
@@ -5992,8 +5989,6 @@ impl TrajectDb {
             }
         };
         let bus_hwm_path = (!config.read_only).then_some(cdc_hwm_path);
-        let legacy_lww_tombstones_nonempty =
-            Arc::new(AtomicBool::new(!legacy_lww_tombstones.is_empty()));
         let inner_arc = Arc::new(RwLock::new(DbInner {
             wal_purges: Mutex::default(),
             cold_store: effective_cold_store,
@@ -6018,7 +6013,6 @@ impl TrajectDb {
                 lww_tombstones,
                 legacy_lww_tombstones,
                 durable_lww_tombstones: Arc::new(AtomicBool::new(use_durable_lww_at_open)),
-                legacy_lww_tombstones_nonempty: legacy_lww_tombstones_nonempty.clone(),
                 lww_read_dedup_needed: AtomicBool::new(lww_read_dedup_init),
                 lww_unreconciled_path,
                 pii_redactions_total: 0,
@@ -6371,7 +6365,6 @@ impl TrajectDb {
             wal_sync_faulted: Arc::new(AtomicBool::new(false)),
             multi_raft_replica_guard: Arc::new(AtomicBool::new(false)),
             multi_raft_apply_halted: Arc::new(AtomicBool::new(false)),
-            legacy_lww_tombstones_nonempty,
             raft_checkpoint: Arc::new(raft_checkpoint),
             reader_manifest_epoch: Arc::new(AtomicU64::new(initial_manifest_epoch)),
             reader_manifest_created_ns: Arc::new(AtomicU64::new(initial_manifest_created_ns)),
@@ -9754,6 +9747,10 @@ impl TrajectDb {
     /// attached Multi-Raft shard's active apply level. Below `LEVEL_DURABLE_LWW_TOMBSTONES`,
     /// the store preserves the bounded in-memory legacy tombstone map and persists a marker so
     /// subsequent restarts open with the same level-1 behavior before `ShardRaftGroup::open`.
+    ///
+    /// At or above `LEVEL_DURABLE_LWW_TOMBSTONES`, the durable tombstone store is populated
+    /// strictly from replicated level-2+ entries and snapshots — never seeded from the volatile
+    /// in-memory `legacy_lww_tombstones` map, so restarted and non-restarted replicas converge.
     pub(crate) fn set_multi_raft_apply_level(&self, level: u32) -> Result<()> {
         let enable_durable =
             level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES;
@@ -9771,30 +9768,20 @@ impl TrajectDb {
             }
             let was_durable = db.durable_lww_tombstones.load(Ordering::Acquire);
             let tomb_kr = db.config.resolved_key_ring();
-            let lsn = db.wal.last_lsn();
-            if !was_durable && db.config.stateless_s3.is_none() {
+            if !was_durable && db.config.stateless_s3.is_none() && !db.lww_tombstones.has_dir() {
                 let tomb_dir = self.storage_root.join(LWW_TOMBSTONE_DIR);
-                let mut reopened = LwwTombstoneStore::open(
+                db.lww_tombstones = LwwTombstoneStore::open(
                     Some(tomb_dir),
                     tomb_kr.as_ref().filter(|kr| kr.has_master_key()),
                     !self.read_only,
                 )?;
-                for (k, &v) in &db.legacy_lww_tombstones {
-                    reopened.record_tombstone(k, v, lsn, tomb_kr.as_ref())?;
-                }
-                db.lww_tombstones = reopened;
-                db.legacy_lww_tombstones.clear();
-            } else if !db.legacy_lww_tombstones.is_empty() {
-                let inner: &mut DbInner = &mut db;
-                for (k, &v) in &inner.legacy_lww_tombstones {
-                    inner
-                        .lww_tombstones
-                        .record_tombstone(k, v, lsn, tomb_kr.as_ref())?;
-                }
-                inner.legacy_lww_tombstones.clear();
             }
-            db.legacy_lww_tombstones_nonempty
-                .store(false, Ordering::Release);
+            if !was_durable {
+                let adopt_lsn = db.wal.last_lsn();
+                db.lww_tombstones
+                    .advance_floor_lsn(adopt_lsn, tomb_kr.as_ref())?;
+            }
+            db.legacy_lww_tombstones.clear();
             db.durable_lww_tombstones.store(true, Ordering::Release);
         } else {
             db.durable_lww_tombstones.store(false, Ordering::Release);
@@ -9805,33 +9792,109 @@ impl TrajectDb {
         Ok(())
     }
 
-    /// Migrate any remaining entries from `legacy_lww_tombstones` into the durable
-    /// `lww_tombstones` store when durable mode is active (for example when a replica reopened at
-    /// recorded level 2 applied queued level-1 entries before applying a level-2 entry).
-    pub(crate) fn drain_legacy_lww_tombstones_if_durable(&self) -> Result<()> {
-        if !self.legacy_lww_tombstones_nonempty.load(Ordering::Acquire) {
+    /// Stream durable LWW tombstones owned by `owned_traces` in bounded batches for Multi-Raft
+    /// snapshot compaction without holding `self.inner` across disk reads or chunk emission.
+    pub(crate) fn stream_durable_lww_tombstones_chunks<F>(
+        &self,
+        owned_traces: &HashSet<TraceId>,
+        target_chunk_bytes: usize,
+        mut emit: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(Vec<(SpanLwwKey, u64)>) -> Result<()>,
+    {
+        if owned_traces.is_empty() {
+            return Ok(0);
+        }
+        let (snap, kr) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !db.durable_lww_tombstones.load(Ordering::Acquire)
+                || db.lww_tombstones.is_empty()
+            {
+                return Ok(0);
+            }
+            (db.lww_tombstones.snapshot(), db.config.resolved_key_ring())
+        };
+        let mut batch: Vec<(SpanLwwKey, u64)> = Vec::new();
+        let mut est_bytes: usize = 0;
+        let mut chunks_emitted: usize = 0;
+        let mut emit_err: Option<DbError> = None;
+        snap.for_each_active_key(kr.as_ref(), |k, v| {
+            if emit_err.is_some() || !owned_traces.contains(&k.trace_id) {
+                return;
+            }
+            let entry_est = 96usize
+                .saturating_add(k.tenant_scope.len())
+                .saturating_add(k.raw_span_id.as_ref().map_or(0, |s| s.len()));
+            if est_bytes.saturating_add(entry_est) > target_chunk_bytes && !batch.is_empty() {
+                let to_send = std::mem::take(&mut batch);
+                est_bytes = 0;
+                match emit(to_send) {
+                    Ok(()) => chunks_emitted += 1,
+                    Err(e) => {
+                        emit_err = Some(e);
+                        return;
+                    }
+                }
+            }
+            est_bytes = est_bytes.saturating_add(entry_est);
+            batch.push((k, v));
+        })?;
+        if let Some(e) = emit_err {
+            return Err(e);
+        }
+        if !batch.is_empty() {
+            emit(batch)?;
+            chunks_emitted += 1;
+        }
+        Ok(chunks_emitted)
+    }
+
+    /// Reconcile and durably checkpoint this shard's durable LWW tombstone store from a
+    /// Multi-Raft snapshot at `snap_apply_level`. Entries for traces outside `owned_traces` are
+    /// left untouched.
+    pub(crate) fn replace_shard_lww_tombstones_from_snapshot(
+        &self,
+        owned_traces: &HashSet<TraceId>,
+        snapshot_tombs: &HashMap<SpanLwwKey, u64>,
+        snap_apply_level: u32,
+    ) -> Result<()> {
+        if snap_apply_level < crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
             return Ok(());
         }
         let mut db = self
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if !db.durable_lww_tombstones.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if !db.legacy_lww_tombstones.is_empty() {
-            let tomb_kr = db.config.resolved_key_ring();
-            let lsn = db.wal.last_lsn();
-            let inner: &mut DbInner = &mut db;
-            for (k, &v) in &inner.legacy_lww_tombstones {
-                inner
-                    .lww_tombstones
-                    .record_tombstone(k, v, lsn, tomb_kr.as_ref())?;
+        let marker = self.storage_root.join(LWW_TOMBSTONES_LEGACY_LEVEL_MARKER);
+        if !self.read_only && db.config.stateless_s3.is_none() && marker.exists() {
+            fs::remove_file(&marker)?;
+            if let Some(parent) = marker.parent() {
+                let _ = crate::storage::kernel_io::sync_dir(parent);
             }
-            inner.legacy_lww_tombstones.clear();
         }
-        db.legacy_lww_tombstones_nonempty
-            .store(false, Ordering::Release);
+        let tomb_kr = db.config.resolved_key_ring();
+        if db.config.stateless_s3.is_none() && !db.lww_tombstones.has_dir() {
+            let tomb_dir = self.storage_root.join(LWW_TOMBSTONE_DIR);
+            db.lww_tombstones = LwwTombstoneStore::open(
+                Some(tomb_dir),
+                tomb_kr.as_ref().filter(|kr| kr.has_master_key()),
+                !self.read_only,
+            )?;
+        }
+        let lsn = db.wal.last_lsn();
+        db.lww_tombstones.reconcile_shard_snapshot(
+            owned_traces,
+            snapshot_tombs,
+            lsn,
+            tomb_kr.as_ref(),
+        )?;
+        if !snapshot_tombs.is_empty() && !db.lww_read_dedup_needed.load(Ordering::Acquire) {
+            set_lww_dedup_needed_durable(&db);
+        }
         Ok(())
     }
 
@@ -21006,8 +21069,6 @@ impl TrajectDb {
                                 .entry(sp.lww_key())
                                 .and_modify(|cur| *cur = (*cur).max(ver))
                                 .or_insert(ver);
-                            db.legacy_lww_tombstones_nonempty
-                                .store(true, Ordering::Release);
                         }
                         let auto_sketch = db.config.auto_sketch_embeddings;
                         if let Ok(mut idx) = db.indexes.write() {
@@ -28298,8 +28359,6 @@ impl TrajectDb {
                             .and_modify(|cur| *cur = (*cur).max(v))
                             .or_insert(v);
                     }
-                    db.legacy_lww_tombstones_nonempty
-                        .store(true, Ordering::Release);
                 }
             }
             // A checkpoint excludes span writers, so it runs after this batch's guards drop.

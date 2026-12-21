@@ -247,6 +247,10 @@ impl LwwTombstoneStore {
         self.dirty
     }
 
+    pub fn has_dir(&self) -> bool {
+        self.dir.is_some()
+    }
+
     fn get_encoded(&self, kb: &[u8], kr: Option<&KeyRing>) -> Result<Option<u64>> {
         if let Some(rec) = self.store.get(kb) {
             return Ok(rec.active.then_some(rec.version));
@@ -376,6 +380,83 @@ impl LwwTombstoneStore {
         }
         self.dirty = true;
         Ok(true)
+    }
+
+    /// Advance the durable tombstone floor LSN to at least `lsn` and persist the manifest.
+    /// Used when transitioning a Multi-Raft replica into durable mode at apply level 2 so
+    /// pre-adoption level-1 WAL frames at `<= lsn` are never replayed into the durable store.
+    pub fn advance_floor_lsn(&mut self, lsn: u64, kr: Option<&KeyRing>) -> Result<()> {
+        if lsn > self.last_mutation_lsn {
+            self.last_mutation_lsn = lsn;
+            self.dirty = true;
+        }
+        if self.dirty {
+            self.checkpoint(kr, false)?;
+        }
+        Ok(())
+    }
+
+    /// Reconcile this store for a Multi-Raft shard snapshot covering `owned_traces`:
+    /// any existing active tombstone belonging to `owned_traces` that is absent from
+    /// `snapshot_tombs` is deactivated, every `(key, version)` in `snapshot_tombs` is set to its
+    /// exact snapshot version, tombstones belonging to other shards' traces are untouched, and
+    /// changes are checkpointed immediately when backed by disk.
+    pub fn reconcile_shard_snapshot(
+        &mut self,
+        owned_traces: &HashSet<TraceId>,
+        snapshot_tombs: &HashMap<SpanLwwKey, u64>,
+        lsn: u64,
+        kr: Option<&KeyRing>,
+    ) -> Result<()> {
+        let mut existing_in_shard: Vec<(SpanLwwKey, u64)> = Vec::new();
+        if !owned_traces.is_empty() && !self.store.is_empty() {
+            self.for_each_active_key(kr, |k, v| {
+                if owned_traces.contains(&k.trace_id) {
+                    existing_in_shard.push((k, v));
+                }
+            })?;
+        }
+        let mut changed = false;
+        for (k, existing_ver) in existing_in_shard {
+            if !snapshot_tombs.contains_key(&k) {
+                let kb = encode_lww_key(&k);
+                if !self.store.has_runs() {
+                    self.store.remove_hot(&kb);
+                } else {
+                    self.store.insert(
+                        kb,
+                        LwwTombstoneRecord {
+                            version: existing_ver,
+                            active: false,
+                        },
+                    );
+                }
+                changed = true;
+            }
+        }
+        for (k, &ver) in snapshot_tombs {
+            let kb = encode_lww_key(k);
+            let cur = self.get_encoded(&kb, kr)?;
+            if cur != Some(ver) {
+                self.store.insert(
+                    kb,
+                    LwwTombstoneRecord {
+                        version: ver,
+                        active: true,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if lsn > self.last_mutation_lsn {
+            self.last_mutation_lsn = lsn;
+            changed = true;
+        }
+        if changed {
+            self.dirty = true;
+            self.checkpoint(kr, false)?;
+        }
+        Ok(())
     }
 
     /// Persist all hot tombstones to sorted `.rrun` files and atomically update `manifest.tlwt`.
@@ -530,6 +611,36 @@ impl LwwTombstoneSnapshot {
         Ok(found
             .get(&kb)
             .and_then(|rec| rec.active.then_some(rec.version)))
+    }
+
+    /// Stream every active `(SpanLwwKey, deleted_version)` across this lock-free snapshot.
+    pub fn for_each_active_key(
+        &self,
+        kr: Option<&KeyRing>,
+        mut f: impl FnMut(SpanLwwKey, u64),
+    ) -> Result<()> {
+        if self.hot.is_empty() && self.runs.is_empty() {
+            return Ok(());
+        }
+        let temp = KeyedRecordStore::<LwwTombstoneRecord>::from_parts(
+            self.hot.clone(),
+            self.runs.clone(),
+            1,
+        );
+        let mut decode_err: Option<DbError> = None;
+        temp.for_each_merged(kr, |kb, rec| {
+            if decode_err.is_some() || !rec.active {
+                return;
+            }
+            match decode_lww_key(kb) {
+                Ok(key) => f(key, rec.version),
+                Err(e) => decode_err = Some(e),
+            }
+        })?;
+        if let Some(e) = decode_err {
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn lookup_many<'a>(
