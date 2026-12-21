@@ -12783,16 +12783,37 @@ fn is_datetime_cast_target(raw: &str) -> bool {
 }
 
 /// Fast, allocation-free check for scalar functions whose `JsonValue::Int` output is always
-/// Unix nanoseconds (never epoch seconds/milliseconds/microseconds).
+/// Unix nanoseconds regardless of argument type (they normalize or convert any numeric/string
+/// input to nanoseconds, or read the system clock in nanoseconds).
 #[inline]
-fn is_unix_ns_function(name: &str) -> bool {
+fn is_always_unix_ns_function(name: &str) -> bool {
     name.eq_ignore_ascii_case("TODATETIME")
         || name.eq_ignore_ascii_case("TODATETIME64")
         || name.eq_ignore_ascii_case("PARSEDATETIME64BESTEFFORT")
         || name.eq_ignore_ascii_case("PARSEDATETIME64BESTEFFORTORNULL")
         || name.eq_ignore_ascii_case("PARSEDATETIMEBESTEFFORT")
         || name.eq_ignore_ascii_case("PARSEDATETIMEBESTEFFORTORNULL")
-        || name.eq_ignore_ascii_case("TOSTARTOFSECOND")
+        || name.eq_ignore_ascii_case("DATE_TRUNC")
+        || name.eq_ignore_ascii_case("TOSTARTOFYEAR")
+        || name.eq_ignore_ascii_case("TOSTARTOFQUARTER")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64MILLI")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64MICRO")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64NANO")
+        || name.eq_ignore_ascii_case("TODAY")
+        || name.eq_ignore_ascii_case("YESTERDAY")
+        || name.eq_ignore_ascii_case("NOW")
+        || name.eq_ignore_ascii_case("NOW64")
+        || name.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+        || name.eq_ignore_ascii_case("__CORR_SCALAR_LOOKUP_NS")
+}
+
+/// Truncation functions implemented over `value_to_unix_ns` (which parses ISO strings to Unix ns
+/// but passes `JsonValue::Int` through unchanged). They are classified `AlreadyUnixNs` only when
+/// their timestamp argument is already Unix ns or not a declared temporal/plain-numeric source.
+#[inline]
+fn is_value_to_unix_ns_trunc_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("TOSTARTOFSECOND")
         || name.eq_ignore_ascii_case("TOSTARTOFMINUTE")
         || name.eq_ignore_ascii_case("TOSTARTOFFIVEMINUTES")
         || name.eq_ignore_ascii_case("TOSTARTOFTENMINUTES")
@@ -12804,23 +12825,16 @@ fn is_unix_ns_function(name: &str) -> bool {
         || name.eq_ignore_ascii_case("TOSTARTOFWEEK")
         || name.eq_ignore_ascii_case("TOLASTDAYOFWEEK")
         || name.eq_ignore_ascii_case("TOSTARTOFMONTH")
-        || name.eq_ignore_ascii_case("TOSTARTOFQUARTER")
-        || name.eq_ignore_ascii_case("TOSTARTOFYEAR")
         || name.eq_ignore_ascii_case("TOSTARTOFINTERVAL")
-        || name.eq_ignore_ascii_case("DATE_TRUNC")
-        || name.eq_ignore_ascii_case("TIME_BUCKET")
-        || name.eq_ignore_ascii_case("DATEADD")
-        || name.eq_ignore_ascii_case("DATE_ADD")
-        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP")
-        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64MILLI")
-        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64MICRO")
-        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64NANO")
-        || name.eq_ignore_ascii_case("TOUNIXTIMESTAMP64NANO")
-        || name.eq_ignore_ascii_case("TODAY")
-        || name.eq_ignore_ascii_case("YESTERDAY")
-        || name.eq_ignore_ascii_case("NOW")
-        || name.eq_ignore_ascii_case("NOW64")
-        || name.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+}
+
+/// Calendar/duration arithmetic and nanosecond-extract functions that pass `JsonValue::Int`
+/// through `value_to_unix_ns` unchanged. Classified `AlreadyUnixNs` only when their timestamp
+/// argument is already `AlreadyUnixNs` or a string literal (never on a declared temporal column
+/// that may hold epoch seconds/ms/µs).
+#[inline]
+fn is_passthrough_add_sub_ns_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("TOUNIXTIMESTAMP64NANO")
         || name.eq_ignore_ascii_case("ADDYEARS")
         || name.eq_ignore_ascii_case("SUBTRACTYEARS")
         || name.eq_ignore_ascii_case("ADDQUARTERS")
@@ -12864,21 +12878,44 @@ fn is_interval_expr(expr: &Expr) -> bool {
 }
 
 /// Fast, allocation-free check for expressions whose runtime `JsonValue::Int` value is already
-/// Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, datetime-to-ns/truncation
-/// functions, pass-through aggregates/conditionals over them, and bound CTE/subquery columns).
+/// Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, unconditional Unix-ns datetime
+/// functions, `value_to_unix_ns` truncations over non-epoch inputs, pass-through
+/// aggregates/conditionals/arithmetic over already-ns operands, and bound CTE/subquery columns).
 #[inline]
 fn expr_produces_unix_ns_with(
     expr: &Expr,
     col_is_already_ns: &impl Fn(&str) -> bool,
+    expr_is_epoch_numeric_source: &impl Fn(&Expr) -> bool,
     scalar_subq_is_already_ns: &impl Fn(&SelectStmt) -> bool,
 ) -> bool {
-    let rec = |e: &Expr| expr_produces_unix_ns_with(e, col_is_already_ns, scalar_subq_is_already_ns);
+    let rec = |e: &Expr| {
+        expr_produces_unix_ns_with(
+            e,
+            col_is_already_ns,
+            expr_is_epoch_numeric_source,
+            scalar_subq_is_already_ns,
+        )
+    };
     match expr {
         Expr::Column(c) => col_is_already_ns(c),
         Expr::Cast { target_type, .. } => is_datetime_cast_target(target_type),
         Expr::Function { name, args } => {
-            if is_unix_ns_function(name) {
+            if is_always_unix_ns_function(name) {
                 true
+            } else if is_value_to_unix_ns_trunc_function(name) {
+                args.first().is_some_and(|a| {
+                    rec(a)
+                        || (!expr_is_epoch_numeric_source(a)
+                            && !matches!(a, Expr::Literal(Literal::Int(_) | Literal::Float(_))))
+                })
+            } else if name.eq_ignore_ascii_case("DATEADD") || name.eq_ignore_ascii_case("DATE_ADD")
+            {
+                args.get(2).is_some_and(rec)
+            } else if name.eq_ignore_ascii_case("TIME_BUCKET") {
+                args.get(1).is_some_and(rec)
+            } else if is_passthrough_add_sub_ns_function(name) {
+                args.first()
+                    .is_some_and(|a| rec(a) || matches!(a, Expr::Literal(Literal::Str(_))))
             } else if name.eq_ignore_ascii_case("MIN")
                 || name.eq_ignore_ascii_case("MAX")
                 || name.eq_ignore_ascii_case("ANY")
@@ -12976,7 +13013,12 @@ fn select_expr_directly_produces_unix_ns(sub: &SelectStmt) -> bool {
 
 #[inline]
 fn expr_produces_unix_ns(expr: &Expr) -> bool {
-    expr_produces_unix_ns_with(expr, &|_| false, &select_expr_directly_produces_unix_ns)
+    expr_produces_unix_ns_with(
+        expr,
+        &|_| false,
+        &|_| false,
+        &select_expr_directly_produces_unix_ns,
+    )
 }
 
 /// True when `i` is a positive Unix-nanosecond value below `10^16` (before `1970-04-26 17:46:40Z`)
@@ -13188,6 +13230,7 @@ impl ComparisonSources {
         expr_produces_unix_ns_with(
             expr,
             &|c| !self.already_unix_ns.is_empty() && Self::has_col_in(&self.already_unix_ns, c),
+            &|e| self.temporal_expr(e) || self.plain_numeric_expr(e),
             &|sub| {
                 (!self.already_ns_scalar_subqueries.is_empty()
                     && self
@@ -18540,13 +18583,15 @@ fn infer_select_already_ns_cols(
         ctes: &CteMap,
         local_cte_ns: &HashMap<String, (Vec<String>, HashSet<String>)>,
         depth: usize,
-        out: &mut Vec<(String, Arc<HashSet<String>>)>,
+        out: &mut ComparisonSources,
     ) {
         if depth > 16 {
             return;
         }
+        let qual = alias.unwrap_or("");
         let mut orig_cols: Vec<String> = Vec::new();
         let mut tbl_ns: HashSet<String> = HashSet::new();
+        let mut tbl_types: HashMap<String, CustomColType> = HashMap::new();
         match table {
             TableRef::Subquery(sub) => {
                 orig_cols = proj_output_names(sub);
@@ -18557,9 +18602,21 @@ fn infer_select_already_ns_cols(
                 if let Some((cols, ns)) = local_cte_ns.get(&low) {
                     orig_cols = cols.clone();
                     tbl_ns = ns.clone();
-                } else if let Some((cols, _, _, ns)) = ctes.get(&low) {
+                } else if let Some((cols, _, ct, ns)) = ctes.get(&low) {
                     orig_cols = cols.clone();
+                    tbl_types = ct.clone();
                     tbl_ns = ns.clone();
+                } else if let Some(actual) = resolve_custom_table_name(db, name)
+                    && let Ok(schema) = db.custom_tables().describe_table(&actual)
+                {
+                    if col_aliases.is_empty() {
+                        out.bind_col_classes_schema(&schema, qual);
+                        return;
+                    }
+                    for c in &schema.columns {
+                        orig_cols.push(c.name.clone());
+                        tbl_types.insert(c.name.to_ascii_lowercase(), c.col_type.clone());
+                    }
                 } else if let Ok(guard) = db.inner.read()
                     && let Ok(Some(mv)) = guard.eval_lsm.get_materialized_view(&low)
                     && let Some(raw_sql) = mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX)
@@ -18590,10 +18647,10 @@ fn infer_select_already_ns_cols(
         }
         if !col_aliases.is_empty() && orig_cols.len() == col_aliases.len() {
             tbl_ns = remap_already_ns_with_aliases(&tbl_ns, &orig_cols, col_aliases);
+            tbl_types = remap_col_types_with_aliases(&tbl_types, &orig_cols, col_aliases);
         }
-        if !tbl_ns.is_empty() {
-            let qual = alias.unwrap_or("").to_owned();
-            out.push((qual, Arc::new(tbl_ns)));
+        if !tbl_types.is_empty() || !tbl_ns.is_empty() {
+            out.bind_col_classes_map_with_ns(&tbl_types, &tbl_ns, qual);
         }
     }
 
@@ -18622,7 +18679,7 @@ fn infer_select_already_ns_cols(
             ctes,
             &local_cte_ns,
             depth,
-            &mut sources.already_unix_ns,
+            &mut sources,
         );
         for jc in &stmt.joins {
             bind_source_already_ns(
@@ -18633,7 +18690,7 @@ fn infer_select_already_ns_cols(
                 ctes,
                 &local_cte_ns,
                 depth,
-                &mut sources.already_unix_ns,
+                &mut sources,
             );
         }
         let mut out = HashSet::new();
@@ -21535,10 +21592,6 @@ fn precompute_subqueries(
             }
         }
         Expr::ScalarSubquery(subquery) => {
-            if subquery_is_correlated(db, subquery, ctes) {
-                ctx.has_correlated_subqueries = true;
-                return Ok(());
-            }
             let key = format!("{subquery:?}");
             if crate::cluster::apply_level::epoch_datetime_compare_active()
                 && subquery_projection_scale(db, subquery, ctes) == OperandScale::AlreadyUnixNs
@@ -21546,6 +21599,10 @@ fn precompute_subqueries(
                 ctx.comparison_sources
                     .already_ns_scalar_subqueries
                     .insert(key.clone());
+            }
+            if subquery_is_correlated(db, subquery, ctes) {
+                ctx.has_correlated_subqueries = true;
+                return Ok(());
             }
             if let std::collections::hash_map::Entry::Vacant(e) = ctx.scalar_subqueries.entry(key) {
                 let res = execute_select_with_ctes_depth(
@@ -28649,6 +28706,8 @@ fn decorrelate_where_subqueries(
                     let mut seen_k0_ints: HashSet<i64, FastBuildHasher> =
                         HashSet::with_hasher(FastBuildHasher::new());
 
+                    let corr_is_already_ns = ((outer_scale * inner_scale) - 1.0).abs() == 0.0
+                        && subquery_projection_scale(db, sub, ctes) == OperandScale::AlreadyUnixNs;
                     if !pushed_empty_outer {
                         let mut grouped_sub = sub.clone();
                         let mut projs: Vec<SelectItem> = Vec::with_capacity(corr_eqs.len() + 1);
@@ -28747,7 +28806,12 @@ fn decorrelate_where_subqueries(
                         left: Box::new(outer_expr),
                         op: cmp_op,
                         right: Box::new(Expr::Function {
-                            name: "__CORR_SCALAR_LOOKUP".into(),
+                            name: if corr_is_already_ns {
+                                "__CORR_SCALAR_LOOKUP_NS"
+                            } else {
+                                "__CORR_SCALAR_LOOKUP"
+                            }
+                            .into(),
                             args: fn_args,
                         }),
                     });
@@ -42582,7 +42646,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 .first()
                 .map(|a| eval_time_literal(lit, eval_expr(a, row, ctx)))
                 .unwrap_or(JsonValue::Null),
-            "__CORR_SCALAR_LOOKUP" => {
+            "__CORR_SCALAR_LOOKUP" | "__CORR_SCALAR_LOOKUP_NS" => {
                 if args.len() < 2 {
                     return JsonValue::Null;
                 }
@@ -50064,7 +50128,10 @@ fn execute_aggregation(
             } = p
                 && ctx.comparison_sources.already_unix_ns_expr(expr)
             {
-                alias_ns.insert(alias.to_ascii_lowercase());
+                let al_low = alias.to_ascii_lowercase();
+                if !ctx.comparison_sources.temporal(&al_low) {
+                    alias_ns.insert(al_low);
+                }
             }
         }
         if alias_ns.is_empty() {
@@ -113034,7 +113101,126 @@ mod tests {
             vec![1]
         );
 
-        // 6. Apply-level-1 parity: CAST(... AS DateTime) and related Unix-ns expressions match baseline.
+        // 6. Int-pass-through datetime arithmetic/bucket/truncation functions on epoch-seconds
+        //    declared temporal columns must stay Plain (not AlreadyUnixNs), while the same
+        //    functions over an AlreadyUnixNs argument stay unscaled.
+        assert_eq!(
+            keys("SELECT k FROM t_mix WHERE ts_col < addDays(ts_col, 1) ORDER BY k"),
+            vec![1, 2, 3, 4, 5]
+        );
+        db.query(
+            "CREATE TABLE t_epoch_fn (k Int64, ts_col DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_epoch_fn VALUES (1, 9936000), (2, 1000000000), (3, 1700000000)",
+        )
+        .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col = addSeconds(ts_col, 0) ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col >= dateAdd('day', -7, ts_col) ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col = toStartOfSecond(ts_col) ORDER BY k"),
+            vec![2]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col >= toStartOfSecond(ts_col) ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col < toLastDayOfWeek(ts_col) ORDER BY k"),
+            vec![1]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col = time_bucket(1, ts_col) ORDER BY k"),
+            vec![2, 3]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str WHERE addDays(CAST(a AS DateTime), 1) < '1970-04-27 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE dateAdd('day', 1, CAST(a AS DateTime)) < '1970-04-27 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE time_bucket(1000, CAST(a AS DateTime)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+
+        // 7. Correlated scalar subqueries (both Pattern-1 decorrelated and non-decorrelated,
+        //    including over a CTE and against declared temporal columns).
+        db.query(
+            "CREATE TABLE u (k Int64, s String, ts_col DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO u VALUES (1, '1970-04-26 00:00:00', 9936000)")
+            .unwrap();
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE u.s > (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE u.s < (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
+            ),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE '1970-04-25 00:00:00' = \
+                       (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT u.k FROM u WHERE u.s > (SELECT max(x.d) FROM c x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE u.ts_col > (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE u.s > (SELECT CAST(x.a AS DateTime) FROM t_str x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT u.k FROM u WHERE u.s > (SELECT x.d FROM c x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+
+        // 8. Apply-level-1 parity: CAST(... AS DateTime) and related Unix-ns expressions match baseline.
         {
             let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
             assert_eq!(
@@ -113078,6 +113264,13 @@ mod tests {
                 keys(
                     "SELECT k FROM t_str \
                      WHERE a < (SELECT CAST('1970-04-26 00:00:00' AS DateTime))"
+                ),
+                vec![1]
+            );
+            assert_eq!(
+                keys(
+                    "SELECT u.k FROM u \
+                     WHERE u.s > (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
                 ),
                 vec![1]
             );
