@@ -54,6 +54,21 @@ impl AttrColType {
             other => Err(DbError::Corruption(format!("invalid attr col type {other}"))),
         }
     }
+
+    /// Deterministically widen two observed column types for mixed-type attribute keys.
+    #[inline]
+    pub fn merge(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else if matches!(
+            (self, other),
+            (AttrColType::Int64, AttrColType::Float64) | (AttrColType::Float64, AttrColType::Int64)
+        ) {
+            AttrColType::Float64
+        } else {
+            AttrColType::String
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2053,6 +2068,67 @@ impl ShreddedAttrBlock {
         }
     }
 
+    /// Full catalog read: extracts both shredded subcolumn zonemaps and any overflow or
+    /// mixed-type keys stored in the shared tail. Returns `(catalog, paths_truncated)`.
+    pub fn read_catalog_with_tail_from_bytes(
+        data: &[u8],
+    ) -> Result<(BTreeMap<String, AttrZoneMap>, bool)> {
+        if data.len() < 4 || &data[0..4] != SHREDDED_MAGIC_V2 {
+            let block = Self::decode(data)?;
+            let mut zonemaps = block.zonemaps;
+            if !block.shared_tail.is_empty() {
+                merge_tail_catalog(&block.shared_tail, &mut zonemaps)?;
+            }
+            return Ok((zonemaps, block.paths_truncated));
+        }
+        let mut pos = 4usize;
+        if pos + 8 > data.len() {
+            return Err(DbError::Corruption("truncated SA02 header".into()));
+        }
+        let _total_unique = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        let raw_shredded = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+        let paths_truncated = (raw_shredded & PARTIAL_PATHS) != 0;
+        pos += 8;
+        let bflen = varint::decode_u64(data, &mut pos)? as usize;
+        pos = pos
+            .checked_add(bflen)
+            .ok_or_else(|| DbError::Corruption("SA02 bloom overflow".into()))?;
+        if pos > data.len() {
+            return Err(DbError::Corruption("truncated SA02 bloom".into()));
+        }
+        let dir_len = varint::decode_u64(data, &mut pos)? as usize;
+        let dir_end = pos
+            .checked_add(dir_len)
+            .ok_or_else(|| DbError::Corruption("SA02 dir overflow".into()))?;
+        if dir_end > data.len() {
+            return Err(DbError::Corruption("truncated SA02 dir".into()));
+        }
+        let mut zonemaps = parse_sa02_catalog_dir(&data[pos..dir_end])?;
+        pos = dir_end;
+        if pos < data.len() {
+            let payload_len = varint::decode_u64(data, &mut pos)? as usize;
+            pos = pos
+                .checked_add(payload_len)
+                .ok_or_else(|| DbError::Corruption("SA02 payload len overflow".into()))?;
+            if pos > data.len() {
+                return Err(DbError::Corruption("truncated SA02 payload".into()));
+            }
+            if pos < data.len() {
+                let tail_len = varint::decode_u64(data, &mut pos)? as usize;
+                let tail_end = pos
+                    .checked_add(tail_len)
+                    .ok_or_else(|| DbError::Corruption("SA02 tail len overflow".into()))?;
+                if tail_end > data.len() {
+                    return Err(DbError::Corruption("truncated SA02 tail".into()));
+                }
+                if tail_len > 0 {
+                    merge_tail_catalog(&data[pos..tail_end], &mut zonemaps)?;
+                }
+            }
+        }
+        Ok((zonemaps, paths_truncated))
+    }
+
     /// Zero-payload catalog read: extracts ONLY attribute key names + types + min/max zonemaps!
     pub fn read_catalog_from_bytes(data: &[u8]) -> Result<BTreeMap<String, AttrZoneMap>> {
         if data.len() < 4 || &data[0..4] != SHREDDED_MAGIC_V2 {
@@ -2077,53 +2153,7 @@ impl ShreddedAttrBlock {
         if dir_end > data.len() {
             return Err(DbError::Corruption("truncated SA02 dir".into()));
         }
-        let dir_slice = &data[pos..dir_end];
-        let mut dpos = 0usize;
-        let sub_count = varint::decode_u64(dir_slice, &mut dpos)? as usize;
-        let mut zonemaps = BTreeMap::new();
-        for _ in 0..sub_count {
-            let klen = varint::decode_u64(dir_slice, &mut dpos)? as usize;
-            let kend = dpos
-                .checked_add(klen)
-                .ok_or_else(|| DbError::Corruption("SA02 key len overflow".into()))?;
-            if kend.checked_add(6).is_none_or(|e| e > dir_slice.len()) {
-                return Err(DbError::Corruption("truncated SA02 dir entry".into()));
-            }
-            let key = String::from_utf8(dir_slice[dpos..kend].to_vec())
-                .map_err(|e| DbError::Corruption(e.to_string()))?;
-            dpos = kend;
-            let col_type = AttrColType::from_u8(dir_slice[dpos])?;
-            dpos += 1;
-            let non_null_count =
-                u32::from_le_bytes(dir_slice[dpos..dpos + 4].try_into().unwrap());
-            dpos += 4;
-            let has_mm = dir_slice[dpos];
-            dpos += 1;
-            let (min_num, max_num) = if has_mm != 0 {
-                if dpos.checked_add(16).is_none_or(|e| e > dir_slice.len()) {
-                    return Err(DbError::Corruption("truncated SA02 minmax".into()));
-                }
-                let lo = f64::from_le_bytes(dir_slice[dpos..dpos + 8].try_into().unwrap());
-                dpos += 8;
-                let hi = f64::from_le_bytes(dir_slice[dpos..dpos + 8].try_into().unwrap());
-                dpos += 8;
-                (Some(lo), Some(hi))
-            } else {
-                (None, None)
-            };
-            let _rel_off = varint::decode_u64(dir_slice, &mut dpos)?;
-            let _blen = varint::decode_u64(dir_slice, &mut dpos)?;
-            zonemaps.insert(
-                key,
-                AttrZoneMap {
-                    col_type,
-                    non_null_count,
-                    min_num,
-                    max_num,
-                },
-            );
-        }
-        Ok(zonemaps)
+        parse_sa02_catalog_dir(&data[pos..dir_end])
     }
 
     /// Global "Search ALL Attributes" bitmask evaluator: matches any row `r` where ANY attribute
@@ -2978,6 +3008,167 @@ fn decode_tail_bucket_slice(comp: &[u8], target_key: &str) -> Result<DecodedAttr
         }
     }
     Ok(DecodedAttrColumn::from_map(map))
+}
+
+fn parse_sa02_catalog_dir(dir_slice: &[u8]) -> Result<BTreeMap<String, AttrZoneMap>> {
+    let mut dpos = 0usize;
+    let sub_count = varint::decode_u64(dir_slice, &mut dpos)? as usize;
+    let mut zonemaps = BTreeMap::new();
+    for _ in 0..sub_count {
+        let klen = varint::decode_u64(dir_slice, &mut dpos)? as usize;
+        let kend = dpos
+            .checked_add(klen)
+            .ok_or_else(|| DbError::Corruption("SA02 key len overflow".into()))?;
+        if kend.checked_add(6).is_none_or(|e| e > dir_slice.len()) {
+            return Err(DbError::Corruption("truncated SA02 dir entry".into()));
+        }
+        let key = String::from_utf8(dir_slice[dpos..kend].to_vec())
+            .map_err(|e| DbError::Corruption(e.to_string()))?;
+        dpos = kend;
+        let col_type = AttrColType::from_u8(dir_slice[dpos])?;
+        dpos += 1;
+        let non_null_count = u32::from_le_bytes(dir_slice[dpos..dpos + 4].try_into().unwrap());
+        dpos += 4;
+        let has_mm = dir_slice[dpos];
+        dpos += 1;
+        let (min_num, max_num) = if has_mm != 0 {
+            if dpos.checked_add(16).is_none_or(|e| e > dir_slice.len()) {
+                return Err(DbError::Corruption("truncated SA02 minmax".into()));
+            }
+            let lo = f64::from_le_bytes(dir_slice[dpos..dpos + 8].try_into().unwrap());
+            dpos += 8;
+            let hi = f64::from_le_bytes(dir_slice[dpos..dpos + 8].try_into().unwrap());
+            dpos += 8;
+            (Some(lo), Some(hi))
+        } else {
+            (None, None)
+        };
+        let _rel_off = varint::decode_u64(dir_slice, &mut dpos)?;
+        let _blen = varint::decode_u64(dir_slice, &mut dpos)?;
+        zonemaps.insert(
+            key,
+            AttrZoneMap {
+                col_type,
+                non_null_count,
+                min_num,
+                max_num,
+            },
+        );
+    }
+    Ok(zonemaps)
+}
+
+fn merge_tail_catalog_bucket(
+    comp: &[u8],
+    out: &mut BTreeMap<String, AttrZoneMap>,
+) -> Result<()> {
+    if comp.is_empty() {
+        return Ok(());
+    }
+    let raw = lz4::decompress(comp)?;
+    let mut pos = 0usize;
+    let n = varint::decode_u64(&raw, &mut pos)? as usize;
+    for _ in 0..n {
+        let klen = varint::decode_u64(&raw, &mut pos)? as usize;
+        let kend = pos
+            .checked_add(klen)
+            .ok_or_else(|| DbError::Corruption("overflow key length wrap".into()))?;
+        if kend > raw.len() {
+            return Err(DbError::Corruption("truncated overflow key".into()));
+        }
+        let key = std::str::from_utf8(&raw[pos..kend])
+            .map_err(|e| DbError::Corruption(e.to_string()))?
+            .to_string();
+        pos = kend;
+        let rcnt = varint::decode_u64(&raw, &mut pos)? as usize;
+        let mut col_type: Option<AttrColType> = None;
+        let mut non_null_count = 0u32;
+        let mut min_num: Option<f64> = None;
+        let mut max_num: Option<f64> = None;
+        for _ in 0..rcnt {
+            let _row_id = varint::decode_u64(&raw, &mut pos)?;
+            let vlen = varint::decode_u64(&raw, &mut pos)? as usize;
+            let vend = pos
+                .checked_add(vlen)
+                .ok_or_else(|| DbError::Corruption("overflow value length wrap".into()))?;
+            if vend > raw.len() {
+                return Err(DbError::Corruption("truncated overflow value".into()));
+            }
+            let s = std::str::from_utf8(&raw[pos..vend])
+                .map_err(|e| DbError::Corruption(e.to_string()))?;
+            pos = vend;
+            let jv = json::parse(s).unwrap_or_else(|_| JsonValue::String(s.to_string()));
+            if matches!(jv, JsonValue::Null) {
+                continue;
+            }
+            let (ty, num) = match jv {
+                JsonValue::Int(i) => (AttrColType::Int64, Some(i as f64)),
+                JsonValue::Float(f) => (AttrColType::Float64, Some(f)),
+                JsonValue::Bool(_) => (AttrColType::Bool, None),
+                _ => (AttrColType::String, None),
+            };
+            col_type = Some(match col_type {
+                Some(prev) => prev.merge(ty),
+                None => ty,
+            });
+            non_null_count = non_null_count.saturating_add(1);
+            if let Some(v) = num
+                && !v.is_nan()
+            {
+                min_num = Some(min_num.map_or(v, |c| c.min(v)));
+                max_num = Some(max_num.map_or(v, |c| c.max(v)));
+            }
+        }
+        if non_null_count > 0
+            && let Some(ty) = col_type
+        {
+            out.entry(key)
+                .and_modify(|e| {
+                    e.col_type = e.col_type.merge(ty);
+                    e.non_null_count = e.non_null_count.saturating_add(non_null_count);
+                    if let Some(mn) = min_num {
+                        e.min_num = Some(e.min_num.map_or(mn, |c| c.min(mn)));
+                    }
+                    if let Some(mx) = max_num {
+                        e.max_num = Some(e.max_num.map_or(mx, |c| c.max(mx)));
+                    }
+                })
+                .or_insert(AttrZoneMap {
+                    col_type: ty,
+                    non_null_count,
+                    min_num,
+                    max_num,
+                });
+        }
+    }
+    Ok(())
+}
+
+fn merge_tail_catalog(comp: &[u8], out: &mut BTreeMap<String, AttrZoneMap>) -> Result<()> {
+    if comp.is_empty() {
+        return Ok(());
+    }
+    let header_len = 4 + TAIL_BUCKETS_V2 * 8;
+    if comp.len() >= header_len && &comp[0..4] == TAIL_MAGIC_V2 {
+        for bidx in 0..TAIL_BUCKETS_V2 {
+            let dir_pos = 4 + bidx * 8;
+            let off = u32::from_le_bytes(comp[dir_pos..dir_pos + 4].try_into().unwrap()) as usize;
+            let len =
+                u32::from_le_bytes(comp[dir_pos + 4..dir_pos + 8].try_into().unwrap()) as usize;
+            if len == 0 {
+                continue;
+            }
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| DbError::Corruption("overflow bucket offset overflow".into()))?;
+            if end > comp.len() {
+                return Err(DbError::Corruption("overflow bucket out of bounds".into()));
+            }
+            merge_tail_catalog_bucket(&comp[off..end], out)?;
+        }
+        return Ok(());
+    }
+    merge_tail_catalog_bucket(comp, out)
 }
 
 fn decode_tail_key(comp: &[u8], target_key: &str) -> Result<DecodedAttrColumn> {

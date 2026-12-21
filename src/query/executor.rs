@@ -7198,7 +7198,9 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::ShowTree { trace_id } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
-            let tree = db.get_trace_tree(&tid)?;
+            let tree = db.get_trace_tree_with_ctx(&tid, qctx)?;
+            let ascii = tree.render_ascii_with_ctx(qctx)?;
+            let tree_json = tree.to_json_with_ctx(qctx)?;
             Ok(QueryResult {
                 columns: vec!["trace_id".into(), "spans".into(), "depth".into(), "duration_ms".into(), "cost_usd".into()],
                 rows: vec![vec![
@@ -7211,8 +7213,8 @@ pub(crate) fn execute_statement_inner(
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 segments_scanned: 1,
                 segments_pruned: 0,
-                text_output: Some(tree.render_ascii()),
-                extra_json: Some(tree.to_json()),
+                text_output: Some(ascii),
+                extra_json: Some(tree_json),
             })
         }
         Statement::ShowLineage => {
@@ -7257,20 +7259,25 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::ShowTimeline { trace_id } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
-            let events = db.get_multimodal_timeline(&tid)?;
-            let rows = events
-                .iter()
-                .map(|e| {
-                    vec![
-                        JsonValue::Int(e.timestamp_ns as i64),
-                        JsonValue::Int(e.step_index as i64),
-                        JsonValue::String(e.category.clone()),
-                        JsonValue::String(e.entity_id.clone()),
-                        JsonValue::String(e.summary.clone()),
-                        JsonValue::String(e.linked_media.join(",")),
-                    ]
-                })
-                .collect();
+            let events = db.get_multimodal_timeline_with_ctx(&tid, qctx)?;
+            let mut rows = Vec::with_capacity(events.len());
+            let mut extra_items = Vec::with_capacity(events.len());
+            for (idx, e) in events.iter().enumerate() {
+                if idx.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                let linked = e.linked_media.join(",");
+                qctx.reserve_memory(512 + e.summary.len() + linked.len())?;
+                rows.push(vec![
+                    JsonValue::Int(e.timestamp_ns as i64),
+                    JsonValue::Int(e.step_index as i64),
+                    JsonValue::String(e.category.clone()),
+                    JsonValue::String(e.entity_id.clone()),
+                    JsonValue::String(e.summary.clone()),
+                    JsonValue::String(linked),
+                ]);
+                extra_items.push(e.to_json());
+            }
             Ok(QueryResult {
                 columns: vec![
                     "timestamp_ns".into(),
@@ -7285,7 +7292,7 @@ pub(crate) fn execute_statement_inner(
                 segments_scanned: 1,
                 segments_pruned: 0,
                 text_output: None,
-                extra_json: Some(JsonValue::Array(events.iter().map(|e| e.to_json()).collect())),
+                extra_json: Some(JsonValue::Array(extra_items)),
             })
         }
         Statement::ShowTables => {
@@ -9774,7 +9781,48 @@ pub(crate) fn execute_statement_inner(
                 extra_json: Some(rep.to_json()),
             })
         }
-        Statement::DiffTrajectories { trace_a, trace_b } => {
+        Statement::DiffTrajectories {
+            trace_a,
+            trace_b,
+            lcs_mode,
+        } => {
+            if lcs_mode {
+                let rep = db.diff_trajectories_with_role(&trace_a, &trace_b, active_role)?;
+                let rows = rep
+                    .diffs
+                    .iter()
+                    .map(|d| {
+                        vec![
+                            JsonValue::String(d.op.clone()),
+                            d.step_a
+                                .map(|s| JsonValue::Int(s as i64))
+                                .unwrap_or(JsonValue::Null),
+                            d.step_b
+                                .map(|s| JsonValue::Int(s as i64))
+                                .unwrap_or(JsonValue::Null),
+                            JsonValue::String(d.label_a.clone()),
+                            JsonValue::String(d.label_b.clone()),
+                            JsonValue::String(d.detail.clone()),
+                        ]
+                    })
+                    .collect();
+                return Ok(QueryResult {
+                    columns: vec![
+                        "op".into(),
+                        "step_a".into(),
+                        "step_b".into(),
+                        "label_a".into(),
+                        "label_b".into(),
+                        "detail".into(),
+                    ],
+                    rows,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    segments_scanned: 0,
+                    segments_pruned: 0,
+                    text_output: Some(rep.render_ascii()),
+                    extra_json: Some(rep.to_json()),
+                });
+            }
             let diff = db.diff_trajectories_merkle_with_role(&trace_a, &trace_b, true, active_role)?;
             let (cols, row) = diff.to_sql_row();
             let summary = format!(
@@ -10833,7 +10881,8 @@ pub(crate) fn execute_statement_inner(
             from_step,
         } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
-            let plan = db.create_replay_plan(&tid, from_step)?;
+            let plan = db.create_replay_plan_with_ctx(&tid, from_step, qctx)?;
+            qctx.check()?;
             let txt = format!(
                 "Created Replay Checkpoint {} for trace {} at step {}\nReconstructed {} messages from Merkle-DAG | {} prior cassettes | {} remaining playback cassettes\nSuggested fork trace_id: {}",
                 plan.checkpoint.checkpoint_id,
@@ -10844,6 +10893,8 @@ pub(crate) fn execute_statement_inner(
                 plan.remaining_cassettes.len(),
                 plan.suggested_fork_trace_id.to_hex()
             );
+            let extra = plan.to_json();
+            qctx.reserve_memory(txt.len())?;
             Ok(QueryResult {
                 columns: vec![
                     "checkpoint_id".into(),
@@ -10863,7 +10914,7 @@ pub(crate) fn execute_statement_inner(
                 segments_scanned: 0,
                 segments_pruned: 0,
                 text_output: Some(txt),
-                extra_json: Some(plan.to_json()),
+                extra_json: Some(extra),
             })
         }
         Statement::ClusterFailures {
@@ -29921,6 +29972,14 @@ fn execute_select_leaf_inner(
         .and_then(|r| r.defer(&mut stmt.where_clause));
     let attr_catalog_tenant_scoped = matches!(stmt.from, TableRef::AttributeCatalog)
         && (!span_rls_policies.is_empty() || is_stateless_s3);
+    let attr_catalog_lww_scoped = attr_catalog_tenant_scoped
+        || (matches!(stmt.from, TableRef::AttributeCatalog)
+            && guard_opt.as_ref().is_some_and(|g| {
+                g.memtable_has_lww_attrs()
+                    || g.lww_read_dedup_needed.load(AtomicOrdering::Acquire)
+                    || !g.lww_tombstones.is_empty()
+                    || confirm_lww_active(&g.columnar.segments, &g.snapshot_all_memtable())
+            }));
     let need_spans = matches!(
         stmt.from,
         TableRef::Spans
@@ -29929,14 +29988,14 @@ fn execute_select_leaf_inner(
             | TableRef::Users
             | TableRef::ExperimentNamed { .. }
             | TableRef::PromptCacheStats
-    ) || attr_catalog_tenant_scoped;
+    ) || attr_catalog_lww_scoped;
     let mut loaded_spans: Vec<Span> = Vec::new();
     let mut streamed_span_rows: Option<Vec<RowMap>> = None;
     let mut streamed_where_applied = false;
     let mut preloaded_scores: Option<Vec<EvalScore>> = None;
 
     let mut merkle_handle_opt: Option<crate::storage::merkle_dag::MerkleReadHandle> = None;
-    if attr_catalog_tenant_scoped && !span_rls_policies.is_empty() {
+    if attr_catalog_lww_scoped {
         drop(guard_opt.take());
         let (rows, total, scanned) = linked_rls::attribute_catalog(db, &span_rls_policies, qctx)?;
         plan.segments_total = total;
@@ -33318,51 +33377,58 @@ fn execute_select_leaf_inner(
                 max_num: Option<f64>,
             }
             let mut agg: BTreeMap<String, AttrCatEntry> = BTreeMap::new();
+            let scan_live_spans = |seg: &ColumnarSegment, agg: &mut BTreeMap<String, AttrCatEntry>| {
+                if let Ok(live_spans) = seg.read_all_spans() {
+                    let mut seg_seen_keys: HashSet<String> = HashSet::new();
+                    for sp in &live_spans {
+                        for (k, v) in &sp.attributes {
+                            if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
+                                continue;
+                            }
+                            let (ty, num) = match v {
+                                JsonValue::Int(i) => ("INT64", Some(*i as f64)),
+                                JsonValue::Float(f) => ("FLOAT64", Some(*f)),
+                                JsonValue::Bool(_) => ("BOOL", None),
+                                _ => ("STRING", None),
+                            };
+                            let valid_num = num.filter(|n| !n.is_nan());
+                            let first_in_seg = seg_seen_keys.insert(k.clone());
+                            agg.entry(k.clone())
+                                .and_modify(|e| {
+                                    e.ty = merge_attr_type_str(e.ty, ty);
+                                    if first_in_seg {
+                                        e.segs += 1;
+                                    }
+                                    e.non_null += 1;
+                                    if let Some(n) = valid_num {
+                                        e.min_num = Some(e.min_num.map_or(n, |c| c.min(n)));
+                                        e.max_num = Some(e.max_num.map_or(n, |c| c.max(n)));
+                                    }
+                                })
+                                .or_insert(AttrCatEntry {
+                                    ty,
+                                    segs: 1,
+                                    non_null: 1,
+                                    min_num: valid_num,
+                                    max_num: valid_num,
+                                });
+                        }
+                    }
+                }
+            };
             for seg in &guard.columnar.segments {
                 if seg.live_row_count() == 0 {
                     continue;
                 }
                 if seg.deleted_row_count() > 0 {
-                    // Audit #13: fall back to `.tdv`-masked live-row scan so soft-deleted attribute
-                    // keys, counts, and min/max zonemap stats never leak via `attribute_catalog`!
-                    if let Ok(live_spans) = seg.read_all_spans() {
-                        let mut seg_seen_keys: HashSet<String> = HashSet::new();
-                        for sp in &live_spans {
-                            for (k, v) in &sp.attributes {
-                                if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
-                                    continue;
-                                }
-                                let (ty, num) = match v {
-                                    JsonValue::Int(i) => ("INT64", Some(*i as f64)),
-                                    JsonValue::Float(f) => ("FLOAT64", Some(*f)),
-                                    JsonValue::Bool(_) => ("BOOL", None),
-                                    _ => ("STRING", None),
-                                };
-                                let first_in_seg = seg_seen_keys.insert(k.clone());
-                                agg.entry(k.clone())
-                                    .and_modify(|e| {
-                                        if first_in_seg {
-                                            e.segs += 1;
-                                        }
-                                        e.non_null += 1;
-                                        if let Some(n) = num {
-                                            e.min_num = Some(e.min_num.map_or(n, |c| c.min(n)));
-                                            e.max_num = Some(e.max_num.map_or(n, |c| c.max(n)));
-                                        }
-                                    })
-                                    .or_insert(AttrCatEntry {
-                                        ty,
-                                        segs: 1,
-                                        non_null: 1,
-                                        min_num: num,
-                                        max_num: num,
-                                    });
-                            }
-                        }
-                    }
+                    scan_live_spans(seg, &mut agg);
                     continue;
                 }
-                if let Ok(zms) = seg.read_attribute_catalog() {
+                if let Ok((zms, truncated)) = seg.read_attribute_catalog_full() {
+                    if truncated {
+                        scan_live_spans(seg, &mut agg);
+                        continue;
+                    }
                     for (k, zm) in zms {
                         if is_internal_raw_id_attr(&k) {
                             continue;
@@ -33375,6 +33441,7 @@ fn execute_select_leaf_inner(
                         };
                         agg.entry(k)
                             .and_modify(|e| {
+                                e.ty = merge_attr_type_str(e.ty, ty);
                                 e.segs += 1;
                                 e.non_null += zm.non_null_count as u64;
                                 if let Some(mn) = zm.min_num {
@@ -33396,7 +33463,7 @@ fn execute_select_leaf_inner(
             }
             for sp in guard.flushing_span_memtable.iter().chain(&guard.span_memtable) {
                 for (k, v) in &sp.attributes {
-                    if is_internal_raw_id_attr(k) {
+                    if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
                         continue;
                     }
                     let (ty, num) = match v {
@@ -33405,10 +33472,12 @@ fn execute_select_leaf_inner(
                         JsonValue::Bool(_) => ("BOOL", None),
                         _ => ("STRING", None),
                     };
+                    let valid_num = num.filter(|n| !n.is_nan());
                     agg.entry(k.clone())
                         .and_modify(|e| {
+                            e.ty = merge_attr_type_str(e.ty, ty);
                             e.non_null += 1;
-                            if let Some(n) = num {
+                            if let Some(n) = valid_num {
                                 e.min_num = Some(e.min_num.map_or(n, |c| c.min(n)));
                                 e.max_num = Some(e.max_num.map_or(n, |c| c.max(n)));
                             }
@@ -33417,8 +33486,8 @@ fn execute_select_leaf_inner(
                             ty,
                             segs: 0,
                             non_null: 1,
-                            min_num: num,
-                            max_num: num,
+                            min_num: valid_num,
+                            max_num: valid_num,
                         });
                 }
             }
@@ -37520,7 +37589,7 @@ fn conversation_to_row(
     for tid in &traces {
         if let Some(scs) = scores_by_trace.get(tid) {
             for sc in scs {
-                if let Some(v) = sc.effective_numeric() {
+                if let Some(v) = sc.value_num {
                     score_vals.push(v);
                 }
             }
@@ -37583,7 +37652,7 @@ fn user_to_row(
     for tid in &traces {
         if let Some(scs) = scores_by_trace.get(tid) {
             for sc in scs {
-                if let Some(v) = sc.effective_numeric() {
+                if let Some(v) = sc.value_num {
                     score_vals.push(v);
                 }
                 if let Some(p) = sc.effective_pass() {
@@ -37888,13 +37957,35 @@ pub(crate) fn compare_predicate_values(
 }
 
 #[inline]
-fn compare_sql(
+pub(super) fn merge_attr_type_str(a: &'static str, b: &'static str) -> &'static str {
+    if a == b {
+        a
+    } else if matches!((a, b), ("INT64", "FLOAT64") | ("FLOAT64", "INT64")) {
+        "FLOAT64"
+    } else {
+        "STRING"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqlPredCmp {
+    Ordered(Ordering),
+    Unordered,
+}
+
+#[inline]
+fn is_json_nan(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Float(f) if f.is_nan())
+}
+
+#[inline]
+fn compare_sql_pred(
     lv: &JsonValue,
     rv: &JsonValue,
     is_ts_col: bool,
     equality: Option<(&Expr, &Expr)>,
     ctx: &EvalContext,
-) -> Option<Ordering> {
+) -> Option<SqlPredCmp> {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return None;
     }
@@ -37902,8 +37993,26 @@ fn compare_sql(
     let ord = compare_predicate_values(lv, rv, is_ts_col, equality);
     if ord.is_none() {
         ctx.record_eval_error(invalid_numeric_comparison());
+        return None;
     }
-    ord
+    if is_json_nan(lv) || is_json_nan(rv) {
+        return Some(SqlPredCmp::Unordered);
+    }
+    ord.map(SqlPredCmp::Ordered)
+}
+
+#[inline]
+fn compare_sql(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    is_ts_col: bool,
+    equality: Option<(&Expr, &Expr)>,
+    ctx: &EvalContext,
+) -> Option<Ordering> {
+    match compare_sql_pred(lv, rv, is_ts_col, equality, ctx) {
+        Some(SqlPredCmp::Ordered(ord)) => Some(ord),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -38047,7 +38156,7 @@ fn eval_literal_list(
                     ctx.record_eval_error(invalid_numeric_comparison());
                     return JsonValue::Null;
                 };
-                ord == Ordering::Equal
+                !is_json_nan(value) && ord == Ordering::Equal
             }
             (JsonValue::String(s), Literal::Int(_) | Literal::Float(_))
                 if dynamic_operand(lhs, &ctx.comparison_sources) =>
@@ -38099,8 +38208,14 @@ fn eval_between(
     negated: bool,
     ctx: &EvalContext,
 ) -> JsonValue {
-    let ge = compare_sql(value, low, is_ts, None, ctx).map(|ord| ord != Ordering::Less);
-    let le = compare_sql(value, high, is_ts, None, ctx).map(|ord| ord != Ordering::Greater);
+    let ge = compare_sql_pred(value, low, is_ts, None, ctx).map(|cmp| match cmp {
+        SqlPredCmp::Ordered(ord) => ord != Ordering::Less,
+        SqlPredCmp::Unordered => false,
+    });
+    let le = compare_sql_pred(value, high, is_ts, None, ctx).map(|cmp| match cmp {
+        SqlPredCmp::Ordered(ord) => ord != Ordering::Greater,
+        SqlPredCmp::Unordered => false,
+    });
     match (ge, le) {
         (Some(false), _) | (_, Some(false)) => JsonValue::Bool(negated),
         (Some(true), Some(true)) => JsonValue::Bool(!negated),
@@ -38512,17 +38627,20 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     && (expr_is_timestamp_col(left) || expr_is_timestamp_col(right));
                 let equality = matches!(op, BinOp::Eq | BinOp::Neq)
                     .then_some((left.as_ref(), right.as_ref()));
-                let Some(ord) = compare_sql(&lv, &rv, is_ts, equality, ctx) else {
+                let Some(cmp) = compare_sql_pred(&lv, &rv, is_ts, equality, ctx) else {
                     return JsonValue::Null;
                 };
-                let b = match op {
-                    BinOp::Eq => ord == Ordering::Equal,
-                    BinOp::Neq => ord != Ordering::Equal,
-                    BinOp::Lt => ord == Ordering::Less,
-                    BinOp::Le => ord != Ordering::Greater,
-                    BinOp::Gt => ord == Ordering::Greater,
-                    BinOp::Ge => ord != Ordering::Less,
-                    _ => false,
+                let b = match cmp {
+                    SqlPredCmp::Unordered => matches!(op, BinOp::Neq),
+                    SqlPredCmp::Ordered(ord) => match op {
+                        BinOp::Eq => ord == Ordering::Equal,
+                        BinOp::Neq => ord != Ordering::Equal,
+                        BinOp::Lt => ord == Ordering::Less,
+                        BinOp::Le => ord != Ordering::Greater,
+                        BinOp::Gt => ord == Ordering::Greater,
+                        BinOp::Ge => ord != Ordering::Less,
+                        _ => false,
+                    },
                 };
                 JsonValue::Bool(b)
             }
@@ -49015,17 +49133,20 @@ fn eval_agg_expr(
                     {
                         return Ok(JsonValue::Null);
                     }
-                    let Some(ord) = compare_sql(&lv, &rv, is_ts, equality, ctx) else {
+                    let Some(cmp) = compare_sql_pred(&lv, &rv, is_ts, equality, ctx) else {
                         return Ok(JsonValue::Null);
                     };
-                    JsonValue::Bool(match op {
-                        BinOp::Eq => ord == Ordering::Equal,
-                        BinOp::Neq => ord != Ordering::Equal,
-                        BinOp::Lt => ord == Ordering::Less,
-                        BinOp::Le => ord != Ordering::Greater,
-                        BinOp::Gt => ord == Ordering::Greater,
-                        BinOp::Ge => ord != Ordering::Less,
-                        _ => false,
+                    JsonValue::Bool(match cmp {
+                        SqlPredCmp::Unordered => matches!(op, BinOp::Neq),
+                        SqlPredCmp::Ordered(ord) => match op {
+                            BinOp::Eq => ord == Ordering::Equal,
+                            BinOp::Neq => ord != Ordering::Equal,
+                            BinOp::Lt => ord == Ordering::Less,
+                            BinOp::Le => ord != Ordering::Greater,
+                            BinOp::Gt => ord == Ordering::Greater,
+                            BinOp::Ge => ord != Ordering::Less,
+                            _ => false,
+                        },
                     })
                 }
             })
@@ -87178,7 +87299,6 @@ fn try_vectorized_entity_rollup(
     conj_traj_tids: Option<&HashSet<TraceId>>,
     raw_id_active: bool,
 ) -> Result<Option<QueryResult>> {
-    use crate::cluster::hll::HllSketch;
     use crate::model::span::SpanStatus;
     use crate::storage::columnar_seg::ColMask;
 
@@ -87898,12 +88018,11 @@ fn try_vectorized_entity_rollup(
                 error_count: u64,
                 total_tokens: u64,
                 cost_usd: f64,
-                traces_hll: HllSketch,
-                trace_set: Option<HashSet<TraceId>>,
+                traces: HashSet<TraceId>,
                 attrs: HashMap<String, (u64, JsonValue)>,
             }
             impl ConvAcc {
-                fn new(s_ns: u64, e_ns: u64, track_traces: bool) -> Self {
+                fn new(s_ns: u64, e_ns: u64) -> Self {
                     Self {
                         user_id: String::new(),
                         min_start_ns: s_ns,
@@ -87912,12 +88031,7 @@ fn try_vectorized_entity_rollup(
                         error_count: 0,
                         total_tokens: 0,
                         cost_usd: 0.0,
-                        traces_hll: HllSketch::new(),
-                        trace_set: if track_traces {
-                            Some(HashSet::new())
-                        } else {
-                            None
-                        },
+                        traces: HashSet::new(),
                         attrs: HashMap::new(),
                     }
                 }
@@ -87931,10 +88045,7 @@ fn try_vectorized_entity_rollup(
                     if self.user_id.is_empty() && !other.user_id.is_empty() {
                         self.user_id = other.user_id;
                     }
-                    self.traces_hll.merge(&other.traces_hll);
-                    if let (Some(dst), Some(src)) = (&mut self.trace_set, other.trace_set) {
-                        dst.extend(src);
-                    }
+                    self.traces.extend(other.traces);
                     for (k, (ts, v)) in other.attrs {
                         match self.attrs.get(&k) {
                             Some((ets, _)) if *ets > ts => {}
@@ -88014,11 +88125,11 @@ fn try_vectorized_entity_rollup(
                         existing
                     } else {
                         qctx.reserve_memory(
-                            512 + cid.len() + 2048 + needed_attrs.len().saturating_mul(64),
+                            512 + cid.len() + needed_attrs.len().saturating_mul(64),
                         )?;
                         local
                             .entry(cid.to_string())
-                            .or_insert_with(|| ConvAcc::new(s_ns, e_ns, need_scores))
+                            .or_insert_with(|| ConvAcc::new(s_ns, e_ns))
                     };
                     acc.min_start_ns = acc.min_start_ns.min(s_ns);
                     acc.max_end_ns = acc.max_end_ns.max(e_ns);
@@ -88030,10 +88141,7 @@ fn try_vectorized_entity_rollup(
                         .total_tokens
                         .saturating_add(inps[i].saturating_add(outs[i]));
                     acc.cost_usd += costs[i];
-                    acc.traces_hll.insert_bytes(&tids[i].0);
-                    if let Some(ref mut ts) = acc.trace_set
-                        && ts.insert(tids[i])
-                    {
+                    if acc.traces.insert(tids[i]) {
                         qctx.reserve_memory(32)?;
                     }
                     if acc.user_id.is_empty()
@@ -88118,11 +88226,11 @@ fn try_vectorized_entity_rollup(
                     existing
                 } else {
                     qctx.reserve_memory(
-                        512 + cid.len() + 2048 + needed_attrs.len().saturating_mul(64),
+                        512 + cid.len() + needed_attrs.len().saturating_mul(64),
                     )?;
                     conv_map
                         .entry(cid)
-                        .or_insert_with(|| ConvAcc::new(sp.start_ns, sp.end_ns, need_scores))
+                        .or_insert_with(|| ConvAcc::new(sp.start_ns, sp.end_ns))
                 };
                 acc.min_start_ns = acc.min_start_ns.min(sp.start_ns);
                 acc.max_end_ns = acc.max_end_ns.max(sp.end_ns);
@@ -88132,10 +88240,7 @@ fn try_vectorized_entity_rollup(
                 }
                 acc.total_tokens = acc.total_tokens.saturating_add(sp.total_tokens());
                 acc.cost_usd += sp.cost_usd;
-                acc.traces_hll.insert_bytes(&sp.trace_id.0);
-                if let Some(ref mut ts) = acc.trace_set
-                    && ts.insert(sp.trace_id)
-                {
+                if acc.traces.insert(sp.trace_id) {
                     qctx.reserve_memory(32)?;
                 }
                 if acc.user_id.is_empty() && !sp.user_id.is_empty() {
@@ -88183,14 +88288,14 @@ fn try_vectorized_entity_rollup(
             for (cid, acc) in conv_map {
                 let mut score_sum = 0.0f64;
                 let mut score_cnt = 0usize;
-                if let Some(ref ts) = acc.trace_set {
-                    for tid in ts {
+                if need_scores {
+                    for tid in &acc.traces {
                         if invisible_traces.contains(tid) {
                             continue;
                         }
                         if let Some(scs) = scores_by_trace.get(tid) {
                             for sc in scs {
-                                if let Some(v) = sc.effective_numeric() {
+                                if let Some(v) = sc.value_num {
                                     score_sum += v;
                                     score_cnt += 1;
                                 }
@@ -88206,7 +88311,7 @@ fn try_vectorized_entity_rollup(
                 r.insert("end_ns".into(), JsonValue::Int(acc.max_end_ns as i64));
                 r.insert(
                     "trace_count".into(),
-                    JsonValue::Int(acc.traces_hll.estimate() as i64),
+                    JsonValue::Int(acc.traces.len() as i64),
                 );
                 r.insert("span_count".into(), JsonValue::Int(acc.span_count as i64));
                 r.insert(
@@ -88244,14 +88349,13 @@ fn try_vectorized_entity_rollup(
                 error_count: u64,
                 total_tokens: u64,
                 total_cost_usd: f64,
-                traces_hll: HllSketch,
-                convs_hll: HllSketch,
+                traces: HashSet<TraceId>,
+                convs: HashSet<String>,
                 active_days: HashSet<u64>,
-                trace_set: Option<HashSet<TraceId>>,
                 attrs: HashMap<String, (u64, JsonValue)>,
             }
             impl UserAcc {
-                fn new(s_ns: u64, e_ns: u64, track_traces: bool) -> Self {
+                fn new(s_ns: u64, e_ns: u64) -> Self {
                     Self {
                         min_start_ns: s_ns,
                         max_end_ns: e_ns,
@@ -88259,14 +88363,9 @@ fn try_vectorized_entity_rollup(
                         error_count: 0,
                         total_tokens: 0,
                         total_cost_usd: 0.0,
-                        traces_hll: HllSketch::new(),
-                        convs_hll: HllSketch::new(),
+                        traces: HashSet::new(),
+                        convs: HashSet::new(),
                         active_days: HashSet::new(),
-                        trace_set: if track_traces {
-                            Some(HashSet::new())
-                        } else {
-                            None
-                        },
                         attrs: HashMap::new(),
                     }
                 }
@@ -88277,12 +88376,9 @@ fn try_vectorized_entity_rollup(
                     self.error_count += other.error_count;
                     self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
                     self.total_cost_usd += other.total_cost_usd;
-                    self.traces_hll.merge(&other.traces_hll);
-                    self.convs_hll.merge(&other.convs_hll);
+                    self.traces.extend(other.traces);
+                    self.convs.extend(other.convs);
                     self.active_days.extend(other.active_days);
-                    if let (Some(dst), Some(src)) = (&mut self.trace_set, other.trace_set) {
-                        dst.extend(src);
-                    }
                     for (k, (ts, v)) in other.attrs {
                         match self.attrs.get(&k) {
                             Some((ets, _)) if *ets > ts => {}
@@ -88356,11 +88452,11 @@ fn try_vectorized_entity_rollup(
                         existing
                     } else {
                         qctx.reserve_memory(
-                            512 + uid.len() + 4096 + needed_attrs.len().saturating_mul(64),
+                            512 + uid.len() + needed_attrs.len().saturating_mul(64),
                         )?;
                         local
                             .entry(uid.to_string())
-                            .or_insert_with(|| UserAcc::new(s_ns, e_ns, need_scores))
+                            .or_insert_with(|| UserAcc::new(s_ns, e_ns))
                     };
                     acc.min_start_ns = acc.min_start_ns.min(s_ns);
                     acc.max_end_ns = acc.max_end_ns.max(e_ns);
@@ -88375,22 +88471,24 @@ fn try_vectorized_entity_rollup(
                     if acc.active_days.insert(s_ns / 86_400_000_000_000) {
                         qctx.reserve_memory(16)?;
                     }
-                    acc.traces_hll.insert_bytes(&tids[i].0);
+                    if acc.traces.insert(tids[i]) {
+                        qctx.reserve_memory(32)?;
+                    }
                     let c1 = convs.map_or(std::borrow::Cow::Borrowed(""), |c| c.get(i));
-                    if !c1.is_empty() {
-                        acc.convs_hll.insert_str(c1.as_ref());
+                    let conv_cow: std::borrow::Cow<'_, str> = if !c1.is_empty() {
+                        c1
                     } else {
                         let c2 = sesss.map_or(std::borrow::Cow::Borrowed(""), |c| c.get(i));
                         if !c2.is_empty() {
-                            acc.convs_hll.insert_str(c2.as_ref());
+                            c2
                         } else {
-                            acc.convs_hll.insert_bytes(&tids[i].0);
+                            std::borrow::Cow::Owned(tids[i].to_hex())
                         }
-                    }
-                    if let Some(ref mut ts) = acc.trace_set
-                        && ts.insert(tids[i])
-                    {
-                        qctx.reserve_memory(32)?;
+                    };
+                    if !acc.convs.contains(conv_cow.as_ref()) {
+                        let owned = conv_cow.into_owned();
+                        qctx.reserve_memory(32 + owned.len())?;
+                        acc.convs.insert(owned);
                     }
                     for ak in &needed_attrs {
                         if let Some(val) = shredded.get(ak).and_then(|c| c.get_row(i as u32))
@@ -88464,11 +88562,11 @@ fn try_vectorized_entity_rollup(
                     existing
                 } else {
                     qctx.reserve_memory(
-                        512 + uid.len() + 4096 + needed_attrs.len().saturating_mul(64),
+                        512 + uid.len() + needed_attrs.len().saturating_mul(64),
                     )?;
                     user_map
                         .entry(uid)
-                        .or_insert_with(|| UserAcc::new(sp.start_ns, sp.end_ns, need_scores))
+                        .or_insert_with(|| UserAcc::new(sp.start_ns, sp.end_ns))
                 };
                 acc.min_start_ns = acc.min_start_ns.min(sp.start_ns);
                 acc.max_end_ns = acc.max_end_ns.max(sp.end_ns);
@@ -88481,18 +88579,20 @@ fn try_vectorized_entity_rollup(
                 if acc.active_days.insert(sp.start_ns / 86_400_000_000_000) {
                     qctx.reserve_memory(16)?;
                 }
-                acc.traces_hll.insert_bytes(&sp.trace_id.0);
-                if !sp.conversation_id.is_empty() {
-                    acc.convs_hll.insert_str(&sp.conversation_id);
-                } else if !sp.session_id.is_empty() {
-                    acc.convs_hll.insert_str(&sp.session_id);
-                } else {
-                    acc.convs_hll.insert_bytes(&sp.trace_id.0);
-                }
-                if let Some(ref mut ts) = acc.trace_set
-                    && ts.insert(sp.trace_id)
-                {
+                if acc.traces.insert(sp.trace_id) {
                     qctx.reserve_memory(32)?;
+                }
+                let conv_cow: std::borrow::Cow<'_, str> = if !sp.conversation_id.is_empty() {
+                    std::borrow::Cow::Borrowed(sp.conversation_id.as_str())
+                } else if !sp.session_id.is_empty() {
+                    std::borrow::Cow::Borrowed(sp.session_id.as_str())
+                } else {
+                    std::borrow::Cow::Owned(sp.trace_id.to_hex())
+                };
+                if !acc.convs.contains(conv_cow.as_ref()) {
+                    let owned = conv_cow.into_owned();
+                    qctx.reserve_memory(32 + owned.len())?;
+                    acc.convs.insert(owned);
                 }
                 for ak in &needed_attrs {
                     if is_internal_raw_id_attr(ak) {
@@ -88538,14 +88638,14 @@ fn try_vectorized_entity_rollup(
                 let mut score_cnt = 0usize;
                 let mut passes = 0usize;
                 let mut pass_total = 0usize;
-                if let Some(ref ts) = acc.trace_set {
-                    for tid in ts {
+                if need_scores {
+                    for tid in &acc.traces {
                         if invisible_traces.contains(tid) {
                             continue;
                         }
                         if let Some(scs) = scores_by_trace.get(tid) {
                             for sc in scs {
-                                if let Some(v) = sc.effective_numeric() {
+                                if let Some(v) = sc.value_num {
                                     score_sum += v;
                                     score_cnt += 1;
                                 }
@@ -88569,12 +88669,12 @@ fn try_vectorized_entity_rollup(
                     "active_days".into(),
                     JsonValue::Int(acc.active_days.len() as i64),
                 );
-                let c_cnt = acc.convs_hll.estimate() as i64;
+                let c_cnt = acc.convs.len() as i64;
                 r.insert("conversation_count".into(), JsonValue::Int(c_cnt));
                 r.insert("session_count".into(), JsonValue::Int(c_cnt));
                 r.insert(
                     "trace_count".into(),
-                    JsonValue::Int(acc.traces_hll.estimate() as i64),
+                    JsonValue::Int(acc.traces.len() as i64),
                 );
                 r.insert("span_count".into(), JsonValue::Int(acc.span_count as i64));
                 r.insert("total_tokens".into(), JsonValue::Int(acc.total_tokens as i64));
@@ -96366,7 +96466,7 @@ pub fn extract_entity_shuffle_accumulators_with_exclude(
             }
             if let Some(scs) = scores_by_trace.get(tid) {
                 for sc in scs {
-                    if let Some(v) = sc.effective_numeric() {
+                    if let Some(v) = sc.value_num {
                         score_sum += v;
                         score_count += 1;
                     }
@@ -96436,7 +96536,7 @@ pub fn extract_entity_shuffle_accumulators_with_exclude(
             let mut pcnt = 0u64;
             let mut ptot = 0u64;
             for sc in scs {
-                if let Some(v) = sc.effective_numeric() {
+                if let Some(v) = sc.value_num {
                     ssum += v;
                     scnt += 1;
                 }

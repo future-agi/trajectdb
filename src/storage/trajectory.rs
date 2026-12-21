@@ -91,9 +91,22 @@ pub struct TraceTree {
 
 impl TraceTree {
     /// Build a complete execution tree/DAG with critical path & anomaly diagnostics from raw spans.
-    pub fn build(trace_id: TraceId, mut spans: Vec<Span>) -> Self {
+    pub fn build(trace_id: TraceId, spans: Vec<Span>) -> Self {
+        let qctx = crate::query::executor::QueryExecutionContext::new(None, usize::MAX, None);
+        Self::build_with_ctx(trace_id, spans, &qctx)
+            .expect("unbounded TraceTree::build cannot fail")
+    }
+
+    /// Build a [`TraceTree`] while enforcing per-query deadline and memory budgets.
+    pub fn build_with_ctx(
+        trace_id: TraceId,
+        mut spans: Vec<Span>,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> crate::error::Result<Self> {
+        qctx.check()?;
         spans.sort_by(|a, b| a.start_ns.cmp(&b.start_ns).then_with(|| a.step_index.cmp(&b.step_index)));
         let span_count = spans.len();
+        qctx.reserve_memory(span_count.saturating_mul(160))?;
         let mut by_id: HashMap<SpanId, Span> = HashMap::with_capacity(span_count);
         let mut children_map: HashMap<SpanId, Vec<SpanId>> = HashMap::new();
         let mut ordered_ids = Vec::with_capacity(span_count);
@@ -106,7 +119,10 @@ impl TraceTree {
         let mut total_cache_read_tokens = 0u64;
         let mut error_count = 0usize;
 
-        for s in spans {
+        for (idx, s) in spans.into_iter().enumerate() {
+            if idx.is_multiple_of(256) {
+                qctx.check()?;
+            }
             if by_id.contains_key(&s.span_id) {
                 continue;
             }
@@ -125,7 +141,10 @@ impl TraceTree {
         let span_count = by_id.len();
 
         let mut root_ids = Vec::new();
-        for &sid in &ordered_ids {
+        for (idx, &sid) in ordered_ids.iter().enumerate() {
+            if idx.is_multiple_of(256) {
+                qctx.check()?;
+            }
             let parent = by_id[&sid].parent_span_id;
             match parent {
                 Some(pid) if pid != sid && by_id.contains_key(&pid) => {
@@ -135,6 +154,7 @@ impl TraceTree {
             }
         }
 
+        qctx.check()?;
         let anomalies = detect_anomalies(&ordered_ids, &by_id);
 
         // Iterative, stack-safe, O(N) forest construction + bottom-up critical-path DP.
@@ -156,14 +176,15 @@ impl TraceTree {
 
         // Helper closure-style block: BFS from a root `sid` into `flat` so every parent `u`
         // strictly precedes all of its children `c` (`u < c`), enabling a single reverse DP pass.
-        let mut push_component = |start_sid: SpanId| {
+        let mut push_component = |start_sid: SpanId| -> crate::error::Result<()> {
             if !visited.insert(start_sid) {
-                return;
+                return Ok(());
             }
             let Some(root_span) = by_id.remove(&start_sid) else {
-                return;
+                return Ok(());
             };
             let root_path = format_node_path("", 0, &root_span);
+            qctx.reserve_memory(root_path.len() + 64)?;
             let root_idx = flat.len();
             flat.push(FlatNode {
                 span: root_span,
@@ -179,12 +200,18 @@ impl TraceTree {
 
             let mut cursor = root_idx;
             while cursor < flat.len() {
+                if cursor.is_multiple_of(256) {
+                    qctx.check()?;
+                }
                 let u_sid = flat[cursor].span.span_id;
                 let u_depth = flat[cursor].depth;
                 max_depth = max_depth.max(u_depth);
                 if let Some(cids) = children_map.get(&u_sid) {
                     let child_depth = u_depth.saturating_add(1);
                     for &cid in cids {
+                        if flat.len().is_multiple_of(256) {
+                            qctx.check()?;
+                        }
                         if !visited.insert(cid) {
                             continue;
                         }
@@ -196,6 +223,7 @@ impl TraceTree {
                             child_depth,
                             &child_span,
                         );
+                        qctx.reserve_memory(child_path.len() + 64)?;
                         let child_idx = flat.len();
                         flat.push(FlatNode {
                             span: child_span,
@@ -212,18 +240,22 @@ impl TraceTree {
                 }
                 cursor += 1;
             }
+            Ok(())
         };
 
         for rid in root_ids {
-            push_component(rid);
+            push_component(rid)?;
         }
         // Attach any unreachable cyclic spans as synthetic roots so nothing is ever lost.
         for &sid in &ordered_ids {
-            push_component(sid);
+            push_component(sid)?;
         }
 
         // Bottom-up O(N) critical path DP (every child `c_idx > i`, so `subtree_cp` is finalized).
         for i in (0..flat.len()).rev() {
+            if i.is_multiple_of(256) {
+                qctx.check()?;
+            }
             let mut cp = flat[i].span.duration_ns();
             let mut best_child: Option<(usize, u64)> = None;
             for &c_idx in &flat[i].children_indices {
@@ -258,7 +290,10 @@ impl TraceTree {
         // Materialize nested `TreeNode` forest bottom-up in O(N) time and O(1) call stack.
         let mut parents: Vec<Option<usize>> = Vec::with_capacity(flat.len());
         let mut nodes: Vec<Option<TreeNode>> = Vec::with_capacity(flat.len());
-        for f in flat {
+        for (idx, f) in flat.into_iter().enumerate() {
+            if idx.is_multiple_of(256) {
+                qctx.check()?;
+            }
             parents.push(f.parent_flat_idx);
             nodes.push(Some(TreeNode {
                 span: f.span,
@@ -269,6 +304,9 @@ impl TraceTree {
             }));
         }
         for i in (0..nodes.len()).rev() {
+            if i.is_multiple_of(256) {
+                qctx.check()?;
+            }
             if let Some(p_idx) = parents[i] {
                 let mut child = nodes[i].take().unwrap();
                 child.children.reverse();
@@ -284,7 +322,7 @@ impl TraceTree {
 
         let total_duration_ns = max_end.saturating_sub(min_start);
 
-        Self {
+        Ok(Self {
             trace_id,
             roots,
             span_count,
@@ -297,11 +335,22 @@ impl TraceTree {
             total_cache_read_tokens,
             error_count,
             anomalies,
-        }
+        })
     }
 
     /// Render a terminal-friendly waterfall tree view.
     pub fn render_ascii(&self) -> String {
+        let qctx = crate::query::executor::QueryExecutionContext::new(None, usize::MAX, None);
+        self.render_ascii_with_ctx(&qctx)
+            .expect("unbounded render_ascii cannot fail")
+    }
+
+    /// Render a terminal-friendly waterfall tree view while enforcing deadline and memory budgets.
+    pub fn render_ascii_with_ctx(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> crate::error::Result<String> {
+        qctx.check()?;
         let mut out = String::new();
         out.push_str(&format!(
             "Trace {} | spans={} depth={} dur={:.1}ms cost=${:.4} tokens={}in/{}out (cache_read={}) errors={}\n",
@@ -316,7 +365,7 @@ impl TraceTree {
             self.error_count
         ));
         for (i, root) in self.roots.iter().enumerate() {
-            render_node_iterative(root, i + 1 == self.roots.len(), &mut out);
+            render_node_iterative_with_ctx(root, i + 1 == self.roots.len(), &mut out, qctx)?;
         }
         if !self.anomalies.is_empty() {
             out.push_str("\nDetected Anomalies:\n");
@@ -324,23 +373,45 @@ impl TraceTree {
                 out.push_str(&format!("  [{}] {}: {}\n", a.severity, a.kind, a.message));
             }
         }
-        out
+        Ok(out)
     }
 
     pub fn to_json(&self) -> JsonValue {
+        let qctx = crate::query::executor::QueryExecutionContext::new(None, usize::MAX, None);
+        self.to_json_with_ctx(&qctx)
+            .expect("unbounded to_json cannot fail")
+    }
+
+    pub fn to_json_with_ctx(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> crate::error::Result<JsonValue> {
+        qctx.check()?;
         let mut m = self.summary_json_fields();
-        m.insert(
-            "roots".into(),
-            JsonValue::Array(self.roots.iter().map(node_to_json).collect()),
-        );
-        JsonValue::Object(m)
+        let mut roots = Vec::with_capacity(self.roots.len());
+        for root in &self.roots {
+            roots.push(node_to_json_with_ctx(root, qctx)?);
+        }
+        m.insert("roots".into(), JsonValue::Array(roots));
+        Ok(JsonValue::Object(m))
     }
 
     /// The same bytes as `to_json().to_canonical_string()`, written without building the nested
     /// `JsonValue` tree. Serializing and dropping that tree recurse once per nesting level, so a
-    /// 50,000-deep parent chain would overflow an HTTP worker's stack (TRA-384). `trace_id`
+    /// 50,000-deep parent chain would overflow an HTTP worker's stack. `trace_id`
     /// replaces the top-level `trace_id` value when given.
     pub fn to_canonical_json(&self, trace_id: Option<&str>) -> String {
+        let qctx = crate::query::executor::QueryExecutionContext::new(None, usize::MAX, None);
+        self.to_canonical_json_with_ctx(trace_id, &qctx)
+            .expect("unbounded to_canonical_json cannot fail")
+    }
+
+    pub fn to_canonical_json_with_ctx(
+        &self,
+        trace_id: Option<&str>,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> crate::error::Result<String> {
+        qctx.check()?;
         let mut m = self.summary_json_fields();
         if let Some(tid) = trace_id {
             m.insert("trace_id".into(), JsonValue::String(tid.to_string()));
@@ -360,7 +431,7 @@ impl TraceTree {
                     if j > 0 {
                         out.push(',');
                     }
-                    write_node_json_iterative(root, &mut out);
+                    write_node_json_iterative_with_ctx(root, &mut out, qctx)?;
                 }
                 out.push(']');
             } else {
@@ -368,7 +439,7 @@ impl TraceTree {
             }
         }
         out.push('}');
-        out
+        Ok(out)
     }
 
     /// Every top-level field of [`Self::to_json`] except `roots`.
@@ -429,10 +500,20 @@ fn format_node_path(parent_path: &str, depth: u32, span: &Span) -> String {
     }
 }
 
-fn render_node_iterative(root: &TreeNode, is_last_root: bool, out: &mut String) {
+fn render_node_iterative_with_ctx(
+    root: &TreeNode,
+    is_last_root: bool,
+    out: &mut String,
+    qctx: &crate::query::executor::QueryExecutionContext,
+) -> crate::error::Result<()> {
     let mut stack: Vec<(&TreeNode, String, bool, u32)> =
         vec![(root, String::new(), is_last_root, 0)];
+    let mut visited = 0usize;
     while let Some((node, prefix, is_last, depth)) = stack.pop() {
+        visited += 1;
+        if visited.is_multiple_of(256) {
+            qctx.check()?;
+        }
         let branch = if is_last { "└── " } else { "├── " };
         let cp = if node.on_critical_path { "*" } else { " " };
         let detail = if !node.span.tool_name.is_empty() {
@@ -445,6 +526,7 @@ fn render_node_iterative(root: &TreeNode, is_last_root: bool, out: &mut String) 
         } else {
             node.span.name.clone()
         };
+        let len_before = out.len();
         out.push_str(&format!(
             "{prefix}{branch}[{cp}{}] {} ({:.1}ms, ${:.4}, {}){}\n",
             node.span.kind.as_str(),
@@ -458,6 +540,7 @@ fn render_node_iterative(root: &TreeNode, is_last_root: bool, out: &mut String) 
                 String::new()
             }
         ));
+        qctx.reserve_memory(out.len().saturating_sub(len_before))?;
         if !node.children.is_empty() {
             let child_prefix = if depth < MAX_MATERIALIZED_PATH_DEPTH {
                 format!("{prefix}{}", if is_last { "    " } else { "│   " })
@@ -470,12 +553,19 @@ fn render_node_iterative(root: &TreeNode, is_last_root: bool, out: &mut String) 
             }
         }
     }
+    Ok(())
 }
 
-fn node_to_json(root: &TreeNode) -> JsonValue {
+fn node_to_json_with_ctx(
+    root: &TreeNode,
+    qctx: &crate::query::executor::QueryExecutionContext,
+) -> crate::error::Result<JsonValue> {
     let mut order: Vec<(&TreeNode, Option<usize>)> = vec![(root, None)];
     let mut cursor = 0usize;
     while cursor < order.len() {
+        if cursor.is_multiple_of(256) {
+            qctx.check()?;
+        }
         let n = order[cursor].0;
         for child in &n.children {
             order.push((child, Some(cursor)));
@@ -487,19 +577,23 @@ fn node_to_json(root: &TreeNode) -> JsonValue {
         .map(|(n, _)| Vec::with_capacity(n.children.len()))
         .collect();
     for i in (0..order.len()).rev() {
+        if i.is_multiple_of(256) {
+            qctx.check()?;
+        }
         let (node, parent_opt) = order[i];
         let mut ch = std::mem::take(&mut children_json[i]);
         ch.reverse();
         let mut m = node_json_fields(node);
         m.insert("children".into(), JsonValue::Array(ch));
+        qctx.reserve_memory(512 + node.materialized_path.len())?;
         let val = JsonValue::Object(m);
         if let Some(p_idx) = parent_opt {
             children_json[p_idx].push(val);
         } else {
-            return val;
+            return Ok(val);
         }
     }
-    JsonValue::Null
+    Ok(JsonValue::Null)
 }
 
 /// Every field of a [`node_to_json`] object except `children`.
@@ -544,24 +638,37 @@ fn node_json_parts(node: &TreeNode) -> (String, String) {
 }
 
 /// Write `node_to_json(root).to_canonical_string()` with an explicit stack, so the call depth
-/// stays constant however deep the parent chain is.
-fn write_node_json_iterative(root: &TreeNode, out: &mut String) {
+/// stays constant however deep the parent chain is, while checking query budgets.
+fn write_node_json_iterative_with_ctx(
+    root: &TreeNode,
+    out: &mut String,
+    qctx: &crate::query::executor::QueryExecutionContext,
+) -> crate::error::Result<()> {
     // Per open node: its text after the `children` value, the children still to write, and
     // whether the next child is the first one.
     let mut stack: Vec<(String, std::slice::Iter<'_, TreeNode>, bool)> = Vec::new();
+    let before_len = out.len();
     let (before, after) = node_json_parts(root);
     out.push_str(&before);
     out.push('[');
+    qctx.reserve_memory((out.len() - before_len) + after.len())?;
     stack.push((after, root.children.iter(), true));
+    let mut visited = 0usize;
     while let Some((_, children, first)) = stack.last_mut() {
         if let Some(child) = children.next() {
+            visited += 1;
+            if visited.is_multiple_of(256) {
+                qctx.check()?;
+            }
             if !*first {
                 out.push(',');
             }
             *first = false;
+            let len_before = out.len();
             let (before, after) = node_json_parts(child);
             out.push_str(&before);
             out.push('[');
+            qctx.reserve_memory((out.len() - len_before) + after.len())?;
             stack.push((after, child.children.iter(), true));
         } else {
             out.push(']');
@@ -570,6 +677,7 @@ fn write_node_json_iterative(root: &TreeNode, out: &mut String) {
             }
         }
     }
+    Ok(())
 }
 
 /// Detect agent-specific behavioral pathologies automatically.

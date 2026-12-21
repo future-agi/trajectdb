@@ -56,7 +56,7 @@ use crate::eval::diff::{
     collect_experiment_traces_with_links, diff_experiments, diff_trajectories, pareto_frontier,
     summarize_experiment, ExperimentDiffReport, ExperimentSummary, TrajectoryDiffReport,
 };
-use crate::eval::replay::{build_replay_plan, ReplayPlan};
+use crate::eval::replay::{build_replay_plan, build_replay_plan_with_ctx, ReplayPlan};
 use crate::ingest::otlp::{parse_otlp_json, parse_otlp_protobuf};
 use crate::memory::{recall_memories, MemoryRecord};
 use crate::model::eval::{DatasetItem, DatasetSnapshot, EvalScore, Experiment};
@@ -68,7 +68,8 @@ use crate::model::span::{ChatMessage, Span, SpanKind, SpanLwwKey, SpanStatus, in
 use crate::multimodal::{
     analyze_pcm16_with_peak, analyze_voice_session, compute_dhash64, decode_frame_xor_lz4,
     decode_pcm16_delta_dtx, dhash_hamming_distance, encode_frame_xor_lz4, encode_pcm16_delta_dtx,
-    encode_wav_pcm16, reconstruct_multimodal_timeline, ChunkEncoding, ComputerAction, MediaAsset,
+    encode_wav_pcm16, reconstruct_multimodal_timeline, reconstruct_multimodal_timeline_with_ctx,
+    ChunkEncoding, ComputerAction, MediaAsset,
     MediaChunkRef, MediaTrack, TimelineEvent, VoiceDiagnosticsReport, VoiceSession, VoiceTurn,
 };
 use crate::query::compaction::{
@@ -10062,6 +10063,49 @@ impl TrajectDb {
         )
     }
 
+    /// Execute LCS step-by-step trajectory diff between two traces with strict RBAC & RLS.
+    pub fn diff_trajectories_with_role(
+        &self,
+        trace_a: &str,
+        trace_b: &str,
+        active_role: Option<&str>,
+    ) -> Result<TrajectoryDiffReport> {
+        let tid_a = TraceId::parse_flexible(trace_a)
+            .map_err(|e| DbError::InvalidArgument(format!("invalid trace_a '{trace_a}': {e}")))?;
+        let tid_b = TraceId::parse_flexible(trace_b)
+            .map_err(|e| DbError::InvalidArgument(format!("invalid trace_b '{trace_b}': {e}")))?;
+        let (span_pols, mut merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
+        let scan_filter = SpanScanFilter {
+            rls_policies: if span_pols.is_empty() {
+                None
+            } else {
+                Some(span_pols.as_slice())
+            },
+            ..Default::default()
+        };
+        let all_spans = self.scan_spans_bounded(&scan_filter)?;
+        let mut spans_a: Vec<Span> = all_spans
+            .iter()
+            .filter(|s| s.trace_id == tid_a)
+            .cloned()
+            .collect();
+        let mut spans_b: Vec<Span> = all_spans
+            .into_iter()
+            .filter(|s| s.trace_id == tid_b)
+            .collect();
+        if self.is_stateless_s3() {
+            merkle_handle.index_inline_prompts(spans_a.iter_mut().chain(&mut spans_b), false);
+        }
+        if spans_a.is_empty() || spans_b.is_empty() {
+            return Err(DbError::NotFound(format!(
+                "trace not found or inaccessible under active RLS policy (trace_a_spans={}, trace_b_spans={})",
+                spans_a.len(),
+                spans_b.len()
+            )));
+        }
+        Ok(diff_trajectories(tid_a, spans_a, tid_b, spans_b))
+    }
+
     /// Fleet-wide Merkle-DAG failure-cluster counterfactual diff with strict RBAC & RLS.
     pub fn diff_failure_clusters_merkle_with_role(
         &self,
@@ -13902,6 +13946,44 @@ impl TrajectDb {
             &voice_turns,
             &media_tracks,
         ))
+    }
+
+    /// Reconstruct a multimodal timeline while enforcing per-query deadline and memory budgets.
+    pub fn get_multimodal_timeline_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        qctx: &QueryExecutionContext,
+    ) -> Result<Vec<TimelineEvent>> {
+        qctx.check()?;
+        self.maybe_inject_test_fault()?;
+        let spans = self.get_trace_spans_hydrated_with_ctx(trace_id, qctx)?;
+        qctx.check()?;
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let actions = db.eval_lsm.all_computer_actions()?;
+        qctx.check()?;
+        let media = db.eval_lsm.all_media_assets()?;
+        qctx.check()?;
+        let frames = db.eval_lsm.all_sensor_frames()?;
+        qctx.check()?;
+        let memories = db.eval_lsm.all_memories()?;
+        qctx.check()?;
+        let voice_turns = db.eval_lsm.all_voice_turns()?;
+        qctx.check()?;
+        let media_tracks = db.eval_lsm.all_media_tracks()?;
+        reconstruct_multimodal_timeline_with_ctx(
+            *trace_id,
+            &spans,
+            &actions,
+            &media,
+            &frames,
+            &memories,
+            &voice_turns,
+            &media_tracks,
+            qctx,
+        )
     }
 
     // ---- Real-Time Voice Telemetry & Chunked Multimodal Media Streams API ----
@@ -20974,6 +21056,71 @@ impl TrajectDb {
         self.get_trace_spans_hydrated(&tid)
     }
 
+    pub fn get_trace_spans_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        qctx: &QueryExecutionContext,
+    ) -> Result<Vec<Span>> {
+        qctx.check()?;
+        self.maybe_inject_test_fault()?;
+        if let Some(ref s3_eng) = self.stateless_s3 {
+            let mut spans = s3_eng.read_trace_spans(*trace_id)?;
+            for (idx, sp) in spans.iter_mut().enumerate() {
+                if idx.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                restore_stateless_inline_payloads(sp);
+                qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(sp))?;
+            }
+            spans.sort_by_key(|a| (a.start_ns, a.step_index));
+            return Ok(spans);
+        }
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        load_trace_spans_inner_with_ctx(&db, trace_id, qctx)
+    }
+
+    pub fn get_trace_spans_hydrated_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        qctx: &QueryExecutionContext,
+    ) -> Result<Vec<Span>> {
+        qctx.check()?;
+        self.maybe_inject_test_fault()?;
+        if self.stateless_s3.is_some() {
+            return self.get_trace_spans_with_ctx(trace_id, qctx);
+        }
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut spans = load_trace_spans_inner_with_ctx(&db, trace_id, qctx)?;
+        for (idx, s) in spans.iter_mut().enumerate() {
+            if idx.is_multiple_of(64) {
+                qctx.check()?;
+            }
+            let before = crate::storage::stateless_ingest::span_memory_bytes(s);
+            hydrate_span_inner(s, &db.merkle)?;
+            let after = crate::storage::stateless_ingest::span_memory_bytes(s);
+            qctx.reserve_memory(after.saturating_sub(before))?;
+        }
+        Ok(spans)
+    }
+
+    pub fn get_trace_tree_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        qctx: &QueryExecutionContext,
+    ) -> Result<TraceTree> {
+        let spans = self.get_trace_spans_with_ctx(trace_id, qctx)?;
+        if spans.is_empty() {
+            return Err(DbError::NotFound(format!("trace {}", trace_id.to_hex())));
+        }
+        TraceTree::build_with_ctx(*trace_id, spans, qctx)
+    }
+
     pub fn get_trace_tree(&self, trace_id: &TraceId) -> Result<TraceTree> {
         let spans = self.get_trace_spans(trace_id)?;
         if spans.is_empty() {
@@ -21330,6 +21477,36 @@ impl TrajectDb {
             None => load_trace_spans_inner(&db, trace_id)?,
         };
         let plan = build_replay_plan(*trace_id, spans, target_step, &db.merkle)?;
+        db.wal
+            .append(WalRecordType::Checkpoint, &plan.checkpoint.encode_bin())?;
+        db.eval_lsm.put_checkpoint(&plan.checkpoint)?;
+        db.reference_checkpoint(&plan.checkpoint);
+        Ok(plan)
+    }
+
+    /// Build and persist a forkable replay plan while enforcing per-query deadline and memory
+    /// budgets before taking the checkpoint write lock.
+    pub fn create_replay_plan_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        target_step: u32,
+        qctx: &QueryExecutionContext,
+    ) -> Result<ReplayPlan> {
+        qctx.check()?;
+        let spans = self.get_trace_spans_with_ctx(trace_id, qctx)?;
+        let plan = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            build_replay_plan_with_ctx(*trace_id, spans, target_step, &db.merkle, qctx)?
+        };
+        qctx.check()?;
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        qctx.check()?;
         db.wal
             .append(WalRecordType::Checkpoint, &plan.checkpoint.encode_bin())?;
         db.eval_lsm.put_checkpoint(&plan.checkpoint)?;
@@ -32684,6 +32861,59 @@ pub(crate) fn verify_legacy_segment_crcs(
         seg.verify_legacy_crc_before_prune()?;
     }
     Ok(())
+}
+
+pub(crate) fn load_trace_spans_inner_with_ctx(
+    db: &DbInner,
+    trace_id: &TraceId,
+    qctx: &QueryExecutionContext,
+) -> Result<Vec<Span>> {
+    qctx.check()?;
+    let mut map: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+    let mut rank = 0usize;
+    let mut consider = |sp: Span| -> Result<()> {
+        rank += 1;
+        if rank.is_multiple_of(256) {
+            qctx.check()?;
+        }
+        let key = sp.lww_key();
+        let in_ver = span_lww_version(&sp);
+        let in_del = span_is_deleted(&sp);
+        match map.get(&key) {
+            Some(&(ex_ver, ex_del, ex_rank, _)) => {
+                if crate::model::span::lww_winner_replaces(
+                    ex_ver, ex_del, ex_rank, in_ver, in_del, rank,
+                ) {
+                    map.insert(key, (in_ver, in_del, rank, sp));
+                }
+            }
+            None => {
+                qctx.reserve_memory(96)?;
+                map.insert(key, (in_ver, in_del, rank, sp));
+            }
+        }
+        Ok(())
+    };
+    for seg in &db.columnar.segments {
+        qctx.check()?;
+        for sp in seg.read_trace_spans_with_ctx(trace_id, qctx)? {
+            consider(sp)?;
+        }
+    }
+    for sp in db.span_memtable.spans_for_trace(trace_id) {
+        qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+        consider((*sp).clone())?;
+    }
+    qctx.check()?;
+    let mut out: Vec<Span> = map
+        .into_iter()
+        .filter(|(k, (ver, del, _, _))| {
+            !*del && db.lww_tombstones.get(k).is_none_or(|&tv| *ver > tv)
+        })
+        .map(|(_, (_, _, _, sp))| sp)
+        .collect();
+    out.sort_by_key(|a| (a.start_ns, a.step_index));
+    Ok(out)
 }
 
 pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result<Vec<Span>> {

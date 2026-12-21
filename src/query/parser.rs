@@ -2525,7 +2525,8 @@ impl Parser<'_> {
                     metric,
                 });
             }
-            if self.eat_kw("TRAJECTORIES") || self.eat_kw("TRAJECTORY") {
+            let is_plural = self.eat_kw("TRAJECTORIES");
+            if is_plural || self.eat_kw("TRAJECTORY") {
                 if self.eat_kw("FAILURE_CLUSTER") || self.eat_kw("FAILURE_CLUSTERS") {
                     let where_clause = if self.eat_kw("WHERE") {
                         Some(self.parse_expr()?)
@@ -2553,7 +2554,11 @@ impl Parser<'_> {
                     ));
                 }
                 let trace_b = self.expect_str_or_ident()?;
-                return Ok(Statement::DiffTrajectories { trace_a, trace_b });
+                return Ok(Statement::DiffTrajectories {
+                    trace_a,
+                    trace_b,
+                    lcs_mode: is_plural,
+                });
             }
             if self.eat_kw("BRANCH") || self.eat_kw("BRANCHES") {
                 let base = self.expect_str_or_ident()?;

@@ -7754,6 +7754,14 @@ pub enum CtColCmpOp {
     Ge,
 }
 
+/// Outcome of comparing two column values for a same-table column predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColCmpOutcome {
+    Null,
+    Unordered,
+    Ordered(Ordering),
+}
+
 impl CtColCmpOp {
     #[inline(always)]
     fn matches_ord(self, ord: Ordering) -> bool {
@@ -7764,6 +7772,15 @@ impl CtColCmpOp {
             CtColCmpOp::Le => ord != Ordering::Greater,
             CtColCmpOp::Gt => ord == Ordering::Greater,
             CtColCmpOp::Ge => ord != Ordering::Less,
+        }
+    }
+
+    #[inline(always)]
+    fn matches_outcome(self, outcome: ColCmpOutcome) -> bool {
+        match outcome {
+            ColCmpOutcome::Null => false,
+            ColCmpOutcome::Unordered => matches!(self, CtColCmpOp::Neq),
+            ColCmpOutcome::Ordered(ord) => self.matches_ord(ord),
         }
     }
 }
@@ -50928,53 +50945,83 @@ fn init_tile_mask(
 }
 
 #[inline]
-fn compare_json_col_cmp(a: &JsonValue, b: &JsonValue, is_temporal: bool) -> Option<Ordering> {
+fn compare_json_col_cmp_outcome(
+    a: &JsonValue,
+    b: &JsonValue,
+    is_temporal: bool,
+) -> ColCmpOutcome {
     if matches!(a, JsonValue::Null) || matches!(b, JsonValue::Null) {
-        return None;
+        return ColCmpOutcome::Null;
     }
     match (a, b) {
-        (JsonValue::Int(x), JsonValue::Int(y)) => Some(x.cmp(y)),
-        (JsonValue::Float(x), JsonValue::Float(y)) => x.partial_cmp(y),
-        (JsonValue::Int(x), JsonValue::Float(y)) => (*x as f64).partial_cmp(y),
-        (JsonValue::Float(x), JsonValue::Int(y)) => x.partial_cmp(&(*y as f64)),
-        (JsonValue::Bool(x), JsonValue::Bool(y)) => Some(x.cmp(y)),
+        (JsonValue::Int(x), JsonValue::Int(y)) => ColCmpOutcome::Ordered(x.cmp(y)),
+        (JsonValue::Float(x), JsonValue::Float(y)) => match x.partial_cmp(y) {
+            Some(ord) => ColCmpOutcome::Ordered(ord),
+            None => ColCmpOutcome::Unordered,
+        },
+        (JsonValue::Int(x), JsonValue::Float(y)) => match cmp_i64_f64(*x, *y) {
+            Some(ord) => ColCmpOutcome::Ordered(ord),
+            None => ColCmpOutcome::Unordered,
+        },
+        (JsonValue::Float(x), JsonValue::Int(y)) => match cmp_i64_f64(*y, *x) {
+            Some(ord) => ColCmpOutcome::Ordered(ord.reverse()),
+            None => ColCmpOutcome::Unordered,
+        },
+        (JsonValue::Bool(x), JsonValue::Bool(y)) => ColCmpOutcome::Ordered(x.cmp(y)),
         (JsonValue::String(x), JsonValue::String(y)) => {
             if is_temporal
                 && !same_simple_utc_ts_format(x.as_bytes(), y.as_bytes())
                 && let (Some(nx), Some(ny)) =
                     (parse_timestamp_str_to_ns(x), parse_timestamp_str_to_ns(y))
             {
-                return Some(nx.cmp(&ny));
+                return ColCmpOutcome::Ordered(nx.cmp(&ny));
             }
-            Some(x.as_bytes().cmp(y.as_bytes()))
+            ColCmpOutcome::Ordered(x.as_bytes().cmp(y.as_bytes()))
         }
-        _ => Some(a.to_canonical_string().cmp(&b.to_canonical_string())),
+        _ => ColCmpOutcome::Ordered(a.to_canonical_string().cmp(&b.to_canonical_string())),
     }
 }
 
 #[inline]
-fn compare_raw_scalar_col_cmp(
+fn compare_json_col_cmp(a: &JsonValue, b: &JsonValue, is_temporal: bool) -> Option<Ordering> {
+    match compare_json_col_cmp_outcome(a, b, is_temporal) {
+        ColCmpOutcome::Ordered(ord) => Some(ord),
+        ColCmpOutcome::Null | ColCmpOutcome::Unordered => None,
+    }
+}
+
+#[inline]
+fn compare_raw_scalar_col_cmp_outcome(
     a: RawScalarRef<'_>,
     b: RawScalarRef<'_>,
     is_temporal: bool,
-) -> Option<Ordering> {
+) -> ColCmpOutcome {
     match (a, b) {
-        (RawScalarRef::Int(x), RawScalarRef::Int(y)) => Some(x.cmp(&y)),
-        (RawScalarRef::Float(x), RawScalarRef::Float(y)) => x.partial_cmp(&y),
-        (RawScalarRef::Int(x), RawScalarRef::Float(y)) => (x as f64).partial_cmp(&y),
-        (RawScalarRef::Float(x), RawScalarRef::Int(y)) => x.partial_cmp(&(y as f64)),
-        (RawScalarRef::Bool(x), RawScalarRef::Bool(y)) => Some(x.cmp(&y)),
+        (RawScalarRef::Int(x), RawScalarRef::Int(y)) => ColCmpOutcome::Ordered(x.cmp(&y)),
+        (RawScalarRef::Float(x), RawScalarRef::Float(y)) => match x.partial_cmp(&y) {
+            Some(ord) => ColCmpOutcome::Ordered(ord),
+            None => ColCmpOutcome::Unordered,
+        },
+        (RawScalarRef::Int(x), RawScalarRef::Float(y)) => match cmp_i64_f64(x, y) {
+            Some(ord) => ColCmpOutcome::Ordered(ord),
+            None => ColCmpOutcome::Unordered,
+        },
+        (RawScalarRef::Float(x), RawScalarRef::Int(y)) => match cmp_i64_f64(y, x) {
+            Some(ord) => ColCmpOutcome::Ordered(ord.reverse()),
+            None => ColCmpOutcome::Unordered,
+        },
+        (RawScalarRef::Bool(x), RawScalarRef::Bool(y)) => ColCmpOutcome::Ordered(x.cmp(&y)),
         (RawScalarRef::Str(x), RawScalarRef::Str(y)) => {
             if is_temporal
                 && !same_simple_utc_ts_format(x.as_bytes(), y.as_bytes())
                 && let (Some(nx), Some(ny)) =
                     (parse_timestamp_str_to_ns(x), parse_timestamp_str_to_ns(y))
             {
-                return Some(nx.cmp(&ny));
+                return ColCmpOutcome::Ordered(nx.cmp(&ny));
             }
-            Some(x.as_bytes().cmp(y.as_bytes()))
+            ColCmpOutcome::Ordered(x.as_bytes().cmp(y.as_bytes()))
         }
-        _ => None,
+        _ => ColCmpOutcome::Null,
     }
 }
 
@@ -56849,7 +56896,7 @@ fn eval_bound_plan_on_tile<'a>(
                 let bit = m.trailing_zeros() as usize;
                 m &= m - 1;
                 let row = base + bit;
-                let ord_opt = match (lv, rv) {
+                let outcome = match (lv, rv) {
                     (
                         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
                         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
@@ -56865,31 +56912,51 @@ fn eval_bound_plan_on_tile<'a>(
                                         parse_timestamp_str_to_ns(sr),
                                     )
                                 {
-                                    Some(nl.cmp(&nr))
+                                    ColCmpOutcome::Ordered(nl.cmp(&nr))
                                 } else {
-                                    Some(bl.cmp(br))
+                                    ColCmpOutcome::Ordered(bl.cmp(br))
                                 }
                             }
-                            _ => None,
+                            _ => ColCmpOutcome::Null,
                         }
                     }
                     (
                         CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_),
                         CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_),
-                    ) => lv.int_at(row).zip(rv.int_at(row)).map(|(a, b)| a.cmp(&b)),
+                    ) => match (lv.int_at(row), rv.int_at(row)) {
+                        (Some(a), Some(b)) => ColCmpOutcome::Ordered(a.cmp(&b)),
+                        _ => ColCmpOutcome::Null,
+                    },
                     (
-                        CtBlockView::Int64 { .. }
-                        | CtBlockView::Int64Bp128(_)
-                        | CtBlockView::Float64 { .. }
-                        | CtBlockView::Float64Alp(_),
-                        CtBlockView::Int64 { .. }
-                        | CtBlockView::Int64Bp128(_)
-                        | CtBlockView::Float64 { .. }
-                        | CtBlockView::Float64Alp(_),
-                    ) => lv
-                        .f64_at(row)
-                        .zip(rv.f64_at(row))
-                        .and_then(|(a, b)| a.partial_cmp(&b)),
+                        CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_),
+                        CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_),
+                    ) => match (lv.int_at(row), rv.f64_at(row)) {
+                        (Some(a), Some(b)) => match cmp_i64_f64(a, b) {
+                            Some(ord) => ColCmpOutcome::Ordered(ord),
+                            None => ColCmpOutcome::Unordered,
+                        },
+                        _ => ColCmpOutcome::Null,
+                    },
+                    (
+                        CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_),
+                        CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_),
+                    ) => match (lv.f64_at(row), rv.int_at(row)) {
+                        (Some(a), Some(b)) => match cmp_i64_f64(b, a) {
+                            Some(ord) => ColCmpOutcome::Ordered(ord.reverse()),
+                            None => ColCmpOutcome::Unordered,
+                        },
+                        _ => ColCmpOutcome::Null,
+                    },
+                    (
+                        CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_),
+                        CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_),
+                    ) => match (lv.f64_at(row), rv.f64_at(row)) {
+                        (Some(a), Some(b)) => match a.partial_cmp(&b) {
+                            Some(ord) => ColCmpOutcome::Ordered(ord),
+                            None => ColCmpOutcome::Unordered,
+                        },
+                        _ => ColCmpOutcome::Null,
+                    },
                     _ => {
                         fn read_scalar<'x>(
                             v: &'x CtBlockView<'_>,
@@ -56933,8 +57000,8 @@ fn eval_bound_plan_on_tile<'a>(
                         }
                         if same_col {
                             match read_scalar(lv, &mut str_cursors[cmp.left_view_idx], row)? {
-                                Some(a) => compare_raw_scalar_col_cmp(a, a, cmp.is_temporal),
-                                None => None,
+                                Some(a) => compare_raw_scalar_col_cmp_outcome(a, a, cmp.is_temporal),
+                                None => ColCmpOutcome::Null,
                             }
                         } else if cmp.left_view_idx < cmp.right_view_idx {
                             let (lo, hi) = str_cursors.split_at_mut(cmp.right_view_idx);
@@ -56943,9 +57010,9 @@ fn eval_bound_plan_on_tile<'a>(
                                 read_scalar(rv, &mut hi[0], row)?,
                             ) {
                                 (Some(a), Some(b)) => {
-                                    compare_raw_scalar_col_cmp(a, b, cmp.is_temporal)
+                                    compare_raw_scalar_col_cmp_outcome(a, b, cmp.is_temporal)
                                 }
-                                _ => None,
+                                _ => ColCmpOutcome::Null,
                             }
                         } else {
                             let (lo, hi) = str_cursors.split_at_mut(cmp.left_view_idx);
@@ -56954,14 +57021,14 @@ fn eval_bound_plan_on_tile<'a>(
                                 read_scalar(rv, &mut lo[cmp.right_view_idx], row)?,
                             ) {
                                 (Some(a), Some(b)) => {
-                                    compare_raw_scalar_col_cmp(a, b, cmp.is_temporal)
+                                    compare_raw_scalar_col_cmp_outcome(a, b, cmp.is_temporal)
                                 }
-                                _ => None,
+                                _ => ColCmpOutcome::Null,
                             }
                         }
                     }
                 };
-                if ord_opt.is_some_and(|ord| cmp.op.matches_ord(ord)) {
+                if cmp.op.matches_outcome(outcome) {
                     keep |= 1u64 << bit;
                 }
             }
@@ -58061,8 +58128,9 @@ fn memtable_row_matches_plan(
         let lv = memtable_row_resolve_target(mr, schema, &cmp.left);
         let rv = memtable_row_resolve_target(mr, schema, &cmp.right);
         let is_ts = cmp.left_is_temporal || cmp.right_is_temporal;
-        let ok = compare_json_col_cmp(lv.as_ref(), rv.as_ref(), is_ts)
-            .is_some_and(|ord| cmp.op.matches_ord(ord));
+        let ok = cmp
+            .op
+            .matches_outcome(compare_json_col_cmp_outcome(lv.as_ref(), rv.as_ref(), is_ts));
         if !ok {
             return false;
         }

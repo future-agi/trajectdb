@@ -1909,25 +1909,49 @@ fn handle_dynamic_routes(
             return HttpResponse::error_json(400, "invalid trace_id");
         }
         return match segs[4] {
-            "tree" => match db.get_trace_tree(&tid) {
-                Ok(t) => {
-                    // TRA-384: written without a nested `JsonValue`, whose serializer and drop
-                    // recurse per level and would overflow this worker's stack on a deep chain.
-                    let display_tid = t.roots.first().map(|root| root.span.display_trace_id());
-                    HttpResponse::json(200, t.to_canonical_json(display_tid.as_deref()))
+            "tree" => {
+                let qctx = db.default_query_ctx(None);
+                match db.get_trace_tree_with_ctx(&tid, &qctx) {
+                    Ok(t) => {
+                        let display_tid = t.roots.first().map(|root| root.span.display_trace_id());
+                        match t.to_canonical_json_with_ctx(display_tid.as_deref(), &qctx) {
+                            Ok(body) => HttpResponse::json(200, body),
+                            Err(e) => db_err_json_resp(&e),
+                        }
+                    }
+                    Err(e) => db_err_json_resp(&e),
                 }
-                Err(e) => db_err_json_resp(&e),
-            },
-            "spans" => match db.get_trace_spans_hydrated(&tid) {
-                Ok(spans) if spans.is_empty() => {
-                    HttpResponse::error_json(404, &format!("trace '{}' not found", raw_id))
+            }
+            "spans" => {
+                let qctx = db.default_query_ctx(None);
+                match db.get_trace_spans_hydrated_with_ctx(&tid, &qctx) {
+                    Ok(spans) if spans.is_empty() => {
+                        HttpResponse::error_json(404, &format!("trace '{}' not found", raw_id))
+                    }
+                    Ok(spans) => {
+                        let mut out = Vec::with_capacity(spans.len());
+                        for (idx, s) in spans.iter().enumerate() {
+                            if idx.is_multiple_of(256)
+                                && let Err(e) = qctx.check()
+                            {
+                                return db_err_json_resp(&e);
+                            }
+                            if let Err(e) = qctx.reserve_memory(
+                                crate::storage::stateless_ingest::span_memory_bytes(s),
+                            ) {
+                                return db_err_json_resp(&e);
+                            }
+                            out.push(s.to_json());
+                        }
+                        let body = JsonValue::Array(out).to_canonical_string();
+                        if let Err(e) = qctx.reserve_memory(body.len()) {
+                            return db_err_json_resp(&e);
+                        }
+                        HttpResponse::json(200, body)
+                    }
+                    Err(e) => db_err_json_resp(&e),
                 }
-                Ok(spans) => {
-                    let arr = JsonValue::Array(spans.iter().map(|s| s.to_json()).collect());
-                    HttpResponse::json(200, arr.to_canonical_string())
-                }
-                Err(e) => db_err_json_resp(&e),
-            },
+            }
             // An unknown trace (no spans) is 404, as on `/traces/<id>`, `/spans` and `/tree`.
             // A trace with spans but no prompts is 200 with zero turns.
             "cache" => match db.analyze_prompt_cache_with_span_count(&tid) {
@@ -1975,17 +1999,34 @@ fn handle_dynamic_routes(
             },
             // Media, actions or voice turns recorded before any span still make a non-empty
             // timeline; only a trace with no events at all is 404.
-            "timeline" => match db.get_multimodal_timeline(&tid) {
-                Ok(evts) if evts.is_empty() => {
-                    HttpResponse::error_json(404, &format!("trace '{}' not found", raw_id))
+            "timeline" => {
+                let qctx = db.default_query_ctx(None);
+                match db.get_multimodal_timeline_with_ctx(&tid, &qctx) {
+                    Ok(evts) if evts.is_empty() => {
+                        HttpResponse::error_json(404, &format!("trace '{}' not found", raw_id))
+                    }
+                    Ok(evts) => {
+                        let mut out = Vec::with_capacity(evts.len());
+                        for (idx, e) in evts.iter().enumerate() {
+                            if idx.is_multiple_of(256)
+                                && let Err(err) = qctx.check()
+                            {
+                                return db_err_json_resp(&err);
+                            }
+                            if let Err(err) = qctx.reserve_memory(512 + e.summary.len()) {
+                                return db_err_json_resp(&err);
+                            }
+                            out.push(e.to_json());
+                        }
+                        let body = JsonValue::Array(out).to_canonical_string();
+                        if let Err(err) = qctx.reserve_memory(body.len()) {
+                            return db_err_json_resp(&err);
+                        }
+                        HttpResponse::json(200, body)
+                    }
+                    Err(e) => db_err_json_resp(&e),
                 }
-                Ok(evts) => HttpResponse::json(
-                    200,
-                    JsonValue::Array(evts.iter().map(|e| e.to_json()).collect())
-                        .to_canonical_string(),
-                ),
-                Err(e) => db_err_json_resp(&e),
-            },
+            }
             _ => HttpResponse::error_json(404, "unknown trace endpoint"),
         };
     }
@@ -2115,9 +2156,16 @@ fn handle_dynamic_routes(
         let Ok(step) = segs[4].parse::<u32>() else {
             return HttpResponse::error_json(400, "invalid step");
         };
-        return match db.create_replay_plan(&tid, step) {
-            Ok(plan) => HttpResponse::json(200, plan.to_json().to_canonical_string()),
-            Err(e) => HttpResponse::error_json(404, &e.to_string()),
+        let qctx = db.default_query_ctx(None);
+        return match db.create_replay_plan_with_ctx(&tid, step, &qctx) {
+            Ok(plan) => {
+                let body = plan.to_json().to_canonical_string();
+                if let Err(e) = qctx.reserve_memory(body.len()) {
+                    return db_err_json_resp(&e);
+                }
+                HttpResponse::json(200, body)
+            }
+            Err(e) => db_err_json_resp(&e),
         };
     }
 

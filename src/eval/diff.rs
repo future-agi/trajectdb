@@ -721,6 +721,8 @@ pub fn diff_trajectories(
     let sig = |(s, depth): (&Span, &usize)| -> String {
         let base = if !s.tool_name.is_empty() {
             format!("{}:{}", s.kind.as_str(), s.tool_name)
+        } else if !s.model.is_empty() && !s.name.is_empty() && s.name != s.model {
+            format!("{}:{}:{}", s.kind.as_str(), s.model, s.name)
         } else if !s.model.is_empty() {
             format!("{}:{}", s.kind.as_str(), s.model)
         } else {
@@ -749,14 +751,40 @@ pub fn diff_trajectories(
         let mut first_div = None;
         while i < m && j < n && diffs.len() < 512 {
             if la[i] == lb[j] {
-                diffs.push(TrajectoryStepDiff {
-                    op: "SAME".into(),
-                    step_a: Some(i),
-                    step_b: Some(j),
-                    label_a: la[i].clone(),
-                    label_b: lb[j].clone(),
-                    detail: format!("status={}", spans_a[i].status.as_str()),
-                });
+                let status_diff = spans_a[i].status != spans_b[j].status;
+                let args_diff = spans_a[i].tool_args_ref != spans_b[j].tool_args_ref;
+                let prompt_diff = (spans_a[i].context_dag_head.is_some()
+                    || spans_b[j].context_dag_head.is_some())
+                    && spans_a[i].context_dag_head != spans_b[j].context_dag_head;
+                if status_diff || args_diff || prompt_diff {
+                    if first_div.is_none() {
+                        first_div = Some(i);
+                    }
+                    diffs.push(TrajectoryStepDiff {
+                        op: "CHANGED".into(),
+                        step_a: Some(i),
+                        step_b: Some(j),
+                        label_a: la[i].clone(),
+                        label_b: lb[j].clone(),
+                        detail: format!(
+                            "span={}, status {} -> {}, args_changed={}, prompt_changed={}",
+                            spans_a[i].name,
+                            spans_a[i].status.as_str(),
+                            spans_b[j].status.as_str(),
+                            args_diff,
+                            prompt_diff
+                        ),
+                    });
+                } else {
+                    diffs.push(TrajectoryStepDiff {
+                        op: "SAME".into(),
+                        step_a: Some(i),
+                        step_b: Some(j),
+                        label_a: la[i].clone(),
+                        label_b: lb[j].clone(),
+                        detail: format!("status={}", spans_a[i].status.as_str()),
+                    });
+                }
                 i += 1;
                 j += 1;
             } else {
@@ -824,7 +852,10 @@ pub fn diff_trajectories(
         if la[i] == lb[j] {
             let status_diff = spans_a[i].status != spans_b[j].status;
             let args_diff = spans_a[i].tool_args_ref != spans_b[j].tool_args_ref;
-            if status_diff || args_diff {
+            let prompt_diff = (spans_a[i].context_dag_head.is_some()
+                || spans_b[j].context_dag_head.is_some())
+                && spans_a[i].context_dag_head != spans_b[j].context_dag_head;
+            if status_diff || args_diff || prompt_diff {
                 if first_div.is_none() {
                     first_div = Some(i);
                 }
@@ -835,10 +866,12 @@ pub fn diff_trajectories(
                     label_a: la[i].clone(),
                     label_b: lb[j].clone(),
                     detail: format!(
-                        "status {} -> {}, args_changed={}",
+                        "span={}, status {} -> {}, args_changed={}, prompt_changed={}",
+                        spans_a[i].name,
                         spans_a[i].status.as_str(),
                         spans_b[j].status.as_str(),
-                        args_diff
+                        args_diff,
+                        prompt_diff
                     ),
                 });
             } else {
