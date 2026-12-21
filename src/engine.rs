@@ -13418,11 +13418,19 @@ impl TrajectDb {
                                         } else {
                                             Ok(())
                                         };
-                                        // Drain queued async index items and persist
+                                        // Drain queued async index items when an IVF index or
+                                        // remote descriptor is configured, then persist
                                         // `ivf_delta.bin` + `skipped_explicit_dims.json` before
                                         // background WAL pruning so updates survive crashes.
                                         if db.config.stateless_s3.is_none() {
-                                            db.indexer.sync_barrier();
+                                            let needs_ivf_delta_sync = db
+                                                .indexes
+                                                .read()
+                                                .ok()
+                                                .is_some_and(|idx| idx.target_ivf_dim().is_some());
+                                            if needs_ivf_delta_sync {
+                                                db.indexer.sync_barrier();
+                                            }
                                             if let Ok(mut idx) = db.indexes.write() {
                                                 if idx.ivf_delta_dirty
                                                     || !idx.ivf_delta.is_empty()
@@ -31370,7 +31378,13 @@ fn flush_local_data(
         )?;
     }
 
-    if db.config.stateless_s3.is_none() {
+    if db.config.stateless_s3.is_none()
+        && db
+            .indexes
+            .read()
+            .ok()
+            .is_some_and(|idx| idx.target_ivf_dim().is_some())
+    {
         db.indexer.sync_barrier();
     }
     if db.config.stateless_s3.is_none()
