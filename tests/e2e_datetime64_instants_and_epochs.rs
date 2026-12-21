@@ -1995,3 +1995,209 @@ fn datetime64_min_max_equal_instant_raw_text_is_identical_before_and_after_flush
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn datetime64_int_min_max_equal_instant_is_identical_before_and_after_flush() {
+    let dir = temp_dir("dt64_int_min_max_tie");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+    // In a `DateTime` (p=0) column, `1_700_000_000` (* 1e9) and `1_700_000_000_000` (overflow
+    // fallback -> 4-band ms * 1e6) both normalize to 1.7e18 ns. Insert in BOTH orders and
+    // verify `min(ts)` = `1_700_000_000` and `max(ts)` = `1_700_000_000_000` across memtable,
+    // flushed segment (`TileAcc` / vectorized chunk loop), and compacted segment.
+    for (tbl, rows_sql) in [
+        (
+            "dt_int_tie_a",
+            "(1, 1, 1700000000), (2, 1, 1700000000000)",
+        ),
+        (
+            "dt_int_tie_b",
+            "(1, 1, 1700000000000), (2, 1, 1700000000)",
+        ),
+    ] {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, k Int64, ts DateTime) \
+             ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!("INSERT INTO {tbl} VALUES {rows_sql}"))
+            .unwrap();
+    }
+
+    let check = |tbl: &str, phase: &str| {
+        for (label, sql) in [
+            ("global", format!("SELECT min(ts), max(ts) FROM {tbl}")),
+            (
+                "grouped",
+                format!("SELECT min(ts), max(ts) FROM {tbl} GROUP BY k"),
+            ),
+            (
+                "filtered_tile",
+                format!("SELECT min(ts), max(ts) FROM {tbl} WHERE id >= 1 GROUP BY k"),
+            ),
+            (
+                "row_fallback",
+                format!("SELECT minIf(ts, id > 0), maxIf(ts, id > 0) FROM {tbl}"),
+            ),
+        ] {
+            let rows = db.query(&sql).unwrap().rows;
+            assert_eq!(rows.len(), 1, "[{tbl}/{phase}/{label}] expected 1 row");
+            assert_eq!(
+                rows[0][0].as_i64(),
+                Some(1_700_000_000),
+                "[{tbl}/{phase}/{label}] min(ts) must deterministically pick smaller raw int"
+            );
+            assert_eq!(
+                rows[0][1].as_i64(),
+                Some(1_700_000_000_000),
+                "[{tbl}/{phase}/{label}] max(ts) must deterministically pick larger raw int"
+            );
+        }
+    };
+
+    for tbl in ["dt_int_tie_a", "dt_int_tie_b"] {
+        check(tbl, "memtable");
+        db.custom_tables().flush_table(tbl).unwrap();
+        check(tbl, "flushed");
+        db.custom_tables().compact_table(tbl).unwrap();
+        check(tbl, "compacted");
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn datetime64_pre1970_and_unparseable_min_max_matches_across_permutations_and_flush() {
+    let dir = temp_dir("dt64_pre1970_unparseable_min_max");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+    // 1. Pre-1970 + offset triple across multiple insertion permutations:
+    //    C = '1969-12-31T22:00:00'        (-7200s, earliest)
+    //    A = '1970-01-01T06:00:00+05:00'  (+3600s, middle)
+    //    B = '1969-12-31T21:00:00-05:00'  (+7200s, latest)
+    let perms_pre1970 = [
+        (
+            "dt_p1970_abc",
+            "(1, 1, '1970-01-01T06:00:00+05:00'), \
+             (2, 1, '1969-12-31T21:00:00-05:00'), \
+             (3, 1, '1969-12-31T22:00:00')",
+        ),
+        (
+            "dt_p1970_cab",
+            "(1, 1, '1969-12-31T22:00:00'), \
+             (2, 1, '1970-01-01T06:00:00+05:00'), \
+             (3, 1, '1969-12-31T21:00:00-05:00')",
+        ),
+        (
+            "dt_p1970_bac",
+            "(1, 1, '1969-12-31T21:00:00-05:00'), \
+             (2, 1, '1970-01-01T06:00:00+05:00'), \
+             (3, 1, '1969-12-31T22:00:00')",
+        ),
+    ];
+
+    for (tbl, rows_sql) in perms_pre1970 {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, k Int64, ts DateTime64(3)) \
+             ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!("INSERT INTO {tbl} VALUES {rows_sql}"))
+            .unwrap();
+        for phase in ["memtable", "flushed", "compacted"] {
+            if phase == "flushed" {
+                db.custom_tables().flush_table(tbl).unwrap();
+            } else if phase == "compacted" {
+                db.custom_tables().compact_table(tbl).unwrap();
+            }
+            for (label, sql) in [
+                ("global", format!("SELECT min(ts), max(ts) FROM {tbl}")),
+                (
+                    "grouped",
+                    format!("SELECT min(ts), max(ts) FROM {tbl} GROUP BY k"),
+                ),
+                (
+                    "row_fallback",
+                    format!("SELECT minIf(ts, id > 0), maxIf(ts, id > 0) FROM {tbl}"),
+                ),
+            ] {
+                let rows = db.query(&sql).unwrap().rows;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0][0].as_str(),
+                    Some("1969-12-31T22:00:00"),
+                    "[{tbl}/{phase}/{label}] min(ts) must be earliest signed instant"
+                );
+                assert_eq!(
+                    rows[0][1].as_str(),
+                    Some("1969-12-31T21:00:00-05:00"),
+                    "[{tbl}/{phase}/{label}] max(ts) must be latest signed instant"
+                );
+            }
+        }
+    }
+
+    // 2. Adding an unparseable string (`None`) alongside the triple stays strictly order-independent
+    //    across all permutations, memtable, flush, and compaction (`None < Some(_)`).
+    let perms_unparseable = [
+        (
+            "dt_unp_1",
+            "(1, 1, '1970-01-01T06:00:00+05:00'), \
+             (2, 1, '1969-12-31T21:00:00-05:00'), \
+             (3, 1, '1969-12-31T22:00:00'), \
+             (4, 1, 'not-a-date')",
+        ),
+        (
+            "dt_unp_2",
+            "(1, 1, 'not-a-date'), \
+             (2, 1, '1969-12-31T21:00:00-05:00'), \
+             (3, 1, '1969-12-31T22:00:00'), \
+             (4, 1, '1970-01-01T06:00:00+05:00')",
+        ),
+    ];
+
+    for (tbl, rows_sql) in perms_unparseable {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, k Int64, ts DateTime64(3)) \
+             ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!("INSERT INTO {tbl} VALUES {rows_sql}"))
+            .unwrap();
+        for phase in ["memtable", "flushed", "compacted"] {
+            if phase == "flushed" {
+                db.custom_tables().flush_table(tbl).unwrap();
+            } else if phase == "compacted" {
+                db.custom_tables().compact_table(tbl).unwrap();
+            }
+            for (label, sql) in [
+                ("global", format!("SELECT min(ts), max(ts) FROM {tbl}")),
+                (
+                    "grouped",
+                    format!("SELECT min(ts), max(ts) FROM {tbl} GROUP BY k"),
+                ),
+                (
+                    "row_fallback",
+                    format!("SELECT minIf(ts, id > 0), maxIf(ts, id > 0) FROM {tbl}"),
+                ),
+            ] {
+                let rows = db.query(&sql).unwrap().rows;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0][0].as_str(),
+                    Some("not-a-date"),
+                    "[{tbl}/{phase}/{label}] unparseable string sorts before parsed instants"
+                );
+                assert_eq!(
+                    rows[0][1].as_str(),
+                    Some("1969-12-31T21:00:00-05:00"),
+                    "[{tbl}/{phase}/{label}] max(ts) stays latest parsed instant"
+                );
+            }
+        }
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

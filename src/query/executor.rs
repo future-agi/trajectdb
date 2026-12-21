@@ -39380,12 +39380,14 @@ fn compare_json_for_expr(a: &JsonValue, b: &JsonValue, expr: &Expr, ctx: &EvalCo
     let is_ts = ty.is_some() || expr_is_temporal_in_ctx(expr, ctx);
     if is_ts {
         let raw_ns = expr_returns_unix_ns(expr);
-        if let (Some(na), Some(nb)) = (
-            temporal_operand_to_unix_ns(a, ty, ty, raw_ns),
-            temporal_operand_to_unix_ns(b, ty, ty, raw_ns),
-        ) {
-            return na.cmp(&nb).then_with(|| compare_json_total(a, b));
-        }
+        let na = temporal_operand_to_unix_ns(a, ty, ty, raw_ns);
+        let nb = temporal_operand_to_unix_ns(b, ty, ty, raw_ns);
+        return match (na, nb) {
+            (Some(x), Some(y)) => x.cmp(&y).then_with(|| compare_json_total(a, b)),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (None, None) => compare_json_total(a, b),
+        };
     }
     compare_json_total(a, b)
 }
@@ -39427,13 +39429,13 @@ fn compare_json_ordered_temporal(
             }
         },
         (false, false) => {
-            let ord = if let (Some(na), Some(nb)) = (
-                temporal_operand_to_unix_ns(a, temporal_ty, temporal_ty, false),
-                temporal_operand_to_unix_ns(b, temporal_ty, temporal_ty, false),
-            ) {
-                na.cmp(&nb)
-            } else {
-                compare_json_total(a, b)
+            let na = temporal_operand_to_unix_ns(a, temporal_ty, temporal_ty, false);
+            let nb = temporal_operand_to_unix_ns(b, temporal_ty, temporal_ty, false);
+            let ord = match (na, nb) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (None, None) => compare_json_total(a, b),
             };
             if desc { ord.reverse() } else { ord }
         }
@@ -47868,7 +47870,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 /// Parse an ISO-8601 / RFC 3339 / ClickHouse date or datetime string into signed Unix epoch
 /// nanoseconds (supporting pre-1970 dates, `Z`, `±HH:MM`, `±HHMM`, `±HH`, and basic ISO).
-fn parse_iso_str_to_unix_ns_signed(raw: &str) -> Option<i64> {
+pub(crate) fn parse_iso_str_to_unix_ns_signed(raw: &str) -> Option<i64> {
     let legacy = legacy_dml_temporal_apply();
     let t = raw.trim();
     if t.len() < 10 || !t.is_ascii() {

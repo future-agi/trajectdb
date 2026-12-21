@@ -34199,7 +34199,15 @@ fn compute_zone_map(
                         if !is_canonical_calendar_temporal_str(s) {
                             all_canonical_ts = false;
                         }
-                        parse_temporal_str_ns_for_zm(s)
+                        parse_temporal_str_ns_for_zm(s).or_else(|| {
+                            all_canonical_ts = false;
+                            v.as_i64()
+                                .and_then(epoch_i64_to_ns)
+                                .filter(|&ns| {
+                                    ns >= 10_000_000_000_000_000 && ns <= i64::MAX as u64
+                                })
+                                .map(|ns| ns as i64)
+                        })
                     } else {
                         all_canonical_ts = false;
                         v.as_i64()
@@ -47936,20 +47944,28 @@ impl CtTemporalKind {
         {
             return self.i64_to_ns_signed(i);
         }
-        parse_timestamp_str_to_ns(t).and_then(|u| i64::try_from(u).ok())
+        crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
     }
 
     #[inline]
     pub(crate) fn cmp_str_bytes(self, a: &[u8], b: &[u8]) -> Ordering {
-        if !legacy_ct_temporal_apply()
-            && self.is_temporal()
-            && !same_simple_utc_ts_format(a, b)
-            && let (Ok(sa), Ok(sb)) = (std::str::from_utf8(a), std::str::from_utf8(b))
-            && let (Some(na), Some(nb)) = (self.str_to_ns_u64(sa), self.str_to_ns_u64(sb))
-        {
-            return na.cmp(&nb).then_with(|| a.cmp(b));
+        if legacy_ct_temporal_apply() || !self.is_temporal() {
+            return a.cmp(b);
         }
-        a.cmp(b)
+        // Strict total order on `(Option<i64>, &[u8])`: unparseable strings (`None`) sort before
+        // parsed signed-ns instants (`Some(ns)`), and equal instants tie-break by raw bytes.
+        let na = std::str::from_utf8(a)
+            .ok()
+            .and_then(|s| self.str_to_ns_signed(s));
+        let nb = std::str::from_utf8(b)
+            .ok()
+            .and_then(|s| self.str_to_ns_signed(s));
+        match (na, nb) {
+            (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (None, None) => a.cmp(b),
+        }
     }
 }
 
@@ -60267,6 +60283,7 @@ impl CtGlobalAcc {
                         temporal_kind.i64_to_ns_signed(*iv),
                         temporal_kind.str_to_ns_signed(s),
                     ) {
+                        (Some(_), None) => JsonValue::String(s.clone()),
                         (Some(in_ns), Some(sn_ns))
                             if sn_ns < in_ns
                                 || (sn_ns == in_ns && s.as_str() < iv.to_string().as_str()) =>
@@ -61732,7 +61749,7 @@ impl TileAcc {
                                         temporal_kind.i64_to_ns_signed(iv),
                                         temporal_kind.i64_to_ns_signed(cur),
                                     ) {
-                                        (Some(vn), Some(cn)) => vn < cn,
+                                        (Some(vn), Some(cn)) => (vn, iv) < (cn, cur),
                                         _ => iv < cur,
                                     },
                                 };
@@ -61821,7 +61838,7 @@ impl TileAcc {
                                         temporal_kind.i64_to_ns_signed(iv),
                                         temporal_kind.i64_to_ns_signed(cur),
                                     ) {
-                                        (Some(vn), Some(cn)) => vn > cn,
+                                        (Some(vn), Some(cn)) => (vn, iv) > (cn, cur),
                                         _ => iv > cur,
                                     },
                                 };
@@ -65753,7 +65770,9 @@ where
                                                             temporal_kind.i64_to_ns_signed(iv),
                                                             temporal_kind.i64_to_ns_signed(cur),
                                                         ) {
-                                                            (Some(vn), Some(cn)) => vn < cn,
+                                                            (Some(vn), Some(cn)) => {
+                                                                (vn, iv) < (cn, cur)
+                                                            }
                                                             _ => iv < cur,
                                                         },
                                                     };
@@ -65801,7 +65820,9 @@ where
                                                             temporal_kind.i64_to_ns_signed(iv),
                                                             temporal_kind.i64_to_ns_signed(cur),
                                                         ) {
-                                                            (Some(vn), Some(cn)) => vn > cn,
+                                                            (Some(vn), Some(cn)) => {
+                                                                (vn, iv) > (cn, cur)
+                                                            }
                                                             _ => iv > cur,
                                                         },
                                                     };
@@ -118983,5 +119004,88 @@ mod scan_perf_tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datetime64_cmp_str_bytes_is_strict_total_order_for_pre1970_and_unparseable() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
+
+        let tk = CtTemporalKind::DateTimePrec(3);
+        let samples: [&[u8]; 7] = [
+            b"1970-01-01T06:00:00+05:00", // 1970-01-01 01:00:00Z
+            b"1969-12-31T21:00:00-05:00", // 1970-01-01 02:00:00Z
+            b"1969-12-31T22:00:00",       // 1969-12-31 22:00:00Z (pre-1970!)
+            b"1970-01-01 01:00:00",       // equal instant to samples[0], smaller bytes
+            b"2026-03-08 07:30:00",
+            b"9999-99-99 99:99:99",       // invalid date matching simple-UTC shape -> None
+            b"not-a-date",                // unparseable -> None
+        ];
+
+        // Verify strict total order (reflexivity, antisymmetry, transitivity) across all triples.
+        for &a in &samples {
+            assert_eq!(tk.cmp_str_bytes(a, a), Ordering::Equal);
+            for &b in &samples {
+                assert_eq!(tk.cmp_str_bytes(a, b), tk.cmp_str_bytes(b, a).reverse());
+                for &c in &samples {
+                    let ab = tk.cmp_str_bytes(a, b);
+                    let bc = tk.cmp_str_bytes(b, c);
+                    let ac = tk.cmp_str_bytes(a, c);
+                    if ab != Ordering::Greater && bc != Ordering::Greater {
+                        assert_ne!(
+                            ac,
+                            Ordering::Greater,
+                            "transitivity violated for {:?}, {:?}, {:?}",
+                            String::from_utf8_lossy(a),
+                            String::from_utf8_lossy(b),
+                            String::from_utf8_lossy(c),
+                        );
+                        if ab == Ordering::Less || bc == Ordering::Less {
+                            assert_eq!(
+                                ac,
+                                Ordering::Less,
+                                "strict transitivity violated for {:?}, {:?}, {:?}",
+                                String::from_utf8_lossy(a),
+                                String::from_utf8_lossy(b),
+                                String::from_utf8_lossy(c),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify chronological ordering of the pre-1970 / offset triple:
+        // '1969-12-31T22:00:00' (-2h) < '1970-01-01 01:00:00' (+1h) < '1970-01-01T06:00:00+05:00' (+1h) < '1969-12-31T21:00:00-05:00' (+2h)
+        assert_eq!(
+            tk.cmp_str_bytes(b"1969-12-31T22:00:00", b"1970-01-01T06:00:00+05:00"),
+            Ordering::Less
+        );
+        assert_eq!(
+            tk.cmp_str_bytes(b"1970-01-01 01:00:00", b"1970-01-01T06:00:00+05:00"),
+            Ordering::Less
+        );
+        assert_eq!(
+            tk.cmp_str_bytes(b"1970-01-01T06:00:00+05:00", b"1969-12-31T21:00:00-05:00"),
+            Ordering::Less
+        );
+
+        // Verify `sort_unstable_by` produces the exact same sorted sequence from any starting order.
+        let mut forward = samples.to_vec();
+        forward.sort_unstable_by(|a, b| tk.cmp_str_bytes(a, b));
+        let mut reverse: Vec<&[u8]> = samples.iter().rev().copied().collect();
+        reverse.sort_unstable_by(|a, b| tk.cmp_str_bytes(a, b));
+        assert_eq!(forward, reverse);
+
+        // Level-1 replicated apply preserves raw byte order unchanged.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 106, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            for &a in &samples {
+                for &b in &samples {
+                    assert_eq!(tk.cmp_str_bytes(a, b), a.cmp(b));
+                }
+            }
+        });
     }
 }
