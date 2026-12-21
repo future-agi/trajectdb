@@ -4076,3 +4076,328 @@ fn multiraft_level2_branch_remerge_skips_already_merged_re_pinned_org_spans() {
         n.stop();
     }
 }
+
+// ============================================================================
+// Test 17: Level-2 ClickHouse-dialect escaped branch names, chained merges in
+//          one request (`a -> b; b -> main`), and exact migration JSON parity
+// ============================================================================
+
+#[test]
+fn multiraft_level2_chained_branch_merge_and_clickhouse_dialect_precheck() {
+    use std::sync::Arc;
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+
+    use trajectdb::storage::branching::{BranchCatalog, MAIN_BRANCH};
+
+    let dir = TempDir::new("multiraft_l2_chained_branch_and_ch_dialect");
+    let db_dir = dir.0.join("db");
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let us = RegionId::new("us-east-1").unwrap();
+
+    let open_db = |path: &std::path::Path| {
+        let mut cfg = DbConfig::new(path).with_geo_default_deny_unregistered(true);
+        cfg.region_id = Some("eu-west-1".into());
+        TrajectDb::open(cfg).expect("open geo db")
+    };
+
+    let ok_tid = TraceId::new_random();
+    let denied_tid = TraceId::new_random();
+    let chain_forbid_tid = TraceId::new_random();
+
+    let mk_span = |tid: TraceId, name: &str, org: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String(org.into()));
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: now_unix_nanos(),
+            end_ns: now_unix_nanos() + 1_000,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+    let mk_unscoped_eval = |score_id: &str, tid: TraceId| EvalScore {
+        score_id: score_id.into(),
+        trace_id: tid,
+        span_id: None,
+        name: "accuracy".into(),
+        value_num: Some(0.92),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Heuristic,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now_unix_nanos(),
+        version_ns: now_unix_nanos(),
+    };
+
+    {
+        let db = open_db(&db_dir);
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu.clone()]).unwrap(),
+        )
+        .unwrap();
+        // Temporarily allow `us-repin` in `eu-west-1` while populating `chain_a`, then re-pin
+        // `us-repin` strictly to `us-east-1` before opening the shard.
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("us-repin", eu.clone(), vec![eu.clone(), us.clone()])
+                .unwrap(),
+        )
+        .unwrap();
+        for name in ["exp_ok", "exp_denied", "chain_a", "chain_b"] {
+            db.create_branch(name, Some(MAIN_BRANCH), "eu-corp", name)
+                .unwrap();
+        }
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("us-repin", us.clone(), vec![us]).unwrap(),
+        )
+        .unwrap();
+        db.flush().unwrap();
+    }
+    {
+        let cat = BranchCatalog::open(&db_dir, None).expect("open branch catalog");
+        cat.write_span_to_branch("exp_ok", "eu-corp", mk_span(ok_tid, "sp_ok", "eu-corp"))
+            .unwrap();
+        cat.write_eval_to_branch("exp_ok", "eu-corp", mk_unscoped_eval("sc_esc_ok", ok_tid))
+            .unwrap();
+        cat.write_eval_to_branch(
+            "exp_denied",
+            "eu-corp",
+            mk_unscoped_eval("sc_esc_denied", denied_tid),
+        )
+        .unwrap();
+
+        // Populate `chain_a` with a span belonging to `us-repin` (now re-pinned away from
+        // `eu-west-1`!). `chain_b` itself is empty.
+        cat.write_span_to_branch(
+            "chain_a",
+            "eu-corp",
+            mk_span(chain_forbid_tid, "sp_chain_forbid", "us-repin"),
+        )
+        .unwrap();
+    }
+
+    // Reopen DB (empty trace_tenant_cache) and open a Multi-Raft shard at apply level 2.
+    let db = Arc::new(open_db(&db_dir));
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        dir.0.join("raft"),
+        Arc::clone(&db),
+    ))
+    .expect("open ShardRaftGroup");
+    group.trigger_election().expect("elect leader");
+    group.apply_committed().expect("apply election noop");
+    assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
+    group.apply_committed().expect("apply adopt l2");
+    assert_eq!(group.status().unwrap().apply_level, 2);
+
+    // 1. Pre-record an applied migration `v_already_applied` so we can verify re-sending that
+    //    exact version + checksum skips precheck and returns HTTP 200 idempotently.
+    let applied_body = r#"{"version":"v_already_applied","checksum":"aabbccdd","statements":[]}"#;
+    let (idx, term, spans) = group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(applied_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose v_already_applied")
+        .expect("leader accepted");
+    let rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("commit v_already_applied");
+    assert_eq!(rec.http_status, Some(200), "{rec:?}");
+
+    // 2. ClickHouse-dialect escaped branch name `'exp\x5fdenied'` on ClickHouse POST / and on
+    //    `/api/v1/query` with `x-trajectdb-sql-dialect: clickhouse`, PLUS chained merges
+    //    (`chain_a -> chain_b; chain_b -> main`) via `migrations/record` (`statements` and `sql`)
+    //    and `migrations/rollback` (`inverse_sqls`) MUST all be refused BEFORE the Raft log!
+    let mut ch_headers = BTreeMap::new();
+    ch_headers.insert("x-trajectdb-sql-dialect".into(), "clickhouse".into());
+
+    let log_len_before = group.status().unwrap().log_len;
+    for (label, cmd) in [
+        (
+            "ClickHouse POST / escaped branch 'exp\\x5fdenied'",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/".into(),
+                query: "query=MERGE%20BRANCH%20'exp%5Cx5fdenied'%20INTO%20main%20TENANT%20'eu-corp'"
+                    .into(),
+                body_b64: String::new(),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "POST /api/v1/query with ClickHouse dialect header escaped branch 'exp\\x5fdenied'",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    br#"{"query":"MERGE BRANCH 'exp\\x5fdenied' INTO main TENANT 'eu-corp'"}"#,
+                ),
+                headers: ch_headers.clone(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "migrations/record chained MERGE BRANCH chain_a -> chain_b -> main (statements)",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    br#"{"version":"v_chain_stmt","statements":["MERGE BRANCH chain_a INTO chain_b TENANT 'eu-corp'","MERGE BRANCH chain_b INTO main TENANT 'eu-corp'"]}"#,
+                ),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "migrations/record chained MERGE BRANCH chain_a -> chain_b -> main (sql)",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    br#"{"version":"v_chain_sql","sql":"MERGE BRANCH chain_a INTO chain_b TENANT 'eu-corp'; MERGE BRANCH chain_b INTO main TENANT 'eu-corp'"}"#,
+                ),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+        (
+            "migrations/rollback chained inverse_sqls chain_a -> chain_b -> main",
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(
+                    br#"{"version":"v_already_applied","inverse_sqls":["MERGE BRANCH chain_a INTO chain_b TENANT 'eu-corp'","MERGE BRANCH chain_b INTO main TENANT 'eu-corp'"]}"#,
+                ),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+        ),
+    ] {
+        let res = group.propose_cmd_local(cmd, None);
+        assert!(
+            matches!(res, Err(trajectdb::DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "{label} must be refused before Raft log with geo_residency_violation: {res:?}"
+        );
+    }
+    assert_eq!(
+        group.status().unwrap().log_len,
+        log_len_before,
+        "denied ClickHouse-escaped and chained branch merges must not append to the Raft log"
+    );
+
+    // 3. Allowed ClickHouse POST / with escaped branch `'exp\x5fok'` MUST stamp its eval trace
+    //    tenant and succeed with HTTP 200!
+    let ch_ok = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/".into(),
+        query: "query=MERGE%20BRANCH%20'exp%5Cx5fok'%20INTO%20main%20TENANT%20'eu-corp'".into(),
+        body_b64: String::new(),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: None,
+    };
+    let (idx, term, spans) = group
+        .propose_cmd_local(ch_ok, None)
+        .expect("propose escaped ClickHouse exp_ok merge")
+        .expect("leader accepted");
+    let ok_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("commit escaped exp_ok merge");
+    assert_eq!(ok_rec.http_status, Some(200), "{ok_rec:?}");
+
+    // 4. Re-sending already-applied migration `v_already_applied` (even if body lists a denied
+    //    merge) skips precheck and returns HTTP 200 idempotently, matching handle_admin_record_migration.
+    let reapplied_body = r#"{"version":"v_already_applied","checksum":"aabbccdd","statements":["MERGE BRANCH exp_denied INTO main TENANT 'eu-corp'"]}"#;
+    let (idx, term, spans) = group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(reapplied_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+            None,
+        )
+        .expect("already-applied migration must not be precheck-refused")
+        .expect("leader accepted");
+    let reap_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("commit already-applied migration");
+    assert_eq!(reap_rec.http_status, Some(200), "{reap_rec:?}");
+
+    // 5. Wrong JSON type (`inverse_sqls` as string instead of array) is treated as absent by the
+    //    handler and must NOT be falsely precheck-refused with 403!
+    let noop_rb_body = r#"{"version":"v_already_applied","inverse_sqls":"MERGE BRANCH exp_denied INTO main TENANT 'eu-corp'"}"#;
+    let (idx, term, spans) = group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(noop_rb_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+            None,
+        )
+        .expect("string inverse_sqls must not be falsely precheck-refused")
+        .expect("leader accepted");
+    let noop_rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("commit string inverse_sqls rollback");
+    assert_eq!(noop_rec.http_status, Some(200), "{noop_rec:?}");
+
+    assert!(group.status().unwrap().last_apply_error.is_none());
+    let scores = db.query("SELECT score_id FROM scores ORDER BY score_id").unwrap();
+    let score_ids: Vec<String> = scores
+        .rows
+        .iter()
+        .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+        .collect();
+    assert_eq!(
+        score_ids,
+        vec!["sc_esc_ok".to_string()],
+        "only sc_esc_ok from escaped ClickHouse exp_ok merge should be stored: {score_ids:?}"
+    );
+}

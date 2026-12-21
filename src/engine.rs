@@ -36750,25 +36750,20 @@ impl TrajectDb {
         tenants.is_empty()
     }
 
-    /// Collect trace IDs (and pending in-branch overlay spans) for eval scores that Phase 1 of
-    /// `merge_branch(source, target, tenant_id, policy)` would stage onto `main`, so the
+    /// Collect trace IDs (and pending in-branch overlay spans) for eval scores that a sequence of
+    /// branch operations (`CREATE`/`DROP`/`MERGE BRANCH`) would materialize onto `main`, so the
     /// Multi-Raft leader can resolve and stamp `resolved_trace_tenants` at apply level >= 2 before
     /// proposing.
-    pub(crate) fn extract_branch_merge_geo_trace_ids(
+    pub(crate) fn extract_branch_ops_geo_trace_ids(
         &self,
-        source: &str,
-        target: &str,
-        tenant_id: &str,
-        policy: MergeConflictPolicy,
+        ops: &[crate::storage::branching::BranchPreviewOp],
     ) -> (HashSet<TraceId>, Vec<Span>) {
         let mut tids = HashSet::new();
         let mut overlay_spans = Vec::new();
-        if target.trim() != MAIN_BRANCH {
+        if ops.is_empty() {
             return (tids, overlay_spans);
         }
-        let Ok((staged_spans, staged_evals)) =
-            self.branches
-                .preview_merge_staged(source, target, tenant_id, policy)
+        let Ok((staged_spans, staged_evals)) = self.branches.preview_branch_ops_onto_main(ops)
         else {
             return (tids, overlay_spans);
         };
@@ -36789,25 +36784,41 @@ impl TrajectDb {
         (tids, overlay_spans)
     }
 
-    /// Pre-check geo-residency at Multi-Raft propose time ONLY for the pending spans and eval
-    /// scores that Phase 1 of `merge_branch(source, target, tenant_id, policy)` would stage onto
-    /// `main`, using the leader-stamped `resolved_trace_tenants` map for eval scores without
-    /// explicit tenant metadata. Already-merged overlay entries and `TargetWins`-skipped entries
-    /// are excluded so valid re-merges are never refused.
-    pub(crate) fn precheck_branch_merge_geo_with_stamped(
+    /// Collect trace IDs (and pending in-branch overlay spans) for eval scores that Phase 1 of
+    /// `merge_branch(source, target, tenant_id, policy)` would stage onto `main`.
+    pub(crate) fn extract_branch_merge_geo_trace_ids(
         &self,
         source: &str,
         target: &str,
         tenant_id: &str,
         policy: MergeConflictPolicy,
+    ) -> (HashSet<TraceId>, Vec<Span>) {
+        if target.trim() != MAIN_BRANCH {
+            return (HashSet::new(), Vec::new());
+        }
+        let op = crate::storage::branching::BranchPreviewOp::Merge {
+            source: source.to_string(),
+            target: target.to_string(),
+            tenant_id: tenant_id.to_string(),
+            policy,
+        };
+        self.extract_branch_ops_geo_trace_ids(std::slice::from_ref(&op))
+    }
+
+    /// Pre-check geo-residency at Multi-Raft propose time ONLY for the pending spans and eval
+    /// scores that a sequence of branch operations would materialize onto `main`, using the
+    /// leader-stamped `resolved_trace_tenants` map for eval scores without explicit tenant
+    /// metadata. Already-merged overlay entries and `TargetWins`-skipped entries are excluded so
+    /// valid re-merges are never refused.
+    pub(crate) fn precheck_branch_ops_geo_with_stamped(
+        &self,
+        ops: &[crate::storage::branching::BranchPreviewOp],
         stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
     ) -> Result<()> {
-        if target.trim() != MAIN_BRANCH || !self.geo_residency_enforcement_active() {
+        if ops.is_empty() || !self.geo_residency_enforcement_active() {
             return Ok(());
         }
-        let Ok((mut staged_spans, staged_evals)) =
-            self.branches
-                .preview_merge_staged(source, target, tenant_id, policy)
+        let Ok((mut staged_spans, staged_evals)) = self.branches.preview_branch_ops_onto_main(ops)
         else {
             return Ok(());
         };
@@ -36822,6 +36833,27 @@ impl TrajectDb {
             self.enforce_geo_residency_for_scores_with_stamped(&staged_evals, stamped)?;
         }
         Ok(())
+    }
+
+    /// Pre-check geo-residency at Multi-Raft propose time for a single `merge_branch` operation.
+    pub(crate) fn precheck_branch_merge_geo_with_stamped(
+        &self,
+        source: &str,
+        target: &str,
+        tenant_id: &str,
+        policy: MergeConflictPolicy,
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if target.trim() != MAIN_BRANCH || !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let op = crate::storage::branching::BranchPreviewOp::Merge {
+            source: source.to_string(),
+            target: target.to_string(),
+            tenant_id: tenant_id.to_string(),
+            policy,
+        };
+        self.precheck_branch_ops_geo_with_stamped(std::slice::from_ref(&op), stamped)
     }
 
     fn lookup_stamped_trace_tenant(
