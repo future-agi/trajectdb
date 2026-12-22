@@ -935,6 +935,15 @@ fn test_ctidx_unicode_and_regex_parity_with_custom_tables() {
         ORDER BY (ServiceName, Timestamp)",
     )
     .unwrap();
+    db.query(
+        "CREATE TABLE parity_logs_plain (
+            Timestamp DateTime64(9),
+            ServiceName LowCardinality(String),
+            Body String
+        ) ENGINE = MergeTree
+        ORDER BY (ServiceName, Timestamp)",
+    )
+    .unwrap();
 
     let rows = vec![
         make_log_row(
@@ -958,8 +967,14 @@ fn test_ctidx_unicode_and_regex_parity_with_custom_tables() {
             "Mixed İSTANBUL 300K code77",
         ),
     ];
-    db.custom_tables().insert_rows("parity_logs", rows).unwrap();
+    db.custom_tables()
+        .insert_rows("parity_logs", rows.clone())
+        .unwrap();
     db.custom_tables().flush_table("parity_logs").unwrap();
+    db.custom_tables()
+        .insert_rows("parity_logs_plain", rows)
+        .unwrap();
+    db.custom_tables().flush_table("parity_logs_plain").unwrap();
 
     let readers = db
         .custom_tables()
@@ -972,7 +987,7 @@ fn test_ctidx_unicode_and_regex_parity_with_custom_tables() {
     for (term, expected) in [("100k", 1u64), ("300k", 1), ("i", 2), ("stanbul", 2)] {
         let sql_cnt = db
             .query(&format!(
-                "SELECT count() FROM parity_logs WHERE hasToken(Body, '{term}')"
+                "SELECT count() FROM parity_logs WHERE hasAllTokens(Body, ['{term}'])"
             ))
             .unwrap()
             .rows[0][0]
@@ -988,6 +1003,47 @@ fn test_ctidx_unicode_and_regex_parity_with_custom_tables() {
         assert_eq!(
             idx_cnt, sql_cnt,
             "ctidx vs custom_tables SQL mismatch for term '{term}'"
+        );
+    }
+
+    // 1b. Exact-case byte-tokenized `hasToken` parity between indexed `parity_logs` and plain
+    //     `parity_logs_plain` (s1 holds U+212A `100K` and `İstanbul`; s4 holds `İSTANBUL` and `300K`).
+    for (term, expected) in [
+        ("100\u{212A}", 1u64),
+        ("100K", 0),
+        ("100k", 0),
+        ("200k", 1),
+        ("200K", 0),
+        ("300\u{212A}", 1),
+        ("300k", 0),
+        ("İstanbul", 1),
+        ("İSTANBUL", 1),
+        ("i", 0),
+        ("stanbul", 0),
+    ] {
+        let idx_sql_cnt = db
+            .query(&format!(
+                "SELECT count() FROM parity_logs WHERE hasToken(Body, '{term}')"
+            ))
+            .unwrap()
+            .rows[0][0]
+            .as_u64()
+            .unwrap();
+        let plain_sql_cnt = db
+            .query(&format!(
+                "SELECT count() FROM parity_logs_plain WHERE hasToken(Body, '{term}')"
+            ))
+            .unwrap()
+            .rows[0][0]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            idx_sql_cnt, expected,
+            "indexed hasToken mismatch for term '{term}'"
+        );
+        assert_eq!(
+            plain_sql_cnt, expected,
+            "plain hasToken mismatch for term '{term}'"
         );
     }
 

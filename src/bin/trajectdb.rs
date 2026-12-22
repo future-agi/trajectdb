@@ -3519,6 +3519,26 @@ fn spawn_coordinator_pgwire_server_with_fd_budget(
     })
 }
 
+/// Strictly parse a guardrail value: plain non-negative decimal digits (a leading `+` is accepted
+/// for v1.12.0 compatibility; negative signs, unit suffixes, decimals, slashes and typos are
+/// rejected so a mistyped limit never silently disables the guardrail).
+fn parse_guardrail_uint<T: std::str::FromStr>(
+    raw: &str,
+    flag: &str,
+    unit: &str,
+) -> Result<T> {
+    let t = raw.trim();
+    let digits = t.strip_prefix('+').unwrap_or(t);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DbError::InvalidArgument(format!(
+            "invalid {flag} '{raw}' (expected a non-negative whole number of {unit}, optional leading '+', no units)"
+        )));
+    }
+    t.parse::<T>().map_err(|_| {
+        DbError::InvalidArgument(format!("invalid {flag} '{raw}' (value out of range)"))
+    })
+}
+
 /// Parse NVMe disk cache capacity from `--nvme-cache-gb` / `TRAJECTDB_NVME_CACHE_GB`,
 /// `--nvme-cache-mb` / `--nvme-cache-max-mb` / `TRAJECTDB_NVME_CACHE_MB` / `TRAJECTDB_NVME_CACHE_MAX_MB`.
 /// Supports integer or fractional GiB values for `--nvme-cache-gb` (e.g. `16`, `0.5`).
@@ -4147,18 +4167,22 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if parsed.bool_or_env("--auto-tenant-compaction", "TRAJECTDB_AUTO_TENANT_COMPACTION") {
         cfg.auto_tenant_compaction.enabled = true;
     }
-    if let Some(ms) = parsed
-        .val_or_env("--max-query-ms", "TRAJECTDB_MAX_QUERY_MS")
-        .and_then(|s| s.parse::<u64>().ok())
-    {
+    if let Some(raw) = parsed.val_or_env("--max-query-ms", "TRAJECTDB_MAX_QUERY_MS") {
+        let ms = parse_guardrail_uint::<u64>(&raw, "--max-query-ms", "milliseconds")?;
         cfg.max_query_ms = Some(ms);
     }
-    if let Some(mb) = parsed
-        .val_or_env("--max-query-memory-mb", "TRAJECTDB_MAX_QUERY_MEMORY_MB")
-        .and_then(|s| s.parse::<usize>().ok())
+    if let Some(raw) = parsed.val_or_env("--max-query-memory-mb", "TRAJECTDB_MAX_QUERY_MEMORY_MB")
     {
+        let mb = parse_guardrail_uint::<usize>(&raw, "--max-query-memory-mb", "megabytes")?;
         cfg.max_query_memory_bytes = mb.saturating_mul(1024 * 1024);
     }
+    let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
+        Some(raw) => {
+            Some(parse_guardrail_uint::<u64>(&raw, "--rate-limit-rps", "requests per second")?)
+                .filter(|&r| r > 0)
+        }
+        None => None,
+    };
     if let Some(profile_str) =
         parsed.val_or_env("--compression-profile", "TRAJECTDB_COMPRESSION_PROFILE")
     {
@@ -4400,10 +4424,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     http_cfg.tls = tls.clone();
     http_cfg.internal_peer_token = mr_peer_token.clone();
     http_cfg.cors_allow_origins = cors_allow_origins;
-    http_cfg.rate_limit_rps = parsed
-        .val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS")
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&r| r > 0);
+    http_cfg.rate_limit_rps = rate_limit_rps;
     http_cfg.allowed_origins = parsed
         .val_or_env("--cors-allowed-origins", "TRAJECTDB_CORS_ALLOWED_ORIGINS")
         .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
@@ -5066,13 +5087,25 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
     let nvme_cache_max_bytes = parse_nvme_cache_max_bytes(&parsed)?;
-    let max_query_ms = parsed
-        .val_or_env("--max-query-ms", "TRAJECTDB_MAX_QUERY_MS")
-        .and_then(|s| s.parse::<u64>().ok());
-    let max_query_memory_bytes = parsed
-        .val_or_env("--max-query-memory-mb", "TRAJECTDB_MAX_QUERY_MEMORY_MB")
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|mb| mb.saturating_mul(1024 * 1024));
+    let max_query_ms = match parsed.val_or_env("--max-query-ms", "TRAJECTDB_MAX_QUERY_MS") {
+        Some(raw) => Some(parse_guardrail_uint::<u64>(&raw, "--max-query-ms", "milliseconds")?),
+        None => None,
+    };
+    let max_query_memory_bytes =
+        match parsed.val_or_env("--max-query-memory-mb", "TRAJECTDB_MAX_QUERY_MEMORY_MB") {
+            Some(raw) => {
+                let mb = parse_guardrail_uint::<usize>(&raw, "--max-query-memory-mb", "megabytes")?;
+                Some(mb.saturating_mul(1024 * 1024))
+            }
+            None => None,
+        };
+    let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
+        Some(raw) => {
+            Some(parse_guardrail_uint::<u64>(&raw, "--rate-limit-rps", "requests per second")?)
+                .filter(|&r| r > 0)
+        }
+        None => None,
+    };
     let region_id = if let Some(region_raw) = parsed.val_or_env("--region-id", "TRAJECTDB_REGION_ID")
     {
         let trimmed = region_raw.trim();
@@ -5320,10 +5353,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             None => None,
         };
     http_cfg.cors_allow_origins = cors_allow_origins;
-    http_cfg.rate_limit_rps = parsed
-        .val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS")
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&r| r > 0);
+    http_cfg.rate_limit_rps = rate_limit_rps;
     http_cfg.allowed_origins = parsed
         .val_or_env("--cors-allowed-origins", "TRAJECTDB_CORS_ALLOWED_ORIGINS")
         .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())

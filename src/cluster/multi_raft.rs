@@ -5905,6 +5905,25 @@ fn classify_local_http_write_response(
                     body_str.as_deref().unwrap_or("")
                 )));
             }
+            "geo_residency_violation"
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                ) =>
+            {
+                // Geo-residency refusals depend on node-local residency policy (not ordered by the
+                // Raft log). On any non-proposing replica (follower), return a fixed Storage-class
+                // error containing no caller-controlled body text so `from_apply_error` ALWAYS
+                // halts apply (even if caller-supplied JSON-RPC `id` or `tenant_id` echoes strings
+                // like `"cross-tenant "` or `"belongs to another tenant"`). On the proposing
+                // leader, record and return the original client refusal reply unchanged.
+                if !is_locally_proposed {
+                    return Err(DbError::Storage(format!(
+                        "Multi-Raft LocalHttpWrite {method} {path} refused by node-local geo residency policy (geo_residency_violation, HTTP {})",
+                        resp.status
+                    )));
+                }
+                return Ok(());
+            }
             "not_found" if !is_locally_proposed => {
                 return Err(DbError::NotFound(format!(
                     "Multi-Raft follower LocalHttpWrite {method} {path} failed with error class 'not_found' (HTTP {}): {}",
@@ -6144,7 +6163,7 @@ fn is_idempotent_ddl_replay_applied_stmt(
             matches!(err, DbError::NotFound(_))
                 && db.custom_tables().sql_table_name(&name).is_none()
                 && db.inner.read().is_ok_and(|guard| {
-                    matches!(guard.eval_lsm.get_user_table(&name.to_ascii_lowercase()), Ok(None))
+                    matches!(guard.eval_lsm.user_table_exists(&name.to_ascii_lowercase()), Ok(false))
                 })
         }
         Statement::DropDictionary { name, .. } => {
@@ -11180,7 +11199,7 @@ impl ShardRaftGroup {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             Ok(guard.eval_lsm.get_materialized_view(&low)?.is_some()
-                || guard.eval_lsm.get_user_table(&low)?.is_some())
+                || guard.eval_lsm.user_table_exists(&low)?)
         };
 
         match stmt {
@@ -11754,6 +11773,10 @@ impl ShardRaftGroup {
         // every replica fail it at apply, and that failure halts apply instead of being recorded.
         let mut writes_spans = false;
         let mut file_dict_create = false;
+        // Apply level under which leader geo-residency pre-checks ran; verified against
+        // `stamp_level` under the runtime lock before appending so a concurrent apply-level
+        // adoption cannot stamp level 2 onto an entry pre-checked at level 1.
+        let mut geo_pre_checked_level: Option<u32> = None;
         let mut http_idemp_key: Option<String> = None;
         // Apply level assumed by a level-sensitive pre-check (score RLS strictness or KMS SHRED).
         // Checked under the runtime lock against `rt.effective_apply_level()` before appending so
@@ -11867,7 +11890,17 @@ impl ShardRaftGroup {
                 let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
                 writes_spans = !spans.is_empty();
                 if self.db.is_pii_redaction_enabled() {
-                    self.db.enforce_geo_residency_for_spans(&spans)?;
+                    let propose_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    geo_pre_checked_level = Some(propose_level);
+                    {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                        self.db.enforce_geo_residency_for_spans(&spans)?;
+                    }
                     let mut redacted_any = false;
                     for sp in &mut spans {
                         if crate::model::pii::redact_span_pii(sp) > 0 {
@@ -12122,6 +12155,27 @@ impl ShardRaftGroup {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
                     })?;
+                }
+                // At apply level 2+, enforce deterministic (cache-free) geo-residency checks for
+                // structured write routes on the leader BEFORE appending `ApplyLocalHttpWrite` to
+                // the Raft log, so disallowed writes are refused without entering the log while
+                // any node-local policy drift on a committed entry still halts followers loudly.
+                {
+                    let propose_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    geo_pre_checked_level = Some(propose_level);
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                    crate::server::routes::pre_check_local_http_write_geo_residency(
+                        &self.db,
+                        auth_req.method.as_str(),
+                        auth_req.path.as_str(),
+                        &auth_req.body,
+                        &verified,
+                    )?;
                 }
                 // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
                 // apply path keeps the legacy coercion for every replica.
@@ -12533,6 +12587,14 @@ impl ShardRaftGroup {
                 return Err(DbError::InvalidArgument(
                     "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
                 ));
+            }
+            if let Some(checked_level) = geo_pre_checked_level
+                && checked_level < stamp_level
+            {
+                return Err(DbError::Conflict(format!(
+                    "shard {} apply level advanced from {checked_level} to {stamp_level} during proposal; retry write",
+                    self.shard_id
+                )));
             }
             if let Some(checked_level) = pre_check_apply_level
                 && checked_level != stamp_level
@@ -47887,6 +47949,106 @@ mod routed_replication_tests {
             n.stop();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_does_not_fire_alerts_for_empty_column_rls_spans() -> Result<()> {
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig,
+        };
+
+        let mk_rule = |name: &str, tenant: &str| {
+            AlertRule::new(
+                name,
+                tenant,
+                "latency_ms",
+                AlertCondition::CusumDrift {
+                    target_mean: 10.0,
+                    slack_k: 0.0,
+                    threshold_h: 5.0,
+                    reset_on_fire: false,
+                },
+                AlertSeverity::Warning,
+                0,
+                AlertSinkConfig::SseBroadcast,
+            )
+        };
+
+        for streamed in [false, true] {
+            let dir = temp_dir(if streamed {
+                "snap_stream_no_alert"
+            } else {
+                "snap_single_no_alert"
+            });
+            let tid = TraceId::new_random();
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "snap_stored_row".into(),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            // Stored snapshot rows have no persisted __trajectdb_rls_scope and no transient override.
+            let span_json = sp.to_internal_json().to_canonical_string();
+
+            let tag = if streamed {
+                SNAPSHOT_STREAM_CHUNK_TAG
+            } else {
+                SNAPSHOT_FORMAT_TAG
+            };
+            let data = format!(
+                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[{span_json}]}}"#
+            )
+            .into_bytes();
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 2,
+                data,
+            };
+
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y")] {
+                db.streaming_alerts
+                    .create_rule(mk_rule(rname, tenant), true)?;
+            }
+            let cfg = ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                Arc::clone(&db),
+            );
+            let follower = ShardRaftGroup::open(cfg)?;
+            let resp = follower.handle_install_snapshot_chunk(&req, 0, total_len, true)?;
+            assert!(
+                resp.success,
+                "streamed={streamed}: snapshot install must succeed"
+            );
+
+            let stored = db.get_trace_spans(&tid)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].rls_tenant_scope(), None);
+            assert!(
+                db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
+                "streamed={streamed}: snapshot install must not fire tenant B alerts"
+            );
+            assert!(
+                db.streaming_alerts.alert_history(Some("Y"), 0, 10).is_empty(),
+                "streamed={streamed}: snapshot install must not fire tenant Y alerts"
+            );
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
     }
 
     #[test]

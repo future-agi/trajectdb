@@ -1993,3 +1993,1253 @@ fn test_rt3_13_rt3_14_rt2_13_mine_scenarios_nan_oracle_branch_cap_and_dlpack_ten
     srv.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_http_e2e_rls_alert_routing_and_isolation() {
+    let dir = temp_dir("rls_alert_http_e2e");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.create_role(RoleDef {
+        role_name: "super_admin".into(),
+        is_superuser: true,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("key_super".into()),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    // (a) Standard project_id='PROJ_A' policy (repro: client adds spoofed tenant_id='B')
+    add_role_with_policy(
+        &db,
+        "admin_proj_a",
+        "key_admin_proj_a",
+        false,
+        true,
+        true,
+        Some(("project_id", "PROJ_A")),
+    );
+    add_role_with_policy(
+        &db,
+        "writer_proj_a",
+        "key_writer_proj_a",
+        false,
+        false,
+        true,
+        Some(("project_id", "PROJ_A")),
+    );
+    // (b) Standard tenant_id='T_STD' policy (client adds spoofed project_id='B')
+    add_role_with_policy(
+        &db,
+        "admin_t_std",
+        "key_admin_t_std",
+        false,
+        true,
+        true,
+        Some(("tenant_id", "T_STD")),
+    );
+    add_role_with_policy(
+        &db,
+        "writer_t_std",
+        "key_writer_t_std",
+        false,
+        false,
+        true,
+        Some(("tenant_id", "T_STD")),
+    );
+    // (c1) Custom-column customer_id='CUST_A' policy
+    add_role_with_policy(
+        &db,
+        "admin_cust_a",
+        "key_admin_cust_a",
+        false,
+        true,
+        true,
+        Some(("customer_id", "CUST_A")),
+    );
+    add_role_with_policy(
+        &db,
+        "writer_cust_a",
+        "key_writer_cust_a",
+        false,
+        false,
+        true,
+        Some(("customer_id", "CUST_A")),
+    );
+    // (c2) Sole non-listed custom column account_id='AC1'
+    add_role_with_policy(
+        &db,
+        "admin_acct_1",
+        "key_admin_acct_1",
+        false,
+        true,
+        true,
+        Some(("account_id", "AC1")),
+    );
+    add_role_with_policy(
+        &db,
+        "writer_acct_1",
+        "key_writer_acct_1",
+        false,
+        false,
+        true,
+        Some(("account_id", "AC1")),
+    );
+    // (d) Combined tenant_id='T_DUAL' + project_id='P_DUAL' policy
+    for (rname, key, can_admin) in [
+        ("admin_tp", "key_admin_tp", true),
+        ("writer_tp", "key_writer_tp", false),
+    ] {
+        db.create_role(RoleDef {
+            role_name: rname.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(key.into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_t"),
+            table_name: "spans".into(),
+            role_name: rname.into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "T_DUAL".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_p"),
+            table_name: "spans".into(),
+            role_name: rname.into(),
+            filter_column: "project_id".into(),
+            filter_value: "P_DUAL".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+    // (e) Observations-only policy (no spans/* policy)
+    for (rname, key, can_admin) in [
+        ("admin_obs_a", "key_admin_obs_a", true),
+        ("writer_obs_a", "key_writer_obs_a", false),
+    ] {
+        db.create_role(RoleDef {
+            role_name: rname.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(key.into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_obs"),
+            table_name: "observations".into(),
+            role_name: rname.into(),
+            filter_column: "project_id".into(),
+            filter_value: "OBS_A".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+    // (f) Mixed-alias roles: custom column on `spans` + distinct custom column on `observations`
+    for (rname, key, can_admin) in [
+        ("mixed_admin", "key_mixed_admin", true),
+        ("mixed_user", "key_mixed_user", false),
+    ] {
+        db.create_role(RoleDef {
+            role_name: rname.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(key.into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_s"),
+            table_name: "spans".into(),
+            role_name: rname.into(),
+            filter_column: "account_id".into(),
+            filter_value: "ACC_A".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_o"),
+            table_name: "observations".into(),
+            role_name: rname.into(),
+            filter_column: "region".into(),
+            filter_value: "us-east".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+    // (g) Admin role bound by two distinct custom columns on `spans`
+    db.create_role(RoleDef {
+        role_name: "admin_two_custom".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("key_admin_two_custom".into()),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_atc_1".into(),
+        table_name: "spans".into(),
+        role_name: "admin_two_custom".into(),
+        filter_column: "bar".into(),
+        filter_value: "X".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_atc_2".into(),
+        table_name: "spans".into(),
+        role_name: "admin_two_custom".into(),
+        filter_column: "foo".into(),
+        filter_value: "A".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    // Bystander tenant B and P_DUAL admins
+    add_role_with_policy(
+        &db,
+        "admin_b",
+        "key_admin_b",
+        false,
+        true,
+        true,
+        Some(("tenant_id", "B")),
+    );
+    add_role_with_policy(
+        &db,
+        "admin_p_dual",
+        "key_admin_p_dual",
+        false,
+        true,
+        true,
+        Some(("tenant_id", "P_DUAL")),
+    );
+
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+
+    // Helper closures for HTTP alert steps 1-6.
+    let create_alert_with_webhook = |token: &str, name: &str, webhook_url: Option<&str>| {
+        let extra = match webhook_url {
+            Some(u) => format!(r#","webhook_url":"{u}""#),
+            None => String::new(),
+        };
+        let body = format!(
+            r#"{{"name":"{name}","metric":"latency_ms","condition":"GT","threshold":10.0,"severity":"warning"{extra}}}"#
+        );
+        let (st, resp) = http_json(&srv.addr, "POST", "/api/v1/alerts", Some(token), Some(&body));
+        assert_eq!(st, 201, "create alert '{name}' failed ({st}): {resp:?}");
+        resp
+    };
+    let create_alert = |token: &str, name: &str| create_alert_with_webhook(token, name, None);
+    let get_history = |token: &str, query: &str| -> (u16, JsonValue) {
+        http_json(
+            &srv.addr,
+            "GET",
+            &format!("/api/v1/alerts/history{query}"),
+            Some(token),
+            None,
+        )
+    };
+    let get_stream = |token: &str, query: &str| -> (u16, String) {
+        let bearer = format!("Bearer {token}");
+        let (st, _, body) = raw_http_request(
+            &srv.addr,
+            "GET",
+            &format!("/api/v1/alerts/stream{query}"),
+            &[("Authorization", &bearer)],
+            &[],
+        );
+        (st, String::from_utf8_lossy(&body).to_string())
+    };
+    let show_history_sql = |token: &str| -> (u16, JsonValue) {
+        http_json(
+            &srv.addr,
+            "POST",
+            "/api/v1/query",
+            Some(token),
+            Some(r#"{"query":"SHOW ALERT HISTORY LIMIT 20"}"#),
+        )
+    };
+    let post_span = |token: &str, attrs_json: &str| -> (u16, JsonValue) {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"op","start_ns":1000,"end_ns":101000000,"attributes":{attrs_json}}}"#
+        );
+        http_json(&srv.addr, "POST", "/api/v1/spans", Some(token), Some(&body))
+    };
+    let event_rules = |resp: &JsonValue| -> Vec<(String, String)> {
+        resp.get("events")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|e| {
+                        (
+                            e.get("rule_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            e.get("tenant_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // Step 1: Each tenant admin creates its rule via HTTP POST /api/v1/alerts.
+    let r = create_alert("key_admin_proj_a", "rule_proj_a");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("PROJ_A"));
+    let r = create_alert("key_admin_t_std", "rule_t_std");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("T_STD"));
+    let r = create_alert("key_admin_cust_a", "rule_cust_a");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("CUST_A"));
+    let r = create_alert("key_admin_acct_1", "rule_acct_1");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("AC1"));
+    let r = create_alert("key_admin_tp", "rule_tp");
+    assert_eq!(
+        r.get("tenant_id").and_then(|v| v.as_str()),
+        Some("T_DUAL"),
+        "tenant_id+project_id rule creation must resolve to tenant_id first"
+    );
+    let r = create_alert("key_admin_obs_a", "rule_obs_a");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("OBS_A"));
+    let r = create_alert_with_webhook(
+        "key_admin_b",
+        "rule_b",
+        Some("http://receiver-b.invalid/hook"),
+    );
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("B"));
+    let r = create_alert_with_webhook(
+        "key_admin_p_dual",
+        "rule_p_dual",
+        Some("http://receiver-b.invalid/hook"),
+    );
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("P_DUAL"));
+
+    // Step 1b: Non-admin POST /api/v1/alerts -> 403; loopback webhook SSRF -> 400.
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/alerts",
+        Some("key_writer_proj_a"),
+        Some(r#"{"name":"deny_me","metric":"latency_ms","condition":"GT","threshold":5.0}"#),
+    );
+    assert_eq!(st, 403, "non-admin alert creation must return 403");
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/alerts",
+        Some("key_admin_b"),
+        Some(
+            r#"{"name":"ssrf_hook","metric":"latency_ms","condition":"GT","threshold":5.0,"webhook_url":"http://127.0.0.1:9/hook"}"#,
+        ),
+    );
+    assert_eq!(st, 400, "loopback webhook_url must be rejected with 400");
+
+    // Step 2: Writers ingest spans with spoofed tenant_id/project_id via POST /api/v1/spans.
+    // (a) project_id='PROJ_A' + spoofed tenant_id='B'
+    let (st, body) = post_span(
+        "key_writer_proj_a",
+        r#"{"project_id":"PROJ_A","tenant_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_proj_a ingest ({st}): {body:?}");
+
+    // (b) tenant_id='T_STD' + spoofed project_id='B'
+    let (st, body) = post_span(
+        "key_writer_t_std",
+        r#"{"tenant_id":"T_STD","project_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_t_std ingest ({st}): {body:?}");
+
+    // (c1) customer_id='CUST_A' with matching tenant_id='CUST_A' AND with spoofed tenant_id='B'
+    let (st, body) = post_span(
+        "key_writer_cust_a",
+        r#"{"customer_id":"CUST_A","tenant_id":"CUST_A"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_cust_a(1) ingest ({st}): {body:?}");
+    let (st, body) = post_span(
+        "key_writer_cust_a",
+        r#"{"customer_id":"CUST_A","tenant_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_cust_a(2) ingest ({st}): {body:?}");
+
+    // (c2) sole non-listed custom column account_id='AC1' + spoofed tenant_id='B'
+    let (st, body) = post_span(
+        "key_writer_acct_1",
+        r#"{"account_id":"AC1","tenant_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_acct_1 ingest ({st}): {body:?}");
+
+    // (d) combined tenant_id='T_DUAL' + project_id='P_DUAL'
+    let (st, body) = post_span(
+        "key_writer_tp",
+        r#"{"tenant_id":"T_DUAL","project_id":"P_DUAL"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_tp ingest ({st}): {body:?}");
+
+    // (e) observations-only policy project_id='OBS_A' + spoofed tenant_id='B'
+    let (st, body) = post_span("key_writer_obs_a", r#"{"tenant_id":"B"}"#);
+    assert!(
+        st == 200 || st == 201,
+        "writer_obs_a ingest ({st}): {body:?}"
+    );
+
+    // Step 3: Verify each owning tenant sees ONLY its own events across HTTP history, SSE stream,
+    // SQL SHOW ALERT HISTORY, and MCP manage_continuous_alert(history).
+    for (token, expected_rule, expected_tenant, expected_count) in [
+        ("key_admin_proj_a", "rule_proj_a", "PROJ_A", 1usize),
+        ("key_admin_t_std", "rule_t_std", "T_STD", 1usize),
+        ("key_admin_cust_a", "rule_cust_a", "CUST_A", 2usize),
+        ("key_admin_acct_1", "rule_acct_1", "AC1", 1usize),
+        ("key_admin_tp", "rule_tp", "T_DUAL", 1usize),
+        ("key_admin_obs_a", "rule_obs_a", "OBS_A", 1usize),
+        ("key_writer_obs_a", "rule_obs_a", "OBS_A", 1usize),
+    ] {
+        let (st, hist) = get_history(token, "");
+        assert_eq!(st, 200, "history for {expected_tenant} failed: {hist:?}");
+        let got = event_rules(&hist);
+        assert_eq!(
+            got.len(),
+            expected_count,
+            "history count mismatch for {expected_tenant}: {got:?}"
+        );
+        for (rule, ten) in &got {
+            assert_eq!(rule, expected_rule);
+            assert_eq!(ten, expected_tenant);
+        }
+
+        let (st, sse) = get_stream(token, "");
+        assert_eq!(st, 200, "stream for {expected_tenant} failed: {sse}");
+        assert!(
+            sse.contains(&format!("\"rule_name\":\"{expected_rule}\""))
+                && sse.contains(&format!("\"tenant_id\":\"{expected_tenant}\"")),
+            "SSE stream for {expected_tenant} missing {expected_rule}: {sse}"
+        );
+
+        let (st, sql_resp) = show_history_sql(token);
+        assert_eq!(st, 200, "SHOW ALERT HISTORY for {expected_tenant} failed: {sql_resp:?}");
+        let rows = sql_resp
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .expect("SHOW ALERT HISTORY must return rows");
+        assert_eq!(
+            rows.len(),
+            expected_count,
+            "SQL SHOW ALERT HISTORY count mismatch for {expected_tenant}: {sql_resp:?}"
+        );
+        let sql_text = sql_resp.to_canonical_string();
+        assert!(
+            sql_text.contains(expected_rule) && sql_text.contains(expected_tenant),
+            "SQL SHOW ALERT HISTORY missing {expected_rule}/{expected_tenant}: {sql_text}"
+        );
+
+        let (is_err, mcp_text) = mcp_tool_call(
+            &srv.addr,
+            Some(token),
+            "manage_continuous_alert",
+            r#"{"action":"history","limit":20}"#,
+        );
+        assert!(!is_err, "MCP history for {expected_tenant} failed: {mcp_text}");
+        let mcp_json = json::parse(&mcp_text).unwrap();
+        assert_eq!(
+            event_rules(&mcp_json).len(),
+            expected_count,
+            "MCP history count mismatch for {expected_tenant}: {mcp_text}"
+        );
+    }
+
+    // Step 4: Bystander tenants B and P_DUAL see ZERO alerts across history, stream, SQL, MCP,
+    // and zero webhook deliveries were enqueued.
+    for (bystander, label) in [
+        ("key_admin_b", "B"),
+        ("key_admin_p_dual", "P_DUAL"),
+    ] {
+        let (st, hist) = get_history(bystander, "");
+        assert_eq!(st, 200);
+        assert_eq!(
+            hist.get("count").and_then(|v| v.as_i64()),
+            Some(0),
+            "bystander {label} history must be empty: {hist:?}"
+        );
+
+        let (st, sse) = get_stream(bystander, "");
+        assert_eq!(st, 200);
+        assert!(
+            !sse.contains("data:"),
+            "bystander {label} SSE stream must have no alert frames: {sse}"
+        );
+
+        let (st, sql_resp) = show_history_sql(bystander);
+        assert_eq!(st, 200);
+        assert_eq!(
+            sql_resp
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(0),
+            "bystander {label} SQL SHOW ALERT HISTORY must be empty: {sql_resp:?}"
+        );
+
+        let (is_err, mcp_text) = mcp_tool_call(
+            &srv.addr,
+            Some(bystander),
+            "manage_continuous_alert",
+            r#"{"action":"history","limit":20}"#,
+        );
+        assert!(!is_err);
+        let mcp_json = json::parse(&mcp_text).unwrap();
+        assert_eq!(
+            mcp_json.get("count").and_then(|v| v.as_i64()),
+            Some(0),
+            "bystander {label} MCP history must be empty: {mcp_text}"
+        );
+    }
+    assert_eq!(
+        db.streaming_alerts.stats().webhook_enqueued,
+        0,
+        "bystander webhook rules must not be enqueued for spoofed spans"
+    );
+
+    // Step 4b: Give PROJ_A a webhook rule with a valid non-loopback hostname and verify that a
+    // subsequent spoofed PROJ_A span enqueues exactly 1 webhook for PROJ_A while B stays empty.
+    let r = create_alert_with_webhook(
+        "key_admin_proj_a",
+        "rule_proj_a_hook",
+        Some("http://receiver-a.invalid/hook"),
+    );
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("PROJ_A"));
+    let (st, body) = post_span(
+        "key_writer_proj_a",
+        r#"{"project_id":"PROJ_A","tenant_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_proj_a webhook ingest ({st}): {body:?}");
+    assert_eq!(
+        db.streaming_alerts.stats().webhook_enqueued,
+        1,
+        "PROJ_A webhook rule must enqueue exactly 1 delivery"
+    );
+    let (st, hist_a) = get_history("key_admin_proj_a", "");
+    assert_eq!(st, 200);
+    assert!(
+        event_rules(&hist_a)
+            .iter()
+            .any(|(rule, ten)| rule == "rule_proj_a_hook" && ten == "PROJ_A"),
+        "PROJ_A history missing rule_proj_a_hook: {hist_a:?}"
+    );
+    let (st, hist_b) = get_history("key_admin_b", "");
+    assert_eq!(st, 200);
+    assert_eq!(hist_b.get("count").and_then(|v| v.as_i64()), Some(0));
+
+    // Step 5: Cross-tenant read requests return 403.
+    for q in ["?tenant=PROJ_A", "?tenant=CUST_A", "?tenant=T_DUAL"] {
+        let (st, _) = get_history("key_admin_b", q);
+        assert_eq!(st, 403, "B reading history {q} must return 403");
+        let (st, _) = get_stream("key_admin_b", q);
+        assert_eq!(st, 403, "B reading stream {q} must return 403");
+    }
+
+    // Step 6: Cross-tenant span write is rejected with 403.
+    let (st, _) = post_span("key_writer_proj_a", r#"{"project_id":"B"}"#);
+    assert_eq!(st, 403, "writer_proj_a writing project_id=B must return 403");
+
+    // Step 7: Continuous-alert endpoints fail closed for policy-bound roles whose combined span
+    // policies do not resolve to a tenant (including `can_admin` roles), while non-alert
+    // Merkle/branch endpoints preserve existing `*`/`spans` authorization.
+    for tok in ["key_mixed_admin", "key_admin_two_custom"] {
+        let (st, _) = get_history(tok, "");
+        assert_eq!(st, 403, "{tok} reading alert history must return 403");
+        let (st, _) = get_history(tok, "?tenant=PROJ_A");
+        assert_eq!(st, 403, "{tok} reading PROJ_A alert history must return 403");
+        let (st, _) = get_stream(tok, "?tenant=PROJ_A");
+        assert_eq!(st, 403, "{tok} reading PROJ_A alert stream must return 403");
+        let (st, _) = show_history_sql(tok);
+        assert_eq!(st, 403, "{tok} SQL SHOW ALERT HISTORY must return 403");
+    }
+    // `mixed_admin` keeps its `spans` (`account_id='ACC_A'`) scope on non-alert endpoints.
+    let (st, _) = http_json(
+        &srv.addr,
+        "GET",
+        "/api/v1/branches?tenant=PROJ_A",
+        Some("key_mixed_admin"),
+        None,
+    );
+    assert_eq!(st, 403, "mixed_admin reading PROJ_A branches must return 403");
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_mixed_admin"),
+        Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
+    );
+    assert_eq!(
+        st, 403,
+        "mixed_admin SHOW BRANCHES TENANT 'PROJ_A' must return 403"
+    );
+    let (st, _) = http_json(&srv.addr, "GET", "/api/v1/branches", Some("key_mixed_admin"), None);
+    assert_eq!(st, 200, "mixed_admin reading own ACC_A branches must succeed");
+
+    // `admin_two_custom` keeps existing non-alert Merkle/branch compatibility (`can_admin` with
+    // unresolvable `*`/`spans` policies falls through on non-alert callers).
+    let (st, _) = http_json(
+        &srv.addr,
+        "GET",
+        "/api/v1/branches",
+        Some("key_admin_two_custom"),
+        None,
+    );
+    assert_eq!(st, 200, "admin_two_custom GET /api/v1/branches must succeed");
+    let (st, _) = http_json(
+        &srv.addr,
+        "GET",
+        "/api/v1/branches?tenant=PROJ_A",
+        Some("key_admin_two_custom"),
+        None,
+    );
+    assert_eq!(
+        st, 200,
+        "admin_two_custom GET /api/v1/branches?tenant=PROJ_A must preserve non-alert compat"
+    );
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_admin_two_custom"),
+        Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
+    );
+    assert_eq!(
+        st, 200,
+        "admin_two_custom SHOW BRANCHES TENANT 'PROJ_A' must preserve non-alert compat"
+    );
+
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_mixed_user"),
+        Some(r#"{"query":"SHOW BRANCHES"}"#),
+    );
+    assert_eq!(st, 200, "mixed_user SQL SHOW BRANCHES must not be refused");
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_mixed_user"),
+        Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
+    );
+    assert_eq!(st, 403, "mixed_user cross-tenant SHOW BRANCHES must return 403");
+    let (st, _) = show_history_sql("key_mixed_user");
+    assert_eq!(st, 403, "mixed_user SQL SHOW ALERT HISTORY must return 403");
+    let (st, _) = get_history("key_admin_obs_a", "?tenant=PROJ_A");
+    assert_eq!(st, 403, "admin_obs_a reading PROJ_A alert history must return 403");
+    let (st, _) = http_json(
+        &srv.addr,
+        "GET",
+        "/api/v1/branches?tenant=PROJ_A",
+        Some("key_admin_obs_a"),
+        None,
+    );
+    assert_eq!(
+        st, 200,
+        "admin_obs_a non-alert branches endpoint must preserve `*`/`spans` admin compat"
+    );
+
+    srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_peer_empty_column_rls_alert_routing_and_wire_isolation() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::{
+        GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh,
+        WanStreamConfig,
+    };
+
+    // 1. Wire-format isolation: public JSON and binary storage stay unchanged; internal JSON
+    // preserves the override across replication hops while public Span::from_json ignores it.
+    let mut base_span = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "wire_isolation_check".into(),
+        start_ns: 1_000,
+        end_ns: 101_000_000,
+        ..Span::default()
+    };
+    base_span
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("B".into()));
+    let bin_none = base_span.encode_bin();
+
+    for expected_ov in [None, Some(Some("Y".to_string())), Some(None)] {
+        let mut sp = base_span.clone();
+        sp.rls_alert_tenant_override = expected_ov.clone();
+        assert_eq!(
+            sp.encode_bin(),
+            bin_none,
+            "persisted binary encoding must remain byte-identical regardless of override"
+        );
+        let pub_json = sp.to_json();
+        assert!(
+            pub_json.get("__tdb_rls_alert_tenant_override").is_none(),
+            "public to_json must never emit internal alert tenant override"
+        );
+        assert!(
+            sp.to_read_json()
+                .get("__tdb_rls_alert_tenant_override")
+                .is_none(),
+            "public to_read_json must never emit internal alert tenant override"
+        );
+
+        let internal_json = sp.to_internal_json();
+        let decoded_internal = Span::from_internal_json(&internal_json).unwrap();
+        assert_eq!(decoded_internal.rls_alert_tenant_override, expected_ov);
+        assert!(!decoded_internal
+            .attributes
+            .contains_key("__tdb_rls_alert_tenant_override"));
+        assert_eq!(decoded_internal.rls_tenant_scope(), None);
+
+        // External client JSON parsing ignores the internal override key completely.
+        let decoded_public = Span::from_json(&internal_json).unwrap();
+        assert_eq!(decoded_public.rls_alert_tenant_override, None);
+        assert!(!decoded_public
+            .attributes
+            .contains_key("__tdb_rls_alert_tenant_override"));
+    }
+
+    // 2. Multi-custom policy (`region = 'X'` + `'' = 'Y'`) keeps persisted `region=X` stamp
+    // unchanged while preserving the `Some(None)` skip override across internal JSON and peer LWW.
+    let dir_origin = temp_dir("wan_rls_origin");
+    let dir_peer = temp_dir("wan_rls_peer");
+    let db_origin = Arc::new(TrajectDb::open(DbConfig::new(&dir_origin)).unwrap());
+    let db_peer = Arc::new(TrajectDb::open(DbConfig::new(&dir_peer)).unwrap());
+
+    for (name, can_admin) in [("empty_only_role", false), ("region_and_empty_role", false)] {
+        db_origin
+            .create_role(RoleDef {
+                role_name: name.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: None,
+                created_ns: now_unix_nanos(),
+            })
+            .unwrap();
+    }
+    db_origin
+        .query("CREATE POLICY p_empty_only ON spans FOR empty_only_role USING ('' = 'Y')")
+        .unwrap();
+    db_origin
+        .query("CREATE POLICY p_re_region ON spans FOR region_and_empty_role USING (region = 'X')")
+        .unwrap();
+    db_origin
+        .query("CREATE POLICY p_re_empty ON spans FOR region_and_empty_role USING ('' = 'Y')")
+        .unwrap();
+
+    let mk_rule = |name: &str, tenant: &str| {
+        AlertRule::new(
+            name,
+            tenant,
+            "latency_ms",
+            AlertCondition::CusumDrift {
+                target_mean: 10.0,
+                slack_k: 0.0,
+                threshold_h: 5.0,
+                reset_on_fire: false,
+            },
+            AlertSeverity::Warning,
+            0,
+            AlertSinkConfig::SseBroadcast,
+        )
+    };
+    for db in [&db_origin, &db_peer] {
+        for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y"), ("rule_x", "X")] {
+            db.streaming_alerts
+                .create_rule(mk_rule(rname, tenant), true)
+                .unwrap();
+        }
+    }
+
+    let mut sp_multi = vec![base_span.clone()];
+    db_origin
+        .validate_span_write_scope(&mut sp_multi, Some("region_and_empty_role"))
+        .unwrap();
+    assert_eq!(sp_multi[0].rls_tenant_scope(), Some("region=X"));
+    assert_eq!(sp_multi[0].rls_alert_tenant_override, Some(None));
+    let wire_multi = sp_multi[0].to_internal_json();
+    let peer_multi = Span::from_internal_json(&wire_multi).unwrap();
+    assert_eq!(peer_multi.rls_tenant_scope(), Some("region=X"));
+    assert_eq!(peer_multi.rls_alert_tenant_override, Some(None));
+    db_peer.ingest_spans_lww(vec![peer_multi]).unwrap();
+    for tenant in ["B", "X", "Y"] {
+        assert!(
+            db_peer
+                .streaming_alerts
+                .alert_history(Some(tenant), 0, 10)
+                .is_empty(),
+            "peer must skip alerts for tenant {tenant} when region='X' + ''='Y' override is Some(None)"
+        );
+    }
+
+    // 3. Full two-region WAN mesh sync for sole `'' = 'Y'` writer with client `tenant_id = 'B'`.
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let make_reg = || {
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        reg.upsert_policy(
+            GeoResidencyPolicy::active_active("b", us.clone(), vec![eu.clone()]).unwrap(),
+        )
+        .unwrap();
+        reg
+    };
+    let mesh_origin = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_origin),
+            make_reg(),
+            WanStreamConfig::new(us.clone())
+                .with_outbound_log_dir(dir_origin.join("wan_outbound")),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_peer = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_peer),
+            make_reg(),
+            WanStreamConfig::new(eu.clone()).with_outbound_log_dir(dir_peer.join("wan_outbound")),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_origin
+        .add_peer(
+            eu.clone(),
+            mesh_peer.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_origin.attach_wan_mesh(Arc::clone(&mesh_origin)).unwrap();
+    db_peer.attach_wan_mesh(Arc::clone(&mesh_peer)).unwrap();
+
+    let tid_wan = TraceId::new_random();
+    let mut sp_wan = Span {
+        trace_id: tid_wan,
+        span_id: SpanId::new_random(),
+        name: "wan_sole_empty_policy".into(),
+        start_ns: 1_000,
+        end_ns: 101_000_000,
+        ..Span::default()
+    };
+    sp_wan
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("B".into()));
+    db_origin
+        .ingest_spans_as_role(vec![sp_wan], Some("empty_only_role"))
+        .unwrap();
+    mesh_origin.sync_peer(&eu).unwrap();
+
+    let peer_stored = db_peer.get_trace_spans(&tid_wan).unwrap();
+    assert_eq!(peer_stored.len(), 1);
+    assert_eq!(peer_stored[0].rls_tenant_scope(), None);
+
+    for (region, db) in [("origin", &db_origin), ("peer", &db_peer)] {
+        assert!(
+            db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
+            "{region}: tenant B alert rule must fire zero times"
+        );
+        assert_eq!(
+            db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(),
+            1,
+            "{region}: tenant Y alert rule must fire once"
+        );
+    }
+
+    db_origin.detach_wan_mesh();
+    db_peer.detach_wan_mesh();
+    drop(mesh_origin);
+    drop(mesh_peer);
+    drop(db_origin);
+    drop(db_peer);
+    let _ = fs::remove_dir_all(&dir_origin);
+    let _ = fs::remove_dir_all(&dir_peer);
+}
+
+#[test]
+fn test_shard_import_and_branch_merge_restart_empty_column_rls_alerts() {
+    use trajectdb::storage::branching::MergeConflictPolicy;
+
+    let mk_rule = |name: &str, tenant: &str| {
+        AlertRule::new(
+            name,
+            tenant,
+            "latency_ms",
+            AlertCondition::CusumDrift {
+                target_mean: 10.0,
+                slack_k: 0.0,
+                threshold_h: 5.0,
+                reset_on_fire: false,
+            },
+            AlertSeverity::Warning,
+            0,
+            AlertSinkConfig::SseBroadcast,
+        )
+    };
+
+    // 1. HTTP shard export -> /api/v1/internal/shard/import for a flushed sole `'' = 'Y'` span
+    // carrying client `tenant_id = 'B'` must never fire tenant B's alerts on the target shard.
+    let dir_src = temp_dir("shard_import_src");
+    let dir_dst = temp_dir("shard_import_dst");
+    let db_src = TrajectDb::open(DbConfig::new(&dir_src)).unwrap();
+    let db_dst = TrajectDb::open(DbConfig::new(&dir_dst)).unwrap();
+
+    add_role_with_policy(&db_src, "super_src", "key_super_src", true, true, true, None);
+    add_role_with_policy(&db_dst, "super_dst", "key_super_dst", true, true, true, None);
+    add_role_with_policy(
+        &db_src,
+        "empty_col_writer",
+        "key_empty_col_writer",
+        false,
+        false,
+        true,
+        Some(("", "Y")),
+    );
+    for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y")] {
+        db_dst
+            .streaming_alerts
+            .create_rule(mk_rule(rname, tenant), true)
+            .unwrap();
+    }
+
+    let tid_rebal = TraceId::new_random();
+    let mut sp_rebal = Span {
+        trace_id: tid_rebal,
+        span_id: SpanId::new_random(),
+        name: "http_shard_rebalance_span".into(),
+        start_ns: 1_000,
+        end_ns: 101_000_000,
+        ..Span::default()
+    };
+    sp_rebal
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("B".into()));
+    db_src
+        .ingest_spans_as_role(vec![sp_rebal], Some("empty_col_writer"))
+        .unwrap();
+    db_src.flush().unwrap();
+
+    let srv_src = spawn_server(db_src.clone(), "127.0.0.1:0", 2).unwrap();
+    let srv_dst = spawn_server(db_dst.clone(), "127.0.0.1:0", 2).unwrap();
+
+    let (st_exp, exp_val) = http_json(
+        &srv_src.addr,
+        "GET",
+        "/api/v1/internal/shard/export?offset=0&limit=100",
+        Some("key_super_src"),
+        None,
+    );
+    assert_eq!(st_exp, 200, "shard export failed: {exp_val:?}");
+    let spans_json = exp_val
+        .get("spans")
+        .expect("export response must include spans array")
+        .to_canonical_string();
+
+    let (st_imp, imp_val) = http_json(
+        &srv_dst.addr,
+        "POST",
+        "/api/v1/internal/shard/import",
+        Some("key_super_dst"),
+        Some(&spans_json),
+    );
+    assert_eq!(st_imp, 201, "shard import failed: {imp_val:?}");
+
+    let imported_dst = db_dst.get_trace_spans(&tid_rebal).unwrap();
+    assert_eq!(imported_dst.len(), 1);
+    assert_eq!(imported_dst[0].rls_tenant_scope(), None);
+
+    let (st_hb, hb_val) = http_json(
+        &srv_dst.addr,
+        "GET",
+        "/api/v1/alerts/history?tenant=B",
+        Some("key_super_dst"),
+        None,
+    );
+    assert_eq!(st_hb, 200, "alert history B query failed: {hb_val:?}");
+    assert_eq!(
+        hb_val
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(<[_]>::len)
+            .unwrap_or(99),
+        0,
+        "target shard must fire zero alerts for tenant B on /api/v1/internal/shard/import: {hb_val:?}"
+    );
+
+    let (st_hy, hy_val) = http_json(
+        &srv_dst.addr,
+        "GET",
+        "/api/v1/alerts/history?tenant=Y",
+        Some("key_super_dst"),
+        None,
+    );
+    assert_eq!(st_hy, 200, "alert history Y query failed: {hy_val:?}");
+    assert_eq!(
+        hy_val
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(<[_]>::len)
+            .unwrap_or(99),
+        0,
+        "target shard must not re-fire historical alerts on /api/v1/internal/shard/import: {hy_val:?}"
+    );
+
+    srv_src.stop();
+    srv_dst.stop();
+    drop(db_src);
+    drop(db_dst);
+    let _ = fs::remove_dir_all(&dir_src);
+    let _ = fs::remove_dir_all(&dir_dst);
+
+    // 2. Branch write by sole `'' = 'Y'`, `region = 'X' + '' = 'Y'`, ordinary `project_id =
+    // 'PROJ_A'`, sole custom `region = 'X'`, and multi-custom `region = 'X' + team = 'Z'` roles ->
+    // restart -> merge: client tenant B must fire zero times while each role's authoritative alert
+    // tenant routing is preserved across restart and persisted LWW scope matches dev.
+    let dir_br = temp_dir("branch_restart_empty_col");
+    let tid_br_y = TraceId::new_random();
+    let tid_br_multi = TraceId::new_random();
+    let tid_br_proj = TraceId::new_random();
+    let tid_br_region_only = TraceId::new_random();
+    let tid_br_two_custom = TraceId::new_random();
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir_br)).unwrap();
+        add_role_with_policy(
+            &db,
+            "role_empty_y",
+            "key_role_empty_y",
+            false,
+            false,
+            true,
+            Some(("", "Y")),
+        );
+        add_role_with_policy(
+            &db,
+            "role_region_empty",
+            "key_role_region_empty",
+            false,
+            false,
+            true,
+            Some(("region", "X")),
+        );
+        db.query("CREATE POLICY p_re_empty_br ON spans FOR role_region_empty USING ('' = 'Y')")
+            .unwrap();
+        add_role_with_policy(
+            &db,
+            "role_proj_a",
+            "key_role_proj_a",
+            false,
+            false,
+            true,
+            Some(("project_id", "PROJ_A")),
+        );
+        add_role_with_policy(
+            &db,
+            "role_region_only",
+            "key_role_region_only",
+            false,
+            false,
+            true,
+            Some(("region", "X")),
+        );
+        add_role_with_policy(
+            &db,
+            "role_two_custom",
+            "key_role_two_custom",
+            false,
+            false,
+            true,
+            Some(("region", "X")),
+        );
+        db.query("CREATE POLICY p_tc_team_br ON spans FOR role_two_custom USING (team = 'Z')")
+            .unwrap();
+
+        for br in ["b_empty", "b_multi", "b_proj", "b_region_only", "b_two_custom"] {
+            db.create_branch(br, None, "Y", "branch restart test")
+                .unwrap();
+        }
+
+        let mk_b_span = |tid: TraceId, name: &str| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: name.into(),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            sp
+        };
+
+        db.write_spans_to_branch_as_role(
+            "b_empty",
+            "Y",
+            vec![mk_b_span(tid_br_y, "br_sole_empty_y")],
+            Some("role_empty_y"),
+        )
+        .unwrap();
+        db.write_spans_to_branch_as_role(
+            "b_multi",
+            "Y",
+            vec![mk_b_span(tid_br_multi, "br_region_plus_empty")],
+            Some("role_region_empty"),
+        )
+        .unwrap();
+        db.write_spans_to_branch_as_role(
+            "b_proj",
+            "Y",
+            vec![mk_b_span(tid_br_proj, "br_proj_a")],
+            Some("role_proj_a"),
+        )
+        .unwrap();
+        db.write_spans_to_branch_as_role(
+            "b_region_only",
+            "Y",
+            vec![mk_b_span(tid_br_region_only, "br_region_only")],
+            Some("role_region_only"),
+        )
+        .unwrap();
+        db.write_spans_to_branch_as_role(
+            "b_two_custom",
+            "Y",
+            vec![mk_b_span(tid_br_two_custom, "br_two_custom")],
+            Some("role_two_custom"),
+        )
+        .unwrap();
+
+        // Public POST /api/v1/branches and SQL CREATE BRANCH responses copying parent overlay
+        // spans must never expose __trajectdb_rls_scope or __tdb_rls_alert_tenant_override.
+        add_role_with_policy(&db, "br_super", "key_br_super", true, true, true, None);
+        let srv_br = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+        for (child, parent) in [
+            ("http_child_empty", "b_empty"),
+            ("http_child_multi", "b_multi"),
+            ("http_child_proj", "b_proj"),
+        ] {
+            let body = format!(
+                r#"{{"name":"{child}","parent":"{parent}","tenant_id":"Y","description":"http check"}}"#
+            );
+            let (st_c, val_c) = http_json(
+                &srv_br.addr,
+                "POST",
+                "/api/v1/branches",
+                Some("key_br_super"),
+                Some(&body),
+            );
+            assert_eq!(st_c, 201, "POST /api/v1/branches failed: {val_c:?}");
+            let s = val_c.to_canonical_string();
+            assert!(
+                s.contains("\"overlay_spans\""),
+                "POST /api/v1/branches response should include copied overlay_spans: {s}"
+            );
+            assert!(
+                !s.contains("__trajectdb_rls_scope"),
+                "POST /api/v1/branches must not expose __trajectdb_rls_scope: {s}"
+            );
+            assert!(
+                !s.contains("__tdb_rls_alert_tenant_override"),
+                "POST /api/v1/branches must not expose __tdb_rls_alert_tenant_override: {s}"
+            );
+        }
+        for (child, parent) in [
+            ("sql_child_empty", "b_empty"),
+            ("sql_child_multi", "b_multi"),
+            ("sql_child_proj", "b_proj"),
+        ] {
+            let qbody = format!(
+                r#"{{"query":"CREATE BRANCH '{child}' FROM '{parent}' TENANT 'Y'"}}"#
+            );
+            let (st_q, val_q) = http_json(
+                &srv_br.addr,
+                "POST",
+                "/api/v1/query",
+                Some("key_br_super"),
+                Some(&qbody),
+            );
+            assert_eq!(st_q, 200, "SQL CREATE BRANCH failed: {val_q:?}");
+            let s = val_q.to_canonical_string();
+            assert!(
+                s.contains("\"overlay_spans\""),
+                "SQL CREATE BRANCH response should include copied overlay_spans: {s}"
+            );
+            assert!(
+                !s.contains("__trajectdb_rls_scope"),
+                "SQL CREATE BRANCH must not expose __trajectdb_rls_scope: {s}"
+            );
+            assert!(
+                !s.contains("__tdb_rls_alert_tenant_override"),
+                "SQL CREATE BRANCH must not expose __tdb_rls_alert_tenant_override: {s}"
+            );
+        }
+        srv_br.stop();
+    }
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir_br)).unwrap();
+        for (rname, tenant) in [
+            ("rule_b", "B"),
+            ("rule_y", "Y"),
+            ("rule_x", "X"),
+            ("rule_z", "Z"),
+            ("rule_proj_a", "PROJ_A"),
+        ] {
+            db.streaming_alerts
+                .create_rule(mk_rule(rname, tenant), true)
+                .unwrap();
+        }
+        for br in ["b_empty", "b_multi", "b_proj", "b_region_only", "b_two_custom"] {
+            db.merge_branch(br, "main", "Y", MergeConflictPolicy::SourceWins)
+                .unwrap();
+        }
+
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+        assert_eq!(
+            db.streaming_alerts
+                .alert_history(Some("PROJ_A"), 0, 10)
+                .len(),
+            1
+        );
+        assert_eq!(db.streaming_alerts.alert_history(Some("X"), 0, 10).len(), 1);
+        assert!(db.streaming_alerts.alert_history(Some("Z"), 0, 10).is_empty());
+        assert_eq!(db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(), 1);
+        // Persisted __trajectdb_rls_scope / SpanLwwKey bytes after restart remain identical to dev.
+        for tid in [
+            tid_br_y,
+            tid_br_multi,
+            tid_br_proj,
+            tid_br_region_only,
+            tid_br_two_custom,
+        ] {
+            assert_eq!(db.get_trace_spans(&tid).unwrap()[0].rls_tenant_scope(), None);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir_br);
+}
