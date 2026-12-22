@@ -9025,36 +9025,42 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::PrepareStmt { name, sql_template } => {
-            db.prepare_statement_as_role(&name, &sql_template, active_role)?;
-            Ok(ok_status_res(&format!("PREPARE {name}"), 1, start))
-        }
-        Statement::ExecutePrepared { name, params } => {
             if crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT,
             ) {
-                db.execute_prepared_in_database(
-                    &name,
-                    &params,
-                    active_role,
-                    session_id,
-                    qctx.active_database.as_deref(),
-                )
+                db.prepare_statement_as_role(&name, &sql_template, active_role)?;
             } else {
                 let dialect = if qctx.clickhouse_dialect {
                     crate::query::lexer::SqlDialect::ClickHouse
                 } else {
                     crate::query::lexer::SqlDialect::Standard
                 };
-                db.execute_prepared_in_database_with_dialect(
+                db.prepare_statement_as_role_with_dialect(
                     &name,
-                    &params,
+                    &sql_template,
                     active_role,
-                    session_id,
-                    qctx.active_database.as_deref(),
                     dialect,
                     qctx.pg_dialect,
-                )
+                )?;
             }
+            Ok(ok_status_res(&format!("PREPARE {name}"), 1, start))
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let force_standard = crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT,
+            );
+            let caller_disallows_set_role = qctx.clickhouse_dialect
+                || session_id.starts_with(crate::engine::STATELESS_TX_SESSION_PREFIX)
+                || session_id.starts_with("chtcp-");
+            db.execute_prepared_in_database_for_executor(
+                &name,
+                &params,
+                active_role,
+                session_id,
+                qctx.active_database.as_deref(),
+                force_standard,
+                caller_disallows_set_role,
+            )
         }
         Statement::DeallocatePrepared { name } => {
             db.deallocate_prepared_as_role(&name, active_role)?;
@@ -105684,7 +105690,8 @@ fn ensure_set_role_supported(
     }
     let unsupported_listener = qctx.clickhouse_dialect
         || session_id.starts_with(crate::engine::STATELESS_TX_SESSION_PREFIX)
-        || session_id.starts_with("chtcp-");
+        || session_id.starts_with("chtcp-")
+        || crate::engine::prepared_exec_disallows_set_role();
     match stmt {
         Statement::Explain(inner)
         | Statement::ExplainAnalyze(inner)

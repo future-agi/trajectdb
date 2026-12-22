@@ -2223,6 +2223,64 @@ fn apply_level_gates_and_multiraft_follower_deterministic_403() {
         !follower_db.is_multi_raft_apply_halted(),
         "follower apply must not halt on deterministic level-2 RLS-bound admin 403"
     );
+
+    // Multi-Raft follower applying a committed level-2 ExecuteDdl `PURGE TRACE` from an RLS-bound
+    // can_admin role whose only policy is on `scores` (no span ownership policy) records the
+    // deterministic PermissionDenied and advances without halting.
+    follower_db
+        .create_role(RoleDef {
+            role_name: "score_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("mr-score-admin-0123456789".into()),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+    follower_db
+        .create_policy(RlsPolicy {
+            policy_name: "p_score_admin".into(),
+            table_name: "scores".into(),
+            role_name: "score_admin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "A".into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+    let purge_ddl = MultiRaftCmd::ExecuteDdl {
+        fencing_term: 1,
+        sql: format!("PURGE TRACE '{}'", TraceId::new_random().to_hex()),
+        caller_role: Some("score_admin".into()),
+    };
+    let mut ddl_json = json::parse(&String::from_utf8(purge_ddl.to_bytes()).unwrap()).unwrap();
+    if let JsonValue::Object(ref mut m) = ddl_json {
+        m.insert("apply_level".into(), JsonValue::Int(2));
+    }
+    let resp2 = follower
+        .handle_append_entries(&AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            entries: vec![RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: ddl_json.to_canonical_string().into_bytes(),
+            }],
+            leader_commit: 2,
+        })
+        .unwrap();
+    assert!(resp2.success);
+    assert_eq!(
+        follower.last_applied_index(),
+        2,
+        "follower must advance past deterministic level-2 ExecuteDdl PURGE TRACE refusal"
+    );
+    assert!(
+        !follower_db.is_multi_raft_apply_halted(),
+        "follower apply must not halt on deterministic level-2 ExecuteDdl PURGE TRACE refusal"
+    );
 }
 
 // =============================================================================
@@ -2600,6 +2658,39 @@ fn branch_level1_literal_equals_shard_visibility_oidc_determinism_and_long_keys(
             .query_as_role("DROP BRANCH long_b", Some("r_long_p"))
             .is_ok());
     }
+
+    // (e) Hashed-prefix `__rls_b3:` segment pinning shortcut is gated at level 2 so level-1
+    //     CREATE BRANCH matches dev zonemap pruning for literal `__rls_b3:...` tenant names.
+    {
+        let dir = DirGuard::new("br_hashed_prefix_pin");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let tid = TraceId::new_random();
+        db.ingest_spans(vec![make_span(tid, "other_tenant", "pin_span", None)])
+            .unwrap();
+        db.flush().unwrap();
+
+        {
+            let _lvl1 = ApplyLevelScope::enter(1);
+            let m1 = db
+                .create_branch("b_hash_l1", None, "__rls_b3:deadbeef", "level-1 pin check")
+                .unwrap();
+            assert!(
+                m1.base_segment_ids.is_empty(),
+                "level-1 CREATE BRANCH must use zonemap matching rather than hashed-prefix shortcut: {:?}",
+                m1.base_segment_ids
+            );
+        }
+        {
+            let _lvl2 = ApplyLevelScope::enter(2);
+            let m2 = db
+                .create_branch("b_hash_l2", None, "__rls_b3:deadbeef", "level-2 pin check")
+                .unwrap();
+            assert!(
+                !m2.base_segment_ids.is_empty(),
+                "level-2 CREATE BRANCH must conservatively pin segments for hashed __rls_b3: key"
+            );
+        }
+    }
 }
 
 // =============================================================================
@@ -2794,12 +2885,34 @@ fn apply_level_gates_prepared_set_role_and_execute_dialect() {
         );
     }
 
-    // EXECUTE dialect propagation: prepare a statement with ClickHouse backslash string escape
-    // `'a\'b'` (invalid under SqlDialect::Standard, valid under SqlDialect::ClickHouse).
+    // EXECUTE dialect preservation: templates keep the originating PREPARE listener's dialect even
+    // when executed from another listener, while level-1 forces SqlDialect::Standard.
     db.query_in_session_clickhouse_dialect(
         r"PREPARE p_ch_esc AS SELECT 'a\'b' AS s",
         Some("admin"),
         "chtcp-dial",
+    )
+    .unwrap();
+    db.query_in_session_clickhouse_dialect(
+        r"PREPARE p_ch_bs AS SELECT 'a\\b' AS s",
+        Some("admin"),
+        "chtcp-dial",
+    )
+    .unwrap();
+    // Standard SQL template prepared on Standard listener keeps literal backslashes even when
+    // executed from a ClickHouse listener.
+    db.query_in_session(
+        r"PREPARE p_std_bs AS SELECT 'a\\b' AS s",
+        Some("admin"),
+        "std-dial",
+    )
+    .unwrap();
+    // SET ROLE prepared on a stateful Standard session is still refused when executed from a
+    // ClickHouse listener even though the template's stored dialect is Standard.
+    db.query_in_session(
+        "PREPARE p_std_sr AS SET ROLE tenant_a",
+        Some("admin"),
+        "std-dial",
     )
     .unwrap();
     {
@@ -2812,14 +2925,242 @@ fn apply_level_gates_prepared_set_role_and_execute_dialect() {
     }
     {
         let _lvl2 = ApplyLevelScope::enter(2);
-        let res = db
+        // ClickHouse-prepared templates keep ClickHouse escaping on both ClickHouse and Standard.
+        let res_ch = db
             .query_in_session_clickhouse_dialect("EXECUTE p_ch_esc", Some("admin"), "chtcp-dial")
             .unwrap();
         assert_eq!(
-            res.rows,
+            res_ch.rows,
             vec![vec![JsonValue::String("a'b".into())]],
-            "level-2 EXECUTE must propagate SqlDialect::ClickHouse: {:?}",
-            res.rows
+            "level-2 ClickHouse EXECUTE must use stored ClickHouse dialect: {:?}",
+            res_ch.rows
+        );
+        let res_ch_on_std = db
+            .query_in_session("EXECUTE p_ch_esc", Some("admin"), "std-dial")
+            .unwrap();
+        assert_eq!(
+            res_ch_on_std.rows,
+            vec![vec![JsonValue::String("a'b".into())]],
+            "ClickHouse-prepared template executed on Standard must keep ClickHouse dialect: {:?}",
+            res_ch_on_std.rows
+        );
+        let res_ch_bs_on_std = db
+            .query_in_session("EXECUTE p_ch_bs", Some("admin"), "std-dial")
+            .unwrap();
+        assert_eq!(
+            res_ch_bs_on_std.rows,
+            vec![vec![JsonValue::String(r"a\b".into())]],
+            "ClickHouse-prepared backslash escape executed on Standard must keep ClickHouse dialect"
+        );
+        // Standard-prepared template executed on ClickHouse must keep Standard literal backslashes.
+        let res_std_on_ch = db
+            .query_in_session_clickhouse_dialect("EXECUTE p_std_bs", Some("admin"), "chtcp-dial")
+            .unwrap();
+        assert_eq!(
+            res_std_on_ch.rows,
+            vec![vec![JsonValue::String(r"a\\b".into())]],
+            "Standard-prepared template executed on ClickHouse must keep Standard dialect: {:?}",
+            res_std_on_ch.rows
+        );
+        // Standard-prepared SET ROLE executed on ClickHouse must still be refused with 0A000.
+        let err_sr = db
+            .query_in_session_clickhouse_dialect(
+                "EXECUTE p_std_sr",
+                Some("admin"),
+                "ch-http-custom-sess",
+            )
+            .expect_err("Standard-prepared SET ROLE executed on ClickHouse must be refused");
+        assert!(
+            err_sr.to_string().contains("0A000"),
+            "expected SQLSTATE 0A000, got: {err_sr}"
         );
     }
+}
+
+// =============================================================================
+// 12. GET /api/v1/traces/{id}/timeline media-only trace preservation & RLS
+// =============================================================================
+
+#[test]
+fn timeline_preserves_media_only_traces_for_unscoped_roles_and_blocks_rls_cross_tenant() {
+    let dir = DirGuard::new("timeline_media_only");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+    let media_adm_key = "tl-media-adm-0123456789";
+    let media_reader_key = "tl-media-rdr-0123456789";
+    let tadmin_a_key = "tl-tadmin-a-0123456789";
+
+    // Unscoped non-superuser can_admin role WITHOUT `spans` in allowed_tables.
+    db.create_role(RoleDef {
+        role_name: "media_adm".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["media_assets".into(), "computer_actions".into()]),
+        api_key: Some(media_adm_key.into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    // Unscoped non-admin role WITHOUT `spans` in allowed_tables.
+    db.create_role(RoleDef {
+        role_name: "media_reader".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["media_assets".into(), "computer_actions".into()]),
+        api_key: Some(media_reader_key.into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    // RLS-bound can_admin role scoped to project_id='A'.
+    db.create_role(RoleDef {
+        role_name: "tadmin_a".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(tadmin_a_key.into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_tadmin_a".into(),
+        table_name: "spans".into(),
+        role_name: "tadmin_a".into(),
+        filter_column: "project_id".into(),
+        filter_value: "A".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // Media/action-only trace with ZERO spans on main.
+    let tid_media_only = TraceId::new_random();
+    let adm_principal = authenticate_http_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/computer-use".into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".into(), format!("Bearer {media_adm_key}"))]),
+            body: Vec::new(),
+        },
+    )
+    .unwrap();
+    let cu_body = format!(
+        r#"{{"action_id":"act-1","trace_id":"{}","user_id":"u1","step_index":0,"timestamp_ns":{},"action_type":"CLICK","x":10,"y":20,"succeeded":true}}"#,
+        tid_media_only.to_hex(),
+        now_ns()
+    );
+    let cu_resp = handle_request_with_principal(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/computer-use".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: cu_body.into_bytes(),
+        },
+        adm_principal.clone(),
+    );
+    assert!(
+        cu_resp.status == 200 || cu_resp.status == 201,
+        "computer-use ingest failed: {} {}",
+        cu_resp.status,
+        String::from_utf8_lossy(&cu_resp.body)
+    );
+
+    // Tenant B trace with a span on main.
+    let tid_b = TraceId::new_random();
+    db.ingest_spans(vec![make_span(tid_b, "B", "b_span", None)])
+        .unwrap();
+
+    // Unscoped non-superuser can_admin role (without `spans` grant) gets 200 on media-only trace.
+    let tl_adm = handle_request_with_principal(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: format!("/api/v1/traces/{}/timeline", tid_media_only.to_hex()),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+        adm_principal,
+    );
+    assert_eq!(
+        tl_adm.status,
+        200,
+        "unscoped non-superuser admin must get 200 on media-only timeline: {}",
+        String::from_utf8_lossy(&tl_adm.body)
+    );
+
+    // RLS-bound can_admin role (project_id='A') gets 404 on Tenant B's trace timeline AND on the
+    // unowned media-only trace timeline.
+    let tadmin_principal = authenticate_http_request(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: format!("/api/v1/traces/{}/timeline", tid_b.to_hex()),
+            query: String::new(),
+            headers: HashMap::from([("authorization".into(), format!("Bearer {tadmin_a_key}"))]),
+            body: Vec::new(),
+        },
+    )
+    .unwrap();
+    let tl_cross = handle_request_with_principal(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: format!("/api/v1/traces/{}/timeline", tid_b.to_hex()),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+        tadmin_principal.clone(),
+    );
+    assert_eq!(
+        tl_cross.status, 404,
+        "RLS-bound admin must get 404 on another tenant's timeline"
+    );
+    let tl_rls_media = handle_request_with_principal(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: format!("/api/v1/traces/{}/timeline", tid_media_only.to_hex()),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+        tadmin_principal,
+    );
+    assert_eq!(
+        tl_rls_media.status, 404,
+        "RLS-bound admin must get 404 on unowned media-only timeline"
+    );
+
+    // Control: non-admin role without admin privilege is refused at the HTTP router as before.
+    let rdr_principal = authenticate_http_request(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: format!("/api/v1/traces/{}/timeline", tid_media_only.to_hex()),
+            query: String::new(),
+            headers: HashMap::from([(
+                "authorization".into(),
+                format!("Bearer {media_reader_key}"),
+            )]),
+            body: Vec::new(),
+        },
+    )
+    .unwrap();
+    let tl_rdr = handle_request_with_principal(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: format!("/api/v1/traces/{}/timeline", tid_media_only.to_hex()),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+        rdr_principal,
+    );
+    assert_eq!(tl_rdr.status, 403);
 }

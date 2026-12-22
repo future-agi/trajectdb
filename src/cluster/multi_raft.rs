@@ -4963,6 +4963,10 @@ impl AppliedEntryError {
             || low.contains("cannot shadow materialized view")
             || low.contains("cross-tenant ")
             || low.contains("belongs to another tenant")
+            || low.contains("lacks span ownership scope for purge trace")
+            || low.contains("is not filtered by row-level security")
+            || low.contains("are not filtered by row-level security")
+            || low.contains("requires a superuser or an unscoped admin role")
     }
 
     /// Return `true` when `err` can depend on local replica state (missing custom table/view/object,

@@ -1571,7 +1571,7 @@ pub(crate) struct DbInner {
     pub query_log: Mutex<VecDeque<QueryLogEntry>>,
     pub active_txs: HashMap<String, TransactionState>,
     pub next_tx_id: u64,
-    pub prepared_stmts: HashMap<String, String>,
+    pub prepared_stmts: HashMap<String, PreparedStatementEntry>,
     pub table_stats: HashMap<String, Vec<ColumnStat>>,
     pub event_bus: EventBus,
     pub last_replicated_lsn: u64,
@@ -20627,12 +20627,36 @@ impl TrajectDb {
         sql_template: &str,
         role: Option<&str>,
     ) -> Result<()> {
+        self.prepare_statement_as_role_with_dialect(
+            name,
+            sql_template,
+            role,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+        )
+    }
+
+    pub(crate) fn prepare_statement_as_role_with_dialect(
+        &self,
+        name: &str,
+        sql_template: &str,
+        role: Option<&str>,
+        sql_dialect: crate::query::lexer::SqlDialect,
+        pg_dialect: bool,
+    ) -> Result<()> {
         let mut db = self
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = Self::prepared_stmt_key(role, name);
-        db.prepared_stmts.insert(key, sql_template.to_string());
+        db.prepared_stmts.insert(
+            key,
+            PreparedStatementEntry {
+                sql_template: sql_template.to_string(),
+                sql_dialect,
+                pg_dialect,
+            },
+        );
         Ok(())
     }
 
@@ -20667,29 +20691,23 @@ impl TrajectDb {
         session_id: &str,
         database: Option<&str>,
     ) -> Result<QueryResult> {
-        self.execute_prepared_in_database_with_dialect(
-            name,
-            params,
-            role,
-            session_id,
-            database,
-            crate::query::lexer::SqlDialect::Standard,
-            false,
+        self.execute_prepared_in_database_for_executor(
+            name, params, role, session_id, database, false, false,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn execute_prepared_in_database_with_dialect(
+    pub(crate) fn execute_prepared_in_database_for_executor(
         &self,
         name: &str,
         params: &[String],
         role: Option<&str>,
         session_id: &str,
         database: Option<&str>,
-        sql_dialect: crate::query::lexer::SqlDialect,
-        pg_dialect: bool,
+        force_standard_dialect: bool,
+        caller_disallows_set_role: bool,
     ) -> Result<QueryResult> {
-        let template = {
+        let entry = {
             let db = self
                 .inner
                 .read()
@@ -20700,8 +20718,14 @@ impl TrajectDb {
                 .cloned()
                 .ok_or_else(|| DbError::NotFound(format!("prepared statement '{name}' not found")))?
         };
-        let bound_sql = bind_prepared_params(&template, params)?;
+        let bound_sql = bind_prepared_params(&entry.sql_template, params)?;
+        let (sql_dialect, pg_dialect) = if force_standard_dialect {
+            (crate::query::lexer::SqlDialect::Standard, false)
+        } else {
+            (entry.sql_dialect, entry.pg_dialect)
+        };
         let _audit_guard = audit::PreparedAuditGuard::enter(name);
+        let _set_role_guard = PreparedExecSetRoleGuard::enter(caller_disallows_set_role);
         let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
         let normalized = role.map(|r| r.to_ascii_lowercase());
         self.query_inner_with_cancel_and_context_dialect(
@@ -36121,6 +36145,43 @@ fn attr_contains_forged_cdc_prefix(v: &JsonValue) -> bool {
     }
 }
 
+/// Stored SQL template and originating listener dialect flags recorded at `PREPARE` time.
+#[derive(Debug, Clone)]
+pub struct PreparedStatementEntry {
+    pub sql_template: String,
+    pub sql_dialect: crate::query::lexer::SqlDialect,
+    pub pg_dialect: bool,
+}
+
+thread_local! {
+    static PREPARED_EXEC_DISALLOWS_SET_ROLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PreparedExecSetRoleGuard(bool);
+
+impl PreparedExecSetRoleGuard {
+    fn enter(disallow: bool) -> Self {
+        let prev = PREPARED_EXEC_DISALLOWS_SET_ROLE.with(|c| {
+            let p = c.get();
+            if disallow {
+                c.set(true);
+            }
+            p
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for PreparedExecSetRoleGuard {
+    fn drop(&mut self) {
+        PREPARED_EXEC_DISALLOWS_SET_ROLE.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn prepared_exec_disallows_set_role() -> bool {
+    PREPARED_EXEC_DISALLOWS_SET_ROLE.with(|c| c.get())
+}
+
 /// Resolved branch catalog tenant scope pairing a role's canonical catalog key (`<= 256` bytes),
 /// its raw `col=val` filter specification for span/zonemap matching, and an optional unambiguous
 /// pre-upgrade bare-value namespace (`legacy_bare` is never `"default"`).
@@ -36194,7 +36255,7 @@ fn segment_may_contain_tenant(
     if tenant_id.is_empty()
         || tenant_id == GLOBAL_TENANT_SCOPE
         || tenant_id == crate::storage::branching::DEFAULT_TENANT_ID
-        || tenant_id.starts_with(HASHED_RLS_BRANCH_TENANT_PREFIX)
+        || (allow_qualified && tenant_id.starts_with(HASHED_RLS_BRANCH_TENANT_PREFIX))
     {
         return true;
     }

@@ -25,13 +25,46 @@ class RouteIndexTests(unittest.TestCase):
         table = docs.routes().splitlines()
         self.assertIn("| `DELETE` | `/api/v1/traces/{id}` | Write |", table)
         self.assertIn("| `GET` | `/api/v1/traces/{id}` | Admin |", table)
-        self.assertIn("| `GET` | `/api/v1/internal/shard/export` | Admin |", table)
+        self.assertIn(
+            "| `GET` | `/api/v1/internal/shard/export` | "
+            "Superuser, or Admin without row-level security policies |",
+            table,
+        )
         self.assertIn(
             "| `GET` | `/api/v1/internal/shard/export_scores` | "
             "Superuser, or Admin without row-level security policies |",
             table,
         )
-        self.assertIn("| `POST` | `/api/v1/internal/shard/import` | Admin |", table)
+        self.assertIn(
+            "| `POST` | `/api/v1/internal/shard/import` | "
+            "Superuser, or Admin without row-level security policies |",
+            table,
+        )
+        self.assertIn(
+            "| `POST` | `/api/v1/internal/shard/prune_traces` | "
+            "Superuser, or Admin without row-level security policies |",
+            table,
+        )
+        self.assertIn(
+            "| `GET` | `/api/v1/replication/wal` | "
+            "Superuser, or Admin without row-level security policies |",
+            table,
+        )
+        self.assertIn(
+            "| `GET` | `/api/v1/stream` | "
+            "Superuser, or Admin without row-level security policies |",
+            table,
+        )
+        self.assertIn(
+            "| `GET` | `/api/v1/admin/queries` | "
+            "Superuser, or Admin without row-level security policies |",
+            table,
+        )
+        self.assertIn(
+            "| `GET` | `/api/v1/audit/logs` | "
+            "Superuser, or Admin without row-level security policies |",
+            table,
+        )
         # Answered before dispatch, in the replica-guard handler.
         self.assertIn("| `POST` | `/api/v1/internal/shard/route_fence` | Admin |", table)
         self.assertIn("| `GET` | `/api/v1/system/capabilities` | Admin |", table)

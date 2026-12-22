@@ -2205,7 +2205,16 @@ fn handle_dynamic_routes(
             // An unknown trace (no spans) is 404, as on `/traces/<id>`, `/spans` and `/tree`.
             // A trace with spans but no prompts is 200 with zero turns.
             "cache" => {
-                if !unscoped_admin && (role_opt.is_some() || !extra_rls.is_empty()) {
+                let caller_has_rls = !unscoped_admin
+                    && (!extra_rls.is_empty()
+                        || match role_opt {
+                            Some(rn) => match db.role_is_rls_bound(rn) {
+                                Ok(bound) => bound,
+                                Err(e) => return db_err_json_resp(&e),
+                            },
+                            None => false,
+                        });
+                if caller_has_rls {
                     match db.get_trace_spans_hydrated_on_branch_for_role(
                         &tid,
                         crate::storage::branching::MAIN_BRANCH,
@@ -2270,22 +2279,42 @@ fn handle_dynamic_routes(
             // Media, actions or voice turns recorded before any span still make a non-empty
             // timeline; only a trace with no events at all is 404.
             "timeline" => {
-                if !unscoped_admin && (role_opt.is_some() || !extra_rls.is_empty()) {
-                    match db.get_trace_spans_hydrated_on_branch_for_role(
-                        &tid,
-                        crate::storage::branching::MAIN_BRANCH,
-                        crate::storage::branching::DEFAULT_TENANT_ID,
-                        role_opt,
-                        &extra_rls,
-                    ) {
-                        Ok(spans) if spans.is_empty() => {
-                            return HttpResponse::error_json(
-                                404,
-                                &format!("trace '{}' not found", raw_id),
-                            );
-                        }
-                        Ok(_) => {}
+                let caller_has_rls = !unscoped_admin
+                    && (!extra_rls.is_empty()
+                        || match role_opt {
+                            Some(rn) => match db.role_is_rls_bound(rn) {
+                                Ok(bound) => bound,
+                                Err(e) => return db_err_json_resp(&e),
+                            },
+                            None => false,
+                        });
+                if caller_has_rls {
+                    let has_any_spans = match db.get_trace_spans(&tid) {
+                        Ok(s) => !s.is_empty(),
                         Err(e) => return db_err_json_resp(&e),
+                    };
+                    if has_any_spans {
+                        match db.get_trace_spans_hydrated_on_branch_for_role(
+                            &tid,
+                            crate::storage::branching::MAIN_BRANCH,
+                            crate::storage::branching::DEFAULT_TENANT_ID,
+                            role_opt,
+                            &extra_rls,
+                        ) {
+                            Ok(spans) if spans.is_empty() => {
+                                return HttpResponse::error_json(
+                                    404,
+                                    &format!("trace '{}' not found", raw_id),
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => return db_err_json_resp(&e),
+                        }
+                    } else {
+                        return HttpResponse::error_json(
+                            404,
+                            &format!("trace '{}' not found", raw_id),
+                        );
                     }
                 }
                 match db.get_multimodal_timeline(&tid) {
