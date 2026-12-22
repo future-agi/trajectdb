@@ -13262,6 +13262,7 @@ impl TrajectDb {
                 role_info.role_name
             )));
         }
+        let include_v2 = !crate::cluster::apply_level::replicated_apply_below(2);
         let span_policies: Vec<&RlsPolicy> = role_info
             .rls_policies
             .iter()
@@ -13269,7 +13270,7 @@ impl TrajectDb {
                 matches!(
                     p.table_name.as_str(),
                     "*" | "spans" | "observations" | "tracer_observation_span"
-                )
+                ) || (include_v2 && p.table_name == "tracer_observation_span_v2")
             })
             .collect();
         if span_policies.is_empty() {
@@ -13406,7 +13407,8 @@ impl TrajectDb {
             let is_span_tbl = matches!(
                 tbl,
                 "*" | "spans" | "observations" | "tracer_observation_span"
-            );
+            ) || (!crate::cluster::apply_level::replicated_apply_below(2)
+                && tbl == "tracer_observation_span_v2");
             if is_score_tbl && is_direct_score_column(&col_low) {
                 direct_score_policies.push(pol);
             }
@@ -13571,6 +13573,7 @@ impl TrajectDb {
                 ))
             })?;
             if !role_info.is_superuser {
+                let include_v2 = !crate::cluster::apply_level::replicated_apply_below(2);
                 let policies: Vec<&RlsPolicy> = role_info
                     .rls_policies
                     .iter()
@@ -13586,7 +13589,7 @@ impl TrajectDb {
                                 | "spans"
                                 | "observations"
                                 | "tracer_observation_span"
-                        )
+                        ) || (include_v2 && p.table_name == "tracer_observation_span_v2")
                     })
                     .collect();
                 for row in rows {
@@ -20017,10 +20020,8 @@ impl TrajectDb {
                 } => self
                     .write_spans_to_branch_as_role(&branch, &tenant, spans, role.as_deref())?
                     .len(),
-                StagedBuiltinWrite::Scores { scores } => {
-                    let count = scores.len();
-                    self.put_scores(scores)?;
-                    count
+                StagedBuiltinWrite::Scores { scores, role } => {
+                    self.ingest_scores_as_role(scores, role.as_deref())?
                 }
             };
             committed += n;
@@ -28282,6 +28283,7 @@ impl TrajectDb {
         if role_info.is_superuser {
             return Ok(Vec::new());
         }
+        let include_v2 = !crate::cluster::apply_level::replicated_apply_below(2);
         Ok(role_info
             .rls_policies
             .iter()
@@ -28289,7 +28291,7 @@ impl TrajectDb {
                 matches!(
                     p.table_name.as_str(),
                     "*" | "spans" | "observations" | "tracer_observation_span"
-                )
+                ) || (include_v2 && p.table_name == "tracer_observation_span_v2")
             })
             .cloned()
             .collect())

@@ -5966,11 +5966,6 @@ fn classify_local_http_write_response(
                             || low.contains("requires admin")
                             || low.contains("only an admin")
                             || low.contains("tenant-scoped roles must query")))
-                    || (!principal_is_superuser
-                        && low.contains("sql insert into built-in table")
-                        && low.contains(
-                            "is not available to a tenant-scoped or policy-restricted role",
-                        ))
                     || low.contains("read-only request: mutating http endpoints are not permitted")
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
@@ -10929,16 +10924,20 @@ impl ShardRaftGroup {
                             )));
                         }
                         if let Some(canonical) = builtin_canonical {
-                            if crate::query::executor::role_restricted_for_builtin_sql_insert(
+                            let _ = crate::query::executor::check_dml_table_and_rls(
                                 &self.db,
                                 active_role,
                                 table,
+                            )?;
+                            let _ = crate::query::executor::check_dml_table_and_rls(
+                                &self.db,
+                                active_role,
                                 canonical,
-                            )? {
-                                return Err(DbError::PermissionDenied(format!(
-                                    "SQL INSERT INTO built-in table '{table}' is not available to a tenant-scoped or \
-                                     policy-restricted role; write spans and scores through the ingest API"
-                                )));
+                            )?;
+                            if canonical == "spans" {
+                                self.db.check_span_write_rbac(active_role)?;
+                            } else {
+                                self.db.check_score_write_rbac(active_role)?;
                             }
                         } else if !is_known_builtin_or_non_custom(table)? {
                             return Err(DbError::NotFound(format!(
@@ -42648,8 +42647,22 @@ mod routed_replication_tests {
                 .unwrap();
         }
 
-        // 1. Leader pre-propose rejects tenant/RLS SQL INSERT into built-in tables, while
-        //    accepting unscoped writer aliases (`tracer_observation_span_v2`, `tracer_eval_logger`).
+        // 1. Leader pre-propose accepts in-scope policy-restricted writers and unscoped writer
+        //    aliases (`tracer_observation_span_v2`, `tracer_eval_logger`), while refusing roles
+        //    without table write grants BEFORE propose.
+        let mut restricted_tbls = HashSet::new();
+        restricted_tbls.insert("other_tbl".into());
+        leader_db
+            .create_role(RoleDef {
+                role_name: "no_grant_w".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: restricted_tbls,
+                api_key: Some(hash_api_key("k_no_grant_w")),
+                created_ns: 1,
+            })
+            .unwrap();
         let leader = ShardRaftGroup::open(ShardRaftConfig::new(
             0,
             1,
@@ -42683,6 +42696,16 @@ mod routed_replication_tests {
             unscoped_single_tenant: false,
             auth_method: "api_key".into(),
         };
+        let no_grant_rp = ReplicatedPrincipal {
+            actor: "no_grant_w".into(),
+            resolved_role: Some("no_grant_w".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
 
         let mk_query_cmd = |sql: &str, api_key: &str, rp: &ReplicatedPrincipal| {
             let body = format!(r#"{{"query":"{sql}"}}"#);
@@ -42700,18 +42723,32 @@ mod routed_replication_tests {
             }
         };
 
+        // Role lacking table grant on spans/scores is refused before propose.
         for bad_sql in [
             "INSERT INTO spans (trace_id, span_id, name) VALUES ('0102030405060708090a0b0c0d0e0f10', '0000000000000001', 'denied')",
             "INSERT INTO scores (trace_id, name, value) VALUES ('0102030405060708090a0b0c0d0e0f10', 'acc', 0.9)",
         ] {
             let err = leader
-                .propose_cmd_local(mk_query_cmd(bad_sql, "k_scoped_w", &scoped_rp), None)
-                .expect_err("leader pre-propose must refuse scoped SQL INSERT into built-in table");
+                .propose_cmd_local(mk_query_cmd(bad_sql, "k_no_grant_w", &no_grant_rp), None)
+                .expect_err("leader pre-propose must refuse role lacking table write grant");
             assert!(
-                matches!(&err, DbError::PermissionDenied(m) if m.contains("is not available to a tenant-scoped or policy-restricted role")),
-                "expected tenant/RLS PermissionDenied for `{bad_sql}`, got {err:?}"
+                matches!(err, DbError::InvalidArgument(_) | DbError::PermissionDenied(_)),
+                "expected grant refusal for `{bad_sql}`, got {err:?}"
             );
         }
+
+        // In-scope policy-restricted writer succeeds on level-2 leader propose.
+        let _ = leader
+            .propose_cmd_local(
+                mk_query_cmd(
+                    "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES ('0102030405060708090a0b0c0d0e0f10', '00000000000000a1', 'scoped_ok', 'tenant_a')",
+                    "k_scoped_w",
+                    &scoped_rp,
+                ),
+                None,
+            )
+            .expect("in-scope policy-restricted writer propose for spans must succeed")
+            .expect("in-scope spans apply must succeed");
 
         // Unscoped writer can propose `tracer_observation_span_v2` and `tracer_eval_logger`.
         let _ = leader
@@ -42737,15 +42774,20 @@ mod routed_replication_tests {
             .expect("unscoped writer propose for tracer_eval_logger must succeed")
             .expect("tracer_eval_logger apply must succeed");
 
-        // 2. Follower apply of a directly-committed scoped 403 MUST NOT halt, and level-2
+        // 2. Follower apply of cross-tenant span and score 403s MUST NOT halt, and level-2
         //    score/span inserts with non-string or unparseable identity/time columns MUST be
         //    100% deterministic across replicas.
         let rep_a_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("rep_a_db"))).unwrap());
         let rep_b_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("rep_b_db"))).unwrap());
+        let tid_b = "9192939495969798999a9b9c9d9e9fa0";
         for db in [&rep_a_db, &rep_b_db] {
             db.create_role(mk_role("scoped_w", "k_scoped_w")).unwrap();
             db.query("CREATE POLICY p_sw ON spans FOR scoped_w USING project_id = 'tenant_a'")
                 .unwrap();
+            db.query(&format!(
+                "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES ('{tid_b}', '00000000000000b1', 'tenant_b_seed', 'tenant_b')"
+            ))
+            .unwrap();
         }
         let admin_rp = ReplicatedPrincipal {
             actor: "admin".into(),
@@ -42779,27 +42821,33 @@ mod routed_replication_tests {
 
         let tid = "2122232425262728292a2b2c2d2e2f30";
         let entries = vec![
-            // Entry 1: tenant/RLS-restricted role hits deterministic 403 on follower -> must NOT halt.
+            // Entry 1: cross-tenant span write hits deterministic 403 on follower -> must NOT halt.
             mk_entry(
                 1,
-                &format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '0000000000000001', 'blocked')"),
+                &format!("INSERT INTO spans (trace_id, span_id, name, project_id) VALUES ('{tid}', '0000000000000001', 'blocked', 'tenant_b')"),
                 &scoped_rp,
             ),
-            // Entry 2: score with numeric `id = 42` and unparseable `created_at = 'not-a-date'`.
+            // Entry 2: cross-tenant score write targeting tenant_b trace hits deterministic 403 -> must NOT halt.
             mk_entry(
                 2,
+                &format!("INSERT INTO scores (trace_id, name, value) VALUES ('{tid_b}', 'blocked_sc', 0.9)"),
+                &scoped_rp,
+            ),
+            // Entry 3: score with numeric `id = 42` and unparseable `created_at = 'not-a-date'`.
+            mk_entry(
+                3,
                 &format!("INSERT INTO scores (trace_id, name, value, id, created_at) VALUES ('{tid}', 'num_id', 0.9, 42, 'not-a-date')"),
                 &admin_rp,
             ),
-            // Entry 3: score with nil-UUID `score_id`, numeric `version = 2`, non-u64 `created_ns = 'bad'`.
+            // Entry 4: score with nil-UUID `score_id`, numeric `version = 2`, non-u64 `created_ns = 'bad'`.
             mk_entry(
-                3,
+                4,
                 &format!("INSERT INTO scores (trace_id, name, value, score_id, version, created_ns) VALUES ('{tid}', 'nil_uuid', 0.7, '00000000-0000-0000-0000-000000000000', 2, 'bad')"),
                 &admin_rp,
             ),
-            // Entry 4: span with non-string `trace_id = 42`, `span_id = 7`.
+            // Entry 5: span with non-string `trace_id = 42`, `span_id = 7`.
             mk_entry(
-                4,
+                5,
                 "INSERT INTO spans (trace_id, span_id, name) VALUES (42, 7, 'non_str_ids')",
                 &admin_rp,
             ),
@@ -42831,14 +42879,14 @@ mod routed_replication_tests {
                 prev_log_index: 0,
                 prev_log_term: 0,
                 entries: entries.clone(),
-                leader_commit: 4,
+                leader_commit: 5,
             };
             let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
             assert!(resp.success && should_apply);
             group
                 .apply_committed()
-                .expect("follower must record deterministic 403 and apply subsequent entries without halting");
-            assert_eq!(group.last_applied_index(), 4);
+                .expect("follower must record deterministic cross-tenant 403s and apply subsequent entries without halting");
+            assert_eq!(group.last_applied_index(), 5);
         }
 
         const YEAR_2020_NS: i64 = 1_577_836_800_000_000_000;
@@ -42859,10 +42907,10 @@ mod routed_replication_tests {
         }
 
         let sp_a = rep_a_db
-            .query("SELECT name, trace_id, span_id, start_ns FROM spans ORDER BY name")
+            .query("SELECT name, trace_id, span_id, start_ns FROM spans WHERE name = 'non_str_ids'")
             .unwrap();
         let sp_b = rep_b_db
-            .query("SELECT name, trace_id, span_id, start_ns FROM spans ORDER BY name")
+            .query("SELECT name, trace_id, span_id, start_ns FROM spans WHERE name = 'non_str_ids'")
             .unwrap();
         assert_eq!(sp_a.rows.len(), 1);
         assert_eq!(
@@ -43043,11 +43091,19 @@ mod routed_replication_tests {
                 .unwrap();
         }
         let mut oidc_cfg = OidcConfig::new("https://issuer.example", "trajectdb");
-        oidc_cfg.allowed_algs = vec!["HS256".into()];
-        oidc_cfg.hs256_secret = Some("super-secret-test-key-0123456789abcdef".into());
+        oidc_cfg.allowed_algs = vec!["RS256".into()];
+        oidc_cfg.jwks_uri = Some("https://issuer.example/.well-known/jwks.json".into());
         oidc_cfg.tenant_claim = "custom_oidc_col".into();
         oidc_cfg.tenant_rls_column = "custom_oidc_col".into();
         oidc_b_db.configure_oidc(oidc_cfg).unwrap();
+        assert_eq!(
+            oidc_b_db
+                .oidc_verifier()
+                .config_snapshot()
+                .unwrap()
+                .tenant_rls_column,
+            "custom_oidc_col"
+        );
 
         let custom_rp = ReplicatedPrincipal {
             actor: "oidc_col_w".into(),

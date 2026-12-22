@@ -23,7 +23,7 @@ const _WAL_MUTATING_OPS = new Set([
   "ingest_sensor_frame",
   "import_ndjson",
   "apply_sync_delta",
-  "apply_compaction_delta",
+  "compaction_apply_delta",
   "flight_configure",
   "flight_flush_clips",
 ]);

@@ -220,31 +220,170 @@ fn sql_insert_builtin_spans_and_scores_enforces_tenant_isolation() {
     let sc_cnt = db.query("SELECT COUNT(*) FROM scores").unwrap();
     assert_eq!(sc_cnt.rows[0][0].as_i64(), Some(2));
 
-    // Tenant-scoped roles must be denied SQL INSERT into built-in span/score tables.
+    // Seed tenant_a and tenant_b traces to test role-aware SQL INSERT scope enforcement.
+    let tid_a = "3132333435363738393a3b3c3d3e3f40";
+    let tid_b = "4142434445464748494a4b4c4d4e4f50";
+    db.query(&format!(
+        "INSERT INTO spans (trace_id, span_id, name, project_id) \
+         VALUES ('{tid_a}', '00000000000000a1', 'a_root', 'tenant_a')"
+    ))
+    .unwrap();
+    db.query(&format!(
+        "INSERT INTO spans (trace_id, span_id, name, project_id) \
+         VALUES ('{tid_b}', '00000000000000b1', 'b_root', 'tenant_b')"
+    ))
+    .unwrap();
+
+    // Role with `spans` RLS (`project_id = 'tenant_a'`): in-scope spans and scores succeed
+    // (both direct and inside explicit transactions), while cross-tenant writes are rejected.
     db.create_role(role_def("tenant_writer", "k_tenant_writer", false, false, true))
         .unwrap();
     db.query("CREATE POLICY p_tw ON spans FOR tenant_writer USING project_id = 'tenant_a'")
         .unwrap();
 
+    // In-scope SQL INSERT into spans (explicit and auto-stamped) and scores succeeds.
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, project_id) \
+             VALUES ('{tid_a}', '00000000000000a2', 'a_in_scope', 'tenant_a')"
+        ),
+        Some("tenant_writer"),
+    )
+    .expect("in-scope SQL INSERT INTO spans must succeed for policy-restricted role");
+    db.query_as_role(
+        &format!(
+            "INSERT INTO public.spans (trace_id, span_id, name) \
+             VALUES ('{tid_a}', '00000000000000a3', 'a_autostamp')"
+        ),
+        Some("tenant_writer"),
+    )
+    .expect("auto-stamped SQL INSERT INTO public.spans must succeed for policy-restricted role");
+    db.query_as_role(
+        &format!(
+            "INSERT INTO scores (trace_id, name, value) \
+             VALUES ('{tid_a}', 'in_scope_acc', 0.95)"
+        ),
+        Some("tenant_writer"),
+    )
+    .expect("in-scope SQL INSERT INTO scores must succeed for policy-restricted role");
+
+    // Cross-tenant spans and scores (across all score aliases) MUST be rejected.
     for sql in [
         format!(
-            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t1}', '0000000000000009', 'x')"
+            "INSERT INTO spans (trace_id, span_id, name, project_id) \
+             VALUES ('{tid_b}', '00000000000000b9', 'cross_span', 'tenant_b')"
         ),
         format!(
-            "INSERT INTO public.spans (trace_id, span_id, name) VALUES ('{t1}', '000000000000000a', 'x')"
+            "INSERT INTO scores (trace_id, name, value) VALUES ('{tid_b}', 'cross_sc', 1.0)"
         ),
         format!(
-            "INSERT INTO scores (trace_id, name, value) VALUES ('{t1}', 'acc', 1.0)"
+            "INSERT INTO public.scores (trace_id, name, value) VALUES ('{tid_b}', 'cross_pub', 1.0)"
+        ),
+        format!(
+            "INSERT INTO annotations (trace_id, name, value) VALUES ('{tid_b}', 'cross_ann', 1.0)"
+        ),
+        format!(
+            "INSERT INTO tracer_eval_logger (trace_id, name, value) VALUES ('{tid_b}', 'cross_tel', 1.0)"
+        ),
+        format!(
+            "INSERT INTO scores (trace_id, name, value, project_id) \
+             VALUES ('{tid_a}', 'cross_meta', 1.0, 'tenant_b')"
         ),
     ] {
         let err = db
             .query_as_role(&sql, Some("tenant_writer"))
-            .expect_err("tenant-scoped role must be refused SQL INSERT into built-in tables");
+            .expect_err("cross-tenant SQL INSERT must be refused");
         assert!(
-            matches!(err, trajectdb::error::DbError::PermissionDenied(_)),
-            "expected PermissionDenied, got {err:?}"
+            matches!(&err, trajectdb::error::DbError::PermissionDenied(m) if m.contains("cross-tenant")),
+            "expected cross-tenant PermissionDenied for `{sql}`, got {err:?}"
         );
     }
+
+    // Explicit transaction: cross-tenant score insert fails immediately BEFORE staging (no partial
+    // commit), while in-scope spans + scores commit cleanly once.
+    let tx_sess = "tenant_writer_tx_sess";
+    db.begin_tx_in(tx_sess).unwrap();
+    let tx_err = db
+        .query_in_session(
+            &format!(
+                "INSERT INTO scores (trace_id, name, value) VALUES ('{tid_b}', 'tx_cross', 1.0)"
+            ),
+            Some("tenant_writer"),
+            tx_sess,
+        )
+        .expect_err("cross-tenant score insert inside BEGIN must fail before staging");
+    assert!(matches!(
+        &tx_err,
+        trajectdb::error::DbError::PermissionDenied(m) if m.contains("cross-tenant")
+    ));
+    db.rollback_tx_in(tx_sess).unwrap();
+
+    db.begin_tx_in(tx_sess).unwrap();
+    db.query_in_session(
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, project_id) \
+             VALUES ('{tid_a}', '00000000000000a4', 'tx_ok_span', 'tenant_a')"
+        ),
+        Some("tenant_writer"),
+        tx_sess,
+    )
+    .unwrap();
+    db.query_in_session(
+        &format!(
+            "INSERT INTO scores (trace_id, name, value) VALUES ('{tid_a}', 'tx_ok_score', 0.88)"
+        ),
+        Some("tenant_writer"),
+        tx_sess,
+    )
+    .unwrap();
+    db.commit_tx_in(tx_sess).unwrap();
+
+    // Roles with a custom-column `spans` policy (`team='alpha'`) or an `observations` policy
+    // MUST also be blocked from writing scores onto another tenant's trace.
+    db.create_role(role_def("team_writer", "k_team_writer", false, false, true))
+        .unwrap();
+    db.query("CREATE POLICY p_team ON spans FOR team_writer USING team = 'alpha'")
+        .unwrap();
+    let team_err = db
+        .query_as_role(
+            &format!(
+                "INSERT INTO scores (trace_id, name, value) VALUES ('{tid_b}', 'team_cross', 1.0)"
+            ),
+            Some("team_writer"),
+        )
+        .expect_err("custom-column spans policy must block cross-tenant SQL score insert");
+    assert!(matches!(
+        &team_err,
+        trajectdb::error::DbError::PermissionDenied(m) if m.contains("cross-tenant")
+    ));
+
+    db.create_role(role_def("obs_writer", "k_obs_writer", false, false, true))
+        .unwrap();
+    db.query("CREATE POLICY p_obs ON observations FOR obs_writer USING project_id = 'tenant_a'")
+        .unwrap();
+    let obs_err = db
+        .query_as_role(
+            &format!(
+                "INSERT INTO scores (trace_id, name, value) VALUES ('{tid_b}', 'obs_cross', 1.0)"
+            ),
+            Some("obs_writer"),
+        )
+        .expect_err("observations policy must block cross-tenant SQL score insert");
+    assert!(matches!(
+        &obs_err,
+        trajectdb::error::DbError::PermissionDenied(m) if m.contains("cross-tenant")
+    ));
+
+    // Confirm final counts: 4 initial + 2 seeded + 3 in-scope tenant_writer spans = 9 spans;
+    // 2 initial + 2 in-scope tenant_writer scores = 4 scores (0 cross-tenant rows landed).
+    assert_eq!(
+        db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(9)
+    );
+    assert_eq!(
+        db.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64(),
+        Some(4)
+    );
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

@@ -332,6 +332,7 @@ pub enum StagedBuiltinWrite {
     },
     Scores {
         scores: Vec<crate::model::eval::EvalScore>,
+        role: Option<String>,
     },
 }
 

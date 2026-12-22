@@ -5051,63 +5051,8 @@ pub(crate) fn pre_check_container_text_for_columns(
     Ok(())
 }
 
-/// Deterministic check (using only replicated RBAC roles and RLS policies, with zero
-/// node-local OIDC config dependence) for whether `active_role` is tenant-scoped or
-/// policy-restricted on built-in SQL `INSERT` into `table` (canonical `"spans"` or `"scores"`).
-pub(crate) fn role_restricted_for_builtin_sql_insert(
-    db: &TrajectDb,
-    active_role: Option<&str>,
-    table: &str,
-    canonical: &str,
-) -> Result<bool> {
-    let Some(role_name) = active_role else {
-        return Ok(false);
-    };
-    let guard = db
-        .inner
-        .read()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-    let Some(role) = guard.get_role_effective(role_name)? else {
-        return Ok(false);
-    };
-    if role.is_superuser {
-        return Ok(false);
-    }
-    let norm_tbl = table
-        .trim()
-        .trim_matches('"')
-        .trim_matches('`')
-        .to_ascii_lowercase();
-    let base_tbl = norm_tbl
-        .strip_prefix("public.")
-        .or_else(|| norm_tbl.strip_prefix("default."))
-        .unwrap_or(&norm_tbl);
-    for p in guard.all_policies_effective()? {
-        if !p.role_name.eq_ignore_ascii_case(role_name) {
-            continue;
-        }
-        if p.table_name == "*"
-            || p.table_name == canonical
-            || p.table_name == base_tbl
-            || p.table_name == norm_tbl
-        {
-            return Ok(true);
-        }
-        if p.table_name == "spans" {
-            let col_low = p.filter_column.trim().to_ascii_lowercase();
-            if matches!(
-                col_low.as_str(),
-                "tenant_id" | "project_id" | "org_id" | "workspace_id" | "customer_id" | "user_id"
-            ) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// Check table-level RBAC grants AND fetch all Row-Level Security (RLS) policies for DML (`INSERT`/`UPDATE`/`DELETE`).
-fn check_dml_table_and_rls(
+pub(crate) fn check_dml_table_and_rls(
     db: &TrajectDb,
     active_role: Option<&str>,
     table_name: &str,
@@ -8162,9 +8107,9 @@ pub(crate) fn execute_statement_inner(
                     .or_else(|| norm_table.strip_prefix("default."))
                     .unwrap_or(&norm_table)
             };
-            // SQL INSERT into built-in span and score tables is restricted to unscoped,
-            // non-RLS roles: built-in score inserts do not enforce per-row RLS, and
-            // tenant-scoped or policy-restricted callers must use the dedicated ingest APIs.
+            // Built-in span and score SQL inserts enforce role-aware RBAC and per-tenant RLS write
+            // scope via `validate_span_write_scope` / `ingest_spans_*_as_role` and
+            // `check_score_write_rbac` / `validate_score_json_write_scope` / `ingest_scores_as_role`.
             let builtin_canonical = if legacy_builtin_insert {
                 None
             } else {
@@ -8187,12 +8132,6 @@ pub(crate) fn execute_statement_inner(
             }
             if let Some(canonical) = builtin_canonical {
                 let _ = check_dml_table_and_rls(db, active_role, canonical)?;
-                if role_restricted_for_builtin_sql_insert(db, active_role, &table, canonical)? {
-                    return Err(DbError::PermissionDenied(format!(
-                        "SQL INSERT INTO built-in table '{table}' is not available to a tenant-scoped or \
-                         policy-restricted role; write spans and scores through the ingest API"
-                    )));
-                }
             }
             let is_builtin_spans = if legacy_builtin_insert {
                 table.eq_ignore_ascii_case("spans")
@@ -8295,29 +8234,36 @@ pub(crate) fn execute_statement_inner(
                     spans.push(span);
                 }
                 let span_count = spans.len();
-                let staged = if legacy_builtin_insert {
+                let staged = if legacy_builtin_insert || !db.in_transaction_in(session_id) {
                     false
-                } else if let Some(br) = eff_branch
-                    && br != crate::storage::branching::MAIN_BRANCH
-                {
-                    db.stage_tx_builtin_write_in(
-                        session_id,
-                        crate::storage::relations::StagedBuiltinWrite::BranchSpans {
-                            branch: br.to_string(),
-                            tenant: eff_tenant.clone(),
-                            spans: spans.clone(),
-                            role: active_role.map(str::to_string),
-                        },
-                    )?
                 } else {
-                    db.stage_tx_builtin_write_in(
-                        session_id,
-                        crate::storage::relations::StagedBuiltinWrite::Spans {
-                            spans: spans.clone(),
-                            lww: has_lww_cols,
-                            role: active_role.map(str::to_string),
-                        },
-                    )?
+                    // Validate RBAC and per-tenant RLS write scope BEFORE staging so an
+                    // unauthorized or cross-tenant insert fails immediately and never leaves a
+                    // partial transaction commit.
+                    db.check_span_write_rbac(active_role)?;
+                    db.validate_span_write_scope(&mut spans, active_role)?;
+                    if let Some(br) = eff_branch
+                        && br != crate::storage::branching::MAIN_BRANCH
+                    {
+                        db.stage_tx_builtin_write_in(
+                            session_id,
+                            crate::storage::relations::StagedBuiltinWrite::BranchSpans {
+                                branch: br.to_string(),
+                                tenant: eff_tenant.clone(),
+                                spans: spans.clone(),
+                                role: active_role.map(str::to_string),
+                            },
+                        )?
+                    } else {
+                        db.stage_tx_builtin_write_in(
+                            session_id,
+                            crate::storage::relations::StagedBuiltinWrite::Spans {
+                                spans: spans.clone(),
+                                lww: has_lww_cols,
+                                role: active_role.map(str::to_string),
+                            },
+                        )?
+                    }
                 };
                 if staged {
                     return Ok(ok_status_res("INSERT", span_count as i64, start));
@@ -8357,6 +8303,7 @@ pub(crate) fn execute_statement_inner(
                 };
                 let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
                 let mut scores = Vec::with_capacity(values.len());
+                let mut raw_rows = Vec::with_capacity(values.len());
                 for (row_idx, tuple) in values.into_iter().enumerate() {
                     if tuple.len() > target_cols.len() {
                         return Err(DbError::InvalidArgument(format!(
@@ -8375,11 +8322,7 @@ pub(crate) fn execute_statement_inner(
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
                     }
-                    if !rls_policies.is_empty() && !row_satisfies_rls(&m, &rls_policies) {
-                        return Err(DbError::PermissionDenied(format!(
-                            "new row violates row-level security policy for table '{table}'"
-                        )));
-                    }
+                    let row_json = JsonValue::Object(m);
                     let score = if let Some((shard_id, raft_index, step_ordinal)) = raft_step {
                         let h = crate::crypto::blake3::hash(
                             format!(
@@ -8394,20 +8337,26 @@ pub(crate) fn execute_statement_inner(
                             crate::model::ids::SpanId(sid_bytes).to_hex()
                         );
                         crate::model::eval::EvalScore::from_json_with_defaults(
-                            &JsonValue::Object(m),
+                            &row_json,
                             crate::engine::replicated_apply_or_local_ns(),
                             &default_score_id,
                         )?
                     } else {
-                        crate::model::eval::EvalScore::from_json(&JsonValue::Object(m))?
+                        crate::model::eval::EvalScore::from_json(&row_json)?
                     };
+                    raw_rows.push(row_json);
                     scores.push(score);
                 }
+                // Enforce the exact same role RBAC, raw JSON metadata scope, and trace-linked
+                // cross-tenant ownership checks as REST `POST /api/v1/scores` before staging or writing.
+                db.check_score_write_rbac(active_role)?;
+                db.validate_score_json_write_scope(&raw_rows, &mut scores, active_role)?;
                 let inserted = scores.len();
                 if db.stage_tx_builtin_write_in(
                     session_id,
                     crate::storage::relations::StagedBuiltinWrite::Scores {
                         scores: scores.clone(),
+                        role: active_role.map(str::to_string),
                     },
                 )? {
                     return Ok(ok_status_res("INSERT", inserted as i64, start));
