@@ -981,25 +981,33 @@ pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_tab
         if !zm.may_match_time_range(hints.min_start_ns, hints.max_start_ns) {
             return false;
         }
-        if let Some(lo) = hints.min_duration_ns
-            && zm.max_duration_ns < lo
-        {
-            return false;
+        if zm.row_count == 0 || zm.min_duration_ns <= zm.max_duration_ns {
+            if let Some(lo) = hints.min_duration_ns
+                && zm.max_duration_ns < lo
+            {
+                return false;
+            }
+            if let Some(hi) = hints.max_duration_ns
+                && zm.min_duration_ns > hi
+            {
+                return false;
+            }
         }
-        if let Some(hi) = hints.max_duration_ns
-            && zm.min_duration_ns > hi
+        if zm.row_count == 0
+            || (zm.min_cost_usd.is_finite()
+                && zm.max_cost_usd.is_finite()
+                && zm.min_cost_usd <= zm.max_cost_usd)
         {
-            return false;
-        }
-        if let Some(lo) = hints.min_cost_usd
-            && zm.max_cost_usd < lo
-        {
-            return false;
-        }
-        if let Some(hi) = hints.max_cost_usd
-            && zm.min_cost_usd > hi
-        {
-            return false;
+            if let Some(lo) = hints.min_cost_usd
+                && zm.max_cost_usd < lo
+            {
+                return false;
+            }
+            if let Some(hi) = hints.max_cost_usd
+                && zm.min_cost_usd > hi
+            {
+                return false;
+            }
         }
         for (ak, av) in &hints.attr_eq_filters {
             if !zm.may_match_attr_value(ak, av) {
