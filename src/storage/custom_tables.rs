@@ -5744,17 +5744,7 @@ impl CustomColType {
                 JsonValue::Int(i) => JsonValue::Int((*i).max(0)),
                 JsonValue::UInt(u) => JsonValue::from_u64(*u),
                 JsonValue::Bool(b) => JsonValue::Int(if *b { 1 } else { 0 }),
-                JsonValue::Float(f) if f.is_finite() => {
-                    if crate::cluster::apply_level::legacy_uint64_literals_and_json_active() {
-                        JsonValue::Int((*f as i64).max(0))
-                    } else if *f <= 0.0 {
-                        JsonValue::Int(0)
-                    } else if *f >= u64::MAX as f64 {
-                        JsonValue::UInt(u64::MAX)
-                    } else {
-                        JsonValue::from_u64(*f as u64)
-                    }
-                }
+                JsonValue::Float(f) if f.is_finite() => JsonValue::Int((*f as i64).max(0)),
                 JsonValue::String(s) => {
                     if let Ok(u) = s.trim().parse::<u64>() {
                         if u <= i64::MAX as u64 {
@@ -11124,9 +11114,6 @@ pub struct CustomTableStore {
     /// file, an offline CLI command, a node-local publish) only merges and sorts segments, so it
     /// cannot remove rows the other replicas keep. See [`Self::set_multi_raft_member`].
     multi_raft_member: std::sync::atomic::AtomicBool,
-    /// Active Multi-Raft apply level of this replica's shard (used by node-local compaction so
-    /// level-1 shards preserve legacy coercion semantics outside a Raft apply entry).
-    multi_raft_apply_level: std::sync::atomic::AtomicU32,
     tables: ct_registry::Registry,
     /// `tables.write_count()` covered by the last object-store publish (`TRA-392`).
     published_writes: AtomicU64,
@@ -12109,9 +12096,6 @@ impl CustomTableStore {
             retired_named_keys: RwLock::new(retired_named_keys),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
-            multi_raft_apply_level: std::sync::atomic::AtomicU32::new(
-                crate::cluster::apply_level::APPLY_LEVEL_MAX,
-            ),
             catalog_log,
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
@@ -12736,9 +12720,6 @@ impl CustomTableStore {
             retired_named_keys: RwLock::new(HashSet::new()),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
-            multi_raft_apply_level: std::sync::atomic::AtomicU32::new(
-                crate::cluster::apply_level::APPLY_LEVEL_MAX,
-            ),
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
             corrupt_unavailable_tables: RwLock::new(HashMap::new()),
@@ -27755,30 +27736,6 @@ impl CustomTableStore {
     pub fn set_multi_raft_member(&self, enabled: bool) {
         self.multi_raft_member
             .store(enabled, std::sync::atomic::Ordering::Release);
-        if enabled {
-            self.multi_raft_apply_level.store(
-                crate::cluster::apply_level::APPLY_LEVEL_MIN,
-                std::sync::atomic::Ordering::Release,
-            );
-        } else {
-            self.multi_raft_apply_level.store(
-                crate::cluster::apply_level::APPLY_LEVEL_MAX,
-                std::sync::atomic::Ordering::Release,
-            );
-        }
-    }
-
-    /// Record the shard's active Multi-Raft apply level so node-local compaction on a replica
-    /// matches the shard's apply semantics (preserving level-1 behavior until level 2 is adopted).
-    pub fn set_multi_raft_apply_level(&self, level: u32) {
-        self.multi_raft_apply_level
-            .store(level, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Active Multi-Raft apply level recorded for node-local compaction on this store.
-    pub fn multi_raft_apply_level(&self) -> u32 {
-        self.multi_raft_apply_level
-            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// `true` when [`Self::set_multi_raft_member`] marked this store as a Multi-Raft replica's.
@@ -27810,17 +27767,13 @@ impl CustomTableStore {
         opts: CompactionOptions,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<CustomTableCompactionReport> {
-        let is_node_local_replica = self.is_multi_raft_member()
-            && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
-        let opts = if is_node_local_replica {
+        let opts = if self.is_multi_raft_member()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        {
             CompactionOptions::layout_only()
         } else {
             opts
         };
-        let _node_local_u64_guard = (is_node_local_replica
-            && self.multi_raft_apply_level()
-                < crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON)
-            .then(|| crate::cluster::apply_level::LegacyUint64OnlyScope::enter(true));
         let lease = self.tables.lease(table, false)?;
         let report = lease.rewrite(
             table,

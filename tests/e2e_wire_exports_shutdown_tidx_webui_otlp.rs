@@ -2118,24 +2118,32 @@ fn sql_uint64_max_numeric_literal_roundtrips_and_orders_numerically() {
     assert_eq!(rmt_after.rows, rmt_final.rows);
 
     // Verify SummingMergeTree(c UInt64) sums UInt64 values above i64::MAX with exact integer
-    // arithmetic (ZERO f64 rounding).
+    // arithmetic (ZERO f64 rounding), including u64::MAX + 0 / u64::MAX + 1 saturation.
     db2.query("CREATE TABLE u64_sum (k UInt8, c UInt64) ENGINE = SummingMergeTree(c) ORDER BY k")
         .unwrap();
     db2.query("INSERT INTO u64_sum VALUES (1, 9223372036854775809)")
         .unwrap();
     db2.query("INSERT INTO u64_sum VALUES (1, 1)").unwrap();
-    let sum_final = db2.query("SELECT c FROM u64_sum FINAL").unwrap();
+    db2.query("INSERT INTO u64_sum VALUES (2, 18446744073709551615)")
+        .unwrap();
+    db2.query("INSERT INTO u64_sum VALUES (2, 0)").unwrap();
+    let sum_final = db2.query("SELECT k, c FROM u64_sum FINAL ORDER BY k").unwrap();
     assert_eq!(
         sum_final.rows,
-        vec![vec![JsonValue::UInt(9_223_372_036_854_775_810)]],
-        "SummingMergeTree(c UInt64) FINAL must sum 2^63+1 + 1 == 2^63+2 without f64 rounding"
+        vec![
+            vec![JsonValue::Int(1), JsonValue::UInt(9_223_372_036_854_775_810)],
+            vec![JsonValue::Int(2), JsonValue::UInt(18_446_744_073_709_551_615)],
+        ],
+        "SummingMergeTree(c UInt64) FINAL must preserve exact u64 arithmetic above i64::MAX"
     );
     db2.query("OPTIMIZE TABLE u64_sum FINAL").unwrap();
-    let sum_after = db2.query("SELECT c FROM u64_sum").unwrap();
+    let sum_after = db2.query("SELECT k, c FROM u64_sum ORDER BY k").unwrap();
     assert_eq!(sum_after.rows, sum_final.rows);
 
-    // Verify node-local compaction on a level-1 Multi-Raft replica preserves level-1 Float->UInt64
-    // saturation parity (never applies level-2 coercion on a level-1 shard).
+    // Verify legacy v1.12.0 rows (`String("18446744073709551615") + Int(1)` in SummingMergeTree)
+    // produce the exact same `dev`-compatible value across level-1 FINAL reads, level-2 FINAL
+    // reads, node-local replica compaction, and post-compaction reads (zero compaction-timing
+    // divergence across level-2 adoption).
     db2.query("CREATE TABLE u64_l1_sum (k UInt8, c UInt64) ENGINE = SummingMergeTree(c) ORDER BY k")
         .unwrap();
     {
@@ -2144,8 +2152,21 @@ fn sql_uint64_max_numeric_literal_roundtrips_and_orders_numerically() {
             .unwrap();
         db2.query("INSERT INTO u64_l1_sum VALUES (1, 1)").unwrap();
     }
+    let l1_final_before = {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        db2.query("SELECT c FROM u64_l1_sum FINAL").unwrap()
+    };
+    let l2_final_before = db2.query("SELECT c FROM u64_l1_sum FINAL").unwrap();
+    assert_eq!(
+        l1_final_before.rows,
+        vec![vec![JsonValue::Int(i64::MAX)]],
+        "level-1 FINAL read on legacy string+int SummingMergeTree rows must match dev"
+    );
+    assert_eq!(
+        l2_final_before.rows, l1_final_before.rows,
+        "level-2 FINAL read before compaction must match level-1 FINAL read identically"
+    );
     db2.custom_tables().set_multi_raft_member(true);
-    db2.custom_tables().set_multi_raft_apply_level(1);
     db2.custom_tables()
         .compact_table_with(
             "u64_l1_sum",
@@ -2153,11 +2174,10 @@ fn sql_uint64_max_numeric_literal_roundtrips_and_orders_numerically() {
         )
         .unwrap();
     db2.custom_tables().set_multi_raft_member(false);
-    let l1_compacted = db2.query("SELECT c FROM u64_l1_sum").unwrap();
+    let l2_after_compact = db2.query("SELECT c FROM u64_l1_sum").unwrap();
     assert_eq!(
-        l1_compacted.rows,
-        vec![vec![JsonValue::Int(i64::MAX)]],
-        "node-local compaction on level-1 Multi-Raft shard must keep level-1 Float->UInt64 saturation"
+        l2_after_compact.rows, l1_final_before.rows,
+        "post-compaction rows must match pre-compaction FINAL reads identically regardless of adoption timing"
     );
 
     // Verify apply-level-1 parity: inside level-1 replicated apply, JSON > i64::MAX parses as Float

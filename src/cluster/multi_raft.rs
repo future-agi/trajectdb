@@ -7260,9 +7260,6 @@ impl ShardRaftGroup {
         rt.reset_election_deadline(cfg.election_timeout_ms, cfg.shard_id);
         let record_applied = cfg.db.prepare_raft_apply(cfg.shard_id)?;
         record_applied(persisted_applied);
-        cfg.db
-            .custom_tables()
-            .set_multi_raft_apply_level(active_apply_level);
         // A lagging peer learns about deletes only from the keyed snapshot, so local SST
         // compaction must keep the delete markers (`TRA-15`).
         cfg.db
@@ -8820,9 +8817,6 @@ impl ShardRaftGroup {
                 let ok = resp.success;
                 let persisted_owned = if ok {
                     rt.active_apply_level = rt.active_apply_level.max(snap_apply_level);
-                    self.db
-                        .custom_tables()
-                        .set_multi_raft_apply_level(rt.active_apply_level);
                     rt.persisted_applied_index =
                         rt.persisted_applied_index.max(req.last_included_index);
                     rt.applied_terms
@@ -9234,9 +9228,6 @@ impl ShardRaftGroup {
             let mut features_to_persist = None;
             if ok {
                 rt.active_apply_level = rt.active_apply_level.max(session.apply_level);
-                self.db
-                    .custom_tables()
-                    .set_multi_raft_apply_level(rt.active_apply_level);
                 rt.persisted_applied_index =
                     rt.persisted_applied_index.max(req.last_included_index);
                 rt.applied_terms
@@ -10515,7 +10506,6 @@ impl ShardRaftGroup {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         if level > rt.active_apply_level {
             rt.active_apply_level = level;
-            self.db.custom_tables().set_multi_raft_apply_level(level);
         }
         Ok(())
     }
