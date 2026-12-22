@@ -27,12 +27,14 @@
 
 ## 2. 1M Cold `ObjectStore` (S3-Path) Exact GETs & Bytes Telemetry (`v2_cold_object_store_io_1m.json`)
 
+> **Pre-Change Measurement Notice (All of Section 2):** All telemetry, zero-GET / zero-`.ctseg` counts, Tables 2a–2b, and architectural takeaways in Section 2 were measured from `v2_cold_object_store_io_1m.json` **before `hasToken` became case-sensitive**. After `hasToken` switched to exact-case byte-tokenized matching, `hasAllTokens(Body, ['...'])` preserves the 0-GET / 0-`.ctseg` Tier-0 `df` and facet fast paths reported below, while `hasToken`-filtered queries (e.g., `Q01`, `Q02`, `Q14–Q15`, `Q28–Q31`, `Q33–Q35`, `Q51–Q53`, `Q55`, `Q61`, `Q65–Q66`, `Q70`, `Q72`, `Q78`, `Q80`, `Q84`, `Q91`) now use `.ctidx` as a candidate pre-filter and read candidate `Body` tiles from `.ctseg` for exact-case residual verification. A full post-change 1M cold `ObjectStore` re-run is pending.
+
 Measured by `tests/e2e_v113_ctidx_cold_object_store_bench.rs` (`bench_1m_92_queries_cold_object_store_io`) against the published 1M `trajectdb_v2_diet_1m` table (`23.93 MiB` `.ctseg` + `12.77 MiB` `.ctidx` = `36.70 MiB` total).
 
 - **Per-Mount Metadata Read (Header + Footer + Tier-0 Vocab + Minute-Runs):**
   - **9 GETs / 43.85 KiB** (`44,902 B`) per cold mount (`ctseg`: 4 GETs / `1.28 KiB`, `ctidx`: 3 GETs / `40.43 KiB`, manifest/`_latest`: 2 GETs / `2.14 KiB`; avg mount time = `10.16 ms`).
-- **Zero-Body & Zero-Timestamp Proofs on Real 1M Corpus:**
-  - **Q01** (`hasToken(Body, 'error')`): **0 `.ctseg` GETs (0 B)** and **0 `.ctidx` posting GETs (0 B)** — answered in `0.88 ms` directly from mount-time Tier-0 exact `df` (`101,481`).
+- **Zero-Body & Zero-Timestamp Proofs on Real 1M Corpus (measured before `hasToken` became case-sensitive):**
+  - **Q01** (`hasToken(Body, 'error')`, pre-change; now `hasAllTokens(Body, ['error'])` for the 0-GET Tier-0 path): **0 `.ctseg` GETs (0 B)** and **0 `.ctidx` posting GETs (0 B)** — answered in `0.88 ms` directly from mount-time Tier-0 exact `df` (`101,481`).
   - **5/57 queries hit 0 `ObjectStore` GETs total** (`Q01`, `Q02`, `Q16`, `Q21`, `Q30`).
   - **31/32 Count queries (`Q01–Q30`, `Q32`) hit 0 `.ctseg` GETs** (`Q31` read `435 B` for `ServiceName`).
   - **ALL 5 minute-rollup Group-By queries (`Q61–Q65`) hit 0 `.ctseg` GETs (`0 B` of `Timestamp`, `0 B` of `Body`)** — e.g., `Q61` read just `1` `.ctidx` GET (`12.59 KiB`) in `0.11 ms`!

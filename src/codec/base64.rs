@@ -13,10 +13,15 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[inline(never)]
+fn codec_err(msg: &'static str) -> DbError {
+    DbError::Codec(msg.into())
+}
+
 pub fn hex_decode(s: &str) -> Result<Vec<u8>> {
     let bytes = s.as_bytes();
     if !bytes.len().is_multiple_of(2) {
-        return Err(DbError::Codec("odd-length hex string".into()));
+        return Err(codec_err("odd-length hex string"));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.as_chunks::<2>().0 {
@@ -36,7 +41,7 @@ fn hex_nibble(b: u8) -> Result<u8> {
         _ => {
             #[cfg(target_arch = "wasm32")]
             {
-                Err(DbError::Codec("invalid hex byte".into()))
+                Err(codec_err("invalid hex byte"))
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -111,10 +116,10 @@ pub fn base64_decode_bounded(s: &str, max_out: usize) -> Result<Vec<u8>> {
                 continue;
             }
             b'\r' | b'\n' | b' ' | b'\t' => continue,
-            _ => return Err(DbError::Codec("invalid base64 char".into())),
+            _ => return Err(codec_err("invalid base64 char")),
         };
         if saw_pad {
-            return Err(DbError::Codec("unexpected base64 data after padding".into()));
+            return Err(codec_err("unexpected base64 data after padding"));
         }
         chunk[n] = v;
         n += 1;
@@ -151,7 +156,7 @@ pub fn base64_decode_bounded(s: &str, max_out: usize) -> Result<Vec<u8>> {
             out.push((w >> 16) as u8);
             out.push((w >> 8) as u8);
         }
-        _ => return Err(DbError::Codec("invalid base64 length".into())),
+        _ => return Err(codec_err("invalid base64 length")),
     }
     Ok(out)
 }

@@ -7,10 +7,11 @@ Every SDK automatically provides:
 - Persistent HTTP/1.1 Keep-Alive connection pooling
 - TLS 1.3 custom CA & mTLS client-certificate support
 - `Authorization: Bearer <api_key>` authentication
-- Automatic exponential backoff + jitter retries honoring `Retry-After` on `429`/`502`/`503`/`504`
-- Per-request `Idempotency-Key` headers on mutating `POST` writes (preventing duplicate spans, scores, or annotations on retries)
+- Automatic exponential backoff + jitter retries (default `3` retries, `200 ms` base, `10 s` cap) honoring both delta-seconds and RFC 7231 HTTP-date `Retry-After` headers on `429`/`502`/`503`/`504`, plus `409 Conflict` with `Retry-After` for in-flight `Idempotency-Key` conflicts
+- Per-request `Idempotency-Key` headers on server-deduplicated mutating `POST` writes, raising a distinct `AmbiguousWriteError` (with the `idempotency_key` attached) if retries are exhausted on an in-flight `409` or after a post-send transport failure whose outcome is unknown
+- Separate `dropped_spans` (queue full / closed) and `failed_spans` (export error) counters, `on_drop` / `on_export_error` callbacks, forwarded `max_queue_size`, and bounded `BatchSpanProcessor` shutdown/close
 
-The [Python](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py), [TypeScript](https://github.com/future-agi/trajectdb/blob/main/sdk/typescript/trajectdb.ts) and [Go](https://github.com/future-agi/trajectdb/blob/main/sdk/go/trajectdb.go) sources implement these features. [Retry receipts](../interfaces/http-rest-api.md#replay-limits) expire and are local to a process. Reconcile ambiguous writes.
+The [Python](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py), [TypeScript](https://github.com/future-agi/trajectdb/blob/main/sdk/typescript/trajectdb.ts) and [Go](https://github.com/future-agi/trajectdb/blob/main/sdk/go/trajectdb.go) sources implement these features. Server-side [retry receipts](../interfaces/http-rest-api.md#replay-limits) are stored **in memory only** (`16,384` entries, `600 s` completed-receipt TTL, `60 s` pending-write window) and are **process-local / not replicated** (hosted by the standalone server on single-node deployments, and term-scoped on the shard leader's proposer path in Multi-Raft clusters): a process restart, shard-leader failover, or cache eviction clears receipts, so any later retry with the same key can execute again. Reconcile `AmbiguousWriteError` outcomes or use stable record IDs before replaying across restarts or failovers.
 
 Run examples from a fresh repository checkout with [authentication enabled](quickstart.md#enable-authentication). Set `TRAJECTDB_API_KEY` to an ingestion key. Commands labeled Admin use a **separate** `TRAJECTDB_ADMIN_KEY`. All plaintext examples use loopback. Use TLS for remote connections.
 
@@ -160,6 +161,8 @@ console.log(mcpStats);
 client.close();
 ```
 
+**64-bit integers and nanosecond timestamps:** `TrajectClient` decodes all JSON and SSE responses through `parseJsonLossless` and encodes request bodies through `stringifyJsonLossless`. Integers outside JavaScript's IEEE-754 safe range (`±9,007,199,254,740,991`) — including nanosecond timestamps, `UInt64` counters, and 64-bit snapshot/sequence IDs — are returned as exact `bigint` values across `query()`, `openEmbedded()`, and all typed read helpers (`querySpatial4d`, `queryRollupView`, `queryExternalLake`, `sliceVideo`, `alertHistory`, `streamAlerts`, `mcpCall`, etc.). `openEmbedded().query()` preserves positional array rows matching the CLI `--format json` output. Pass `bigint` or decimal integer strings for exact 64-bit precision on fields such as `start_ns`/`end_ns`, `t_start_ns`/`t_end_ns`, `frame_timestamps_ns`, and `snapshot_id`; finite JS `number` values remain accepted for compatibility with earlier releases, though values outside `±9,007,199,254,740,991` lose precision in IEEE-754 before serialization (only non-finite numbers and non-integer strings throw `RangeError`).
+
 ---
 
 ## 3. Go SDK (Zero Dependencies) {#go-sdk}
@@ -235,6 +238,8 @@ func main() {
 	fmt.Printf("rows=%d elapsed=%.2fms data=%v\n", qr.RowCount, qr.Elapsed, qr.Rows)
 }
 ```
+
+**64-bit integers and retry opt-out:** The Go SDK decodes JSON responses with `json.Decoder.UseNumber()`, so numeric values inside `QueryResponse.Rows` and `map[string]any` helper responses arrive as `json.Number` (preserving exact 64-bit `Int64`/`UInt64` and nanosecond timestamps via `.Int64()` / `strconv.ParseUint(..., 10, 64)` instead of rounding through `float64`). Leaving `MaxRetries: 0` uses the default of `3` retries; set `DisableRetries: true` (or `MaxRetries: -1`) to disable automatic retries explicitly.
 
 ---
 

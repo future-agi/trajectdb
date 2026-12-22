@@ -18,7 +18,9 @@ use crate::crypto::aead::KeyRing;
 use crate::crypto::crc32c::crc32c;
 use crate::error::{DbError, Result};
 use crate::memory::MemoryRecord;
-use crate::model::eval::{DatasetSnapshot, EvalScore, Experiment, ReplayCheckpoint, ScoreSource};
+use crate::model::eval::{
+    DatasetItem, DatasetSnapshot, EvalScore, Experiment, ReplayCheckpoint, ScoreSource,
+};
 use crate::model::ids::{SpanId, TraceId, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID};
 use crate::model::rl::{PolicyGeneration, RlSignal};
 use crate::multimodal::{
@@ -30,12 +32,15 @@ use crate::storage::backup::MaterializedView;
 use crate::storage::bloom::BloomFilter;
 use crate::storage::compactor::ManifestEvalSstEntry;
 use crate::storage::object_store::ObjectStore;
-use crate::storage::relations::{SecondaryIndexDef, UserTable};
+use crate::storage::relations::{
+    ColumnDef, LiveUserTable, SecondaryIndexDef, UserTable, UserTableDeltaOp,
+};
 use crate::streaming::TriggerDef;
 
 const TSST_MAGIC: &[u8; 4] = b"TSST";
 const MAX_SST_META_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const SCORE_NS_PREFIX: &str = "1:";
+pub(crate) const DATASET_NS_PREFIX: &str = "2:";
 const TRACK_NS_PREFIX: &str = "20:";
 const CHUNK_NS_PREFIX: &str = "21:";
 const MAX_EXACT_ZM_CARDINALITY: usize = 2_048;
@@ -585,34 +590,277 @@ impl LsmNamespace {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum PurgeTarget<'a> {
-    User(&'a str),
+/// Validated GDPR purge target. Empty user identities and zero trace IDs are refused on
+/// construction so unattributed rows can never be matched by an empty owner.
+#[derive(Clone)]
+pub(crate) struct PurgeTarget<'a>(PurgeTargetKind<'a>);
+
+#[derive(Clone)]
+enum PurgeTargetKind<'a> {
+    User {
+        user_id: &'a str,
+        exclusive_traces: HashSet<TraceId>,
+        erased_spans: HashSet<(TraceId, SpanId)>,
+    },
+    /// Legacy user target matching strictly `user_id == uid` on legacy Eval LSM namespaces only
+    /// (zero trace-link expansion, never matches `Dataset`, `PlanGraph`, `SensorFrame`, `RlSignal`,
+    /// or `Experiment`). Used only for Multi-Raft apply below `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`
+    /// and legacy V1/V2 WAL replay / erasure-ledger compatibility.
+    LegacyUser(&'a str),
     Trace(TraceId),
+    /// Legacy trace target accepting any `TraceId` (including `TraceId::ZERO`) on legacy Eval LSM
+    /// namespaces only (`Score`, `Memory`, `MediaAsset`, `ComputerAction`, `VoiceSession`,
+    /// `VoiceTurn`, `MediaTrack`, `MediaChunk`). Used below `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`
+    /// and on legacy WAL / erasure-ledger replay so `PURGE TRACE '0000...0000'` matches `dev`.
+    LegacyTrace(TraceId),
 }
 
-impl PurgeTarget<'_> {
-    fn matches(self, user_id: &str, trace_id: Option<TraceId>) -> bool {
-        match self {
-            Self::User(uid) => user_id == uid,
-            Self::Trace(tid) => trace_id == Some(tid),
+impl<'a> PurgeTarget<'a> {
+    pub(crate) fn legacy_user(user_id: &'a str) -> Self {
+        Self(PurgeTargetKind::LegacyUser(user_id))
+    }
+
+    pub(crate) fn legacy_trace(trace_id: TraceId) -> Self {
+        Self(PurgeTargetKind::LegacyTrace(trace_id))
+    }
+
+    pub(crate) fn user_with_links(
+        user_id: &'a str,
+        mut exclusive_traces: HashSet<TraceId>,
+        mut erased_spans: HashSet<(TraceId, SpanId)>,
+    ) -> Result<Self> {
+        if user_id.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "DELETE USER requires a non-empty user_id".into(),
+            ));
         }
+        exclusive_traces.remove(&TraceId::ZERO);
+        erased_spans.retain(|(tid, sid)| !tid.is_zero() && !sid.is_zero());
+        Ok(Self(PurgeTargetKind::User {
+            user_id,
+            exclusive_traces,
+            erased_spans,
+        }))
+    }
+
+    pub(crate) fn trace(trace_id: TraceId) -> Result<Self> {
+        if trace_id.is_zero() {
+            return Err(DbError::InvalidArgument(
+                "PURGE TRACE requires a non-zero trace_id".into(),
+            ));
+        }
+        Ok(Self(PurgeTargetKind::Trace(trace_id)))
+    }
+
+    fn matches_user_or_trace(&self, user_id: &str, trace_id: Option<TraceId>) -> bool {
+        match &self.0 {
+            PurgeTargetKind::User {
+                user_id: uid,
+                exclusive_traces,
+                ..
+            } => {
+                if !user_id.is_empty() {
+                    user_id == *uid
+                } else {
+                    trace_id.is_some_and(|tid| !tid.is_zero() && exclusive_traces.contains(&tid))
+                }
+            }
+            PurgeTargetKind::LegacyUser(uid) => user_id == *uid,
+            PurgeTargetKind::Trace(tid) => trace_id.is_some_and(|t| !t.is_zero() && t == *tid),
+            PurgeTargetKind::LegacyTrace(tid) => trace_id == Some(*tid),
+        }
+    }
+
+    fn matches_trace(&self, trace_id: TraceId) -> bool {
+        if trace_id.is_zero() {
+            return false;
+        }
+        match &self.0 {
+            PurgeTargetKind::User {
+                exclusive_traces, ..
+            } => exclusive_traces.contains(&trace_id),
+            PurgeTargetKind::LegacyUser(_) | PurgeTargetKind::LegacyTrace(_) => false,
+            PurgeTargetKind::Trace(tid) => trace_id == *tid,
+        }
+    }
+
+    fn matches_trace_or_span(&self, trace_id: TraceId, span_id: Option<SpanId>) -> bool {
+        if trace_id.is_zero() {
+            return false;
+        }
+        match &self.0 {
+            PurgeTargetKind::User {
+                exclusive_traces,
+                erased_spans,
+                ..
+            } => {
+                exclusive_traces.contains(&trace_id)
+                    || span_id.is_some_and(|sid| !sid.is_zero() && erased_spans.contains(&(trace_id, sid)))
+            }
+            PurgeTargetKind::LegacyUser(_) | PurgeTargetKind::LegacyTrace(_) => false,
+            PurgeTargetKind::Trace(tid) => trace_id == *tid,
+        }
+    }
+
+    fn matches_sensor_frame(&self, frame: &SensorFrame) -> bool {
+        if let PurgeTargetKind::User { user_id, .. } = &self.0
+            && let Some(owner) = frame.attributes.get("user_id").and_then(JsonValue::as_str)
+            && !owner.is_empty()
+        {
+            return owner == *user_id;
+        }
+        self.matches_trace(frame.trace_id)
+    }
+
+    /// Dataset items match ONLY through a real non-zero `source_trace_id`, never an empty owner.
+    fn matches_dataset_item(&self, item: &DatasetItem) -> bool {
+        let Some(tid) = item.source_trace_id.filter(|t| !t.is_zero()) else {
+            return false;
+        };
+        self.matches_trace_or_span(tid, item.source_span_id)
+    }
+
+    fn matches_experiment(&self, exp: &Experiment) -> bool {
+        if let PurgeTargetKind::User { user_id, .. } = &self.0
+            && let Some(owner) = exp.config.get("user_id").and_then(JsonValue::as_str)
+            && !owner.is_empty()
+        {
+            return owner == *user_id;
+        }
+        for key in ["trace_id", "source_trace_id"] {
+            if let Some(raw) = exp.config.get(key).and_then(JsonValue::as_str)
+                && !raw.is_empty()
+            {
+                let (tid, _) = TraceId::parse_lossless(raw);
+                if self.matches_trace(tid) {
+                    return true;
+                }
+            }
+        }
+        if let Some(arr) = exp.config.get("trace_ids").and_then(JsonValue::as_array) {
+            let mut found_real = false;
+            let mut all_match = true;
+            for v in arr {
+                if let Some(raw) = v.as_str()
+                    && !raw.is_empty()
+                {
+                    let (tid, _) = TraceId::parse_lossless(raw);
+                    if !tid.is_zero() {
+                        found_real = true;
+                        if !self.matches_trace(tid) {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if found_real && all_match {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Exact item identity removed from a [`DatasetSnapshot`] without tombstoning unrelated items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DatasetItemRemoval {
+    pub(crate) item_id: String,
+    pub(crate) source_trace_id: TraceId,
+    pub(crate) source_span_id: Option<SpanId>,
+}
+
+impl DatasetItemRemoval {
+    pub(crate) fn matches_item(&self, item: &DatasetItem) -> bool {
+        !self.source_trace_id.is_zero()
+            && item.item_id == self.item_id
+            && item.source_trace_id == Some(self.source_trace_id)
+            && item.source_span_id == self.source_span_id
+    }
+}
+
+/// Per-item rewrite of a [`DatasetSnapshot`] at a monotonic LSM version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DatasetSnapshotRewrite {
+    pub(crate) key: String,
+    pub(crate) version_ns: u64,
+    pub(crate) removed_items: Vec<DatasetItemRemoval>,
+}
+
+/// Complete Eval LSM purge plan: composite key tombstones plus per-item dataset rewrites.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PurgePlan {
+    pub(crate) tombstones: Vec<(String, u64)>,
+    pub(crate) dataset_rewrites: Vec<DatasetSnapshotRewrite>,
+}
+
+/// WAL write positions used during startup replay to distinguish pre-purge rows
+/// (including pre-purge rows whose version exceeds the purge floor) from writes made
+/// strictly after the purge LSN.
+pub(crate) struct EvalReplayPositions<'a> {
+    pub(crate) latest_write_lsn: &'a HashMap<String, u64>,
+    pub(crate) purge_lsn: u64,
+}
+
+impl EvalReplayPositions<'_> {
+    pub(crate) fn written_after_purge(&self, composite_key: &str) -> bool {
+        self.latest_write_lsn
+            .get(composite_key)
+            .is_some_and(|&lsn| lsn > self.purge_lsn)
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum PurgeVersion {
+pub(crate) enum PurgeVersion<'a> {
     Erase(u64),
-    // A legacy WAL record has no key list. SSTs visible at startup can already
-    // contain later writes, so never take their successor during recovery.
-    LegacyReplay(u64),
+    /// Startup replay of a legacy V1/V2 purge record without a key list. Uses WAL write
+    /// positions to tell pre-purge rows (even with high/future versions) apart from rows
+    /// written after `purge_lsn`.
+    LegacyReplay {
+        floor: u64,
+        positions: Option<&'a EvalReplayPositions<'a>>,
+    },
 }
 
-impl PurgeVersion {
-    fn for_entry(self, entry: &LsmEntry) -> u64 {
+impl PurgeVersion<'_> {
+    /// Compute the erasure version for `entry` at `composite_key`.
+    /// `memtable_entry` is the live entry in the active memtable (if any), which during
+    /// sequential WAL replay contains ONLY writes at `lsn <= purge_lsn` and NEVER future
+    /// SST writes. A live memtable entry is ALWAYS erased above its version so a later
+    /// post-purge write with an older version can never resurrect pre-purge data.
+    fn for_entry(
+        self,
+        composite_key: &str,
+        entry: &LsmEntry,
+        memtable_entry: Option<&LsmEntry>,
+    ) -> u64 {
         match self {
             Self::Erase(floor) => entry.erasure_version(floor),
-            Self::LegacyReplay(ver) => ver,
+            Self::LegacyReplay {
+                floor,
+                positions: Some(pos),
+            } => {
+                if let Some(mem) = memtable_entry.filter(|e| !e.deleted) {
+                    // Written at or before `purge_lsn` in this WAL replay: always beat it.
+                    let base = mem.erasure_version(floor);
+                    if pos.written_after_purge(composite_key) {
+                        base
+                    } else {
+                        base.max(entry.erasure_version(floor))
+                    }
+                } else if pos.written_after_purge(composite_key) {
+                    // Entry exists only in an SST and a write at `lsn > purge_lsn` follows:
+                    // apply the purge floor (never skip!) without raising above a later SST row.
+                    floor
+                } else {
+                    // SST-only entry with no write after `purge_lsn`: guaranteed pre-purge.
+                    entry.erasure_version(floor)
+                }
+            }
+            Self::LegacyReplay {
+                floor,
+                positions: None,
+            } => floor,
         }
     }
 }
@@ -649,6 +897,42 @@ pub(crate) struct KeyedSnapshotRow {
     key: String,
     version_ns: u64,
     payload: Option<Vec<u8>>,
+}
+
+/// One validated operation decoded from a keyed snapshot chunk before mutating storage.
+pub(crate) enum SnapshotKeyOp {
+    Put {
+        ns: LsmNamespace,
+        key: String,
+        leader_version: Option<u64>,
+        score_version: Option<u64>,
+        payload: Vec<u8>,
+    },
+    PutUserTable {
+        key: String,
+        leader_version: Option<u64>,
+        table: Box<UserTable>,
+    },
+    Delete {
+        ns: LsmNamespace,
+        key: String,
+        leader_version: u64,
+    },
+}
+
+/// Validated keyed snapshot payload ready for pre-delete blob capture and LSM application.
+pub(crate) struct ParsedSnapshotKeys {
+    non_empty: bool,
+    ops: Vec<SnapshotKeyOp>,
+}
+
+impl ParsedSnapshotKeys {
+    pub(crate) fn deleted_keys(&self) -> impl Iterator<Item = (LsmNamespace, &str)> {
+        self.ops.iter().filter_map(|op| match op {
+            SnapshotKeyOp::Delete { ns, key, .. } => Some((*ns, key.as_str())),
+            SnapshotKeyOp::Put { .. } | SnapshotKeyOp::PutUserTable { .. } => None,
+        })
+    }
 }
 
 /// Append the version list for the rows of one keyed snapshot chunk and close its array.
@@ -1598,6 +1882,17 @@ impl EvalLsmLinkedSnapshot {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
+enum LiveUserTableState {
+    Live(LiveUserTable),
+    Deleted(u64),
+}
+
+struct CachedUserTable {
+    state: LiveUserTableState,
+    dirty: bool,
+}
+
 pub struct EvalLsmStore {
     dir: PathBuf,
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
@@ -1610,6 +1905,10 @@ pub struct EvalLsmStore {
     next_sst_id: u64,
     /// O(1) cache of appended chunk counts per `track_id` to eliminate O(N^2) MediaTrack rewrites.
     media_chunk_counts: HashMap<String, u32>,
+    /// Live in-memory relational `UserTable` overlay so row-delta mutations never deserialize or
+    /// re-encode whole tables on every statement; whole-table snapshots materialize on flush/export.
+    /// Ordered by lowercase table name so paged keyed-snapshot scans stay strictly bounded.
+    user_tables: BTreeMap<String, CachedUserTable>,
     key_ring: Option<KeyRing>,
     /// Pending remote SSTs recorded in LSM_MANIFEST before an ObjectStore is attached.
     pending_remote: Vec<ManifestEvalSstEntry>,
@@ -1730,6 +2029,7 @@ impl EvalLsmStore {
             ssts,
             next_sst_id,
             media_chunk_counts: HashMap::new(),
+            user_tables: BTreeMap::new(),
             key_ring,
             pending_remote,
             tde_retired_remote: Vec::new(),
@@ -2359,6 +2659,7 @@ impl EvalLsmStore {
     }
 
     pub(crate) fn flush_inner(&mut self, auto_compact: bool) -> Result<bool> {
+        self.materialize_dirty_user_tables_to_memtable();
         if self.memtable.is_empty() {
             return Ok(false);
         }
@@ -2425,7 +2726,8 @@ impl EvalLsmStore {
         let keep_tombstones = self.retain_raft_tombstones
             || local_count != self.ssts.len()
             || !self.pending_remote.is_empty()
-            || !self.memtable.is_empty();
+            || !self.memtable.is_empty()
+            || self.has_dirty_user_tables();
         local.sort_unstable_by(|a, b| a.min_key.cmp(&b.min_key));
         let mut runs: Vec<Vec<SstMeta>> = Vec::new();
         let mut selected = Vec::new();
@@ -2687,6 +2989,8 @@ impl EvalLsmStore {
             if !k.starts_with(&full_prefix) {
                 break;
             }
+            #[cfg(test)]
+            add_snapshot_scan_bytes_read(k.len() + entry.payload.len());
             match merged.get(k) {
                 Some(curr) if curr.version_ns > entry.version_ns => {}
                 _ => {
@@ -2705,8 +3009,9 @@ impl EvalLsmStore {
     /// Each SST and the memtable contribute at most `max_keys` keys, or fewer once
     /// `max_source_bytes` of key and payload has been read from that source. A source cut short
     /// ends the page at the last key read from it, so every key in the page was merged from
-    /// every revision any source holds. Sources merge in the order and with the tie rule of
-    /// [`Self::merged_prefix`], so the pages of one unchanged store list exactly its entries.
+    /// every revision any source holds. Sources merge with the exact LWW and newest-source tie
+    /// rule of [`Self::merged_prefix`] (newest SST wins equal-`version_ns` ties, and memtable
+    /// beats all SSTs), so the pages of one unchanged store list exactly its entries.
     fn merged_prefix_page(
         &self,
         full_prefix: &str,
@@ -2716,20 +3021,42 @@ impl EvalLsmStore {
     ) -> Result<(Vec<(String, LsmEntry)>, bool)> {
         let max_keys = max_keys.max(1);
         let max_source_bytes = max_source_bytes.max(1);
-        let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
+        // Track `(entry, source_rank)` where SSTs carry their index in `self.ssts` (oldest = 0,
+        // newest = `self.ssts.len() - 1`) and the active memtable carries `usize::MAX`. This lets
+        // us visit SSTs in `min_key` order for zero-I/O disjoint-SST early-stop while still
+        // breaking equal-`version_ns` ties identically to `merged_prefix`, `get_exact_revision`,
+        // and compaction's `HeapItem` (newest SST wins, memtable beats all SSTs).
+        let mut merged: BTreeMap<String, (LsmEntry, usize)> = BTreeMap::new();
         // Smallest last key over the sources that were cut short.
         let mut bound: Option<String> = None;
-        let merge = |merged: &mut BTreeMap<String, LsmEntry>, k: String, entry: LsmEntry| {
+        let merge = |merged: &mut BTreeMap<String, (LsmEntry, usize)>,
+                     k: String,
+                     entry: LsmEntry,
+                     source_rank: usize| {
             match merged.get(&k) {
-                Some(curr) if curr.version_ns > entry.version_ns => {}
+                Some((curr, curr_rank))
+                    if curr.version_ns > entry.version_ns
+                        || (curr.version_ns == entry.version_ns && *curr_rank > source_rank) => {}
                 _ => {
-                    merged.insert(k, entry);
+                    merged.insert(k, (entry, source_rank));
                 }
             }
         };
         let after = |k: &str| start_after.is_none_or(|a| k > a);
 
-        for sst in &self.ssts {
+        // Visit SSTs ordered by `min_key` (breaking ties by oldest-to-newest `sst_idx`) so the
+        // earliest overlapping SST establishes the tightest `bound` first and later SSTs with
+        // `min_key > bound` are skipped with zero I/O.
+        let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
+        sst_order.sort_by(|&a, &b| {
+            self.ssts[a]
+                .min_key
+                .cmp(&self.ssts[b].min_key)
+                .then_with(|| a.cmp(&b))
+        });
+        let mut merged_bytes = 0usize;
+        for sst_idx in sst_order {
+            let sst = &self.ssts[sst_idx];
             if !sst.max_key.is_empty() && sst.max_key.as_str() < full_prefix {
                 continue;
             }
@@ -2742,6 +3069,26 @@ impl EvalLsmStore {
             if !sst.max_key.is_empty() && !after(sst.max_key.as_str()) {
                 continue;
             }
+            if let Some(ref b) = bound
+                && !sst.min_key.is_empty()
+                && sst.min_key.as_str() > b.as_str()
+            {
+                continue;
+            }
+            // If we already buffered >= max_source_bytes and this SST starts strictly past our
+            // highest buffered key, it cannot override any buffered key and we already have a full
+            // page — cut at the highest buffered key and stop scanning later SSTs!
+            if merged_bytes >= max_source_bytes
+                && !sst.min_key.is_empty()
+                && let Some((last_k, _)) = merged.last_key_value()
+                && sst.min_key.as_str() > last_k.as_str()
+            {
+                let cut_k = last_k.clone();
+                if bound.as_ref().is_none_or(|b| cut_k < *b) {
+                    bound = Some(cut_k);
+                }
+                break;
+            }
             let mut taken = 0usize;
             let mut bytes = 0usize;
             let mut last: Option<String> = None;
@@ -2751,23 +3098,50 @@ impl EvalLsmStore {
                 full_prefix,
                 start_after,
                 self.key_ring.as_ref(),
-                |k, entry| {
-                    if !k.starts_with(full_prefix) {
-                        // Past the prefix: nothing later in this SST matches.
-                        return Ok(k.as_str() < full_prefix);
+                |event| match event {
+                    SstScanEvent::BeforeBlock(blk_min_key) => {
+                        if !blk_min_key.starts_with(full_prefix) && blk_min_key > full_prefix {
+                            return Ok(false);
+                        }
+                        if let Some(ref b) = bound
+                            && blk_min_key > b.as_str()
+                        {
+                            return Ok(false);
+                        }
+                        if taken >= max_keys || bytes >= max_source_bytes {
+                            // `max_keys >= 1` and `max_source_bytes >= 1`, so an earlier block
+                            // already yielded a matching key `< blk_min_key`; reading this block
+                            // would immediately cut, so cut here without extra disk or LZ4 I/O.
+                            cut = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
                     }
-                    if !after(k.as_str()) {
-                        return Ok(true);
+                    SstScanEvent::Entry(k, entry) => {
+                        if !k.starts_with(full_prefix) {
+                            // Past the prefix: nothing later in this SST matches.
+                            return Ok(k.as_str() < full_prefix);
+                        }
+                        if !after(k.as_str()) {
+                            return Ok(true);
+                        }
+                        if let Some(ref b) = bound
+                            && k.as_str() > b.as_str()
+                        {
+                            return Ok(false);
+                        }
+                        if taken >= max_keys || bytes >= max_source_bytes {
+                            cut = true;
+                            return Ok(false);
+                        }
+                        taken += 1;
+                        let entry_bytes = k.len() + entry.payload.len();
+                        bytes = bytes.saturating_add(entry_bytes);
+                        merged_bytes = merged_bytes.saturating_add(entry_bytes);
+                        last = Some(k.clone());
+                        merge(&mut merged, k, entry, sst_idx);
+                        Ok(true)
                     }
-                    if taken >= max_keys || bytes >= max_source_bytes {
-                        cut = true;
-                        return Ok(false);
-                    }
-                    taken += 1;
-                    bytes = bytes.saturating_add(k.len() + entry.payload.len());
-                    last = Some(k.clone());
-                    merge(&mut merged, k, entry);
-                    Ok(true)
                 },
             )?;
             if cut
@@ -2789,13 +3163,20 @@ impl EvalLsmStore {
             if !k.starts_with(full_prefix) {
                 break;
             }
+            if let Some(ref b) = bound
+                && k.as_str() > b.as_str()
+            {
+                break;
+            }
             if taken >= max_keys || bytes >= max_source_bytes {
                 cut = true;
                 break;
             }
             bytes = bytes.saturating_add(k.len() + entry.payload.len());
+            #[cfg(test)]
+            add_snapshot_scan_bytes_read(k.len() + entry.payload.len());
             last = Some(k.clone());
-            merge(&mut merged, k.clone(), entry.clone());
+            merge(&mut merged, k.clone(), entry.clone(), usize::MAX);
         }
         if cut
             && let Some(last) = last
@@ -2809,12 +3190,22 @@ impl EvalLsmStore {
             Some(b) => merged
                 .into_iter()
                 .take_while(|(k, _)| k.as_str() <= b.as_str())
+                .map(|(k, (e, _))| (k, e))
                 .collect(),
-            None => merged.into_iter().collect(),
+            None => merged.into_iter().map(|(k, (e, _))| (k, e)).collect(),
         };
         if page.len() > max_keys {
             page.truncate(max_keys);
             more = true;
+        }
+        let mut page_bytes = 0usize;
+        for (i, (k, entry)) in page.iter().enumerate() {
+            if i > 0 && page_bytes >= max_source_bytes {
+                page.truncate(i);
+                more = true;
+                break;
+            }
+            page_bytes = page_bytes.saturating_add(k.len() + entry.payload.len());
         }
         Ok((page, more))
     }
@@ -2901,7 +3292,7 @@ impl EvalLsmStore {
     pub(crate) fn plan_score_purge(
         &self,
         tid: TraceId,
-        version: PurgeVersion,
+        version: PurgeVersion<'_>,
         keys: &mut Vec<(String, u64)>,
     ) -> Result<()> {
         if matches!(version, PurgeVersion::Erase(_)) {
@@ -2914,13 +3305,14 @@ impl EvalLsmStore {
         let prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
         for (key, entry) in self.merged_prefix(prefix, Some(&filter))? {
             if !entry.deleted {
-                keys.push((key, version.for_entry(&entry)));
+                let ver = version.for_entry(&key, &entry, self.memtable.get(&key));
+                keys.push((key, ver));
             }
         }
         Ok(())
     }
 
-    fn ensure_purge_ready(&self) -> Result<()> {
+    pub(crate) fn ensure_purge_ready(&self) -> Result<()> {
         if !self.pending_remote.is_empty() {
             // A transient mount failure must not be acknowledged as a deterministic Raft error.
             return Err(DbError::Storage(
@@ -2930,16 +3322,39 @@ impl EvalLsmStore {
         Ok(())
     }
 
-    pub(crate) fn plan_purge(
-        &self,
-        target: PurgeTarget<'_>,
-        version: PurgeVersion,
-    ) -> Result<Vec<(String, u64)>> {
-        let mut keys = Vec::new();
-        match target {
-            PurgeTarget::User(_) if matches!(version, PurgeVersion::Erase(_)) => self.ensure_purge_ready()?,
-            PurgeTarget::Trace(tid) => self.plan_score_purge(tid, version, &mut keys)?,
-            PurgeTarget::User(_) => {}
+    /// Returns `true` when any live Eval LSM entry could require trace/span-link resolution
+    /// (or extended-namespace tombstones / dataset rewrites) during `DELETE USER`.
+    /// When this returns `false` alongside `score_count_bound_for_purge() == 0`, the purge plan
+    /// depends solely on `user_id` equality over legacy namespaces, so `DELETE USER` can commit
+    /// its durable `GdprPurgeUser` WAL record before scanning cold columnar segments.
+    pub(crate) fn has_trace_linked_purge_candidates(&self) -> Result<bool> {
+        for ns in [
+            LsmNamespace::Experiment,
+            LsmNamespace::Checkpoint,
+            LsmNamespace::RlSignal,
+            LsmNamespace::SensorFrame,
+            LsmNamespace::PlanGraph,
+        ] {
+            if self
+                .merged_prefix(Self::composite_key(ns, ""), None)?
+                .values()
+                .any(|e| !e.deleted)
+            {
+                return Ok(true);
+            }
+        }
+        for (_, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None)? {
+            if entry.deleted {
+                continue;
+            }
+            let ds = DatasetSnapshot::decode_bin(&entry.payload)?;
+            if ds
+                .items
+                .iter()
+                .any(|item| item.source_trace_id.is_some_and(|t| !t.is_zero()))
+            {
+                return Ok(true);
+            }
         }
         for ns in [
             LsmNamespace::Memory,
@@ -2947,7 +3362,88 @@ impl EvalLsmStore {
             LsmNamespace::ComputerAction,
             LsmNamespace::VoiceSession,
             LsmNamespace::VoiceTurn,
+            LsmNamespace::MediaTrack,
         ] {
+            for (_, entry) in self.merged_prefix(Self::composite_key(ns, ""), None)? {
+                if entry.deleted {
+                    continue;
+                }
+                let bytes = &entry.payload;
+                let unattributed_trace_linked = match ns {
+                    LsmNamespace::Memory => {
+                        let m = MemoryRecord::decode_bin(bytes)?;
+                        m.user_id.is_empty() && m.source_trace_id.is_some_and(|t| !t.is_zero())
+                    }
+                    LsmNamespace::MediaAsset => {
+                        let a = MediaAsset::decode_bin(bytes)?;
+                        a.user_id.is_empty() && !a.trace_id.is_zero()
+                    }
+                    LsmNamespace::ComputerAction => {
+                        let c = ComputerAction::decode_bin(bytes)?;
+                        c.user_id.is_empty() && !c.trace_id.is_zero()
+                    }
+                    LsmNamespace::VoiceSession => {
+                        let s = VoiceSession::decode_bin(bytes)?;
+                        s.user_id.is_empty() && !s.trace_id.is_zero()
+                    }
+                    LsmNamespace::VoiceTurn => {
+                        let t = VoiceTurn::decode_bin(bytes)?;
+                        t.user_id.is_empty() && !t.trace_id.is_zero()
+                    }
+                    LsmNamespace::MediaTrack => {
+                        let t = MediaTrack::decode_bin(bytes)?;
+                        t.user_id.is_empty() && !t.trace_id.is_zero()
+                    }
+                    _ => unreachable!(),
+                };
+                if unattributed_trace_linked {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn plan_purge_with_scope(
+        &self,
+        target: &PurgeTarget<'_>,
+        version: PurgeVersion<'_>,
+        include_trace_linked: bool,
+    ) -> Result<PurgePlan> {
+        let mut plan = PurgePlan::default();
+        match &target.0 {
+            PurgeTargetKind::User { .. } | PurgeTargetKind::LegacyUser(_)
+                if matches!(version, PurgeVersion::Erase(_)) =>
+            {
+                self.ensure_purge_ready()?
+            }
+            PurgeTargetKind::Trace(tid) | PurgeTargetKind::LegacyTrace(tid) => {
+                self.plan_score_purge(*tid, version, &mut plan.tombstones)?
+            }
+            PurgeTargetKind::User { .. } | PurgeTargetKind::LegacyUser(_) => {}
+        }
+        let namespaces: &[LsmNamespace] = if include_trace_linked {
+            &[
+                LsmNamespace::Memory,
+                LsmNamespace::MediaAsset,
+                LsmNamespace::ComputerAction,
+                LsmNamespace::VoiceSession,
+                LsmNamespace::VoiceTurn,
+                LsmNamespace::PlanGraph,
+                LsmNamespace::SensorFrame,
+                LsmNamespace::RlSignal,
+                LsmNamespace::Experiment,
+            ]
+        } else {
+            &[
+                LsmNamespace::Memory,
+                LsmNamespace::MediaAsset,
+                LsmNamespace::ComputerAction,
+                LsmNamespace::VoiceSession,
+                LsmNamespace::VoiceTurn,
+            ]
+        };
+        for &ns in namespaces {
             for (key, entry) in self.merged_prefix(Self::composite_key(ns, ""), None)? {
                 if entry.deleted {
                     continue;
@@ -2956,33 +3452,123 @@ impl EvalLsmStore {
                 let matches = match ns {
                     LsmNamespace::Memory => {
                         let m = MemoryRecord::decode_bin(bytes)?;
-                        target.matches(&m.user_id, m.source_trace_id)
+                        target.matches_user_or_trace(&m.user_id, m.source_trace_id)
                     }
                     LsmNamespace::MediaAsset => {
                         let a = MediaAsset::decode_bin(bytes)?;
-                        target.matches(&a.user_id, Some(a.trace_id))
+                        target.matches_user_or_trace(&a.user_id, Some(a.trace_id))
                     }
                     LsmNamespace::ComputerAction => {
                         let c = ComputerAction::decode_bin(bytes)?;
-                        target.matches(&c.user_id, Some(c.trace_id))
+                        target.matches_user_or_trace(&c.user_id, Some(c.trace_id))
                     }
                     LsmNamespace::VoiceSession => {
                         let s = VoiceSession::decode_bin(bytes)?;
-                        target.matches(&s.user_id, Some(s.trace_id))
+                        target.matches_user_or_trace(&s.user_id, Some(s.trace_id))
                     }
                     LsmNamespace::VoiceTurn => {
                         let t = VoiceTurn::decode_bin(bytes)?;
-                        target.matches(&t.user_id, Some(t.trace_id))
+                        target.matches_user_or_trace(&t.user_id, Some(t.trace_id))
+                    }
+                    LsmNamespace::PlanGraph => {
+                        let p = PlanGraph::decode_bin(bytes)?;
+                        target.matches_trace(p.trace_id)
+                    }
+                    LsmNamespace::SensorFrame => {
+                        let f = SensorFrame::decode_bin(bytes)?;
+                        target.matches_sensor_frame(&f)
+                    }
+                    LsmNamespace::RlSignal => {
+                        let s = RlSignal::decode_bin(bytes)?;
+                        target.matches_trace_or_span(s.trace_id, s.span_id)
+                    }
+                    LsmNamespace::Experiment => {
+                        let e = Experiment::decode_bin(bytes)?;
+                        target.matches_experiment(&e)
                     }
                     _ => unreachable!(),
                 };
                 if matches {
-                    keys.push((key, version.for_entry(&entry)));
+                    let ver = version.for_entry(&key, &entry, self.memtable.get(&key));
+                    plan.tombstones.push((key, ver));
                 }
             }
         }
-        self.plan_track_purge(target, version, &mut keys)?;
-        Ok(keys)
+        self.plan_track_purge(target, version, &mut plan.tombstones)?;
+        if include_trace_linked {
+            self.plan_dataset_purge(target, version, &mut plan.dataset_rewrites)?;
+        }
+        Ok(plan)
+    }
+
+    fn plan_dataset_purge(
+        &self,
+        target: &PurgeTarget<'_>,
+        version: PurgeVersion<'_>,
+        rewrites: &mut Vec<DatasetSnapshotRewrite>,
+    ) -> Result<()> {
+        for (key, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None)? {
+            if entry.deleted {
+                continue;
+            }
+            let ds = DatasetSnapshot::decode_bin(&entry.payload)?;
+            let mut removed_items = Vec::new();
+            for item in &ds.items {
+                if target.matches_dataset_item(item)
+                    && let Some(tid) = item.source_trace_id.filter(|t| !t.is_zero())
+                {
+                    let removal = DatasetItemRemoval {
+                        item_id: item.item_id.clone(),
+                        source_trace_id: tid,
+                        source_span_id: item.source_span_id,
+                    };
+                    if !removed_items.contains(&removal) {
+                        removed_items.push(removal);
+                    }
+                }
+            }
+            if !removed_items.is_empty() {
+                let rewrite_ver = version.for_entry(&key, &entry, self.memtable.get(&key));
+                rewrites.push(DatasetSnapshotRewrite {
+                    key,
+                    version_ns: rewrite_ver,
+                    removed_items,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Materialize the rewritten [`DatasetSnapshot`]s for `rewrites` (with `created_ns` set to
+    /// `rewrite.version_ns`) so they can be logged durably as standard `WalRecordType::DatasetSnapshot`
+    /// records readable by all builds.
+    pub(crate) fn build_rewritten_datasets(
+        &self,
+        rewrites: &[DatasetSnapshotRewrite],
+    ) -> Result<Vec<DatasetSnapshot>> {
+        let mut out = Vec::with_capacity(rewrites.len());
+        for rewrite in rewrites {
+            let Some(raw_key) = rewrite.key.strip_prefix(DATASET_NS_PREFIX) else {
+                return Err(DbError::Corruption(
+                    "dataset rewrite key missing Dataset namespace prefix".into(),
+                ));
+            };
+            let Some(entry) = self.get_exact_entry(LsmNamespace::Dataset, raw_key)? else {
+                continue;
+            };
+            if entry.version_ns > rewrite.version_ns {
+                continue;
+            }
+            let mut ds = DatasetSnapshot::decode_bin(&entry.payload)?;
+            let before = ds.items.len();
+            ds.items
+                .retain(|item| !rewrite.removed_items.iter().any(|r| r.matches_item(item)));
+            if ds.items.len() < before {
+                ds.created_ns = rewrite.version_ns;
+                out.push(ds);
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn apply_purge(&mut self, keys: Vec<(String, u64)>) -> Result<usize> {
@@ -3000,60 +3586,99 @@ impl EvalLsmStore {
         Ok(deleted)
     }
 
-    /// Track and chunk puts stamp the local clock even during replay. If a replayed put
-    /// acquired a higher version, apply the same successor rule, only to logged keys.
-    pub(crate) fn replay_purge(
+    pub(crate) fn apply_purge_plan(&mut self, plan: PurgePlan) -> Result<usize> {
+        let mut deleted = self.apply_purge(plan.tombstones)?;
+        for rewrite in &plan.dataset_rewrites {
+            deleted += self.apply_dataset_rewrite(rewrite)?;
+        }
+        Ok(deleted)
+    }
+
+    fn apply_dataset_rewrite(&mut self, rewrite: &DatasetSnapshotRewrite) -> Result<usize> {
+        let Some(raw_key) = rewrite.key.strip_prefix(DATASET_NS_PREFIX) else {
+            return Err(DbError::Corruption(
+                "dataset rewrite key missing Dataset namespace prefix".into(),
+            ));
+        };
+        let Some(entry) = self.get_exact_entry(LsmNamespace::Dataset, raw_key)? else {
+            return Ok(0);
+        };
+        // Never overwrite a strictly newer snapshot revision.
+        if entry.version_ns > rewrite.version_ns {
+            return Ok(0);
+        }
+        let mut ds = DatasetSnapshot::decode_bin(&entry.payload)?;
+        let before = ds.items.len();
+        ds.items
+            .retain(|item| !rewrite.removed_items.iter().any(|r| r.matches_item(item)));
+        let removed = before - ds.items.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        ds.created_ns = rewrite.version_ns;
+        self.put_raw(
+            LsmNamespace::Dataset,
+            raw_key,
+            rewrite.version_ns,
+            ds.encode_bin(),
+        )?;
+        Ok(removed)
+    }
+
+    /// Replay a logged purge plan in exact WAL LSN order. Never skips a tombstone or
+    /// dataset rewrite based on later WAL LSNs: any live memtable entry was replayed at
+    /// `lsn <= purge_lsn` and is always erased above its version, while SST-only entries
+    /// with a post-purge write keep the logged floor so a later SST write is not hidden.
+    pub(crate) fn replay_purge_plan(
         &mut self,
-        target: PurgeTarget<'_>,
-        mut keys: Vec<(String, u64)>,
+        target: &PurgeTarget<'_>,
+        mut plan: PurgePlan,
+        positions: Option<&EvalReplayPositions<'_>>,
     ) -> Result<()> {
-        let mut tracks = Vec::new();
-        let mut chunks = HashMap::new();
-        for (key, version) in &mut keys {
-            if key.starts_with(TRACK_NS_PREFIX) {
-                tracks.push((key.as_str(), version));
-            } else if key.starts_with(CHUNK_NS_PREFIX) {
-                chunks.insert(key.as_str(), version);
-            }
-        }
-        if !tracks.is_empty() {
-            let current = self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None)?;
-            for (key, logged) in tracks {
-                if let Some(entry) = current.get(key).filter(|e| !e.deleted) {
+        for (key, version) in &mut plan.tombstones {
+            let written_after = positions.is_some_and(|p| p.written_after_purge(key));
+            if let Some(track_id) = key.strip_prefix(TRACK_NS_PREFIX) {
+                let candidate = if let Some(mem) = self.memtable.get(key.as_str()).filter(|e| !e.deleted) {
+                    Some(mem.clone())
+                } else if !written_after {
+                    self.get_exact_entry(LsmNamespace::MediaTrack, track_id)?
+                } else {
+                    None
+                };
+                if let Some(entry) = candidate {
                     let track = MediaTrack::decode_bin(&entry.payload)?;
-                    if !target.matches(&track.user_id, Some(track.trace_id)) {
-                        continue;
-                    }
-                    // A higher event timestamp is a newer write already in an SST,
-                    // not a WAL put that acquired a fresh wall-clock version.
-                    if entry.version_ns > track.start_ns {
-                        *logged = entry.erasure_version(*logged);
+                    let owner_matches = track.user_id.is_empty()
+                        || target.matches_user_or_trace(&track.user_id, Some(track.trace_id));
+                    if owner_matches && entry.version_ns >= *version {
+                        *version = entry.erasure_version(*version);
                     }
                 }
-                // A previous flush can already hide the parent but not a re-timed chunk.
-                if !chunks.is_empty() {
-                    let prefix = format!("{CHUNK_NS_PREFIX}{}:", &key[TRACK_NS_PREFIX.len()..]);
-                    for (chunk, child) in self.merged_prefix(prefix, None)? {
-                        if !child.deleted
-                            && let Some(version) = chunks.remove(chunk.as_str())
-                            && child.version_ns >= *version
-                            && child.version_ns > MediaChunkRef::decode_bin(&child.payload)?.timestamp_ns
-                        {
-                            *version = child.erasure_version(*version);
-                        }
-                    }
+            } else if let Some(chunk_key) = key.strip_prefix(CHUNK_NS_PREFIX) {
+                let candidate = if let Some(mem) = self.memtable.get(key.as_str()).filter(|e| !e.deleted) {
+                    Some(mem.clone())
+                } else if !written_after {
+                    self.get_exact_entry(LsmNamespace::MediaChunk, chunk_key)?
+                } else {
+                    None
+                };
+                if let Some(child) = candidate
+                    && child.version_ns >= *version
+                {
+                    *version = child.erasure_version(*version);
                 }
             }
         }
-        drop(chunks);
-        self.apply_purge(keys)?;
+        self.apply_purge(plan.tombstones)?;
+        for rewrite in &plan.dataset_rewrites {
+            self.apply_dataset_rewrite(rewrite)?;
+        }
         Ok(())
     }
 
     fn plan_track_purge(
         &self,
-        target: PurgeTarget<'_>,
-        version: PurgeVersion,
+        target: &PurgeTarget<'_>,
+        version: PurgeVersion<'_>,
         keys: &mut Vec<(String, u64)>,
     ) -> Result<()> {
         for (key, entry) in self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None)? {
@@ -3061,7 +3686,7 @@ impl EvalLsmStore {
                 continue;
             }
             let track = MediaTrack::decode_bin(&entry.payload)?;
-            if !target.matches(&track.user_id, Some(track.trace_id)) {
+            if !target.matches_user_or_trace(&track.user_id, Some(track.trace_id)) {
                 continue;
             }
             let mut prefix = Self::composite_key(LsmNamespace::MediaChunk, &track.track_id);
@@ -3070,10 +3695,12 @@ impl EvalLsmStore {
             for (chunk, child) in self.merged_prefix(prefix, None)? {
                 // Track IDs may themselves contain colons. Only delete direct children.
                 if !child.deleted && !chunk[prefix_len..].contains(':') {
-                    keys.push((chunk, version.for_entry(&child)));
+                    let ver = version.for_entry(&chunk, &child, self.memtable.get(&chunk));
+                    keys.push((chunk, ver));
                 }
             }
-            keys.push((key, version.for_entry(&entry)));
+            let ver = version.for_entry(&key, &entry, self.memtable.get(&key));
+            keys.push((key, ver));
         }
         Ok(())
     }
@@ -4291,6 +4918,13 @@ impl EvalLsmStore {
             .collect()
     }
 
+    pub(crate) fn get_checkpoint(&self, lsm_key: &str) -> Result<Option<ReplayCheckpoint>> {
+        match self.get_exact(LsmNamespace::Checkpoint, lsm_key)? {
+            Some(b) => Ok(Some(ReplayCheckpoint::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn put_generation(&mut self, generation: &PolicyGeneration) -> Result<()> {
         self.put_raw(
             LsmNamespace::Generation,
@@ -4373,6 +5007,20 @@ impl EvalLsmStore {
         rows.into_iter()
             .map(|(_, b)| SensorFrame::decode_bin(&b))
             .collect()
+    }
+
+    pub(crate) fn get_sensor_frame(&self, lsm_key: &str) -> Result<Option<SensorFrame>> {
+        match self.get_exact(LsmNamespace::SensorFrame, lsm_key)? {
+            Some(b) => Ok(Some(SensorFrame::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn get_media_asset(&self, lsm_key: &str) -> Result<Option<MediaAsset>> {
+        match self.get_exact(LsmNamespace::MediaAsset, lsm_key)? {
+            Some(b) => Ok(Some(MediaAsset::decode_bin(&b)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn put_plan(&mut self, plan: &PlanGraph) -> Result<()> {
@@ -4494,35 +5142,504 @@ impl EvalLsmStore {
         self.delete_raw(LsmNamespace::Checkpoint, lsm_key, version_ns)
     }
 
+    #[inline]
+    fn has_dirty_user_tables(&self) -> bool {
+        self.user_tables.values().any(|c| c.dirty)
+    }
+
+    #[inline]
+    fn dirty_user_table_count(&self) -> usize {
+        self.user_tables.values().filter(|c| c.dirty).count()
+    }
+
+    fn materialize_dirty_user_tables_to_memtable(&mut self) {
+        for (name, entry) in self.user_tables.iter_mut() {
+            if !entry.dirty {
+                continue;
+            }
+            let ck = Self::composite_key(LsmNamespace::UserTable, name);
+            match &entry.state {
+                LiveUserTableState::Live(live) => {
+                    let payload = live.table.encode_bin();
+                    let version_ns = live.table.updated_ns;
+                    let should_insert = match self.memtable.get(&ck) {
+                        Some(existing) => version_ns >= existing.version_ns,
+                        None => true,
+                    };
+                    if should_insert {
+                        self.memtable_bytes += ck.len() + payload.len() + 16;
+                        self.memtable.insert(
+                            ck,
+                            LsmEntry {
+                                version_ns,
+                                deleted: false,
+                                payload,
+                            },
+                        );
+                    }
+                }
+                LiveUserTableState::Deleted(version_ns) => {
+                    let version_ns = *version_ns;
+                    let should_insert = match self.memtable.get(&ck) {
+                        Some(existing) => version_ns >= existing.version_ns,
+                        None => true,
+                    };
+                    if should_insert {
+                        self.memtable_bytes += ck.len() + 16;
+                        self.memtable.insert(
+                            ck,
+                            LsmEntry {
+                                version_ns,
+                                deleted: true,
+                                payload: Vec::new(),
+                            },
+                        );
+                    }
+                }
+            }
+            entry.dirty = false;
+        }
+    }
+
+    fn load_user_table_into_cache(&mut self, low: &str) -> Result<()> {
+        if self.user_tables.contains_key(low) {
+            return Ok(());
+        }
+        if let Some(entry) = self.get_exact_revision(LsmNamespace::UserTable, low)? {
+            let state = if entry.deleted {
+                LiveUserTableState::Deleted(entry.version_ns)
+            } else {
+                let tbl = UserTable::decode_bin(&entry.payload)?;
+                LiveUserTableState::Live(LiveUserTable::from_user_table(tbl))
+            };
+            self.user_tables.insert(
+                low.to_string(),
+                CachedUserTable {
+                    state,
+                    dirty: false,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Return a shared reference to an already-cached live user table (zero cloning).
+    pub(crate) fn get_cached_live_user_table(&self, name: &str) -> Option<&LiveUserTable> {
+        let low = name.to_ascii_lowercase();
+        match self.user_tables.get(&low) {
+            Some(CachedUserTable {
+                state: LiveUserTableState::Live(live),
+                ..
+            }) => Some(live),
+            _ => None,
+        }
+    }
+
+    /// Ensure table `name` is loaded into the in-memory live cache and return a shared reference.
+    pub(crate) fn ensure_user_table_cached(&mut self, name: &str) -> Result<Option<&LiveUserTable>> {
+        let low = name.to_ascii_lowercase();
+        self.load_user_table_into_cache(&low)?;
+        Ok(match self.user_tables.get(&low) {
+            Some(CachedUserTable {
+                state: LiveUserTableState::Live(live),
+                ..
+            }) => Some(live),
+            _ => None,
+        })
+    }
+
+    /// Strictly monotonic timestamp version for table `name` so create/mutate/drop/recreate
+    /// events always order cleanly across SST checkpoints and WAL replay.
+    pub(crate) fn next_user_table_version(&mut self, name: &str) -> Result<u64> {
+        let low = name.to_ascii_lowercase();
+        self.load_user_table_into_cache(&low)?;
+        let prev = match self.user_tables.get(&low) {
+            Some(CachedUserTable {
+                state: LiveUserTableState::Live(live),
+                ..
+            }) => live.table.updated_ns,
+            Some(CachedUserTable {
+                state: LiveUserTableState::Deleted(ver),
+                ..
+            }) => *ver,
+            None => 0,
+        };
+        Ok(crate::model::ids::now_unix_nanos().max(prev.saturating_add(1)))
+    }
+
     pub fn put_user_table(&mut self, tbl: &UserTable) -> Result<()> {
-        self.put_raw(
-            LsmNamespace::UserTable,
-            &tbl.name.to_ascii_lowercase(),
-            tbl.updated_ns,
-            tbl.encode_bin(),
-        )
+        self.put_user_table_at_lsn(tbl, tbl.last_wal_lsn, false)
+    }
+
+    pub(crate) fn put_user_table_at_lsn(
+        &mut self,
+        tbl: &UserTable,
+        wal_lsn: u64,
+        respect_lsn_gate: bool,
+    ) -> Result<()> {
+        let low = tbl.name.to_ascii_lowercase();
+        self.load_user_table_into_cache(&low)?;
+        if respect_lsn_gate
+            && let Some(existing) = self.user_tables.get(&low)
+        {
+            match &existing.state {
+                LiveUserTableState::Live(live) => {
+                    if wal_lsn > 0
+                        && live.table.last_wal_lsn > 0
+                        && wal_lsn <= live.table.last_wal_lsn
+                    {
+                        return Ok(());
+                    }
+                    if wal_lsn == 0 && tbl.updated_ns < live.table.updated_ns {
+                        return Ok(());
+                    }
+                }
+                LiveUserTableState::Deleted(del_ver) => {
+                    if tbl.updated_ns < *del_ver {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let mut owned = tbl.clone();
+        owned.name = low.clone();
+        if wal_lsn > 0 {
+            owned.last_wal_lsn = wal_lsn;
+        }
+        self.user_tables.insert(
+            low,
+            CachedUserTable {
+                state: LiveUserTableState::Live(LiveUserTable::from_user_table(owned)),
+                dirty: true,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn delete_user_table(&mut self, name: &str, version_ns: u64) -> Result<()> {
+        self.delete_user_table_at_lsn(name, version_ns, 0, false)
+    }
+
+    pub(crate) fn delete_user_table_at_lsn(
+        &mut self,
+        name: &str,
+        version_ns: u64,
+        wal_lsn: u64,
+        respect_lsn_gate: bool,
+    ) -> Result<()> {
+        let low = name.to_ascii_lowercase();
+        self.load_user_table_into_cache(&low)?;
+        if respect_lsn_gate
+            && let Some(existing) = self.user_tables.get(&low)
+        {
+            match &existing.state {
+                LiveUserTableState::Live(live) => {
+                    if wal_lsn > 0
+                        && live.table.last_wal_lsn > 0
+                        && wal_lsn <= live.table.last_wal_lsn
+                    {
+                        return Ok(());
+                    }
+                    if version_ns < live.table.updated_ns {
+                        return Ok(());
+                    }
+                }
+                LiveUserTableState::Deleted(del_ver) => {
+                    if version_ns <= *del_ver {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let eff_ver = match self.user_tables.get(&low) {
+            Some(CachedUserTable {
+                state: LiveUserTableState::Live(live),
+                ..
+            }) => version_ns.max(live.table.updated_ns),
+            Some(CachedUserTable {
+                state: LiveUserTableState::Deleted(del_ver),
+                ..
+            }) => version_ns.max(*del_ver),
+            None => version_ns,
+        };
+        self.user_tables.insert(
+            low,
+            CachedUserTable {
+                state: LiveUserTableState::Deleted(eff_ver),
+                dirty: true,
+            },
+        );
+        Ok(())
+    }
+
+    /// Apply a single O(1) relational-table delta directly to the live in-memory overlay without
+    /// serializing the whole table; whole-table snapshots are written to SSTs on flush/checkpoint.
+    pub(crate) fn apply_user_table_delta(
+        &mut self,
+        op: &UserTableDeltaOp,
+        updated_ns: u64,
+        wal_lsn: u64,
+        respect_lsn_gate: bool,
+    ) -> Result<bool> {
+        match op {
+            UserTableDeltaOp::CreateTable {
+                table,
+                columns,
+                created_ns,
+            } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                if respect_lsn_gate
+                    && let Some(existing) = self.user_tables.get(&low)
+                {
+                    match &existing.state {
+                        LiveUserTableState::Live(live) => {
+                            if wal_lsn > 0
+                                && live.table.last_wal_lsn > 0
+                                && wal_lsn <= live.table.last_wal_lsn
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        LiveUserTableState::Deleted(del_ver) => {
+                            if updated_ns <= *del_ver {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                let tbl = UserTable {
+                    name: low.clone(),
+                    columns: columns.clone(),
+                    rows: Vec::new(),
+                    next_rowid: 1,
+                    created_ns: *created_ns,
+                    updated_ns,
+                    last_wal_lsn: wal_lsn,
+                };
+                self.user_tables.insert(
+                    low,
+                    CachedUserTable {
+                        state: LiveUserTableState::Live(LiveUserTable::from_user_table(tbl)),
+                        dirty: true,
+                    },
+                );
+                Ok(true)
+            }
+            UserTableDeltaOp::DropTable { table } => {
+                self.delete_user_table_at_lsn(table, updated_ns, wal_lsn, respect_lsn_gate)?;
+                Ok(true)
+            }
+            UserTableDeltaOp::AlterAddColumn { table, column } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_alter_add_column(column.clone(), updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::TruncateTable { table } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_truncate(updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::InsertRows {
+                table,
+                rows,
+                next_rowid,
+            } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_insert_rows(rows.clone(), *next_rowid, updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::UpdateRows {
+                table,
+                rows,
+                positions,
+            } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_update_rows(rows.clone(), positions.as_deref(), updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::DeleteRows {
+                table,
+                rowids,
+                positions,
+            } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_delete_rows(rowids, positions.as_deref(), updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::CommitTx | UserTableDeltaOp::RollbackTx => Ok(false),
+        }
     }
 
     pub fn get_user_table(&self, name: &str) -> Result<Option<UserTable>> {
-        match self.get_exact(LsmNamespace::UserTable, &name.to_ascii_lowercase())? {
+        let low = name.to_ascii_lowercase();
+        if let Some(cached) = self.user_tables.get(&low) {
+            return Ok(match &cached.state {
+                LiveUserTableState::Live(live) => Some(live.table.clone()),
+                LiveUserTableState::Deleted(_) => None,
+            });
+        }
+        match self.get_exact(LsmNamespace::UserTable, &low)? {
             Some(b) => Ok(Some(UserTable::decode_bin(&b)?)),
             None => Ok(None),
         }
     }
 
-    pub fn all_user_tables(&self) -> Result<Vec<UserTable>> {
-        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
-        rows.into_iter()
-            .map(|(_, b)| UserTable::decode_bin(&b))
-            .collect()
+    /// O(1) schema lookup when cached (avoids cloning rows during `INSERT` / `DESCRIBE` / planning).
+    pub(crate) fn get_user_table_columns(&self, name: &str) -> Result<Option<Vec<ColumnDef>>> {
+        let low = name.to_ascii_lowercase();
+        if let Some(cached) = self.user_tables.get(&low) {
+            return Ok(match &cached.state {
+                LiveUserTableState::Live(live) => Some(live.table.columns.clone()),
+                LiveUserTableState::Deleted(_) => None,
+            });
+        }
+        Ok(self.get_user_table(&low)?.map(|t| t.columns))
     }
 
-    pub fn delete_user_table(&mut self, name: &str, version_ns: u64) -> Result<()> {
-        self.delete_raw(
-            LsmNamespace::UserTable,
-            &name.to_ascii_lowercase(),
-            version_ns,
-        )
+    /// O(1) existence check when cached (avoids decoding/cloning rows).
+    pub(crate) fn user_table_exists(&self, name: &str) -> Result<bool> {
+        let low = name.to_ascii_lowercase();
+        if let Some(cached) = self.user_tables.get(&low) {
+            return Ok(matches!(cached.state, LiveUserTableState::Live(_)));
+        }
+        Ok(self.get_exact(LsmNamespace::UserTable, &low)?.is_some())
+    }
+
+    /// O(1) row-count lookup when cached (avoids cloning rows during CBO cardinality estimation).
+    pub(crate) fn user_table_row_count(&self, name: &str) -> Result<Option<usize>> {
+        let low = name.to_ascii_lowercase();
+        if let Some(cached) = self.user_tables.get(&low) {
+            return Ok(match &cached.state {
+                LiveUserTableState::Live(live) => Some(live.table.rows.len()),
+                LiveUserTableState::Deleted(_) => None,
+            });
+        }
+        Ok(self.get_user_table(&low)?.map(|t| t.rows.len()))
+    }
+
+    pub fn all_user_tables(&self) -> Result<Vec<UserTable>> {
+        let mut by_name: BTreeMap<String, UserTable> = BTreeMap::new();
+        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
+        for (k, b) in rows {
+            let low = k.to_ascii_lowercase();
+            if self.user_tables.contains_key(&low) {
+                continue;
+            }
+            by_name.insert(low, UserTable::decode_bin(&b)?);
+        }
+        for (low, cached) in &self.user_tables {
+            if let LiveUserTableState::Live(live) = &cached.state {
+                by_name.insert(low.clone(), live.table.clone());
+            }
+        }
+        Ok(by_name.into_values().collect())
+    }
+
+    /// Schema-only listing of all live user tables (never clones rows of cached tables).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn all_user_table_schemas(&self) -> Result<Vec<(String, Vec<(String, String)>)>> {
+        let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
+        for (k, b) in rows {
+            let low = k.to_ascii_lowercase();
+            if self.user_tables.contains_key(&low) {
+                continue;
+            }
+            let t = UserTable::decode_bin(&b)?;
+            by_name.insert(
+                low,
+                t.columns.into_iter().map(|c| (c.name, c.col_type)).collect(),
+            );
+        }
+        for (low, cached) in &self.user_tables {
+            if let LiveUserTableState::Live(live) = &cached.state {
+                by_name.insert(
+                    low.clone(),
+                    live.table
+                        .columns
+                        .iter()
+                        .map(|c| (c.name.clone(), c.col_type.clone()))
+                        .collect(),
+                );
+            }
+        }
+        Ok(by_name.into_iter().collect())
     }
 
     pub fn put_secondary_index(&mut self, idx: &SecondaryIndexDef) -> Result<()> {
@@ -4965,6 +6082,32 @@ impl EvalLsmStore {
     pub fn export_keyed_tables_json(&self) -> Result<Option<String>> {
         let mut entries: Vec<JsonValue> = Vec::new();
         for &ns in Self::KEYED_SNAPSHOT_NAMESPACES {
+            if ns == LsmNamespace::UserTable {
+                let mut cursor: Option<String> = None;
+                loop {
+                    let (rows, next) = self.scan_keyed_snapshot_namespace_page(
+                        ns,
+                        cursor.as_deref(),
+                        KEYED_SNAPSHOT_PAGE_KEYS,
+                        KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                    )?;
+                    for row in rows {
+                        let Some(payload) = row.payload else {
+                            continue;
+                        };
+                        entries.push(JsonValue::Array(vec![
+                            JsonValue::Int(ns as u8 as i64),
+                            JsonValue::String(row.key),
+                            JsonValue::String(crate::codec::base64::base64_encode(&payload)),
+                        ]));
+                    }
+                    match next {
+                        Some(n) => cursor = Some(n),
+                        None => break,
+                    }
+                }
+                continue;
+            }
             for (key, payload) in self.scan_prefix(ns, "")? {
                 entries.push(JsonValue::Array(vec![
                     JsonValue::Int(ns as u8 as i64),
@@ -5017,6 +6160,109 @@ impl EvalLsmStore {
         max_source_bytes: usize,
     ) -> Result<KeyedSnapshotPage> {
         let prefix = Self::composite_key(ns, "");
+        if ns == LsmNamespace::UserTable {
+            let max_keys = max_keys.max(1);
+            let max_source_bytes = max_source_bytes.max(1);
+            let (disk_page, disk_more) =
+                self.merged_prefix_page(&prefix, start_after, max_keys, max_source_bytes)?;
+            let disk_bound = if disk_more {
+                disk_page.last().map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            let range_lower = match start_after {
+                Some(a) => match a.strip_prefix(&prefix) {
+                    Some(rest) => std::ops::Bound::Excluded(rest),
+                    None if a < prefix.as_str() => std::ops::Bound::Unbounded,
+                    None => return Ok((Vec::new(), None)),
+                },
+                None => std::ops::Bound::Unbounded,
+            };
+            let mut dirty_page: Vec<(String, LsmEntry)> = Vec::new();
+            let mut dirty_taken = 0usize;
+            let mut dirty_bytes = 0usize;
+            let mut dirty_last: Option<String> = None;
+            let mut dirty_cut = false;
+            for (low, cached) in self
+                .user_tables
+                .range::<str, _>((range_lower, std::ops::Bound::Unbounded))
+            {
+                if !cached.dirty {
+                    continue;
+                }
+                let ck = Self::composite_key(LsmNamespace::UserTable, low);
+                if let Some(ref b) = disk_bound
+                    && ck.as_str() > b.as_str()
+                {
+                    dirty_cut = true;
+                    break;
+                }
+                if dirty_taken >= max_keys || dirty_bytes >= max_source_bytes {
+                    dirty_cut = true;
+                    break;
+                }
+                let entry = match &cached.state {
+                    LiveUserTableState::Live(live) => LsmEntry {
+                        version_ns: live.table.updated_ns,
+                        deleted: false,
+                        payload: live.table.encode_bin_for_snapshot(),
+                    },
+                    LiveUserTableState::Deleted(ver) => LsmEntry {
+                        version_ns: *ver,
+                        deleted: true,
+                        payload: Vec::new(),
+                    },
+                };
+                dirty_taken += 1;
+                dirty_bytes = dirty_bytes.saturating_add(ck.len() + entry.payload.len());
+                dirty_last = Some(ck.clone());
+                dirty_page.push((ck, entry));
+            }
+            let dirty_bound = if dirty_cut { dirty_last } else { None };
+            let bound = match (disk_bound, dirty_bound) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let mut merged: BTreeMap<String, LsmEntry> = disk_page.into_iter().collect();
+            for (k, e) in dirty_page {
+                merged.insert(k, e);
+            }
+            let mut more = bound.is_some();
+            let mut page: Vec<(String, LsmEntry)> = match &bound {
+                Some(b) => merged
+                    .into_iter()
+                    .take_while(|(k, _)| k.as_str() <= b.as_str())
+                    .collect(),
+                None => merged.into_iter().collect(),
+            };
+            if page.len() > max_keys {
+                page.truncate(max_keys);
+                more = true;
+            }
+            let mut page_bytes = 0usize;
+            for (i, (k, entry)) in page.iter().enumerate() {
+                if i > 0 && page_bytes >= max_source_bytes {
+                    page.truncate(i);
+                    more = true;
+                    break;
+                }
+                page_bytes = page_bytes.saturating_add(k.len() + entry.payload.len());
+            }
+            let next = if more {
+                page.last().map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            let rows = page
+                .into_iter()
+                .map(|(k, e)| KeyedSnapshotRow {
+                    key: k.strip_prefix(&prefix).unwrap_or(&k).to_string(),
+                    version_ns: e.version_ns,
+                    payload: (!e.deleted).then_some(e.payload),
+                })
+                .collect();
+            return Ok((rows, next));
+        }
         let (page, more) =
             self.merged_prefix_page(&prefix, start_after, max_keys, max_source_bytes)?;
         let next = if more {
@@ -5047,6 +6293,24 @@ impl EvalLsmStore {
         ns: LsmNamespace,
     ) -> Result<Vec<KeyedSnapshotRow>> {
         let prefix = Self::composite_key(ns, "");
+        if ns == LsmNamespace::UserTable {
+            let mut out = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let (rows, next) = self.scan_keyed_snapshot_namespace_page(
+                    ns,
+                    cursor.as_deref(),
+                    KEYED_SNAPSHOT_PAGE_KEYS,
+                    KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                )?;
+                out.extend(rows);
+                match next {
+                    Some(n) => cursor = Some(n),
+                    None => break,
+                }
+            }
+            return Ok(out);
+        }
         Ok(self
             .merged_prefix(prefix.clone(), None)?
             .into_iter()
@@ -5146,15 +6410,12 @@ impl EvalLsmStore {
         self.import_snapshot_keys(raw, None)
     }
 
-    pub(crate) fn import_snapshot_keys(
-        &mut self,
-        raw: &str,
-        mut seen: Option<&mut HashSet<String>>,
-    ) -> Result<()> {
+    pub(crate) fn parse_snapshot_keys(raw: &str) -> Result<ParsedSnapshotKeys> {
         let v = json::parse(raw)?;
         let arr = v
             .as_array()
             .ok_or_else(|| DbError::Corruption("keyed_tables_state must be a JSON array".into()))?;
+        let non_empty = !arr.is_empty();
         // A chunk streamed since `TRA-15` ends with the stored version of every preceding row.
         // Without it (older leaders and the legacy export) live rows take the local import clock.
         let (rows, versions) = match arr.split_last() {
@@ -5179,7 +6440,7 @@ impl EvalLsmStore {
             }
             _ => (arr, None),
         };
-        let now_ns = crate::model::ids::now_unix_nanos().max(1);
+        let mut ops = Vec::with_capacity(rows.len());
         for (index, item) in rows.iter().enumerate() {
             let Some(parts) = item.as_array() else {
                 continue;
@@ -5223,11 +6484,11 @@ impl EvalLsmStore {
                     // A delete this follower may have missed. Score deletes are never streamed.
                     (Some(version), JsonValue::Null) => {
                         if ns != LsmNamespace::Score {
-                            let version = self.snapshot_import_version(ns, key, version)?;
-                            self.delete_raw(ns, key, version)?;
-                            if ns == LsmNamespace::MediaTrack {
-                                self.media_chunk_counts.remove(key);
-                            }
+                            ops.push(SnapshotKeyOp::Delete {
+                                ns,
+                                key: key.to_owned(),
+                                leader_version: version,
+                            });
                         }
                     }
                     (Some(_), _) => {
@@ -5239,29 +6500,125 @@ impl EvalLsmStore {
                 continue;
             };
             let payload = crate::codec::base64::base64_decode(b64)?;
-            if ns == LsmNamespace::Score {
-                // Older v2 snapshots duplicated live scores here. The payload version keeps
-                // later CDC sequence numbers ordered (`TRA-201`).
-                let sc = EvalScore::decode_bin(&payload)?;
-                self.put_raw(ns, key, sc.version_ns, payload)?;
+            if ns == LsmNamespace::UserTable {
+                let table = Box::new(UserTable::decode_bin(&payload)?);
+                ops.push(SnapshotKeyOp::PutUserTable {
+                    key: key.to_owned(),
+                    leader_version,
+                    table,
+                });
             } else {
-                let version = match leader_version {
-                    Some(version) => self.snapshot_import_version(ns, key, version)?,
-                    None => now_ns,
+                let score_version = if ns == LsmNamespace::Score {
+                    // Older v2 snapshots duplicated live scores here. The payload version keeps
+                    // later CDC sequence numbers ordered (`TRA-201`).
+                    Some(EvalScore::decode_bin(&payload)?.version_ns)
+                } else {
+                    None
                 };
-                self.put_raw(ns, key, version, payload)?;
-            }
-            if let Some(keys) = seen.as_deref_mut()
-                && matches!(ns_num, 1 | 7 | 10 | 11 | 12..=21)
-            {
-                // The leader still has this key even if some or all of its spans disappeared.
-                keys.insert(Self::composite_key(ns, key));
+                ops.push(SnapshotKeyOp::Put {
+                    ns,
+                    key: key.to_owned(),
+                    leader_version,
+                    score_version,
+                    payload,
+                });
             }
         }
-        if !arr.is_empty() {
+        Ok(ParsedSnapshotKeys { non_empty, ops })
+    }
+
+    pub(crate) fn apply_snapshot_keys(
+        &mut self,
+        parsed: ParsedSnapshotKeys,
+        seen: Option<&mut HashSet<String>>,
+    ) -> Result<()> {
+        self.apply_snapshot_keys_at_lsn(parsed, seen, 0)
+    }
+
+    pub(crate) fn apply_snapshot_keys_at_lsn(
+        &mut self,
+        parsed: ParsedSnapshotKeys,
+        mut seen: Option<&mut HashSet<String>>,
+        local_wal_lsn: u64,
+    ) -> Result<()> {
+        let now_ns = crate::model::ids::now_unix_nanos().max(1);
+        for op in parsed.ops {
+            match op {
+                SnapshotKeyOp::Delete {
+                    ns,
+                    key,
+                    leader_version,
+                } => {
+                    let version = self.snapshot_import_version(ns, &key, leader_version)?;
+                    if ns == LsmNamespace::MediaTrack {
+                        self.media_chunk_counts.remove(&key);
+                    } else if ns == LsmNamespace::UserTable {
+                        self.user_tables.remove(&key.to_ascii_lowercase());
+                    }
+                    self.delete_raw(ns, &key, version)?;
+                }
+                SnapshotKeyOp::PutUserTable {
+                    key,
+                    leader_version,
+                    mut table,
+                } => {
+                    // Replace any leader-side local WAL LSN with this follower's current local WAL
+                    // LSN so pre-install WAL frames cannot replay over the imported snapshot image.
+                    let version = self.snapshot_import_version(
+                        LsmNamespace::UserTable,
+                        &key,
+                        leader_version.unwrap_or(now_ns),
+                    )?;
+                    table.updated_ns = table.updated_ns.max(version);
+                    table.last_wal_lsn = local_wal_lsn;
+                    let encoded = if local_wal_lsn > 0 {
+                        table.encode_bin()
+                    } else {
+                        table.encode_bin_for_snapshot()
+                    };
+                    self.user_tables.remove(&key.to_ascii_lowercase());
+                    self.put_raw(LsmNamespace::UserTable, &key, version, encoded)?;
+                    if let Some(keys) = seen.as_deref_mut() {
+                        // The leader still has this key even if some or all of its spans disappeared.
+                        keys.insert(Self::composite_key(LsmNamespace::UserTable, &key));
+                    }
+                }
+                SnapshotKeyOp::Put {
+                    ns,
+                    key,
+                    leader_version,
+                    score_version,
+                    payload,
+                } => {
+                    if let Some(version) = score_version {
+                        self.put_raw(ns, &key, version, payload)?;
+                    } else {
+                        let version = match leader_version {
+                            Some(version) => self.snapshot_import_version(ns, &key, version)?,
+                            None => now_ns,
+                        };
+                        self.put_raw(ns, &key, version, payload)?;
+                    }
+                    if let Some(keys) = seen.as_deref_mut() {
+                        // The leader still has this key even if some or all of its spans disappeared.
+                        keys.insert(Self::composite_key(ns, &key));
+                    }
+                }
+            }
+        }
+        if parsed.non_empty {
             self.flush()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn import_snapshot_keys(
+        &mut self,
+        raw: &str,
+        seen: Option<&mut HashSet<String>>,
+    ) -> Result<()> {
+        let parsed = Self::parse_snapshot_keys(raw)?;
+        self.apply_snapshot_keys(parsed, seen)
     }
 
     /// Version for one imported snapshot revision (`TRA-15`). The leader's stored version lets
@@ -5274,9 +6631,24 @@ impl EvalLsmStore {
         key: &str,
         leader_version: u64,
     ) -> Result<u64> {
-        Ok(match self.get_exact_revision(ns, key)? {
-            Some(local) if local.version_ns > leader_version => local.version_ns.saturating_add(1),
-            _ => leader_version,
+        let mut local_ver = self
+            .get_exact_revision(ns, key)?
+            .map(|local| local.version_ns)
+            .unwrap_or(0);
+        if ns == LsmNamespace::UserTable {
+            let low = key.to_ascii_lowercase();
+            if let Some(cached) = self.user_tables.get(&low) {
+                let cached_ver = match &cached.state {
+                    LiveUserTableState::Live(live) => live.table.updated_ns,
+                    LiveUserTableState::Deleted(ver) => *ver,
+                };
+                local_ver = local_ver.max(cached_ver);
+            }
+        }
+        Ok(if local_ver > leader_version {
+            local_ver.saturating_add(1)
+        } else {
+            leader_version
         })
     }
 
@@ -5325,7 +6697,7 @@ impl EvalLsmStore {
     }
 
     pub fn memtable_len(&self) -> usize {
-        self.memtable.len()
+        self.memtable.len() + self.dirty_user_table_count()
     }
 
     fn commit_manifest(&self) -> Result<()> {
@@ -5634,6 +7006,10 @@ fn reencrypted_remote_sst_key(old_key: &str, level: u8, new_id: u64) -> String {
 }
 
 const SST_BLOCK_ENTRIES: usize = 64;
+/// Soft uncompressed byte cap per SST data block so small entries still pack up to
+/// `SST_BLOCK_ENTRIES` per block while large values (such as multi-MiB UserTable snapshots)
+/// occupy their own blocks for O(1) point seeks and O(N) paged snapshot scans.
+const SST_BLOCK_MAX_RAW_BYTES: usize = 256 * 1024;
 
 fn decode_entries_raw(raw: &[u8]) -> Result<Vec<(String, LsmEntry)>> {
     let mut pos = 0;
@@ -5698,10 +7074,27 @@ fn write_sst(
 
     let active_kr = key_ring.filter(|k| k.has_master_key());
 
-    // Encode entries in sorted 64-entry LZ4 (+ optional AEAD KeyRing) blocks with per-block index!
+    // Encode entries in sorted LZ4 (+ optional AEAD KeyRing) blocks capped by both entry count
+    // (`SST_BLOCK_ENTRIES`) and uncompressed byte size (`SST_BLOCK_MAX_RAW_BYTES`), with a
+    // per-block key-range index!
     let mut blocks_body = Vec::new();
     let mut blocks = Vec::new();
-    for (blk_idx, chunk) in all_items.chunks(SST_BLOCK_ENTRIES).enumerate() {
+    let mut start = 0usize;
+    while start < all_items.len() {
+        let mut end = start;
+        let mut block_raw_bytes = 0usize;
+        while end < all_items.len() && (end - start) < SST_BLOCK_ENTRIES {
+            let (k, e) = all_items[end];
+            let entry_bytes = k.len().saturating_add(e.payload.len()).saturating_add(16);
+            if end > start && block_raw_bytes.saturating_add(entry_bytes) > SST_BLOCK_MAX_RAW_BYTES
+            {
+                break;
+            }
+            block_raw_bytes = block_raw_bytes.saturating_add(entry_bytes);
+            end += 1;
+        }
+        let chunk = &all_items[start..end];
+        let blk_idx = blocks.len();
         let b_min = chunk.first().unwrap().0.clone();
         let b_max = chunk.last().unwrap().0.clone();
         let mut raw_blk = Vec::new();
@@ -5731,6 +7124,7 @@ fn write_sst(
             rel_offset,
             byte_len,
         });
+        start = end;
     }
 
     let bloom_bytes = bloom.encode();
@@ -6206,6 +7600,8 @@ fn decode_sst_block_buf(
         buf
     };
     let raw = lz4::decompress(comp)?;
+    #[cfg(test)]
+    add_snapshot_scan_bytes_read(raw.len());
     decode_entries_raw(&raw)
 }
 
@@ -6303,8 +7699,13 @@ fn read_sst_point(
     Ok(None)
 }
 
+enum SstScanEvent<'a> {
+    BeforeBlock(&'a str),
+    Entry(String, LsmEntry),
+}
+
 /// Stream a contiguous range of blocks `[start_idx..end_idx)` from a cold remote `.tsst` in
-/// `8 MiB` contiguous slabs (replacing 1,000+ serial 64-entry HTTP Range GETs with 1–3 slab GETs!).
+/// `8 MiB` contiguous slabs (replacing 1,000+ serial HTTP Range GETs with 1–3 slab GETs!).
 fn visit_remote_sst_block_range<F>(
     sst: &SstMeta,
     rkey: &str,
@@ -6312,14 +7713,17 @@ fn visit_remote_sst_block_range<F>(
     start_idx: usize,
     end_idx: usize,
     key_ring: Option<&KeyRing>,
-    mut on_entry: F,
+    mut on_event: F,
 ) -> Result<()>
 where
-    F: FnMut(String, LsmEntry) -> Result<bool>,
+    F: FnMut(SstScanEvent<'_>) -> Result<bool>,
 {
     const REMOTE_SST_SLAB_BYTES: u64 = 8 * 1024 * 1024;
     let mut bi = start_idx;
     while bi < end_idx {
+        if !on_event(SstScanEvent::BeforeBlock(sst.blocks[bi].min_key.as_str()))? {
+            return Ok(());
+        }
         let slab_start_off = sst
             .data_base_offset
             .checked_add(sst.blocks[bi].rel_offset)
@@ -6359,6 +7763,11 @@ where
             got
         };
         for cur in bi..slab_end_idx {
+            if cur > bi
+                && !on_event(SstScanEvent::BeforeBlock(sst.blocks[cur].min_key.as_str()))?
+            {
+                return Ok(());
+            }
             let blk = &sst.blocks[cur];
             let blk_off = sst
                 .data_base_offset
@@ -6377,7 +7786,7 @@ where
             }
             let entries = decode_sst_block_buf(sst.id, cur, &slab[rel..end], key_ring)?;
             for (k, e) in entries {
-                if !on_entry(k, e)? {
+                if !on_event(SstScanEvent::Entry(k, e))? {
                     return Ok(());
                 }
             }
@@ -6636,12 +8045,15 @@ fn visit_sst_prefix_streaming<F>(
     sst: &SstMeta,
     prefix: &str,
     key_ring: Option<&KeyRing>,
-    on_entry: F,
+    mut on_entry: F,
 ) -> Result<()>
 where
     F: FnMut(String, LsmEntry) -> Result<bool>,
 {
-    visit_sst_prefix_streaming_after(sst, prefix, None, key_ring, on_entry)
+    visit_sst_prefix_streaming_after(sst, prefix, None, key_ring, |event| match event {
+        SstScanEvent::BeforeBlock(_) => Ok(true),
+        SstScanEvent::Entry(k, e) => on_entry(k, e),
+    })
 }
 
 /// [`visit_sst_prefix_streaming`] that also skips every block whose keys all sort at or before
@@ -6652,14 +8064,14 @@ fn visit_sst_prefix_streaming_after<F>(
     prefix: &str,
     start_after: Option<&str>,
     key_ring: Option<&KeyRing>,
-    mut on_entry: F,
+    mut on_event: F,
 ) -> Result<()>
 where
-    F: FnMut(String, LsmEntry) -> Result<bool>,
+    F: FnMut(SstScanEvent<'_>) -> Result<bool>,
 {
     if sst.blocks.is_empty() {
         for (k, e) in read_sst_all(sst, key_ring)? {
-            if !on_entry(k, e)? {
+            if !on_event(SstScanEvent::Entry(k, e))? {
                 break;
             }
         }
@@ -6683,10 +8095,17 @@ where
         return Ok(());
     }
     if sst.path.exists() {
-        let mut f = File::open(&sst.path)?;
+        let mut file: Option<File> = None;
         for bi in start_idx..end_idx {
-            for (k, e) in read_sst_block_from_file(&mut f, sst, bi, key_ring)? {
-                if !on_entry(k, e)? {
+            if !on_event(SstScanEvent::BeforeBlock(sst.blocks[bi].min_key.as_str()))? {
+                return Ok(());
+            }
+            if file.is_none() {
+                file = Some(File::open(&sst.path)?);
+            }
+            let f = file.as_mut().unwrap();
+            for (k, e) in read_sst_block_from_file(f, sst, bi, key_ring)? {
+                if !on_event(SstScanEvent::Entry(k, e))? {
                     return Ok(());
                 }
             }
@@ -6701,7 +8120,7 @@ where
             start_idx,
             end_idx,
             key_ring,
-            on_entry,
+            on_event,
         );
     }
     Err(DbError::NotFound(format!(
@@ -6744,9 +8163,12 @@ fn read_sst_all(
                 0,
                 sst.blocks.len(),
                 key_ring,
-                |k, e| {
-                    out.push((k, e));
-                    Ok(true)
+                |event| match event {
+                    SstScanEvent::BeforeBlock(_) => Ok(true),
+                    SstScanEvent::Entry(k, e) => {
+                        out.push((k, e));
+                        Ok(true)
+                    }
                 },
             )?;
             return Ok(out);
@@ -6822,6 +8244,8 @@ fn decode_legacy_sst(sst: &SstMeta, data: &[u8]) -> Result<Vec<(String, LsmEntry
         return Err(DbError::Corruption("truncated SST body".into()));
     }
     let raw = lz4::decompress(&data[body_len_off + 4..body_end])?;
+    #[cfg(test)]
+    add_snapshot_scan_bytes_read(raw.len());
     decode_entries_raw(&raw)
 }
 
@@ -12453,4 +13877,310 @@ mod tests {
         drop(lsm);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn keyed_snapshot_user_table_pages_stay_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_snapshot_ut_bounded_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut lsm = EvalLsmStore::open(dir.join("eval_lsm"), 4 * 1024 * 1024).unwrap();
+        let n_tables = 20usize;
+        let payload_len = 3 * 1024 * 1024usize;
+        let big_str = "x".repeat(payload_len);
+        let mut total_ns_bytes = 0u64;
+        for i in 0..n_tables {
+            let name = format!("ut_{i:02}");
+            let mut tbl = UserTable::new(
+                name.clone(),
+                vec![ColumnDef {
+                    name: "v".into(),
+                    col_type: "TEXT".into(),
+                    primary_key: false,
+                    not_null: false,
+                }],
+            );
+            tbl.rows
+                .push(BTreeMap::from([("v".into(), JsonValue::String(big_str.clone()))]));
+            let encoded = tbl.encode_bin_for_snapshot();
+            total_ns_bytes += encoded.len() as u64;
+            lsm.put_raw(LsmNamespace::UserTable, &name, 1000 + i as u64, encoded)
+                .unwrap();
+        }
+        lsm.flush().unwrap();
+
+        reset_snapshot_scan_bytes_read();
+        let mut chunks = 0usize;
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        loop {
+            let (rows, next) = lsm
+                .scan_keyed_snapshot_namespace_page(
+                    LsmNamespace::UserTable,
+                    cursor.as_deref(),
+                    KEYED_SNAPSHOT_PAGE_KEYS,
+                    KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                )
+                .unwrap();
+            chunks += 1;
+            for r in rows {
+                seen.push(r.key);
+            }
+            match next {
+                Some(n) => cursor = Some(n),
+                None => break,
+            }
+        }
+        let read_bytes = get_snapshot_scan_bytes_read();
+        assert_eq!(seen.len(), n_tables);
+        assert!(chunks >= n_tables, "expected paging across 3 MiB tables, got {chunks} pages");
+        assert!(
+            read_bytes >= total_ns_bytes,
+            "snapshot read counter must observe real SST block reads: read_bytes={read_bytes}, total_ns_bytes={total_ns_bytes}"
+        );
+        assert!(
+            read_bytes <= total_ns_bytes * 2 + (payload_len as u64 * 2),
+            "keyed snapshot read amplified: read_bytes={read_bytes}, total_ns_bytes={total_ns_bytes}, ratio={:.2}x",
+            read_bytes as f64 / total_ns_bytes as f64
+        );
+
+        drop(lsm);
+
+        // Also verify dirty (unflushed) cached UserTables are encoded O(1) times per table across
+        // paged keyed-snapshot scans rather than re-encoding the entire dirty cache on every page.
+        let dir_dirty = std::env::temp_dir().join(format!(
+            "tdb_snapshot_ut_dirty_bounded_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir_dirty);
+        let mut lsm_dirty = EvalLsmStore::open(dir_dirty.join("eval_lsm"), 4 * 1024 * 1024).unwrap();
+        let n_dirty = 12usize;
+        let dirty_payload = "y".repeat(2_500_000);
+        for i in 0..n_dirty {
+            let name = format!("dirty_ut_{i:02}");
+            let ver = 2000 + (i as u64) * 2;
+            lsm_dirty
+                .apply_user_table_delta(
+                    &UserTableDeltaOp::CreateTable {
+                        table: name.clone(),
+                        columns: vec![ColumnDef {
+                            name: "v".into(),
+                            col_type: "TEXT".into(),
+                            primary_key: false,
+                            not_null: false,
+                        }],
+                        created_ns: ver,
+                    },
+                    ver,
+                    0,
+                    false,
+                )
+                .unwrap();
+            lsm_dirty
+                .apply_user_table_delta(
+                    &UserTableDeltaOp::InsertRows {
+                        table: name,
+                        rows: vec![BTreeMap::from([
+                            ("_rowid".into(), JsonValue::Int(1)),
+                            ("v".into(), JsonValue::String(dirty_payload.clone())),
+                        ])],
+                        next_rowid: 2,
+                    },
+                    ver + 1,
+                    0,
+                    false,
+                )
+                .unwrap();
+        }
+        crate::storage::relations::reset_user_table_snapshot_encode_bytes();
+        let mut dirty_chunks = 0usize;
+        let mut dirty_cursor = None;
+        let mut dirty_seen = Vec::new();
+        let mut dirty_total_bytes = 0u64;
+        loop {
+            let (rows, next) = lsm_dirty
+                .scan_keyed_snapshot_namespace_page(
+                    LsmNamespace::UserTable,
+                    dirty_cursor.as_deref(),
+                    KEYED_SNAPSHOT_PAGE_KEYS,
+                    KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                )
+                .unwrap();
+            dirty_chunks += 1;
+            for r in rows {
+                dirty_total_bytes += r.payload.as_ref().map_or(0, Vec::len) as u64;
+                dirty_seen.push(r.key);
+            }
+            match next {
+                Some(n) => dirty_cursor = Some(n),
+                None => break,
+            }
+        }
+        let dirty_enc_bytes = crate::storage::relations::get_user_table_snapshot_encode_bytes();
+        assert_eq!(dirty_seen.len(), n_dirty);
+        assert!(
+            dirty_chunks >= n_dirty,
+            "expected paging across dirty 2.5 MiB tables, got {dirty_chunks} pages"
+        );
+        assert!(
+            dirty_enc_bytes >= dirty_total_bytes,
+            "dirty encode counter must observe real snapshot encodings: enc={dirty_enc_bytes}, total={dirty_total_bytes}"
+        );
+        assert!(
+            dirty_enc_bytes <= dirty_total_bytes * 2,
+            "dirty user table snapshot encoding amplified: enc={dirty_enc_bytes}, total={dirty_total_bytes}, ratio={:.2}x",
+            dirty_enc_bytes as f64 / dirty_total_bytes as f64
+        );
+
+        drop(lsm_dirty);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_dirty);
+    }
+
+    #[test]
+    fn merged_prefix_page_equal_version_ns_resolves_to_newest_sst() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_merged_prefix_page_tie_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut lsm = EvalLsmStore::open(dir.join("eval_lsm"), 64 * 1024 * 1024).unwrap();
+        let prefix = EvalLsmStore::composite_key(LsmNamespace::UserTable, "");
+
+        // Older SST (sst_idx = 0) has a LARGER min_key ("ut:ut_k") than the newer SST below.
+        lsm.put_raw(LsmNamespace::UserTable, "ut_k", 500, b"stale_k".to_vec())
+            .unwrap();
+        lsm.put_raw(LsmNamespace::UserTable, "ut_del", 600, b"alive_del".to_vec())
+            .unwrap();
+        lsm.put_raw(LsmNamespace::UserTable, "ut_z", 500, b"val_z".to_vec())
+            .unwrap();
+        lsm.flush().unwrap();
+
+        // Newer SST (sst_idx = 1) has a SMALLER min_key ("ut:ut_a") and overwrites "ut_k" +
+        // tombstones "ut_del" at the EXACT SAME version_ns as SST 0.
+        lsm.put_raw(LsmNamespace::UserTable, "ut_a", 500, b"val_a".to_vec())
+            .unwrap();
+        lsm.put_raw(LsmNamespace::UserTable, "ut_k", 500, b"fresh_k".to_vec())
+            .unwrap();
+        lsm.delete_raw(LsmNamespace::UserTable, "ut_del", 600)
+            .unwrap();
+        lsm.flush().unwrap();
+
+        // Confirm SST 1 indeed has min_key < SST 0 min_key (the exact order that previously
+        // caused min_key sorting to overwrite newer SST entries with older SST entries).
+        assert_eq!(lsm.ssts.len(), 2);
+        assert!(
+            lsm.ssts[1].min_key < lsm.ssts[0].min_key,
+            "expected newer SST min_key ({}) < older SST min_key ({})",
+            lsm.ssts[1].min_key,
+            lsm.ssts[0].min_key
+        );
+
+        let expected = lsm.merged_prefix(prefix.clone(), None).unwrap();
+        assert_eq!(
+            expected.get(&format!("{prefix}ut_k")).unwrap().payload,
+            b"fresh_k"
+        );
+        assert!(
+            expected.get(&format!("{prefix}ut_del")).unwrap().deleted,
+            "newer SST tombstone must win equal-version_ns tie"
+        );
+
+        // Verify both full-page and 1-key-per-page / 1-byte-budget scans match `merged_prefix`
+        // and `get_exact_revision` identically (no stale revisions, no resurrected tombstones).
+        for &(max_keys, max_bytes) in &[(64usize, 64 * 1024usize), (1, 64 * 1024), (64, 1)] {
+            let mut collected: BTreeMap<String, LsmEntry> = BTreeMap::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let (page, more) = lsm
+                    .merged_prefix_page(&prefix, cursor.as_deref(), max_keys, max_bytes)
+                    .unwrap();
+                let last_k = page.last().map(|(k, _)| k.clone());
+                for (k, e) in page {
+                    collected.insert(k, e);
+                }
+                if !more {
+                    break;
+                }
+                cursor = last_k;
+            }
+            assert_eq!(
+                collected.len(),
+                expected.len(),
+                "page size ({max_keys}, {max_bytes}) key count mismatch"
+            );
+            for (k, exp) in &expected {
+                let got = collected.get(k).expect("missing key in paged scan");
+                assert_eq!(got.version_ns, exp.version_ns, "version_ns mismatch for {k}");
+                assert_eq!(got.deleted, exp.deleted, "deleted mismatch for {k}");
+                assert_eq!(got.payload, exp.payload, "payload mismatch for {k}");
+            }
+        }
+
+        // Verify snapshot page API also matches: "ut_k" has "fresh_k" and "ut_del" is deleted.
+        let (snap_rows, next) = lsm
+            .scan_keyed_snapshot_namespace_page(LsmNamespace::UserTable, None, 64, 64 * 1024)
+            .unwrap();
+        assert!(next.is_none());
+        let snap_map: BTreeMap<String, Option<Vec<u8>>> = snap_rows
+            .into_iter()
+            .map(|r| (r.key, r.payload))
+            .collect();
+        assert_eq!(
+            snap_map.get("ut_k").and_then(|p| p.as_deref()),
+            Some(b"fresh_k".as_slice())
+        );
+        assert_eq!(
+            snap_map.get("ut_del"),
+            Some(&None),
+            "deleted key must not be resurrected by older SST on equal version_ns"
+        );
+
+        // Equal version_ns in active memtable must also beat all SSTs.
+        lsm.put_raw(LsmNamespace::UserTable, "ut_k", 500, b"mem_k".to_vec())
+            .unwrap();
+        let (page_mem, more_mem) = lsm
+            .merged_prefix_page(&prefix, None, 64, 64 * 1024)
+            .unwrap();
+        assert!(!more_mem);
+        let mem_k = page_mem
+            .into_iter()
+            .find(|(k, _)| k == &format!("{prefix}ut_k"))
+            .expect("ut_k present");
+        assert_eq!(mem_k.1.payload, b"mem_k");
+        assert_eq!(
+            lsm.get_exact_revision(LsmNamespace::UserTable, "ut_k")
+                .unwrap()
+                .unwrap()
+                .payload,
+            b"mem_k"
+        );
+
+        drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SNAPSHOT_SCAN_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_snapshot_scan_bytes_read() {
+    SNAPSHOT_SCAN_BYTES_READ.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn get_snapshot_scan_bytes_read() -> u64 {
+    SNAPSHOT_SCAN_BYTES_READ.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn add_snapshot_scan_bytes_read(n: usize) {
+    SNAPSHOT_SCAN_BYTES_READ.with(|c| c.set(c.get().saturating_add(n as u64)));
 }

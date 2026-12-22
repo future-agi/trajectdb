@@ -3618,6 +3618,7 @@ fn multiraft_level2_geo_precheck_refuses_annotations_ch_scores_and_rls_scores_be
     let dir = TempDir::new("multiraft_l2_geo_precheck_all_routes");
     let db_dir = dir.0.join("db");
     let eu_tid = TraceId::new_random();
+    let us_tid = TraceId::new_random();
     let missing_tid = TraceId::new_random();
 
     let open_db = |path: &std::path::Path| {
@@ -3630,25 +3631,53 @@ fn multiraft_level2_geo_precheck_refuses_annotations_ch_scores_and_rls_scores_be
     {
         let db = open_db(&db_dir);
         let eu = RegionId::new("eu-west-1").unwrap();
+        let us = RegionId::new("us-east-1").unwrap();
         db.set_geo_residency_policy(
-            GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+            GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu.clone()]).unwrap(),
+        )
+        .unwrap();
+        // Temporarily allow `us-other` in `eu-west-1` to seed a durable span visible to
+        // `rls_us_role`, then pin `us-other` strictly to `us-east-1` so score writes pass strict
+        // trace-RLS (`LEVEL_STRICT_SCORE_TRACE_RLS`) and hit the level-2 geo residency pre-check.
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("us-other", us.clone(), vec![us.clone(), eu.clone()])
+                .unwrap(),
         )
         .unwrap();
         let mut attrs = BTreeMap::new();
         attrs.insert("org_id".into(), JsonValue::String("eu-corp".into()));
-        db.ingest_spans(vec![Span {
-            trace_id: eu_tid,
-            span_id: SpanId::new_random(),
-            name: "eu_root".into(),
-            kind: SpanKind::Llm,
-            status: SpanStatus::Ok,
-            start_ns: now_unix_nanos(),
-            end_ns: now_unix_nanos() + 1_000,
-            attributes: attrs,
-            ..Span::default()
-        }])
+        let mut us_attrs = BTreeMap::new();
+        us_attrs.insert("project_id".into(), JsonValue::String("us-other".into()));
+        db.ingest_spans(vec![
+            Span {
+                trace_id: eu_tid,
+                span_id: SpanId::new_random(),
+                name: "eu_root".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now_unix_nanos(),
+                end_ns: now_unix_nanos() + 1_000,
+                attributes: attrs,
+                ..Span::default()
+            },
+            Span {
+                trace_id: us_tid,
+                span_id: SpanId::new_random(),
+                name: "us_root".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now_unix_nanos(),
+                end_ns: now_unix_nanos() + 1_000,
+                attributes: us_attrs,
+                ..Span::default()
+            },
+        ])
         .unwrap();
         db.flush().unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("us-other", us.clone(), vec![us]).unwrap(),
+        )
+        .unwrap();
 
         // Role 1: RLS-scoped to forbidden tenant `us-other`.
         db.create_role(RoleDef {
@@ -3770,7 +3799,7 @@ fn multiraft_level2_geo_precheck_refuses_annotations_ch_scores_and_rls_scores_be
             mk_cmd(
                 "/api/v1/scores",
                 "",
-                &format!(r#"{{"score_id":"rls_us_deny","trace_id":"{}","name":"acc","value_num":0.5}}"#, missing_tid.to_hex()),
+                &format!(r#"{{"score_id":"rls_us_deny","trace_id":"{}","name":"acc","value_num":0.5}}"#, us_tid.to_hex()),
                 "key-rls-us",
             ),
         ),

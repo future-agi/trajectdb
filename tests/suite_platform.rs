@@ -22,6 +22,8 @@ mod e2e_branch_writes_lake_refresh_retention;
 mod e2e_mcap_robotics_pgwire_experiments_geo;
 #[path = "e2e_streaming_kafka_compressed_and_nats_checkpoints.rs"]
 mod e2e_streaming_kafka_compressed_and_nats_checkpoints;
+#[path = "e2e_sdk_idempotency_routes.rs"]
+mod e2e_sdk_idempotency_routes;
 #[cfg(unix)]
 #[path = "e2e_tra01_soak_vm_isolation.rs"]
 mod e2e_tra01_soak_vm_isolation;
@@ -178,6 +180,8 @@ mod e2e_tra52_origin_host_cors;
 mod e2e_tra54_oidc_no_local_role_escalation;
 #[path = "e2e_tra55_otlp_retry_status.rs"]
 mod e2e_tra55_otlp_retry_status;
+#[path = "e2e_otlp_drain_idempotency_and_enospc_metrics.rs"]
+mod e2e_otlp_drain_idempotency_and_enospc_metrics;
 #[path = "e2e_tra56_pcm16_lossless.rs"]
 mod e2e_tra56_pcm16_lossless;
 #[path = "e2e_tra57_percentile_disc.rs"]
