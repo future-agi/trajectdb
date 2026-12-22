@@ -41,8 +41,8 @@ use crate::storage::custom_tables::{
     CustomTableEngine, CustomTableSchema, TableCheckPartReport,
 };
 use crate::storage::dictionaries::{
-    DictKey, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef, DictionaryLayout,
-    DictionarySource, DictionaryStore,
+    DictKey, DictReadScope, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef,
+    DictionaryLayout, DictionarySource, DictionaryStore,
 };
 use crate::storage::materialized_views::{
     merge_states, AggregateState, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvFilter,
@@ -5338,8 +5338,16 @@ fn check_table_and_rls(
         )));
     }
     let mut pols = Vec::new();
+    let case_insensitive_role = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
     for p in guard.all_policies_effective()? {
-        if p.role_name == role_name && (p.table_name == table_lower || p.table_name == "*") {
+        let role_matches = if case_insensitive_role {
+            p.role_name.eq_ignore_ascii_case(role_name)
+        } else {
+            p.role_name == role_name
+        };
+        if role_matches && (p.table_name == table_lower || p.table_name == "*") {
             pols.push(p);
         }
     }
@@ -5413,6 +5421,38 @@ fn visible_and_matches(
     ctx: &EvalContext,
 ) -> bool {
     row_satisfies_rls(row, policies) && terms.iter().all(|term| eval_bool(term, row, ctx))
+}
+
+thread_local! {
+    /// Worker-side copy of whether the calling thread keeps legacy (apply-level-1) `TRAJECTORY`
+    /// evaluation semantics during replicated apply, forwarded exclusively for this gate by
+    /// `morsel::run_scoped` and `morsel::run_scoped_limited`.
+    static WORKER_TRAJECTORY_PREFILTER_LEGACY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// `true` while this thread (or the caller that dispatched this scoped pool worker) must keep
+/// level-1 `TRAJECTORY` prefilter, fast-path, and visibility semantics during replicated apply
+/// (`LEVEL_TRAJECTORY_PREFILTER_ORDER`).
+pub(crate) fn trajectory_prefilter_legacy() -> bool {
+    WORKER_TRAJECTORY_PREFILTER_LEGACY.with(std::cell::Cell::get)
+        || crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_TRAJECTORY_PREFILTER_ORDER,
+        )
+}
+
+/// Run `f` with this thread's [`WORKER_TRAJECTORY_PREFILTER_LEGACY`] worker flag set to `legacy`,
+/// restoring the previous value afterwards (including on unwind).
+pub(crate) fn with_trajectory_prefilter_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            WORKER_TRAJECTORY_PREFILTER_LEGACY.with(|c| c.set(prev));
+        }
+    }
+    let _restore = Restore(WORKER_TRAJECTORY_PREFILTER_LEGACY.with(|c| c.replace(legacy)));
+    f()
 }
 
 /// A policy on an offloaded attribute must see the decoded value. Inspect
@@ -6402,6 +6442,10 @@ fn enforce_explain_select_access(
     if active_role.is_none() {
         return Ok(());
     }
+    let caller = resolve_caller_identity(db, active_role)?;
+    if let Some(scope) = db.dict_read_scope(active_role, caller.tenant_scope)? {
+        authorize_select_dict_reads(db, sel, &scope)?;
+    }
     let mut ctes = parent_ctes.clone();
     for cte in &sel.ctes {
         enforce_explain_select_access(db, &cte.query, active_role, &ctes)?;
@@ -6942,7 +6986,7 @@ pub(crate) fn execute_statement_inner(
         }
         return Err(err);
     }
-    ensure_tx_writable_if_mutating(db, session_id, &stmt)?;
+    ensure_tx_writable_if_mutating(db, session_id, &stmt, active_role)?;
     // Ensure custom_tables shares the database master `KeyRing` (if whole-DB TDE is enabled).
     if db.custom_tables().key_ring_clone().is_none()
         && db.has_key_ring()
@@ -6978,8 +7022,32 @@ pub(crate) fn execute_statement_inner(
                         validate_constant_regexes_in_expr(e)?;
                     }
                 }
+                let caller = resolve_caller_identity(db, active_role)?;
+                let dict_access =
+                    db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                ) && let Some(ref scope) = dict_access
+                {
+                    let ob_ctx = DictPrecheckCtx {
+                        scope,
+                        mode: DictPrecheckMode::SelectUpfront,
+                        dialect: crate::query::lexer::SqlDialect::Standard,
+                        depth: 0,
+                        pending_prepared: None,
+                    };
+                    for ob in &order_by {
+                        if let Some(ref e) = ob.expr {
+                            authorize_expr_dict_reads_with_ctx(db, e, &ob_ctx)?;
+                        }
+                    }
+                }
                 let eval_ctx = EvalContext {
                     dictionaries: Some(Arc::clone(db.dictionaries())),
+                    caller_tenant: caller.tenant_scope,
+                    is_admin: caller.is_admin,
+                    is_superuser: caller.is_superuser,
+                    dict_access,
                     db: Some(db.clone()),
                     active_role: active_role.map(str::to_string),
                     normalize_otel_trace_id: false,
@@ -7181,10 +7249,14 @@ pub(crate) fn execute_statement_inner(
                 let caller = resolve_caller_identity(db, active_role)?;
                 let mut registered = 0usize;
                 if let Some(builtin_tbl) = normalize_builtin_extensible_table(&name) {
+                    let dict_access =
+                        db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
                     let empty_ctx = EvalContext {
                         dictionaries: Some(Arc::clone(db.dictionaries())),
                         caller_tenant: caller.tenant_scope.clone(),
                         is_admin: caller.is_admin,
+                        is_superuser: caller.is_superuser,
+                        dict_access,
                         ..EvalContext::default()
                     };
                     let empty_row = BTreeMap::new();
@@ -7195,7 +7267,14 @@ pub(crate) fn execute_statement_inner(
                                 (None, Some(expr_to_sql(dexpr)))
                             }
                             Some(ref dexpr) => {
-                                (Some(eval_expr(dexpr, &empty_row, &empty_ctx)), None)
+                                let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                                if crate::cluster::apply_level::apply_semantics_at_least(
+                                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                                ) && let Some(msg) = empty_ctx.permission_error.get()
+                                {
+                                    return Err(DbError::PermissionDenied(msg.clone()));
+                                }
+                                (Some(val), None)
                             }
                             None => (None, None),
                         };
@@ -7241,10 +7320,13 @@ pub(crate) fn execute_statement_inner(
                     allow_shared_retry = if_not_exists && role.allows_table(&table_lower);
                 }
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -7256,7 +7338,14 @@ pub(crate) fn execute_statement_inner(
                     if expr_is_dynamic_default(dexpr) {
                         def = def.with_default_expr(expr_to_sql(dexpr));
                     } else {
-                        def = def.with_default(eval_expr(dexpr, &empty_row, &empty_ctx));
+                        let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                        if crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                        ) && let Some(msg) = empty_ctx.permission_error.get()
+                        {
+                            return Err(DbError::PermissionDenied(msg.clone()));
+                        }
+                        def = def.with_default(val);
                     }
                 }
                 if let Some(ref mexpr) = c.materialized_expr {
@@ -7374,6 +7463,13 @@ pub(crate) fn execute_statement_inner(
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
             let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            db.ensure_writable()?;
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML row evaluation so scalar helpers such as
             // `MERKLE_LCA`/`DIVERGENCE_POINT`/`MERKLE_PREFIX_SHARE` never re-enter
             // `db.inner.read()` while this thread holds `db.inner.write()` (`TRA-181`).
@@ -7381,6 +7477,8 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: is_spans_table_alias(&table),
                 comparison_sources: ComparisonSources {
@@ -8143,6 +8241,7 @@ pub(crate) fn execute_statement_inner(
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
             )?;
+            db.dictionaries().invalidate_table_source(&actual_old);
             db.bump_table_idempotency_generation(&actual_old);
             if !old_name.eq_ignore_ascii_case(&actual_old) {
                 db.bump_table_idempotency_generation(&old_name);
@@ -8222,6 +8321,7 @@ pub(crate) fn execute_statement_inner(
                     return Err(DbError::NotFound(format!("table '{database}.{name}' not found")));
                 }
                 if dropped {
+                    db.dictionaries().invalidate_table_source(&actual_name);
                     db.bump_table_idempotency_generation(&actual_name);
                     if !name.eq_ignore_ascii_case(&actual_name) {
                         db.bump_table_idempotency_generation(&name);
@@ -8264,10 +8364,13 @@ pub(crate) fn execute_statement_inner(
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
             let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -8378,11 +8481,17 @@ pub(crate) fn execute_statement_inner(
                         .flatten()
                 })
             {
-                dict_def.check_owner_access(
-                    caller.role_name.as_deref(),
-                    caller.is_admin,
-                    caller.tenant_scope.as_deref(),
-                )?;
+                if !caller.is_admin
+                    && dict_def
+                        .check_owner_access(
+                            caller.role_name.as_deref(),
+                            false,
+                            caller.tenant_scope.as_deref(),
+                        )
+                        .is_err()
+                {
+                    return Err(DbError::NotFound(format!("table '{table}' not found")));
+                }
                 let target_cols: Vec<String> = if columns.is_empty() {
                     let mut all = dict_def.primary_keys.clone();
                     for a in &dict_def.attributes {
@@ -8498,12 +8607,20 @@ pub(crate) fn execute_statement_inner(
             for (_, expr) in &assignments {
                 validate_constant_regexes_in_expr(expr)?;
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML evaluation so Merkle functions never take
             // `db.inner.read()` while holding `db.inner.write()` (`TRA-181`).
             let mut ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: false,
                 comparison_sources,
@@ -8630,6 +8747,12 @@ pub(crate) fn execute_statement_inner(
             if let Some(ref wc) = where_clause {
                 validate_constant_regexes_in_expr(wc)?;
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML evaluation so Merkle functions never take
             // `db.inner.read()` while holding `db.inner.write()`; restore `normalize_otel_trace_id`
             // for `DELETE FROM spans` so uppercase/dashed trace IDs match and flush (`TRA-181`).
@@ -8637,6 +8760,8 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: is_spans,
                 comparison_sources: ComparisonSources { bare_spans: is_spans, ..comparison_sources },
@@ -10858,10 +10983,13 @@ pub(crate) fn execute_statement_inner(
                 .iter()
                 .map(|k| k.to_ascii_lowercase())
                 .collect();
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -10873,6 +11001,12 @@ pub(crate) fn execute_statement_inner(
                 let attr_type = DictionaryAttrType::parse(&col.ch_type)?;
                 let default_value = if let Some(ref dexpr) = col.default_expr {
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
+                    if crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                    ) && let Some(msg) = empty_ctx.permission_error.get()
+                    {
+                        return Err(DbError::PermissionDenied(msg.clone()));
+                    }
                     DictValue::from_json(&jv)
                 } else {
                     default_dict_value_for_type(&attr_type)
@@ -10930,13 +11064,22 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::DropDictionary { name, if_exists } => {
             let caller = resolve_caller_identity(db, active_role)?;
-            let existed = db.dictionaries().drop_dictionary_checked(
+            let existed = match db.dictionaries().drop_dictionary_checked(
                 &name,
                 caller.role_name.as_deref(),
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
-            )?;
+            ) {
+                Ok(existed) => existed,
+                Err(DbError::PermissionDenied(_)) if !caller.is_admin => {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
+                Err(e) => return Err(e),
+            };
             if !existed && !if_exists {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
                 return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
             }
             Ok(ok_status_res(&format!("DROP DICTIONARY {name}"), 0, start))
@@ -10945,13 +11088,21 @@ pub(crate) fn execute_statement_inner(
             let caller = resolve_caller_identity(db, active_role)?;
             let dict_opt = db.dictionaries().get_dictionary(&name)?;
             let Some(def) = dict_opt else {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
                 return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
             };
-            def.check_owner_access(
-                caller.role_name.as_deref(),
-                caller.is_admin,
-                caller.tenant_scope.as_deref(),
-            )?;
+            if def
+                .check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )
+                .is_err()
+            {
+                return Err(dict_ddl_denied(&caller, &name));
+            }
             let count = match &def.source {
                 DictionarySource::JsonFile(_) => {
                     if !caller.is_admin {
@@ -14770,6 +14921,8 @@ pub(crate) struct EvalContext {
     dictionaries: Option<Arc<DictionaryStore>>,
     caller_tenant: Option<String>,
     is_admin: bool,
+    is_superuser: bool,
+    dict_access: Option<Arc<DictReadScope>>,
     permission_error: Arc<std::sync::OnceLock<String>>,
     /// First evaluation error (correlated subquery error, unsupported regex escape, invalid
     /// `DATE_TRUNC` unit, etc.) recorded during expression evaluation so outer queries always fail
@@ -14799,6 +14952,8 @@ impl Default for EvalContext {
             dictionaries: None,
             caller_tenant: None,
             is_admin: true,
+            is_superuser: true,
+            dict_access: None,
             permission_error: Arc::new(std::sync::OnceLock::new()),
             eval_error: Arc::new(std::sync::Mutex::new(None)),
             eval_failed: Arc::new(AtomicBool::new(false)),
@@ -15082,6 +15237,763 @@ struct CallerIdentity {
     is_admin: bool,
     is_superuser: bool,
     tenant_scope: Option<String>,
+}
+
+#[inline]
+fn dict_ddl_denied(caller: &CallerIdentity, name: &str) -> DbError {
+    DbError::PermissionDenied(format!(
+        "permission denied for role '{}' on dictionary '{name}'",
+        caller.role_name.as_deref().unwrap_or("")
+    ))
+}
+
+fn is_dict_lookup_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "DICTHAS"
+            | "DICTGET"
+            | "DICTGETSTRING"
+            | "DICTGETINT64"
+            | "DICTGETINT32"
+            | "DICTGETUINT64"
+            | "DICTGETUINT32"
+            | "DICTGETUINT8"
+            | "DICTGETFLOAT64"
+            | "DICTGETFLOAT32"
+            | "DICTGETUUID"
+            | "DICTGETDATETIME"
+            | "DICTGETORDEFAULT"
+            | "DICTGETSTRINGORDEFAULT"
+            | "DICTGETINT64ORDEFAULT"
+            | "DICTGETUINT64ORDEFAULT"
+            | "DICTGETFLOAT64ORDEFAULT"
+            | "DICTGETORNULL"
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DictPrecheckMode {
+    SelectUpfront,
+    ReplicatedWrite { require_no_row_policies: bool },
+}
+
+const MAX_DICT_PRECHECK_DEPTH: usize = 8;
+const PREPARED_PARAM_STR_SENTINEL: &str = "__trajectdb_prepared_param__";
+
+struct DictPrecheckCtx<'a> {
+    scope: &'a DictReadScope,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+    depth: usize,
+    pending_prepared: Option<&'a HashMap<String, Option<String>>>,
+}
+
+impl<'a> DictPrecheckCtx<'a> {
+    fn nested(&self, dialect: crate::query::lexer::SqlDialect) -> Result<Self> {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_DICT_PRECHECK_DEPTH {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied for role '{}': dictionary pre-check recursion depth exceeded",
+                self.scope.role_name
+            )));
+        }
+        Ok(Self {
+            scope: self.scope,
+            mode: self.mode,
+            dialect,
+            depth: next_depth,
+            pending_prepared: self.pending_prepared,
+        })
+    }
+}
+
+fn max_prepared_placeholder_index(template: &str) -> usize {
+    let bytes = template.as_bytes();
+    let mut max_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = template[start..end].parse::<usize>()
+                && idx <= 1024
+            {
+                max_idx = max_idx.max(idx);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    max_idx
+}
+
+fn authorize_expr_dict_reads_with_ctx(
+    db: &TrajectDb,
+    expr: &Expr,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    match expr {
+        Expr::Function { name, args } => {
+            if is_dict_lookup_function(name) {
+                match ctx.mode {
+                    DictPrecheckMode::SelectUpfront => {
+                        if let Some(Expr::Literal(Literal::Str(dict_name))) = args.first()
+                            && dict_name != PREPARED_PARAM_STR_SENTINEL
+                        {
+                            db.dictionaries()
+                                .authorize_dictionary_read(dict_name, ctx.scope)?;
+                        }
+                    }
+                    DictPrecheckMode::ReplicatedWrite {
+                        require_no_row_policies,
+                    } => {
+                        let Some(Expr::Literal(Literal::Str(dict_name))) = args.first() else {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}': non-literal dictionary name is not permitted in replicated DML",
+                                ctx.scope.role_name
+                            )));
+                        };
+                        if dict_name == PREPARED_PARAM_STR_SENTINEL {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}': parameterized dictionary name is not permitted in replicated DML",
+                                ctx.scope.role_name
+                            )));
+                        }
+                        db.dictionaries()
+                            .authorize_dictionary_read_for_replicated_write(
+                                dict_name,
+                                ctx.scope,
+                                require_no_row_policies,
+                            )?;
+                    }
+                }
+            }
+            for arg in args {
+                authorize_expr_dict_reads_with_ctx(db, arg, ctx)?;
+            }
+        }
+        Expr::Lambda { body, .. }
+        | Expr::CountDistinct(body)
+        | Expr::UnaryNeg(body)
+        | Expr::Cast { expr: body, .. }
+        | Expr::Not(body)
+        | Expr::InList { expr: body, .. }
+        | Expr::NotInList { expr: body, .. }
+        | Expr::IsNull { expr: body, .. } => {
+            authorize_expr_dict_reads_with_ctx(db, body, ctx)?;
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for arg in args {
+                authorize_expr_dict_reads_with_ctx(db, arg, ctx)?;
+            }
+            for pe in partition_by_exprs {
+                authorize_expr_dict_reads_with_ctx(db, pe, ctx)?;
+            }
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+                }
+            }
+        }
+        Expr::InSubquery { expr: inner, subquery }
+        | Expr::NotInSubquery { expr: inner, subquery } => {
+            authorize_expr_dict_reads_with_ctx(db, inner, ctx)?;
+            authorize_select_dict_reads_with_ctx(db, subquery, ctx)?;
+        }
+        Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+            authorize_select_dict_reads_with_ctx(db, subquery, ctx)?;
+        }
+        Expr::Binary { left, right, .. } => {
+            authorize_expr_dict_reads_with_ctx(db, left, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, right, ctx)?;
+        }
+        Expr::Between { expr: e, low, high, .. } => {
+            authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, low, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, high, ctx)?;
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                authorize_expr_dict_reads_with_ctx(db, op, ctx)?;
+            }
+            for (cond, val) in branches {
+                authorize_expr_dict_reads_with_ctx(db, cond, ctx)?;
+                authorize_expr_dict_reads_with_ctx(db, val, ctx)?;
+            }
+            if let Some(el) = else_expr {
+                authorize_expr_dict_reads_with_ctx(db, el, ctx)?;
+            }
+        }
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => {}
+    }
+    Ok(())
+}
+
+fn authorize_select_dict_reads(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    scope: &DictReadScope,
+) -> Result<()> {
+    if !crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    ) {
+        return Ok(());
+    }
+    let ctx = DictPrecheckCtx {
+        scope,
+        mode: DictPrecheckMode::SelectUpfront,
+        dialect: crate::query::lexer::SqlDialect::Standard,
+        depth: 0,
+        pending_prepared: None,
+    };
+    authorize_select_dict_reads_with_ctx(db, stmt, &ctx)
+}
+
+fn pre_check_live_view_dict_reads(
+    db: &TrajectDb,
+    view_name: &str,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    let bare = match view_name.split_once('.') {
+        Some((database, object)) if database.eq_ignore_ascii_case("default") => object,
+        _ => view_name,
+    };
+    let raw_sql = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard
+            .eval_lsm
+            .get_materialized_view(bare)?
+            .or_else(|| {
+                guard
+                    .eval_lsm
+                    .get_materialized_view(&bare.to_ascii_lowercase())
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|mv| mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX).map(str::to_string))
+    };
+    let Some(raw_sql) = raw_sql else {
+        return Ok(());
+    };
+    let (parsed, is_ch) = parse_view_sql_with_dialect(&raw_sql)?;
+    let view_dialect = if is_ch {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    let child = ctx.nested(view_dialect)?;
+    pre_check_statement_dict_reads_inner(db, &parsed, &child)
+}
+
+fn authorize_select_dict_reads_with_ctx(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    let mut cte_names: HashSet<String> = HashSet::new();
+    for cte in &stmt.ctes {
+        cte_names.insert(cte.name.to_ascii_lowercase());
+        authorize_select_dict_reads_with_ctx(db, &cte.query, ctx)?;
+    }
+    match &stmt.from {
+        TableRef::Subquery(sub) => {
+            authorize_select_dict_reads_with_ctx(db, sub, ctx)?;
+        }
+        TableRef::MaterializedView(name)
+            if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. })
+                && !cte_names.contains(&name.to_ascii_lowercase()) =>
+        {
+            pre_check_live_view_dict_reads(db, name, ctx)?;
+        }
+        _ => {}
+    }
+    for jc in &stmt.joins {
+        match &jc.table {
+            TableRef::Subquery(sub) => {
+                authorize_select_dict_reads_with_ctx(db, sub, ctx)?;
+            }
+            TableRef::MaterializedView(name)
+                if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. })
+                    && !cte_names.contains(&name.to_ascii_lowercase()) =>
+            {
+                pre_check_live_view_dict_reads(db, name, ctx)?;
+            }
+            _ => {}
+        }
+        if let Some(ref on_e) = jc.on {
+            authorize_expr_dict_reads_with_ctx(db, on_e, ctx)?;
+        }
+    }
+    for aj in &stmt.array_joins {
+        authorize_expr_dict_reads_with_ctx(db, &aj.expr, ctx)?;
+    }
+    if let Some(ref w) = stmt.where_clause {
+        authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
+    }
+    if let Some(ref h) = stmt.having {
+        authorize_expr_dict_reads_with_ctx(db, h, ctx)?;
+    }
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+        }
+    }
+    for ge in &stmt.group_by_exprs {
+        authorize_expr_dict_reads_with_ctx(db, ge, ctx)?;
+    }
+    for ob in &stmt.order_by {
+        if let Some(ref e) = ob.expr {
+            authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+        }
+    }
+    if let Some((_, ref lb_exprs)) = stmt.limit_by {
+        for le in lb_exprs {
+            authorize_expr_dict_reads_with_ctx(db, le, ctx)?;
+        }
+    }
+    for (_, branch) in &stmt.set_ops {
+        authorize_select_dict_reads_with_ctx(db, branch, ctx)?;
+    }
+    Ok(())
+}
+
+/// Pre-authorize every dictionary lookup inside a SQL statement on the Multi-Raft leader before
+/// proposing to the Raft log, ensuring view bodies parsed in the ClickHouse dialect are re-parsed
+/// with the same dialect when inspecting nested expressions.
+pub(crate) fn pre_check_statement_dict_reads_with_dialect(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    require_no_row_policies: bool,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<()> {
+    pre_check_statement_dict_reads_with_mode(
+        db,
+        stmt,
+        active_role,
+        DictPrecheckMode::ReplicatedWrite {
+            require_no_row_policies,
+        },
+        dialect,
+        None,
+    )
+}
+
+/// Pre-authorize a sequential batch of SQL statements (such as a migration script), tracking
+/// `PREPARE` and `DEALLOCATE` statements declared earlier in the same batch so subsequent
+/// `EXECUTE` statements resolve against the exact template they will run.
+pub(crate) fn pre_check_statements_dict_reads_batch(
+    db: &TrajectDb,
+    stmts: &[Statement],
+    active_role: Option<&str>,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<()> {
+    let mut pending_prepared: HashMap<String, Option<String>> = HashMap::new();
+    for stmt in stmts {
+        pre_check_statement_dict_reads_with_mode(
+            db,
+            stmt,
+            active_role,
+            mode,
+            dialect,
+            Some(&pending_prepared),
+        )?;
+        match stmt {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+            }
+            Statement::DeallocatePrepared { name } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), None);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn pre_check_statement_dict_reads_with_mode(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+    pending_prepared: Option<&HashMap<String, Option<String>>>,
+) -> Result<()> {
+    if let Statement::RefreshMaterializedView { name } = stmt {
+        return pre_check_refresh_mv_dict_reads(db, name, mode, 0);
+    }
+    let caller = resolve_caller_identity(db, active_role)?;
+    if caller.is_superuser {
+        return Ok(());
+    }
+    let Some(scope) = db.dict_read_scope(active_role, caller.tenant_scope)? else {
+        return Ok(());
+    };
+    let ctx = DictPrecheckCtx {
+        scope: &scope,
+        mode,
+        dialect,
+        depth: 0,
+        pending_prepared,
+    };
+    pre_check_statement_dict_reads_inner(db, stmt, &ctx)
+}
+
+fn pre_check_refresh_mv_dict_reads(
+    db: &TrajectDb,
+    name: &str,
+    mode: DictPrecheckMode,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_DICT_PRECHECK_DEPTH {
+        return Err(DbError::PermissionDenied(
+            "permission denied: dictionary pre-check recursion depth exceeded".into(),
+        ));
+    }
+    let bare = match name.split_once('.') {
+        Some((database, object)) if database.eq_ignore_ascii_case("default") => object,
+        _ => name,
+    };
+    let existing = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard
+            .eval_lsm
+            .get_materialized_view(bare)?
+            .or_else(|| {
+                guard
+                    .eval_lsm
+                    .get_materialized_view(&bare.to_ascii_lowercase())
+                    .ok()
+                    .flatten()
+            })
+    };
+    let Some(mv) = existing else {
+        return Ok(());
+    };
+    let Some(owner_role) = mv.owner_role.as_deref() else {
+        // Admin/superuser-owned views run with superuser DEFINER semantics on refresh.
+        return Ok(());
+    };
+    let owner_caller = resolve_caller_identity(db, Some(owner_role))?;
+    if owner_caller.is_superuser {
+        return Ok(());
+    }
+    let Some(owner_scope) = db.dict_read_scope(Some(owner_role), owner_caller.tenant_scope)? else {
+        return Ok(());
+    };
+    let body = mv
+        .query_sql
+        .strip_prefix(LIVE_VIEW_PREFIX)
+        .unwrap_or(&mv.query_sql);
+    let (parsed, is_ch) = parse_view_sql_with_dialect(body)?;
+    let mv_dialect = if is_ch {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    let child_ctx = DictPrecheckCtx {
+        scope: &owner_scope,
+        mode,
+        dialect: mv_dialect,
+        depth: depth + 1,
+        pending_prepared: None,
+    };
+    pre_check_statement_dict_reads_inner(db, &parsed, &child_ctx)
+}
+
+fn pre_check_statement_dict_reads_inner(
+    db: &TrajectDb,
+    stmt: &Statement,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(s) => authorize_select_dict_reads_with_ctx(db, s, ctx),
+        Statement::SetOp {
+            left,
+            right,
+            order_by,
+            ..
+        } => {
+            pre_check_statement_dict_reads_inner(db, left, ctx)?;
+            pre_check_statement_dict_reads_inner(db, right, ctx)?;
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::InsertInto { values, .. } => {
+            for row in values {
+                for expr in row {
+                    authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::UpdateTable {
+            assignments,
+            where_clause,
+            ..
+        } => {
+            for (_, expr) in assignments {
+                authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+            }
+            if let Some(w) = where_clause {
+                authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
+            }
+            Ok(())
+        }
+        Statement::DeleteFrom { where_clause, .. }
+        | Statement::PromoteDataset { where_clause, .. } => {
+            if let Some(w) = where_clause {
+                authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
+            }
+            Ok(())
+        }
+        Statement::AlterTable { actions, .. } => {
+            for action in actions {
+                match action {
+                    AlterTableAction::Update {
+                        assignments,
+                        where_clause,
+                    } => {
+                        for (_, expr) in assignments {
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                        }
+                        authorize_expr_dict_reads_with_ctx(db, where_clause, ctx)?;
+                    }
+                    AlterTableAction::DeleteWhere { where_clause } => {
+                        authorize_expr_dict_reads_with_ctx(db, where_clause, ctx)?;
+                    }
+                    AlterTableAction::AddColumn { column, .. } => {
+                        for expr in column
+                            .default_expr
+                            .iter()
+                            .chain(column.materialized_expr.iter())
+                            .chain(column.alias_expr.iter())
+                        {
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                        }
+                    }
+                    AlterTableAction::ModifyColumn {
+                        default_expr,
+                        materialized_expr,
+                        alias_expr,
+                        ..
+                    } => {
+                        for expr in default_expr
+                            .iter()
+                            .chain(materialized_expr.iter())
+                            .chain(alias_expr.iter())
+                        {
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateCustomTable { columns, .. } | Statement::CreateDictionary { columns, .. } => {
+            for col in columns {
+                for expr in col
+                    .default_expr
+                    .iter()
+                    .chain(col.materialized_expr.iter())
+                    .chain(col.alias_expr.iter())
+                {
+                    authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateClickHouseMv { select, .. } => {
+            authorize_select_dict_reads_with_ctx(db, select, ctx)
+        }
+        Statement::CreateView { query_sql, .. }
+        | Statement::CreateMaterializedView { query_sql, .. } => {
+            let (clean, has_ch_prefix) = strip_view_dialect_prefix(query_sql);
+            let view_dialect = if has_ch_prefix {
+                crate::query::lexer::SqlDialect::ClickHouse
+            } else {
+                ctx.dialect
+            };
+            let inner = crate::query::parser::parse_query_with_dialect(clean, view_dialect)?;
+            let child = ctx.nested(view_dialect)?;
+            pre_check_statement_dict_reads_inner(db, &inner, &child)
+        }
+        Statement::RefreshMaterializedView { name } => {
+            pre_check_refresh_mv_dict_reads(db, name, ctx.mode, ctx.depth + 1)
+        }
+        Statement::PrepareStmt { sql_template, .. } => {
+            let max_idx = max_prepared_placeholder_index(sql_template);
+            let parsed = if max_idx == 0 {
+                crate::query::parser::parse_query_with_dialect(
+                    sql_template,
+                    crate::query::lexer::SqlDialect::Standard,
+                )?
+            } else {
+                let num_params = vec!["0".to_string(); max_idx];
+                let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
+                match crate::query::parser::parse_query_with_dialect(
+                    &probe_num,
+                    crate::query::lexer::SqlDialect::Standard,
+                ) {
+                    Ok(parsed_stmt) => parsed_stmt,
+                    Err(first_err) => {
+                        let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
+                        let probe_str =
+                            crate::security::bind_prepared_params(sql_template, &str_params)?;
+                        crate::query::parser::parse_query_with_dialect(
+                            &probe_str,
+                            crate::query::lexer::SqlDialect::Standard,
+                        )
+                        .map_err(|_| first_err)?
+                    }
+                }
+            };
+            let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
+            pre_check_statement_dict_reads_inner(db, &parsed, &child)
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let key_name = name.to_ascii_lowercase();
+            let template = match ctx.pending_prepared.and_then(|m| m.get(&key_name)) {
+                Some(Some(t)) => t.clone(),
+                Some(None) => {
+                    return Err(DbError::NotFound(format!(
+                        "prepared statement '{name}' not found"
+                    )));
+                }
+                None => db
+                    .get_prepared_statement(Some(&ctx.scope.role_name), name)?
+                    .ok_or_else(|| {
+                        DbError::NotFound(format!("prepared statement '{name}' not found"))
+                    })?,
+            };
+            let bound_sql = crate::security::bind_prepared_params(&template, params)?;
+            let bound_stmt = crate::query::parser::parse_query_with_dialect(
+                &bound_sql,
+                crate::query::lexer::SqlDialect::Standard,
+            )?;
+            let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
+            pre_check_statement_dict_reads_inner(db, &bound_stmt, &child)
+        }
+        Statement::CopyTo { table, .. }
+            if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. }) =>
+        {
+            pre_check_live_view_dict_reads(db, table, ctx)
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => {
+            let child = ctx.nested(ctx.dialect)?;
+            pre_check_statement_dict_reads_inner(db, inner, &child)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn eval_dict_has_lookup(
+    store: &DictionaryStore,
+    dict_name: &str,
+    dict_key: &DictKey,
+    ctx: &EvalContext,
+) -> bool {
+    let enforce_lvl2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
+    let res = if !enforce_lvl2 {
+        store.dict_has_scoped(
+            dict_name,
+            dict_key,
+            ctx.caller_tenant.as_deref(),
+            ctx.is_admin,
+        )
+    } else if let Some(ref scope) = ctx.dict_access {
+        store.dict_has_authorized(dict_name, dict_key, scope)
+    } else if !ctx.is_superuser {
+        Err(DbError::PermissionDenied(format!(
+            "permission denied on dictionary '{dict_name}'"
+        )))
+    } else {
+        store.dict_has_scoped(dict_name, dict_key, None, true)
+    };
+    match res {
+        Ok(v) => v,
+        Err(DbError::PermissionDenied(msg)) => {
+            if enforce_lvl2 {
+                ctx.record_eval_error(DbError::PermissionDenied(msg));
+            } else {
+                let _ = ctx.permission_error.set(msg);
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn eval_dict_get_lookup(
+    store: &DictionaryStore,
+    dict_name: &str,
+    attr_name: &str,
+    dict_key: &DictKey,
+    ctx: &EvalContext,
+) -> Result<Option<DictValue>> {
+    let enforce_lvl2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
+    let res = if !enforce_lvl2 {
+        store.dict_get_scoped(
+            dict_name,
+            attr_name,
+            dict_key,
+            ctx.caller_tenant.as_deref(),
+            ctx.is_admin,
+        )
+    } else if let Some(ref scope) = ctx.dict_access {
+        store.dict_get_authorized(dict_name, attr_name, dict_key, scope)
+    } else if !ctx.is_superuser {
+        Err(DbError::PermissionDenied(format!(
+            "permission denied on dictionary '{dict_name}'"
+        )))
+    } else {
+        store.dict_get_scoped(dict_name, attr_name, dict_key, None, true)
+    };
+    if let Err(DbError::PermissionDenied(ref msg)) = res {
+        if enforce_lvl2 {
+            ctx.record_eval_error(DbError::PermissionDenied(msg.clone()));
+        } else {
+            let _ = ctx.permission_error.set(msg.clone());
+        }
+    }
+    res
 }
 
 fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<CallerIdentity> {
@@ -19964,7 +20876,11 @@ fn inspect_expr_for_fast_path(
                     | "ARG_MAX_MERGE"
                     | "ARGMINMERGE"
                     | "ARG_MIN_MERGE"
-            ) || (name == "INTERVAL" && !args.iter().all(expr_is_pure_vec_const))
+            ) || (name == "DICTGETORNULL"
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                ))
+                || (name == "INTERVAL" && !args.iter().all(expr_is_pure_vec_const))
                 || (name == "TOSTARTOFINTERVAL"
                     && (args.len() < 2 || !expr_is_pure_vec_const(&args[1])))
             {
@@ -23137,9 +24053,9 @@ fn merge_set_op_results(
                     }
                     out.push(r);
                 } else if (i + 1).is_multiple_of(1024)
-                    && let Some(qc) = qctx
+                    && let Some(ref sc) = scratch
                 {
-                    qc.check()?;
+                    sc.check()?;
                 }
             }
             if pending > 0
@@ -31434,6 +32350,10 @@ fn execute_select_leaf_inner(
     }
 
     let caller_id = resolve_caller_identity(db, active_role)?;
+    let dict_access = db.dict_read_scope(active_role, caller_id.tenant_scope.clone())?;
+    if let Some(ref scope) = dict_access {
+        authorize_select_dict_reads(db, &stmt, scope)?;
+    }
     let extras = Some(Box::new(EvalContextExtras {
         active_database: qctx.active_database.clone(),
         active_actor: qctx.active_actor.clone(),
@@ -31446,6 +32366,8 @@ fn execute_select_leaf_inner(
         dictionaries: Some(Arc::clone(db.dictionaries())),
         caller_tenant: caller_id.tenant_scope.clone(),
         is_admin: caller_id.is_admin,
+        is_superuser: caller_id.is_superuser,
+        dict_access,
         db: Some(db.clone()),
         active_role: active_role.map(str::to_string),
         extras,
@@ -32056,6 +32978,33 @@ fn execute_select_leaf_inner(
         },
         _ => false,
     });
+    // Keep replicated-apply `TRAJECTORY` reads (both policy-free and RLS-scoped) identical to
+    // earlier releases below `LEVEL_TRAJECTORY_PREFILTER_ORDER` so every replica observes the same
+    // pruning, fast-path, visibility, and memory-charge behaviour during a mixed-version window.
+    let legacy_traj_eval = trajectory_prefilter_legacy();
+    let traj_rls_policies: &[RlsPolicy] = if legacy_traj_eval {
+        &[]
+    } else {
+        &span_rls_policies
+    };
+    let traj_rls_fast_ok = legacy_traj_eval
+        || all_hints.trajectory_patterns.is_empty()
+        || span_rls_policies.is_empty()
+        || (!guard.columnar.segments.iter().any(|seg| {
+            seg.attrs_may_require_hydration()
+                && span_rls_policies
+                    .iter()
+                    .any(|p| seg_attr_unindexed(seg, &p.filter_column.to_ascii_lowercase()))
+        }) && !span_rls_policies.iter().any(|p| {
+            let col_raw = p.filter_column.trim();
+            let col_low = col_raw.to_ascii_lowercase();
+            col_raw != col_low
+                || col_low == "conversation_id"
+                || guard.memtable_has_cdc_attr_key(&col_low)
+                || span_extensions
+                    .iter()
+                    .any(|ext| ext.name.eq_ignore_ascii_case(&col_low))
+        }));
     let use_span_fast_path = raw_fast
         && non_main_branch.is_none()
         && !has_rrf
@@ -32072,6 +33021,7 @@ fn execute_select_leaf_inner(
         && !stmt.with_rollup
         && !stmt_has_window(&stmt)
         && rls_fast_compatible
+        && traj_rls_fast_ok
         && ctx.exists_flags.is_empty();
     let mut stmt = stmt;
     if use_span_fast_path && !rls_policies.is_empty() {
@@ -32342,6 +33292,7 @@ fn execute_select_leaf_inner(
         } else {
             0
         };
+        let span_seg_prune = all_hints.trajectory_patterns.is_empty() || legacy_traj_eval;
         let mut matching_segs: Vec<Arc<ColumnarSegment>> = if stmt_uses_bm25 {
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
@@ -32351,7 +33302,7 @@ fn execute_select_leaf_inner(
             let mut kept = Vec::with_capacity(g.columnar.segments.len());
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
-                if segment_may_match(&seg.zonemap, &plan.hints, true) {
+                if segment_may_match(&seg.zonemap, &plan.hints, span_seg_prune) {
                     kept.push(seg.clone());
                 }
             }
@@ -32480,34 +33431,48 @@ fn execute_select_leaf_inner(
         // Fast-path skip: pure aggregations like `SELECT count(), uniq(trace_id) FROM spans`
         // produce identical results whether raw IDs are present or not -> skip `confirm_raw_id_active`
         // (avoids touching `SA02` `shredded_attrs` completely on `Q1`!).
+        let mut fast_traj_fallback = false;
         if !all_hints.trajectory_patterns.is_empty() && !is_lww_now {
-            evaluate_trajectory_patterns_columnar(
+            if evaluate_trajectory_patterns_columnar(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
+                traj_rls_policies,
+                &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 &mut ctx,
                 qctx,
-            )?;
+                !legacy_traj_eval,
+            )? {
+                if !stmt_uses_bm25 && !span_seg_prune {
+                    matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
+                    plan.segments_scanned = matching_segs.len();
+                    plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+                }
+            } else if !legacy_traj_eval {
+                fast_traj_fallback = true;
+            }
         }
         // Hoist `.tidx` FST candidate pruning above ALL vectorized agg & scan paths (when `!is_lww_now`)
         // so `raw_id_agg_direct`, `stmt_raw_id_vec_agg_eligible`, `raw_id_scan_eligible`, and non-raw-ID
         // paths all share ONE zero-duplicate FST pass!
-        let fst_plan = if !is_lww_now && !stmt_uses_bm25 {
+        let fst_plan = if !is_lww_now && !fast_traj_fallback && !stmt_uses_bm25 {
             extract_fst_where_plan(stmt.where_clause.as_ref())
         } else {
             FstPushdownPlan::default()
         };
-        let (fst_cand_map, fst_verified_cache) = if !is_lww_now && !stmt_uses_bm25 {
-            prune_segments_with_fst_verified(&mut matching_segs, &fst_plan, &mut plan, qctx)?
-        } else {
-            (HashMap::new(), FstVerifiedCache::default())
-        };
+        let (fst_cand_map, fst_verified_cache) =
+            if !is_lww_now && !fast_traj_fallback && !stmt_uses_bm25 {
+                prune_segments_with_fst_verified(&mut matching_segs, &fst_plan, &mut plan, qctx)?
+            } else {
+                (HashMap::new(), FstVerifiedCache::default())
+            };
 
         // Only rank here when every other predicate (including injected RLS)
         // is exact on the projected columns. Otherwise use the live row snapshot.
         if !is_lww_now
+            && !fast_traj_fallback
             && !needs_raw_id
             && let Some(rank) = &mut ranking
             && rank.try_columnar(
@@ -32522,6 +33487,7 @@ fn execute_select_leaf_inner(
         }
         let raw_id_agg_direct = ranking.is_none()
             && !is_lww_now
+            && !fast_traj_fallback
             && needs_raw_id
             && !stmt.distinct
             && stmt.limit_by.is_none()
@@ -32555,6 +33521,7 @@ fn execute_select_leaf_inner(
         }
         let is_raw_id_now = ranking.is_none()
             && !is_lww_now
+            && !fast_traj_fallback
             && needs_raw_id
             && confirm_raw_id_active(
                 &matching_segs,
@@ -32617,6 +33584,12 @@ fn execute_select_leaf_inner(
                     let _ = crate::engine::hydrate_attr_value(cell, &merkle_handle_fast)?;
                 }
             }
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            ) && let Some(msg) = ctx.permission_error.get()
+            {
+                return Err(DbError::PermissionDenied(msg.clone()));
+            }
             return Ok(scan_res);
         }
         let needs_payload_fallback = stream_array_agg
@@ -32666,7 +33639,7 @@ fn execute_select_leaf_inner(
         {
             return Ok(agg_res);
         }
-        if is_lww_now || is_raw_id_now || ranking.is_some() {
+        if is_lww_now || fast_traj_fallback || is_raw_id_now || ranking.is_some() {
             // Read-time LWW active OR lossless non-canonical raw IDs (`__trajectdb_raw_*`) present:
             // route into full span path so LWW dedup + exact display_span_id()/display_trace_id()
             // and collision-proof exact WHERE matching are guaranteed!
@@ -32749,6 +33722,12 @@ fn execute_select_leaf_inner(
                 for cell in row.iter_mut() {
                     let _ = crate::engine::hydrate_attr_value(cell, &merkle_handle_fast)?;
                 }
+            }
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            ) && let Some(msg) = ctx.permission_error.get()
+            {
+                return Err(DbError::PermissionDenied(msg.clone()));
             }
             return Ok(scan_res);
         }
@@ -32895,6 +33874,9 @@ fn execute_select_leaf_inner(
     let policy_needs_payload = rls_policies.iter().any(|p| {
         expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
     });
+    let span_policy_needs_payload = span_rls_policies.iter().any(|p| {
+        expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
+    });
 
     // Standard full-row / multi-granularity path:
     // Snapshot segments + memtable (+ scores if needed) and DROP `guard` BEFORE scanning `.tseg` files!
@@ -32945,12 +33927,18 @@ fn execute_select_leaf_inner(
             Vec::new()
         };
 
-        let fst_plan = if is_span_table && stmt.joins.is_empty() && !stmt_uses_bm25 {
+        let fst_plan = if is_span_table
+            && stmt.joins.is_empty()
+            && !stmt_uses_bm25
+            && (all_hints.trajectory_patterns.is_empty() || legacy_traj_eval)
+        {
             extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
         } else {
             FstPushdownPlan::default()
         };
-        let (time_min_ns, time_max_ns) = if stmt_uses_bm25 {
+        let (time_min_ns, time_max_ns) = if stmt_uses_bm25
+            || (!all_hints.trajectory_patterns.is_empty() && !legacy_traj_eval)
+        {
             (None, None)
         } else {
             extract_time_bounds_ns(stmt.where_clause.as_ref(), &plan.hints)
@@ -33257,6 +34245,8 @@ fn execute_select_leaf_inner(
                 ) && !span_rls_policies.is_empty()
                     && needs_scores_for_entity;
 
+                let span_seg_prune = is_span_table
+                    && (all_hints.trajectory_patterns.is_empty() || legacy_traj_eval);
                 let mut matching_segs: Vec<Arc<ColumnarSegment>> = {
                     let mut kept = Vec::with_capacity(g.columnar.segments.len());
                     for seg in &g.columnar.segments {
@@ -33281,7 +34271,7 @@ fn execute_select_leaf_inner(
                                 .as_ref()
                                 .is_none_or(|tid| seg.zonemap.may_match_trace(tid))
                         } else {
-                            segment_may_match(&seg.zonemap, &plan.hints, is_span_table)
+                            segment_may_match(&seg.zonemap, &plan.hints, span_seg_prune)
                         };
                         if keep {
                             kept.push(seg.clone());
@@ -33390,42 +34380,63 @@ fn execute_select_leaf_inner(
             };
         let merkle_handle = merkle_handle_opt.as_ref().unwrap();
 
-        // Row-ID-aligned `.tidx` FST inverted index pushdown for `FROM spans` (`SEARCH_TEXT`,
-        // `ANY_ATTR_CONTAINS`, `CONTAINS`, `ILIKE`, `positionCaseInsensitive(...) > 0`, `OR` chains, `~*`)!
-        // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
-        // Bypassed when read-time LWW is active so tombstones/newer versions cannot be pruned out.
-        let fst_plan = if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
-            extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+        let (mut fst_cand_map, mut fst_part_map) = if legacy_traj_eval {
+            let fst_plan =
+                if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
+                    extract_fst_where_plan_excluding(
+                        stmt.where_clause.as_ref(),
+                        &no_prefilter_ext_cols,
+                    )
+                } else {
+                    FstPushdownPlan::default()
+                };
+            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?
         } else {
-            FstPushdownPlan::default()
+            (HashMap::new(), HashMap::new())
         };
-        let (fst_cand_map, fst_part_map) =
-            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
 
-        // Wave-2: ALWAYS run parallel `LightTrajSpan` columnar trajectory matcher FIRST (BEFORE entity
-        // rollup or span decoding!), short-circuit immediately on empty intersection, and push matching
-        // `trace_id IN (<tids>)` straight into `matching_segs` Bloom pruning + `try_vectorized_entity_rollup`!
+        // Wave-2: ALWAYS run parallel `LightTrajSpan` columnar trajectory matcher FIRST (BEFORE FST
+        // pruning, entity rollup, or span decoding!), short-circuit immediately on empty intersection,
+        // and push matching `trace_id IN (<tids>)` straight into `matching_segs` Bloom pruning +
+        // `try_vectorized_entity_rollup`!
         if !all_hints.trajectory_patterns.is_empty()
             && !lww_active
+            && (legacy_traj_eval || non_main_branch.is_none())
             && all_hints
                 .trajectory_patterns
                 .iter()
                 .any(|p| !ctx.trajectory_traces.contains_key(p))
         {
-            evaluate_trajectory_patterns_columnar(
+            let _ = evaluate_trajectory_patterns_columnar(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
+                traj_rls_policies,
+                &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 &mut ctx,
                 qctx,
+                !legacy_traj_eval,
             )?;
         }
         let traj_ready = all_hints
             .trajectory_patterns
             .iter()
             .all(|p| ctx.trajectory_traces.contains_key(p));
+        let traj_filter_ready = traj_ready || legacy_traj_eval;
+
+        if !legacy_traj_eval
+            && traj_ready
+            && !all_hints.trajectory_patterns.is_empty()
+            && is_span_table
+            && !stmt_uses_bm25
+            && !lww_active
+        {
+            matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
+            plan.segments_scanned = matching_segs.len();
+            plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+        }
 
         let conj_traj_tids: Option<HashSet<TraceId>> = if traj_ready
             && !all_hints.trajectory_patterns.is_empty()
@@ -33454,7 +34465,28 @@ fn execute_select_leaf_inner(
             plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
         }
 
+        // Row-ID-aligned `.tidx` FST inverted index pushdown for `FROM spans` (`SEARCH_TEXT`,
+        // `ANY_ATTR_CONTAINS`, `CONTAINS`, `ILIKE`, `positionCaseInsensitive(...) > 0`, `OR` chains, `~*`)!
+        // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
+        // Bypassed when read-time LWW is active or trajectory matching is still deferred so sibling
+        // spans in the same trace cannot be pruned out before trajectory evaluation.
+        if !legacy_traj_eval {
+            let fst_plan = if is_span_table
+                && stmt.joins.is_empty()
+                && !lww_active
+                && !stmt_uses_bm25
+                && traj_ready
+            {
+                extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+            } else {
+                FstPushdownPlan::default()
+            };
+            (fst_cand_map, fst_part_map) =
+                prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
+        }
+
         if entity_fast_eligible
+            && traj_filter_ready
             && let Some(ent_res) = try_vectorized_entity_rollup(
                 &stmt,
                 &matching_segs,
@@ -34825,6 +35857,7 @@ fn execute_select_leaf_inner(
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
+            && traj_filter_ready
             && stmt.joins.len() == 1
             && matches!(stmt.joins[0].table, TableRef::Spans)
             && matches!(stmt.joins[0].kind, JoinKind::Inner)
@@ -34852,6 +35885,7 @@ fn execute_select_leaf_inner(
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
+            && traj_filter_ready
             && !stmt.joins.is_empty()
             && rls_policies.is_empty()
             && stmt.from_alias.is_some()
@@ -34876,7 +35910,7 @@ fn execute_select_leaf_inner(
             // `trace_id IN`, `start_time`, `attributes.<k>`, etc.) BEFORE `Span::decode_bin` whenever
             // `!lww_active && is_span_table && !stmt_uses_bm25` so 0..50 matching spans NEVER decode all 221k spans!
             let mut fb_filter_attrs: Vec<String> = Vec::new();
-            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 {
+            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 && traj_filter_ready {
                 if stmt.joins.is_empty() {
                     stmt.where_clause.clone()
                 } else if stmt
@@ -34889,15 +35923,34 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 }
+                } else {
+                    None
+                };
+            let fb_vec_pred = if fb_where_owned.is_some() {
+                extract_pushable_vec_pred_excluding(
+                    fb_where_owned.as_ref(),
+                    &mut fb_filter_attrs,
+                    Some(&ctx),
+                    &no_prefilter_ext_cols,
+                )
+            } else if is_span_table
+                && !lww_active
+                && !stmt_uses_bm25
+                && !traj_filter_ready
+                && !legacy_traj_eval
+                && stmt.joins.is_empty()
+                && no_prefilter_ext_cols.is_empty()
+            {
+                build_trajectory_prefilter(
+                    stmt.where_clause.as_ref(),
+                    &plan.hints,
+                    &mut fb_filter_attrs,
+                    &ctx,
+                )
+                .filter(|p| !vec_pred_references_col(p, "conversation_id"))
             } else {
                 None
             };
-            let fb_vec_pred = extract_pushable_vec_pred_excluding(
-                fb_where_owned.as_ref(),
-                &mut fb_filter_attrs,
-                Some(&ctx),
-                &no_prefilter_ext_cols,
-            );
             let mut fb_filter_mask = crate::storage::columnar_seg::ColMask::default();
             if let Some(ref vp) = fb_vec_pred {
                 collect_vec_pred_col_mask(vp, &mut fb_filter_mask);
@@ -34923,6 +35976,7 @@ fn execute_select_leaf_inner(
                 && stmt.joins.is_empty()
                 && stmt.array_joins.is_empty()
                 && !stmt_uses_bm25
+                && traj_filter_ready
             {
                 extract_core_span_pre_where(
                     stmt.where_clause.as_ref(),
@@ -35057,7 +36111,11 @@ fn execute_select_leaf_inner(
                         |rg| {
                             lww_active
                                 || stmt_uses_bm25
-                                || row_group_may_match(rg, &plan.hints, is_span_table)
+                                || row_group_may_match(
+                                    rg,
+                                    &plan.hints,
+                                    is_span_table && traj_filter_ready,
+                                )
                         },
                         |batch| {
                             qctx.check()?;
@@ -35169,14 +36227,28 @@ fn execute_select_leaf_inner(
         );
     if derived_span_rollup_rls {
         let mut invisible_traces: HashSet<TraceId> = HashSet::new();
-        loaded_spans.retain(|sp| {
-            let row = span_to_row(sp);
-            let ok = row_satisfies_rls(&row, &span_rls_policies);
-            if !ok {
+        let mut kept: Vec<Span> = Vec::with_capacity(loaded_spans.len());
+        for mut sp in loaded_spans {
+            if !legacy_traj_eval {
+                let defer_policy = span_policy_needs_payload
+                    || deferred_policy_value(&sp, &span_rls_policies, &span_extensions);
+                if defer_policy
+                    && let Some(ref mh) = merkle_handle_opt
+                {
+                    let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, mh)?;
+                    if hbytes > 0 {
+                        qctx.reserve_memory(hbytes)?;
+                    }
+                }
+            }
+            let row = span_to_row(&sp);
+            if row_satisfies_rls(&row, &span_rls_policies) {
+                kept.push(sp);
+            } else {
                 invisible_traces.insert(sp.trace_id);
             }
-            ok
-        });
+        }
+        loaded_spans = kept;
         if let Some(ref mut sc_list) = preloaded_scores {
             let allowed_traces: HashSet<TraceId> =
                 loaded_spans.iter().map(|s| s.trace_id).collect();
@@ -35202,7 +36274,57 @@ fn execute_select_leaf_inner(
             .cloned()
             .collect();
         if !missing.is_empty() {
-            evaluate_trajectory_patterns_over_spans(&missing, &loaded_spans, &mut ctx)?;
+            if !legacy_traj_eval {
+                let mut traj_prefilter_attrs: Vec<String> = Vec::new();
+                let traj_prefilter = build_trajectory_prefilter(
+                    stmt.where_clause.as_ref(),
+                    &plan.hints,
+                    &mut traj_prefilter_attrs,
+                    &ctx,
+                );
+                let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
+                let needs_attr_hydrate = |sp: &Span| -> bool {
+                    traj_prefilter_attrs.iter().any(|k| {
+                        sp.attributes
+                            .get(k)
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|v| {
+                                v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                    || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                            })
+                    })
+                };
+                if let Some(ref mh) = merkle_handle_opt {
+                    for sp in &mut loaded_spans {
+                        let hydrate_for_rls = check_span_rls
+                            && (span_policy_needs_payload
+                                || deferred_policy_value(sp, &span_rls_policies, &span_extensions));
+                        if hydrate_for_rls || needs_attr_hydrate(sp) {
+                            let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
+                            if hbytes > 0 {
+                                qctx.reserve_memory(hbytes)?;
+                            }
+                        }
+                    }
+                }
+                let visible_spans: Vec<&Span> = loaded_spans
+                    .iter()
+                    .filter(|sp| {
+                        let rls_ok = !check_span_rls || {
+                            let row = span_to_row_with_exts(sp, &span_extensions);
+                            row_satisfies_rls(&row, &span_rls_policies)
+                        };
+                        rls_ok
+                            && traj_prefilter
+                                .as_ref()
+                                .is_none_or(|p| eval_vec_pred_span(p, sp))
+                    })
+                    .collect();
+                evaluate_trajectory_patterns_over_spans(&missing, &visible_spans, &mut ctx)?;
+            } else {
+                let all_refs: Vec<&Span> = loaded_spans.iter().collect();
+                evaluate_trajectory_patterns_over_spans(&missing, &all_refs, &mut ctx)?;
+            }
         }
     }
 
@@ -36929,6 +38051,7 @@ fn execute_select_leaf_inner(
                             apply_final,
                             fast_preds_slice,
                             &stmt,
+                            &ctx,
                             qctx,
                             start,
                         )? {
@@ -36970,6 +38093,10 @@ fn execute_select_leaf_inner(
                 // tbl WHERE ...`, including decorrelated `col <op> __CORR_SCALAR_LOOKUP(...)`
                 // residuals and large single-column `IN (SELECT ...)` subqueries).
                 // Eliminates per-row `BTreeMap` `RowMap` allocations and AST `eval_bool` calls!
+                let single_col_fast_path_v2 =
+                    !crate::cluster::apply_level::replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_STREAMING_EXPORT_BUDGET,
+                    );
                 if !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
@@ -36984,7 +38111,7 @@ fn execute_select_leaf_inner(
                     && !stmt.distinct
                     && !stmt.with_rollup
                     && !stmt_has_window(&stmt)
-                    && stmt.from_column_aliases.is_empty()
+                    && (!single_col_fast_path_v2 || stmt.from_column_aliases.is_empty())
                     && stmt.projections.len() == 1
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
@@ -36996,21 +38123,25 @@ fn execute_select_leaf_inner(
                         ref alias,
                     } = stmt.projections[0]
                 {
-                    let proj_bare = match proj_col.rsplit_once('.') {
-                        Some((pfx, bare)) => {
-                            let tbl_pfx = pfx.rsplit('.').next().unwrap_or(pfx);
-                            if stmt
-                                .from_alias
-                                .as_deref()
-                                .is_some_and(|a| a.eq_ignore_ascii_case(tbl_pfx))
-                                || actual_name.eq_ignore_ascii_case(tbl_pfx)
-                            {
-                                bare
-                            } else {
-                                ""
+                    let proj_bare = if single_col_fast_path_v2 {
+                        match proj_col.rsplit_once('.') {
+                            Some((pfx, bare)) => {
+                                let tbl_pfx = pfx.rsplit('.').next().unwrap_or(pfx);
+                                if stmt
+                                    .from_alias
+                                    .as_deref()
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(tbl_pfx))
+                                    || actual_name.eq_ignore_ascii_case(tbl_pfx)
+                                {
+                                    bare
+                                } else {
+                                    ""
+                                }
                             }
+                            None => proj_col.as_str(),
                         }
-                        None => proj_col.as_str(),
+                    } else {
+                        proj_col.rsplit('.').next().unwrap_or(proj_col)
                     };
                     if let Some(out_cd) = schema
                         .columns
@@ -37028,6 +38159,11 @@ fn execute_select_leaf_inner(
                                 | CustomColType::UInt64
                                 | CustomColType::String
                         )
+                        && (single_col_fast_path_v2
+                            || !matches!(
+                                unwrap_custom_col_type(&out_cd.col_type),
+                                CustomColType::String
+                            ))
                     {
                         struct ColCorrCmp {
                             val_col: String,
@@ -37210,7 +38346,7 @@ fn execute_select_leaf_inner(
                                     let mut key_buf: Vec<TypedGroupKey> = Vec::with_capacity(2);
                                     for r in 0..tbl.row_count {
                                         if r.is_multiple_of(1024) {
-                                            qctx.check()?;
+                                            typed_scratch.check()?;
                                         }
                                         let mut pass = true;
                                         for (vi, op, sid, kis) in &compiled_cmps {
@@ -38127,7 +39263,7 @@ fn execute_select_leaf_inner(
                         };
                         if !visible {
                             if (i + 1).is_multiple_of(1024) {
-                                qctx.check()?;
+                                scan_scratch.check()?;
                             }
                             continue;
                         }
@@ -38197,7 +39333,7 @@ fn execute_select_leaf_inner(
                         };
                         if !visible {
                             if (i + 1).is_multiple_of(1024) {
-                                qctx.check()?;
+                                scan_scratch.check()?;
                             }
                             continue;
                         }
@@ -40154,6 +41290,14 @@ impl<'a> QueryScratch<'a> {
         }
     }
 
+    #[inline]
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.exempt || is_in_replicated_apply() {
+            return Ok(());
+        }
+        self.ctx.check()
+    }
+
     pub(crate) fn reserve(&mut self, bytes: usize) -> Result<()> {
         if self.exempt || is_in_replicated_apply() {
             return Ok(());
@@ -40621,9 +41765,9 @@ fn finish_select_with_scratch(
                 }
                 kept.push(row);
             } else if (idx + 1).is_multiple_of(1024)
-                && let Some(qc) = qctx
+                && let Some(ref sc) = distinct_scratch
             {
-                qc.check()?;
+                sc.check()?;
             }
         }
         if pending > 0
@@ -44888,19 +46032,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let has = match store.dict_has_scoped(
-                    &dict_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
-                    Ok(v) => v,
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        false
-                    }
-                    Err(_) => false,
-                };
+                let has = eval_dict_has_lookup(store, &dict_name, &dict_key, ctx);
                 JsonValue::Int(if has { 1 } else { 0 })
             }
             "DICTGET"
@@ -44923,13 +46055,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let raw = match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                let raw = match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx)
+                {
                     Ok(Some(dv)) => dv.to_json(),
                     Ok(None) => store
                         .get_dictionary(&dict_name)
@@ -44942,10 +46069,6 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                                 .map(|a| a.default_value.to_json())
                         })
                         .unwrap_or(JsonValue::Null),
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
                     Err(_) => JsonValue::Null,
                 };
                 coerce_dict_get_result(name.as_str(), raw)
@@ -44968,19 +46091,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let raw = match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                let raw = match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx)
+                {
                     Ok(Some(dv)) => dv.to_json(),
                     Ok(None) => eval_expr(def_arg, row, ctx),
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
+                    Err(DbError::PermissionDenied(_)) => JsonValue::Null,
                     Err(_) => eval_expr(def_arg, row, ctx),
                 };
                 coerce_dict_get_result(name.as_str(), raw)
@@ -44995,20 +46110,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx) {
                     Ok(Some(dv)) => dv.to_json(),
-                    Ok(None) => JsonValue::Null,
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
-                    Err(_) => JsonValue::Null,
+                    Ok(None) | Err(_) => JsonValue::Null,
                 }
             }
             "__IN_EXPR_LIST__" | "__NOT_IN_EXPR_LIST__" => {
@@ -60267,6 +61371,7 @@ fn try_custom_table_fast_agg(
     apply_final: bool,
     ct_preds: &[CtColPred],
     stmt: &SelectStmt,
+    eval_ctx: &EvalContext,
     qctx: &QueryExecutionContext,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
@@ -61488,10 +62593,26 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let hav_ctx = EvalContext {
-            normalize_otel_trace_id: false,
-            extras: hav_extras,
-            ..EvalContext::default()
+        let hav_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        ) {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                dictionaries: eval_ctx.dictionaries.clone(),
+                caller_tenant: eval_ctx.caller_tenant.clone(),
+                is_admin: eval_ctx.is_admin,
+                is_superuser: eval_ctx.is_superuser,
+                dict_access: eval_ctx.dict_access.clone(),
+                active_role: eval_ctx.active_role.clone(),
+                extras: hav_extras,
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: hav_extras,
+                ..EvalContext::default()
+            }
         };
         let mut synth = BTreeMap::new();
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
@@ -61568,10 +62689,26 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let proj_ctx = EvalContext {
-            normalize_otel_trace_id: false,
-            extras: proj_extras,
-            ..EvalContext::default()
+        let proj_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        ) {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                dictionaries: eval_ctx.dictionaries.clone(),
+                caller_tenant: eval_ctx.caller_tenant.clone(),
+                is_admin: eval_ctx.is_admin,
+                is_superuser: eval_ctx.is_superuser,
+                dict_access: eval_ctx.dict_access.clone(),
+                active_role: eval_ctx.active_role.clone(),
+                extras: proj_extras,
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: proj_extras,
+                ..EvalContext::default()
+            }
         };
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
         let a_names: Vec<String> = (0..fast_aggs.len()).map(|i| format!("__fa_{i}")).collect();
@@ -62470,6 +63607,8 @@ fn try_custom_table_bm25_topk(
         dictionaries: ctx.dictionaries.clone(),
         caller_tenant: ctx.caller_tenant.clone(),
         is_admin: ctx.is_admin,
+        is_superuser: ctx.is_superuser,
+        dict_access: ctx.dict_access.clone(),
         permission_error: Arc::clone(&ctx.permission_error),
         eval_error: Arc::clone(&ctx.eval_error),
         eval_failed: Arc::clone(&ctx.eval_failed),
@@ -78878,20 +80017,112 @@ fn build_trajectory_prefilter(
     Some(iter.fold(first, |acc, p| VecPred::And(Box::new(acc), Box::new(p))))
 }
 
+/// Compile active span RLS policies into a strict (non-relaxable) `VecPred` for columnar
+/// trajectory matching. Returns `Some(None)` when no span RLS policies are active, `Some(Some(p))`
+/// when every policy can be enforced identically to `row_satisfies_rls` on projected columns, and
+/// `None` when trajectory evaluation must defer to the row-level RLS-filtered span path.
+fn compile_trajectory_rls_pred(
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
+    matching_segs: &[Arc<ColumnarSegment>],
+    memtable_snap: &[Arc<Span>],
+    rls_attrs: &mut Vec<String>,
+) -> Option<Option<VecPred>> {
+    if span_rls_policies.is_empty() {
+        return Some(None);
+    }
+    if memtable_snap
+        .iter()
+        .any(|sp| deferred_policy_value(sp, span_rls_policies, span_extensions))
+    {
+        return None;
+    }
+    let mut rls_pred: Option<VecPred> = None;
+    for pol in span_rls_policies {
+        let col_raw = pol.filter_column.trim();
+        let col_low = col_raw.to_ascii_lowercase();
+        if col_raw != col_low
+            || col_low == "conversation_id"
+            || pol.filter_value.eq_ignore_ascii_case("NULL")
+            || span_extensions
+                .iter()
+                .any(|ext| ext.name.eq_ignore_ascii_case(&col_low))
+            || (is_promoted_span_attr(&col_low)
+                && parse_comparison_number(&pol.filter_value).is_some())
+        {
+            return None;
+        }
+        let p_expr = Expr::Binary {
+            left: Box::new(Expr::Column(col_low)),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Str(pol.filter_value.clone()))),
+        };
+        let vp = compile_vec_pred(&p_expr, rls_attrs, None)?;
+        rls_pred = Some(match rls_pred {
+            Some(prev) => VecPred::And(Box::new(prev), Box::new(vp)),
+            None => vp,
+        });
+    }
+    if let Some(ref rp) = rls_pred
+        && matching_segs
+            .iter()
+            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(rp, seg))
+    {
+        return None;
+    }
+    Some(rls_pred)
+}
+
+fn vec_pred_references_col(pred: &VecPred, target: &str) -> bool {
+    match pred {
+        VecPred::And(l, r) | VecPred::Or(l, r) => {
+            vec_pred_references_col(l, target) || vec_pred_references_col(r, target)
+        }
+        VecPred::Not(inner) => vec_pred_references_col(inner, target),
+        VecPred::CoreStrCmp { col, .. }
+        | VecPred::CoreStrIn { col, .. }
+        | VecPred::CoreStrLike { col, .. }
+        | VecPred::CoreStrRegex { col, .. }
+        | VecPred::CoreNumCmp { col, .. }
+        | VecPred::CoreU64Cmp { col, .. } => col == target,
+        _ => false,
+    }
+}
+
 /// Evaluate all `TRAJECTORY '...'` patterns directly from minimal `.tseg` projected columns
 /// (`trace_id`, `start_ns`, `step_index`, `kind`, `status`, plus dict-precomputed `name_filter` bits)
-/// after SIMD `project_id`/`start_time` prefiltering — 24 bytes/span instead of full `Span` decode!
+/// over strictly RLS-visible spans after SIMD prefiltering.
+/// When `strict_prefilter` is `true`, refuses segment-level prefilter relaxation (e.g. bloom
+/// exceptions or CDC-offloaded prefilter attributes) by returning `Ok(false)` so the caller falls
+/// back to exact deferred evaluation.
+/// Returns `Ok(true)` when all patterns were evaluated and stored in `ctx.trajectory_traces`, or
+/// `Ok(false)` when evaluation must fall back to the row-level RLS-filtered span path.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_trajectory_patterns_columnar(
     patterns: &[String],
     matching_segs: &[Arc<ColumnarSegment>],
     memtable_snap: &[Arc<Span>],
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
     where_clause: Option<&Expr>,
     hints: &PushdownHints,
     ctx: &mut EvalContext,
     qctx: &QueryExecutionContext,
-) -> Result<()> {
+    strict_prefilter: bool,
+) -> Result<bool> {
     use crate::codec::columnar::DecodedStringCol;
     use crate::storage::columnar_seg::ColMask;
+
+    let mut rls_attrs: Vec<String> = Vec::new();
+    let Some(rls_pred) = compile_trajectory_rls_pred(
+        span_rls_policies,
+        span_extensions,
+        matching_segs,
+        memtable_snap,
+        &mut rls_attrs,
+    ) else {
+        return Ok(false);
+    };
 
     let mut parsed_pats: Vec<(String, TrajectoryPattern)> = Vec::with_capacity(patterns.len());
     let mut unique_filters: Vec<String> = Vec::new();
@@ -78908,7 +80139,7 @@ fn evaluate_trajectory_patterns_columnar(
                 } else {
                     let pos = unique_filters.len();
                     if pos >= 64 {
-                        return Ok(());
+                        return Ok(false);
                     }
                     unique_filters.push(nfl);
                     pos
@@ -78925,6 +80156,32 @@ fn evaluate_trajectory_patterns_columnar(
     let need_names = !unique_filters.is_empty();
     let mut filter_attrs: Vec<String> = Vec::new();
     let prefilter = build_trajectory_prefilter(where_clause, hints, &mut filter_attrs, ctx);
+    if strict_prefilter
+        && let Some(ref p) = prefilter
+    {
+        if matching_segs
+            .iter()
+            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(p, seg))
+            || (!matching_segs.is_empty() && vec_pred_references_col(p, "conversation_id"))
+        {
+            return Ok(false);
+        }
+        if !filter_attrs.is_empty()
+            && memtable_snap.iter().any(|sp| {
+                filter_attrs.iter().any(|k| {
+                    sp.attributes
+                        .get(k)
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|v| {
+                            v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                        })
+                })
+            })
+        {
+            return Ok(false);
+        }
+    }
 
     let mut col_mask = ColMask::default();
     col_mask.add(ColMask::TRACE_ID);
@@ -78937,6 +80194,9 @@ fn evaluate_trajectory_patterns_columnar(
         col_mask.add(ColMask::MODEL);
         col_mask.add(ColMask::NAME);
         col_mask.add(ColMask::AGENT);
+    }
+    if let Some(ref rp) = rls_pred {
+        collect_vec_pred_col_mask(rp, &mut col_mask);
     }
     if let Some(ref p) = prefilter {
         collect_vec_pred_col_mask(p, &mut col_mask);
@@ -79012,26 +80272,34 @@ fn evaluate_trajectory_patterns_columnar(
             return Ok(());
         }
         let proj = seg.read_projected_columns(col_mask)?;
-        let seg_prefilter = prefilter
-            .as_ref()
-            .and_then(|p| relax_vec_pred_for_seg(p, seg));
-        let shredded = if seg_prefilter.is_none() || filter_attrs.is_empty() {
-            HashMap::new()
-        } else if !seg.attrs_may_require_hydration() {
-            seg.read_shredded_attributes_cached(&filter_attrs)?
+        let seg_prefilter = if strict_prefilter {
+            prefilter.clone()
         } else {
-            let safe_attrs: Vec<String> = filter_attrs
-                .iter()
-                .filter(|k| !seg_attr_unindexed(seg, k))
-                .cloned()
-                .collect();
-            if safe_attrs.is_empty() {
-                HashMap::new()
-            } else {
-                seg.read_shredded_attributes_cached(&safe_attrs)?
-            }
+            prefilter
+                .as_ref()
+                .and_then(|p| relax_vec_pred_for_seg(p, seg))
         };
-        let mask_opt: Option<Vec<u64>> = match seg_prefilter.as_ref() {
+        let seg_pred = match (&rls_pred, seg_prefilter) {
+            (Some(rp), Some(pp)) => Some(VecPred::And(Box::new(rp.clone()), Box::new(pp))),
+            (Some(rp), None) => Some(rp.clone()),
+            (None, Some(pp)) => Some(pp),
+            (None, None) => None,
+        };
+        let mut load_attrs: Vec<String> = rls_attrs.clone();
+        if seg_pred.is_some() && !filter_attrs.is_empty() {
+            let needs_hydration = seg.attrs_may_require_hydration();
+            for k in &filter_attrs {
+                if !load_attrs.contains(k) && (!needs_hydration || !seg_attr_unindexed(seg, k)) {
+                    load_attrs.push(k.clone());
+                }
+            }
+        }
+        let shredded = if load_attrs.is_empty() {
+            HashMap::new()
+        } else {
+            seg.read_shredded_attributes_cached(&load_attrs)?
+        };
+        let mask_opt: Option<Vec<u64>> = match seg_pred.as_ref() {
             Some(p) => {
                 let mut m = eval_vec_pred_bitmask(p, seg, &proj, &shredded, n);
                 if seg.deleted_row_count() > 0 {
@@ -79158,6 +80426,11 @@ fn evaluate_trajectory_patterns_columnar(
     }
 
     for sp in memtable_snap {
+        if let Some(ref rp) = rls_pred
+            && !eval_vec_pred_span(rp, sp)
+        {
+            continue;
+        }
         if let Some(ref p) = prefilter
             && !eval_vec_pred_span(p, sp)
         {
@@ -79213,13 +80486,14 @@ fn evaluate_trajectory_patterns_columnar(
         }
         ctx.trajectory_traces.insert(pat_str, tr_set);
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Zero-Span-clone trajectory pattern evaluator for fallback paths (e.g. LWW-active queries).
+/// Zero-Span-clone trajectory pattern evaluator for fallback paths (e.g. LWW-active queries or
+/// RLS policies requiring row-level evaluation).
 fn evaluate_trajectory_patterns_over_spans(
     patterns: &[String],
-    spans: &[Span],
+    spans: &[&Span],
     ctx: &mut EvalContext,
 ) -> Result<()> {
     let mut parsed_pats: Vec<(String, TrajectoryPattern)> = Vec::with_capacity(patterns.len());
@@ -79239,7 +80513,7 @@ fn evaluate_trajectory_patterns_over_spans(
                     if pos >= 64 {
                         // Extreme >64-filter edge case: evaluate via reference slices
                         let mut by_trace_ref: HashMap<TraceId, Vec<Span>> = HashMap::new();
-                        for sp in spans {
+                        for &sp in spans {
                             by_trace_ref
                                 .entry(sp.trace_id)
                                 .or_default()
@@ -79271,7 +80545,7 @@ fn evaluate_trajectory_patterns_over_spans(
 
     let need_names = !unique_filters.is_empty();
     let mut by_trace: HashMap<TraceId, Vec<LightTrajSpan>> = HashMap::new();
-    for sp in spans {
+    for &sp in spans {
         let mut name_match_mask = 0u64;
         if need_names {
             let tl = sp.tool_name.to_ascii_lowercase();
@@ -103941,16 +105215,26 @@ fn build_show_create_ddl(
     let low = name.to_ascii_lowercase();
     match kind {
         ShowCreateKind::Dictionary => {
-            let def = db
+            let dict_opt = db
                 .dictionaries()
                 .get_dictionary(name)?
-                .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten())
-                .ok_or_else(|| DbError::NotFound(format!("dictionary '{name}' not found")))?;
-            def.check_owner_access(
-                caller.role_name.as_deref(),
-                caller.is_admin,
-                caller.tenant_scope.as_deref(),
-            )?;
+                .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten());
+            let Some(def) = dict_opt else {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(caller, name));
+                }
+                return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
+            };
+            if def
+                .check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )
+                .is_err()
+            {
+                return Err(dict_ddl_denied(caller, name));
+            }
             let mut cols_sql: Vec<String> = Vec::new();
             for pk in &def.primary_keys {
                 cols_sql.push(format!("    {pk} String"));
@@ -104063,11 +105347,18 @@ fn build_show_create_ddl(
             {
                 return build_show_create_ddl(db, ShowCreateKind::View, name, caller);
             }
-            if db
+            if let Some(def) = db
                 .dictionaries()
                 .get_dictionary(name)?
                 .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten())
-                .is_some()
+                && (caller.is_admin
+                    || def
+                        .check_owner_access(
+                            caller.role_name.as_deref(),
+                            false,
+                            caller.tenant_scope.as_deref(),
+                        )
+                        .is_ok())
             {
                 return build_show_create_ddl(db, ShowCreateKind::Dictionary, name, caller);
             }
@@ -106189,6 +107480,7 @@ fn ensure_tx_writable_if_mutating(
     db: &TrajectDb,
     session_id: &str,
     stmt: &Statement,
+    active_role: Option<&str>,
 ) -> Result<()> {
     if !db.in_transaction_in(session_id) {
         return Ok(());
@@ -106207,21 +107499,33 @@ fn ensure_tx_writable_if_mutating(
     let is_staged_relational_op = match stmt {
         Statement::CreateTable { name, .. } => !name.eq_ignore_ascii_case("traces"),
         Statement::InsertInto { table, .. } => {
-            let is_dict = db
+            let dict_opt = db
                 .dictionaries()
                 .get_dictionary(table)
                 .ok()
                 .flatten()
-                .is_some()
-                || db
-                    .dictionaries()
-                    .get_dictionary(&table.to_ascii_lowercase())
-                    .ok()
-                    .flatten()
-                    .is_some();
+                .or_else(|| {
+                    db.dictionaries()
+                        .get_dictionary(&table.to_ascii_lowercase())
+                        .ok()
+                        .flatten()
+                });
+            let is_accessible_dict = dict_opt.is_some_and(|dict_def| {
+                active_role.is_none()
+                    || resolve_caller_identity(db, active_role).is_ok_and(|caller| {
+                        caller.is_admin
+                            || dict_def
+                                .check_owner_access(
+                                    caller.role_name.as_deref(),
+                                    false,
+                                    caller.tenant_scope.as_deref(),
+                                )
+                                .is_ok()
+                    })
+            });
             !table.eq_ignore_ascii_case("spans")
                 && resolve_custom_table_name(db, table).is_none()
-                && !is_dict
+                && !is_accessible_dict
         }
         Statement::UpdateTable { table, .. } | Statement::DeleteFrom { table, .. } => {
             !table.eq_ignore_ascii_case("spans")
@@ -110130,6 +111434,284 @@ mod tests {
                 .contains("time_bucket width must be a positive integer in milliseconds"),
             "{err}"
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Inside a Multi-Raft entry or migration guard, `TRAJECTORY` reads (both policy-free and
+    /// RLS-scoped) follow the entry's apply level (`LEVEL_TRAJECTORY_PREFILTER_ORDER`), including
+    /// when evaluated on scoped pool helper threads. Below level 2 they keep the earlier segment,
+    /// FST, >64-filter fast-path, and RLS-visibility semantics without changing unrelated level-2
+    /// gates on pool workers; directly or at level 2 they scope `TRAJECTORY` strictly to
+    /// RLS-visible spans, evaluate `TRAJECTORY` before span-level pruning, and fall back from the
+    /// fast path when a query has more than 64 distinct name filters.
+    #[test]
+    fn trajectory_prefilter_order_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TRAJECTORY_PREFILTER_ORDER};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+
+        let dir = test_temp_dir("apply_level_traj_prefilter");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE ROLE ta").unwrap();
+        db.query("CREATE ROLE tt").unwrap();
+        for role in ["ta", "tt"] {
+            db.query(&format!("GRANT SELECT ON spans TO {role}"))
+                .unwrap();
+            db.query(&format!("GRANT SELECT ON traces TO {role}"))
+                .unwrap();
+        }
+        db.query("CREATE POLICY ta_p ON spans FOR ta USING (project_id = 'A')")
+            .unwrap();
+        db.query("CREATE POLICY tt_p ON spans FOR tt USING (tenant_id = 'A')")
+            .unwrap();
+        db.query("GRANT SELECT ON traj_dml_targets TO tt").unwrap();
+        db.query("GRANT INSERT, DELETE ON * TO tt").unwrap();
+        db.query_as_role(
+            "CREATE TABLE traj_dml_targets (trace_id String) ENGINE=MergeTree ORDER BY trace_id",
+            Some("tt"),
+        )
+        .unwrap();
+
+        let tid = TraceId([0x91; 16]);
+        let base_ns = 1_700_000_000_000_000_000u64;
+        // Segment 1: middle TOOL span with empty model, no "plan" text, and hidden project/tenant 'B'.
+        let mut tool_span = Span {
+            trace_id: tid,
+            span_id: SpanId([2; 8]),
+            step_index: 1,
+            start_ns: base_ns + 10_000_000,
+            end_ns: base_ns + 11_000_000,
+            kind: SpanKind::Tool,
+            name: "payroll-export".into(),
+            tool_name: "payroll-export".into(),
+            status: SpanStatus::Error,
+            ..Default::default()
+        };
+        tool_span
+            .attributes
+            .insert("project_id".into(), JsonValue::String("B".into()));
+        tool_span
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.ingest_span(tool_span).unwrap();
+        db.flush().unwrap();
+
+        // Segment 2: outer LLM spans with model='gpt-4', name='plan'/'summarize', and project/tenant 'A'.
+        let mut llm1 = Span {
+            trace_id: tid,
+            span_id: SpanId([1; 8]),
+            step_index: 0,
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000,
+            kind: SpanKind::Llm,
+            name: "plan".into(),
+            model: "gpt-4".into(),
+            output_text: "plan-out".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        llm1.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        llm1.attributes
+            .insert("tenant_id".into(), JsonValue::String("A".into()));
+        let mut llm2 = Span {
+            trace_id: tid,
+            span_id: SpanId([3; 8]),
+            step_index: 2,
+            start_ns: base_ns + 20_000_000,
+            end_ns: base_ns + 21_000_000,
+            kind: SpanKind::Llm,
+            name: "summarize".into(),
+            model: "gpt-4".into(),
+            output_text: "sum-out".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        llm2.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        llm2.attributes
+            .insert("tenant_id".into(), JsonValue::String("A".into()));
+        db.ingest_spans(vec![llm1, llm2]).unwrap();
+        db.flush().unwrap();
+
+        // (1) Fast path (admin): model='gpt-4' prunes Segment 1 at level 1 -> 2 rows; direct/level 2 -> 0.
+        let sql_fast_seg =
+            "SELECT span_id FROM spans WHERE model = 'gpt-4' AND TRAJECTORY 'LLM -> LLM'";
+        // (2) Standard path (admin, output_text projection): FST SEARCH_TEXT('plan') prunes
+        // Segment 1 before trajectory matching at level 1 -> 0 rows; direct/level 2 -> 1 row.
+        let sql_std_fst = "SELECT span_id, output_text FROM spans WHERE SEARCH_TEXT('plan') AND TRAJECTORY 'LLM -> TOOL -> LLM'";
+        // (3) Fast path (admin) with 65 distinct step name filters (>64): at level 1 the spans
+        // fast path skips `fast_traj_fallback` and continues with an unpopulated
+        // `ctx.trajectory_traces` -> 0; directly and at level 2 `fast_traj_fallback` routes into
+        // the deferred matcher which evaluates `LLM(plan)` across the trace -> 3.
+        let mut or_terms = vec!["TRAJECTORY 'LLM(plan)'".to_string()];
+        for i in 1..=64 {
+            or_terms.push(format!("TRAJECTORY 'TOOL(filter_{i})'"));
+        }
+        let sql_many_filters = format!(
+            "SELECT count() FROM spans WHERE {}",
+            or_terms.join(" OR ")
+        );
+        // (4) RLS role `ta` (promoted project_id='A' on `traces`, where `dev` did not inject
+        // `project_id` into `stmt.where_clause`) and `tt` (non-promoted tenant_id='A' on `spans`):
+        // at level 1 replicated apply keeps earlier unfiltered matcher (sees hidden TOOL(payroll)
+        // -> 1 trace for `ta`, 2 spans for `tt`); directly and at level 2 hidden TOOL(payroll) is
+        // masked -> 0 rows for both.
+        let sql_rls_hidden_traces =
+            "SELECT trace_id FROM traces WHERE TRAJECTORY 'TOOL(payroll)'";
+        let sql_rls_hidden_spans =
+            "SELECT span_id FROM spans WHERE TRAJECTORY 'TOOL(payroll)'";
+
+        type TrajSuiteResult = (usize, usize, i64, usize, usize);
+        let eval_suite = || -> TrajSuiteResult {
+            let r1 = db.query(sql_fast_seg).unwrap().rows.len();
+            let r2 = db.query(sql_std_fst).unwrap().rows.len();
+            let r3 = db.query(&sql_many_filters).unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            let r4_ta = db
+                .query_as_role(sql_rls_hidden_traces, Some("ta"))
+                .unwrap()
+                .rows
+                .len();
+            let r5_tt = db
+                .query_as_role(sql_rls_hidden_spans, Some("tt"))
+                .unwrap()
+                .rows
+                .len();
+            (r1, r2, r3, r4_ta, r5_tt)
+        };
+        // Unrelated level-2 gate check (regex adjacent-empty-match skip): pool helper threads must
+        // keep their baseline `dev` behaviour (`["aaa", "", ""]`), proving only the dedicated
+        // PR-#74 trajectory worker flag is forwarded.
+        let direct_regex = vec!["aaa".to_string(), String::new(), String::new()];
+        let eval_on_real_helper = || -> TrajSuiteResult {
+            let helper_ran = std::sync::atomic::AtomicBool::new(false);
+            let helper_result: std::sync::Mutex<Option<TrajSuiteResult>> =
+                std::sync::Mutex::new(None);
+            let _ = crate::query::morsel::run_scoped_map(4, 4, |_| {
+                if crate::query::morsel::in_scoped_pool_worker() {
+                    let res = eval_suite();
+                    assert_eq!(
+                        extract_regex_matches("aaa-b", "(a*)", usize::MAX),
+                        direct_regex,
+                        "unrelated level-2 regex gate must stay unchanged on pool workers"
+                    );
+                    *helper_result.lock().unwrap() = Some(res);
+                    helper_ran.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !helper_ran.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            });
+            assert!(
+                helper_ran.load(std::sync::atomic::Ordering::Acquire),
+                "expected at least one real scoped pool helper thread to execute"
+            );
+            helper_result.into_inner().unwrap().unwrap()
+        };
+
+        let modern = (0usize, 1usize, 3i64, 0usize, 0usize);
+        let legacy = (2usize, 0usize, 0i64, 1usize, 2usize);
+
+        // Outside any entry: updated semantics on main thread and real pool helper thread.
+        assert_eq!(eval_suite(), modern, "direct read");
+        assert_eq!(eval_on_real_helper(), modern, "direct read on pool helper");
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || {
+            assert_eq!(eval_suite(), legacy, "unstamped entry keeps level-1 semantics");
+            assert_eq!(
+                eval_on_real_helper(),
+                legacy,
+                "unstamped entry on pool helper keeps level-1 semantics"
+            );
+            {
+                let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
+                assert_eq!(eval_suite(), legacy, "level 1 keeps earlier semantics");
+                assert_eq!(
+                    eval_on_real_helper(),
+                    legacy,
+                    "level 1 on pool helper keeps earlier semantics"
+                );
+            }
+            {
+                let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
+                assert_eq!(eval_suite(), modern, "level 2 adopts updated semantics");
+                assert_eq!(
+                    eval_on_real_helper(),
+                    modern,
+                    "level 2 on pool helper adopts updated semantics"
+                );
+            }
+        });
+
+        // Migration guard outside Raft also keeps level-1 semantics on main thread and pool helper.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(eval_suite(), legacy, "migration guard keeps level-1 semantics");
+            assert_eq!(
+                eval_on_real_helper(),
+                legacy,
+                "migration guard on pool helper keeps level-1 semantics"
+            );
+        }
+
+        // End-to-end replicated DML subquery as RLS role `tt`:
+        // Level 1 matches hidden TOOL(payroll) and deletes the target row (identical to dev);
+        // level 2 / direct masks hidden TOOL(payroll) and preserves the target row.
+        let tid_hex = tid.to_hex();
+        let seed_target = || {
+            db.query("DELETE FROM traj_dml_targets WHERE 1 = 1").unwrap();
+            db.query(&format!(
+                "INSERT INTO traj_dml_targets VALUES ('{tid_hex}')"
+            ))
+            .unwrap();
+        };
+        let remaining_targets = || -> usize {
+            db.query("SELECT trace_id FROM traj_dml_targets")
+                .unwrap()
+                .rows
+                .len()
+        };
+        let dml_sql = "DELETE FROM traj_dml_targets WHERE trace_id IN (SELECT trace_id FROM spans WHERE TRAJECTORY 'TOOL(payroll)')";
+
+        seed_target();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
+            db.query_as_role_replicated_apply(dml_sql, Some("tt")).unwrap();
+        });
+        assert_eq!(
+            remaining_targets(),
+            0,
+            "level-1 replicated DML subquery as tt keeps prior visibility semantics"
+        );
+
+        seed_target();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
+            db.query_as_role_replicated_apply(dml_sql, Some("tt")).unwrap();
+        });
+        assert_eq!(
+            remaining_targets(),
+            1,
+            "level-2 replicated DML subquery as tt scopes TRAJECTORY to visible spans"
+        );
+
+        seed_target();
+        db.query_as_role(dml_sql, Some("tt")).unwrap();
+        assert_eq!(
+            remaining_targets(),
+            1,
+            "direct DML subquery as tt scopes TRAJECTORY to visible spans"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -110584,6 +112166,7 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     /// TRA-337: the `VecPred` copy of a `MATCHES` / `SIMILAR TO` hit set is charged to the query
     /// memory budget, except while a replicated log entry is applied.
@@ -116064,6 +117647,346 @@ mod tests {
             0,
             "exempt replicated-apply scratch must charge 0 bytes"
         );
+    }
+
+    #[test]
+    fn replicated_apply_exempt_from_local_deadline_across_parallel_scan_setop_fastpath_and_rls() {
+        let dir = test_temp_dir("replicated_apply_expired_deadline_exempt");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_ms = None;
+        cfg.max_query_memory_bytes = 64 * 1024 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // 1. Multi-segment custom table (4 flushed segments) to force the parallel `run_scoped_map`
+        // branch inside `read_rows_filtered_with_final_inner_ctx` as well as the single-column
+        // columnar fast path with correlated scalar residual (`compiled_cmps`).
+        db.query("CREATE TABLE exp_ct (id Int64, grp Int64, val Int64, payload String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE exp_thr (grp Int64, v Int64) ENGINE = MergeTree ORDER BY grp")
+            .unwrap();
+        for seg in 0..4i64 {
+            let mut batch = Vec::with_capacity(400);
+            for k in 0..400i64 {
+                let id = seg * 400 + k;
+                let mut row = BTreeMap::new();
+                row.insert("id".into(), JsonValue::Int(id));
+                row.insert("grp".into(), JsonValue::Int(id % 4));
+                row.insert("val".into(), JsonValue::Int(id));
+                row.insert("payload".into(), JsonValue::String(format!("p-{id}")));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows("exp_ct", batch).unwrap();
+            db.custom_tables().flush_table("exp_ct").unwrap();
+        }
+        for grp in 0..4i64 {
+            db.query(&format!("INSERT INTO exp_thr VALUES ({grp}, 100)"))
+                .unwrap();
+        }
+
+        // 2. User table + static MV with 1,200 hidden rows for RLS role `r_exp` so the RLS
+        // filter loops hit `(i + 1).is_multiple_of(1024)` on rejected rows.
+        db.query("CREATE TABLE ut_exp (id INT, tenant TEXT)").unwrap();
+        let mut ut_rows = Vec::with_capacity(1_200);
+        for id in 0..1_200i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("tenant".into(), JsonValue::String("other".into()));
+            ut_rows.push(row);
+        }
+        db.insert_into_table("ut_exp", ut_rows).unwrap();
+        db.query("CREATE MATERIALIZED VIEW mv_exp AS SELECT id, tenant FROM ut_exp")
+            .unwrap();
+
+        let allowed: std::collections::HashSet<String> =
+            ["ut_exp".to_string(), "mv_exp".to_string()].into_iter().collect();
+        db.create_role(crate::security::RoleDef {
+            role_name: "r_exp".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: allowed,
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        for tbl in ["ut_exp", "mv_exp"] {
+            db.create_policy(RlsPolicy {
+                policy_name: format!("p_exp_{tbl}"),
+                table_name: tbl.into(),
+                role_name: "r_exp".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+        }
+
+        // Build an ALREADY-EXPIRED local deadline context (`max_query_ms = 1`, slept past).
+        let expired = QueryExecutionContext::new(Some(1), 64 * 1024 * 1024, None);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(
+            matches!(expired.check(), Err(DbError::Timeout(_))),
+            "expired qctx must already be past deadline"
+        );
+
+        // Sanity-check non-vacuousness: outside replicated apply, every path fails with Timeout
+        // (and with QueryCancelled when cancelled).
+        let direct_scan_err = db
+            .custom_tables()
+            .read_rows_filtered_with_final_ctx("exp_ct", false, &[], None, None, Some(&expired))
+            .expect_err("direct multi-segment scan must honor expired deadline");
+        assert!(matches!(direct_scan_err, DbError::Timeout(_)));
+
+        let make_dup_res = || QueryResult {
+            columns: vec!["id".into()],
+            rows: (0..1_100i64).map(|i| vec![JsonValue::Int(i)]).collect(),
+            elapsed_ms: 0.0,
+            segments_scanned: 0,
+            segments_pruned: 0,
+            text_output: None,
+            extra_json: None,
+        };
+        let direct_union_err = merge_set_op_results(
+            make_dup_res(),
+            SetOpKind::Union,
+            make_dup_res(),
+            Instant::now(),
+            Some(&expired),
+        )
+        .expect_err("direct UNION dedup must honor expired deadline");
+        assert!(matches!(direct_union_err, DbError::Timeout(_)));
+
+        let direct_scratch_err = QueryScratch::new_scan(&expired)
+            .check()
+            .expect_err("direct QueryScratch::check must honor expired deadline");
+        assert!(matches!(direct_scratch_err, DbError::Timeout(_)));
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancelled = QueryExecutionContext::new(None, 64 * 1024 * 1024, Some(cancel));
+        assert!(matches!(
+            QueryScratch::new_scan(&cancelled).check(),
+            Err(DbError::QueryCancelled(_))
+        ));
+
+        let fastpath_sql = "SELECT id FROM exp_ct WHERE val > (SELECT avg(v) FROM exp_thr WHERE exp_thr.grp = exp_ct.grp)";
+
+        // Inside Multi-Raft replicated apply, ALL newly-added PR #35 check paths must succeed
+        // despite an already-expired local deadline or cancel flag (including parallel
+        // `run_scoped_map` segment workers, `UNION` dedup, and `QueryScratch::check` used by the
+        // single-column fast-path loop, MV/user-table RLS loops, and `DISTINCT` loop).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 778, || {
+            let (rows, charged) = db
+                .custom_tables()
+                .read_rows_filtered_with_final_ctx("exp_ct", false, &[], None, None, Some(&expired))
+                .expect("replicated-apply multi-segment parallel scan must ignore expired deadline");
+            assert_eq!(rows.len(), 1_600);
+            assert_eq!(charged, 0);
+
+            let (rows_c, _) = db
+                .custom_tables()
+                .read_rows_filtered_with_final_ctx(
+                    "exp_ct",
+                    false,
+                    &[],
+                    None,
+                    None,
+                    Some(&cancelled),
+                )
+                .expect("replicated-apply multi-segment parallel scan must ignore cancel flag");
+            assert_eq!(rows_c.len(), 1_600);
+
+            let union_res = merge_set_op_results(
+                make_dup_res(),
+                SetOpKind::Union,
+                make_dup_res(),
+                Instant::now(),
+                Some(&expired),
+            )
+            .expect("replicated-apply UNION dedup must ignore expired deadline");
+            assert_eq!(union_res.rows.len(), 1_100);
+
+            QueryScratch::new_scan(&expired)
+                .check()
+                .expect("QueryScratch::new_scan::check must stay exempt on expired deadline");
+            QueryScratch::new_scan(&cancelled)
+                .check()
+                .expect("QueryScratch::new_scan::check must stay exempt on cancel flag");
+            QueryScratch::new(&expired)
+                .check()
+                .expect("QueryScratch::new::check must stay exempt on expired deadline");
+
+            // Also verify `QueryScratch::new_scan::check` on a ScopedWorkerPool helper thread.
+            let worker_checks = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                QueryScratch::new_scan(&expired).check()
+            });
+            assert!(worker_checks.into_iter().all(|r| r.is_ok()));
+
+            // End-to-end execution of the single-column fast-path correlated loop, MV RLS loop,
+            // user-table RLS loop, and DISTINCT loop under replicated apply with a tiny 1 KiB
+            // budget (and no expired pre-entry deadline) completes cleanly with 0 bytes charged.
+            let tight_apply = QueryExecutionContext::new(None, 1024, None);
+            let fp_res = execute_statement_with_ctx(
+                &db,
+                crate::query::parser::parse_query(fastpath_sql).unwrap(),
+                None,
+                "s",
+                &tight_apply,
+            )
+            .expect("replicated-apply single-col fast-path loop must succeed");
+            assert_eq!(fp_res.rows.len(), 1_499);
+
+            let mv_res = execute_statement_with_ctx(
+                &db,
+                crate::query::parser::parse_query("SELECT * FROM mv_exp").unwrap(),
+                Some("r_exp"),
+                "s",
+                &tight_apply,
+            )
+            .expect("replicated-apply MV RLS loop must succeed");
+            assert!(mv_res.rows.is_empty());
+
+            let ut_res = execute_statement_with_ctx(
+                &db,
+                crate::query::parser::parse_query("SELECT * FROM ut_exp").unwrap(),
+                Some("r_exp"),
+                "s",
+                &tight_apply,
+            )
+            .expect("replicated-apply user-table RLS loop must succeed");
+            assert!(ut_res.rows.is_empty());
+
+            let dist_res = execute_statement_with_ctx(
+                &db,
+                crate::query::parser::parse_query("SELECT DISTINCT grp FROM exp_ct").unwrap(),
+                None,
+                "s",
+                &tight_apply,
+            )
+            .expect("replicated-apply DISTINCT loop must succeed");
+            assert_eq!(dist_res.rows.len(), 4);
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_column_fast_path_column_aliases_and_qualifier_gated_by_apply_level() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_STREAMING_EXPORT_BUDGET,
+        };
+
+        let dir = test_temp_dir("single_col_fast_path_apply_level");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE t_fp (a Int64, b Int64) ENGINE = MergeTree ORDER BY a")
+            .unwrap();
+        db.query("INSERT INTO t_fp VALUES (10, 20)").unwrap();
+        db.query("CREATE TABLE t_fp_str (a String, b String) ENGINE = MergeTree ORDER BY a")
+            .unwrap();
+        db.query("INSERT INTO t_fp_str VALUES ('aa', 'bb')").unwrap();
+        db.query("CREATE TABLE dst_fp_l1 (v Int64) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO dst_fp_l1 VALUES (20)").unwrap();
+        db.query("CREATE TABLE dst_fp_l2 (v Int64) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO dst_fp_l2 VALUES (20)").unwrap();
+
+        let swapped_sql = "SELECT b FROM t_fp AS x(b, a)";
+        let mismatch_sql = "SELECT b FROM t_fp AS x(only_one)";
+        let wrong_qual_sql = "SELECT other_tbl.b FROM t_fp";
+        let str_swapped_sql = "SELECT b FROM t_fp_str AS x(b, a)";
+
+        // Direct queries use the strict level-2 guards: column aliases fall back to slow path
+        // (no longer returning t_fp.b = 20), alias-count mismatches error, and unknown qualifiers
+        // fall back to slow path (returning NULL instead of 20).
+        let direct_swapped = db.query(swapped_sql).unwrap();
+        assert_ne!(
+            direct_swapped.rows,
+            vec![vec![JsonValue::Int(20)]],
+            "direct query must fall back to slow path instead of fast-pathing t_fp.b"
+        );
+        let direct_mismatch = db.query(mismatch_sql);
+        assert!(
+            matches!(direct_mismatch, Err(DbError::InvalidArgument(_))),
+            "direct alias-count mismatch must error, got {direct_mismatch:?}"
+        );
+        let direct_wrong_qual = db.query(wrong_qual_sql).unwrap();
+        assert_eq!(direct_wrong_qual.rows, vec![vec![JsonValue::Null]]);
+        let direct_str_swapped = db.query(str_swapped_sql).unwrap();
+        assert_ne!(
+            direct_str_swapped.rows,
+            vec![vec![JsonValue::String("bb".into())]]
+        );
+
+        // Level-1 replicated apply preserves exact dev behavior (`Int*` takes fast path even with
+        // column aliases / alias mismatch / unknown qualifier; `String` stays on slow path).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 779, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            assert_eq!(
+                db.query(swapped_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(20)]],
+                "level-1 apply must preserve dev fast-path result for swapped column aliases"
+            );
+            assert_eq!(
+                db.query(mismatch_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(20)]],
+                "level-1 apply must preserve dev fast-path result for alias-count mismatch"
+            );
+            assert_eq!(
+                db.query(wrong_qual_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(20)]],
+                "level-1 apply must preserve dev fast-path result for unknown table qualifier"
+            );
+            assert_eq!(
+                db.query(str_swapped_sql).unwrap().rows,
+                direct_str_swapped.rows,
+                "level-1 apply must keep String columns on slow path like dev"
+            );
+            db.query("DELETE FROM dst_fp_l1 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
+                .unwrap();
+        });
+        assert!(
+            db.query("SELECT v FROM dst_fp_l1").unwrap().rows.is_empty(),
+            "level-1 replicated DELETE IN (subquery) must match dev and delete v=20"
+        );
+
+        // Level-2 replicated apply adopts the strict guards, matching direct queries.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 780, || {
+            let _level = ApplyLevelScope::enter(LEVEL_STREAMING_EXPORT_BUDGET);
+            assert_eq!(
+                db.query(swapped_sql).unwrap().rows,
+                direct_swapped.rows,
+                "level-2 apply must match direct query for swapped column aliases"
+            );
+            let l2_mismatch = db.query(mismatch_sql);
+            assert!(
+                matches!(l2_mismatch, Err(DbError::InvalidArgument(_))),
+                "level-2 apply must reject alias-count mismatch, got {l2_mismatch:?}"
+            );
+            assert_eq!(
+                db.query(wrong_qual_sql).unwrap().rows,
+                direct_wrong_qual.rows,
+                "level-2 apply must match direct query for unknown table qualifier"
+            );
+            assert_eq!(
+                db.query(str_swapped_sql).unwrap().rows,
+                direct_str_swapped.rows
+            );
+            db.query("DELETE FROM dst_fp_l2 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT v FROM dst_fp_l2").unwrap().rows,
+            vec![vec![JsonValue::Int(20)]],
+            "level-2 replicated DELETE IN (subquery) must use strict slow-path result"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 #[cfg(test)]
