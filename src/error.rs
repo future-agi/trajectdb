@@ -275,8 +275,7 @@ impl DbError {
         JsonValue::Object(m)
     }
     /// Compact error formatting shared by edge/WASM paths without pulling `std::io::Error::fmt`
-    /// into `wasm32` binaries. Produces byte-for-byte identical strings to `Display for DbError`
-    /// on native targets (and omits `std::io::Error` detail on `wasm32`).
+    /// into `wasm32` binaries. Produces byte-for-byte identical strings to `Display for DbError`.
     #[inline(never)]
     pub(crate) fn format_edge_error(&self) -> String {
         let (prefix, detail) = match self {
@@ -298,10 +297,10 @@ impl DbError {
             DbError::LockPoisoned(s) => ("Lock poisoned: ", s.as_str()),
             DbError::ResourceExhausted(s) => ("Resource exhausted: ", s.as_str()),
             DbError::Timeout(s) => ("Timeout exceeded: ", s.as_str()),
+            DbError::QueryCancelled(s) => ("Query cancelled: ", s.as_str()),
             DbError::PermissionDenied(s) => ("Permission denied: ", s.as_str()),
             DbError::PayloadTooLarge(s) => ("Payload too large: ", s.as_str()),
             DbError::StorageFull(s) => ("Storage full: ", s.as_str()),
-            DbError::QueryCancelled(s) => ("Query cancelled: ", s.as_str()),
             #[cfg(feature = "full")]
             DbError::Unavailable { msg, .. } => ("Unavailable: ", msg.as_str()),
         };

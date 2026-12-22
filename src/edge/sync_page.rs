@@ -369,8 +369,9 @@ impl TrajectEdgeDb {
                 } else {
                     192 + 67 * blob.chunk_hashes.len()
                 };
+                let raw_mat = blob.raw_len.min(usize::MAX as u64) as usize;
                 let count = page.delta.blobs.len();
-                if page.accepts_budgeted(cost, 0, 0, 0, count, PAGE_MAX_BLOBS) {
+                if page.accepts_budgeted(cost, 0, raw_mat, 0, count, PAGE_MAX_BLOBS) {
                     let mut chunk_hashes = Vec::with_capacity(blob.chunk_hashes.len());
                     for h in &blob.chunk_hashes {
                         chunk_hashes.push(hex_encode(h));
@@ -385,11 +386,13 @@ impl TrajectEdgeDb {
                 }
             }
             for (hash, node) in nodes {
+                let role = self.strings.resolve(node.role_id);
+                let node_mat = (node.raw_len as usize).saturating_add(role.len());
                 let count = page.delta.merkle_nodes.len();
                 if page.accepts_budgeted(
-                    448 + escaped(self.strings.resolve(node.role_id)),
+                    448 + escaped(role),
                     0,
-                    0,
+                    node_mat,
                     0,
                     count,
                     PAGE_MAX_MERKLE_NODES,

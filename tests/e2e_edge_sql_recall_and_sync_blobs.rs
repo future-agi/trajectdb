@@ -3215,13 +3215,13 @@ fn edge_sync_order_a_multiraft_level1_and_level2_boundary() {
 }
 
 /// Edge-sync resource bounds against amplification within a 32 MiB request:
-/// - Multiple 256 MiB multi-part recipes reusing 2 × 4 MiB chunks are rejected with 413 once total
-///   recipe verification exceeds 512 MiB instead of hashing quadratically.
+/// - Multiple 256 MiB multi-part recipes reusing 2 × 4 MiB chunks are rejected with 413 once
+///   large-chunk recipe verification exceeds 512 MiB instead of hashing quadratically.
 /// - Many spans referencing a large inline `error_blob`, `attrs_blob`, or memory `content_blob`
-///   are rejected with 413 once total inline materialization exceeds 256 MiB on both a single node
+///   are rejected with 413 once total inline materialization exceeds 512 MiB on both a single node
 ///   and a 2-shard coordinator (atomically, with zero spans or memories committed).
-/// - Many Merkle nodes referencing a multi-megabyte blob are rejected with 413 once total Merkle
-///   verification exceeds 256 MiB.
+/// - Many Merkle nodes referencing a multi-megabyte single chunk are rejected with 413 once
+///   large-chunk Merkle verification exceeds 256 MiB.
 #[test]
 fn edge_sync_rejects_recipe_and_inline_materialization_amplification_bombs() {
     let single = TempDb::open("amp_guard_single");
@@ -3285,9 +3285,9 @@ fn edge_sync_rejects_recipe_and_inline_materialization_amplification_bombs() {
         assert_eq!(st, 413, "multi-part recipe amplification bomb must 413 on {target}: {resp}");
     }
 
-    // (2) Inline `error_blob` RAM amplification: 70 spans referencing a single 4 MiB blob
-    //     (280 MiB > 256 MiB) -> 413 atomically on node & coordinator.
-    let err_spans: Vec<String> = (0..70u64)
+    // (2) Inline `error_blob` RAM amplification: 135 spans referencing a single 4 MiB blob
+    //     (540 MiB > 512 MiB) -> 413 atomically on node & coordinator.
+    let err_spans: Vec<String> = (0..135u64)
         .map(|i| {
             format!(
                 r#"{{"trace_id":"c1000000000000000000000000000001","span_id":"{:016x}","name":"e{i}","kind":"llm","status":"error","start_ns":1765000000000000000,"error_blob":"{hex_a}"}}"#,
@@ -3304,8 +3304,8 @@ fn edge_sync_rejects_recipe_and_inline_materialization_amplification_bombs() {
         assert_eq!(st, 413, "error_blob amplification bomb must 413 on {target}: {resp}");
     }
 
-    // (3) Inline `attrs_blob` RAM amplification: 70 spans referencing a single ~4 MiB JSON object
-    //     (280 MiB > 256 MiB) -> 413 atomically on node & coordinator.
+    // (3) Inline `attrs_blob` RAM amplification: 135 spans referencing a single ~4 MiB JSON object
+    //     (540 MiB > 512 MiB) -> 413 atomically on node & coordinator.
     let mut attrs_raw = Vec::with_capacity(chunk_size);
     attrs_raw.extend_from_slice(br#"{"payload":""#);
     attrs_raw.resize(chunk_size - 2, b'z');
@@ -3318,7 +3318,7 @@ fn edge_sync_rejects_recipe_and_inline_materialization_amplification_bombs() {
         r#"{{"hash":"{attrs_hex}","encoding":"lz4","lz4_b64":"{attrs_b64}","raw_len":{}}}"#,
         attrs_raw.len()
     );
-    let attrs_spans: Vec<String> = (0..70u64)
+    let attrs_spans: Vec<String> = (0..135u64)
         .map(|i| {
             format!(
                 r#"{{"trace_id":"c2000000000000000000000000000002","span_id":"{:016x}","name":"a{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"attrs_blob":"{attrs_hex}"}}"#,
@@ -3335,9 +3335,9 @@ fn edge_sync_rejects_recipe_and_inline_materialization_amplification_bombs() {
         assert_eq!(st, 413, "attrs_blob amplification bomb must 413 on {target}: {resp}");
     }
 
-    // (4) Inline memory `content_blob` RAM amplification: 70 memories referencing a 4 MiB blob
-    //     (280 MiB > 256 MiB) -> 413 atomically on node & coordinator.
-    let mem_entries: Vec<String> = (0..70u64)
+    // (4) Inline memory `content_blob` RAM amplification: 135 memories referencing a 4 MiB blob
+    //     (540 MiB > 512 MiB) -> 413 atomically on node & coordinator.
+    let mem_entries: Vec<String> = (0..135u64)
         .map(|i| {
             format!(
                 r#"{{"id":"mem_amp_{i}","user_id":"u1","content_blob":"{hex_a}","ingested_at_ms":1765000000000}}"#
@@ -3544,6 +3544,20 @@ fn edge_sync_accepts_high_count_45k_merkle_nodes_page() {
     assert_eq!(st_mr, 200, "45,000 merkle_nodes page must 200 on Multi-Raft coordinator: {resp_mr}");
     let (st_mr2, resp_mr2) = http_post_json(&mr_coord.addr, "/api/v1/edge/sync", &follow_up_span);
     assert_eq!(st_mr2, 200, "follow-up span must 200 on Multi-Raft coordinator: {resp_mr2}");
+    let mut got_mr = mr_db0.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    if got_mr.is_empty() {
+        got_mr = mr_db1.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    }
+    assert_eq!(
+        got_mr.len(),
+        1,
+        "level-2 Multi-Raft coordinator must store the follow-up span"
+    );
+    assert_eq!(
+        got_mr[0].input_messages.len(),
+        100,
+        "level-2 Multi-Raft coordinator must hydrate all 100 prompt turns (not compat fallback)"
+    );
 
     mr_coord.stop();
     mr_h0.stop();
@@ -3555,4 +3569,268 @@ fn edge_sync_accepts_high_count_45k_merkle_nodes_page() {
     h0.stop();
     h1.stop();
     h_single.stop();
+}
+
+/// Coordinator cross-shard chunk copy budget, standalone stateless-S3 amplification guard, and
+/// high-volume v1.12.0-style SDK pages:
+/// - A small coordinator push referencing stored 4 MiB high-entropy chunks across 6 shards
+///   exceeding the 256 MiB aggregate cross-shard copy budget fails atomically with 413 (zero
+///   spans committed on any shard).
+/// - A 17,000-recipe FastCDC-sized page (~595 MiB logical > 512 MiB, <= 8 KiB chunks) and a
+///   10,000-span page sharing a 27 KiB `attrs_blob` (~270 MiB > 256 MiB) both succeed with 200.
+/// - A standalone stateless-S3 server rejects a 135 × 4 MiB `output_blob` amplification push
+///   atomically with 413 while accepting normal stateless-S3 span blob pushes with 200.
+#[test]
+fn edge_sync_coordinator_copy_budget_stateless_guard_and_high_volume_sdk_pages() {
+    use std::sync::Arc;
+    use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::{StatelessDurability, StatelessS3Config};
+
+    // 1. Coordinator cross-shard chunk copy budget bomb across 6 shards.
+    let mut shard_dbs = Vec::with_capacity(6);
+    let mut shard_servers = Vec::with_capacity(6);
+    let mut ring = ConsistentHashRing::new(128);
+    for sid in 0..6u32 {
+        let tdb = TempDb::open(&format!("coord_copy_s{sid}"));
+        let srv = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn shard");
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        shard_dbs.push(tdb);
+        shard_servers.push(srv);
+    }
+    let coord = spawn_coordinator(ring.clone(), "127.0.0.1:0").expect("spawn 6-shard coord");
+
+    // Pick 6 trace IDs, one routing to each shard 0..6.
+    let mut trace_per_shard: Vec<String> = vec![String::new(); 6];
+    for probe in 1u64..10_000 {
+        let tid = format!("e600000000000000{:016x}", probe);
+        if let Some(sg) = ring.route(&tid)
+            && trace_per_shard[sg.shard_id as usize].is_empty()
+        {
+            trace_per_shard[sg.shard_id as usize] = tid;
+            if trace_per_shard.iter().all(|s| !s.is_empty()) {
+                break;
+            }
+        }
+    }
+    assert!(trace_per_shard.iter().all(|s| !s.is_empty()));
+
+    // Upload 14 × 4 MiB high-entropy printable-ASCII chunks (~5.33 MiB base64 wire each,
+    // ~74.7 MiB total) in 4-chunk batches (<= 16 MiB raw per batch).
+    let chunk_size = 4 * 1024 * 1024;
+    let mut stored_hexes = Vec::with_capacity(14);
+    let mut batch_chunks = Vec::new();
+    for idx in 0..14u64 {
+        let mut raw = vec![0u8; chunk_size];
+        let mut st = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(idx + 1);
+        for b in &mut raw {
+            st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            *b = 33 + (z % 90) as u8; // printable ASCII '!'..'z'
+        }
+        let hhex = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&raw)).to_hex();
+        let b64 = trajectdb::codec::base64::base64_encode(&raw);
+        batch_chunks.push(format!(r#"{{"hash":"{hhex}","data_b64":"{b64}"}}"#));
+        stored_hexes.push(hhex);
+        if batch_chunks.len() == 4 || idx == 13 {
+            let body = format!(
+                r#"{{"mode":"push","chunks":[{}],"spans":[],"memories":[]}}"#,
+                batch_chunks.join(",")
+            );
+            let (st_up, resp_up) = http_post_json(&coord.addr, "/api/v1/edge/sync", &body);
+            assert_eq!(st_up, 200, "uploading stored chunk batch failed: {resp_up}");
+            batch_chunks.clear();
+        }
+    }
+    // Single ~14 KiB push with 6 × 14 = 84 spans referencing all 14 chunks on every shard ->
+    // 14 chunks × 5 remote shards × 5.33 MiB = ~373 MiB wire > 256 MiB cap -> atomic 413!
+    let mut bomb_spans = Vec::with_capacity(84);
+    for (sid, tid) in trace_per_shard.iter().enumerate() {
+        for (ci, ch) in stored_hexes.iter().enumerate() {
+            bomb_spans.push(format!(
+                r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"x{sid}_{ci}","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{ch}"}}"#,
+                0xe600_0000_0000_0000u64 + (sid * 100 + ci) as u64
+            ));
+        }
+    }
+    let coord_bomb = format!(
+        r#"{{"mode":"push","chunks":[],"spans":[{}],"memories":[]}}"#,
+        bomb_spans.join(",")
+    );
+    let (st_cb, resp_cb) = http_post_json(&coord.addr, "/api/v1/edge/sync", &coord_bomb);
+    assert_eq!(
+        st_cb, 413,
+        "coordinator cross-shard copy amplification bomb must fail atomically with 413: {resp_cb}"
+    );
+    for (sid, tdb) in shard_dbs.iter().enumerate() {
+        assert_eq!(
+            tdb.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(0),
+            "shard {sid} must commit zero spans on atomic 413"
+        );
+    }
+    coord.stop();
+    for srv in shard_servers {
+        srv.stop();
+    }
+
+    // 2. High-volume valid v1.12.0 SDK pages:
+    //    (a) 17,000 FastCDC-sized multi-chunk recipes (~595 MiB logical > 512 MiB, <= 8 KiB chunks)
+    //    (b) 10,000 spans sharing one 27 KiB `attrs_blob` (~270 MiB > 256 MiB)
+    let single = TempDb::open("high_vol_sdk_single");
+    let h_single = spawn_server(single.db.clone(), "127.0.0.1:0", 2).expect("spawn single");
+
+    let mut sdk_chunks = Vec::with_capacity(18);
+    let mut sdk_chunk_bytes = Vec::with_capacity(18);
+    let mut sdk_chunk_hexes = Vec::with_capacity(18);
+    for i in 0..18usize {
+        let mut raw = vec![b'a' + (i as u8); 7 * 1024]; // 7 KiB <= 8 KiB FastCDC max chunk
+        let tag = format!("fc-{i:02}:");
+        raw[..tag.len()].copy_from_slice(tag.as_bytes());
+        let hhex = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&raw)).to_hex();
+        let comp = trajectdb::codec::lz4::compress(&raw);
+        let b64 = trajectdb::codec::base64::base64_encode(&comp);
+        sdk_chunks.push(format!(
+            r#"{{"hash":"{hhex}","encoding":"lz4","lz4_b64":"{b64}","raw_len":{}}}"#,
+            raw.len()
+        ));
+        sdk_chunk_bytes.push(raw);
+        sdk_chunk_hexes.push(hhex);
+    }
+    let (st_sc, resp_sc) = http_post_json(
+        &h_single.addr,
+        "/api/v1/edge/sync",
+        &format!(
+            r#"{{"mode":"push","chunks":[{}],"spans":[],"memories":[]}}"#,
+            sdk_chunks.join(",")
+        ),
+    );
+    assert_eq!(st_sc, 200, "FastCDC base chunks upload failed: {resp_sc}");
+
+    // 17,000 distinct 5-part recipes (each 35 KiB -> 595 MiB total > 512 MiB).
+    let mut recipe_objs = Vec::with_capacity(17_000);
+    for idx in 0..17_000usize {
+        let p0 = idx % 18;
+        let p1 = (idx / 18) % 18;
+        let p2 = (idx / 324) % 18;
+        let p3 = (idx / 5_832) % 18;
+        let p4 = (idx + 7) % 18;
+        let mut hasher = trajectdb::crypto::blake3::Blake3Hasher::new();
+        for p in [p0, p1, p2, p3, p4] {
+            hasher.update(&sdk_chunk_bytes[p]);
+        }
+        let rhex = trajectdb::model::ids::Hash256(hasher.finalize()).to_hex();
+        recipe_objs.push(format!(
+            r#"{{"hash":"{rhex}","chunk_hashes":["{}","{}","{}","{}","{}"]}}"#,
+            sdk_chunk_hexes[p0],
+            sdk_chunk_hexes[p1],
+            sdk_chunk_hexes[p2],
+            sdk_chunk_hexes[p3],
+            sdk_chunk_hexes[p4]
+        ));
+    }
+    let (st_rec, resp_rec) = http_post_json(
+        &h_single.addr,
+        "/api/v1/edge/sync",
+        &format!(
+            r#"{{"mode":"push","chunks":[],"blobs":[{}],"spans":[],"memories":[]}}"#,
+            recipe_objs.join(",")
+        ),
+    );
+    assert_eq!(
+        st_rec, 200,
+        "17,000 FastCDC-sized multi-chunk recipes (~595 MiB) must succeed with 200: {resp_rec}"
+    );
+
+    // 10,000 spans sharing one 27 KiB `attrs_blob` (~270 MiB > 256 MiB).
+    let mut attrs_27k = Vec::with_capacity(27 * 1024);
+    attrs_27k.extend_from_slice(br#"{"env":"prod","blob":""#);
+    attrs_27k.resize(27 * 1024 - 2, b'k');
+    attrs_27k.extend_from_slice(br#""}"#);
+    let attrs_27k_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&attrs_27k)).to_hex();
+    let attrs_27k_comp = trajectdb::codec::lz4::compress(&attrs_27k);
+    let attrs_27k_b64 = trajectdb::codec::base64::base64_encode(&attrs_27k_comp);
+    let tid_27k = "e7000000000000000000000000027000";
+    let spans_27k: Vec<String> = (0..10_000u64)
+        .map(|i| {
+            format!(
+                r#"{{"trace_id":"{tid_27k}","span_id":"{:016x}","name":"a{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"attrs_blob":"{attrs_27k_hex}"}}"#,
+                0xe700_0000_0000_0000u64 + i
+            )
+        })
+        .collect();
+    let body_27k = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{attrs_27k_hex}","encoding":"lz4","lz4_b64":"{attrs_27k_b64}","raw_len":{}}}],"spans":[{}],"memories":[]}}"#,
+        attrs_27k.len(),
+        spans_27k.join(",")
+    );
+    let (st_27k, resp_27k) = http_post_json(&h_single.addr, "/api/v1/edge/sync", &body_27k);
+    assert_eq!(
+        st_27k, 200,
+        "10,000 spans sharing one 27 KiB attrs_blob (~270 MiB) must succeed with 200: {resp_27k}"
+    );
+    let tid_27k_id = TraceId::parse_flexible(tid_27k).unwrap();
+    let got_27k = single.db.get_trace_spans(&tid_27k_id).unwrap();
+    assert_eq!(got_27k.len(), 10_000);
+    assert_eq!(
+        got_27k[0].attributes.get("env").and_then(|v| v.as_str()),
+        Some("prod")
+    );
+    h_single.stop();
+
+    // 3. Standalone stateless-S3 server rejects 135 × 4 MiB output_blob bomb atomically with 413
+    //    and accepts normal stateless-S3 edge sync with 200 + hydrated payload.
+    let s3_root = make_temp_dir("stateless_s3_edge_guard");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let s3_cfg = StatelessS3Config::new("edge-sync-stateless", s3_root.join("scratch"))
+        .with_durability(StatelessDurability::Sync)
+        .with_manifest_poll_ttl_ms(0);
+    let s3_db = TrajectDb::open_stateless_s3(store, s3_cfg, None).expect("open stateless s3 db");
+    let s3_srv = spawn_server(s3_db.clone(), "127.0.0.1:0", 2).expect("spawn stateless s3 srv");
+
+    let big_4m = vec![b'S'; 4 * 1024 * 1024];
+    let big_4m_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&big_4m)).to_hex();
+    let big_4m_b64 =
+        trajectdb::codec::base64::base64_encode(&trajectdb::codec::lz4::compress(&big_4m));
+    let s3_bomb_spans: Vec<String> = (0..135u64)
+        .map(|i| {
+            format!(
+                r#"{{"trace_id":"e8000000000000000000000000000001","span_id":"{:016x}","name":"s{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{big_4m_hex}"}}"#,
+                0xe800_0000_0000_0000u64 + i
+            )
+        })
+        .collect();
+    let s3_bomb = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{big_4m_hex}","encoding":"lz4","lz4_b64":"{big_4m_b64}","raw_len":{}}}],"spans":[{}],"memories":[]}}"#,
+        big_4m.len(),
+        s3_bomb_spans.join(",")
+    );
+    let (st_s3b, resp_s3b) = http_post_json(&s3_srv.addr, "/api/v1/edge/sync", &s3_bomb);
+    assert_eq!(
+        st_s3b, 413,
+        "standalone stateless-S3 must reject 135x4MiB output_blob bomb atomically with 413: {resp_s3b}"
+    );
+
+    let small_out = b"stateless-hydrated-output";
+    let small_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(small_out)).to_hex();
+    let small_b64 = trajectdb::codec::base64::base64_encode(small_out);
+    let s3_ok = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{small_hex}","data_b64":"{small_b64}"}}],"spans":[{{"trace_id":"e8000000000000000000000000000002","span_id":"e800000000000002","name":"ok","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{small_hex}"}}],"memories":[]}}"#
+    );
+    let (st_s3ok, resp_s3ok) = http_post_json(&s3_srv.addr, "/api/v1/edge/sync", &s3_ok);
+    assert_eq!(st_s3ok, 200, "normal stateless-S3 edge sync must 200: {resp_s3ok}");
+    let qr = s3_db
+        .query("SELECT output_text FROM spans WHERE trace_id = 'e8000000000000000000000000000002'")
+        .unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_str(), Some("stateless-hydrated-output"));
+
+    s3_srv.stop();
+    drop(s3_db);
+    let _ = std::fs::remove_dir_all(&s3_root);
 }

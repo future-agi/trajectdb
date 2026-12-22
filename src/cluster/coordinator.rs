@@ -1222,6 +1222,8 @@ pub struct CoordinatorState {
     pub control_plane: Option<Arc<NetworkedRaftNode>>,
     pub multi_raft_router: Option<Arc<ShardLeaderRouter>>,
     pub raft_http_endpoints: Vec<String>,
+    raft_endpoint_latencies_ms: Mutex<HashMap<String, u64>>,
+    raft_endpoint_cursor: AtomicUsize,
     pub synced_catalog_epoch: AtomicU64,
     quorum_lease_valid: AtomicBool,
     draining: Arc<AtomicBool>,
@@ -2705,6 +2707,48 @@ impl CoordinatorState {
         persist_retained_exclusions_atomic(dir, items)
     }
 
+    fn ordered_raft_http_endpoints(&self) -> Vec<String> {
+        let eps = &self.raft_http_endpoints;
+        if eps.len() <= 1 {
+            return eps.clone();
+        }
+        let latencies = self
+            .raft_endpoint_latencies_ms
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut indexed: Vec<(usize, u64, String)> = eps
+            .iter()
+            .enumerate()
+            .map(|(idx, ep)| {
+                let lat = latencies.get(ep).copied().unwrap_or(0);
+                (idx, lat, ep.clone())
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, lat, _)| (*lat, *idx));
+        let fastest = indexed[0].1;
+        // Rotate among fast healthy endpoints (within 2x of the fastest, floor 50 ms) while
+        // keeping measurably slower endpoints at the back as fallbacks.
+        let fast_cutoff = fastest.saturating_mul(2).max(50);
+        let fast_len = indexed.iter().take_while(|(_, lat, _)| *lat <= fast_cutoff).count();
+        if fast_len > 1 {
+            let shift = self.raft_endpoint_cursor.fetch_add(1, Ordering::Relaxed) % fast_len;
+            indexed[..fast_len].rotate_left(shift);
+        }
+        indexed.into_iter().map(|(_, _, ep)| ep).collect()
+    }
+
+    fn record_raft_endpoint_latency(&self, ep: &str, elapsed_ms: u64) {
+        if let Ok(mut g) = self.raft_endpoint_latencies_ms.lock() {
+            let next = match g.get(ep).copied() {
+                Some(prev) if elapsed_ms > prev => elapsed_ms,
+                Some(prev) => (prev.saturating_add(elapsed_ms)) / 2,
+                None => elapsed_ms,
+            };
+            g.insert(ep.to_string(), next);
+        }
+    }
+
     fn record_retained_exclusion(
         &self,
         mig: &ActiveMigration,
@@ -2713,13 +2757,11 @@ impl CoordinatorState {
         if mig.prune_source || mig.source_shards.is_empty() {
             return Ok(());
         }
-        let encoded_opt = {
+        {
             let Ok(mut g) = self.retained_exclusions.write() else {
                 return Err(DbError::LockPoisoned("retained exclusions lock poisoned".into()));
             };
-            if g.iter().any(|r| r.migration_id == mig.migration_id) {
-                None
-            } else {
+            if !g.iter().any(|r| r.migration_id == mig.migration_id) {
                 g.push(RetainedSourceExclusion {
                     migration_id: mig.migration_id.clone(),
                     new_shard_id: mig.new_shard_id,
@@ -2727,21 +2769,52 @@ impl CoordinatorState {
                     source_shards: mig.source_shards.clone(),
                 });
                 self.persist_retained_exclusions_snapshot(&g)?;
-                Some(encode_retained_exclusions_json(&g).to_canonical_string())
             }
-        };
-        if publish_raft
-            && let Some(val_str) = encoded_opt
-            && has_raft_control_plane(self)
-        {
-            let _ = propose_catalog_command_via_raft(
-                self,
-                &ClusterCatalogCommand::SetMetadata {
-                    key: "rebalance.retained_exclusions".into(),
-                    value: val_str,
-                },
-                Duration::from_secs(5),
-            );
+        }
+        if publish_raft && has_raft_control_plane(self) {
+            let catalog_items = fetch_raft_catalog_retained_exclusions(self)?;
+            let catalog_ids: HashSet<&str> = catalog_items
+                .iter()
+                .map(|r| r.migration_id.as_str())
+                .collect();
+            let encoded_if_needed = {
+                let Ok(mut g) = self.retained_exclusions.write() else {
+                    return Err(DbError::LockPoisoned("retained exclusions lock poisoned".into()));
+                };
+                let mut local_changed = false;
+                for item in &catalog_items {
+                    if !g.iter().any(|r| r.migration_id == item.migration_id) {
+                        g.push(item.clone());
+                        local_changed = true;
+                    }
+                }
+                if local_changed {
+                    self.persist_retained_exclusions_snapshot(&g)?;
+                }
+                let catalog_has_all = g
+                    .iter()
+                    .all(|r| catalog_ids.contains(r.migration_id.as_str()));
+                if catalog_has_all {
+                    None
+                } else {
+                    Some(encode_retained_exclusions_json(&g).to_canonical_string())
+                }
+            };
+            if let Some(val_str) = encoded_if_needed {
+                propose_catalog_command_via_raft(
+                    self,
+                    &ClusterCatalogCommand::SetMetadata {
+                        key: "rebalance.retained_exclusions".into(),
+                        value: val_str,
+                    },
+                    Duration::from_secs(10),
+                )
+                .map_err(|e| {
+                    DbError::Http(format!(
+                        "Raft rebalance.retained_exclusions proposal failed: {e}"
+                    ))
+                })?;
+            }
         }
         Ok(())
     }
@@ -3296,6 +3369,8 @@ pub fn spawn_coordinator_with_config(
         control_plane: cfg.control_plane,
         multi_raft_router: cfg.multi_raft_router,
         raft_http_endpoints: cfg.raft_http_endpoints,
+        raft_endpoint_latencies_ms: Mutex::new(HashMap::new()),
+        raft_endpoint_cursor: AtomicUsize::new(0),
         synced_catalog_epoch: AtomicU64::new(0),
         quorum_lease_valid: AtomicBool::new(true),
         draining: draining.clone(),
@@ -4061,13 +4136,22 @@ fn next_route_epoch(current: u64) -> Result<u64> {
 
 /// Poll external Raft control-plane HTTPS/mTLS `/topology` endpoints for stateless HPA Coordinators!
 fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
+    sync_ring_from_raft_http_with_min_epoch(state, None)
+}
+
+fn sync_ring_from_raft_http_with_min_epoch(
+    state: &CoordinatorState,
+    min_epoch: Option<u64>,
+) -> Result<u64> {
     let mut last_err = DbError::Http("no Raft topology endpoints configured".into());
     let raft_tls = state
         .raft_client_tls
         .as_ref()
         .or_else(|| state.effective_client_tls());
     let require_https_shards = state.effective_client_tls().is_some() || state.server_tls_enabled;
-    for ep in &state.raft_http_endpoints {
+    let ordered = state.ordered_raft_http_endpoints();
+    let mut best_epoch: Option<u64> = None;
+    for ep in &ordered {
         let Some(norm_ep) = normalize_valid_endpoint(ep, require_https_shards) else {
             last_err = DbError::InvalidArgument(if require_https_shards {
                 format!(
@@ -4078,6 +4162,7 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
             });
             continue;
         };
+        let started = Instant::now();
         match http_call_pooled_with_tls(
             state,
             &norm_ep,
@@ -4091,9 +4176,11 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
             raft_tls,
         ) {
             Ok((200, body)) => {
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                state.record_raft_endpoint_latency(ep, elapsed_ms.max(1));
                 let txt = String::from_utf8_lossy(&body);
                 let val = json::parse(&txt)?;
-                // A negative or fractional epoch is an error, not a silent 0 (`TRA-65`).
+                // A negative or fractional epoch is an error, not a silent 0.
                 let epoch =
                     crate::cluster::raft::optional_lossless_u64(&val, "epoch")?.unwrap_or(0);
                 if epoch > state.synced_catalog_epoch.load(Ordering::Acquire)
@@ -4147,7 +4234,7 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
                             "refusing Raft topology containing only invalid or plaintext shard URLs".into(),
                         ));
                     }
-                    if new_ring.shard_count() > 0
+                    if (new_ring.shard_count() > 0 || shards_obj.is_empty())
                         && let Ok(mut ep_w) = state.route_epoch.write()
                         && let Ok(mut ret_w) = state.retained_exclusions.write()
                         && let Ok(mut mig_w) = state.active_migration.write()
@@ -4155,14 +4242,16 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
                         && epoch > state.synced_catalog_epoch.load(Ordering::Acquire)
                     {
                         let next_epoch = next_route_epoch(*ep_w)?;
-                        retain_sources_during_raft_seed(
-                            &mut new_ring,
-                            &ring_w,
-                            val.get("metadata")
-                                .and_then(|m| m.get("rebalance.dual_write"))
-                                .and_then(|v| v.as_str()),
-                        );
-                        *ring_w = new_ring;
+                        if new_ring.shard_count() > 0 {
+                            retain_sources_during_raft_seed(
+                                &mut new_ring,
+                                &ring_w,
+                                val.get("metadata")
+                                    .and_then(|m| m.get("rebalance.dual_write"))
+                                    .and_then(|v| v.as_str()),
+                            );
+                            *ring_w = new_ring;
+                        }
                         let catalog_sids: HashSet<u32> = shards_obj
                             .keys()
                             .filter_map(|k| k.parse::<u32>().ok())
@@ -4187,17 +4276,25 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
                         *ep_w = next_epoch;
                     }
                 }
-                return Ok(epoch);
+                best_epoch = Some(best_epoch.map_or(epoch, |b| b.max(epoch)));
+                if min_epoch.is_none_or(|req_ep| epoch >= req_ep) {
+                    return Ok(best_epoch.unwrap_or(epoch));
+                }
             }
             Ok((code, _)) => {
+                state.record_raft_endpoint_latency(ep, 30_000);
                 last_err = DbError::Http(format!("Raft topology endpoint {ep} returned HTTP {code}"));
             }
             Err(ShardCallError::ConnectFailed(e))
             | Err(ShardCallError::InFlightFailed(e))
             | Err(ShardCallError::PayloadTooLarge(e)) => {
+                state.record_raft_endpoint_latency(ep, 30_000);
                 last_err = e;
             }
         }
+    }
+    if let Some(ep_ok) = best_epoch {
+        return Ok(ep_ok);
     }
     Err(last_err)
 }
@@ -5372,21 +5469,56 @@ fn is_stale_route_reply(res: &Result<(u16, Vec<u8>)>) -> bool {
     matches!(res, Ok((409, body)) if crate::server::route_fence::is_stale_route_body(body))
 }
 
-/// After a stale-route refusal: sync the topology from the Raft control plane once, and return
-/// `fwd_hdrs` stamped with the catalog epoch synced now, for sending the refused write by the
-/// new ring. `None` without a Raft control plane or when the catalog cannot be read; the caller
-/// then returns the refusal.
+/// Extract the `min_route_epoch` reported by a shard's 409 `stale_route` refusal, if present.
+fn stale_route_min_epoch(res: &Result<(u16, Vec<u8>)>) -> Option<u64> {
+    let Ok((409, body)) = res else {
+        return None;
+    };
+    if !crate::server::route_fence::is_stale_route_body(body) {
+        return None;
+    }
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .and_then(|v| v.get("min_route_epoch").and_then(|e| e.as_u64()))
+}
+
+/// After a stale-route refusal: sync the topology from the Raft control plane (aiming for at
+/// least `min_epoch` when known), and return `fwd_hdrs` stamped with the catalog epoch synced
+/// now, for sending the refused write by the new ring. `None` without a Raft control plane or
+/// when the catalog cannot be read; the caller then returns the refusal.
 fn resync_for_stale_route_retry(
     state: &CoordinatorState,
     fwd_hdrs: &[(String, String)],
+    min_epoch: Option<u64>,
 ) -> Option<Vec<(String, String)>> {
     if !has_raft_control_plane(state) {
         return None;
     }
-    if let Err(e) = sync_topology_from_raft(state) {
-        eprintln!(
-            "[trajectdb-coord] warning: topology sync after a stale-route refusal failed: {e}; returning the refusal"
-        );
+    let mut synced_ok = false;
+    for attempt in 0..3u32 {
+        match sync_topology_from_raft_min_epoch(state, min_epoch) {
+            Ok(_) => {
+                synced_ok = true;
+                if min_epoch.is_none_or(|req_ep| {
+                    state.synced_catalog_epoch.load(Ordering::Acquire) >= req_ep
+                }) {
+                    break;
+                }
+            }
+            Err(e) if attempt == 2 && !synced_ok => {
+                eprintln!(
+                    "[trajectdb-coord] warning: topology sync after a stale-route refusal failed: {e}; returning the refusal"
+                );
+                return None;
+            }
+            Err(_) => {}
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if !synced_ok {
         return None;
     }
     state.quorum_lease_valid.store(true, Ordering::Release);
@@ -5425,7 +5557,8 @@ fn send_keyed_write_rerouting_stale(
     if !reroute || !is_stale_route_reply(&first) {
         return (sid, first);
     }
-    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs) else {
+    let min_epoch = stale_route_min_epoch(&first);
+    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs, min_epoch) else {
         return (sid, first);
     };
     let Ok((_write_guard, ring, dual_write_target)) = state.enter_write_snapshot() else {
@@ -5455,11 +5588,12 @@ fn send_keyed_write_rerouting_stale(
 type SpanBatchOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
 
 /// Resend the spans of every batch that a shard fenced at a newer routing epoch refused, after
-/// one topology sync, to their owners in the new ring. Only for a request without a rebalance
-/// dual-write, where each span went to exactly one shard; a refused batch stored nothing, so
-/// its spans are sent once more and only to one shard each. `jobs` and `outcomes` are in the
-/// same order. Without a Raft control plane, with Multi-Raft shards, or when the topology cannot
-/// be synced, `outcomes` are returned unchanged.
+/// one topology sync, to their owners in the synced ring (including dual-write target copies
+/// when a rebalance dual-write is active after the sync). A refused batch stored nothing on the
+/// refusing shard, and any dual-write or post-dual-write resend uses `dedup_span_id=1` with
+/// pinned concrete IDs so spans are stored once without double-counting. `jobs` and `outcomes`
+/// are in the same order. Without a Raft control plane, with Multi-Raft shards, or when the
+/// topology cannot be synced, `outcomes` are returned unchanged.
 fn resend_stale_refused_span_batches(
     state: &CoordinatorState,
     jobs: &[(u32, Vec<String>, bool, Vec<JsonValue>)],
@@ -5469,19 +5603,31 @@ fn resend_stale_refused_span_batches(
     if state.multi_raft_router.is_some() {
         return outcomes;
     }
-    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs) else {
+    let min_epoch = outcomes
+        .iter()
+        .filter_map(|(_, _, _, res)| stale_route_min_epoch(res))
+        .max();
+    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs, min_epoch) else {
         return outcomes;
     };
     let Ok((_write_guard, ring, dual_write_target)) = state.enter_write_snapshot() else {
         return outcomes;
     };
-    if dual_write_target.is_some() {
-        return outcomes;
-    }
+    let had_dual_jobs = jobs.iter().any(|(_, _, is_dual, _)| *is_dual);
     let mut out = Vec::with_capacity(outcomes.len());
-    let mut by_shard: BTreeMap<u32, (Vec<String>, Vec<JsonValue>)> = BTreeMap::new();
+    let mut by_shard: BTreeMap<(u32, bool), (Vec<String>, Vec<JsonValue>)> = BTreeMap::new();
+    let mut resent_primary_span_ids: HashSet<String> = HashSet::new();
+    let mut refused_dual_jobs: Vec<(&[JsonValue], SpanBatchOutcome)> = Vec::new();
     for ((_, _, is_dual, batch), outcome) in jobs.iter().zip(outcomes) {
-        let refused = !*is_dual && is_stale_route_reply(&outcome.3);
+        if *is_dual {
+            if is_stale_route_reply(&outcome.3) {
+                refused_dual_jobs.push((batch.as_slice(), outcome));
+            } else {
+                out.push(outcome);
+            }
+            continue;
+        }
+        let refused = is_stale_route_reply(&outcome.3);
         // `None` keeps the refusal: the batch was not refused, or a span has no owner.
         let routed: Option<Vec<(u32, Vec<String>)>> = if refused {
             batch
@@ -5496,32 +5642,118 @@ fn resend_stale_refused_span_batches(
         };
         match routed {
             Some(owners) => {
-                for ((sid, eps), sp) in owners.into_iter().zip(batch) {
+                for ((sid, eps), orig_sp) in owners.into_iter().zip(batch) {
+                    let mut sp = orig_sp.clone();
+                    let key = extract_span_json_partition_key(&sp);
+                    let needs_dual = if let Some((new_sid, _, ref t_ring)) = dual_write_target {
+                        t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
+                            && sid != new_sid
+                    } else {
+                        false
+                    };
+                    if needs_dual && let JsonValue::Object(ref mut map) = sp {
+                        let has_tid = map
+                            .get("trace_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty());
+                        if !has_tid {
+                            map.insert("trace_id".into(), JsonValue::String(key.clone()));
+                        }
+                        let has_sid = map
+                            .get("span_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty());
+                        if !has_sid {
+                            map.insert(
+                                "span_id".into(),
+                                JsonValue::String(SpanId::new_random().to_hex()),
+                            );
+                        }
+                    }
+                    if let Some(span_id) = sp.get("span_id").and_then(|v| v.as_str())
+                        && !span_id.is_empty()
+                    {
+                        resent_primary_span_ids.insert(span_id.to_string());
+                    }
+                    if needs_dual && let Some((new_sid, ref new_eps, _)) = dual_write_target {
+                        by_shard
+                            .entry((new_sid, true))
+                            .or_insert_with(|| (new_eps.clone(), Vec::new()))
+                            .1
+                            .push(sp.clone());
+                    }
                     by_shard
-                        .entry(sid)
+                        .entry((sid, false))
                         .or_insert_with(|| (eps, Vec::new()))
                         .1
-                        .push(sp.clone());
+                        .push(sp);
                 }
             }
             None => out.push(outcome),
         }
     }
-    for (sid, (eps, batch)) in by_shard {
+    // Any refused dual-write batch whose primary batch already succeeded on its old source shard
+    // still needs its spans delivered to the target shard (deduped by span_id against any
+    // refused primary batch already re-routed above, and marked `is_dual = true` so the caller
+    // does not double-count `total_ingested`).
+    for (batch, outcome) in refused_dual_jobs {
+        let mut pending: Vec<(u32, Vec<String>, JsonValue)> = Vec::new();
+        let mut unroutable = false;
+        for sp in batch {
+            if let Some(span_id) = sp.get("span_id").and_then(|v| v.as_str())
+                && !span_id.is_empty()
+                && resent_primary_span_ids.contains(span_id)
+            {
+                continue;
+            }
+            let key = extract_span_json_partition_key(sp);
+            let target_opt = if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
+                && t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
+            {
+                Some((new_sid, new_eps.clone()))
+            } else {
+                ring.route(&key).map(|sg| (sg.shard_id, sg.endpoints.clone()))
+            };
+            match target_opt {
+                Some((sid, eps)) => pending.push((sid, eps, sp.clone())),
+                None => {
+                    unroutable = true;
+                    break;
+                }
+            }
+        }
+        if unroutable {
+            out.push(outcome);
+        } else {
+            for (sid, eps, sp) in pending {
+                by_shard
+                    .entry((sid, true))
+                    .or_insert_with(|| (eps, Vec::new()))
+                    .1
+                    .push(sp);
+            }
+        }
+    }
+    for ((sid, is_dual), (eps, batch)) in by_shard {
         let cnt = batch.len();
         let payload = JsonValue::Array(batch).to_canonical_string().into_bytes();
         let sh_hdrs = derive_shard_headers(&hdrs, sid);
+        let path = if is_dual || had_dual_jobs {
+            "/api/v1/spans/batch?dedup_span_id=1"
+        } else {
+            "/api/v1/spans/batch"
+        };
         let res = send_with_safe_failover(
             state,
             &eps,
             "POST",
-            "/api/v1/spans/batch",
+            path,
             &payload,
             &sh_hdrs,
             false,
             state.max_fanin_bytes,
         );
-        out.push((sid, false, cnt, res));
+        out.push((sid, is_dual, cnt, res));
     }
     out
 }
@@ -7768,8 +8000,13 @@ fn route_edge_sync_push(
     use crate::model::ids::Hash256;
     use crate::server::routes::{
         MAX_EDGE_SYNC_BODY_BYTES, MAX_EDGE_SYNC_CHUNKS, MAX_EDGE_SYNC_MEDIA_FETCH_BYTES,
-        MAX_EDGE_SYNC_MEMORIES, MAX_EDGE_SYNC_SPANS, MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES,
+        MAX_EDGE_SYNC_MEMORIES, MAX_EDGE_SYNC_SINGLE_CHUNK_BYTES, MAX_EDGE_SYNC_SPANS,
+        MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES,
     };
+    // Bounded coordinator cross-shard copy wire budget (checked atomically before sending any
+    // shard write) and bounded pre-serialized chunk cache (<= 32 MiB RAM across the request).
+    const MAX_EDGE_SYNC_COORD_COPY_BYTES: usize = 256 * 1024 * 1024;
+    const MAX_EDGE_SYNC_COORD_CHUNK_CACHE_BYTES: usize = 32 * 1024 * 1024;
     if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
         return HttpResponse::error_json(413, "edge sync request body exceeds 32 MiB safety cap");
     }
@@ -7887,9 +8124,10 @@ fn route_edge_sync_push(
         }
     }
 
-    // Build chunk_shard_map for chunks included in this push so dependency placement knows which
-    // shard already receives each pushed chunk.
-    let mut pushed_chunk_json: HashMap<Hash256, JsonValue> = HashMap::new();
+    // Build chunk_shard_map and pre-serialized Arc<String> representations for chunks included in
+    // this push so dependency placement knows which shard already receives each pushed chunk
+    // without cloning full JsonValue trees across target shards.
+    let mut pushed_chunk_str: HashMap<Hash256, (usize, Arc<String>)> = HashMap::new();
     let chunk_shard_map: std::cell::RefCell<HashMap<Hash256, u32>> =
         std::cell::RefCell::new(HashMap::new());
     if resolve_blobs_on_coord
@@ -7902,7 +8140,16 @@ fn route_edge_sync_push(
                 if let Some(sid) = ring.route(&h.to_hex()).map(|sg| sg.shard_id) {
                     chunk_shard_map.borrow_mut().insert(h, sid);
                 }
-                pushed_chunk_json.entry(h).or_insert_with(|| item.clone());
+                let raw_est = if let Some(rl) = item.get("raw_len").and_then(|v| v.as_u64()) {
+                    rl.min(usize::MAX as u64) as usize
+                } else if let Some(b64) = item.get("data_b64").and_then(|v| v.as_str()) {
+                    (b64.len() / 4).saturating_mul(3).saturating_add(4)
+                } else {
+                    0
+                };
+                pushed_chunk_str
+                    .entry(h)
+                    .or_insert_with(|| (raw_est, Arc::new(item.to_canonical_string())));
             }
         }
     }
@@ -8002,53 +8249,120 @@ fn route_edge_sync_push(
         Err(msg) => return HttpResponse::error_json(400, &msg),
     };
 
-    let mut extra_chunks_by_shard: BTreeMap<u32, Vec<JsonValue>> = BTreeMap::new();
+    let mut extra_chunk_hashes_by_shard: BTreeMap<u32, Vec<Hash256>> = BTreeMap::new();
     let mut extra_chunk_seen: HashSet<(u32, Hash256)> = HashSet::new();
     let mut meta_blobs_by_shard: BTreeMap<u32, Vec<JsonValue>> = BTreeMap::new();
     let mut meta_blob_seen: HashSet<(u32, Hash256)> = HashSet::new();
     let mut meta_nodes_by_shard: BTreeMap<u32, Vec<JsonValue>> = BTreeMap::new();
     let mut meta_node_seen: HashSet<(u32, Hash256)> = HashSet::new();
-    if let Some(meta) = coord_meta {
-        let stored_chunk_json_cache: std::cell::RefCell<HashMap<Hash256, JsonValue>> =
-            std::cell::RefCell::new(HashMap::new());
-        let make_chunk_json = |p: &Hash256| -> std::result::Result<JsonValue, (u16, String)> {
-            if let Some(cj) = pushed_chunk_json.get(p) {
-                return Ok(cj.clone());
+    // Bounded pre-serialized chunk cache (<= 32 MiB) plus compact `(raw_len, wire_len)` table so
+    // the coordinator enforces `MAX_EDGE_SYNC_COORD_COPY_BYTES` atomically before any shard write
+    // and streams cross-shard chunk sub-batches in bounded memory without duplicating JSON trees.
+    let chunk_raw_wire_lens: std::cell::RefCell<HashMap<Hash256, (usize, usize)>> =
+        std::cell::RefCell::new(HashMap::new());
+    let stored_chunk_str_cache: std::cell::RefCell<(usize, HashMap<Hash256, Arc<String>>)> =
+        std::cell::RefCell::new((0usize, HashMap::new()));
+    let encode_chunk_str = |p: &Hash256, raw: &[u8]| -> String {
+        let comp = crate::codec::lz4::compress(raw);
+        let mut cobj = BTreeMap::new();
+        cobj.insert("hash".into(), JsonValue::String(p.to_hex()));
+        if comp.len() < raw.len() {
+            cobj.insert("encoding".into(), JsonValue::String("lz4".into()));
+            cobj.insert(
+                "lz4_b64".into(),
+                JsonValue::String(crate::codec::base64::base64_encode(&comp)),
+            );
+            cobj.insert("raw_len".into(), JsonValue::Int(raw.len() as i64));
+        } else {
+            cobj.insert(
+                "data_b64".into(),
+                JsonValue::String(crate::codec::base64::base64_encode(raw)),
+            );
+        }
+        JsonValue::Object(cobj).to_canonical_string()
+    };
+    let measure_and_cache_chunk =
+        |p: &Hash256| -> std::result::Result<(usize, usize), (u16, String)> {
+            if let Some((raw_est, s)) = pushed_chunk_str.get(p) {
+                return Ok((*raw_est, s.len()));
             }
-            if let Some(cj) = stored_chunk_json_cache.borrow().get(p) {
-                return Ok(cj.clone());
+            if let Some(&lens) = chunk_raw_wire_lens.borrow().get(p) {
+                return Ok(lens);
             }
             match read_stored(p)? {
                 Some(raw) => {
-                    let comp = crate::codec::lz4::compress(&raw);
-                    let mut cobj = BTreeMap::new();
-                    cobj.insert("hash".into(), JsonValue::String(p.to_hex()));
-                    if comp.len() < raw.len() {
-                        cobj.insert("encoding".into(), JsonValue::String("lz4".into()));
-                        cobj.insert(
-                            "lz4_b64".into(),
-                            JsonValue::String(crate::codec::base64::base64_encode(&comp)),
-                        );
-                        cobj.insert("raw_len".into(), JsonValue::Int(raw.len() as i64));
-                    } else {
-                        cobj.insert(
-                            "data_b64".into(),
-                            JsonValue::String(crate::codec::base64::base64_encode(&raw)),
-                        );
+                    if raw.len() > MAX_EDGE_SYNC_SINGLE_CHUNK_BYTES {
+                        return Err((
+                            413,
+                            format!(
+                                "edge sync cross-shard chunk '{}' exceeds 4 MiB single-chunk safety cap",
+                                p.to_hex()
+                            ),
+                        ));
                     }
-                    let val = JsonValue::Object(cobj);
-                    stored_chunk_json_cache.borrow_mut().insert(*p, val.clone());
-                    Ok(val)
+                    let encoded = encode_chunk_str(p, &raw);
+                    let lens = (raw.len(), encoded.len());
+                    chunk_raw_wire_lens.borrow_mut().insert(*p, lens);
+                    let mut cache = stored_chunk_str_cache.borrow_mut();
+                    if cache.0.saturating_add(encoded.len())
+                        <= MAX_EDGE_SYNC_COORD_CHUNK_CACHE_BYTES
+                    {
+                        cache.0 += encoded.len();
+                        cache.1.insert(*p, Arc::new(encoded));
+                    }
+                    Ok(lens)
                 }
                 None => Err((
                     400,
-                    format!(
-                        "edge sync references missing chunk '{}'",
-                        p.to_hex()
-                    ),
+                    format!("edge sync references missing chunk '{}'", p.to_hex()),
                 )),
             }
         };
+    let load_chunk_str = |p: &Hash256| -> std::result::Result<(usize, Arc<String>), (u16, String)> {
+        if let Some((raw_est, s)) = pushed_chunk_str.get(p) {
+            return Ok((*raw_est, Arc::clone(s)));
+        }
+        if let Some(s) = stored_chunk_str_cache.borrow().1.get(p).cloned() {
+            let raw_len = chunk_raw_wire_lens.borrow().get(p).map_or(0, |l| l.0);
+            return Ok((raw_len, s));
+        }
+        match read_stored(p)? {
+            Some(raw) => {
+                let raw_len = raw.len();
+                let encoded = encode_chunk_str(p, &raw);
+                Ok((raw_len, Arc::new(encoded)))
+            }
+            None => Err((
+                400,
+                format!("edge sync references missing chunk '{}'", p.to_hex()),
+            )),
+        }
+    };
+    let mut total_coord_copy_wire_bytes: usize = 0;
+    let mut queue_extra_chunk =
+        |sid: u32,
+         p: Hash256,
+         extra_chunk_hashes_by_shard: &mut BTreeMap<u32, Vec<Hash256>>,
+         extra_chunk_seen: &mut HashSet<(u32, Hash256)>|
+         -> std::result::Result<(), (u16, String)> {
+            if chunk_shard_map.borrow().get(&p).copied() == Some(sid)
+                || !extra_chunk_seen.insert((sid, p))
+            {
+                return Ok(());
+            }
+            let (_raw_len, wire_len) = measure_and_cache_chunk(&p)?;
+            total_coord_copy_wire_bytes = total_coord_copy_wire_bytes.saturating_add(wire_len);
+            if total_coord_copy_wire_bytes > MAX_EDGE_SYNC_COORD_COPY_BYTES {
+                return Err((
+                    413,
+                    "edge sync cross-shard chunk copies exceed 256 MiB safety cap".into(),
+                ));
+            }
+            extra_chunk_hashes_by_shard.entry(sid).or_default().push(p);
+            Ok(())
+        };
+
+    if let Some(meta) = coord_meta {
         let make_recipe_json = |recipe_hash: Hash256, parts_list: &[Hash256]| -> JsonValue {
             let mut recipe_obj = BTreeMap::new();
             recipe_obj.insert("hash".into(), JsonValue::String(recipe_hash.to_hex()));
@@ -8101,14 +8415,13 @@ fn route_edge_sync_push(
                     return HttpResponse::error_json(503, "coordinator has no shards configured");
                 };
                 for p in &recipe_parts {
-                    if chunk_shard_map.borrow().get(p).copied() == Some(sid)
-                        || !extra_chunk_seen.insert((sid, *p))
-                    {
-                        continue;
-                    }
-                    match make_chunk_json(p) {
-                        Ok(cj) => extra_chunks_by_shard.entry(sid).or_default().push(cj),
-                        Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+                    if let Err((code, msg)) = queue_extra_chunk(
+                        sid,
+                        *p,
+                        &mut extra_chunk_hashes_by_shard,
+                        &mut extra_chunk_seen,
+                    ) {
+                        return HttpResponse::error_json(code, &msg);
                     }
                 }
                 sid
@@ -8173,10 +8486,10 @@ fn route_edge_sync_push(
             shard_data_targets.push((new_sid, dual_spans.iter().collect(), Vec::new()));
         }
 
-        let ensure_blob_on_shard =
+        let mut ensure_blob_on_shard =
             |sid: u32,
              blob_hash: Hash256,
-             extra_chunks_by_shard: &mut BTreeMap<u32, Vec<JsonValue>>,
+             extra_chunk_hashes_by_shard: &mut BTreeMap<u32, Vec<Hash256>>,
              extra_chunk_seen: &mut HashSet<(u32, Hash256)>,
              meta_blobs_by_shard: &mut BTreeMap<u32, Vec<JsonValue>>,
              meta_blob_seen: &mut HashSet<(u32, Hash256)>|
@@ -8185,12 +8498,7 @@ fn route_edge_sync_push(
                     && recipe_parts.len() > 1
                 {
                     for p in recipe_parts {
-                        if chunk_shard_map.borrow().get(p).copied() != Some(sid)
-                            && extra_chunk_seen.insert((sid, *p))
-                        {
-                            let cj = make_chunk_json(p)?;
-                            extra_chunks_by_shard.entry(sid).or_default().push(cj);
-                        }
+                        queue_extra_chunk(sid, *p, extra_chunk_hashes_by_shard, extra_chunk_seen)?;
                     }
                     if meta_blob_seen.insert((sid, blob_hash)) {
                         meta_blobs_by_shard
@@ -8198,11 +8506,13 @@ fn route_edge_sync_push(
                             .or_default()
                             .push(make_recipe_json(blob_hash, recipe_parts));
                     }
-                } else if chunk_shard_map.borrow().get(&blob_hash).copied() != Some(sid)
-                    && extra_chunk_seen.insert((sid, blob_hash))
-                {
-                    let cj = make_chunk_json(&blob_hash)?;
-                    extra_chunks_by_shard.entry(sid).or_default().push(cj);
+                } else {
+                    queue_extra_chunk(
+                        sid,
+                        blob_hash,
+                        extra_chunk_hashes_by_shard,
+                        extra_chunk_seen,
+                    )?;
                 }
                 Ok(())
             };
@@ -8234,7 +8544,7 @@ fn route_edge_sync_push(
                         && let Err((code, msg)) = ensure_blob_on_shard(
                             sid,
                             bh,
-                            &mut extra_chunks_by_shard,
+                            &mut extra_chunk_hashes_by_shard,
                             &mut extra_chunk_seen,
                             &mut meta_blobs_by_shard,
                             &mut meta_blob_seen,
@@ -8276,7 +8586,7 @@ fn route_edge_sync_push(
                                 && let Err((code, msg)) = ensure_blob_on_shard(
                                     sid,
                                     content_blob,
-                                    &mut extra_chunks_by_shard,
+                                    &mut extra_chunk_hashes_by_shard,
                                     &mut extra_chunk_seen,
                                     &mut meta_blobs_by_shard,
                                     &mut meta_blob_seen,
@@ -8295,7 +8605,7 @@ fn route_edge_sync_push(
                         && let Err((code, msg)) = ensure_blob_on_shard(
                             sid,
                             head,
-                            &mut extra_chunks_by_shard,
+                            &mut extra_chunk_hashes_by_shard,
                             &mut extra_chunk_seen,
                             &mut meta_blobs_by_shard,
                             &mut meta_blob_seen,
@@ -8318,7 +8628,7 @@ fn route_edge_sync_push(
                     && let Err((code, msg)) = ensure_blob_on_shard(
                         sid,
                         bh,
-                        &mut extra_chunks_by_shard,
+                        &mut extra_chunk_hashes_by_shard,
                         &mut extra_chunk_seen,
                         &mut meta_blobs_by_shard,
                         &mut meta_blob_seen,
@@ -8331,7 +8641,7 @@ fn route_edge_sync_push(
     }
     let path = full_target_path(req);
     if parts.is_empty()
-        && extra_chunks_by_shard.is_empty()
+        && extra_chunk_hashes_by_shard.is_empty()
         && meta_blobs_by_shard.is_empty()
         && meta_nodes_by_shard.is_empty()
     {
@@ -8471,17 +8781,19 @@ fn route_edge_sync_push(
     };
 
     // Build jobs: in legacy compat / non-blob mode send one request per shard (matching earlier
-    // coordinators); when resolving blobs send in causal order: chunks -> cross-shard recipe chunk
-    // copies -> verified recipes -> verified Merkle nodes -> memories/spans -> rebalance copies.
+    // coordinators); when resolving blobs send in causal order: pushed chunks -> streamed
+    // cross-shard chunk copies (built one sub-batch at a time in bounded RAM) -> verified recipes
+    // -> verified Merkle nodes -> memories/spans -> rebalance copies.
     // (shard, endpoints, body, is_rebalance_copy, ignore_counts)
     type EdgeSyncShardJob = (u32, Vec<String>, Vec<u8>, bool, bool);
-    let mut jobs: Vec<EdgeSyncShardJob> = Vec::new();
+    let mut pre_copy_jobs: Vec<EdgeSyncShardJob> = Vec::new();
+    let mut post_copy_jobs: Vec<EdgeSyncShardJob> = Vec::new();
     if !resolve_blobs_on_coord {
         for (sid, part) in &parts {
             let Some(eps) = endpoints_by_shard.get(sid) else {
                 return HttpResponse::error_json(500, &format!("shard {sid} left the ring"));
             };
-            jobs.push((
+            pre_copy_jobs.push((
                 *sid,
                 eps.clone(),
                 part.to_canonical_string().into_bytes(),
@@ -8490,7 +8802,6 @@ fn route_edge_sync_push(
             ));
         }
     } else {
-        let mut chunk_jobs: Vec<EdgeSyncShardJob> = Vec::new();
         let mut data_jobs: Vec<EdgeSyncShardJob> = Vec::new();
         for (sid, part) in &parts {
             let Some(eps) = endpoints_by_shard.get(sid) else {
@@ -8508,7 +8819,7 @@ fn route_edge_sync_push(
                     let mut cp = base.clone();
                     cp.insert("chunks".into(), JsonValue::Array(chunks.to_vec()));
                     for body in split_part_bodies(&JsonValue::Object(cp)) {
-                        chunk_jobs.push((*sid, eps.clone(), body, false, false));
+                        pre_copy_jobs.push((*sid, eps.clone(), body, false, false));
                     }
                 }
                 let mut dp = base;
@@ -8528,15 +8839,9 @@ fn route_edge_sync_push(
                 }
             }
         }
-        jobs.extend(chunk_jobs);
-        for (sid, chunks) in extra_chunks_by_shard {
-            let Some(eps) = endpoints_by_shard.get(&sid) else {
+        for sid in extra_chunk_hashes_by_shard.keys() {
+            if !endpoints_by_shard.contains_key(sid) {
                 return HttpResponse::error_json(500, &format!("shard {sid} left the ring"));
-            };
-            let mut cobj = base_fields.clone();
-            cobj.insert("chunks".into(), JsonValue::Array(chunks));
-            for body in split_part_bodies(&JsonValue::Object(cobj)) {
-                jobs.push((sid, eps.clone(), body, false, true));
             }
         }
         for (sid, blobs) in meta_blobs_by_shard {
@@ -8546,7 +8851,7 @@ fn route_edge_sync_push(
             let mut mobj = base_fields.clone();
             mobj.insert("blobs".into(), JsonValue::Array(blobs));
             for body in split_part_bodies(&JsonValue::Object(mobj)) {
-                jobs.push((sid, eps.clone(), body, false, false));
+                post_copy_jobs.push((sid, eps.clone(), body, false, false));
             }
         }
         for (sid, nodes) in meta_nodes_by_shard {
@@ -8556,10 +8861,10 @@ fn route_edge_sync_push(
             let mut mobj = base_fields.clone();
             mobj.insert("merkle_nodes".into(), JsonValue::Array(nodes));
             for body in split_part_bodies(&JsonValue::Object(mobj)) {
-                jobs.push((sid, eps.clone(), body, false, false));
+                post_copy_jobs.push((sid, eps.clone(), body, false, false));
             }
         }
-        jobs.extend(data_jobs);
+        post_copy_jobs.extend(data_jobs);
     }
     if !dual_spans.is_empty()
         && let Some((new_sid, ref new_eps, _)) = dual_write_target
@@ -8569,13 +8874,14 @@ fn route_edge_sync_push(
         part.insert("spans".to_string(), JsonValue::Array(dual_spans));
         let dual_val = JsonValue::Object(part);
         for body in split_part_bodies(&dual_val) {
-            jobs.push((new_sid, new_eps.clone(), body, true, true));
+            post_copy_jobs.push((new_sid, new_eps.clone(), body, true, true));
         }
     }
 
     // Refuse atomically BEFORE sending any sub-batch if any resolved job still exceeds the shard
     // body cap (e.g. a single span whose escaped JSON exceeds 32 MiB).
-    for (_, _, body, _, _) in &jobs {
+    let base_prefix_json = JsonValue::Object(base_fields).to_canonical_string();
+    for (_, _, body, _, _) in pre_copy_jobs.iter().chain(post_copy_jobs.iter()) {
         if body.len() > MAX_EDGE_SYNC_BODY_BYTES {
             return HttpResponse::error_json(
                 413,
@@ -8583,17 +8889,42 @@ fn route_edge_sync_push(
             );
         }
     }
+    for hashes in extra_chunk_hashes_by_shard.values() {
+        for h in hashes {
+            let wire_len = pushed_chunk_str
+                .get(h)
+                .map(|(_, s)| s.len())
+                .or_else(|| chunk_raw_wire_lens.borrow().get(h).map(|l| l.1))
+                .unwrap_or(0);
+            if base_prefix_json.len().saturating_add(wire_len).saturating_add(32)
+                > MAX_EDGE_SYNC_BODY_BYTES
+            {
+                return HttpResponse::error_json(
+                    413,
+                    "edge sync cross-shard chunk exceeds 32 MiB shard body safety cap",
+                );
+            }
+        }
+    }
 
-    let mut results = Vec::with_capacity(jobs.len());
+    let mut results = Vec::with_capacity(pre_copy_jobs.len() + post_copy_jobs.len());
     let mut committed: Vec<u32> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut first_err_code: Option<u16> = None;
-    for (sid, eps, body, is_rebalance_copy, ignore_counts) in jobs {
+    let run_job = |sid: u32,
+                   eps: &[String],
+                   body: &[u8],
+                   is_rebalance_copy: bool,
+                   ignore_counts: bool,
+                   results: &mut Vec<JsonValue>,
+                   committed: &mut Vec<u32>,
+                   failed: &mut Vec<String>,
+                   first_err_code: &mut Option<u16>| {
         let mut hdrs = derive_shard_headers(fwd_hdrs, sid);
         if resolve_blobs_on_coord {
             hdrs.push(("X-TrajectDB-Edge-Sync-Resolution".into(), "1".into()));
         }
-        match send_shard_write(state, sid, &eps, "POST", &path, &body, &hdrs) {
+        match send_shard_write(state, sid, eps, "POST", &path, body, &hdrs) {
             Ok((status, resp)) if (200..300).contains(&status) => {
                 if !is_rebalance_copy {
                     if !committed.contains(&sid) {
@@ -8622,6 +8953,116 @@ fn route_edge_sync_push(
                 failed.push(format!("shard {sid}: {msg}"));
             }
         }
+    };
+
+    for (sid, eps, body, is_rebalance_copy, ignore_counts) in pre_copy_jobs {
+        run_job(
+            sid,
+            &eps,
+            &body,
+            is_rebalance_copy,
+            ignore_counts,
+            &mut results,
+            &mut committed,
+            &mut failed,
+            &mut first_err_code,
+        );
+    }
+
+    // Stream cross-shard chunk copies one sub-batch at a time so coordinator memory stays bounded
+    // by a single sub-batch plus the 32 MiB pre-serialized chunk cache.
+    let copy_target_cap = if state.multi_raft_router.is_some() {
+        2 * 1024 * 1024
+    } else {
+        MAX_EDGE_SYNC_BODY_BYTES / 2
+    };
+    let envelope_prefix = if base_prefix_json == "{}" {
+        "{\"chunks\":[".to_string()
+    } else {
+        format!(
+            "{},\"chunks\":[",
+            &base_prefix_json[..base_prefix_json.len().saturating_sub(1)]
+        )
+    };
+    for (sid, hashes) in extra_chunk_hashes_by_shard {
+        let Some(eps) = endpoints_by_shard.get(&sid) else {
+            first_err_code.get_or_insert(500);
+            failed.push(format!("shard {sid} left the ring"));
+            continue;
+        };
+        let mut batch_buf = String::new();
+        let mut batch_count: usize = 0;
+        let mut batch_raw: usize = 0;
+        for h in hashes {
+            let (raw_len, chunk_s) = match load_chunk_str(&h) {
+                Ok(v) => v,
+                Err((code, msg)) => {
+                    first_err_code.get_or_insert(code);
+                    failed.push(format!("shard {sid}: {msg}"));
+                    continue;
+                }
+            };
+            if batch_count > 0
+                && (batch_buf.len().saturating_add(chunk_s.len()).saturating_add(4)
+                    > copy_target_cap
+                    || batch_count >= MAX_EDGE_SYNC_CHUNKS
+                    || batch_raw.saturating_add(raw_len) > MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES)
+            {
+                batch_buf.push_str("]}");
+                run_job(
+                    sid,
+                    eps,
+                    batch_buf.as_bytes(),
+                    false,
+                    true,
+                    &mut results,
+                    &mut committed,
+                    &mut failed,
+                    &mut first_err_code,
+                );
+                batch_buf.clear();
+                batch_count = 0;
+                batch_raw = 0;
+            }
+            if batch_count == 0 {
+                batch_buf.push_str(&envelope_prefix);
+            } else {
+                batch_buf.push(',');
+            }
+            batch_buf.push_str(&chunk_s);
+            batch_count += 1;
+            batch_raw = batch_raw.saturating_add(raw_len);
+        }
+        if batch_count > 0 {
+            batch_buf.push_str("]}");
+            run_job(
+                sid,
+                eps,
+                batch_buf.as_bytes(),
+                false,
+                true,
+                &mut results,
+                &mut committed,
+                &mut failed,
+                &mut first_err_code,
+            );
+        }
+    }
+    drop(pushed_chunk_str);
+    stored_chunk_str_cache.borrow_mut().1.clear();
+
+    for (sid, eps, body, is_rebalance_copy, ignore_counts) in post_copy_jobs {
+        run_job(
+            sid,
+            &eps,
+            &body,
+            is_rebalance_copy,
+            ignore_counts,
+            &mut results,
+            &mut committed,
+            &mut failed,
+            &mut first_err_code,
+        );
     }
     let mut merged = merge_edge_sync_push(&results);
     if failed.is_empty() {
@@ -9173,12 +9614,10 @@ fn route_span_write(
             })
             .collect()
     });
-    // A shard fenced at a newer routing epoch refused a batch before running it. Without a
-    // rebalance dual-write each span went to one shard only, so sync the topology once and
-    // send the refused spans to their owners in the new ring.
-    let outcomes = if dual_write_target.is_none()
-        && outcomes.iter().any(|(_, _, _, res)| is_stale_route_reply(res))
-    {
+    // A shard fenced at a newer routing epoch refused a batch before running it. Sync the
+    // topology once and send the refused spans to their owners in the synced ring (with
+    // dual-write target copies when dual-write is active).
+    let outcomes = if outcomes.iter().any(|(_, _, _, res)| is_stale_route_reply(res)) {
         resend_stale_refused_span_batches(state, &shard_jobs, outcomes, span_fwd_hdrs_ref)
     } else {
         outcomes
@@ -35532,11 +35971,13 @@ fn propose_catalog_command_via_raft_http(
     let deadline = Instant::now() + timeout;
     let mut last_err = String::from("no Raft HTTP endpoint accepted /propose");
     loop {
-        for ep in &state.raft_http_endpoints {
+        let ordered = state.ordered_raft_http_endpoints();
+        for ep in &ordered {
             let Some(norm_ep) = normalize_valid_endpoint(ep, require_https) else {
                 last_err = format!("invalid Raft endpoint '{ep}'");
                 continue;
             };
+            let started = Instant::now();
             match http_call_pooled_with_tls(
                 state,
                 &norm_ep,
@@ -35550,8 +35991,10 @@ fn propose_catalog_command_via_raft_http(
                 raft_tls,
             ) {
                 Ok((200, resp_body)) => {
+                    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    state.record_raft_endpoint_latency(ep, elapsed_ms.max(1));
                     // The entry committed, but a reply without a valid epoch leaves the outcome
-                    // unconfirmed: report it to the caller instead of epoch 0 (`TRA-65`).
+                    // unconfirmed: report it to the caller instead of epoch 0.
                     *outcome_unknown = true;
                     let txt = String::from_utf8_lossy(&resp_body);
                     let reply = json::parse(&txt).map_err(|e| {
@@ -35564,6 +36007,7 @@ fn propose_catalog_command_via_raft_http(
                     return Ok((ep_num, state.raft_http_endpoints.len()));
                 }
                 Ok((code, resp_body)) => {
+                    state.record_raft_endpoint_latency(ep, 30_000);
                     // 400 (invalid command), 401/403 (caller refused) and 404 (no propose
                     // route) are answered before the command is proposed.
                     if !matches!(code, 400 | 401 | 403 | 404) {
@@ -35575,9 +36019,11 @@ fn propose_catalog_command_via_raft_http(
                     );
                 }
                 Err(ShardCallError::ConnectFailed(e)) => {
+                    state.record_raft_endpoint_latency(ep, 30_000);
                     last_err = format!("Raft endpoint {ep} /propose failed: {e}");
                 }
                 Err(ShardCallError::InFlightFailed(e) | ShardCallError::PayloadTooLarge(e)) => {
+                    state.record_raft_endpoint_latency(ep, 30_000);
                     *outcome_unknown = true;
                     last_err = format!("Raft endpoint {ep} /propose failed: {e}");
                 }
@@ -35846,10 +36292,11 @@ fn fetch_raft_catalog_shards_and_dual_write(
         .as_ref()
         .or_else(|| state.effective_client_tls());
     let require_https = state.effective_client_tls().is_some() || state.server_tls_enabled;
-    for ep in &state.raft_http_endpoints {
+    for ep in &state.ordered_raft_http_endpoints() {
         let Some(norm_ep) = normalize_valid_endpoint(ep, require_https) else {
             continue;
         };
+        let started = Instant::now();
         if let Ok((200, body)) = http_call_pooled_with_tls(
             state,
             &norm_ep,
@@ -35864,6 +36311,8 @@ fn fetch_raft_catalog_shards_and_dual_write(
         ) && let Ok(val) = json::parse(&String::from_utf8_lossy(&body))
             && let Some(shards_obj) = val.get("shards").and_then(|v| v.as_object())
         {
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            state.record_raft_endpoint_latency(ep, elapsed_ms.max(1));
             let dual_write = val
                 .get("metadata")
                 .and_then(|m| m.get("rebalance.dual_write"))
@@ -35879,6 +36328,142 @@ fn fetch_raft_catalog_shards_and_dual_write(
         }
     }
     None
+}
+
+/// Read the `rebalance.retained_exclusions` catalog metadata from the Raft control plane.
+/// Fails closed with an error if the catalog cannot be read so callers never overwrite
+/// previously committed retained exclusions with a partial local list.
+fn fetch_raft_catalog_retained_exclusions(
+    state: &CoordinatorState,
+) -> Result<Vec<RetainedSourceExclusion>> {
+    let require_https = state.effective_client_tls().is_some() || state.server_tls_enabled;
+    if let Some(ref cp) = state.control_plane {
+        let cat = cp.catalog_quorum_checked()?;
+        return match cat.metadata.get("rebalance.retained_exclusions") {
+            Some(raw) => {
+                let val = json::parse(raw)?;
+                parse_retained_exclusions_json(&val, require_https)
+            }
+            None => Ok(Vec::new()),
+        };
+    }
+    let raft_tls = state
+        .raft_client_tls
+        .as_ref()
+        .or_else(|| state.effective_client_tls());
+    let min_synced = state.synced_catalog_epoch.load(Ordering::Acquire);
+    let mut best: Option<(u64, Vec<RetainedSourceExclusion>)> = None;
+    let mut last_err = DbError::Http("no Raft topology endpoints configured".into());
+    for ep in &state.ordered_raft_http_endpoints() {
+        let Some(norm_ep) = normalize_valid_endpoint(ep, require_https) else {
+            last_err = DbError::InvalidArgument(format!("invalid Raft endpoint '{ep}'"));
+            continue;
+        };
+        let started = Instant::now();
+        match http_call_pooled_with_tls(
+            state,
+            &norm_ep,
+            "GET",
+            "/topology",
+            &[],
+            &[],
+            1024 * 1024,
+            None,
+            true,
+            raft_tls,
+        ) {
+            Ok((200, body)) => {
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                state.record_raft_endpoint_latency(ep, elapsed_ms.max(1));
+                let val = json::parse(&String::from_utf8_lossy(&body))?;
+                let epoch =
+                    crate::cluster::raft::optional_lossless_u64(&val, "epoch")?.unwrap_or(0);
+                let parsed = match val
+                    .get("metadata")
+                    .and_then(|m| m.get("rebalance.retained_exclusions"))
+                    .and_then(|v| v.as_str())
+                {
+                    Some(raw) => {
+                        let rv = json::parse(raw)?;
+                        parse_retained_exclusions_json(&rv, require_https)?
+                    }
+                    None => Vec::new(),
+                };
+                if best.as_ref().is_none_or(|(b_ep, _)| epoch >= *b_ep) {
+                    best = Some((epoch, parsed));
+                }
+                if epoch >= min_synced {
+                    break;
+                }
+            }
+            Ok((code, _)) => {
+                state.record_raft_endpoint_latency(ep, 30_000);
+                last_err = DbError::Http(format!("Raft topology endpoint {ep} returned HTTP {code}"));
+            }
+            Err(ShardCallError::ConnectFailed(e))
+            | Err(ShardCallError::InFlightFailed(e))
+            | Err(ShardCallError::PayloadTooLarge(e)) => {
+                state.record_raft_endpoint_latency(ep, 30_000);
+                last_err = e;
+            }
+        }
+    }
+    best.map(|(_, items)| items).ok_or(last_err)
+}
+
+/// Before a new rebalance overwrites the single `rebalance.pruning` catalog record, ensure
+/// any retained exclusions from earlier `prune_source: false` migrations (including any still
+/// carried only in `rebalance.pruning` or in local coordinator state) are durably committed in
+/// `rebalance.retained_exclusions`.
+fn sync_and_publish_pending_retained_exclusions(state: &CoordinatorState) -> Result<()> {
+    if !has_raft_control_plane(state) {
+        return Ok(());
+    }
+    let _ = sync_topology_from_raft(state);
+    let catalog_items = fetch_raft_catalog_retained_exclusions(state)?;
+    let catalog_ids: HashSet<&str> = catalog_items
+        .iter()
+        .map(|r| r.migration_id.as_str())
+        .collect();
+    let encoded_if_needed = {
+        let Ok(mut g) = state.retained_exclusions.write() else {
+            return Err(DbError::LockPoisoned("retained exclusions lock poisoned".into()));
+        };
+        let mut local_changed = false;
+        for item in &catalog_items {
+            if !g.iter().any(|r| r.migration_id == item.migration_id) {
+                g.push(item.clone());
+                local_changed = true;
+            }
+        }
+        if local_changed {
+            state.persist_retained_exclusions_snapshot(&g)?;
+        }
+        let catalog_has_all = g
+            .iter()
+            .all(|r| catalog_ids.contains(r.migration_id.as_str()));
+        if catalog_has_all {
+            None
+        } else {
+            Some(encode_retained_exclusions_json(&g).to_canonical_string())
+        }
+    };
+    if let Some(val_str) = encoded_if_needed {
+        propose_catalog_command_via_raft(
+            state,
+            &ClusterCatalogCommand::SetMetadata {
+                key: "rebalance.retained_exclusions".into(),
+                value: val_str,
+            },
+            Duration::from_secs(10),
+        )
+        .map_err(|e| {
+            DbError::Http(format!(
+                "Raft rebalance.retained_exclusions carry-forward proposal failed: {e}"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn handle_cluster_rebalance(
@@ -36074,9 +36659,9 @@ fn handle_cluster_rebalance(
         );
     }
 
-    // TRA-66: Refuse live rebalance when multiple coordinators run WITHOUT a Raft control plane
+    // Refuse live rebalance when multiple coordinators run WITHOUT a Raft control plane
     // (sibling coordinators cannot converge atomically; pruning sources would cause silent data loss).
-    // External Raft StatefulSet mode (`--raft-endpoints`) IS supported via `POST /propose`.
+    // External Raft StatefulSet mode (`--raft-endpoints`) is supported via `POST /propose`.
     if state.control_plane.is_none()
         && state.raft_http_endpoints.is_empty()
         && state.coordinator_replicas > 1
@@ -36395,16 +36980,30 @@ fn handle_cluster_rebalance(
             key: "rebalance.dual_write".into(),
             value: JsonValue::Object(dw_meta).to_canonical_string(),
         };
-        let peers_cnt = match propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(10))
-        {
-            Ok((_, pc)) => pc,
-            Err(e) => {
-                return abort_migration(
-                    format!("Raft control-plane rebalance dual-write activation failed: {e}"),
-                    503,
-                );
+        let (dw_epoch, peers_cnt) =
+            match propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(10)) {
+                Ok(v) => v,
+                Err(e) => {
+                    return abort_migration(
+                        format!("Raft control-plane rebalance dual-write activation failed: {e}"),
+                        503,
+                    );
+                }
+            };
+        // Advance this coordinator's catalog epoch to at least `dw_epoch` before raising the
+        // dual-write routing fence on shards, so this coordinator's own concurrent writes
+        // carry the fenced epoch immediately.
+        let _ = sync_topology_from_raft_min_epoch(state, (dw_epoch > 0).then_some(dw_epoch));
+        if dw_epoch > 0 {
+            state.synced_catalog_epoch.fetch_max(dw_epoch, Ordering::AcqRel);
+            let mut dw_fenced = source_shards.clone();
+            dw_fenced.push((new_shard_id, norm_eps.clone()));
+            if let Err(msg) =
+                raise_route_fence_on_shards(state, dw_epoch, &dw_fenced, &internal_hdrs)
+            {
+                return abort_migration(msg, 503);
             }
-        };
+        }
         if peers_cnt > 0 {
             thread::sleep(raft_sibling_fence_duration());
         }
@@ -36516,6 +37115,29 @@ fn handle_cluster_rebalance(
             self.0.store(false, Ordering::Release);
         }
     }
+    // Acquire the single-flight roll-forward latch BEFORE proposing `rebalance.pruning` and
+    // `RegisterShard` so this coordinator's own 250 ms catalog sync and background roll-forward
+    // worker can never steal the roll-forward slot while the foreground rebalance is still
+    // completing the Raft cutover or sleeping `raft_sibling_fence_duration()`.
+    struct ForegroundRfGuard<'a>(&'a AtomicBool);
+    impl Drop for ForegroundRfGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _fg_rf_guard = {
+        let wait_start = Instant::now();
+        while state.roll_forward_in_progress.swap(true, Ordering::AcqRel) {
+            if wait_start.elapsed() > Duration::from_secs(10) {
+                return abort_migration(
+                    "previous post-cutover roll-forward still in progress".to_string(),
+                    503,
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        ForegroundRfGuard(&state.roll_forward_in_progress)
+    };
     let _cutover_started = {
         let Ok(guard) = state.active_migration.write() else {
             return abort_migration("rebalance lock poisoned".into(), 500);
@@ -36532,10 +37154,20 @@ fn handle_cluster_rebalance(
         CutoverStartedGuard(&state.rebalance_cutover_started)
     };
     let committed_cat_epoch = if has_raft_control_plane(state) {
+        // Carry forward any prior `prune_source: false` retained exclusions into
+        // `rebalance.retained_exclusions` BEFORE overwriting the single `rebalance.pruning` key.
+        if let Err(e) = sync_and_publish_pending_retained_exclusions(state) {
+            return abort_migration(
+                format!(
+                    "Raft control-plane retained exclusions carry-forward failed before cutover: {e}"
+                ),
+                503,
+            );
+        }
         // Ensure all existing `source_shards` are registered in the Raft catalog BEFORE registering
         // `new_shard_id`, so Raft topology sync on restart NEVER drops pre-existing CLI `--shards`!
         // Nothing of this cutover is committed yet, so an unreadable catalog still takes the
-        // pre-cutover abort; it must not be read as "no shard registered" (`TRA-18`).
+        // pre-cutover abort; it must not be read as "no shard registered".
         let Some(existing_shards) = fetch_raft_catalog_shard_ids(state) else {
             return abort_migration(
                 "Raft control-plane catalog could not be read before cutover".into(),
@@ -36771,35 +37403,6 @@ fn handle_cluster_rebalance(
         Fail(String, u16),
     }
     let raft_cutover_committed = committed_cat_epoch.is_some();
-    // Acquire the single-flight roll-forward latch BEFORE setting `RebalancePhase::Pruning`
-    // and sleeping `raft_sibling_fence_duration()` so the 250 ms background roll-forward loop
-    // never steals the foreground rebalance's roll-forward slot during the sibling fence sleep.
-    struct ForegroundRfGuard<'a>(&'a AtomicBool);
-    impl Drop for ForegroundRfGuard<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
-    }
-    let _fg_rf_guard = {
-        let wait_start = Instant::now();
-        while state.roll_forward_in_progress.swap(true, Ordering::AcqRel) {
-            if wait_start.elapsed() > Duration::from_secs(10) {
-                let reason = "previous post-cutover roll-forward still in progress".to_string();
-                if raft_cutover_committed {
-                    // The Raft cutover is committed: keep the target (`TRA-18`).
-                    return HttpResponse::error_json(
-                        503,
-                        &format!(
-                            "{reason}; the Raft cutover to shard {new_shard_id} is already committed, so the target shard is kept and the catalog sync rolls the migration forward"
-                        ),
-                    );
-                }
-                return abort_migration(reason, 503);
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        ForegroundRfGuard(&state.roll_forward_in_progress)
-    };
     let mut retained_mig_snap: Option<ActiveMigration> = None;
     let swap_outcome = 'swap: {
         let Ok(mut ep_w) = state.route_epoch.write() else {
@@ -37120,10 +37723,17 @@ fn raise_route_fence_on_shards(
 
 /// Sync the ring from the Raft control plane now and return the catalog epoch read.
 fn sync_topology_from_raft(state: &CoordinatorState) -> Result<u64> {
+    sync_topology_from_raft_min_epoch(state, None)
+}
+
+fn sync_topology_from_raft_min_epoch(
+    state: &CoordinatorState,
+    min_epoch: Option<u64>,
+) -> Result<u64> {
     if state.control_plane.is_some() {
         sync_ring_from_control_plane(state)
     } else {
-        sync_ring_from_raft_http(state)
+        sync_ring_from_raft_http_with_min_epoch(state, min_epoch)
     }
 }
 
@@ -37275,10 +37885,18 @@ fn run_post_cutover_roll_forward_foreground(
     initial_migrated: Option<&mut HashMap<u32, HashSet<String>>>,
     quiescence_timeout: Duration,
 ) -> std::result::Result<JsonValue, (u16, String)> {
-    // Wait briefly if background roll-forward is mid-step so foreground takes ownership cleanly.
+    // Wait up to `quiescence_timeout` (minimum 30 s) if the background roll-forward worker is
+    // mid-step; if the worker finishes and commits while we wait, return its committed status.
+    let wait_budget = quiescence_timeout.max(Duration::from_secs(30));
     let wait_start = Instant::now();
     while state.roll_forward_in_progress.swap(true, Ordering::AcqRel) {
-        if wait_start.elapsed() > Duration::from_secs(10) {
+        if let Ok(g) = state.active_migration.read()
+            && let Some(ref m) = *g
+            && m.phase == RebalancePhase::Committed
+        {
+            return Ok(m.to_json());
+        }
+        if wait_start.elapsed() > wait_budget {
             return Err((
                 503,
                 "post-cutover roll-forward already in progress; retry shortly".into(),
@@ -37572,6 +38190,20 @@ fn run_post_cutover_roll_forward_inner(
     }
 
     // Step 5: Every pending source shard is confirmed pruned -> transition `Pruning -> Committed`!
+    // For `prune_source: false` migrations, durably commit `rebalance.retained_exclusions` to
+    // Raft BEFORE clearing `rebalance.pruning` so a subsequent rebalance or coordinator restart
+    // can never lose this migration's retained source exclusions.
+    if !snapshot.prune_source
+        && !snapshot.source_shards.is_empty()
+        && let Err(e) = state.record_retained_exclusion(&snapshot, true)
+    {
+        return Err(record_pruning_err(
+            format!(
+                "Raft rebalance.retained_exclusions commit failed before clearing rebalance.pruning (rolling forward): {e}"
+            ),
+            503,
+        ));
+    }
     // In Raft mode, clear `rebalance.pruning` FIRST (returning an error to keep roll-forward active
     // if Raft commit fails so stale `active=true` can never re-enter `Pruning`!).
     if has_raft_control_plane(state) {
@@ -37633,9 +38265,6 @@ fn run_post_cutover_roll_forward_inner(
             ROUTE_FENCE_REPORT_KEY.into(),
             JsonValue::String(status.as_str().into()),
         );
-    }
-    if !snapshot.prune_source {
-        let _ = state.record_retained_exclusion(&snapshot, true);
     }
     if snapshot.source_shards.is_empty() {
         state.record_shard_split_completed(0, done_ns);
@@ -42892,6 +43521,509 @@ mod tests {
         let aborted = handle_cluster_rebalance_abort(st, &[]);
         assert_eq!(aborted.status, 200);
         assert!(matches!(phase_of(st), Some(RebalancePhase::Aborted(_))));
+        drop(coord);
+    }
+
+    /// Retaining a `prune_source: false` exclusion must still propose `rebalance.retained_exclusions`
+    /// to Raft even if the coordinator's own catalog sync already inserted the entry locally, must
+    /// merge with earlier catalog exclusions instead of clobbering them, and must propagate Raft
+    /// proposal failures instead of dropping them.
+    #[test]
+    fn test_retained_exclusion_publishes_to_raft_even_when_already_local_and_fails_closed() {
+        let src_ep = "http://127.0.0.1:19100".to_string();
+        let target3 = "http://127.0.0.1:19103".to_string();
+        let target4 = "http://127.0.0.1:19104".to_string();
+        let ring0 = parse_shard_spec(&format!("0={src_ep}")).unwrap();
+        let mut ring3 = ring0.clone();
+        ring3.add_shard(3, vec![target3.clone()]);
+        let mut ring4 = ring3.clone();
+        ring4.add_shard(4, vec![target4.clone()]);
+
+        let earlier = RetainedSourceExclusion {
+            migration_id: "rebal-prior-3".into(),
+            new_shard_id: 3,
+            target_ring: ring3.clone(),
+            source_shards: vec![(0, vec![src_ep.clone()])],
+        };
+        let earlier_json =
+            JsonValue::String(encode_retained_exclusions_json(&[earlier]).to_canonical_string())
+                .to_canonical_string();
+        let topo = format!(
+            r#"{{"epoch":5,"shards":{{"0":["{src_ep}"],"3":["{target3}"],"4":["{target4}"]}},"metadata":{{"rebalance.retained_exclusions":{earlier_json}}}}}"#
+        );
+
+        let propose_fail = Arc::new(AtomicBool::new(true));
+        let propose_fail_c = propose_fail.clone();
+        let seen_propose = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_propose_c = seen_propose.clone();
+        let raft_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let raft_addr = raft_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in raft_listener.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&mut s);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty()
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let (code, resp_body) = if req_line.starts_with("POST /propose") {
+                    seen_propose_c
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&body).into_owned());
+                    if propose_fail_c.swap(false, Ordering::AcqRel) {
+                        (503u16, r#"{"error":"temporary leader unavailable"}"#.to_string())
+                    } else {
+                        (200u16, r#"{"epoch":6}"#.to_string())
+                    }
+                } else {
+                    (200u16, topo.clone())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 200;
+        let coord = spawn_coordinator_with_config(ring3.clone(), cfg).unwrap();
+        let st = coord.state();
+
+        let mut mig4 = ActiveMigration::new(4, vec![target4], ring4.clone());
+        mig4.migration_id = "rebal-new-4".into();
+        mig4.prune_source = false;
+        mig4.source_shards = vec![(0, vec![src_ep.clone()]), (3, vec![target3.clone()])];
+
+        // Simulate catalog sync inserting `rebal-new-4` locally before `record_retained_exclusion`.
+        st.retained_exclusions
+            .write()
+            .unwrap()
+            .push(RetainedSourceExclusion {
+                migration_id: mig4.migration_id.clone(),
+                new_shard_id: 4,
+                target_ring: ring4,
+                source_shards: mig4.source_shards.clone(),
+            });
+
+        // First `/propose` returns HTTP 503; `record_retained_exclusion` must retry via
+        // `propose_catalog_command_via_raft` and publish the merged exclusion list even though
+        // the local list already contained `rebal-new-4`.
+        st.record_retained_exclusion(&mig4, true)
+            .expect("must publish merged retained exclusions even when already in local list");
+
+        let proposed = seen_propose.lock().unwrap().clone();
+        assert!(
+            proposed.len() >= 2,
+            "expected transient 503 retry before commit, got {} attempt(s): {proposed:?}",
+            proposed.len()
+        );
+        let last = proposed.last().unwrap();
+        assert!(
+            last.contains("rebalance.retained_exclusions")
+                && last.contains("rebal-prior-3")
+                && last.contains("rebal-new-4"),
+            "proposed metadata must keep prior catalog exclusion and add new one: {last}"
+        );
+        drop(coord);
+
+        // Unreachable Raft catalog must fail closed (never silently return Ok).
+        let dead_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cfg_dead = CoordinatorConfig::new("127.0.0.1:0");
+        cfg_dead.raft_http_endpoints = vec![format!("http://127.0.0.1:{dead_port}")];
+        cfg_dead.shard_connect_timeout_ms = 150;
+        let coord_dead = spawn_coordinator_with_config(ring3, cfg_dead).unwrap();
+        assert!(
+            coord_dead.state().record_retained_exclusion(&mig4, true).is_err(),
+            "unreachable Raft catalog must return Err instead of silently succeeding"
+        );
+        drop(coord_dead);
+    }
+
+    /// For a `prune_source: false` migration, roll-forward must commit
+    /// `rebalance.retained_exclusions` to Raft BEFORE clearing `rebalance.pruning` (`active: false`),
+    /// and must stay in `Pruning` if publishing `rebalance.retained_exclusions` fails.
+    #[test]
+    fn test_roll_forward_commits_retained_exclusions_before_clearing_pruning() {
+        let spawn_stub_shard = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            thread::spawn(move || {
+                for stream in l.incoming().flatten() {
+                    let mut s = stream;
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(&mut s);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                        continue;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).is_err()
+                            || h == "\r\n"
+                            || h == "\n"
+                            || h.is_empty()
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    let (code, body) = if req_line.contains("/route_fence") {
+                        (200u16, r#"{"min_route_epoch":7,"drained":true}"#)
+                    } else if req_line.contains("/export_scores") {
+                        (200u16, r#"{"scores":[]}"#)
+                    } else if req_line.contains("/export") {
+                        (200u16, r#"{"spans":[]}"#)
+                    } else {
+                        (200u16, r#"{"ok":true}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        };
+        let src = spawn_stub_shard();
+        let target = spawn_stub_shard();
+        let topo = format!(
+            r#"{{"epoch":7,"shards":{{"0":["{src}"],"3":["{target}"]}},"metadata":{{}}}}"#
+        );
+        let propose_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let propose_bodies_c = propose_bodies.clone();
+        let raft_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let raft_addr = raft_l.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in raft_l.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&mut s);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty()
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let (code, resp_body) = if req_line.starts_with("POST /propose") {
+                    propose_bodies_c
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&body).into_owned());
+                    (200u16, r#"{"epoch":8}"#.to_string())
+                } else {
+                    (200u16, topo.clone())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0={src}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 300;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st = coord.state();
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+
+        let mut t_ring = ring;
+        t_ring.add_shard(3, vec![target.clone()]);
+        let mut mig = ActiveMigration::new(3, vec![target], t_ring);
+        mig.migration_id = "rebal-keep-3".into();
+        mig.phase = RebalancePhase::Pruning;
+        mig.dual_write_active = false;
+        mig.prune_source = false;
+        mig.source_shards = vec![(0, vec![src])];
+        mig.pending_prune_sources = Vec::new();
+        mig.route_fence_epoch = 7;
+        // Pre-populate locally (as catalog sync does) to prove Step 5 still commits to Raft.
+        st.retained_exclusions
+            .write()
+            .unwrap()
+            .push(RetainedSourceExclusion {
+                migration_id: mig.migration_id.clone(),
+                new_shard_id: 3,
+                target_ring: mig.target_ring.clone(),
+                source_shards: mig.source_shards.clone(),
+            });
+        *st.active_migration.write().unwrap() = Some(mig);
+
+        run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(2))
+            .expect("roll-forward should commit");
+        st.roll_forward_in_progress.store(false, Ordering::Release);
+
+        let props = propose_bodies.lock().unwrap().clone();
+        let ret_pos = props
+            .iter()
+            .position(|b| b.contains("rebalance.retained_exclusions") && b.contains("rebal-keep-3"))
+            .expect("roll-forward must propose rebalance.retained_exclusions");
+        let clear_pos = props
+            .iter()
+            .position(|b| b.contains("rebalance.pruning"))
+            .expect("roll-forward must clear rebalance.pruning");
+        assert!(
+            ret_pos < clear_pos,
+            "rebalance.retained_exclusions must commit BEFORE clearing rebalance.pruning: {props:?}"
+        );
+        drop(coord);
+    }
+
+    /// External Raft topology sync must apply `rebalance.dual_write` even when the catalog's
+    /// `shards` map is still empty (the first rebalance before CLI shards are seeded), and must
+    /// prefer a fast Raft endpoint over a measurably slower first endpoint.
+    #[test]
+    fn test_external_raft_sync_applies_dual_write_with_empty_shards_and_avoids_slow_endpoint() {
+        let src_ep = "http://127.0.0.1:19200".to_string();
+        let target_ep = "http://127.0.0.1:19203".to_string();
+        let dw_json = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            "rebal-first-3",
+            false,
+        ))
+        .to_canonical_string();
+        let topo_ep1 = format!(
+            r#"{{"epoch":1,"shards":{{}},"metadata":{{"rebalance.dual_write":{dw_json}}}}}"#
+        );
+        let topo_ep2 = format!(
+            r#"{{"epoch":2,"shards":{{}},"metadata":{{"rebalance.dual_write":{dw_json}}}}}"#
+        );
+
+        let slow_hits = Arc::new(AtomicU32::new(0));
+        let slow_hits_c = slow_hits.clone();
+        let slow_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_l.local_addr().unwrap();
+        let topo_slow = topo_ep1.clone();
+        thread::spawn(move || {
+            for stream in slow_l.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&mut s);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty()
+                    {
+                        break;
+                    }
+                }
+                slow_hits_c.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(350));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{topo_slow}",
+                    topo_slow.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let fast_hits = Arc::new(AtomicU32::new(0));
+        let fast_hits_c = fast_hits.clone();
+        let fast_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_addr = fast_l.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in fast_l.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&mut s);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty()
+                    {
+                        break;
+                    }
+                }
+                fast_hits_c.fetch_add(1, Ordering::Relaxed);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{topo_ep2}",
+                    topo_ep2.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0={src_ep}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        // Slow endpoint listed first, matching the production slow-raft-0 scenario.
+        cfg.raft_http_endpoints = vec![format!("http://{slow_addr}"), format!("http://{fast_addr}")];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st = coord.state();
+
+        // After startup poll measured slow_addr (~350ms), subsequent syncs must pick fast_addr.
+        let ep = sync_ring_from_raft_http(st).expect("sync succeeds");
+        assert_eq!(ep, 2, "must reach fast endpoint with epoch 2");
+        assert!(
+            st.active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|m| m.dual_write_active && m.new_shard_id == 3),
+            "empty-shards Raft catalog must still install rebalance.dual_write"
+        );
+        assert_eq!(
+            st.ring.read().unwrap().shard_count(),
+            1,
+            "empty-shards Raft catalog must preserve CLI seed ring"
+        );
+
+        let slow_before = slow_hits.load(Ordering::Relaxed);
+        let fast_before = fast_hits.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            let _ = sync_ring_from_raft_http(st).expect("fast sync");
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "subsequent syncs must avoid the 350ms slow first endpoint"
+        );
+        assert_eq!(
+            slow_hits.load(Ordering::Relaxed),
+            slow_before,
+            "slow first endpoint must not be queried while fast peer is healthy"
+        );
+        assert!(fast_hits.load(Ordering::Relaxed) >= fast_before + 3);
+        drop(coord);
+    }
+
+    /// When a stale sibling receives HTTP 409 `stale_route` from a dual-write fence, resending
+    /// must sync the active dual-write metadata and write migrating spans to BOTH primary and
+    /// target shard (`?dedup_span_id=1`) without returning 409 or double-counting.
+    #[test]
+    fn test_stale_route_refused_span_batches_resend_with_active_dual_write() {
+        let (src_addr, src_seen) = spawn_recording_json_http(r#"{"ingested":1}"#.to_string());
+        let (target_addr, target_seen) = spawn_recording_json_http(r#"{"ingested":1}"#.to_string());
+        let src_ep = format!("http://{src_addr}");
+        let target_ep = format!("http://{target_addr}");
+        let dw_json = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            "rebal-dw-fence-3",
+            false,
+        ))
+        .to_canonical_string();
+        let topo = format!(
+            r#"{{"epoch":5,"shards":{{}},"metadata":{{"rebalance.dual_write":{dw_json}}}}}"#
+        );
+        let (raft_addr, _) = spawn_recording_json_http(topo);
+
+        let ring = parse_shard_spec(&format!("0={src_ep}")).unwrap();
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+
+        // Pick a non-zero trace_id that migrates to shard 3 in `target_ring`
+        // (TraceId::ZERO is treated as absent by `span_partition_key` and falls back to random).
+        let migrating_tid = (1..1000u32)
+            .map(|i| format!("{i:032x}"))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                target_ring.route(&key).map(|s| s.shard_id) == Some(3)
+            })
+            .expect("find migrating trace_id");
+
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st = coord.state();
+
+        let sp = json::parse(&format!(
+            r#"{{"trace_id":"{migrating_tid}","span_id":"0123456789abcdef","name":"dw_retry"}}"#
+        ))
+        .unwrap();
+        let jobs = vec![(0u32, vec![src_ep], false, vec![sp])];
+        let refusal = br#"{"error":"stale route","error_class":"stale_route","min_route_epoch":5}"#
+            .to_vec();
+        let outcomes: Vec<SpanBatchOutcome> = vec![(0, false, 1, Ok((409, refusal)))];
+
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[]);
+        assert!(
+            out.iter()
+                .any(|(sid, is_dual, cnt, res)| *sid == 0 && !*is_dual && *cnt == 1 && matches!(res, Ok((200, _)))),
+            "must resend primary copy to shard 0: {out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|(sid, is_dual, cnt, res)| *sid == 3 && *is_dual && *cnt == 1 && matches!(res, Ok((200, _)))),
+            "must dual-write migrating span to target shard 3: {out:?}"
+        );
+        assert!(
+            src_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/spans/batch")),
+            "source shard must receive resent batch"
+        );
+        assert!(
+            target_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/spans/batch?dedup_span_id=1")),
+            "target shard must receive dual-write batch with dedup_span_id=1"
+        );
         drop(coord);
     }
 

@@ -31,27 +31,13 @@ mod pool_map;
 use pool_map::PoolMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap as PoolMap;
-#[cfg(not(target_arch = "wasm32"))]
-trait PoolMapExt<K, V> {
-    fn get_or_insert_default(&mut self, key: K) -> &mut V
-    where
-        V: Default;
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl<K: Eq + std::hash::Hash, V> PoolMapExt<K, V> for HashMap<K, V> {
-    fn get_or_insert_default(&mut self, key: K) -> &mut V
-    where
-        V: Default,
-    {
-        self.entry(key).or_default()
-    }
-}
 
 /// Set of 32-byte hashes backed by `HashMap<[u8; 32], usize>` so WASM shares a single
 /// hashbrown table monomorphization across pools, indexes, and sets.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Hash32Set(HashMap<[u8; 32], usize>);
 
+#[allow(dead_code)]
 impl Hash32Set {
     #[inline]
     pub(crate) fn new() -> Self {
@@ -88,7 +74,6 @@ impl Hash32Set {
         self.0.len()
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -99,53 +84,42 @@ impl Hash32Set {
         self.0.keys()
     }
 }
-
-/// Sensor stream state map keyed by `(episode_id_str, modality_id)` backed by
-/// `HashMap<[u8; 32], usize>` + dense `Vec` so WASM avoids a dedicated hashbrown table.
-#[derive(Debug, Clone, Default)]
-struct SensorStateMap {
-    index: HashMap<[u8; 32], usize>,
-    rows: Vec<Option<(Vec<f32>, u32)>>,
+#[cfg(not(target_arch = "wasm32"))]
+trait PoolMapExt<K, V> {
+    fn get_or_insert_default(&mut self, key: K) -> &mut V
+    where
+        V: Default;
+    fn sorted_keys(&self) -> Vec<&K>
+    where
+        K: Ord;
 }
-
-impl SensorStateMap {
-    #[inline]
-    fn key_bytes(key: (u32, u32)) -> [u8; 32] {
-        let mut k = [0u8; 32];
-        k[0..4].copy_from_slice(&key.0.to_le_bytes());
-        k[4..8].copy_from_slice(&key.1.to_le_bytes());
-        k
+#[cfg(not(target_arch = "wasm32"))]
+impl<K: Eq + std::hash::Hash, V> PoolMapExt<K, V> for HashMap<K, V> {
+    fn get_or_insert_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        self.entry(key).or_default()
     }
-
-    #[inline(never)]
-    fn get(&self, key: &(u32, u32)) -> Option<&(Vec<f32>, u32)> {
-        let &slot = self.index.get(&Self::key_bytes(*key))?;
-        self.rows[slot].as_ref()
+    fn sorted_keys(&self) -> Vec<&K>
+    where
+        K: Ord,
+    {
+        let mut keys: Vec<&K> = self.keys().collect();
+        heapsort_ord(&mut keys);
+        keys
     }
-
-    #[inline(never)]
-    fn get_mut(&mut self, key: &(u32, u32)) -> Option<&mut (Vec<f32>, u32)> {
-        let &slot = self.index.get(&Self::key_bytes(*key))?;
-        self.rows[slot].as_mut()
-    }
-
-    #[inline(never)]
-    fn insert(&mut self, key: (u32, u32), val: (Vec<f32>, u32)) {
-        let kb = Self::key_bytes(key);
-        if let Some(&slot) = self.index.get(&kb) {
-            self.rows[slot] = Some(val);
-        } else {
-            let slot = self.rows.len();
-            self.rows.push(Some(val));
-            self.index.insert(kb, slot);
-        }
-    }
-
-    #[inline(never)]
-    fn remove(&mut self, key: &(u32, u32)) {
-        if let Some(&slot) = self.index.get(&Self::key_bytes(*key)) {
-            self.rows[slot] = None;
-        }
+}
+#[cfg(not(target_arch = "wasm32"))]
+trait PoolMapStrExt {
+    fn sorted_str_keys(&self) -> Vec<&str>;
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<V> PoolMapStrExt for HashMap<String, V> {
+    fn sorted_str_keys(&self) -> Vec<&str> {
+        let mut keys: Vec<&str> = self.keys().map(String::as_str).collect();
+        heapsort_ord(&mut keys);
+        keys
     }
 }
 
@@ -216,6 +190,9 @@ pub const EDGE_KDF_MAX_ROUNDS: u32 = 10_000_000;
 pub const EDGE_FORMAT_LEVEL_DEFAULT: u8 = 1;
 /// Edge format level that also writes a KDF block into passphrase-encrypted snapshots.
 pub const EDGE_FORMAT_LEVEL_KDF_BLOCK: u8 = 2;
+/// Edge format level that also writes plaintext WAL pairing metadata (field 15) into snapshots
+/// and pairs plaintext WAL streams with `TEDW\x02` + `TDWP`.
+pub const EDGE_FORMAT_LEVEL_WAL_PAIRING: u8 = 2;
 /// `.tedge` binary format version (v2 persists `checkpoint_wal_seq` watermark; v1 still readable).
 pub const EDGE_VERSION: u8 = 2;
 /// Flag bit indicating LZ4-compressed canonical payload.
@@ -224,12 +201,22 @@ pub const EDGE_FLAG_LZ4: u8 = 0x01;
 pub const MAX_EDGE_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 /// `.tedge.wal` stream/file magic bytes (`TEDW`).
 pub const EDGE_WAL_MAGIC: [u8; 4] = *b"TEDW";
-/// `.tedge.wal` binary format version.
+/// Legacy unpaired `.tedge.wal` binary format version.
 pub const EDGE_WAL_VERSION: u8 = 1;
+/// Paired plaintext `.tedge.wal` binary format version carrying a `TDWP` pairing header.
+/// Older readers reject version 2 instead of treating `TDWP` as a torn tail and truncating.
+pub const EDGE_WAL_VERSION_PAIRED: u8 = 2;
 /// Per-frame micro-WAL magic bytes (`TDWF`).
 pub const EDGE_WAL_FRAME_MAGIC: [u8; 4] = *b"TDWF";
 /// Fixed micro-WAL frame header size: magic(4) + seq(8) + op_tag(1) + payload_len(4) + crc32c(4).
 pub const EDGE_WAL_FRAME_HEADER_BYTES: usize = 21;
+/// Plaintext micro-WAL snapshot-pairing header magic (`TDWP`), written right after `TEDW\x02`.
+pub const EDGE_WAL_PAIR_MAGIC: [u8; 4] = *b"TDWP";
+/// Plaintext micro-WAL snapshot-pairing header version.
+pub const EDGE_WAL_PAIR_VERSION: u8 = 1;
+/// Fixed plaintext `TDWP` pairing header size:
+/// magic(4) + version(1) + flags(1) + db_id(8) + base_epoch(8) + base_ckpt_seq(8) + base_digest(16) + crc32c(4).
+pub const EDGE_WAL_PAIR_HEADER_BYTES: usize = 50;
 /// Encrypted per-frame micro-WAL magic bytes (`TEWE`).
 pub const EDGE_WAL_ENC_FRAME_MAGIC: [u8; 4] = *b"TEWE";
 /// Encrypted micro-WAL frame format version.
@@ -1574,6 +1561,38 @@ struct InternalMemoryEdge {
     to_id: String,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SensorStateMap(HashMap<u64, (Vec<f32>, u32)>);
+
+impl SensorStateMap {
+    #[inline]
+    fn key(ep: u32, md: u32) -> u64 {
+        ((ep as u64) << 32) | (md as u64)
+    }
+
+    #[inline(never)]
+    fn get(&self, key: u64) -> Option<(&[f32], u32)> {
+        self.0.get(&key).map(|(v, c)| (v.as_slice(), *c))
+    }
+
+    #[inline(never)]
+    fn insert(&mut self, key: u64, vals: Vec<f32>, count: u32) {
+        self.0.insert(key, (vals, count));
+    }
+
+    #[inline(never)]
+    fn remove(&mut self, key: u64) {
+        self.0.remove(&key);
+    }
+
+    #[inline(never)]
+    fn dec_count(&mut self, key: u64) {
+        if let Some((_, c)) = self.0.get_mut(&key) {
+            *c = c.saturating_sub(1);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CompressedSensorFrame {
     episode_id_str: u32,
@@ -1995,7 +2014,7 @@ impl Bm25Index {
         let mut term_counts = vec![0u32; self.docs.len()];
         let mut matching = Vec::new();
         for term in tokenize_text(query) {
-            let Some(plist) = self.postings.get(&term) else {
+            let Some(plist) = self.postings.get(term.as_str()) else {
                 continue;
             };
             // Combine duplicate/repeated fields before computing document frequency.
@@ -2253,6 +2272,20 @@ impl EdgeKdfParams {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PlainWalPairState {
+    db_id: u64,
+    plain_epoch: u64,
+    persist_db_id: bool,
+    base_digest: [u8; 16],
+    base_epoch: u64,
+    base_ckpt_seq: u64,
+    base_digest_set: bool,
+    mid_snap_active: bool,
+    self_digest: [u8; 16],
+    self_digest_set: bool,
+}
+
 // ── TrajectEdgeDb Main Struct ────────────────────────────────────────────────────────────────────
 
 /// Ultra-compact pure-Rust Local-AI database with universal content-addressed deduplication.
@@ -2285,7 +2318,7 @@ pub struct TrajectEdgeDb {
     vectors: PoolMap<String, InternalVectorDoc>,
     memories: PoolMap<String, InternalMemory>,
     memory_edges: Vec<InternalMemoryEdge>,
-    memory_edge_index: Hash32Set,
+    memory_edge_index: HashSet<[u8; 32]>,
 
     // Temporal frame-delta store
     frames: PoolMap<[u8; 32], FrameEntry>,
@@ -2296,7 +2329,6 @@ pub struct TrajectEdgeDb {
     sensor_frames: VecDeque<CompressedSensorFrame>,
     sensor_frames_trimmed_on_load: usize,
     sensor_last_state: SensorStateMap,
-    sensor_oldest_state: SensorStateMap,
     sensor_logical_bytes: u64,
     sensor_stored_bytes: u64,
 
@@ -2318,9 +2350,9 @@ pub struct TrajectEdgeDb {
     wal_truncated_tail_bytes: u64,
     wal_last_error: Option<String>,
     wal_replaying: bool,
-    // Blob recipes a peer sync added with no WAL record of their own. put_blob logs
+    // Blob recipes a peer sync added with no WAL record of their own (TRA-45). put_blob logs
     // the full bytes for these instead of a reference, until a checkpoint snapshots them.
-    sync_unlogged_blobs: Hash32Set,
+    sync_unlogged_blobs: HashSet<[u8; 32]>,
     #[cfg(not(target_arch = "wasm32"))]
     native_wal: Option<NativeWalState>,
 
@@ -2328,6 +2360,8 @@ pub struct TrajectEdgeDb {
     encryption_key: Option<EdgeEncryptionKey>,
     wal_encryption_epoch: u64,
     wal_frame_seq: u64,
+    // Plaintext `.tedge` <-> `.tedge.wal` pairing metadata (DB identity, checkpoint epoch, base digest)
+    wal_pair: PlainWalPairState,
     // KDF parameters of the active passphrase key, written as a `TEDE` KDF block when
     // `edge_format_level` is at least `EDGE_FORMAT_LEVEL_KDF_BLOCK`.
     edge_kdf: Option<EdgeKdfParams>,
@@ -2392,7 +2426,6 @@ impl Clone for TrajectEdgeDb {
             sensor_frames: self.sensor_frames.clone(),
             sensor_frames_trimmed_on_load: self.sensor_frames_trimmed_on_load,
             sensor_last_state: self.sensor_last_state.clone(),
-            sensor_oldest_state: self.sensor_oldest_state.clone(),
             sensor_logical_bytes: self.sensor_logical_bytes,
             sensor_stored_bytes: self.sensor_stored_bytes,
             bm25: OnceLock::new(),
@@ -2421,6 +2454,7 @@ impl Clone for TrajectEdgeDb {
             encryption_key: self.encryption_key.clone(),
             wal_encryption_epoch: self.wal_encryption_epoch,
             wal_frame_seq: self.wal_frame_seq,
+            wal_pair: self.wal_pair,
             edge_kdf: self.edge_kdf.clone(),
             edge_format_level: self.edge_format_level,
             compaction_ledger: self.compaction_ledger.clone(),
@@ -2470,14 +2504,13 @@ impl TrajectEdgeDb {
             vectors: PoolMap::default(),
             memories: PoolMap::default(),
             memory_edges: Vec::new(),
-            memory_edge_index: Hash32Set::new(),
+            memory_edge_index: HashSet::new(),
             frames: PoolMap::default(),
             frame_logical_bytes: 0,
             frame_stored_bytes: 0,
             sensor_frames: VecDeque::new(),
             sensor_frames_trimmed_on_load: 0,
             sensor_last_state: SensorStateMap::default(),
-            sensor_oldest_state: SensorStateMap::default(),
             sensor_logical_bytes: 0,
             sensor_stored_bytes: 0,
             bm25: OnceLock::new(),
@@ -2494,12 +2527,13 @@ impl TrajectEdgeDb {
             wal_truncated_tail_bytes: 0,
             wal_last_error: None,
             wal_replaying: false,
-            sync_unlogged_blobs: Hash32Set::new(),
+            sync_unlogged_blobs: HashSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
             native_wal: None,
             encryption_key: None,
             wal_encryption_epoch: 0,
             wal_frame_seq: 0,
+            wal_pair: PlainWalPairState::default(),
             edge_kdf: None,
             edge_format_level: EDGE_FORMAT_LEVEL_DEFAULT,
             compaction_ledger: EdgeCompactionLedger::new(),
@@ -2747,20 +2781,20 @@ impl TrajectEdgeDb {
         s
     }
 
-    fn current_timestamp_ms(&mut self, provided: u64) -> u64 {
+    fn peek_timestamp_ms(&self, provided: u64) -> (u64, bool) {
         if provided > 0 {
-            return provided;
+            return (provided, false);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or_else(|_| self.alloc_seq())
+            match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (d.as_millis() as u64, false),
+                Err(_) => (self.next_seq, true),
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.alloc_seq()
+            (self.next_seq, true)
         }
     }
 
@@ -2806,7 +2840,7 @@ impl TrajectEdgeDb {
         let should_wal = self.wal_enabled && !self.wal_replaying;
         if should_wal && bytes.len() > MAX_EDGE_WAL_FRAME_BYTES {
             let err = too_large("WAL frame exceeds max uncompressed blob size");
-            self.wal_last_error = Some(err.format_edge_error());
+            self.wal_last_error = Some(err.to_string());
             return Err(err);
         }
         self.admit(Self::blob_growth(bytes.len()))?;
@@ -2857,7 +2891,7 @@ impl TrajectEdgeDb {
         let log = self.wal_enabled && !self.wal_replaying;
         if log && bytes.len() > MAX_EDGE_WAL_FRAME_BYTES {
             let err = too_large("WAL frame exceeds max");
-            self.wal_last_error = Some(err.format_edge_error());
+            self.wal_last_error = Some(err.to_string());
             return Err(err);
         }
         let frame_hash = blake3::hash(bytes);
@@ -3229,7 +3263,6 @@ impl TrajectEdgeDb {
         role_contents: &[(String, String)],
         mut meta: EdgeSpanMeta,
     ) -> Result<EdgeIngestResult> {
-        let seq = self.next_seq;
         let span_id = match meta.span_id.take().filter(|s| !s.is_empty()) {
             Some(id) => id,
             None => random_edge_id("sp_")?,
@@ -3239,22 +3272,7 @@ impl TrajectEdgeDb {
         } else {
             trace_id.to_string()
         };
-
-        let ts = if meta.timestamp_ms > 0 {
-            meta.timestamp_ms
-        } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(seq)
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                seq
-            }
-        };
+        let (ts, _) = self.peek_timestamp_ms(meta.timestamp_ms);
         if meta.name.is_none() {
             meta.name = Some("llm.chat".into());
         }
@@ -3628,7 +3646,7 @@ impl TrajectEdgeDb {
             .into_iter()
             .map(|(id, kind, ns, score, preview)| {
                 let (full_text, metadata) = if kind == "vector" {
-                    if let Some(vdoc) = self.vectors.get(&id) {
+                    if let Some(vdoc) = self.vectors.get(id.as_str()) {
                         (
                             vdoc.text_blob
                                 .and_then(|h| self.chunks.get_string(&h).ok())
@@ -3718,7 +3736,7 @@ impl TrajectEdgeDb {
         valid_from_ms: u64,
         importance: f32,
     ) -> Result<()> {
-        let wall_ms = self.current_timestamp_ms(0);
+        let (wall_ms, wall_used_seq) = self.peek_timestamp_ms(0);
         self.remember_at(
             id,
             user_id,
@@ -3727,7 +3745,11 @@ impl TrajectEdgeDb {
             valid_from_ms,
             importance,
             wall_ms,
-        )
+        )?;
+        if wall_used_seq {
+            let _ = self.alloc_seq();
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4024,7 +4046,7 @@ impl TrajectEdgeDb {
                     if edge.from_id == mem.id {
                         let target_content = self
                             .memories
-                            .get(&edge.to_id)
+                            .get(edge.to_id.as_str())
                             .filter(|tm| Self::memory_valid_at(tm, as_of_ms))
                             .and_then(|tm| self.chunks.get_string(&tm.content_blob).ok());
                         neighbors.push(EdgeMemoryNeighbor {
@@ -4036,7 +4058,7 @@ impl TrajectEdgeDb {
                     } else if edge.to_id == mem.id {
                         let target_content = self
                             .memories
-                            .get(&edge.from_id)
+                            .get(edge.from_id.as_str())
                             .filter(|tm| Self::memory_valid_at(tm, as_of_ms))
                             .and_then(|tm| self.chunks.get_string(&tm.content_blob).ok());
                         neighbors.push(EdgeMemoryNeighbor {
@@ -4088,7 +4110,7 @@ impl TrajectEdgeDb {
         };
 
 
-        let ts = self.current_timestamp_ms(span.timestamp_ms);
+        let (ts, ts_used_seq) = self.peek_timestamp_ms(span.timestamp_ms);
         let meta = EdgeSpanMeta {
             span_id: Some(span_id.clone()),
             parent_span_id: span.parent_span_id,
@@ -4120,6 +4142,9 @@ impl TrajectEdgeDb {
             if log {
                 self.append_wal_frame_no_checkpoint(WAL_OP_INGEST_SPAN, &payload)?;
             }
+        }
+        if ts_used_seq {
+            self.alloc_seq();
         }
         self.alloc_seq();
         if let Some(msgs) = messages {
@@ -4223,10 +4248,7 @@ impl TrajectEdgeDb {
     pub fn detect_agent_loops(&self, min_repeats: usize) -> Vec<EdgeLoopFinding> {
         let threshold = min_repeats.max(2);
         let mut findings = Vec::new();
-        let mut trace_ids: Vec<&String> = self.trace_spans.keys().collect();
-        heapsort_ord(&mut trace_ids);
-
-        for trace_id in trace_ids {
+        for trace_id in self.trace_spans.sorted_str_keys() {
             let spans = self.ordered_trace_spans(trace_id);
             if spans.len() < threshold {
                 continue;
@@ -4275,7 +4297,7 @@ impl TrajectEdgeDb {
                             .map(|s| s.span_id.clone())
                             .collect();
                         findings.push(EdgeLoopFinding {
-                            trace_id: trace_id.clone(),
+                            trace_id: trace_id.to_string(),
                             step_signature: step_sig,
                             repeat_count: reps,
                             start_index: i,
@@ -4314,21 +4336,7 @@ impl TrajectEdgeDb {
         if self.max_sensor_frames == 0 {
             return Ok(());
         }
-        let ts = if timestamp_ms > 0 {
-            timestamp_ms
-        } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(self.next_seq)
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                self.next_seq
-            }
-        };
+        let (ts, _) = self.peek_timestamp_ms(timestamp_ms);
         let should_wal = self.wal_enabled && !self.wal_replaying;
         self.admit(84 + episode_id.len() + modality.len() + values.len() * 4)?;
         if should_wal {
@@ -4342,7 +4350,7 @@ impl TrajectEdgeDb {
 
         let ep_id = self.strings.intern(episode_id);
         let mod_id = self.strings.intern(modality);
-        let stream_key = (ep_id, mod_id);
+        let stream_key = SensorStateMap::key(ep_id, mod_id);
 
         let (mean, min_val, max_val) = if values.is_empty() {
             (0.0, 0.0, 0.0)
@@ -4374,15 +4382,12 @@ impl TrajectEdgeDb {
             self.evict_oldest_sensor_frame();
         }
 
-        let force_keyframe = match self.sensor_last_state.get(&stream_key) {
-            Some((_, since_kf)) => *since_kf >= SENSOR_KEYFRAME_INTERVAL,
-            None => true,
-        };
-
+        let last_entry = self.sensor_last_state.get(stream_key);
+        let force_keyframe = last_entry.is_none_or(|(_, since_kf)| since_kf >= SENSOR_KEYFRAME_INTERVAL);
         let prev = if force_keyframe {
             None
         } else {
-            self.sensor_last_state.get(&stream_key).map(|(v, _)| v.as_slice())
+            last_entry.map(|(v, _)| v)
         };
         let (is_keyframe, encoded) = encode_sensor_values(&values, prev);
         let logical_len = (values.len() * 4) as u64;
@@ -4391,12 +4396,9 @@ impl TrajectEdgeDb {
         let since_kf = if is_keyframe {
             0
         } else {
-            self.sensor_last_state
-                .get(&stream_key)
-                .map_or(0, |(_, c)| c + 1)
+            last_entry.map_or(0, |(_, c)| c + 1)
         };
-        self.sensor_last_state
-            .insert(stream_key, (values, since_kf));
+        self.sensor_last_state.insert(stream_key, values, since_kf);
 
         self.sensor_logical_bytes += logical_len;
         self.sensor_stored_bytes += stored_len;
@@ -4422,15 +4424,8 @@ impl TrajectEdgeDb {
             return;
         };
         let key = (old.episode_id_str, old.modality_id);
-        let decoded_old = decode_sensor_values(
-            old.is_keyframe,
-            old.dim as usize,
-            &old.encoded,
-            self.sensor_oldest_state
-                .get(&key)
-                .map(|(v, _)| v.as_slice()),
-        )
-        .ok();
+        let decoded_old =
+            decode_sensor_values(old.is_keyframe, old.dim as usize, &old.encoded, None).ok();
         self.sensor_logical_bytes = self
             .sensor_logical_bytes
             .saturating_sub((old.dim as u64) * 4);
@@ -4465,11 +4460,9 @@ impl TrajectEdgeDb {
                     break;
                 }
             }
-            if promoted {
-                self.sensor_oldest_state.remove(&key);
-            } else {
-                self.sensor_oldest_state.remove(&key);
-                self.sensor_last_state.remove(&key);
+            if !promoted {
+                self.sensor_last_state
+                    .remove(SensorStateMap::key(key.0, key.1));
             }
         }
     }
@@ -4483,14 +4476,14 @@ impl TrajectEdgeDb {
         let mut states = SensorStateMap::default();
         let mut out = Vec::new();
         for f in &self.sensor_frames {
-            let key = (f.episode_id_str, f.modality_id);
+            let key = SensorStateMap::key(f.episode_id_str, f.modality_id);
             let vals = decode_sensor_values(
                 f.is_keyframe,
                 f.dim as usize,
                 &f.encoded,
-                states.get(&key).map(|(v, _)| v.as_slice()),
+                states.get(key).map(|(v, _)| v),
             )?;
-            states.insert(key, (vals.clone(), 0));
+            states.insert(key, vals.clone(), 0);
             let ep = self.strings.resolve(f.episode_id_str);
             let md = self.strings.resolve(f.modality_id);
             if episode_id.is_some_and(|want| want != ep) {
@@ -4605,8 +4598,7 @@ impl TrajectEdgeDb {
                         groups.get_or_insert_default(key).push(ri);
                     }
                 }
-                let mut gkeys: Vec<String> = groups.keys().cloned().collect();
-                heapsort_ord(&mut gkeys);
+                let gkeys = groups.sorted_str_keys();
                 let cols: Vec<String> = parsed
                     .select_items
                     .iter()
@@ -4647,7 +4639,7 @@ impl TrajectEdgeDb {
                 let mut order_vec = extra_order_item
                     .as_ref()
                     .map(|_| Vec::with_capacity(gkeys.len()));
-                for gk in &gkeys {
+                for gk in gkeys {
                     let idxs = &groups[gk];
                     let mut vals = Vec::with_capacity(parsed.select_items.len());
                     for item in &parsed.select_items {
@@ -4754,61 +4746,74 @@ impl TrajectEdgeDb {
                 let mut out = Vec::with_capacity(self.spans.len());
                 for s in &self.spans {
                     let mut m = BTreeMap::new();
-                    j_str(&mut m, "span_id", &s.span_id);
-                    j_str(&mut m, "trace_id", self.strings.resolve(s.trace_id_str));
+                    j_strs(
+                        &mut m,
+                        &[
+                            ("span_id", &s.span_id),
+                            ("trace_id", self.strings.resolve(s.trace_id_str)),
+                            ("name", self.strings.resolve(s.name_id)),
+                            ("kind", self.strings.resolve(s.kind_id)),
+                            ("status", self.strings.resolve(s.status_id)),
+                        ],
+                    );
                     j_str_or_null(&mut m, "parent_span_id", s.parent_span_id.as_deref());
-                    j_str(&mut m, "name", self.strings.resolve(s.name_id));
-                    j_str(&mut m, "kind", self.strings.resolve(s.kind_id));
                     j_str_or_null(&mut m, "model", s.model_id.map(|id| self.strings.resolve(id)));
                     j_str_or_null(
                         &mut m,
                         "tool_name",
                         s.tool_name_id.map(|id| self.strings.resolve(id)),
                     );
-                    j_str(&mut m, "status", self.strings.resolve(s.status_id));
                     let err_s = s.error_blob.and_then(|h| self.chunks.get_string(&h).ok());
                     j_str_or_null(&mut m, "error_message", err_s.as_deref());
-                    j_int(&mut m, "timestamp_ms", s.timestamp_ms as i64);
-                    j_f64(&mut m, "latency_ms", s.latency_ms);
-                    j_int(&mut m, "input_tokens", s.input_tokens as i64);
-                    j_int(&mut m, "output_tokens", s.output_tokens as i64);
-                    j_f64(&mut m, "cost_usd", s.cost_usd);
+                    j_ints(
+                        &mut m,
+                        &[
+                            ("timestamp_ms", s.timestamp_ms as i64),
+                            ("input_tokens", s.input_tokens as i64),
+                            ("output_tokens", s.output_tokens as i64),
+                        ],
+                    );
+                    j_f64s(&mut m, &[("latency_ms", s.latency_ms), ("cost_usd", s.cost_usd)]);
                     let ph_s = s.prompt_head_hash.map(|h| hex_encode(&h));
                     j_str_or_null(&mut m, "prompt_head_hash", ph_s.as_deref());
                     let out_s = s.output_blob.and_then(|h| self.chunks.get_string(&h).ok());
                     j_str_or_null(&mut m, "output_text", out_s.as_deref());
                     for (ak, av) in self.resolve_attrs(s.attrs_blob) {
-                        let mut k = String::with_capacity(6 + ak.len());
-                        k.push_str("attrs.");
-                        k.push_str(&ak);
-                        m.insert(k, av);
+                        m.insert(concat2("attrs.", &ak), av);
                     }
                     out.push(m);
                 }
                 Ok(out)
             }
             "memories" => {
-                let mut mkeys: Vec<&str> = self.memories.keys().map(String::as_str).collect();
-                heapsort_ord(&mut mkeys);
+                let mkeys = self.memories.sorted_str_keys();
                 let mut out = Vec::with_capacity(mkeys.len());
                 for mk in mkeys {
                     let mem = &self.memories[mk];
                     let mut m = BTreeMap::new();
-                    j_str(&mut m, "id", &mem.id);
-                    j_str(&mut m, "user_id", self.strings.resolve(mem.user_id_str));
-                    j_str(
+                    let content = self.chunks.get_string(&mem.content_blob).unwrap_or_default();
+                    j_strs(
                         &mut m,
-                        "content",
-                        &self.chunks.get_string(&mem.content_blob).unwrap_or_default(),
+                        &[
+                            ("id", &mem.id),
+                            ("user_id", self.strings.resolve(mem.user_id_str)),
+                            ("content", &content),
+                        ],
                     );
-                    j_int(&mut m, "valid_from_ms", mem.valid_from_ms as i64);
-                    m.insert(
-                        "valid_until_ms".into(),
+                    j_ints(
+                        &mut m,
+                        &[
+                            ("valid_from_ms", mem.valid_from_ms as i64),
+                            ("ingested_at_ms", mem.ingested_at_ms as i64),
+                        ],
+                    );
+                    j_set(
+                        &mut m,
+                        "valid_until_ms",
                         mem.valid_until_ms
                             .map(|v| JsonValue::Int(v as i64))
                             .unwrap_or(JsonValue::Null),
                     );
-                    j_int(&mut m, "ingested_at_ms", mem.ingested_at_ms as i64);
                     j_f64(&mut m, "importance", mem.importance as f64);
                     j_bool(&mut m, "active", mem.valid_until_ms.is_none());
                     out.push(m);
@@ -4816,14 +4821,18 @@ impl TrajectEdgeDb {
                 Ok(out)
             }
             "vectors" => {
-                let mut vkeys: Vec<&str> = self.vectors.keys().map(String::as_str).collect();
-                heapsort_ord(&mut vkeys);
+                let vkeys = self.vectors.sorted_str_keys();
                 let mut out = Vec::with_capacity(vkeys.len());
                 for vk in vkeys {
                     let vdoc = &self.vectors[vk];
                     let mut m = BTreeMap::new();
-                    j_str(&mut m, "id", &vdoc.id);
-                    j_str(&mut m, "namespace", self.strings.resolve(vdoc.namespace_id));
+                    j_strs(
+                        &mut m,
+                        &[
+                            ("id", &vdoc.id),
+                            ("namespace", self.strings.resolve(vdoc.namespace_id)),
+                        ],
+                    );
                     let (dim, norm) = self
                         .vector_pool
                         .get(&vdoc.vec_hash)
@@ -4843,13 +4852,28 @@ impl TrajectEdgeDb {
                 let mut out = Vec::with_capacity(self.sensor_frames.len());
                 for sf in &self.sensor_frames {
                     let mut m = BTreeMap::new();
-                    j_str(&mut m, "episode_id", self.strings.resolve(sf.episode_id_str));
-                    j_int(&mut m, "timestamp_ms", sf.timestamp_ms as i64);
-                    j_str(&mut m, "modality", self.strings.resolve(sf.modality_id));
-                    j_int(&mut m, "dim", sf.dim as i64);
-                    j_f64(&mut m, "mean", sf.mean as f64);
-                    j_f64(&mut m, "min_val", sf.min_val as f64);
-                    j_f64(&mut m, "max_val", sf.max_val as f64);
+                    j_strs(
+                        &mut m,
+                        &[
+                            ("episode_id", self.strings.resolve(sf.episode_id_str)),
+                            ("modality", self.strings.resolve(sf.modality_id)),
+                        ],
+                    );
+                    j_ints(
+                        &mut m,
+                        &[
+                            ("timestamp_ms", sf.timestamp_ms as i64),
+                            ("dim", sf.dim as i64),
+                        ],
+                    );
+                    j_f64s(
+                        &mut m,
+                        &[
+                            ("mean", sf.mean as f64),
+                            ("min_val", sf.min_val as f64),
+                            ("max_val", sf.max_val as f64),
+                        ],
+                    );
                     out.push(m);
                 }
                 Ok(out)
@@ -4869,8 +4893,13 @@ impl TrajectEdgeDb {
                         ("cache_bust_cliffs", kv.cache_bust_cliffs.len() as i64),
                     ],
                 );
-                j_f64(&mut m, "compression_dedup_ratio", kv.compression_dedup_ratio);
-                j_f64(&mut m, "kv_cache_reuse_ratio", kv.kv_cache_reuse_ratio);
+                j_f64s(
+                    &mut m,
+                    &[
+                        ("compression_dedup_ratio", kv.compression_dedup_ratio),
+                        ("kv_cache_reuse_ratio", kv.kv_cache_reuse_ratio),
+                    ],
+                );
                 Ok(vec![m])
             }
             "agent_loops" => {
@@ -5005,7 +5034,11 @@ impl TrajectEdgeDb {
     }
 
     #[inline(never)]
-    fn to_plaintext_bytes_inner(&self, zeroize_sensitive: bool) -> Result<Vec<u8>> {
+    fn to_plaintext_raw(
+        &self,
+        zeroize_sensitive: bool,
+        out_digest: Option<&mut [u8; 16]>,
+    ) -> Result<Vec<u8>> {
         let mut samples = 0u64;
         for f in &self.sensor_frames {
             samples += f.dim as u64;
@@ -5038,54 +5071,51 @@ impl TrajectEdgeDb {
         // 2. ChunkPool: chunks + blobs (deterministic sorted order)
         v_enc(self.chunks.total_chunk_refs, &mut raw);
         v_enc(self.chunks.logical_bytes, &mut raw);
-        let mut chunk_keys: Vec<&[u8; 32]> = self.chunks.chunks.keys().collect();
-        heapsort_ord(&mut chunk_keys);
+        let chunk_keys = self.chunks.chunks.sorted_keys();
         write_count(chunk_keys.len(), &mut raw)?;
         for k in chunk_keys {
             let c = &self.chunks.chunks[k];
-            raw.extend_from_slice(k);
+            write_hash(&mut raw, k);
             v_enc(c.raw_len as u64, &mut raw);
             v_enc(c.ref_count, &mut raw);
             write_bytes(&mut raw, &c.compressed);
         }
 
-        let mut blob_keys: Vec<&[u8; 32]> = self.chunks.blobs.keys().collect();
-        heapsort_ord(&mut blob_keys);
+        let blob_keys = self.chunks.blobs.sorted_keys();
         write_count(blob_keys.len(), &mut raw)?;
         for k in blob_keys {
             let b = &self.chunks.blobs[k];
-            raw.extend_from_slice(k);
+            write_hash(&mut raw, k);
             v_enc(b.raw_len, &mut raw);
             v_enc(b.ref_count, &mut raw);
             write_count(b.chunk_hashes.len(), &mut raw)?;
             for ch in &b.chunk_hashes {
-                raw.extend_from_slice(ch);
+                write_hash(&mut raw, ch);
             }
         }
 
         // 3. VectorPool (sorted by hash)
         v_enc(self.vector_pool.total_refs, &mut raw);
         v_enc(self.vector_pool.logical_bytes, &mut raw);
-        let mut vec_keys: Vec<&[u8; 32]> = self.vector_pool.vectors.keys().collect();
-        heapsort_ord(&mut vec_keys);
+        let vec_keys = self.vector_pool.vectors.sorted_keys();
         write_count(vec_keys.len(), &mut raw)?;
         for k in vec_keys {
             let sv = &self.vector_pool.vectors[k];
-            raw.extend_from_slice(k);
+            write_hash(&mut raw, k);
             v_enc(sv.dim as u64, &mut raw);
-            raw.extend_from_slice(&sv.norm.to_le_bytes());
-            raw.extend_from_slice(&sv.min_val.to_le_bytes());
-            raw.extend_from_slice(&sv.scale.to_le_bytes());
+            write_f32(&mut raw, sv.norm);
+            write_f32(&mut raw, sv.min_val);
+            write_f32(&mut raw, sv.scale);
             v_enc(sv.ref_count, &mut raw);
             write_bytes(&mut raw, &sv.sq8);
             write_count(sv.sign_bits.len(), &mut raw)?;
             for &w in &sv.sign_bits {
-                raw.extend_from_slice(&w.to_le_bytes());
+                write_u64_le(&mut raw, w);
             }
             if let Some(ref exact) = sv.exact_f32 {
                 raw.push(1u8);
                 for &f in exact {
-                    raw.extend_from_slice(&f.to_le_bytes());
+                    write_f32(&mut raw, f);
                 }
             } else {
                 raw.push(0u8);
@@ -5093,16 +5123,15 @@ impl TrajectEdgeDb {
         }
 
         // 4. Merkle nodes (sorted by hash)
-        let mut mn_keys: Vec<&[u8; 32]> = self.merkle_nodes.keys().collect();
-        heapsort_ord(&mut mn_keys);
+        let mn_keys = self.merkle_nodes.sorted_keys();
         write_count(mn_keys.len(), &mut raw)?;
         for k in mn_keys {
             let n = &self.merkle_nodes[k];
-            raw.extend_from_slice(k);
+            write_hash(&mut raw, k);
             write_opt_hash(&mut raw, n.parent);
             v_enc(n.depth as u64, &mut raw);
             v_enc(n.role_id as u64, &mut raw);
-            raw.extend_from_slice(&n.content_blob);
+            write_hash(&mut raw, &n.content_blob);
             v_enc(n.raw_len as u64, &mut raw);
             v_enc(n.token_est as u64, &mut raw);
             v_enc(n.ref_count, &mut raw);
@@ -5115,15 +5144,15 @@ impl TrajectEdgeDb {
             write_str(&mut raw, &c.span_id);
             v_enc(c.turn_index as u64, &mut raw);
             v_enc(c.total_turns as u64, &mut raw);
-            raw.extend_from_slice(&c.previous_reuse_ratio.to_le_bytes());
-            raw.extend_from_slice(&c.current_reuse_ratio.to_le_bytes());
+            write_f64(&mut raw, c.previous_reuse_ratio);
+            write_f64(&mut raw, c.current_reuse_ratio);
             v_enc(c.busted_tokens_est, &mut raw);
         }
         write_count(self.trace_last_kv.len(), &mut raw)?;
         for (k, turns, ratio) in &self.trace_last_kv {
             write_str(&mut raw, k);
             v_enc(*turns as u64, &mut raw);
-            raw.extend_from_slice(&ratio.to_le_bytes());
+            write_f64(&mut raw, *ratio);
         }
 
         // 6. Spans
@@ -5141,37 +5170,35 @@ impl TrajectEdgeDb {
             v_enc(s.status_id as u64, &mut raw);
             write_opt_hash(&mut raw, s.error_blob);
             v_enc(s.timestamp_ms, &mut raw);
-            raw.extend_from_slice(&s.latency_ms.to_le_bytes());
+            write_f64(&mut raw, s.latency_ms);
             v_enc(s.input_tokens, &mut raw);
             v_enc(s.output_tokens, &mut raw);
-            raw.extend_from_slice(&s.cost_usd.to_le_bytes());
+            write_f64(&mut raw, s.cost_usd);
             write_opt_hash(&mut raw, s.prompt_head_hash);
             write_opt_hash(&mut raw, s.output_blob);
             write_opt_hash(&mut raw, s.attrs_blob);
         }
 
         // 7. Vectors (sorted by id for deterministic snapshots)
-        let mut vdoc_keys: Vec<&str> = self.vectors.keys().map(String::as_str).collect();
-        heapsort_ord(&mut vdoc_keys);
+        let vdoc_keys = self.vectors.sorted_str_keys();
         write_count(vdoc_keys.len(), &mut raw)?;
         for vk in vdoc_keys {
             let v = &self.vectors[vk];
             write_str(&mut raw, &v.id);
             v_enc(v.namespace_id as u64, &mut raw);
-            raw.extend_from_slice(&v.vec_hash);
+            write_hash(&mut raw, &v.vec_hash);
             write_opt_hash(&mut raw, v.text_blob);
             write_opt_hash(&mut raw, v.metadata_blob);
         }
 
         // 8. Memories & edges (sorted by id for deterministic snapshots)
-        let mut mem_keys: Vec<&str> = self.memories.keys().map(String::as_str).collect();
-        heapsort_ord(&mut mem_keys);
+        let mem_keys = self.memories.sorted_str_keys();
         write_count(mem_keys.len(), &mut raw)?;
         for mk in mem_keys {
             let m = &self.memories[mk];
             write_str(&mut raw, &m.id);
             v_enc(m.user_id_str as u64, &mut raw);
-            raw.extend_from_slice(&m.content_blob);
+            write_hash(&mut raw, &m.content_blob);
             write_opt_hash(&mut raw, m.vec_hash);
             v_enc(m.valid_from_ms, &mut raw);
             if let Some(vu) = m.valid_until_ms {
@@ -5181,7 +5208,7 @@ impl TrajectEdgeDb {
                 raw.push(0u8);
             }
             v_enc(m.ingested_at_ms, &mut raw);
-            raw.extend_from_slice(&m.importance.to_le_bytes());
+            write_f32(&mut raw, m.importance);
         }
         write_count(self.memory_edges.len(), &mut raw)?;
         for e in &self.memory_edges {
@@ -5191,12 +5218,11 @@ impl TrajectEdgeDb {
         }
 
         // 9. Frames (sorted by hash)
-        let mut f_keys: Vec<&[u8; 32]> = self.frames.keys().collect();
-        heapsort_ord(&mut f_keys);
+        let f_keys = self.frames.sorted_keys();
         write_count(f_keys.len(), &mut raw)?;
         for k in f_keys {
             let f = &self.frames[k];
-            raw.extend_from_slice(k);
+            write_hash(&mut raw, k);
             v_enc(f.raw_len as u64, &mut raw);
             v_enc(f.width as u64, &mut raw);
             v_enc(f.height as u64, &mut raw);
@@ -5205,7 +5231,7 @@ impl TrajectEdgeDb {
             match f.encoding {
                 FrameEncoding::Full { blob_hash } => {
                     raw.push(0u8);
-                    raw.extend_from_slice(&blob_hash);
+                    write_hash(&mut raw, &blob_hash);
                 }
                 FrameEncoding::XorDelta {
                     base_hash,
@@ -5213,8 +5239,8 @@ impl TrajectEdgeDb {
                     chain_depth,
                 } => {
                     raw.push(1u8);
-                    raw.extend_from_slice(&base_hash);
-                    raw.extend_from_slice(&delta_blob);
+                    write_hash(&mut raw, &base_hash);
+                    write_hash(&mut raw, &delta_blob);
                     v_enc(chain_depth as u64, &mut raw);
                 }
             }
@@ -5228,16 +5254,16 @@ impl TrajectEdgeDb {
             v_enc(sf.timestamp_ms, &mut raw);
             v_enc(sf.dim as u64, &mut raw);
             raw.push(u8::from(sf.is_keyframe));
-            raw.extend_from_slice(&sf.mean.to_le_bytes());
-            raw.extend_from_slice(&sf.min_val.to_le_bytes());
-            raw.extend_from_slice(&sf.max_val.to_le_bytes());
+            write_f32(&mut raw, sf.mean);
+            write_f32(&mut raw, sf.min_val);
+            write_f32(&mut raw, sf.max_val);
             write_bytes(&mut raw, &sf.encoded);
         }
 
         // 11. Checkpoint WAL watermark (v2)
         v_enc(self.checkpoint_wal_seq.max(self.wal_seq), &mut raw);
         // 12. Encrypted WAL epoch watermark (optional trailing v2 field; emitted only when
-        // encrypted or when compaction ledger follows so plaintext v2 snapshots stay identical).
+        // encrypted or when compaction/recorder/pairing follows so legacy v2 snapshots stay identical).
         let has_compaction = self.compaction_ledger.turn_count() > 0
             || self.compaction_ledger.edge_count() > 0
             || !self.compaction_ledger.trace_owners().is_empty();
@@ -5245,16 +5271,19 @@ impl TrajectEdgeDb {
         let has_recorder = self.flight_recorder.has_durable_state();
         #[cfg(target_arch = "wasm32")]
         let has_recorder = false;
-        if self.wal_encryption_epoch > 0 || has_compaction || has_recorder {
+        let wrote_12 = self.wal_encryption_epoch > 0 || has_compaction || has_recorder;
+        if wrote_12 {
             v_enc(self.wal_encryption_epoch, &mut raw);
         }
         // 13. Optional trailing EdgeCompactionLedger (`TECL` CRC32C binary)
+        let mut wrote_13 = false;
         if has_compaction {
             let mut tecl = self.compaction_ledger.encode_binary()?;
             write_bytes(&mut raw, &tecl);
             if zeroize_sensitive {
                 xchacha20::zeroize_bytes(&mut tecl);
             }
+            wrote_13 = true;
         }
 
         // 14. Persist sealed, unacknowledged clips and policy state. The
@@ -5263,11 +5292,47 @@ impl TrajectEdgeDb {
         if has_recorder {
             if !has_compaction {
                 v_enc(0, &mut raw);
+                wrote_13 = true;
             }
             let mut state = self.flight_recorder.encode_state(None, zeroize_sensitive)?;
             write_bytes(&mut raw, &state);
             if zeroize_sensitive {
                 xchacha20::zeroize_bytes(&mut state);
+            }
+        }
+        if let Some(out) = out_digest {
+            let h = blake3::hash(&raw);
+            out.copy_from_slice(&h[..16]);
+        }
+
+        // 15. Optional plaintext WAL pairing metadata (edge format level >= 2 only):
+        // (wal_db_id, wal_plain_epoch, pair_flags [, wal_base_epoch, wal_base_ckpt_seq, wal_base_digest[16]])
+        let has_wal_pair = !zeroize_sensitive
+            && self.encryption_key.is_none()
+            && self.edge_format_level >= EDGE_FORMAT_LEVEL_WAL_PAIRING
+            && self.wal_pair.persist_db_id
+            && self.wal_pair.db_id != 0;
+        if has_wal_pair {
+            if !wrote_12 {
+                v_enc(0, &mut raw);
+            }
+            if !wrote_13 {
+                v_enc(0, &mut raw);
+            }
+            if !has_recorder {
+                v_enc(0, &mut raw);
+            }
+            v_enc(self.wal_pair.db_id, &mut raw);
+            v_enc(self.wal_pair.plain_epoch, &mut raw);
+            let mid_wal = self.wal_pair.base_digest_set
+                && (self.wal_frames_since_checkpoint > 0 || self.wal_pair.mid_snap_active);
+            if mid_wal {
+                v_enc(1, &mut raw);
+                v_enc(self.wal_pair.base_epoch, &mut raw);
+                v_enc(self.wal_pair.base_ckpt_seq, &mut raw);
+                raw.extend_from_slice(&self.wal_pair.base_digest);
+            } else {
+                v_enc(0, &mut raw);
             }
         }
         if raw.len() > MAX_EDGE_SNAPSHOT_BYTES {
@@ -5276,7 +5341,12 @@ impl TrajectEdgeDb {
             }
             return Err(too_large("edge snapshot raw size exceeds byte limit"));
         }
+        Ok(raw)
+    }
 
+    #[inline(never)]
+    fn to_plaintext_bytes_inner(&self, zeroize_sensitive: bool) -> Result<Vec<u8>> {
+        let mut raw = self.to_plaintext_raw(zeroize_sensitive, None)?;
         let raw_len = raw.len();
         let mut compressed = lz4::compress(&raw);
         if zeroize_sensitive {
@@ -5341,10 +5411,10 @@ impl TrajectEdgeDb {
         if bytes.len() < EDGE_ENCRYPTED_HEADER_BYTES || bytes[0..4] != EDGE_ENCRYPTED_MAGIC {
             return Err(inv_arg("passphrase open needs an encrypted .tedge snapshot"));
         }
-        if u16::from_le_bytes([bytes[4], bytes[5]]) != EDGE_ENCRYPTED_VERSION {
+        if le_u16(bytes, 4) != EDGE_ENCRYPTED_VERSION {
             return Err(corrupt("unsupported encrypted .tedge TEDE version"));
         }
-        if u16::from_le_bytes([bytes[6], bytes[7]]) != EDGE_ENCRYPTED_FLAG_KDF_BLOCK {
+        if le_u16(bytes, 6) != EDGE_ENCRYPTED_FLAG_KDF_BLOCK {
             return Err(inv_arg(
                 "encrypted .tedge snapshot has no KDF block; open it with the key derived from the application's salt",
             ));
@@ -5381,11 +5451,10 @@ impl TrajectEdgeDb {
             if bytes.len() > max_len {
                 return Err(too_large("encrypted .tedge snapshot exceeds safety cap"));
             }
-            let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-            if version != EDGE_ENCRYPTED_VERSION {
+            if le_u16(bytes, 4) != EDGE_ENCRYPTED_VERSION {
                 return Err(corrupt("unsupported encrypted .tedge TEDE version"));
             }
-            let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+            let flags = le_u16(bytes, 6);
             let (kdf, header_len) = match flags {
                 0 => (None, EDGE_ENCRYPTED_HEADER_BYTES),
                 EDGE_ENCRYPTED_FLAG_KDF_BLOCK => {
@@ -5455,11 +5524,11 @@ impl TrajectEdgeDb {
             return Err(corrupt("unsupported .tedge version"));
         }
         let flags = bytes[5];
-        let raw_len = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+        let raw_len = le_u32(bytes, 6) as usize;
         if raw_len > MAX_EDGE_SNAPSHOT_BYTES {
             return Err(too_large(".tedge declared raw length exceeds safety limit"));
         }
-        let expected_crc = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+        let expected_crc = le_u32(bytes, 10);
         let body = &bytes[14..];
         let actual_crc = crc32c(body);
         if actual_crc != expected_crc {
@@ -5901,27 +5970,27 @@ impl TrajectEdgeDb {
             let min_val = read_f32(raw, &mut pos)?;
             let max_val = read_f32(raw, &mut pos)?;
             let mut encoded = read_bytes(raw, &mut pos)?;
-            let key = (episode_id_str, modality_id);
-            let prev_entry = replay_state.get(&key);
-            let retained_for_stream = prev_entry.map_or(0, |(_, c)| *c);
+            let key = SensorStateMap::key(episode_id_str, modality_id);
+            let prev_entry = replay_state.get(key);
+            let retained_for_stream = prev_entry.map_or(0, |(_, c)| c);
             let vals = decode_sensor_values(
                 is_keyframe,
                 dim_usize,
                 &encoded,
-                prev_entry.map(|(v, _)| v.as_slice()),
+                prev_entry.map(|(v, _)| v),
             )?;
             if !is_keyframe && retained_for_stream == 0 {
                 let (_, raw_kf) = encode_sensor_values(&vals, None);
                 is_keyframe = true;
                 encoded = raw_kf;
             }
-            replay_state.insert(key, (vals.clone(), retained_for_stream + 1));
+            replay_state.insert(key, vals.clone(), retained_for_stream + 1);
             let since_kf = if is_keyframe {
                 0
             } else {
-                db.sensor_last_state.get(&key).map_or(0, |(_, c)| c + 1)
+                db.sensor_last_state.get(key).map_or(0, |(_, c)| c + 1)
             };
-            db.sensor_last_state.insert(key, (vals, since_kf));
+            db.sensor_last_state.insert(key, vals, since_kf);
             db.sensor_logical_bytes += (dim as u64) * 4;
             db.sensor_stored_bytes += encoded.len() as u64;
             db.sensor_frames.push_back(CompressedSensorFrame {
@@ -5941,26 +6010,30 @@ impl TrajectEdgeDb {
                 && (db.sensor_frames.len() > db.max_sensor_frames
                     || db.sensor_logical_bytes / 4 > MAX_SNAPSHOT_SENSOR_SAMPLES as u64)
             {
-                let evicted_key = (
+                let evicted_key = SensorStateMap::key(
                     db.sensor_frames[0].episode_id_str,
                     db.sensor_frames[0].modality_id,
                 );
                 db.evict_oldest_sensor_frame();
-                if let Some((_, cnt)) = replay_state.get_mut(&evicted_key) {
-                    *cnt = cnt.saturating_sub(1);
-                }
+                replay_state.dec_count(evicted_key);
                 db.sensor_frames_trimmed_on_load += 1;
             }
         }
 
         // 11. Checkpoint WAL watermark (v2; v1 defaults to 0)
+        let mut hash_end = raw.len();
         if version >= 2 {
             let ckpt_seq = v_dec(raw, &mut pos)?;
             db.checkpoint_wal_seq = ckpt_seq;
             db.wal_seq = ckpt_seq;
-            // 12. Optional persisted WAL encryption epoch (present on encrypted snapshots or when compaction follows)
+            hash_end = pos;
+            // 12. Optional persisted WAL encryption epoch (present on encrypted snapshots or when compaction/pairing follows)
             if pos < raw.len() {
-                db.wal_encryption_epoch = v_dec(raw, &mut pos)?;
+                let enc_epoch = v_dec(raw, &mut pos)?;
+                db.wal_encryption_epoch = enc_epoch;
+                if enc_epoch > 0 {
+                    hash_end = pos;
+                }
             }
             // 13. Optional persisted EdgeCompactionLedger (`TECL` CRC32C binary, zero-copy bounded borrow)
             if pos < raw.len() {
@@ -5973,14 +6046,18 @@ impl TrajectEdgeDb {
                 let tecl_slice = read_exact_slice(raw, &mut pos, tecl_len)?;
                 if !tecl_slice.is_empty() {
                     db.compaction_ledger = EdgeCompactionLedger::decode_binary(tecl_slice)?;
+                    hash_end = pos;
                 }
             }
             if pos < raw.len() {
                 let len = usize::try_from(v_dec(raw, &mut pos)?)
                     .map_err(|_| corrupt("invalid recorder length"))?;
                 let state = read_exact_slice(raw, &mut pos, len)?;
+                if !state.is_empty() {
+                    hash_end = pos;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
-                {
+                if !state.is_empty() {
                     db.flight_recorder =
                         EdgeFlightRecorder::decode_state(state, None, zeroize_sensitive)?;
                     db.capacity.recorder_bytes = len as u64;
@@ -5988,9 +6065,45 @@ impl TrajectEdgeDb {
                 #[cfg(target_arch = "wasm32")]
                 let _ = state;
             }
+            // 15. Optional plaintext WAL pairing metadata (edge format level >= 2)
+            if pos < raw.len() {
+                db.wal_pair.db_id = v_dec(raw, &mut pos)?;
+                db.wal_pair.plain_epoch = v_dec(raw, &mut pos)?;
+                db.wal_pair.persist_db_id = db.wal_pair.db_id != 0;
+                if db.wal_pair.persist_db_id {
+                    db.edge_format_level = db.edge_format_level.max(EDGE_FORMAT_LEVEL_WAL_PAIRING);
+                }
+                if pos < raw.len() {
+                    let pair_flags = v_dec(raw, &mut pos)?;
+                    if pair_flags & !1u64 != 0 {
+                        return Err(corrupt("unsupported WAL pairing flags in .tedge snapshot"));
+                    }
+                    if pair_flags & 1 != 0 {
+                        db.wal_pair.base_epoch = v_dec(raw, &mut pos)?;
+                        db.wal_pair.base_ckpt_seq = v_dec(raw, &mut pos)?;
+                        let d = read_exact_slice(raw, &mut pos, 16)?;
+                        db.wal_pair.base_digest.copy_from_slice(d);
+                        db.wal_pair.base_digest_set = true;
+                        db.wal_pair.mid_snap_active = true;
+                    }
+                }
+            }
         }
         if pos != raw.len() {
             return Err(corrupt("trailing unexpected bytes in .tedge snapshot"));
+        }
+        if !zeroize_sensitive && db.edge_format_level >= EDGE_FORMAT_LEVEL_WAL_PAIRING {
+            let h = blake3::hash(&raw[..hash_end]);
+            let mut d = [0u8; 16];
+            d.copy_from_slice(&h[..16]);
+            if db.wal_pair.mid_snap_active {
+                db.wal_pair.self_digest = d;
+                db.wal_pair.self_digest_set = true;
+            } else {
+                let ep = db.wal_pair.plain_epoch;
+                let ck = db.checkpoint_wal_seq;
+                db.set_wal_base(d, ep, ck);
+            }
         }
         db.restore_capacity();
         Ok(db)
@@ -6154,12 +6267,12 @@ impl TrajectEdgeDb {
                             JsonValue::Object(obj)
                         })
                         .collect();
-                    m.insert("messages".into(), JsonValue::Array(arr));
+                    j_set(&mut m, "messages", JsonValue::Array(arr));
                 }
             }
             let attrs = self.resolve_attrs(s.attrs_blob);
             if !attrs.is_empty() {
-                m.insert("attrs".into(), JsonValue::Object(attrs));
+                j_set(&mut m, "attrs", JsonValue::Object(attrs));
             }
             out.push_str(&JsonValue::Object(m).to_canonical_string());
         }
@@ -6193,6 +6306,149 @@ impl TrajectEdgeDb {
     /// Enable or disable append-only micro-WAL recording for subsequent mutations.
     pub fn enable_wal(&mut self, enabled: bool) {
         self.wal_enabled = enabled;
+    }
+
+    #[inline(never)]
+    fn ensure_wal_db_id(&mut self) -> u64 {
+        if self.wal_pair.db_id == 0 {
+            static WAL_DB_ID_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let mut id = WAL_DB_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(n) = xchacha20::generate_nonce_24_with_context(None, b"", 0) {
+                id ^= le_u64(&n, 0);
+            }
+            self.wal_pair.db_id = id.max(1);
+        }
+        self.wal_pair.db_id
+    }
+
+    #[inline(never)]
+    fn set_wal_base(&mut self, digest: [u8; 16], epoch: u64, ckpt_seq: u64) {
+        self.wal_pair.base_digest = digest;
+        self.wal_pair.base_epoch = epoch;
+        self.wal_pair.base_ckpt_seq = ckpt_seq;
+        self.wal_pair.base_digest_set = true;
+        self.wal_pair.mid_snap_active = false;
+        self.wal_pair.self_digest_set = false;
+    }
+
+    #[inline(never)]
+    fn capture_wal_base(&mut self) -> Result<(u64, u64, [u8; 16])> {
+        let mut d = [0u8; 16];
+        let _ = self.to_plaintext_raw(false, Some(&mut d))?;
+        let ep = self.wal_pair.plain_epoch;
+        let ck = self.checkpoint_wal_seq;
+        self.set_wal_base(d, ep, ck);
+        Ok((ep, ck, d))
+    }
+
+    #[inline(never)]
+    fn resolve_wal_base(&mut self) -> Result<(u64, u64, [u8; 16])> {
+        if self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
+            Ok((
+                self.wal_pair.base_epoch,
+                self.wal_pair.base_ckpt_seq,
+                self.wal_pair.base_digest,
+            ))
+        } else if self.wal_pair.self_digest_set {
+            let ep = self.wal_pair.plain_epoch;
+            let ck = self.checkpoint_wal_seq;
+            let d = self.wal_pair.self_digest;
+            self.set_wal_base(d, ep, ck);
+            Ok((ep, ck, d))
+        } else {
+            self.capture_wal_base()
+        }
+    }
+
+    /// Assign a persistent database identity and opt into edge format level 2 so plaintext
+    /// snapshots and sibling `.tedge.wal` streams (`TEDW\x02` + `TDWP`) pair strictly and reject
+    /// foreign or mismatched-generation WALs.
+    pub fn bind_wal_identity(&mut self) {
+        if self.encryption_key.is_some() {
+            return;
+        }
+        self.edge_format_level = self.edge_format_level.max(EDGE_FORMAT_LEVEL_WAL_PAIRING);
+        let db_id = self.ensure_wal_db_id();
+        self.wal_pair.persist_db_id = true;
+        if self.wal_pair.base_digest_set
+            && self.wal_buf.len() >= 5
+            && self.wal_buf[0..4] == EDGE_WAL_MAGIC
+            && self.wal_buf[4] == EDGE_WAL_VERSION
+        {
+            let mut upgraded = Vec::with_capacity(self.wal_buf.len() + EDGE_WAL_PAIR_HEADER_BYTES);
+            Self::push_wal_header(
+                &mut upgraded,
+                Some((
+                    db_id,
+                    self.wal_pair.base_epoch,
+                    self.wal_pair.base_ckpt_seq,
+                    &self.wal_pair.base_digest,
+                )),
+            );
+            upgraded.extend_from_slice(&self.wal_buf[5..]);
+            self.wal_buf = upgraded;
+            self.wal_bytes_since_checkpoint = self.wal_buf.len() as u64;
+        } else if !self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
+            let _ = self.capture_wal_base();
+        }
+    }
+
+    #[inline(never)]
+    fn push_wal_header(dst: &mut Vec<u8>, pair: Option<(u64, u64, u64, &[u8; 16])>) {
+        let mut b = [0u8; 5 + EDGE_WAL_PAIR_HEADER_BYTES];
+        b[0..4].copy_from_slice(&EDGE_WAL_MAGIC);
+        let len = if let Some((db_id, base_epoch, base_ckpt_seq, base_digest)) = pair {
+            b[4] = EDGE_WAL_VERSION_PAIRED;
+            b[5..9].copy_from_slice(&EDGE_WAL_PAIR_MAGIC);
+            b[9] = EDGE_WAL_PAIR_VERSION;
+            b[11..19].copy_from_slice(&db_id.to_le_bytes());
+            b[19..27].copy_from_slice(&base_epoch.to_le_bytes());
+            b[27..35].copy_from_slice(&base_ckpt_seq.to_le_bytes());
+            b[35..51].copy_from_slice(base_digest);
+            let crc = crc32c(&b[9..51]);
+            b[51..55].copy_from_slice(&crc.to_le_bytes());
+            5 + EDGE_WAL_PAIR_HEADER_BYTES
+        } else {
+            b[4] = EDGE_WAL_VERSION;
+            5
+        };
+        dst.extend_from_slice(&b[..len]);
+    }
+
+    #[inline(never)]
+    fn ensure_wal_buf_header(
+        &mut self,
+        encrypted: bool,
+        precomputed: Option<(u64, u64, u64, &[u8; 16])>,
+    ) -> Result<()> {
+        if encrypted || self.edge_format_level < EDGE_FORMAT_LEVEL_WAL_PAIRING {
+            Self::push_wal_header(&mut self.wal_buf, None);
+            return Ok(());
+        }
+        if let Some((db_id, base_epoch, base_ckpt_seq, digest)) = precomputed {
+            Self::push_wal_header(
+                &mut self.wal_buf,
+                Some((db_id, base_epoch, base_ckpt_seq, digest)),
+            );
+            return Ok(());
+        }
+        let (base_epoch, base_ckpt_seq, digest) = self.resolve_wal_base()?;
+        let db_id = self.ensure_wal_db_id();
+        Self::push_wal_header(
+            &mut self.wal_buf,
+            Some((db_id, base_epoch, base_ckpt_seq, &digest)),
+        );
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn plain_wal_err(seq_err: bool) -> DbError {
+        corrupt(if seq_err {
+            "plaintext .tedge.wal sequence gap"
+        } else {
+            "plaintext .tedge.wal pairing mismatch"
+        })
     }
 
     /// Configure whether native `.tedge.wal` appends call `sync_data()` per frame.
@@ -6439,7 +6695,7 @@ impl TrajectEdgeDb {
         match self.append_wal_frame_inner(op_tag, payload) {
             Ok(seq) => Ok(seq),
             Err(e) => {
-                self.wal_last_error = Some(e.format_edge_error());
+                self.wal_last_error = Some(e.to_string());
                 Err(e)
             }
         }
@@ -6456,7 +6712,7 @@ impl TrajectEdgeDb {
         match self.append_wal_batch_inner(frames) {
             Ok(()) => Ok(()),
             Err(e) => {
-                self.wal_last_error = Some(e.format_edge_error());
+                self.wal_last_error = Some(e.to_string());
                 Err(e)
             }
         }
@@ -6568,7 +6824,7 @@ impl TrajectEdgeDb {
         hdr[4..12].copy_from_slice(&seq.to_le_bytes());
         hdr[12] = op_tag;
         hdr[13..17].copy_from_slice(&payload_len.to_le_bytes());
-        let crc = crc32c_append(crc32c(&hdr[4..17]), payload);
+        let crc = tdwf_crc(&hdr[4..17], payload);
         hdr[17..21].copy_from_slice(&crc.to_le_bytes());
 
         // When encryption is active, wrap the inner TDWF frame in an authenticated TEWE v1 frame:
@@ -6622,59 +6878,103 @@ impl TrajectEdgeDb {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ref mut nw) = self.native_wal {
+        if self.native_wal.is_some() {
             let need_header = self.wal_bytes_since_checkpoint == 0;
-            let frame_len = encrypted_frame
-                .as_ref()
-                .map_or(EDGE_WAL_FRAME_HEADER_BYTES + payload.len(), Vec::len);
-            let mut buf = Vec::with_capacity((if need_header { 5 } else { 0 }) + frame_len);
-            if need_header {
-                buf.extend_from_slice(&EDGE_WAL_MAGIC);
-                buf.push(EDGE_WAL_VERSION);
-            }
-            if let Some(ref ef) = encrypted_frame {
-                buf.extend_from_slice(ef);
+            let plain_pair = if need_header
+                && encrypted_frame.is_none()
+                && self.edge_format_level >= EDGE_FORMAT_LEVEL_WAL_PAIRING
+            {
+                let (base_epoch, base_ckpt_seq, base_digest) =
+                    if self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
+                        (
+                            self.wal_pair.base_epoch,
+                            self.wal_pair.base_ckpt_seq,
+                            self.wal_pair.base_digest,
+                        )
+                    } else if self.wal_pair.self_digest_set {
+                        (
+                            self.wal_pair.plain_epoch,
+                            self.checkpoint_wal_seq,
+                            self.wal_pair.self_digest,
+                        )
+                    } else {
+                        let mut d = [0u8; 16];
+                        let _ = self.to_plaintext_raw(false, Some(&mut d))?;
+                        (self.wal_pair.plain_epoch, self.checkpoint_wal_seq, d)
+                    };
+                let db_id = self.ensure_wal_db_id();
+                Some((db_id, base_epoch, base_ckpt_seq, base_digest))
             } else {
-                buf.extend_from_slice(&hdr);
-                buf.extend_from_slice(payload);
-            }
-
-            if nw.wal_poisoned {
-                return Err(DbError::Storage(
-                    "WAL handle poisoned after failed rollback; checkpoint or reopen".into(),
-                ));
-            }
-            let prev_offset = self.wal_bytes_since_checkpoint;
-            let actual_len = nw.file.metadata()?.len();
-            if actual_len != prev_offset {
-                return Err(DbError::InvalidArgument(format!(
-                    "WAL length mismatch before append (expected {prev_offset} bytes, found {actual_len}); refusing to overwrite acknowledged frames"
-                )));
-            }
-            nw.file.seek(SeekFrom::Start(prev_offset))?;
-            let write_res = wal_write_and_sync(&mut nw.file, &buf, self.wal_sync);
-            if let Err(e) = write_res {
-                // Cut the WAL back to the last good offset so subsequent acknowledged frames
-                // never follow torn bytes; poison the handle if rollback itself fails.
-                if nw.file.set_len(prev_offset).is_err()
-                    || nw.file.seek(SeekFrom::Start(prev_offset)).is_err()
-                {
-                    nw.wal_poisoned = true;
+                None
+            };
+            if let Some(ref mut nw) = self.native_wal {
+                let frame_len = encrypted_frame
+                    .as_ref()
+                    .map_or(EDGE_WAL_FRAME_HEADER_BYTES + payload.len(), Vec::len);
+                let hdr_len = if need_header {
+                    5 + if plain_pair.is_some() {
+                        EDGE_WAL_PAIR_HEADER_BYTES
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let mut buf = Vec::with_capacity(hdr_len + frame_len);
+                if need_header {
+                    Self::push_wal_header(
+                        &mut buf,
+                        plain_pair
+                            .as_ref()
+                            .map(|(id, ep, ck, d)| (*id, *ep, *ck, d)),
+                    );
                 }
-                return Err(e.into());
+                if let Some(ref ef) = encrypted_frame {
+                    buf.extend_from_slice(ef);
+                } else {
+                    buf.extend_from_slice(&hdr);
+                    buf.extend_from_slice(payload);
+                }
+
+                if nw.wal_poisoned {
+                    return Err(DbError::Storage(
+                        "WAL handle poisoned after failed rollback; checkpoint or reopen".into(),
+                    ));
+                }
+                let prev_offset = self.wal_bytes_since_checkpoint;
+                let actual_len = nw.file.metadata()?.len();
+                if actual_len != prev_offset {
+                    return Err(DbError::InvalidArgument(format!(
+                        "WAL length mismatch before append (expected {prev_offset} bytes, found {actual_len}); refusing to overwrite acknowledged frames"
+                    )));
+                }
+                nw.file.seek(SeekFrom::Start(prev_offset))?;
+                let write_res = wal_write_and_sync(&mut nw.file, &buf, self.wal_sync);
+                if let Err(e) = write_res {
+                    // Cut the WAL back to the last good offset so subsequent acknowledged frames
+                    // never follow torn bytes; poison the handle if rollback itself fails.
+                    if nw.file.set_len(prev_offset).is_err()
+                        || nw.file.seek(SeekFrom::Start(prev_offset)).is_err()
+                    {
+                        nw.wal_poisoned = true;
+                    }
+                    return Err(e.into());
+                }
+                if let Some((_, base_epoch, base_ckpt_seq, base_digest)) = plain_pair {
+                    self.set_wal_base(base_digest, base_epoch, base_ckpt_seq);
+                }
+                self.wal_seq = seq;
+                self.wal_frame_seq = self.wal_frame_seq.saturating_add(1);
+                self.wal_bytes_since_checkpoint = self
+                    .wal_bytes_since_checkpoint
+                    .saturating_add(buf.len() as u64);
+                self.wal_frames_since_checkpoint = self.wal_frames_since_checkpoint.saturating_add(1);
+                return Ok(seq);
             }
-            self.wal_seq = seq;
-            self.wal_frame_seq = self.wal_frame_seq.saturating_add(1);
-            self.wal_bytes_since_checkpoint = self
-                .wal_bytes_since_checkpoint
-                .saturating_add(buf.len() as u64);
-            self.wal_frames_since_checkpoint = self.wal_frames_since_checkpoint.saturating_add(1);
-            return Ok(seq);
         }
 
         if self.wal_buf.is_empty() {
-            self.wal_buf.extend_from_slice(&EDGE_WAL_MAGIC);
-            self.wal_buf.push(EDGE_WAL_VERSION);
+            self.ensure_wal_buf_header(encrypted_frame.is_some(), None)?;
         }
         if let Some(ref ef) = encrypted_frame {
             self.wal_buf.extend_from_slice(ef);
@@ -6732,27 +7032,44 @@ impl TrajectEdgeDb {
                 last_seq: self.wal_seq,
             });
         }
-        let mut pos = if bytes[0..4] == EDGE_WAL_MAGIC {
-            if bytes[4] != EDGE_WAL_VERSION {
+        let (mut pos, wal_version) = if bytes[0..4] == EDGE_WAL_MAGIC {
+            if bytes[4] != EDGE_WAL_VERSION && bytes[4] != EDGE_WAL_VERSION_PAIRED {
                 return Err(corrupt("unsupported .tedge.wal version"));
             }
-            5usize
+            (5usize, bytes[4])
         } else if bytes[0..4] == EDGE_WAL_ENC_FRAME_MAGIC {
-            0usize
+            (0usize, 0u8)
         } else {
             return Err(corrupt("invalid .tedge.wal magic bytes"));
         };
+        if wal_version == EDGE_WAL_VERSION_PAIRED {
+            if bytes.len() < 9 && EDGE_WAL_PAIR_MAGIC.starts_with(&bytes[5..]) {
+                return Ok(EdgeWalReplayReport {
+                    frames_replayed: 0,
+                    valid_bytes: 5,
+                    truncated_tail_bytes: bytes.len() - 5,
+                    last_seq: self.wal_seq,
+                });
+            }
+            if bytes.get(5..9) != Some(EDGE_WAL_PAIR_MAGIC.as_slice()) {
+                return Err(Self::plain_wal_err(false));
+            }
+        } else if wal_version == EDGE_WAL_VERSION
+            && bytes.get(5..9) == Some(EDGE_WAL_PAIR_MAGIC.as_slice())
+        {
+            return Err(Self::plain_wal_err(false));
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         let retain_in_mem = self.native_wal.is_none();
         #[cfg(target_arch = "wasm32")]
         let retain_in_mem = true;
 
-        let mut seen_span_ids: HashMap<String, usize> =
-            HashMap::with_capacity(self.spans.len());
-        for s in &self.spans {
-            seen_span_ids.insert(s.span_id.clone(), 0);
-        }
+        let mut seen_span_ids: HashSet<[u8; 32]> = self
+            .spans
+            .iter()
+            .map(|s| blake3::hash(s.span_id.as_bytes()))
+            .collect();
         let prev_replaying = self.wal_replaying;
         self.wal_replaying = true;
 
@@ -6778,7 +7095,7 @@ impl TrajectEdgeDb {
         bytes: &[u8],
         pos: &mut usize,
         retain_in_mem: bool,
-        seen_span_ids: &mut HashMap<String, usize>,
+        seen_span_ids: &mut HashSet<[u8; 32]>,
     ) -> Result<(u64, u64, usize)> {
         // ── Phase 1: Strictly read-only decrypt, Poly1305 authenticate, contiguous-sequence verify,
         // and parse ALL frames into `staged` before mutating ANY state in `self`! ──
@@ -6792,7 +7109,91 @@ impl TrajectEdgeDb {
             .ok_or_else(|| corrupt("WAL sequence overflow"))?;
         let mut last_stale_enc_seq = 0u64;
         let mut seen_live_enc_frame = false;
+        let mut plain_stale_window = false;
+        let mut plain_adopt_db_id = 0u64;
+        let mut plain_matched_exact_base = false;
+        let mut is_paired_plain_wal = false;
+        let mut plain_pair_hdr: Option<(u64, u64, u64, [u8; 16])> = None;
+        let mut expected_plain_seq = expected_enc_seq;
+        let mut last_stale_plain_seq = 0u64;
+        let mut seen_live_plain_frame = false;
         let mut staged: Vec<StagedWalEntry> = Vec::new();
+
+        if bytes.get(cur_pos..cur_pos + 4) == Some(EDGE_WAL_PAIR_MAGIC.as_slice()) {
+            if self.encryption_key.is_some() {
+                return Err(perm_denied("plaintext TDWF WAL frame rejected on encrypted EdgeDb"));
+            }
+            is_paired_plain_wal = true;
+            let Some(h) = bytes.get(cur_pos..cur_pos + EDGE_WAL_PAIR_HEADER_BYTES) else {
+                if bytes_contains_subslice(&bytes[cur_pos + 4..], &EDGE_WAL_FRAME_MAGIC) {
+                    return Err(Self::plain_wal_err(false));
+                }
+                *pos = cur_pos;
+                return Ok((0, last_seq, bytes.len() - cur_pos));
+            };
+            let wal_db_id = le_u64(h, 6);
+            if h[4] != EDGE_WAL_PAIR_VERSION
+                || h[5] != 0
+                || wal_db_id == 0
+                || crc32c(&h[4..46]) != le_u32(h, 46)
+            {
+                return Err(Self::plain_wal_err(false));
+            }
+            let wal_base_epoch = le_u64(h, 14);
+            let wal_base_ckpt_seq = le_u64(h, 22);
+            let mut wal_base_digest_arr = [0u8; 16];
+            wal_base_digest_arr.copy_from_slice(&h[30..46]);
+
+            let mut plain_self_digest = [0u8; 16];
+            if self.wal_pair.self_digest_set {
+                plain_self_digest = self.wal_pair.self_digest;
+            } else if self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
+                plain_self_digest = self.wal_pair.base_digest;
+            } else {
+                let _ = self.to_plaintext_raw(false, Some(&mut plain_self_digest))?;
+            }
+
+            let id_ok = self.wal_pair.db_id == 0 || wal_db_id == self.wal_pair.db_id;
+            let matches_mid_wal = self.wal_pair.mid_snap_active
+                && self.wal_pair.base_digest_set
+                && wal_base_epoch == self.wal_pair.base_epoch
+                && wal_base_ckpt_seq == self.wal_pair.base_ckpt_seq
+                && wal_base_digest_arr == self.wal_pair.base_digest
+                && id_ok;
+            let matches_exact_base = wal_base_epoch == self.wal_pair.plain_epoch
+                && wal_base_ckpt_seq == self.checkpoint_wal_seq
+                && wal_base_digest_arr == plain_self_digest
+                && id_ok;
+
+            if matches_mid_wal || matches_exact_base {
+                if self.wal_pair.db_id == 0 {
+                    plain_adopt_db_id = wal_db_id;
+                }
+                plain_matched_exact_base = !matches_mid_wal && matches_exact_base;
+                plain_pair_hdr = Some((
+                    wal_db_id,
+                    wal_base_epoch,
+                    wal_base_ckpt_seq,
+                    wal_base_digest_arr,
+                ));
+            } else if self.wal_pair.db_id != 0
+                && wal_db_id == self.wal_pair.db_id
+                && wal_base_epoch <= self.wal_pair.plain_epoch
+                && wal_base_ckpt_seq <= self.checkpoint_wal_seq
+            {
+                plain_stale_window = true;
+            } else {
+                return Err(Self::plain_wal_err(false));
+            }
+            cur_pos += EDGE_WAL_PAIR_HEADER_BYTES;
+        } else if self.encryption_key.is_none()
+            && self.wal_pair.persist_db_id
+            && self.wal_pair.db_id != 0
+        {
+            // Legacy unpaired TEDW\x01 WAL beside an identity-bound snapshot: skip frames already
+            // reflected in the snapshot (upgrade path), but reject any live frame fail-closed.
+            plain_stale_window = true;
+        }
 
         while cur_pos < bytes.len() {
             let rem = bytes.len() - cur_pos;
@@ -6808,20 +7209,19 @@ impl TrajectEdgeDb {
                     truncated_tail_bytes = rem;
                     break;
                 }
-                let version = u16::from_le_bytes([bytes[cur_pos + 4], bytes[cur_pos + 5]]);
-                if version != EDGE_WAL_ENC_VERSION {
+                if le_u16(bytes, cur_pos + 4) != EDGE_WAL_ENC_VERSION {
                     return Err(corrupt("unsupported encrypted .tedge.wal TEWE version"));
                 }
-                let flags = u16::from_le_bytes([bytes[cur_pos + 6], bytes[cur_pos + 7]]);
+                let flags = le_u16(bytes, cur_pos + 6);
                 if flags != EDGE_WAL_ENC_FLAG_EPOCH_BOUND
                     && !(flags == 0 && self.wal_encryption_epoch <= 1)
                 {
                     return Err(corrupt("unsupported or expired encrypted .tedge.wal TEWE flags"));
                 }
-                let outer_seq = le_u64(&bytes[cur_pos + 8..cur_pos + 16]);
+                let outer_seq = le_u64(bytes, cur_pos + 8);
                 let mut nonce = [0u8; 24];
                 nonce.copy_from_slice(&bytes[cur_pos + 16..cur_pos + 40]);
-                let ct_len = le_u32(&bytes[cur_pos + 40..cur_pos + 44]) as usize;
+                let ct_len = le_u32(bytes, cur_pos + 40) as usize;
 
                 let min_ct_len = EDGE_WAL_FRAME_HEADER_BYTES + xchacha20::TAG_LEN;
                 let max_ct_len =
@@ -6888,10 +7288,8 @@ impl TrajectEdgeDb {
                     xchacha20::zeroize_bytes(&mut inner);
                     return Err(corrupt("decrypted TEWE frame does not contain valid TDWF inner header"));
                 }
-                let inner_seq = le_u64(&inner[4..12]);
-                let op_tag = inner[12];
-                let inner_payload_len = le_u32(&inner[13..17]) as usize;
-                let inner_expected_crc = le_u32(&inner[17..21]);
+                let (inner_seq, op_tag, inner_payload_len, inner_expected_crc) =
+                    decode_tdwf_header(&inner);
                 if inner_seq != outer_seq
                     || EDGE_WAL_FRAME_HEADER_BYTES.checked_add(inner_payload_len)
                         != Some(inner.len())
@@ -6900,8 +7298,7 @@ impl TrajectEdgeDb {
                     return Err(corrupt("decrypted TEWE frame inner seq/length mismatch"));
                 }
                 let inner_payload = &inner[EDGE_WAL_FRAME_HEADER_BYTES..];
-                let inner_crc = crc32c_append(crc32c(&inner[4..17]), inner_payload);
-                if inner_crc != inner_expected_crc {
+                if tdwf_crc(&inner[4..17], inner_payload) != inner_expected_crc {
                     xchacha20::zeroize_bytes(&mut inner);
                     return Err(corrupt("decrypted TEWE frame inner CRC32C mismatch"));
                 }
@@ -6954,10 +7351,8 @@ impl TrajectEdgeDb {
                     truncated_tail_bytes = rem;
                     break;
                 }
-                let seq = le_u64(&bytes[cur_pos + 4..cur_pos + 12]);
-                let op_tag = bytes[cur_pos + 12];
-                let payload_len = le_u32(&bytes[cur_pos + 13..cur_pos + 17]) as usize;
-                let expected_crc = le_u32(&bytes[cur_pos + 17..cur_pos + 21]);
+                let (seq, op_tag, payload_len, expected_crc) =
+                    decode_tdwf_header(&bytes[cur_pos..]);
 
                 if payload_len > MAX_EDGE_WAL_FRAME_BYTES {
                     truncated_tail_bytes = rem;
@@ -6977,17 +7372,34 @@ impl TrajectEdgeDb {
                 }
 
                 let payload = &bytes[payload_start..frame_end];
-                let actual_crc = crc32c_append(crc32c(&bytes[cur_pos + 4..cur_pos + 17]), payload);
-                if actual_crc != expected_crc {
+                if tdwf_crc(&bytes[cur_pos + 4..cur_pos + 17], payload) != expected_crc {
                     truncated_tail_bytes = rem;
                     break;
                 }
 
-                if seq <= self.checkpoint_wal_seq {
+                if seq <= self.checkpoint_wal_seq
+                    || (seq <= self.wal_seq && !plain_stale_window && !seen_live_plain_frame)
+                {
+                    if seen_live_plain_frame
+                        || (is_paired_plain_wal && seq <= last_stale_plain_seq)
+                    {
+                        return Err(Self::plain_wal_err(true));
+                    }
+                    last_stale_plain_seq = last_stale_plain_seq.max(seq);
                     last_seq = last_seq.max(seq);
                     cur_pos = frame_end;
                     continue;
                 }
+                if plain_stale_window {
+                    return Err(Self::plain_wal_err(false));
+                }
+                if seq != expected_plain_seq {
+                    return Err(Self::plain_wal_err(true));
+                }
+                seen_live_plain_frame = true;
+                expected_plain_seq = expected_plain_seq
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("WAL sequence overflow"))?;
 
                 let op = Self::parse_wal_op(op_tag, payload)?;
                 staged.push(StagedWalEntry {
@@ -7013,14 +7425,35 @@ impl TrajectEdgeDb {
         }
 
         // ── Phase 2: All frames passed Poly1305/CRC32C, sequence, and op validation; commit atomically! ──
+        if plain_adopt_db_id != 0 {
+            self.wal_pair.db_id = plain_adopt_db_id;
+            self.wal_pair.persist_db_id = true;
+            self.edge_format_level = self.edge_format_level.max(EDGE_FORMAT_LEVEL_WAL_PAIRING);
+        }
+        if let Some((_, ep, ck, d)) = plain_pair_hdr
+            && (!self.wal_pair.base_digest_set || plain_matched_exact_base)
+        {
+            self.set_wal_base(d, ep, ck);
+        } else if retain_in_mem
+            && !staged.is_empty()
+            && !staged[0].is_encrypted
+            && plain_pair_hdr.is_none()
+            && !self.wal_pair.base_digest_set
+            && !self.wal_pair.mid_snap_active
+        {
+            let _ = self.capture_wal_base()?;
+        }
+        if retain_in_mem && self.wal_buf.is_empty() && !staged.is_empty() {
+            self.ensure_wal_buf_header(
+                staged[0].is_encrypted,
+                plain_pair_hdr.as_ref().map(|(id, ep, ck, d)| (*id, *ep, *ck, d)),
+            )?;
+        }
+
         let mut frames_replayed = 0u64;
         for entry in staged {
             self.apply_staged_wal_op(entry.op, seen_span_ids)?;
             if retain_in_mem {
-                if self.wal_buf.is_empty() {
-                    self.wal_buf.extend_from_slice(&EDGE_WAL_MAGIC);
-                    self.wal_buf.push(EDGE_WAL_VERSION);
-                }
                 self.wal_buf
                     .extend_from_slice(&bytes[entry.raw_start..entry.raw_end]);
                 self.wal_bytes_since_checkpoint = self.wal_buf.len() as u64;
@@ -7330,7 +7763,7 @@ impl TrajectEdgeDb {
     fn apply_staged_wal_op(
         &mut self,
         op: StagedWalOp,
-        seen_span_ids: &mut HashMap<String, usize>,
+        seen_span_ids: &mut HashSet<[u8; 32]>,
     ) -> Result<()> {
         match op {
             StagedWalOp::IngestSpan {
@@ -7341,7 +7774,10 @@ impl TrajectEdgeDb {
                 messages,
                 prompt_head,
             } => {
-                if !span_id.is_empty() && seen_span_ids.contains_key(&span_id) {
+                let span_hash = (!span_id.is_empty()).then(|| blake3::hash(span_id.as_bytes()));
+                if let Some(sh) = span_hash
+                    && seen_span_ids.contains(&sh)
+                {
                     return Ok(());
                 }
                 let prompt_head_hash =
@@ -7357,8 +7793,8 @@ impl TrajectEdgeDb {
                     } else {
                         prompt_head
                     };
-                if !span_id.is_empty() {
-                    seen_span_ids.insert(span_id.clone(), 0);
+                if let Some(sh) = span_hash {
+                    seen_span_ids.insert(sh);
                 }
                 let _ = self.alloc_seq();
                 self.push_span_record(
@@ -7653,10 +8089,28 @@ impl TrajectEdgeDb {
         let cleared_frames = self.wal_frames_since_checkpoint;
         let prev_checkpoint_wal_seq = self.checkpoint_wal_seq;
         let prev_wal_encryption_epoch = self.wal_encryption_epoch;
+        let prev_wal_pair = self.wal_pair;
         self.checkpoint_wal_seq = self.checkpoint_wal_seq.max(self.wal_seq);
         // On retry the retained WAL must still be at most one epoch behind the snapshot.
-        if self.encryption_key.is_some() && !self.checkpoint_pending() {
-            self.wal_encryption_epoch = self.wal_encryption_epoch.saturating_add(1);
+        if !self.checkpoint_pending() {
+            if self.encryption_key.is_some() {
+                self.wal_encryption_epoch = self.wal_encryption_epoch.saturating_add(1);
+            } else if self.edge_format_level >= EDGE_FORMAT_LEVEL_WAL_PAIRING {
+                self.bind_wal_identity();
+                self.wal_pair.plain_epoch = self.wal_pair.plain_epoch.saturating_add(1);
+            }
+        }
+        let mut post_ckpt_digest = None;
+        if self.encryption_key.is_none()
+            && self.edge_format_level >= EDGE_FORMAT_LEVEL_WAL_PAIRING
+        {
+            self.wal_pair.base_digest_set = false;
+            self.wal_pair.mid_snap_active = false;
+            self.wal_pair.self_digest_set = false;
+            let mut d = [0u8; 16];
+            if self.to_plaintext_raw(false, Some(&mut d)).is_ok() {
+                post_ckpt_digest = Some(d);
+            }
         }
 
         // Blobs a sync added go into this snapshot. Once it is durable, put_blob may log
@@ -7674,12 +8128,11 @@ impl TrajectEdgeDb {
             Err(e) => {
                 self.checkpoint_wal_seq = prev_checkpoint_wal_seq;
                 self.wal_encryption_epoch = prev_wal_encryption_epoch;
-                for &h in snapshotted_blobs.keys() {
-                    self.sync_unlogged_blobs.insert(h);
-                }
+                self.wal_pair = prev_wal_pair;
+                self.sync_unlogged_blobs.extend(snapshotted_blobs);
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.native_wal.is_some() {
-                    self.wal_last_error = Some(e.format_edge_error());
+                    self.wal_last_error = Some(e.to_string());
                 }
                 return Err(e);
             }
@@ -7692,10 +8145,13 @@ impl TrajectEdgeDb {
             self.recorder_dirty = false;
         }
         if let Err(e) = self.finish_checkpoint(truncate_wal) {
-            for &h in snapshotted_blobs.keys() {
-                self.sync_unlogged_blobs.insert(h);
-            }
+            self.sync_unlogged_blobs.extend(snapshotted_blobs);
             return Err(e);
+        }
+        if let Some(d) = post_ckpt_digest {
+            let ep = self.wal_pair.plain_epoch;
+            let ck = self.checkpoint_wal_seq;
+            self.set_wal_base(d, ep, ck);
         }
         self.capacity.retry_at = 0;
         Ok(EdgeCheckpointReport {
@@ -7733,6 +8189,9 @@ impl TrajectEdgeDb {
         self.wal_buf.clear();
         self.wal_bytes_since_checkpoint = 0;
         self.wal_frames_since_checkpoint = 0;
+        self.wal_pair.base_digest_set = false;
+        self.wal_pair.mid_snap_active = false;
+        self.wal_pair.self_digest_set = false;
         self.wal_last_error = None;
         self.wal_total_checkpoints = self.wal_total_checkpoints.saturating_add(1);
         Ok(())
@@ -7750,7 +8209,7 @@ impl TrajectEdgeDb {
         }
         heapsort_ord(&mut chunk_hashes);
 
-        let mut head_set = Hash32Set::new();
+        let mut head_set: HashSet<[u8; 32]> = HashSet::new();
         let mut span_ids = Vec::with_capacity(self.spans.len());
         let mut span_hashes = Vec::with_capacity(self.spans.len());
         for s in &self.spans {
@@ -7761,7 +8220,7 @@ impl TrajectEdgeDb {
             span_hashes.push(hex_encode(&self.canonical_span_hash(s)));
         }
         let mut merkle_heads = Vec::with_capacity(head_set.len());
-        for h in head_set.keys() {
+        for h in &head_set {
             merkle_heads.push(hex_encode(h));
         }
         heapsort_ord(&mut merkle_heads);
@@ -7773,7 +8232,9 @@ impl TrajectEdgeDb {
         heapsort_ord(&mut memory_ids);
         let mut memory_hashes = Vec::with_capacity(memory_ids.len());
         for id in &memory_ids {
-            memory_hashes.push(hex_encode(&self.canonical_memory_hash(&self.memories[id], &[])));
+            memory_hashes.push(hex_encode(
+                &self.canonical_memory_hash(&self.memories[id.as_str()], &[]),
+            ));
         }
 
         let mut blob_hashes = Vec::with_capacity(self.chunks.blobs.len());
@@ -8029,8 +8490,8 @@ impl TrajectEdgeDb {
             node_idx.insert(nh, idx);
         }
 
-        let mut verified_acyclic = Hash32Set::with_capacity(parsed_nodes.len());
-        let mut visiting = Hash32Set::new();
+        let mut verified_acyclic: HashSet<[u8; 32]> = HashSet::with_capacity(parsed_nodes.len());
+        let mut visiting: HashSet<[u8; 32]> = HashSet::new();
         for pn in &parsed_nodes {
             if verified_acyclic.contains(&pn.hash) {
                 continue;
@@ -8057,10 +8518,7 @@ impl TrajectEdgeDb {
                     return Err(corrupt("sync Merkle node missing parent"));
                 }
             }
-            for &h in visiting.keys() {
-                verified_acyclic.insert(h);
-            }
-            visiting.clear();
+            verified_acyclic.extend(visiting.drain());
         }
 
         for pn in &parsed_nodes {
@@ -8179,9 +8637,8 @@ impl TrajectEdgeDb {
 
         // LWW conflict resolution for memories (`ingested_at_ms` / `valid_until_ms`). A later
         // duplicate in this delta is compared with the earlier winner, as in one-by-one apply.
-        // Keyed by 256-bit BLAKE3 ID digest to reuse the shared `HashMap<[u8; 32], usize>` table.
         let mut memory_winners: HashMap<[u8; 32], usize> = HashMap::new();
-        let mut memory_winner_orders: Vec<SyncMemoryOrder<'_>> = Vec::new();
+        let mut memory_orders: Vec<SyncMemoryOrder<'_>> = Vec::with_capacity(validated_memories.len());
         // (index in `delta.memories`, content blob, id already present)
         let mut memory_plan: Vec<(usize, [u8; 32], bool)> =
             Vec::with_capacity(validated_memories.len());
@@ -8203,12 +8660,12 @@ impl TrajectEdgeDb {
                 canon_f32_bits(m.importance.clamp(0.0, 1.0)),
                 m.embedding.as_ref().map(|v| v.len() as u32),
             );
-            let id_hash = blake3::hash(m.id.as_bytes());
+            let mid_hash = blake3::hash(m.id.as_bytes());
             let prior = memory_winners
-                .get(&id_hash)
-                .map(|&idx| memory_winner_orders[idx])
+                .get(&mid_hash)
+                .map(|&idx| memory_orders[idx])
                 .or_else(|| {
-                    self.memories.get(&m.id).map(|old| {
+                    self.memories.get(m.id.as_str()).map(|old| {
                         (
                             old.ingested_at_ms,
                             old.valid_until_ms,
@@ -8243,7 +8700,7 @@ impl TrajectEdgeDb {
                 }
                 v_enc(m.valid_from_ms, &mut p);
                 v_enc(m.ingested_at_ms, &mut p);
-                p.extend_from_slice(&m.importance.clamp(0.0, 1.0).to_le_bytes());
+                write_f32(&mut p, m.importance.clamp(0.0, 1.0));
                 frames.push((WAL_OP_REMEMBER, p));
                 if let Some(vu) = m.valid_until_ms {
                     let mut pi = Vec::with_capacity(16 + m.id.len());
@@ -8252,20 +8709,20 @@ impl TrajectEdgeDb {
                     frames.push((WAL_OP_INVALIDATE_MEMORY, pi));
                 }
             }
-            if let Some(&idx) = memory_winners.get(&id_hash) {
-                memory_winner_orders[idx] = new_order;
+            if let Some(&idx) = memory_winners.get(&mid_hash) {
+                memory_orders[idx] = new_order;
             } else {
-                let idx = memory_winner_orders.len();
-                memory_winner_orders.push(new_order);
-                memory_winners.insert(id_hash, idx);
+                let idx = memory_orders.len();
+                memory_orders.push(new_order);
+                memory_winners.insert(mid_hash, idx);
             }
             memory_plan.push((src_i, content_blob, prior.is_some()));
         }
         drop(memory_winners);
-        drop(memory_winner_orders);
+        drop(memory_orders);
 
         // New knowledge-graph edges, deduplicated against the store and within the delta.
-        let mut pending_edges = Hash32Set::new();
+        let mut pending_edges: HashSet<[u8; 32]> = HashSet::new();
         let mut edge_plan: Vec<usize> = Vec::new();
         let mut edge_growth = 0usize;
         for (i, e) in delta.memory_edges.iter().enumerate() {
@@ -8769,8 +9226,7 @@ impl TrajectEdgeDb {
             .collect();
         heapsort_by(&mut sorted_edges, |a, b| a.cmp(b));
         sorted_edges.dedup();
-        let mut mem_keys: Vec<&str> = self.memories.keys().map(String::as_str).collect();
-        heapsort_ord(&mut mem_keys);
+        let mem_keys = self.memories.sorted_str_keys();
         let mut edge_pos = 0usize;
         for mk in mem_keys {
             let m = &self.memories[mk];
@@ -8781,10 +9237,10 @@ impl TrajectEdgeDb {
             while edge_pos < sorted_edges.len() && sorted_edges[edge_pos].0 == m.id.as_str() {
                 edge_pos += 1;
             }
-            let mut k = String::with_capacity(4 + m.id.len());
-            k.push_str("mem:");
-            k.push_str(&m.id);
-            entries.push((k, self.canonical_memory_hash(m, &sorted_edges[edge_start..edge_pos])));
+            entries.push((
+                concat2("mem:", &m.id),
+                self.canonical_memory_hash(m, &sorted_edges[edge_start..edge_pos]),
+            ));
         }
 
         ProllySyncTree::from_entries(entries)
@@ -8967,12 +9423,18 @@ impl TrajectEdgeDb {
                     .get_turn(&h)
                     .map_or(0, |t| t.approx_tokens);
                 let mut m = BTreeMap::new();
-                j_str(&mut m, "kind", "turn");
-                j_str(&mut m, "trace_id", trace_id);
-                j_str(&mut m, "tenant_id", tenant_id);
-                j_str(&mut m, "turn_hash", &hex_encode(&h));
-                m.insert(
-                    "parent_hash".into(),
+                j_strs(
+                    &mut m,
+                    &[
+                        ("kind", "turn"),
+                        ("trace_id", trace_id),
+                        ("tenant_id", tenant_id),
+                        ("turn_hash", &hex_encode(&h)),
+                    ],
+                );
+                j_set(
+                    &mut m,
+                    "parent_hash",
                     parent_hash.map_or(JsonValue::Null, |p| JsonValue::String(hex_encode(&p))),
                 );
                 j_int(&mut m, "approx_tokens", approx_tokens as i64);
@@ -8987,10 +9449,15 @@ impl TrajectEdgeDb {
                 let head = parse_hash32(head_str)?;
                 self.record_compaction_head(trace_id, tenant_id, head)?;
                 let mut m = BTreeMap::new();
-                j_str(&mut m, "kind", "head");
-                j_str(&mut m, "trace_id", trace_id);
-                j_str(&mut m, "tenant_id", tenant_id);
-                j_str(&mut m, "head_hash", &hex_encode(&head));
+                j_strs(
+                    &mut m,
+                    &[
+                        ("kind", "head"),
+                        ("trace_id", trace_id),
+                        ("tenant_id", tenant_id),
+                        ("head_hash", &hex_encode(&head)),
+                    ],
+                );
                 Ok(JsonValue::Object(m))
             }
             _ => Err(inv_arg("unsupported compaction record kind")),
@@ -9243,7 +9710,7 @@ impl TrajectEdgeDb {
                 .compaction_ledger
                 .entity_recall_for_edge(&e.edge_id, tenant_id)
             {
-                em.insert("entity_recall".into(), er.to_json());
+                j_set(&mut em, "entity_recall", er.to_json());
             }
             per_edge.push(JsonValue::Object(em));
         }
@@ -9254,32 +9721,39 @@ impl TrajectEdgeDb {
         };
         let recall_json = recall.to_json();
         let mut m = BTreeMap::new();
-        j_str(&mut m, "trace_id", trace_id);
-        j_str(&mut m, "tenant_id", tenant_id);
-        j_int(&mut m, "compaction_count", edges.len() as i64);
-        j_int(&mut m, "total_pre_tokens", total_pre_tokens as i64);
-        j_int(&mut m, "total_summary_tokens", total_summary_tokens as i64);
-        j_f64(&mut m, "compression_ratio", compression_ratio);
-        j_int(&mut m, "total_pre_entities", recall.total_pre_entities as i64);
-        j_f64(
+        j_strs(
             &mut m,
-            "entity_retention_ratio",
-            recall.entity_retention_ratio,
+            &[
+                ("trace_id", trace_id),
+                ("tenant_id", tenant_id),
+                ("prolly_root_hash", &hex_encode(&self.compaction_prolly_root_hash())),
+            ],
         );
-        j_f64(&mut m, "entity_drop_rate", recall.entity_drop_rate);
+        j_ints(
+            &mut m,
+            &[
+                ("compaction_count", edges.len() as i64),
+                ("total_pre_tokens", total_pre_tokens as i64),
+                ("total_summary_tokens", total_summary_tokens as i64),
+                ("total_pre_entities", recall.total_pre_entities as i64),
+            ],
+        );
+        j_f64s(
+            &mut m,
+            &[
+                ("compression_ratio", compression_ratio),
+                ("entity_retention_ratio", recall.entity_retention_ratio),
+                ("entity_drop_rate", recall.entity_drop_rate),
+            ],
+        );
         if let Some(p) = recall_json.get("preserved_entities") {
-            m.insert("preserved_entities".into(), p.clone());
+            j_set(&mut m, "preserved_entities", p.clone());
         }
         if let Some(d) = recall_json.get("dropped_entities") {
-            m.insert("dropped_entities".into(), d.clone());
+            j_set(&mut m, "dropped_entities", d.clone());
         }
-        m.insert("entity_recall".into(), recall_json);
-        m.insert("per_edge".into(), JsonValue::Array(per_edge));
-        j_str(
-            &mut m,
-            "prolly_root_hash",
-            &hex_encode(&self.compaction_prolly_root_hash()),
-        );
+        j_set(&mut m, "entity_recall", recall_json);
+        j_set(&mut m, "per_edge", JsonValue::Array(per_edge));
         Ok(JsonValue::Object(m))
     }
 
@@ -9719,8 +10193,9 @@ impl TrajectEdgeDb {
 
         let mut m = BTreeMap::new();
         j_bool(&mut m, "triggered", !events.is_empty());
-        m.insert(
-            "events".into(),
+        j_set(
+            &mut m,
+            "events",
             JsonValue::Array(events.iter().map(trigger_event_to_json).collect()),
         );
         j_ints(
@@ -9876,7 +10351,7 @@ impl TrajectEdgeDb {
         j_bool(&mut m, "encrypted", cfg.encryption_key.is_some());
         j_bool(&mut m, "compress_clips", cfg.compress_clips);
         let ids = self.flight_recorder.upload_queue().in_flight_clip_ids();
-        m.insert("in_flight_clip_ids".into(), j_str_arr(&ids));
+        j_set(&mut m, "in_flight_clip_ids", j_str_arr(&ids));
         if let Some(p) = self.flight_recorder.active_policy() {
             j_str(&mut m, "active_policy_id", &p.policy_id);
             j_int(&mut m, "active_policy_version", p.version as i64);
@@ -10263,17 +10738,28 @@ fn parse_trigger_condition_json(val: &JsonValue, depth: usize) -> Result<Trigger
 fn policy_summary_to_json(s: &PolicyDeploymentSummary) -> JsonValue {
     let mut m = BTreeMap::new();
     j_bool(&mut m, "ok", true);
-    j_str(&mut m, "policy_id", &s.policy_id);
-    m.insert(
-        "previous_version".into(),
+    j_strs(
+        &mut m,
+        &[
+            ("policy_id", &s.policy_id),
+            ("policy_hash", &hex_encode(&s.policy_hash)),
+        ],
+    );
+    j_set(
+        &mut m,
+        "previous_version",
         match s.previous_version {
             Some(v) => JsonValue::Int(v as i64),
             None => JsonValue::Null,
         },
     );
-    j_int(&mut m, "new_version", s.new_version as i64);
-    j_str(&mut m, "policy_hash", &hex_encode(&s.policy_hash));
-    j_int(&mut m, "rule_count", s.rule_count as i64);
+    j_ints(
+        &mut m,
+        &[
+            ("new_version", s.new_version as i64),
+            ("rule_count", s.rule_count as i64),
+        ],
+    );
     JsonValue::Object(m)
 }
 
@@ -10300,10 +10786,16 @@ fn trigger_event_to_json(ev: &TriggerEvent) -> JsonValue {
 pub(crate) fn frozen_clips_batch_to_json(clips: &[FrozenClip]) -> JsonValue {
     let total_sealed_bytes: usize = clips.iter().map(FrozenClip::sealed_len).sum();
     let mut m = BTreeMap::new();
-    j_int(&mut m, "clip_count", clips.len() as i64);
-    j_int(&mut m, "total_sealed_bytes", total_sealed_bytes as i64);
-    m.insert(
-        "clips".into(),
+    j_ints(
+        &mut m,
+        &[
+            ("clip_count", clips.len() as i64),
+            ("total_sealed_bytes", total_sealed_bytes as i64),
+        ],
+    );
+    j_set(
+        &mut m,
+        "clips",
         JsonValue::Array(clips.iter().map(frozen_clip_to_json).collect()),
     );
     JsonValue::Object(m)
@@ -10325,7 +10817,7 @@ fn frozen_clip_to_json(clip: &FrozenClip) -> JsonValue {
             ("tdfr_b64", &tdfr_b64),
         ],
     );
-    m.insert("trigger_rule_ids".into(), j_str_arr(&clip.trigger_rule_ids));
+    j_set(&mut m, "trigger_rule_ids", j_str_arr(&clip.trigger_rule_ids));
     j_ints(
         &mut m,
         &[
@@ -10349,7 +10841,7 @@ fn sort_sync_merkle_nodes(list: &mut [([u8; 32], &MerkleNode)]) {
     heapsort_by(list, |a, b| a.1.depth.cmp(&b.1.depth).then_with(|| a.0.cmp(&b.0)));
 }
 
-#[inline]
+#[inline(never)]
 fn heapsort_ord<T: Ord>(s: &mut [T]) {
     heapsort_by(s, Ord::cmp);
 }
@@ -10516,10 +11008,16 @@ impl ProllySyncSummary {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         j_str(&mut m, "root_hash", &hex_encode(&self.root_hash));
-        j_int(&mut m, "height", self.height as i64);
-        j_int(&mut m, "total_items", self.total_items as i64);
-        m.insert(
-            "children".into(),
+        j_ints(
+            &mut m,
+            &[
+                ("height", self.height as i64),
+                ("total_items", self.total_items as i64),
+            ],
+        );
+        j_set(
+            &mut m,
+            "children",
             JsonValue::Array(self.children.iter().map(ProllyNodeRef::to_json).collect()),
         );
         JsonValue::Object(m)
@@ -10571,27 +11069,32 @@ impl ProllyNodeDetail {
                 level,
                 children,
             } => {
-                j_str(&mut m, "hash", &hex_encode(hash));
-                j_str(&mut m, "kind", "internal");
+                j_strs(&mut m, &[("hash", &hex_encode(hash)), ("kind", "internal")]);
                 j_int(&mut m, "level", *level as i64);
-                m.insert(
-                    "children".into(),
+                j_set(
+                    &mut m,
+                    "children",
                     JsonValue::Array(children.iter().map(ProllyNodeRef::to_json).collect()),
                 );
             }
             Self::Leaf { hash, entries } => {
-                j_str(&mut m, "hash", &hex_encode(hash));
-                j_str(&mut m, "kind", "leaf");
+                j_strs(&mut m, &[("hash", &hex_encode(hash)), ("kind", "leaf")]);
                 j_int(&mut m, "level", 0);
-                m.insert(
-                    "entries".into(),
+                j_set(
+                    &mut m,
+                    "entries",
                     JsonValue::Array(
                         entries
                             .iter()
                             .map(|e| {
                                 let mut o = BTreeMap::new();
-                                j_str(&mut o, "key", &e.key);
-                                j_str(&mut o, "version_hash", &hex_encode(&e.version_hash));
+                                j_strs(
+                                    &mut o,
+                                    &[
+                                        ("key", &e.key),
+                                        ("version_hash", &hex_encode(&e.version_hash)),
+                                    ],
+                                );
                                 JsonValue::Object(o)
                             })
                             .collect(),
@@ -10759,7 +11262,8 @@ impl ProllySyncTree {
     /// Return bounded node details for requested hashes (deduplicated & capped against DoS).
     #[inline(never)]
     pub fn children_for_hashes(&self, parent_hashes: &[[u8; 32]]) -> Vec<ProllyNodeDetail> {
-        let mut seen = Hash32Set::with_capacity(parent_hashes.len().min(MAX_PROLLY_REQUEST_HASHES));
+        let mut seen: HashSet<[u8; 32]> =
+            HashSet::with_capacity(parent_hashes.len().min(MAX_PROLLY_REQUEST_HASHES));
         let mut out = Vec::new();
         let mut total_items_returned = 0usize;
 
@@ -11076,7 +11580,7 @@ fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
 fn write_f32_slice(out: &mut Vec<u8>, vals: &[f32]) {
     v_enc(vals.len() as u64, out);
     for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
+        write_f32(out, v);
     }
 }
 
@@ -11105,10 +11609,10 @@ fn encode_span_meta_wal(out: &mut Vec<u8>, meta: &EdgeSpanMeta) {
     write_opt_str(out, meta.tool_result.as_deref());
     write_opt_str(out, meta.status.as_deref());
     write_opt_str(out, meta.error_message.as_deref());
-    out.extend_from_slice(&meta.latency_ms.to_le_bytes());
+    write_f64(out, meta.latency_ms);
     v_enc(meta.input_tokens, out);
     v_enc(meta.output_tokens, out);
-    out.extend_from_slice(&meta.cost_usd.to_le_bytes());
+    write_f64(out, meta.cost_usd);
     write_opt_str(out, meta.output_text.as_deref());
     if meta.attrs.is_empty() {
         out.push(0u8);
@@ -11193,40 +11697,46 @@ fn encode_wal_span_payload(
 }
 
 #[inline(never)]
+pub(crate) fn j_set(m: &mut BTreeMap<String, JsonValue>, k: &str, v: JsonValue) {
+    m.insert(k.to_string(), v);
+}
+
+#[inline(never)]
 fn j_str_or_null(m: &mut BTreeMap<String, JsonValue>, k: &str, v: Option<&str>) {
-    m.insert(
-        k.to_string(),
+    j_set(
+        m,
+        k,
         v.map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
     );
 }
 
 #[inline(never)]
-pub(crate) fn j_opt_f64(v: &JsonValue, k: &str) -> f64 {
+fn j_opt_f64(v: &JsonValue, k: &str) -> f64 {
     v.get(k).and_then(JsonValue::as_f64).unwrap_or(0.0)
 }
 
 #[inline(never)]
 pub(crate) fn j_strs(m: &mut BTreeMap<String, JsonValue>, pairs: &[(&str, &str)]) {
     for &(k, v) in pairs {
-        m.insert(k.to_string(), JsonValue::String(v.to_string()));
+        j_str(m, k, v);
     }
 }
 
 #[inline(never)]
 pub(crate) fn j_str(m: &mut BTreeMap<String, JsonValue>, k: &str, v: &str) {
-    m.insert(k.to_string(), JsonValue::String(v.to_string()));
+    j_set(m, k, JsonValue::String(v.to_string()));
 }
 
 #[inline(never)]
 pub(crate) fn j_opt_str(m: &mut BTreeMap<String, JsonValue>, k: &str, v: &Option<String>) {
     if let Some(s) = v {
-        m.insert(k.to_string(), JsonValue::String(s.clone()));
+        j_str(m, k, s);
     }
 }
 
 #[inline(never)]
 pub(crate) fn j_int(m: &mut BTreeMap<String, JsonValue>, k: &str, v: i64) {
-    m.insert(k.to_string(), JsonValue::Int(v));
+    j_set(m, k, JsonValue::Int(v));
 }
 
 #[inline(never)]
@@ -11238,12 +11748,19 @@ pub(crate) fn j_ints(m: &mut BTreeMap<String, JsonValue>, pairs: &[(&str, i64)])
 
 #[inline(never)]
 pub(crate) fn j_f64(m: &mut BTreeMap<String, JsonValue>, k: &str, v: f64) {
-    m.insert(k.to_string(), JsonValue::Float(v));
+    j_set(m, k, JsonValue::Float(v));
+}
+
+#[inline(never)]
+pub(crate) fn j_f64s(m: &mut BTreeMap<String, JsonValue>, pairs: &[(&str, f64)]) {
+    for &(k, v) in pairs {
+        j_f64(m, k, v);
+    }
 }
 
 #[inline(never)]
 pub(crate) fn j_bool(m: &mut BTreeMap<String, JsonValue>, k: &str, v: bool) {
-    m.insert(k.to_string(), JsonValue::Bool(v));
+    j_set(m, k, JsonValue::Bool(v));
 }
 
 #[inline(never)]
@@ -11392,7 +11909,7 @@ impl EdgeSyncManifest {
             ("blob_hashes", &self.blob_hashes),
             ("memory_ids", &self.memory_ids),
         ] {
-            m.insert(k.to_string(), j_str_arr(v));
+            j_set(&mut m, k, j_str_arr(v));
         }
         j_int(&mut m, "sync_seq", self.sync_seq as i64);
         JsonValue::Object(m)
@@ -11431,16 +11948,16 @@ impl EdgeSyncDelta {
             j_int(&mut o, "raw_len", c.raw_len as i64);
             chunks.push(JsonValue::Object(o));
         }
-        m.insert("chunks".into(), JsonValue::Array(chunks));
+        j_set(&mut m, "chunks", JsonValue::Array(chunks));
         let mut blobs = Vec::with_capacity(self.blobs.len());
         for b in &self.blobs {
             let mut o = BTreeMap::new();
             j_str(&mut o, "hash", &b.hash);
             j_int(&mut o, "raw_len", b.raw_len as i64);
-            o.insert("chunk_hashes".into(), j_str_arr(&b.chunk_hashes));
+            j_set(&mut o, "chunk_hashes", j_str_arr(&b.chunk_hashes));
             blobs.push(JsonValue::Object(o));
         }
-        m.insert("blobs".into(), JsonValue::Array(blobs));
+        j_set(&mut m, "blobs", JsonValue::Array(blobs));
         let mut nodes = Vec::with_capacity(self.merkle_nodes.len());
         for n in &self.merkle_nodes {
             let mut o = BTreeMap::new();
@@ -11463,7 +11980,7 @@ impl EdgeSyncDelta {
             );
             nodes.push(JsonValue::Object(o));
         }
-        m.insert("merkle_nodes".into(), JsonValue::Array(nodes));
+        j_set(&mut m, "merkle_nodes", JsonValue::Array(nodes));
         let mut spans = Vec::with_capacity(self.spans.len());
         for s in &self.spans {
             let mut o = BTreeMap::new();
@@ -11498,11 +12015,10 @@ impl EdgeSyncDelta {
                     ("output_tokens", s.output_tokens as i64),
                 ],
             );
-            j_f64(&mut o, "latency_ms", s.latency_ms);
-            j_f64(&mut o, "cost_usd", s.cost_usd);
+            j_f64s(&mut o, &[("latency_ms", s.latency_ms), ("cost_usd", s.cost_usd)]);
             spans.push(JsonValue::Object(o));
         }
-        m.insert("spans".into(), JsonValue::Array(spans));
+        j_set(&mut m, "spans", JsonValue::Array(spans));
         let mut mems = Vec::with_capacity(self.memories.len());
         for mem in &self.memories {
             let mut o = BTreeMap::new();
@@ -11520,7 +12036,7 @@ impl EdgeSyncDelta {
                 for &v in emb {
                     ev.push(JsonValue::Float(v as f64));
                 }
-                o.insert("embedding".into(), JsonValue::Array(ev));
+                j_set(&mut o, "embedding", JsonValue::Array(ev));
             }
             j_ints(
                 &mut o,
@@ -11535,7 +12051,7 @@ impl EdgeSyncDelta {
             j_f64(&mut o, "importance", mem.importance as f64);
             mems.push(JsonValue::Object(o));
         }
-        m.insert("memories".into(), JsonValue::Array(mems));
+        j_set(&mut m, "memories", JsonValue::Array(mems));
         let mut edges = Vec::with_capacity(self.memory_edges.len());
         for e in &self.memory_edges {
             let mut o = BTreeMap::new();
@@ -11549,7 +12065,7 @@ impl EdgeSyncDelta {
             );
             edges.push(JsonValue::Object(o));
         }
-        m.insert("memory_edges".into(), JsonValue::Array(edges));
+        j_set(&mut m, "memory_edges", JsonValue::Array(edges));
         JsonValue::Object(m)
     }
 
@@ -11773,48 +12289,65 @@ pub(crate) fn parse_messages_arr(arr: &[JsonValue]) -> Vec<(String, String)> {
 }
 
 #[inline(never)]
+pub(crate) fn parse_span_meta_from_json(val: &JsonValue) -> EdgeSpanMeta {
+    EdgeSpanMeta {
+        span_id: j_opt_s(val, "span_id"),
+        parent_span_id: j_opt_s(val, "parent_span_id"),
+        name: j_opt_s(val, "name"),
+        kind: j_opt_s(val, "kind"),
+        model: j_opt_s(val, "model"),
+        tool_name: j_opt_s(val, "tool_name"),
+        tool_args: j_opt_s(val, "tool_args"),
+        tool_result: j_opt_s(val, "tool_result"),
+        status: j_opt_s(val, "status"),
+        error_message: j_opt_s(val, "error_message"),
+        timestamp_ms: j_u64(val, "timestamp_ms"),
+        latency_ms: j_opt_f64(val, "latency_ms"),
+        input_tokens: j_u64(val, "input_tokens"),
+        output_tokens: j_u64(val, "output_tokens"),
+        cost_usd: j_opt_f64(val, "cost_usd"),
+        output_text: j_opt_s(val, "output_text"),
+        attrs: val
+            .get("attrs")
+            .and_then(JsonValue::as_object)
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+#[inline(never)]
 pub(crate) fn parse_span_from_json(val: &JsonValue) -> Result<EdgeSpan> {
     let obj = val
         .as_object()
         .ok_or_else(|| inv_arg("span must be a JSON object"))?;
-    let mut span = EdgeSpan::default();
-    if let Some(s) = j_opt_s(val, "span_id") {
-        span.span_id = s;
-    }
-    if let Some(s) = j_opt_s(val, "trace_id") {
-        span.trace_id = s;
-    }
-    span.parent_span_id = j_opt_s(val, "parent_span_id");
-    if let Some(s) = j_opt_s(val, "name") {
-        span.name = s;
-    }
-    if let Some(s) = j_opt_s(val, "kind") {
-        span.kind = s;
-    }
-    span.model = j_opt_s(val, "model");
-    span.tool_name = j_opt_s(val, "tool_name");
-    span.tool_args = j_opt_s(val, "tool_args");
-    span.tool_result = j_opt_s(val, "tool_result");
-    if let Some(s) = j_opt_s(val, "status") {
-        span.status = s;
-    }
-    span.error_message = j_opt_s(val, "error_message");
-    span.timestamp_ms = j_u64(val, "timestamp_ms");
-    span.latency_ms = j_opt_f64(val, "latency_ms");
-    span.input_tokens = j_u64(val, "input_tokens");
-    span.output_tokens = j_u64(val, "output_tokens");
-    span.cost_usd = j_opt_f64(val, "cost_usd");
-    span.output_text = j_opt_s(val, "output_text");
-    if let Some(arr) = obj.get("messages").and_then(JsonValue::as_array) {
-        let msgs = parse_messages_arr(arr);
-        if !msgs.is_empty() {
-            span.messages = Some(msgs);
-        }
-    }
-    if let Some(attrs) = obj.get("attrs").and_then(JsonValue::as_object) {
-        span.attrs = attrs.clone();
-    }
-    Ok(span)
+    let meta = parse_span_meta_from_json(val);
+    let messages = obj
+        .get("messages")
+        .and_then(JsonValue::as_array)
+        .map(parse_messages_arr)
+        .filter(|m| !m.is_empty());
+    Ok(EdgeSpan {
+        span_id: meta.span_id.unwrap_or_default(),
+        trace_id: j_opt_s(val, "trace_id").unwrap_or_default(),
+        parent_span_id: meta.parent_span_id,
+        name: meta.name.unwrap_or_default(),
+        kind: meta.kind.unwrap_or_else(|| "llm".into()),
+        model: meta.model,
+        tool_name: meta.tool_name,
+        tool_args: meta.tool_args,
+        tool_result: meta.tool_result,
+        status: meta.status.unwrap_or_else(|| "ok".into()),
+        error_message: meta.error_message,
+        timestamp_ms: meta.timestamp_ms,
+        latency_ms: meta.latency_ms,
+        input_tokens: meta.input_tokens,
+        output_tokens: meta.output_tokens,
+        cost_usd: meta.cost_usd,
+        prompt_head_hash: None,
+        output_text: meta.output_text,
+        messages,
+        attrs: meta.attrs,
+    })
 }
 
 fn validate_vector(vec: &[f32]) -> Result<()> {
@@ -11924,29 +12457,76 @@ fn read_exact_slice<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a
     Ok(s)
 }
 
-#[inline]
-fn le_u32(s: &[u8]) -> u32 {
-    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+#[inline(never)]
+fn le_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
 }
 
-#[inline]
-fn le_u64(s: &[u8]) -> u64 {
-    u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+#[inline(never)]
+fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline(never)]
+fn le_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+#[inline(never)]
+fn decode_tdwf_header(buf: &[u8]) -> (u64, u8, usize, u32) {
+    (le_u64(buf, 4), buf[12], le_u32(buf, 13) as usize, le_u32(buf, 17))
+}
+
+#[inline(never)]
+fn tdwf_crc(hdr_4_17: &[u8], payload: &[u8]) -> u32 {
+    crc32c_append(crc32c(hdr_4_17), payload)
+}
+
+#[inline(never)]
+fn write_u64_le(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline(never)]
+fn write_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline(never)]
+fn write_f64(out: &mut Vec<u8>, v: f64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline(never)]
+fn write_hash(out: &mut Vec<u8>, h: &[u8; 32]) {
+    out.extend_from_slice(h);
 }
 
 #[inline(never)]
 fn read_u64_le(data: &[u8], pos: &mut usize) -> Result<u64> {
-    Ok(le_u64(read_exact_slice(data, pos, 8)?))
+    let s = read_exact_slice(data, pos, 8)?;
+    Ok(le_u64(s, 0))
 }
 
 #[inline(never)]
 fn read_f32(data: &[u8], pos: &mut usize) -> Result<f32> {
-    Ok(f32::from_bits(le_u32(read_exact_slice(data, pos, 4)?)))
+    let s = read_exact_slice(data, pos, 4)?;
+    Ok(f32::from_bits(le_u32(s, 0)))
 }
 
 #[inline(never)]
 fn read_f64(data: &[u8], pos: &mut usize) -> Result<f64> {
-    Ok(f64::from_bits(le_u64(read_exact_slice(data, pos, 8)?)))
+    let s = read_exact_slice(data, pos, 8)?;
+    Ok(f64::from_bits(le_u64(s, 0)))
 }
 
 #[inline(never)]
@@ -12176,16 +12756,15 @@ enum SqlTok {
     Ident(String),
     Str(String),
     Num(String),
-    Sym(String),
+    Sym(&'static str),
 }
 
 #[inline(never)]
 fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>> {
     let mut toks = Vec::new();
     let bytes = sql.as_bytes();
-    let len = bytes.len();
     let mut i = 0usize;
-    while i < len {
+    while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() || b == b';' {
             i += 1;
@@ -12196,10 +12775,10 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>> {
             let mut s = String::new();
             let mut seg = i;
             let mut closed = false;
-            while i < len {
+            while i < bytes.len() {
                 if bytes[i] == b'\'' {
                     s.push_str(&sql[seg..i]);
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                         s.push('\'');
                         i += 2;
                         seg = i;
@@ -12218,10 +12797,12 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>> {
             toks.push(SqlTok::Str(s));
             continue;
         }
-        if b.is_ascii_digit() || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+        if b.is_ascii_digit()
+            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
             let start = i;
             i += 1;
-            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
             toks.push(SqlTok::Num(sql[start..i].to_string()));
@@ -12230,19 +12811,40 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>> {
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
                 i += 1;
             }
             toks.push(SqlTok::Ident(sql[start..i].to_string()));
             continue;
         }
-        if i + 1 < len && matches!(&bytes[i..i + 2], b"!=" | b"<>" | b"<=" | b">=") {
-            toks.push(SqlTok::Sym(sql[i..i + 2].to_string()));
-            i += 2;
-            continue;
+        if i + 1 < bytes.len() {
+            let two = match (b, bytes[i + 1]) {
+                (b'!', b'=') => Some("!="),
+                (b'<', b'>') => Some("<>"),
+                (b'<', b'=') => Some("<="),
+                (b'>', b'=') => Some(">="),
+                _ => None,
+            };
+            if let Some(sym) = two {
+                toks.push(SqlTok::Sym(sym));
+                i += 2;
+                continue;
+            }
         }
-        if matches!(b, b'*' | b',' | b'(' | b')' | b'=' | b'<' | b'>') {
-            toks.push(SqlTok::Sym(sql[i..i + 1].to_string()));
+        let one = match b {
+            b'*' => Some("*"),
+            b',' => Some(","),
+            b'(' => Some("("),
+            b')' => Some(")"),
+            b'=' => Some("="),
+            b'<' => Some("<"),
+            b'>' => Some(">"),
+            _ => None,
+        };
+        if let Some(sym) = one {
+            toks.push(SqlTok::Sym(sym));
             i += 1;
             continue;
         }
@@ -12252,13 +12854,8 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>> {
 }
 
 #[inline(never)]
-fn is_kw(tok: Option<&SqlTok>, kw: &str) -> bool {
-    matches!(tok, Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case(kw))
-}
-
-#[inline(never)]
-fn eat_sym(toks: &[SqlTok], p: &mut usize, sym: &str) -> bool {
-    if matches!(toks.get(*p), Some(SqlTok::Sym(s)) if s == sym) {
+fn eat_kw(toks: &[SqlTok], p: &mut usize, kw: &str) -> bool {
+    if matches!(toks.get(*p), Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case(kw)) {
         *p += 1;
         true
     } else {
@@ -12267,7 +12864,17 @@ fn eat_sym(toks: &[SqlTok], p: &mut usize, sym: &str) -> bool {
 }
 
 #[inline(never)]
-fn take_ident(toks: &[SqlTok], p: &mut usize, msg: &str) -> Result<String> {
+fn eat_sym(toks: &[SqlTok], p: &mut usize, sym: &str) -> bool {
+    if matches!(toks.get(*p), Some(SqlTok::Sym(s)) if *s == sym) {
+        *p += 1;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(never)]
+fn expect_ident(toks: &[SqlTok], p: &mut usize, msg: &str) -> Result<String> {
     match toks.get(*p) {
         Some(SqlTok::Ident(s)) => {
             *p += 1;
@@ -12278,31 +12885,29 @@ fn take_ident(toks: &[SqlTok], p: &mut usize, msg: &str) -> Result<String> {
 }
 
 #[inline(never)]
-fn parse_sql_agg_call(toks: &[SqlTok], p: &mut usize, ident: &str) -> Result<(String, SqlAgg, String)> {
-    let agg_fn = parse_sql_agg(ident).ok_or_else(|| qparse("unsupported aggregate function"))?;
+fn parse_agg_tail(toks: &[SqlTok], p: &mut usize, fn_name: &str) -> Result<(String, String)> {
     let arg = if eat_sym(toks, p, "*") {
         "*".to_string()
     } else {
-        take_ident(toks, p, "expected '*' or column name inside aggregate")?
+        expect_ident(toks, p, "expected '*' or column name inside aggregate")?
     };
     if !eat_sym(toks, p, ")") {
         return Err(qparse("expected ')' after aggregate argument"));
     }
-    let mut lbl = ident.to_ascii_uppercase();
+    let mut lbl = fn_name.to_ascii_uppercase();
     lbl.push('(');
     lbl.push_str(&arg);
     lbl.push(')');
-    Ok((arg, agg_fn, lbl))
+    Ok((arg, lbl))
 }
 
 #[inline(never)]
 fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
     let toks = tokenize_sql(sql)?;
     let mut p = 0usize;
-    if !is_kw(toks.get(p), "SELECT") {
+    if !eat_kw(&toks, &mut p, "SELECT") {
         return Err(qparse("SQL query must start with SELECT"));
     }
-    p += 1;
 
     let mut select_star = false;
     let mut select_items = Vec::new();
@@ -12310,17 +12915,24 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
         select_star = true;
     } else {
         loop {
-            let ident = take_ident(&toks, &mut p, "expected column or aggregate in SELECT list")?;
+            let ident = expect_ident(&toks, &mut p, "expected column or aggregate in SELECT list")?;
             let (expr, agg, raw_label) = if eat_sym(&toks, &mut p, "(") {
-                let (arg, agg_fn, lbl) = parse_sql_agg_call(&toks, &mut p, &ident)?;
+                let agg_fn = match ident.to_ascii_uppercase().as_str() {
+                    "COUNT" => SqlAgg::Count,
+                    "SUM" => SqlAgg::Sum,
+                    "AVG" => SqlAgg::Avg,
+                    "MIN" => SqlAgg::Min,
+                    "MAX" => SqlAgg::Max,
+                    _ => return Err(qparse("unsupported aggregate function")),
+                };
+                let (arg, lbl) = parse_agg_tail(&toks, &mut p, &ident)?;
                 (arg, Some(agg_fn), lbl)
             } else {
                 (ident.clone(), None, ident)
             };
 
-            let alias = if is_kw(toks.get(p), "AS") {
-                p += 1;
-                Some(take_ident(&toks, &mut p, "expected alias after AS")?)
+            let alias = if eat_kw(&toks, &mut p, "AS") {
+                Some(expect_ident(&toks, &mut p, "expected alias after AS")?)
             } else {
                 None
             };
@@ -12337,41 +12949,34 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
         }
     }
 
-    if !is_kw(toks.get(p), "FROM") {
+    if !eat_kw(&toks, &mut p, "FROM") {
         return Err(qparse("expected FROM clause"));
     }
-    p += 1;
-    let table = take_ident(&toks, &mut p, "expected table name after FROM")?;
+    let table = expect_ident(&toks, &mut p, "expected table name after FROM")?;
 
     let mut where_clauses = Vec::new();
-    if is_kw(toks.get(p), "WHERE") {
-        p += 1;
+    if eat_kw(&toks, &mut p, "WHERE") {
         loop {
-            let col = take_ident(&toks, &mut p, "expected column name in WHERE predicate")?;
-            let (op, val) = if is_kw(toks.get(p), "IS") {
-                p += 1;
-                if is_kw(toks.get(p), "NOT") {
-                    p += 1;
-                    if !is_kw(toks.get(p), "NULL") {
+            let col = expect_ident(&toks, &mut p, "expected column name in WHERE predicate")?;
+            let (op, val) = if eat_kw(&toks, &mut p, "IS") {
+                if eat_kw(&toks, &mut p, "NOT") {
+                    if !eat_kw(&toks, &mut p, "NULL") {
                         return Err(qparse("expected NULL after IS NOT"));
                     }
-                    p += 1;
                     (SqlCmpOp::IsNotNull, JsonValue::Null)
-                } else if is_kw(toks.get(p), "NULL") {
-                    p += 1;
+                } else if eat_kw(&toks, &mut p, "NULL") {
                     (SqlCmpOp::IsNull, JsonValue::Null)
                 } else {
                     return Err(qparse("expected NULL or NOT NULL after IS"));
                 }
             } else {
-                let cmp = if is_kw(toks.get(p), "LIKE") {
-                    p += 1;
+                let cmp = if eat_kw(&toks, &mut p, "LIKE") {
                     SqlCmpOp::Like
                 } else {
                     match toks.get(p) {
                         Some(SqlTok::Sym(s)) => {
                             p += 1;
-                            match s.as_str() {
+                            match *s {
                                 "=" => SqlCmpOp::Eq,
                                 "!=" | "<>" => SqlCmpOp::Ne,
                                 "<" => SqlCmpOp::Lt,
@@ -12419,23 +13024,19 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
                 (cmp, lit)
             };
             where_clauses.push(SqlPred { col, op, val });
-            if is_kw(toks.get(p), "AND") {
-                p += 1;
-            } else {
+            if !eat_kw(&toks, &mut p, "AND") {
                 break;
             }
         }
     }
 
     let mut group_by = Vec::new();
-    if is_kw(toks.get(p), "GROUP") {
-        p += 1;
-        if !is_kw(toks.get(p), "BY") {
+    if eat_kw(&toks, &mut p, "GROUP") {
+        if !eat_kw(&toks, &mut p, "BY") {
             return Err(qparse("expected BY after GROUP"));
         }
-        p += 1;
         loop {
-            group_by.push(take_ident(&toks, &mut p, "expected column in GROUP BY")?);
+            group_by.push(expect_ident(&toks, &mut p, "expected column in GROUP BY")?);
             if !eat_sym(&toks, &mut p, ",") {
                 break;
             }
@@ -12443,33 +13044,27 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
     }
 
     let mut order_by = None;
-    if is_kw(toks.get(p), "ORDER") {
-        p += 1;
-        if !is_kw(toks.get(p), "BY") {
+    if eat_kw(&toks, &mut p, "ORDER") {
+        if !eat_kw(&toks, &mut p, "BY") {
             return Err(qparse("expected BY after ORDER"));
         }
-        p += 1;
-        let c = take_ident(&toks, &mut p, "expected column in ORDER BY")?;
+        let c = expect_ident(&toks, &mut p, "expected column in ORDER BY")?;
         let col = if eat_sym(&toks, &mut p, "(") {
-            parse_sql_agg_call(&toks, &mut p, &c)?.2
+            parse_agg_tail(&toks, &mut p, &c)?.1
         } else {
             c
         };
-        let desc = if is_kw(toks.get(p), "DESC") {
-            p += 1;
+        let desc = if eat_kw(&toks, &mut p, "DESC") {
             true
         } else {
-            if is_kw(toks.get(p), "ASC") {
-                p += 1;
-            }
+            let _ = eat_kw(&toks, &mut p, "ASC");
             false
         };
         order_by = Some((col, desc));
     }
 
     let mut limit = None;
-    if is_kw(toks.get(p), "LIMIT") {
-        p += 1;
+    if eat_kw(&toks, &mut p, "LIMIT") {
         match toks.get(p) {
             Some(SqlTok::Num(n)) => {
                 p += 1;
@@ -15592,6 +16187,1026 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_plaintext_wal_snapshot_pairing_and_sequence_continuity() {
+        // 1. Old snapshot (S1..S50) + newer post-checkpoint WAL (S101..S150) in level-2 pairing mode MUST FAIL CLOSED!
+        let mut db = TrajectEdgeDb::new();
+        db.set_edge_format_level(EDGE_FORMAT_LEVEL_WAL_PAIRING).unwrap();
+        db.bind_wal_identity();
+        db.enable_wal(true);
+        for i in 1..=50u64 {
+            db.ingest_span(EdgeSpan {
+                span_id: format!("sp-{i}"),
+                trace_id: "tr-pair".into(),
+                name: "step".into(),
+                timestamp_ms: i,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+        let snap_50 = db.to_bytes().unwrap();
+
+        for i in 51..=100u64 {
+            db.ingest_span(EdgeSpan {
+                span_id: format!("sp-{i}"),
+                trace_id: "tr-pair".into(),
+                name: "step".into(),
+                timestamp_ms: i,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+        let snap_100 = db.to_bytes().unwrap();
+
+        for i in 101..=150u64 {
+            db.ingest_span(EdgeSpan {
+                span_id: format!("sp-{i}"),
+                trace_id: "tr-pair".into(),
+                name: "step".into(),
+                timestamp_ms: i,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let wal_101_150 = db.export_wal_bytes();
+        assert_eq!(&wal_101_150[0..4], &EDGE_WAL_MAGIC);
+        assert_eq!(wal_101_150[4], EDGE_WAL_VERSION_PAIRED);
+        assert_eq!(&wal_101_150[5..9], &EDGE_WAL_PAIR_MAGIC);
+
+        // Replaying post-checkpoint WAL onto older snap_50 must fail with Corruption and 0 mutations!
+        let mut stale_probe = TrajectEdgeDb::from_bytes(&snap_50).unwrap();
+        let err = stale_probe.apply_wal_bytes(&wal_101_150).unwrap_err();
+        assert_eq!(err.error_code(), "ERR_CORRUPTION", "expected Corruption, got {err:?}");
+        assert_eq!(stale_probe.stats().spans, 50);
+
+        // Replaying the same WAL onto its exact matching snap_100 succeeds with all 150 spans!
+        let mut matched = TrajectEdgeDb::from_bytes(&snap_100).unwrap();
+        let rep = matched.apply_wal_bytes(&wal_101_150).unwrap();
+        assert_eq!(rep.frames_replayed, 50);
+        assert_eq!(matched.stats().spans, 150);
+
+        // 2. Foreign x.tedge.wal beside y.tedge MUST FAIL CLOSED!
+        let mut x = TrajectEdgeDb::new();
+        x.set_edge_format_level(EDGE_FORMAT_LEVEL_WAL_PAIRING).unwrap();
+        x.bind_wal_identity();
+        x.enable_wal(true);
+        for i in 1..=5u64 {
+            x.ingest_span(EdgeSpan {
+                span_id: format!("x-{i}"),
+                trace_id: "tr-x".into(),
+                name: "x".into(),
+                timestamp_ms: i,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        x.checkpoint().unwrap();
+        for i in 6..=10u64 {
+            x.ingest_span(EdgeSpan {
+                span_id: format!("x-{i}"),
+                trace_id: "tr-x".into(),
+                name: "x".into(),
+                timestamp_ms: i,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let x_wal = x.export_wal_bytes();
+
+        let mut y = TrajectEdgeDb::new();
+        y.set_edge_format_level(EDGE_FORMAT_LEVEL_WAL_PAIRING).unwrap();
+        y.bind_wal_identity();
+        y.enable_wal(true);
+        for i in 1..=5u64 {
+            y.ingest_span(EdgeSpan {
+                span_id: format!("y-{i}"),
+                trace_id: "tr-y".into(),
+                name: "y".into(),
+                timestamp_ms: i,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        y.checkpoint().unwrap();
+        let y_snap = y.to_bytes().unwrap();
+
+        let mut y_probe = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
+        let foreign_err = y_probe.apply_wal_bytes(&x_wal).unwrap_err();
+        assert_eq!(
+            foreign_err.error_code(),
+            "ERR_CORRUPTION",
+            "foreign WAL must fail closed, got {foreign_err:?}"
+        );
+        assert_eq!(y_probe.stats().spans, 5);
+
+        // 3. Even a foreign WAL whose seqs <= y.checkpoint_wal_seq must fail closed!
+        let mut x_fresh = TrajectEdgeDb::new();
+        x_fresh.set_edge_format_level(EDGE_FORMAT_LEVEL_WAL_PAIRING).unwrap();
+        x_fresh.bind_wal_identity();
+        x_fresh.enable_wal(true);
+        x_fresh
+            .ingest_span(EdgeSpan {
+                span_id: "x-low-1".into(),
+                trace_id: "tr-x".into(),
+                name: "x".into(),
+                timestamp_ms: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let x_low_wal = x_fresh.export_wal_bytes();
+        let mut y_probe2 = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
+        let low_err = y_probe2.apply_wal_bytes(&x_low_wal).unwrap_err();
+        assert_eq!(low_err.error_code(), "ERR_CORRUPTION", "{low_err:?}");
+
+        // 4. Legacy unpaired plaintext WAL with a sequence gap (seq 1 then seq 3) fails closed atomically!
+        let mut legacy_gap = Vec::new();
+        legacy_gap.extend_from_slice(&EDGE_WAL_MAGIC);
+        legacy_gap.push(EDGE_WAL_VERSION);
+        let mut single_src = TrajectEdgeDb::new();
+        single_src.enable_wal(true);
+        let _ = single_src.put_blob(b"frame-1").unwrap();
+        let _ = single_src.put_blob(b"frame-2").unwrap();
+        let _ = single_src.put_blob(b"frame-3").unwrap();
+        let full_wal = single_src.export_wal_bytes();
+        assert_eq!(full_wal[4], EDGE_WAL_VERSION);
+        // Extract raw TDWF frames after TEDW\x01
+        let mut off = 5;
+        let mut frames = Vec::new();
+        while off < full_wal.len() {
+            let plen = u32::from_le_bytes(full_wal[off + 13..off + 17].try_into().unwrap()) as usize;
+            let end = off + EDGE_WAL_FRAME_HEADER_BYTES + plen;
+            frames.push(&full_wal[off..end]);
+            off = end;
+        }
+        assert_eq!(frames.len(), 3);
+        legacy_gap.extend_from_slice(frames[0]);
+        legacy_gap.extend_from_slice(frames[2]); // skips seq 2!
+        let mut gap_probe = TrajectEdgeDb::new();
+        let gap_err = gap_probe.apply_wal_bytes(&legacy_gap).unwrap_err();
+        assert_eq!(gap_err.error_code(), "ERR_CORRUPTION", "{gap_err:?}");
+        assert_eq!(gap_probe.stats().blobs, 0, "atomic staging must not leak frame 1 on gap");
+
+        // 5. Legacy unpaired TEDW\x01 WAL beside an identity-bound level-2 snapshot:
+        //    - any LIVE frame (seq > checkpoint_wal_seq) MUST fail closed (ERR_CORRUPTION);
+        //    - purely STALE frames (seq <= checkpoint_wal_seq, 0 live frames, e.g. upgrade path)
+        //      succeed with 0 frames replayed.
+        let mut legacy_stale = Vec::new();
+        legacy_stale.extend_from_slice(&EDGE_WAL_MAGIC);
+        legacy_stale.push(EDGE_WAL_VERSION);
+        legacy_stale.extend_from_slice(frames[0]); // seq 1 <= y_snap ckpt 5
+        let mut y_probe3 = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
+        let stale_rep = y_probe3.apply_wal_bytes(&legacy_stale).unwrap();
+        assert_eq!(stale_rep.frames_replayed, 0);
+        assert_eq!(y_probe3.stats().spans, 5);
+
+        let mut empty_l2 = TrajectEdgeDb::new();
+        empty_l2.bind_wal_identity();
+        let empty_l2_snap = empty_l2.to_bytes().unwrap();
+        let mut empty_l2_probe = TrajectEdgeDb::from_bytes(&empty_l2_snap).unwrap();
+        let leg_live_err = empty_l2_probe.apply_wal_bytes(&legacy_stale).unwrap_err();
+        assert_eq!(leg_live_err.error_code(), "ERR_CORRUPTION", "{leg_live_err:?}");
+
+        let mut legacy_high = TrajectEdgeDb::new();
+        legacy_high.enable_wal(true);
+        for i in 1..=6u64 {
+            let _ = legacy_high.put_blob(format!("hi-{i}").as_bytes()).unwrap();
+        }
+        let legacy_high_wal = legacy_high.export_wal_bytes();
+        let mut y_probe4 = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
+        let leg_high_err = y_probe4.apply_wal_bytes(&legacy_high_wal).unwrap_err();
+        assert_eq!(leg_high_err.error_code(), "ERR_CORRUPTION", "{leg_high_err:?}");
+
+        // 6. TDWP header disguised under TEDW\x01 must be rejected!
+        let mut disguised = wal_101_150.clone();
+        disguised[4] = EDGE_WAL_VERSION;
+        let mut dis_probe = TrajectEdgeDb::from_bytes(&snap_100).unwrap();
+        let dis_err = dis_probe.apply_wal_bytes(&disguised).unwrap_err();
+        assert_eq!(dis_err.error_code(), "ERR_CORRUPTION", "{dis_err:?}");
+    }
+
+    #[test]
+    fn test_default_level_snapshot_and_wal_stay_legacy_compatible() {
+        let mut db = TrajectEdgeDb::new();
+        assert_eq!(db.edge_format_level(), EDGE_FORMAT_LEVEL_DEFAULT);
+        db.enable_wal(true);
+        db.ingest_span(EdgeSpan {
+            span_id: "l1-a".into(),
+            trace_id: "tr-l1".into(),
+            name: "step".into(),
+            timestamp_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let wal = db.export_wal_bytes();
+        assert_eq!(&wal[0..4], &EDGE_WAL_MAGIC);
+        assert_eq!(wal[4], EDGE_WAL_VERSION);
+        assert_ne!(wal.get(5..9), Some(EDGE_WAL_PAIR_MAGIC.as_slice()));
+
+        // Mid-WAL snapshot without checkpoint + more WAL frames -> lossless replay!
+        let snap_mid = db.to_bytes().unwrap();
+        db.ingest_span(EdgeSpan {
+            span_id: "l1-b".into(),
+            trace_id: "tr-l1".into(),
+            name: "step".into(),
+            timestamp_ms: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let wal_ab = db.export_wal_bytes();
+        let mut replayed = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
+        let rep = replayed.apply_wal_bytes(&wal_ab).unwrap();
+        assert_eq!(rep.frames_replayed, 1);
+        assert_eq!(replayed.stats().spans, 2);
+
+        // Checkpoint at level 1 must NOT emit field 15 (trailing fields 12-14 stay omitted).
+        db.checkpoint().unwrap();
+        assert_eq!(db.edge_format_level(), EDGE_FORMAT_LEVEL_DEFAULT);
+        let raw_after_ckpt = db.to_plaintext_raw(false, None).unwrap();
+        assert_eq!(db.wal_pair.db_id, 0);
+        assert!(!db.wal_pair.persist_db_id);
+        let round = TrajectEdgeDb::from_bytes(&db.to_bytes().unwrap()).unwrap();
+        assert_eq!(round.stats().spans, 2);
+        assert_eq!(round.wal_pair.db_id, 0);
+        assert_eq!(round.edge_format_level(), EDGE_FORMAT_LEVEL_DEFAULT);
+        let _ = raw_after_ckpt;
+
+        // Stale WAL from two checkpoints earlier with 0 live frames must succeed with 0 frames replayed.
+        db.checkpoint().unwrap();
+        let snap_2ckpt = db.to_bytes().unwrap();
+        let mut stale2 = TrajectEdgeDb::from_bytes(&snap_2ckpt).unwrap();
+        let srep = stale2.apply_wal_bytes(&wal_ab).unwrap();
+        assert_eq!(srep.frames_replayed, 0);
+        assert_eq!(stale2.stats().spans, 2);
+    }
+
+    #[test]
+    fn test_level2_mid_wal_snapshot_multi_epoch_stale_and_unlogged_setters() {
+        // 1. Mid-WAL snapshot without checkpoint followed by more WAL frames at level 2.
+        let mut db = TrajectEdgeDb::new();
+        db.bind_wal_identity();
+        db.enable_wal(true);
+        db.ingest_span(EdgeSpan {
+            span_id: "m-a".into(),
+            trace_id: "tr-m".into(),
+            name: "a".into(),
+            timestamp_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let snap_mid = db.to_bytes().unwrap();
+        db.ingest_span(EdgeSpan {
+            span_id: "m-b".into(),
+            trace_id: "tr-m".into(),
+            name: "b".into(),
+            timestamp_ms: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let wal_ab = db.export_wal_bytes();
+        let mut replayed = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
+        let rep = replayed.apply_wal_bytes(&wal_ab).unwrap();
+        assert_eq!(rep.frames_replayed, 1);
+        assert_eq!(replayed.stats().spans, 2);
+
+        // 2. WAL two checkpoint epochs behind with 0 live frames must succeed.
+        db.checkpoint().unwrap();
+        db.checkpoint().unwrap();
+        let snap_2ckpt = db.to_bytes().unwrap();
+        let mut stale2 = TrajectEdgeDb::from_bytes(&snap_2ckpt).unwrap();
+        let srep = stale2.apply_wal_bytes(&wal_ab).unwrap();
+        assert_eq!(srep.frames_replayed, 0);
+        assert_eq!(stale2.stats().spans, 2);
+
+        // 3. Unlogged config setters and zero timestamp_ms between open/checkpoint and first write.
+        let mut cfg = TrajectEdgeDb::from_bytes(&snap_2ckpt).unwrap();
+        cfg.enable_wal(true);
+        cfg.set_store_exact_f32(true);
+        cfg.set_max_sensor_frames(10);
+        cfg.ingest_span(EdgeSpan {
+            span_id: "m-c".into(),
+            trace_id: "tr-m".into(),
+            name: "c".into(),
+            timestamp_ms: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let cfg_wal = cfg.export_wal_bytes();
+        let mut cfg_reopen = TrajectEdgeDb::from_bytes(&snap_2ckpt).unwrap();
+        let crep = cfg_reopen.apply_wal_bytes(&cfg_wal).unwrap();
+        assert_eq!(crep.frames_replayed, 1);
+        assert_eq!(cfg_reopen.stats().spans, 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_native_plaintext_wal_rejects_foreign_and_stale_snapshot_pairs() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_plain_pair_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let seed_level2 = |p: &Path| {
+            let mut init = TrajectEdgeDb::new();
+            init.bind_wal_identity();
+            init.save_file(p).unwrap();
+        };
+
+        let x_snap = dir.join("x.tedge");
+        let x_wal = TrajectEdgeDb::wal_path_for(&x_snap);
+        let y_snap = dir.join("y.tedge");
+        let y_wal = TrajectEdgeDb::wal_path_for(&y_snap);
+        seed_level2(&x_snap);
+        seed_level2(&y_snap);
+
+        // Foreign WAL beside an empty persistent y.tedge must fail closed!
+        {
+            let mut x = TrajectEdgeDb::open_persistent(&x_snap).unwrap();
+            x.ingest_span(EdgeSpan {
+                span_id: "x-only-1".into(),
+                trace_id: "tr-x".into(),
+                name: "x".into(),
+                timestamp_ms: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        {
+            let _y = TrajectEdgeDb::open_persistent(&y_snap).unwrap();
+        }
+        let x_wal_bytes = fs::read(&x_wal).unwrap();
+        assert_eq!(x_wal_bytes[4], EDGE_WAL_VERSION_PAIRED);
+        fs::write(&y_wal, &x_wal_bytes).unwrap();
+        let err_empty_y = TrajectEdgeDb::open_persistent(&y_snap).unwrap_err();
+        assert_eq!(err_empty_y.error_code(), "ERR_CORRUPTION", "{err_empty_y:?}");
+        assert_eq!(
+            fs::read(&y_wal).unwrap(),
+            x_wal_bytes,
+            "rejected foreign WAL must not be truncated"
+        );
+
+        // Clear y.tedge.wal, populate & checkpoint y.tedge, then copy x.tedge.wal again -> still fails closed!
+        fs::write(&y_wal, b"").unwrap();
+        {
+            let mut y = TrajectEdgeDb::open_persistent(&y_snap).unwrap();
+            y.ingest_span(EdgeSpan {
+                span_id: "y-1".into(),
+                trace_id: "tr-y".into(),
+                name: "y".into(),
+                timestamp_ms: 20,
+                ..Default::default()
+            })
+            .unwrap();
+            y.checkpoint().unwrap();
+        }
+        fs::write(&y_wal, &x_wal_bytes).unwrap();
+        let err_pop_y = TrajectEdgeDb::open_persistent(&y_snap).unwrap_err();
+        assert_eq!(err_pop_y.error_code(), "ERR_CORRUPTION", "{err_pop_y:?}");
+
+        // Older snapshot (S1..S50) + newer post-checkpoint WAL (S101..S150) on native open_persistent -> fails closed!
+        let g_snap = dir.join("gap.tedge");
+        let g_wal = TrajectEdgeDb::wal_path_for(&g_snap);
+        seed_level2(&g_snap);
+        let old_snap_bytes;
+        let post_wal_bytes;
+        {
+            let mut g = TrajectEdgeDb::open_persistent(&g_snap).unwrap();
+            for i in 1..=50u64 {
+                g.ingest_span(EdgeSpan {
+                    span_id: format!("g-{i}"),
+                    trace_id: "tr-g".into(),
+                    name: "g".into(),
+                    timestamp_ms: i,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            g.checkpoint().unwrap();
+            old_snap_bytes = fs::read(&g_snap).unwrap();
+
+            for i in 51..=100u64 {
+                g.ingest_span(EdgeSpan {
+                    span_id: format!("g-{i}"),
+                    trace_id: "tr-g".into(),
+                    name: "g".into(),
+                    timestamp_ms: i,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            g.checkpoint().unwrap();
+
+            for i in 101..=150u64 {
+                g.ingest_span(EdgeSpan {
+                    span_id: format!("g-{i}"),
+                    trace_id: "tr-g".into(),
+                    name: "g".into(),
+                    timestamp_ms: i,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            post_wal_bytes = fs::read(&g_wal).unwrap();
+        }
+        // Overwrite snapshot with older S1..S50 while leaving post-checkpoint WAL S101..S150
+        fs::write(&g_snap, &old_snap_bytes).unwrap();
+        let gap_err = TrajectEdgeDb::open_persistent(&g_snap).unwrap_err();
+        assert_eq!(gap_err.error_code(), "ERR_CORRUPTION", "{gap_err:?}");
+        assert_eq!(
+            fs::read(&g_wal).unwrap(),
+            post_wal_bytes,
+            "rejected post-checkpoint WAL must not be truncated"
+        );
+
+        // Unlogged config setters between open and first write on native default level and level 2.
+        for (name, level2) in [("setter-l1.tedge", false), ("setter-l2.tedge", true)] {
+            let s_snap = dir.join(name);
+            if level2 {
+                seed_level2(&s_snap);
+            }
+            {
+                let mut s = TrajectEdgeDb::open_persistent(&s_snap).unwrap();
+                s.set_store_exact_f32(true);
+                s.set_max_sensor_frames(10);
+                s.ingest_span(EdgeSpan {
+                    span_id: "s-1".into(),
+                    trace_id: "tr-s".into(),
+                    name: "s".into(),
+                    timestamp_ms: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let reopened = TrajectEdgeDb::open_persistent(&s_snap).unwrap();
+            assert_eq!(reopened.stats().spans, 1, "case {name}");
+            assert_eq!(reopened.wal_stats().recovered_frames, 1, "case {name}");
+        }
+
+        // Native level-2 checkpoint -> post-checkpoint write -> reopen must succeed (no stale mid-WAL flag).
+        let ck_snap = dir.join("l2-ckpt-write.tedge");
+        seed_level2(&ck_snap);
+        {
+            let mut db = TrajectEdgeDb::open_persistent(&ck_snap).unwrap();
+            db.ingest_span(EdgeSpan {
+                span_id: "ck-1".into(),
+                trace_id: "tr-ck".into(),
+                name: "a".into(),
+                timestamp_ms: 1,
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkpoint().unwrap();
+            db.ingest_span(EdgeSpan {
+                span_id: "ck-2".into(),
+                trace_id: "tr-ck".into(),
+                name: "b".into(),
+                timestamp_ms: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        {
+            let mut reopened = TrajectEdgeDb::open_persistent(&ck_snap).unwrap();
+            assert_eq!(reopened.stats().spans, 2);
+            assert_eq!(reopened.wal_stats().recovered_frames, 1);
+            reopened.checkpoint().unwrap();
+            reopened
+                .ingest_span(EdgeSpan {
+                    span_id: "ck-3".into(),
+                    trace_id: "tr-ck".into(),
+                    name: "c".into(),
+                    timestamp_ms: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        {
+            let reopened2 = TrajectEdgeDb::open_persistent(&ck_snap).unwrap();
+            assert_eq!(reopened2.stats().spans, 3);
+            assert_eq!(reopened2.wal_stats().recovered_frames, 1);
+        }
+
+        // Default level-1 open_persistent on a new path keeps legacy TEDG (no field 15) and TEDW\x01 WAL,
+        // while level-2 WAL uses TEDW\x02 so older readers fail closed before truncating.
+        let v1_snap = dir.join("v1-compat.tedge");
+        let v1_wal = TrajectEdgeDb::wal_path_for(&v1_snap);
+        {
+            let mut db = TrajectEdgeDb::open_persistent(&v1_snap).unwrap();
+            assert_eq!(db.edge_format_level(), EDGE_FORMAT_LEVEL_DEFAULT);
+            db.ingest_span(EdgeSpan {
+                span_id: "v1-1".into(),
+                trace_id: "tr-v1".into(),
+                name: "s".into(),
+                timestamp_ms: 1,
+                ..Default::default()
+            })
+            .unwrap();
+            let wal_bytes = fs::read(&v1_wal).unwrap();
+            assert_eq!(&wal_bytes[0..4], &EDGE_WAL_MAGIC);
+            assert_eq!(wal_bytes[4], EDGE_WAL_VERSION);
+            assert_eq!(wal_bytes.get(5..9), Some(EDGE_WAL_FRAME_MAGIC.as_slice()));
+            db.checkpoint().unwrap();
+            assert_eq!(db.edge_format_level(), EDGE_FORMAT_LEVEL_DEFAULT);
+        }
+        let v1_snap_bytes = fs::read(&v1_snap).unwrap();
+        let v1_dec = TrajectEdgeDb::from_bytes(&v1_snap_bytes).unwrap();
+        assert_eq!(v1_dec.stats().spans, 1);
+        assert_eq!(v1_dec.edge_format_level(), EDGE_FORMAT_LEVEL_DEFAULT);
+        assert_eq!(v1_dec.wal_pair.db_id, 0);
+        assert!(!v1_dec.wal_pair.persist_db_id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_level2_mid_wal_reopen_new_wal_and_v112_upgrade_paths() {
+        // 1. Mid-WAL snapshot -> reopen with no live WAL -> write new frame -> reopen must succeed!
+        let mut db = TrajectEdgeDb::new();
+        db.bind_wal_identity();
+        db.enable_wal(true);
+        db.ingest_span(EdgeSpan {
+            span_id: "mid-1".into(),
+            trace_id: "tr-mid2".into(),
+            name: "a".into(),
+            timestamp_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let snap_mid = db.to_bytes().unwrap();
+
+        let mut reopened = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
+        reopened.enable_wal(true);
+        reopened.set_store_exact_f32(true);
+        reopened
+            .ingest_span(EdgeSpan {
+                span_id: "mid-2".into(),
+                trace_id: "tr-mid2".into(),
+                name: "b".into(),
+                timestamp_ms: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_b = reopened.export_wal_bytes();
+        assert_eq!(wal_b[4], EDGE_WAL_VERSION_PAIRED);
+
+        let mut reopened2 = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
+        let rep2 = reopened2.apply_wal_bytes(&wal_b).unwrap();
+        assert_eq!(rep2.frames_replayed, 1);
+        assert_eq!(reopened2.stats().spans, 2);
+
+        // Chained mid-WAL snapshot after replaying the new WAL -> write C -> reopen must also succeed!
+        reopened2.enable_wal(true);
+        let snap_mid2 = reopened2.to_bytes().unwrap();
+        reopened2
+            .ingest_span(EdgeSpan {
+                span_id: "mid-3".into(),
+                trace_id: "tr-mid2".into(),
+                name: "c".into(),
+                timestamp_ms: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_bc = reopened2.export_wal_bytes();
+        let mut reopened3 = TrajectEdgeDb::from_bytes(&snap_mid2).unwrap();
+        let rep3 = reopened3.apply_wal_bytes(&wal_bc).unwrap();
+        assert_eq!(rep3.frames_replayed, 1);
+        assert_eq!(reopened3.stats().spans, 3);
+
+        // 2. Legacy v1.12.0 level-1 DB with pending TEDW\x01 WAL upgraded via bind_wal_identity():
+        let mut legacy = TrajectEdgeDb::new();
+        legacy.enable_wal(true);
+        let snap_v1 = legacy.to_bytes().unwrap();
+        legacy
+            .ingest_span(EdgeSpan {
+                span_id: "upg-a".into(),
+                trace_id: "tr-upg".into(),
+                name: "a".into(),
+                timestamp_ms: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_v1 = legacy.export_wal_bytes();
+        assert_eq!(wal_v1[4], EDGE_WAL_VERSION);
+
+        // 2a. Open v1.12.0 snap+WAL -> bind_wal_identity -> saveToOpfs (no checkpoint, old TEDW\x01 WAL on disk) -> reopen!
+        let mut upg_a = TrajectEdgeDb::from_bytes(&snap_v1).unwrap();
+        assert_eq!(upg_a.apply_wal_bytes(&wal_v1).unwrap().frames_replayed, 1);
+        upg_a.enable_wal(true);
+        upg_a.bind_wal_identity();
+        let snap_v2_a = upg_a.to_bytes().unwrap();
+        let mut reopen_a = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
+        let rep_a = reopen_a.apply_wal_bytes(&wal_v1).unwrap();
+        assert_eq!(rep_a.frames_replayed, 0);
+        assert_eq!(reopen_a.stats().spans, 1);
+        // Subsequent write after reopening upgraded snapshot -> reopen must succeed!
+        reopen_a.enable_wal(true);
+        reopen_a
+            .ingest_span(EdgeSpan {
+                span_id: "upg-b".into(),
+                trace_id: "tr-upg".into(),
+                name: "b".into(),
+                timestamp_ms: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_v2_a = reopen_a.export_wal_bytes();
+        assert_eq!(wal_v2_a[4], EDGE_WAL_VERSION_PAIRED);
+        let mut reopen_a2 = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
+        assert_eq!(reopen_a2.apply_wal_bytes(&wal_v2_a).unwrap().frames_replayed, 1);
+        assert_eq!(reopen_a2.stats().spans, 2);
+
+        // 2b. Open v1.12.0 snap+WAL -> bind_wal_identity -> saveToOpfs -> write B -> saveWalToOpfs -> reopen!
+        upg_a
+            .ingest_span(EdgeSpan {
+                span_id: "upg-b2".into(),
+                trace_id: "tr-upg".into(),
+                name: "b2".into(),
+                timestamp_ms: 21,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_v2_b = upg_a.export_wal_bytes();
+        assert_eq!(wal_v2_b[4], EDGE_WAL_VERSION_PAIRED);
+        let mut reopen_b = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
+        assert_eq!(reopen_b.apply_wal_bytes(&wal_v2_b).unwrap().frames_replayed, 1);
+        assert_eq!(reopen_b.stats().spans, 2);
+
+        // 2c. Open v1.12.0 snap+WAL -> bind_wal_identity -> write B -> saveWalToOpfs (keep snap_v1 on disk) -> reopen!
+        let mut reopen_c = TrajectEdgeDb::from_bytes(&snap_v1).unwrap();
+        assert_eq!(reopen_c.apply_wal_bytes(&wal_v2_b).unwrap().frames_replayed, 2);
+        assert_eq!(reopen_c.stats().spans, 2);
+    }
+
+    /// Independent v1.12.0 wire-contract parser for plaintext `.tedge` snapshots (sections 0..=14,
+    /// rejecting any trailing field-15 bytes) and `.tedge.wal` streams (`TEDW\x01` + `TDWF` only,
+    /// rejecting `TEDW\x02` before reading or truncating frames).
+    fn v112_parse_plaintext_snapshot(bytes: &[u8]) -> Result<()> {
+        if bytes.len() < 14 || bytes[0..4] != EDGE_MAGIC {
+            return Err(corrupt("invalid .tedge magic bytes"));
+        }
+        let version = bytes[4];
+        if version != 1 && version != EDGE_VERSION {
+            return Err(corrupt("unsupported .tedge format version"));
+        }
+        let flags = bytes[5];
+        let raw_len = le_u32(bytes, 6) as usize;
+        let stored_crc = le_u32(bytes, 10);
+        let payload = &bytes[14..];
+        if crc32c(payload) != stored_crc {
+            return Err(corrupt("snapshot CRC32C checksum mismatch"));
+        }
+        let owned;
+        let raw: &[u8] = if flags & EDGE_FLAG_LZ4 != 0 {
+            owned = lz4::decompress(payload)?;
+            if owned.len() != raw_len {
+                return Err(corrupt("decompressed length mismatch"));
+            }
+            &owned
+        } else {
+            if payload.len() != raw_len {
+                return Err(corrupt("uncompressed length mismatch"));
+            }
+            payload
+        };
+        let mut pos = 0usize;
+        // 0. Header counters
+        let _ = v_dec(raw, &mut pos)?; // next_seq
+        let _ = read_u8(raw, &mut pos)?; // store_exact_f32
+        for _ in 0..8 {
+            let _ = v_dec(raw, &mut pos)?;
+        }
+        // 1. StringPool
+        let str_count = read_count(raw, &mut pos)?;
+        let _ = v_dec(raw, &mut pos)?;
+        let _ = v_dec(raw, &mut pos)?;
+        for _ in 0..str_count {
+            let _ = read_str(raw, &mut pos)?;
+        }
+        // 2. ChunkPool
+        let _ = v_dec(raw, &mut pos)?;
+        let _ = v_dec(raw, &mut pos)?;
+        let chunk_count = read_count(raw, &mut pos)?;
+        for _ in 0..chunk_count {
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_bytes(raw, &mut pos)?;
+        }
+        let blob_count = read_count(raw, &mut pos)?;
+        for _ in 0..blob_count {
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let ch_cnt = read_count(raw, &mut pos)?;
+            for _ in 0..ch_cnt {
+                let _ = read_hash(raw, &mut pos)?;
+            }
+        }
+        // 3. VectorPool
+        let _ = v_dec(raw, &mut pos)?;
+        let _ = v_dec(raw, &mut pos)?;
+        let vp_count = read_count(raw, &mut pos)?;
+        for _ in 0..vp_count {
+            let _ = read_hash(raw, &mut pos)?;
+            let dim = v_dec(raw, &mut pos)? as usize;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_bytes(raw, &mut pos)?;
+            let sb_len = read_count(raw, &mut pos)?;
+            for _ in 0..sb_len {
+                let _ = read_u64_le(raw, &mut pos)?;
+            }
+            if read_u8(raw, &mut pos)? != 0 {
+                for _ in 0..dim {
+                    let _ = read_f32(raw, &mut pos)?;
+                }
+            }
+        }
+        // 4. Merkle nodes
+        let mn_count = read_count(raw, &mut pos)?;
+        for _ in 0..mn_count {
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+        }
+        // 5. Cache-bust cliffs & trace_last_kv
+        let cliff_count = read_count(raw, &mut pos)?;
+        for _ in 0..cliff_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+        }
+        let kv_count = read_count(raw, &mut pos)?;
+        for _ in 0..kv_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+        }
+        // 6. Spans
+        let span_count = read_count(raw, &mut pos)?;
+        for _ in 0..span_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_opt_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_opt_u32(raw, &mut pos)?;
+            let _ = read_opt_u32(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+        }
+        // 7. Vectors
+        let vec_count = read_count(raw, &mut pos)?;
+        for _ in 0..vec_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+        }
+        // 8. Memories & edges
+        let mem_count = read_count(raw, &mut pos)?;
+        for _ in 0..mem_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            if read_u8(raw, &mut pos)? != 0 {
+                let _ = v_dec(raw, &mut pos)?;
+            }
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+        }
+        let edge_count = read_count(raw, &mut pos)?;
+        for _ in 0..edge_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_str(raw, &mut pos)?;
+        }
+        // 9. Frames
+        let frame_count = read_count(raw, &mut pos)?;
+        for _ in 0..frame_count {
+            let _ = read_hash(raw, &mut pos)?;
+            for _ in 0..4 {
+                let _ = v_dec(raw, &mut pos)?;
+            }
+            match read_u8(raw, &mut pos)? {
+                0 => {
+                    let _ = read_hash(raw, &mut pos)?;
+                }
+                1 => {
+                    let _ = read_hash(raw, &mut pos)?;
+                    let _ = read_hash(raw, &mut pos)?;
+                    let _ = v_dec(raw, &mut pos)?;
+                }
+                _ => return Err(corrupt("unknown frame encoding")),
+            }
+        }
+        // 10. Sensor frames
+        let sf_count = read_count(raw, &mut pos)?;
+        for _ in 0..sf_count {
+            for _ in 0..4 {
+                let _ = v_dec(raw, &mut pos)?;
+            }
+            let _ = read_u8(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_bytes(raw, &mut pos)?;
+        }
+        // 11..=14. Exact v1.12.0 tail (NO field 15)
+        if version >= 2 {
+            let _ = v_dec(raw, &mut pos)?; // 11. checkpoint_wal_seq
+            if pos < raw.len() {
+                let _ = v_dec(raw, &mut pos)?; // 12. wal_encryption_epoch
+            }
+            if pos < raw.len() {
+                let tecl_len = usize::try_from(v_dec(raw, &mut pos)?)
+                    .map_err(|_| corrupt("TECL length exceeds usize"))?;
+                let _ = read_exact_slice(raw, &mut pos, tecl_len)?; // 13. compaction_ledger
+            }
+            if pos < raw.len() {
+                let rec_len = usize::try_from(v_dec(raw, &mut pos)?)
+                    .map_err(|_| corrupt("invalid recorder length"))?;
+                let _ = read_exact_slice(raw, &mut pos, rec_len)?; // 14. flight_recorder
+            }
+        }
+        if pos != raw.len() {
+            return Err(corrupt("trailing unexpected bytes in .tedge snapshot"));
+        }
+        Ok(())
+    }
+
+    fn v112_parse_wal(bytes: &[u8]) -> Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if bytes.len() < 5 || bytes[0..4] != EDGE_WAL_MAGIC {
+            return Err(corrupt("invalid .tedge.wal magic bytes"));
+        }
+        if bytes[4] != EDGE_WAL_VERSION {
+            return Err(corrupt("unsupported .tedge.wal version"));
+        }
+        let mut pos = 5usize;
+        let mut frames = 0usize;
+        while pos < bytes.len() {
+            if bytes.len() - pos < EDGE_WAL_FRAME_HEADER_BYTES
+                || bytes[pos..pos + 4] != EDGE_WAL_FRAME_MAGIC
+            {
+                return Err(corrupt("unexpected WAL frame magic"));
+            }
+            let payload_len = le_u32(bytes, pos + 13) as usize;
+            let stored_crc = le_u32(bytes, pos + 17);
+            let payload_start = pos + EDGE_WAL_FRAME_HEADER_BYTES;
+            let frame_end = payload_start + payload_len;
+            if frame_end > bytes.len() {
+                return Err(corrupt("truncated WAL frame"));
+            }
+            let mut crc_buf = Vec::with_capacity(13 + payload_len);
+            crc_buf.extend_from_slice(&bytes[pos + 4..pos + 17]);
+            crc_buf.extend_from_slice(&bytes[payload_start..frame_end]);
+            if crc32c(&crc_buf) != stored_crc {
+                return Err(corrupt("WAL frame CRC mismatch"));
+            }
+            frames += 1;
+            pos = frame_end;
+        }
+        Ok(frames)
+    }
+
+    #[test]
+    fn test_v112_old_reader_wire_compatibility_and_fail_closed_on_level2() {
+        // 1. Default level-1 snapshots (fresh, mid-WAL, post-checkpoint) + TEDW\x01 WAL
+        //    MUST be 100% readable by an older v1.12.0 reader with zero field-15 bytes.
+        let mut l1 = TrajectEdgeDb::new();
+        l1.enable_wal(true);
+        v112_parse_plaintext_snapshot(&l1.to_bytes().unwrap())
+            .expect("v1.12.0 reader must accept fresh level-1 snapshot");
+        l1.ingest_span(EdgeSpan {
+            span_id: "compat-1".into(),
+            trace_id: "tr-compat".into(),
+            name: "s".into(),
+            timestamp_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let l1_mid_snap = l1.to_bytes().unwrap();
+        let l1_wal = l1.export_wal_bytes();
+        v112_parse_plaintext_snapshot(&l1_mid_snap)
+            .expect("v1.12.0 reader must accept mid-WAL level-1 snapshot");
+        assert_eq!(
+            v112_parse_wal(&l1_wal).expect("v1.12.0 reader must accept level-1 TEDW\\x01 WAL"),
+            1
+        );
+        l1.checkpoint().unwrap();
+        let l1_ckpt_snap = l1.to_bytes().unwrap();
+        v112_parse_plaintext_snapshot(&l1_ckpt_snap)
+            .expect("v1.12.0 reader must accept post-checkpoint level-1 snapshot");
+
+        // 2. Opt-in level-2 snapshots (both post-checkpoint and mid-WAL) and TEDW\x02 WAL
+        //    MUST fail closed on an older v1.12.0 reader (never silently dropping frames).
+        let mut l2 = TrajectEdgeDb::new();
+        l2.bind_wal_identity();
+        l2.enable_wal(true);
+        let l2_ckpt_snap = l2.to_bytes().unwrap();
+        let snap_err = v112_parse_plaintext_snapshot(&l2_ckpt_snap).unwrap_err();
+        assert_eq!(snap_err.error_code(), "ERR_CORRUPTION", "{snap_err:?}");
+        assert!(
+            snap_err.to_string().contains("trailing unexpected bytes"),
+            "v1.12.0 reader must fail closed on level-2 snapshot field 15: {snap_err}"
+        );
+
+        l2.ingest_span(EdgeSpan {
+            span_id: "compat-2".into(),
+            trace_id: "tr-compat".into(),
+            name: "s2".into(),
+            timestamp_ms: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let l2_mid_snap = l2.to_bytes().unwrap();
+        let mid_err = v112_parse_plaintext_snapshot(&l2_mid_snap).unwrap_err();
+        assert_eq!(mid_err.error_code(), "ERR_CORRUPTION", "{mid_err:?}");
+        assert!(
+            mid_err.to_string().contains("trailing unexpected bytes"),
+            "v1.12.0 reader must fail closed on mid-WAL level-2 snapshot: {mid_err}"
+        );
+
+        let l2_wal = l2.export_wal_bytes();
+        let wal_err = v112_parse_wal(&l2_wal).unwrap_err();
+        assert_eq!(wal_err.error_code(), "ERR_CORRUPTION", "{wal_err:?}");
+        assert!(
+            wal_err.to_string().contains("unsupported .tedge.wal version"),
+            "v1.12.0 reader must fail closed on TEDW\\x02 before frame replay/truncation: {wal_err}"
+        );
+
+        // 3. Native default open_persistent() stays v1.12.0-readable across writes and checkpoints.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_v112_compat_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let snap_path = dir.join("legacy.tedge");
+            let wal_path = TrajectEdgeDb::wal_path_for(&snap_path);
+            {
+                let mut db = TrajectEdgeDb::open_persistent(&snap_path).unwrap();
+                db.ingest_span(EdgeSpan {
+                    span_id: "nat-1".into(),
+                    trace_id: "tr-nat".into(),
+                    name: "s".into(),
+                    timestamp_ms: 10,
+                    ..Default::default()
+                })
+                .unwrap();
+                let wal_bytes = fs::read(&wal_path).unwrap();
+                assert_eq!(
+                    v112_parse_wal(&wal_bytes)
+                        .expect("v1.12.0 reader must accept native default WAL"),
+                    1
+                );
+                db.checkpoint().unwrap();
+            }
+            let snap_bytes = fs::read(&snap_path).unwrap();
+            v112_parse_plaintext_snapshot(&snap_bytes)
+                .expect("v1.12.0 reader must accept native default checkpoint snapshot");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
