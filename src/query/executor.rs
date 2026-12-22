@@ -6092,6 +6092,9 @@ fn enforce_explain_table_access(
             )));
         }
         if bare == "query_log"
+            && role.can_admin
+            && !role.allowed_tables.contains("query_log")
+            && !role.allowed_tables.contains("system.query_log")
             && !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
             )
@@ -6160,17 +6163,27 @@ fn enforce_explain_table_access(
             role.role_name, effective_lower
         )));
     }
-    if !crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
-    ) && (matches!(tref, TableRef::QueryLog)
-        || matches!(
-            effective_lower,
-            "query_log" | "system.query_log" | "system.processes"
+    let has_explicit_tbl_grant = role.allowed_tables.contains(&table_lower)
+        || raw_lower
+            .as_deref()
+            .is_some_and(|rl| role.allowed_tables.contains(rl))
+        || (matches!(tref, TableRef::QueryLog)
+            && (role.allowed_tables.contains("query_log")
+                || role.allowed_tables.contains("system.query_log")));
+    if role.can_admin
+        && !has_explicit_tbl_grant
+        && !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
         )
-        || matches!(
-            table_lower.as_str(),
-            "query_log" | "system.query_log" | "system.processes"
-        ))
+        && (matches!(tref, TableRef::QueryLog)
+            || matches!(
+                effective_lower,
+                "query_log" | "system.query_log" | "system.processes"
+            )
+            || matches!(
+                table_lower.as_str(),
+                "query_log" | "system.query_log" | "system.processes"
+            ))
         && guard
             .all_policies_effective()?
             .iter()
@@ -32776,7 +32789,11 @@ fn execute_select_leaf_inner(
                     role.role_name, bare
                 )));
             }
-            if bare == "query_log"
+            if !role.is_superuser
+                && bare == "query_log"
+                && role.can_admin
+                && !role.allowed_tables.contains("query_log")
+                && !role.allowed_tables.contains("system.query_log")
                 && !crate::cluster::apply_level::replicated_apply_below(
                     crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
                 )

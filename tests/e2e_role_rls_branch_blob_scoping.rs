@@ -3361,24 +3361,42 @@ fn non_admin_rls_role_with_explicit_query_log_grant_keeps_access() {
     })
     .unwrap();
 
-    // Non-admin RLS role with explicit grant continues to succeed (v1.12.0 compatibility).
-    assert!(db.query_as_role("SHOW QUERIES", Some("ta_ql")).is_ok());
-    assert!(db
-        .query_as_role("SELECT count() FROM query_log", Some("ta_ql"))
-        .is_ok());
-    assert!(db
-        .query_as_role("SELECT count() FROM system.query_log", Some("ta_ql"))
-        .is_ok());
-    assert!(db
-        .query_as_role("SELECT count() FROM system.processes", Some("ta_ql"))
-        .is_ok());
+    // Non-admin RLS role with explicit grant continues to succeed across SELECT, SHOW QUERIES,
+    // EXPLAIN / EXPLAIN ANALYZE / EXPLAIN ESTIMATE, and CTE-shadowed query_log (v1.12.0 compat).
+    for ok_sql in [
+        "SHOW QUERIES",
+        "SELECT count() FROM query_log",
+        "SELECT count() FROM system.query_log",
+        "SELECT count() FROM system.processes",
+        "EXPLAIN SELECT count() FROM query_log",
+        "EXPLAIN ANALYZE SELECT count() FROM query_log",
+        "EXPLAIN ESTIMATE SELECT count() FROM query_log",
+        "EXPLAIN SELECT count() FROM system.query_log",
+        "EXPLAIN SELECT count() FROM system.processes",
+        "WITH query_log AS (SELECT 1 AS x) SELECT * FROM query_log",
+        "EXPLAIN WITH query_log AS (SELECT 1 AS x) SELECT * FROM query_log",
+    ] {
+        assert!(
+            db.query_as_role(ok_sql, Some("ta_ql")).is_ok(),
+            "non-admin RLS role with explicit grant must succeed on `{ok_sql}`: {:?}",
+            db.query_as_role(ok_sql, Some("ta_ql"))
+        );
+    }
 
-    // RLS-bound can_admin role without explicit grant is refused with PermissionDenied.
+    // RLS-bound can_admin role without explicit grant is refused with PermissionDenied across
+    // SELECT, SHOW, KILL, EXPLAIN variants, and CTE-shadowed query_log.
     for sql in [
         "SHOW QUERIES",
         "SELECT count() FROM query_log",
         "SELECT count() FROM system.query_log",
         "SELECT count() FROM system.processes",
+        "EXPLAIN SELECT count() FROM query_log",
+        "EXPLAIN ANALYZE SELECT count() FROM query_log",
+        "EXPLAIN ESTIMATE SELECT count() FROM query_log",
+        "EXPLAIN SELECT count() FROM system.query_log",
+        "EXPLAIN SELECT count() FROM system.processes",
+        "WITH query_log AS (SELECT 1 AS x) SELECT * FROM query_log",
+        "EXPLAIN WITH query_log AS (SELECT 1 AS x) SELECT * FROM query_log",
         "SHOW PROCESSES",
         "KILL QUERY WHERE query_id = 'none'",
     ] {
@@ -3390,4 +3408,141 @@ fn non_admin_rls_role_with_explicit_query_log_grant_keeps_access() {
             "expected PermissionDenied on `{sql}`, got: {err:?}"
         );
     }
+}
+
+// =============================================================================
+// 15. Fast-agg caller context propagates distinct active_actor & active_database
+// =============================================================================
+
+#[test]
+fn fast_agg_propagates_distinct_active_actor_and_active_database() {
+    let dir = DirGuard::new("fast_agg_actor_db");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let ops_key = "fa-ops-key-0123456789";
+
+    db.create_role(RoleDef {
+        role_name: "ops".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(ops_key.into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.query("CREATE DATABASE analytics").unwrap();
+    db.query("CREATE TABLE default.t1 (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO default.t1 VALUES (1), (2)").unwrap();
+
+    // Principal whose authenticated actor ("alice@corp.io") differs from its resolved RBAC role
+    // ("ops") and whose active database ("analytics") differs from "default".
+    let mut alice_principal = authenticate_http_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".into(), format!("Bearer {ops_key}"))]),
+            body: Vec::new(),
+        },
+    )
+    .unwrap();
+    alice_principal.actor = "alice@corp.io".into();
+
+    // Derived projection: currentUser() returns distinct active_actor ("alice@corp.io"), NOT "ops".
+    let r1 = db
+        .execute_sql_with_database_and_role(
+            "SELECT currentUser() AS u, count() AS n FROM default.t1",
+            Some("analytics"),
+            &alice_principal,
+        )
+        .unwrap();
+    assert_eq!(
+        r1.rows,
+        vec![vec![
+            JsonValue::String("alice@corp.io".into()),
+            JsonValue::Int(2)
+        ]],
+        "fast-agg currentUser() must return active_actor: {:?}",
+        r1.rows
+    );
+
+    // Wrapped derived projection: upper(currentUser()) returns "ALICE@CORP.IO".
+    let r2 = db
+        .execute_sql_with_database_and_role(
+            "SELECT upper(currentUser()) AS u, count() AS n FROM default.t1",
+            Some("analytics"),
+            &alice_principal,
+        )
+        .unwrap();
+    assert_eq!(
+        r2.rows,
+        vec![vec![
+            JsonValue::String("ALICE@CORP.IO".into()),
+            JsonValue::Int(2)
+        ]],
+        "fast-agg upper(currentUser()) must return uppercased active_actor: {:?}",
+        r2.rows
+    );
+
+    // HAVING: matches active_actor ("alice@corp.io"), rejects bare role ("ops").
+    let r3 = db
+        .execute_sql_with_database_and_role(
+            "SELECT count() AS n FROM default.t1 HAVING currentUser() = 'alice@corp.io'",
+            Some("analytics"),
+            &alice_principal,
+        )
+        .unwrap();
+    assert_eq!(r3.rows, vec![vec![JsonValue::Int(2)]]);
+    let r3_neg = db
+        .execute_sql_with_database_and_role(
+            "SELECT count() AS n FROM default.t1 HAVING currentUser() = 'ops'",
+            Some("analytics"),
+            &alice_principal,
+        )
+        .unwrap();
+    assert!(
+        r3_neg.rows.is_empty(),
+        "fast-agg HAVING currentUser() = 'ops' must return 0 rows when actor is alice@corp.io: {:?}",
+        r3_neg.rows
+    );
+
+    // Non-default active_database: currentDatabase() returns "analytics" in both projection & HAVING.
+    let r4 = db
+        .execute_sql_with_database_and_role(
+            "SELECT currentDatabase() AS db, count() AS n FROM default.t1",
+            Some("analytics"),
+            &alice_principal,
+        )
+        .unwrap();
+    assert_eq!(
+        r4.rows,
+        vec![vec![
+            JsonValue::String("analytics".into()),
+            JsonValue::Int(2)
+        ]],
+        "fast-agg currentDatabase() must return active_database 'analytics': {:?}",
+        r4.rows
+    );
+    let r4_hav = db
+        .execute_sql_with_database_and_role(
+            "SELECT count() AS n FROM default.t1 HAVING currentDatabase() = 'analytics'",
+            Some("analytics"),
+            &alice_principal,
+        )
+        .unwrap();
+    assert_eq!(r4_hav.rows, vec![vec![JsonValue::Int(2)]]);
+    let r4_neg = db
+        .execute_sql_with_database_and_role(
+            "SELECT count() AS n FROM default.t1 HAVING currentDatabase() = 'default'",
+            Some("analytics"),
+            &alice_principal,
+        )
+        .unwrap();
+    assert!(
+        r4_neg.rows.is_empty(),
+        "fast-agg HAVING currentDatabase() = 'default' must return 0 rows in 'analytics': {:?}",
+        r4_neg.rows
+    );
 }
