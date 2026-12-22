@@ -18,7 +18,9 @@ use crate::crypto::aead::KeyRing;
 use crate::crypto::crc32c::crc32c;
 use crate::error::{DbError, Result};
 use crate::memory::MemoryRecord;
-use crate::model::eval::{DatasetSnapshot, EvalScore, Experiment, ReplayCheckpoint, ScoreSource};
+use crate::model::eval::{
+    DatasetItem, DatasetSnapshot, EvalScore, Experiment, ReplayCheckpoint, ScoreSource,
+};
 use crate::model::ids::{SpanId, TraceId, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID};
 use crate::model::rl::{PolicyGeneration, RlSignal};
 use crate::multimodal::{
@@ -36,6 +38,7 @@ use crate::streaming::TriggerDef;
 const TSST_MAGIC: &[u8; 4] = b"TSST";
 const MAX_SST_META_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const SCORE_NS_PREFIX: &str = "1:";
+pub(crate) const DATASET_NS_PREFIX: &str = "2:";
 const TRACK_NS_PREFIX: &str = "20:";
 const CHUNK_NS_PREFIX: &str = "21:";
 const MAX_EXACT_ZM_CARDINALITY: usize = 2_048;
@@ -585,34 +588,277 @@ impl LsmNamespace {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum PurgeTarget<'a> {
-    User(&'a str),
+/// Validated GDPR purge target. Empty user identities and zero trace IDs are refused on
+/// construction so unattributed rows can never be matched by an empty owner.
+#[derive(Clone)]
+pub(crate) struct PurgeTarget<'a>(PurgeTargetKind<'a>);
+
+#[derive(Clone)]
+enum PurgeTargetKind<'a> {
+    User {
+        user_id: &'a str,
+        exclusive_traces: HashSet<TraceId>,
+        erased_spans: HashSet<(TraceId, SpanId)>,
+    },
+    /// Legacy user target matching strictly `user_id == uid` on legacy Eval LSM namespaces only
+    /// (zero trace-link expansion, never matches `Dataset`, `PlanGraph`, `SensorFrame`, `RlSignal`,
+    /// or `Experiment`). Used only for Multi-Raft apply below `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`
+    /// and legacy V1/V2 WAL replay / erasure-ledger compatibility.
+    LegacyUser(&'a str),
     Trace(TraceId),
+    /// Legacy trace target accepting any `TraceId` (including `TraceId::ZERO`) on legacy Eval LSM
+    /// namespaces only (`Score`, `Memory`, `MediaAsset`, `ComputerAction`, `VoiceSession`,
+    /// `VoiceTurn`, `MediaTrack`, `MediaChunk`). Used below `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`
+    /// and on legacy WAL / erasure-ledger replay so `PURGE TRACE '0000...0000'` matches `dev`.
+    LegacyTrace(TraceId),
 }
 
-impl PurgeTarget<'_> {
-    fn matches(self, user_id: &str, trace_id: Option<TraceId>) -> bool {
-        match self {
-            Self::User(uid) => user_id == uid,
-            Self::Trace(tid) => trace_id == Some(tid),
+impl<'a> PurgeTarget<'a> {
+    pub(crate) fn legacy_user(user_id: &'a str) -> Self {
+        Self(PurgeTargetKind::LegacyUser(user_id))
+    }
+
+    pub(crate) fn legacy_trace(trace_id: TraceId) -> Self {
+        Self(PurgeTargetKind::LegacyTrace(trace_id))
+    }
+
+    pub(crate) fn user_with_links(
+        user_id: &'a str,
+        mut exclusive_traces: HashSet<TraceId>,
+        mut erased_spans: HashSet<(TraceId, SpanId)>,
+    ) -> Result<Self> {
+        if user_id.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "DELETE USER requires a non-empty user_id".into(),
+            ));
         }
+        exclusive_traces.remove(&TraceId::ZERO);
+        erased_spans.retain(|(tid, sid)| !tid.is_zero() && !sid.is_zero());
+        Ok(Self(PurgeTargetKind::User {
+            user_id,
+            exclusive_traces,
+            erased_spans,
+        }))
+    }
+
+    pub(crate) fn trace(trace_id: TraceId) -> Result<Self> {
+        if trace_id.is_zero() {
+            return Err(DbError::InvalidArgument(
+                "PURGE TRACE requires a non-zero trace_id".into(),
+            ));
+        }
+        Ok(Self(PurgeTargetKind::Trace(trace_id)))
+    }
+
+    fn matches_user_or_trace(&self, user_id: &str, trace_id: Option<TraceId>) -> bool {
+        match &self.0 {
+            PurgeTargetKind::User {
+                user_id: uid,
+                exclusive_traces,
+                ..
+            } => {
+                if !user_id.is_empty() {
+                    user_id == *uid
+                } else {
+                    trace_id.is_some_and(|tid| !tid.is_zero() && exclusive_traces.contains(&tid))
+                }
+            }
+            PurgeTargetKind::LegacyUser(uid) => user_id == *uid,
+            PurgeTargetKind::Trace(tid) => trace_id.is_some_and(|t| !t.is_zero() && t == *tid),
+            PurgeTargetKind::LegacyTrace(tid) => trace_id == Some(*tid),
+        }
+    }
+
+    fn matches_trace(&self, trace_id: TraceId) -> bool {
+        if trace_id.is_zero() {
+            return false;
+        }
+        match &self.0 {
+            PurgeTargetKind::User {
+                exclusive_traces, ..
+            } => exclusive_traces.contains(&trace_id),
+            PurgeTargetKind::LegacyUser(_) | PurgeTargetKind::LegacyTrace(_) => false,
+            PurgeTargetKind::Trace(tid) => trace_id == *tid,
+        }
+    }
+
+    fn matches_trace_or_span(&self, trace_id: TraceId, span_id: Option<SpanId>) -> bool {
+        if trace_id.is_zero() {
+            return false;
+        }
+        match &self.0 {
+            PurgeTargetKind::User {
+                exclusive_traces,
+                erased_spans,
+                ..
+            } => {
+                exclusive_traces.contains(&trace_id)
+                    || span_id.is_some_and(|sid| !sid.is_zero() && erased_spans.contains(&(trace_id, sid)))
+            }
+            PurgeTargetKind::LegacyUser(_) | PurgeTargetKind::LegacyTrace(_) => false,
+            PurgeTargetKind::Trace(tid) => trace_id == *tid,
+        }
+    }
+
+    fn matches_sensor_frame(&self, frame: &SensorFrame) -> bool {
+        if let PurgeTargetKind::User { user_id, .. } = &self.0
+            && let Some(owner) = frame.attributes.get("user_id").and_then(JsonValue::as_str)
+            && !owner.is_empty()
+        {
+            return owner == *user_id;
+        }
+        self.matches_trace(frame.trace_id)
+    }
+
+    /// Dataset items match ONLY through a real non-zero `source_trace_id`, never an empty owner.
+    fn matches_dataset_item(&self, item: &DatasetItem) -> bool {
+        let Some(tid) = item.source_trace_id.filter(|t| !t.is_zero()) else {
+            return false;
+        };
+        self.matches_trace_or_span(tid, item.source_span_id)
+    }
+
+    fn matches_experiment(&self, exp: &Experiment) -> bool {
+        if let PurgeTargetKind::User { user_id, .. } = &self.0
+            && let Some(owner) = exp.config.get("user_id").and_then(JsonValue::as_str)
+            && !owner.is_empty()
+        {
+            return owner == *user_id;
+        }
+        for key in ["trace_id", "source_trace_id"] {
+            if let Some(raw) = exp.config.get(key).and_then(JsonValue::as_str)
+                && !raw.is_empty()
+            {
+                let (tid, _) = TraceId::parse_lossless(raw);
+                if self.matches_trace(tid) {
+                    return true;
+                }
+            }
+        }
+        if let Some(arr) = exp.config.get("trace_ids").and_then(JsonValue::as_array) {
+            let mut found_real = false;
+            let mut all_match = true;
+            for v in arr {
+                if let Some(raw) = v.as_str()
+                    && !raw.is_empty()
+                {
+                    let (tid, _) = TraceId::parse_lossless(raw);
+                    if !tid.is_zero() {
+                        found_real = true;
+                        if !self.matches_trace(tid) {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if found_real && all_match {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Exact item identity removed from a [`DatasetSnapshot`] without tombstoning unrelated items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DatasetItemRemoval {
+    pub(crate) item_id: String,
+    pub(crate) source_trace_id: TraceId,
+    pub(crate) source_span_id: Option<SpanId>,
+}
+
+impl DatasetItemRemoval {
+    pub(crate) fn matches_item(&self, item: &DatasetItem) -> bool {
+        !self.source_trace_id.is_zero()
+            && item.item_id == self.item_id
+            && item.source_trace_id == Some(self.source_trace_id)
+            && item.source_span_id == self.source_span_id
+    }
+}
+
+/// Per-item rewrite of a [`DatasetSnapshot`] at a monotonic LSM version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DatasetSnapshotRewrite {
+    pub(crate) key: String,
+    pub(crate) version_ns: u64,
+    pub(crate) removed_items: Vec<DatasetItemRemoval>,
+}
+
+/// Complete Eval LSM purge plan: composite key tombstones plus per-item dataset rewrites.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PurgePlan {
+    pub(crate) tombstones: Vec<(String, u64)>,
+    pub(crate) dataset_rewrites: Vec<DatasetSnapshotRewrite>,
+}
+
+/// WAL write positions used during startup replay to distinguish pre-purge rows
+/// (including pre-purge rows whose version exceeds the purge floor) from writes made
+/// strictly after the purge LSN.
+pub(crate) struct EvalReplayPositions<'a> {
+    pub(crate) latest_write_lsn: &'a HashMap<String, u64>,
+    pub(crate) purge_lsn: u64,
+}
+
+impl EvalReplayPositions<'_> {
+    pub(crate) fn written_after_purge(&self, composite_key: &str) -> bool {
+        self.latest_write_lsn
+            .get(composite_key)
+            .is_some_and(|&lsn| lsn > self.purge_lsn)
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum PurgeVersion {
+pub(crate) enum PurgeVersion<'a> {
     Erase(u64),
-    // A legacy WAL record has no key list. SSTs visible at startup can already
-    // contain later writes, so never take their successor during recovery.
-    LegacyReplay(u64),
+    /// Startup replay of a legacy V1/V2 purge record without a key list. Uses WAL write
+    /// positions to tell pre-purge rows (even with high/future versions) apart from rows
+    /// written after `purge_lsn`.
+    LegacyReplay {
+        floor: u64,
+        positions: Option<&'a EvalReplayPositions<'a>>,
+    },
 }
 
-impl PurgeVersion {
-    fn for_entry(self, entry: &LsmEntry) -> u64 {
+impl PurgeVersion<'_> {
+    /// Compute the erasure version for `entry` at `composite_key`.
+    /// `memtable_entry` is the live entry in the active memtable (if any), which during
+    /// sequential WAL replay contains ONLY writes at `lsn <= purge_lsn` and NEVER future
+    /// SST writes. A live memtable entry is ALWAYS erased above its version so a later
+    /// post-purge write with an older version can never resurrect pre-purge data.
+    fn for_entry(
+        self,
+        composite_key: &str,
+        entry: &LsmEntry,
+        memtable_entry: Option<&LsmEntry>,
+    ) -> u64 {
         match self {
             Self::Erase(floor) => entry.erasure_version(floor),
-            Self::LegacyReplay(ver) => ver,
+            Self::LegacyReplay {
+                floor,
+                positions: Some(pos),
+            } => {
+                if let Some(mem) = memtable_entry.filter(|e| !e.deleted) {
+                    // Written at or before `purge_lsn` in this WAL replay: always beat it.
+                    let base = mem.erasure_version(floor);
+                    if pos.written_after_purge(composite_key) {
+                        base
+                    } else {
+                        base.max(entry.erasure_version(floor))
+                    }
+                } else if pos.written_after_purge(composite_key) {
+                    // Entry exists only in an SST and a write at `lsn > purge_lsn` follows:
+                    // apply the purge floor (never skip!) without raising above a later SST row.
+                    floor
+                } else {
+                    // SST-only entry with no write after `purge_lsn`: guaranteed pre-purge.
+                    entry.erasure_version(floor)
+                }
+            }
+            Self::LegacyReplay {
+                floor,
+                positions: None,
+            } => floor,
         }
     }
 }
@@ -649,6 +895,37 @@ pub(crate) struct KeyedSnapshotRow {
     key: String,
     version_ns: u64,
     payload: Option<Vec<u8>>,
+}
+
+/// One validated operation decoded from a keyed snapshot chunk before mutating storage.
+pub(crate) enum SnapshotKeyOp {
+    Put {
+        ns: LsmNamespace,
+        key: String,
+        leader_version: Option<u64>,
+        score_version: Option<u64>,
+        payload: Vec<u8>,
+    },
+    Delete {
+        ns: LsmNamespace,
+        key: String,
+        leader_version: u64,
+    },
+}
+
+/// Validated keyed snapshot payload ready for pre-delete blob capture and LSM application.
+pub(crate) struct ParsedSnapshotKeys {
+    non_empty: bool,
+    ops: Vec<SnapshotKeyOp>,
+}
+
+impl ParsedSnapshotKeys {
+    pub(crate) fn deleted_keys(&self) -> impl Iterator<Item = (LsmNamespace, &str)> {
+        self.ops.iter().filter_map(|op| match op {
+            SnapshotKeyOp::Delete { ns, key, .. } => Some((*ns, key.as_str())),
+            SnapshotKeyOp::Put { .. } => None,
+        })
+    }
 }
 
 /// Append the version list for the rows of one keyed snapshot chunk and close its array.
@@ -2901,7 +3178,7 @@ impl EvalLsmStore {
     pub(crate) fn plan_score_purge(
         &self,
         tid: TraceId,
-        version: PurgeVersion,
+        version: PurgeVersion<'_>,
         keys: &mut Vec<(String, u64)>,
     ) -> Result<()> {
         if matches!(version, PurgeVersion::Erase(_)) {
@@ -2914,13 +3191,14 @@ impl EvalLsmStore {
         let prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
         for (key, entry) in self.merged_prefix(prefix, Some(&filter))? {
             if !entry.deleted {
-                keys.push((key, version.for_entry(&entry)));
+                let ver = version.for_entry(&key, &entry, self.memtable.get(&key));
+                keys.push((key, ver));
             }
         }
         Ok(())
     }
 
-    fn ensure_purge_ready(&self) -> Result<()> {
+    pub(crate) fn ensure_purge_ready(&self) -> Result<()> {
         if !self.pending_remote.is_empty() {
             // A transient mount failure must not be acknowledged as a deterministic Raft error.
             return Err(DbError::Storage(
@@ -2930,16 +3208,39 @@ impl EvalLsmStore {
         Ok(())
     }
 
-    pub(crate) fn plan_purge(
-        &self,
-        target: PurgeTarget<'_>,
-        version: PurgeVersion,
-    ) -> Result<Vec<(String, u64)>> {
-        let mut keys = Vec::new();
-        match target {
-            PurgeTarget::User(_) if matches!(version, PurgeVersion::Erase(_)) => self.ensure_purge_ready()?,
-            PurgeTarget::Trace(tid) => self.plan_score_purge(tid, version, &mut keys)?,
-            PurgeTarget::User(_) => {}
+    /// Returns `true` when any live Eval LSM entry could require trace/span-link resolution
+    /// (or extended-namespace tombstones / dataset rewrites) during `DELETE USER`.
+    /// When this returns `false` alongside `score_count_bound_for_purge() == 0`, the purge plan
+    /// depends solely on `user_id` equality over legacy namespaces, so `DELETE USER` can commit
+    /// its durable `GdprPurgeUser` WAL record before scanning cold columnar segments.
+    pub(crate) fn has_trace_linked_purge_candidates(&self) -> Result<bool> {
+        for ns in [
+            LsmNamespace::Experiment,
+            LsmNamespace::Checkpoint,
+            LsmNamespace::RlSignal,
+            LsmNamespace::SensorFrame,
+            LsmNamespace::PlanGraph,
+        ] {
+            if self
+                .merged_prefix(Self::composite_key(ns, ""), None)?
+                .values()
+                .any(|e| !e.deleted)
+            {
+                return Ok(true);
+            }
+        }
+        for (_, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None)? {
+            if entry.deleted {
+                continue;
+            }
+            let ds = DatasetSnapshot::decode_bin(&entry.payload)?;
+            if ds
+                .items
+                .iter()
+                .any(|item| item.source_trace_id.is_some_and(|t| !t.is_zero()))
+            {
+                return Ok(true);
+            }
         }
         for ns in [
             LsmNamespace::Memory,
@@ -2947,7 +3248,88 @@ impl EvalLsmStore {
             LsmNamespace::ComputerAction,
             LsmNamespace::VoiceSession,
             LsmNamespace::VoiceTurn,
+            LsmNamespace::MediaTrack,
         ] {
+            for (_, entry) in self.merged_prefix(Self::composite_key(ns, ""), None)? {
+                if entry.deleted {
+                    continue;
+                }
+                let bytes = &entry.payload;
+                let unattributed_trace_linked = match ns {
+                    LsmNamespace::Memory => {
+                        let m = MemoryRecord::decode_bin(bytes)?;
+                        m.user_id.is_empty() && m.source_trace_id.is_some_and(|t| !t.is_zero())
+                    }
+                    LsmNamespace::MediaAsset => {
+                        let a = MediaAsset::decode_bin(bytes)?;
+                        a.user_id.is_empty() && !a.trace_id.is_zero()
+                    }
+                    LsmNamespace::ComputerAction => {
+                        let c = ComputerAction::decode_bin(bytes)?;
+                        c.user_id.is_empty() && !c.trace_id.is_zero()
+                    }
+                    LsmNamespace::VoiceSession => {
+                        let s = VoiceSession::decode_bin(bytes)?;
+                        s.user_id.is_empty() && !s.trace_id.is_zero()
+                    }
+                    LsmNamespace::VoiceTurn => {
+                        let t = VoiceTurn::decode_bin(bytes)?;
+                        t.user_id.is_empty() && !t.trace_id.is_zero()
+                    }
+                    LsmNamespace::MediaTrack => {
+                        let t = MediaTrack::decode_bin(bytes)?;
+                        t.user_id.is_empty() && !t.trace_id.is_zero()
+                    }
+                    _ => unreachable!(),
+                };
+                if unattributed_trace_linked {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn plan_purge_with_scope(
+        &self,
+        target: &PurgeTarget<'_>,
+        version: PurgeVersion<'_>,
+        include_trace_linked: bool,
+    ) -> Result<PurgePlan> {
+        let mut plan = PurgePlan::default();
+        match &target.0 {
+            PurgeTargetKind::User { .. } | PurgeTargetKind::LegacyUser(_)
+                if matches!(version, PurgeVersion::Erase(_)) =>
+            {
+                self.ensure_purge_ready()?
+            }
+            PurgeTargetKind::Trace(tid) | PurgeTargetKind::LegacyTrace(tid) => {
+                self.plan_score_purge(*tid, version, &mut plan.tombstones)?
+            }
+            PurgeTargetKind::User { .. } | PurgeTargetKind::LegacyUser(_) => {}
+        }
+        let namespaces: &[LsmNamespace] = if include_trace_linked {
+            &[
+                LsmNamespace::Memory,
+                LsmNamespace::MediaAsset,
+                LsmNamespace::ComputerAction,
+                LsmNamespace::VoiceSession,
+                LsmNamespace::VoiceTurn,
+                LsmNamespace::PlanGraph,
+                LsmNamespace::SensorFrame,
+                LsmNamespace::RlSignal,
+                LsmNamespace::Experiment,
+            ]
+        } else {
+            &[
+                LsmNamespace::Memory,
+                LsmNamespace::MediaAsset,
+                LsmNamespace::ComputerAction,
+                LsmNamespace::VoiceSession,
+                LsmNamespace::VoiceTurn,
+            ]
+        };
+        for &ns in namespaces {
             for (key, entry) in self.merged_prefix(Self::composite_key(ns, ""), None)? {
                 if entry.deleted {
                     continue;
@@ -2956,33 +3338,123 @@ impl EvalLsmStore {
                 let matches = match ns {
                     LsmNamespace::Memory => {
                         let m = MemoryRecord::decode_bin(bytes)?;
-                        target.matches(&m.user_id, m.source_trace_id)
+                        target.matches_user_or_trace(&m.user_id, m.source_trace_id)
                     }
                     LsmNamespace::MediaAsset => {
                         let a = MediaAsset::decode_bin(bytes)?;
-                        target.matches(&a.user_id, Some(a.trace_id))
+                        target.matches_user_or_trace(&a.user_id, Some(a.trace_id))
                     }
                     LsmNamespace::ComputerAction => {
                         let c = ComputerAction::decode_bin(bytes)?;
-                        target.matches(&c.user_id, Some(c.trace_id))
+                        target.matches_user_or_trace(&c.user_id, Some(c.trace_id))
                     }
                     LsmNamespace::VoiceSession => {
                         let s = VoiceSession::decode_bin(bytes)?;
-                        target.matches(&s.user_id, Some(s.trace_id))
+                        target.matches_user_or_trace(&s.user_id, Some(s.trace_id))
                     }
                     LsmNamespace::VoiceTurn => {
                         let t = VoiceTurn::decode_bin(bytes)?;
-                        target.matches(&t.user_id, Some(t.trace_id))
+                        target.matches_user_or_trace(&t.user_id, Some(t.trace_id))
+                    }
+                    LsmNamespace::PlanGraph => {
+                        let p = PlanGraph::decode_bin(bytes)?;
+                        target.matches_trace(p.trace_id)
+                    }
+                    LsmNamespace::SensorFrame => {
+                        let f = SensorFrame::decode_bin(bytes)?;
+                        target.matches_sensor_frame(&f)
+                    }
+                    LsmNamespace::RlSignal => {
+                        let s = RlSignal::decode_bin(bytes)?;
+                        target.matches_trace_or_span(s.trace_id, s.span_id)
+                    }
+                    LsmNamespace::Experiment => {
+                        let e = Experiment::decode_bin(bytes)?;
+                        target.matches_experiment(&e)
                     }
                     _ => unreachable!(),
                 };
                 if matches {
-                    keys.push((key, version.for_entry(&entry)));
+                    let ver = version.for_entry(&key, &entry, self.memtable.get(&key));
+                    plan.tombstones.push((key, ver));
                 }
             }
         }
-        self.plan_track_purge(target, version, &mut keys)?;
-        Ok(keys)
+        self.plan_track_purge(target, version, &mut plan.tombstones)?;
+        if include_trace_linked {
+            self.plan_dataset_purge(target, version, &mut plan.dataset_rewrites)?;
+        }
+        Ok(plan)
+    }
+
+    fn plan_dataset_purge(
+        &self,
+        target: &PurgeTarget<'_>,
+        version: PurgeVersion<'_>,
+        rewrites: &mut Vec<DatasetSnapshotRewrite>,
+    ) -> Result<()> {
+        for (key, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None)? {
+            if entry.deleted {
+                continue;
+            }
+            let ds = DatasetSnapshot::decode_bin(&entry.payload)?;
+            let mut removed_items = Vec::new();
+            for item in &ds.items {
+                if target.matches_dataset_item(item)
+                    && let Some(tid) = item.source_trace_id.filter(|t| !t.is_zero())
+                {
+                    let removal = DatasetItemRemoval {
+                        item_id: item.item_id.clone(),
+                        source_trace_id: tid,
+                        source_span_id: item.source_span_id,
+                    };
+                    if !removed_items.contains(&removal) {
+                        removed_items.push(removal);
+                    }
+                }
+            }
+            if !removed_items.is_empty() {
+                let rewrite_ver = version.for_entry(&key, &entry, self.memtable.get(&key));
+                rewrites.push(DatasetSnapshotRewrite {
+                    key,
+                    version_ns: rewrite_ver,
+                    removed_items,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Materialize the rewritten [`DatasetSnapshot`]s for `rewrites` (with `created_ns` set to
+    /// `rewrite.version_ns`) so they can be logged durably as standard `WalRecordType::DatasetSnapshot`
+    /// records readable by all builds.
+    pub(crate) fn build_rewritten_datasets(
+        &self,
+        rewrites: &[DatasetSnapshotRewrite],
+    ) -> Result<Vec<DatasetSnapshot>> {
+        let mut out = Vec::with_capacity(rewrites.len());
+        for rewrite in rewrites {
+            let Some(raw_key) = rewrite.key.strip_prefix(DATASET_NS_PREFIX) else {
+                return Err(DbError::Corruption(
+                    "dataset rewrite key missing Dataset namespace prefix".into(),
+                ));
+            };
+            let Some(entry) = self.get_exact_entry(LsmNamespace::Dataset, raw_key)? else {
+                continue;
+            };
+            if entry.version_ns > rewrite.version_ns {
+                continue;
+            }
+            let mut ds = DatasetSnapshot::decode_bin(&entry.payload)?;
+            let before = ds.items.len();
+            ds.items
+                .retain(|item| !rewrite.removed_items.iter().any(|r| r.matches_item(item)));
+            if ds.items.len() < before {
+                ds.created_ns = rewrite.version_ns;
+                out.push(ds);
+            }
+        }
+        Ok(out)
     }
 
     /// Resolve the `(trace_id, span_id)` secondary-index keys for any MediaAsset, ComputerAction,
@@ -3056,60 +3528,99 @@ impl EvalLsmStore {
         Ok(deleted)
     }
 
-    /// Track and chunk puts stamp the local clock even during replay. If a replayed put
-    /// acquired a higher version, apply the same successor rule, only to logged keys.
-    pub(crate) fn replay_purge(
+    pub(crate) fn apply_purge_plan(&mut self, plan: PurgePlan) -> Result<usize> {
+        let mut deleted = self.apply_purge(plan.tombstones)?;
+        for rewrite in &plan.dataset_rewrites {
+            deleted += self.apply_dataset_rewrite(rewrite)?;
+        }
+        Ok(deleted)
+    }
+
+    fn apply_dataset_rewrite(&mut self, rewrite: &DatasetSnapshotRewrite) -> Result<usize> {
+        let Some(raw_key) = rewrite.key.strip_prefix(DATASET_NS_PREFIX) else {
+            return Err(DbError::Corruption(
+                "dataset rewrite key missing Dataset namespace prefix".into(),
+            ));
+        };
+        let Some(entry) = self.get_exact_entry(LsmNamespace::Dataset, raw_key)? else {
+            return Ok(0);
+        };
+        // Never overwrite a strictly newer snapshot revision.
+        if entry.version_ns > rewrite.version_ns {
+            return Ok(0);
+        }
+        let mut ds = DatasetSnapshot::decode_bin(&entry.payload)?;
+        let before = ds.items.len();
+        ds.items
+            .retain(|item| !rewrite.removed_items.iter().any(|r| r.matches_item(item)));
+        let removed = before - ds.items.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        ds.created_ns = rewrite.version_ns;
+        self.put_raw(
+            LsmNamespace::Dataset,
+            raw_key,
+            rewrite.version_ns,
+            ds.encode_bin(),
+        )?;
+        Ok(removed)
+    }
+
+    /// Replay a logged purge plan in exact WAL LSN order. Never skips a tombstone or
+    /// dataset rewrite based on later WAL LSNs: any live memtable entry was replayed at
+    /// `lsn <= purge_lsn` and is always erased above its version, while SST-only entries
+    /// with a post-purge write keep the logged floor so a later SST write is not hidden.
+    pub(crate) fn replay_purge_plan(
         &mut self,
-        target: PurgeTarget<'_>,
-        mut keys: Vec<(String, u64)>,
+        target: &PurgeTarget<'_>,
+        mut plan: PurgePlan,
+        positions: Option<&EvalReplayPositions<'_>>,
     ) -> Result<()> {
-        let mut tracks = Vec::new();
-        let mut chunks = HashMap::new();
-        for (key, version) in &mut keys {
-            if key.starts_with(TRACK_NS_PREFIX) {
-                tracks.push((key.as_str(), version));
-            } else if key.starts_with(CHUNK_NS_PREFIX) {
-                chunks.insert(key.as_str(), version);
-            }
-        }
-        if !tracks.is_empty() {
-            let current = self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None)?;
-            for (key, logged) in tracks {
-                if let Some(entry) = current.get(key).filter(|e| !e.deleted) {
+        for (key, version) in &mut plan.tombstones {
+            let written_after = positions.is_some_and(|p| p.written_after_purge(key));
+            if let Some(track_id) = key.strip_prefix(TRACK_NS_PREFIX) {
+                let candidate = if let Some(mem) = self.memtable.get(key.as_str()).filter(|e| !e.deleted) {
+                    Some(mem.clone())
+                } else if !written_after {
+                    self.get_exact_entry(LsmNamespace::MediaTrack, track_id)?
+                } else {
+                    None
+                };
+                if let Some(entry) = candidate {
                     let track = MediaTrack::decode_bin(&entry.payload)?;
-                    if !target.matches(&track.user_id, Some(track.trace_id)) {
-                        continue;
-                    }
-                    // A higher event timestamp is a newer write already in an SST,
-                    // not a WAL put that acquired a fresh wall-clock version.
-                    if entry.version_ns > track.start_ns {
-                        *logged = entry.erasure_version(*logged);
+                    let owner_matches = track.user_id.is_empty()
+                        || target.matches_user_or_trace(&track.user_id, Some(track.trace_id));
+                    if owner_matches && entry.version_ns >= *version {
+                        *version = entry.erasure_version(*version);
                     }
                 }
-                // A previous flush can already hide the parent but not a re-timed chunk.
-                if !chunks.is_empty() {
-                    let prefix = format!("{CHUNK_NS_PREFIX}{}:", &key[TRACK_NS_PREFIX.len()..]);
-                    for (chunk, child) in self.merged_prefix(prefix, None)? {
-                        if !child.deleted
-                            && let Some(version) = chunks.remove(chunk.as_str())
-                            && child.version_ns >= *version
-                            && child.version_ns > MediaChunkRef::decode_bin(&child.payload)?.timestamp_ns
-                        {
-                            *version = child.erasure_version(*version);
-                        }
-                    }
+            } else if let Some(chunk_key) = key.strip_prefix(CHUNK_NS_PREFIX) {
+                let candidate = if let Some(mem) = self.memtable.get(key.as_str()).filter(|e| !e.deleted) {
+                    Some(mem.clone())
+                } else if !written_after {
+                    self.get_exact_entry(LsmNamespace::MediaChunk, chunk_key)?
+                } else {
+                    None
+                };
+                if let Some(child) = candidate
+                    && child.version_ns >= *version
+                {
+                    *version = child.erasure_version(*version);
                 }
             }
         }
-        drop(chunks);
-        self.apply_purge(keys)?;
+        self.apply_purge(plan.tombstones)?;
+        for rewrite in &plan.dataset_rewrites {
+            self.apply_dataset_rewrite(rewrite)?;
+        }
         Ok(())
     }
 
     fn plan_track_purge(
         &self,
-        target: PurgeTarget<'_>,
-        version: PurgeVersion,
+        target: &PurgeTarget<'_>,
+        version: PurgeVersion<'_>,
         keys: &mut Vec<(String, u64)>,
     ) -> Result<()> {
         for (key, entry) in self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None)? {
@@ -3117,7 +3628,7 @@ impl EvalLsmStore {
                 continue;
             }
             let track = MediaTrack::decode_bin(&entry.payload)?;
-            if !target.matches(&track.user_id, Some(track.trace_id)) {
+            if !target.matches_user_or_trace(&track.user_id, Some(track.trace_id)) {
                 continue;
             }
             let mut prefix = Self::composite_key(LsmNamespace::MediaChunk, &track.track_id);
@@ -3126,10 +3637,12 @@ impl EvalLsmStore {
             for (chunk, child) in self.merged_prefix(prefix, None)? {
                 // Track IDs may themselves contain colons. Only delete direct children.
                 if !child.deleted && !chunk[prefix_len..].contains(':') {
-                    keys.push((chunk, version.for_entry(&child)));
+                    let ver = version.for_entry(&chunk, &child, self.memtable.get(&chunk));
+                    keys.push((chunk, ver));
                 }
             }
-            keys.push((key, version.for_entry(&entry)));
+            let ver = version.for_entry(&key, &entry, self.memtable.get(&key));
+            keys.push((key, ver));
         }
         Ok(())
     }
@@ -4347,6 +4860,13 @@ impl EvalLsmStore {
             .collect()
     }
 
+    pub(crate) fn get_checkpoint(&self, lsm_key: &str) -> Result<Option<ReplayCheckpoint>> {
+        match self.get_exact(LsmNamespace::Checkpoint, lsm_key)? {
+            Some(b) => Ok(Some(ReplayCheckpoint::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn put_generation(&mut self, generation: &PolicyGeneration) -> Result<()> {
         self.put_raw(
             LsmNamespace::Generation,
@@ -4416,6 +4936,20 @@ impl EvalLsmStore {
         rows.into_iter()
             .map(|(_, b)| SensorFrame::decode_bin(&b))
             .collect()
+    }
+
+    pub(crate) fn get_sensor_frame(&self, lsm_key: &str) -> Result<Option<SensorFrame>> {
+        match self.get_exact(LsmNamespace::SensorFrame, lsm_key)? {
+            Some(b) => Ok(Some(SensorFrame::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn get_media_asset(&self, lsm_key: &str) -> Result<Option<MediaAsset>> {
+        match self.get_exact(LsmNamespace::MediaAsset, lsm_key)? {
+            Some(b) => Ok(Some(MediaAsset::decode_bin(&b)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn put_plan(&mut self, plan: &PlanGraph) -> Result<()> {
@@ -5189,15 +5723,12 @@ impl EvalLsmStore {
         self.import_snapshot_keys(raw, None)
     }
 
-    pub(crate) fn import_snapshot_keys(
-        &mut self,
-        raw: &str,
-        mut seen: Option<&mut HashSet<String>>,
-    ) -> Result<()> {
+    pub(crate) fn parse_snapshot_keys(raw: &str) -> Result<ParsedSnapshotKeys> {
         let v = json::parse(raw)?;
         let arr = v
             .as_array()
             .ok_or_else(|| DbError::Corruption("keyed_tables_state must be a JSON array".into()))?;
+        let non_empty = !arr.is_empty();
         // A chunk streamed since `TRA-15` ends with the stored version of every preceding row.
         // Without it (older leaders and the legacy export) live rows take the local import clock.
         let (rows, versions) = match arr.split_last() {
@@ -5222,7 +5753,7 @@ impl EvalLsmStore {
             }
             _ => (arr, None),
         };
-        let now_ns = crate::model::ids::now_unix_nanos().max(1);
+        let mut ops = Vec::with_capacity(rows.len());
         for (index, item) in rows.iter().enumerate() {
             let Some(parts) = item.as_array() else {
                 continue;
@@ -5266,11 +5797,11 @@ impl EvalLsmStore {
                     // A delete this follower may have missed. Score deletes are never streamed.
                     (Some(version), JsonValue::Null) => {
                         if ns != LsmNamespace::Score {
-                            let version = self.snapshot_import_version(ns, key, version)?;
-                            self.delete_raw(ns, key, version)?;
-                            if ns == LsmNamespace::MediaTrack {
-                                self.media_chunk_counts.remove(key);
-                            }
+                            ops.push(SnapshotKeyOp::Delete {
+                                ns,
+                                key: key.to_owned(),
+                                leader_version: version,
+                            });
                         }
                     }
                     (Some(_), _) => {
@@ -5282,29 +5813,79 @@ impl EvalLsmStore {
                 continue;
             };
             let payload = crate::codec::base64::base64_decode(b64)?;
-            if ns == LsmNamespace::Score {
+            let score_version = if ns == LsmNamespace::Score {
                 // Older v2 snapshots duplicated live scores here. The payload version keeps
                 // later CDC sequence numbers ordered (`TRA-201`).
-                let sc = EvalScore::decode_bin(&payload)?;
-                self.put_raw(ns, key, sc.version_ns, payload)?;
+                Some(EvalScore::decode_bin(&payload)?.version_ns)
             } else {
-                let version = match leader_version {
-                    Some(version) => self.snapshot_import_version(ns, key, version)?,
-                    None => now_ns,
-                };
-                self.put_raw(ns, key, version, payload)?;
-            }
-            if let Some(keys) = seen.as_deref_mut()
-                && matches!(ns_num, 1 | 7 | 10 | 11 | 12..=21)
-            {
-                // The leader still has this key even if some or all of its spans disappeared.
-                keys.insert(Self::composite_key(ns, key));
+                None
+            };
+            ops.push(SnapshotKeyOp::Put {
+                ns,
+                key: key.to_owned(),
+                leader_version,
+                score_version,
+                payload,
+            });
+        }
+        Ok(ParsedSnapshotKeys { non_empty, ops })
+    }
+
+    pub(crate) fn apply_snapshot_keys(
+        &mut self,
+        parsed: ParsedSnapshotKeys,
+        mut seen: Option<&mut HashSet<String>>,
+    ) -> Result<()> {
+        let now_ns = crate::model::ids::now_unix_nanos().max(1);
+        for op in parsed.ops {
+            match op {
+                SnapshotKeyOp::Delete {
+                    ns,
+                    key,
+                    leader_version,
+                } => {
+                    let version = self.snapshot_import_version(ns, &key, leader_version)?;
+                    self.delete_raw(ns, &key, version)?;
+                    if ns == LsmNamespace::MediaTrack {
+                        self.media_chunk_counts.remove(&key);
+                    }
+                }
+                SnapshotKeyOp::Put {
+                    ns,
+                    key,
+                    leader_version,
+                    score_version,
+                    payload,
+                } => {
+                    if let Some(version) = score_version {
+                        self.put_raw(ns, &key, version, payload)?;
+                    } else {
+                        let version = match leader_version {
+                            Some(version) => self.snapshot_import_version(ns, &key, version)?,
+                            None => now_ns,
+                        };
+                        self.put_raw(ns, &key, version, payload)?;
+                    }
+                    if let Some(keys) = seen.as_deref_mut() {
+                        // The leader still has this key even if some or all of its spans disappeared.
+                        keys.insert(Self::composite_key(ns, &key));
+                    }
+                }
             }
         }
-        if !arr.is_empty() {
+        if parsed.non_empty {
             self.flush()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn import_snapshot_keys(
+        &mut self,
+        raw: &str,
+        seen: Option<&mut HashSet<String>>,
+    ) -> Result<()> {
+        let parsed = Self::parse_snapshot_keys(raw)?;
+        self.apply_snapshot_keys(parsed, seen)
     }
 
     /// Version for one imported snapshot revision (`TRA-15`). The leader's stored version lets

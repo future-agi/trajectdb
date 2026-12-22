@@ -14,12 +14,13 @@
 //! - Deterministic CRC32C-verified binary wire encoding/decoding with strict length guardrails.
 //! - History-independent Prolly-Tree `(key, hash)` sync entries (`cturn:`, `cedge:`) and delta merge.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::codec::base64::hex_encode;
 use crate::codec::json::JsonValue;
 use crate::crypto::blake3::Blake3Hasher;
 use crate::crypto::crc32c::crc32c;
+use crate::edge::{hash_len_str, Hash32Set};
 #[cfg(test)]
 use crate::error::DbError;
 use crate::error::Result;
@@ -142,6 +143,14 @@ impl EntityRecallReport {
     }
 }
 
+#[inline(never)]
+fn push_entity(out: &mut Vec<ExtractedEntity>, kind: EntityKind, value: &str) {
+    out.push(ExtractedEntity {
+        kind,
+        value: value.to_string(),
+    });
+}
+
 fn extract_entities_into_vec(text: &str, tool_names: &[&str], out: &mut Vec<ExtractedEntity>) {
     let max_len = out.len().saturating_add(MAX_ENTITIES_PER_MESSAGE);
 
@@ -152,7 +161,7 @@ fn extract_entities_into_vec(text: &str, tool_names: &[&str], out: &mut Vec<Extr
         }
         let trimmed = tn.trim();
         if !trimmed.is_empty() && trimmed.len() <= 128 {
-            out.push(ExtractedEntity::new(EntityKind::ToolName, trimmed));
+            push_entity(out, EntityKind::ToolName, trimmed);
         }
     }
 
@@ -188,7 +197,7 @@ fn extract_entities_into_vec(text: &str, tool_names: &[&str], out: &mut Vec<Extr
 
         // Check inline `tool:name` or `tool=name` or `tool_name=...`
         if let Some(tname) = parse_inline_tool_mention(tok) {
-            out.push(ExtractedEntity::new(EntityKind::ToolName, tname));
+            push_entity(out, EntityKind::ToolName, tname);
             prev_lower = tok_lower;
             continue;
         }
@@ -199,19 +208,19 @@ fn extract_entities_into_vec(text: &str, tool_names: &[&str], out: &mut Vec<Extr
             && tok.bytes().all(|b| b.is_ascii_digit())
             && matches!(tok.as_bytes()[0], b'4' | b'5')
         {
-            out.push(ExtractedEntity::new(
-                EntityKind::ErrorCode,
-                crate::edge::concat2("HTTP_", tok),
-            ));
+            out.push(ExtractedEntity {
+                kind: EntityKind::ErrorCode,
+                value: crate::edge::concat2("HTTP_", tok),
+            });
             prev_lower = tok_lower;
             continue;
         }
 
         // URLs (must be checked BEFORE file paths so `https://a/b/c` isn't misclassified).
         if is_url_token(tok) {
-            let clean = tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '"', '\'', '>']);
+            let clean = trim_ascii_set(tok, b".,;:)]}\"'>", false, true);
             if clean.len() >= 10 {
-                out.push(ExtractedEntity::new(EntityKind::Url, clean));
+                push_entity(out, EntityKind::Url, clean);
             }
             prev_lower = tok_lower;
             continue;
@@ -219,7 +228,7 @@ fn extract_entities_into_vec(text: &str, tool_names: &[&str], out: &mut Vec<Extr
 
         // File paths (strip optional `:line[:col]` suffix).
         if let Some(clean_path) = parse_file_path(tok) {
-            out.push(ExtractedEntity::new(EntityKind::FilePath, clean_path));
+            push_entity(out, EntityKind::FilePath, clean_path);
             prev_lower = tok_lower;
             continue;
         }
@@ -228,22 +237,22 @@ fn extract_entities_into_vec(text: &str, tool_names: &[&str], out: &mut Vec<Extr
         let sym = strip_call_suffix(tok);
 
         // Error codes and exception class names.
-        if let Some(err_code) = parse_error_code(sym) {
-            out.push(ExtractedEntity::new(EntityKind::ErrorCode, err_code));
+        if is_error_code(sym) {
+            push_entity(out, EntityKind::ErrorCode, sym);
             prev_lower = tok_lower;
             continue;
         }
 
         // Numeric constants (hex literals, semver, quantified measurements, significant numbers).
         if let Some(num) = parse_numeric_constant(tok) {
-            out.push(ExtractedEntity::new(EntityKind::NumericConstant, num));
+            push_entity(out, EntityKind::NumericConstant, num);
             prev_lower = tok_lower;
             continue;
         }
 
         // Significant code identifiers (`snake_case`, `SCREAMING_SNAKE`, `CamelCase`).
-        if let Some(ident) = parse_code_identifier(sym) {
-            out.push(ExtractedEntity::new(EntityKind::Identifier, ident));
+        if is_code_identifier(sym) {
+            push_entity(out, EntityKind::Identifier, sym);
         }
 
         prev_lower = tok_lower;
@@ -425,12 +434,28 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+#[inline(never)]
+fn trim_ascii_set<'a>(s: &'a str, set: &[u8], left: bool, right: bool) -> &'a str {
+    let b = s.as_bytes();
+    let mut lo = 0usize;
+    let mut hi = b.len();
+    if left {
+        while lo < hi && set.contains(&b[lo]) {
+            lo += 1;
+        }
+    }
+    if right {
+        while hi > lo && set.contains(&b[hi - 1]) {
+            hi -= 1;
+        }
+    }
+    &s[lo..hi]
+}
+
 fn trim_outer_punct(s: &str) -> &str {
-    s.trim_matches([
-        '"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '!', '?',
-    ])
-    .trim_end_matches('.')
-    .trim_end_matches(':')
+    let s = trim_ascii_set(s, b"\"'`()[]{}<>,;!?", true, true);
+    let s = trim_ascii_set(s, b".", false, true);
+    trim_ascii_set(s, b":", false, true)
 }
 
 fn strip_call_suffix(tok: &str) -> &str {
@@ -438,7 +463,7 @@ fn strip_call_suffix(tok: &str) -> &str {
         Some(idx) if idx > 0 => &tok[..idx],
         _ => tok,
     };
-    base.trim_end_matches(['.', ',', ';', ':', ')', ']'])
+    trim_ascii_set(base, b".,;:)]", false, true)
 }
 
 fn parse_inline_tool_mention(tok: &str) -> Option<&str> {
@@ -509,7 +534,7 @@ fn parse_file_path(tok: &str) -> Option<&str> {
             }
         }
     }
-    candidate = candidate.trim_end_matches(['.', ',', ';', ':', ')', ']']);
+    candidate = trim_ascii_set(candidate, b".,;:)]", false, true);
     if candidate.len() < 3 {
         return None;
     }
@@ -549,21 +574,22 @@ fn parse_file_path(tok: &str) -> Option<&str> {
     None
 }
 
-fn parse_error_code(sym: &str) -> Option<String> {
+#[inline(never)]
+fn is_error_code(sym: &str) -> bool {
     if sym.len() < 4 || sym.len() > 64 {
-        return None;
+        return false;
     }
     let b = sym.as_bytes();
     // 1. Rust compiler error codes: `E0597`, `E0382`, etc.
     if b.len() == 5 && b[0] == b'E' && b[1..].iter().all(|c| c.is_ascii_digit()) {
-        return Some(sym.to_string());
+        return true;
     }
     // 2. Explicit `ERR_*` or `HTTP_4xx/5xx` codes.
     if (sym.starts_with("ERR_") || sym.starts_with("HTTP_4") || sym.starts_with("HTTP_5"))
         && b.iter()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
     {
-        return Some(sym.to_string());
+        return true;
     }
     // 3. POSIX / OS signals and well-known errno / k8s crash tokens.
     const POSIX_ERRS: &[&str] = &[
@@ -572,7 +598,7 @@ fn parse_error_code(sym: &str) -> Option<String> {
         "SIGABRT", "SIGTERM", "OOMKilled", "CrashLoopBackOff",
     ];
     if POSIX_ERRS.contains(&sym) {
-        return Some(sym.to_string());
+        return true;
     }
     // 4. Vendor hyphenated error codes: `ORA-12154`, `SQL-40001`, `AWS-403`, `HTTP-503`.
     if let Some((prefix, suffix)) = sym.split_once('-')
@@ -581,7 +607,7 @@ fn parse_error_code(sym: &str) -> Option<String> {
         && prefix.bytes().all(|c| c.is_ascii_uppercase())
         && suffix.bytes().all(|c| c.is_ascii_digit())
     {
-        return Some(sym.to_string());
+        return true;
     }
     // 5. CamelCase Exception / Error class names (`NullPointerException`, `TimeoutError`, `PermissionDenied`).
     if sym.len() >= 6
@@ -605,15 +631,15 @@ fn parse_error_code(sym: &str) -> Option<String> {
             .iter()
             .any(|suf| sym.ends_with(suf) && sym.len() > suf.len())
         {
-            return Some(sym.to_string());
+            return true;
         }
     }
-    None
+    false
 }
 
 #[inline(never)]
-fn parse_numeric_constant(tok: &str) -> Option<String> {
-    let t = tok.trim_end_matches([',', ';', ':', ')']);
+fn parse_numeric_constant(tok: &str) -> Option<&str> {
+    let t = trim_ascii_set(tok, b",;:)", false, true);
     if t.len() < 2 || t.len() > 40 {
         return None;
     }
@@ -622,7 +648,7 @@ fn parse_numeric_constant(tok: &str) -> Option<String> {
         && hex.len() >= 2
         && hex.bytes().all(|c| c.is_ascii_hexdigit() || c == b'_')
     {
-        return Some(t.to_string());
+        return Some(t);
     }
     // Currency amounts: `$3.00`, `$125`.
     if let Some(rest) = t.strip_prefix('$')
@@ -632,7 +658,7 @@ fn parse_numeric_constant(tok: &str) -> Option<String> {
             .all(|c| c.is_ascii_digit() || c == b'.' || c == b',')
         && rest.bytes().any(|c| c.is_ascii_digit())
     {
-        return Some(t.to_string());
+        return Some(t);
     }
     // Semver strings: `v1.9.0`, `1.8.0`.
     let ver_cand = t.strip_prefix('v').unwrap_or(t);
@@ -646,7 +672,7 @@ fn parse_numeric_constant(tok: &str) -> Option<String> {
         }
     }
     if semver_ok && segs == 3 {
-        return Some(t.to_string());
+        return Some(t);
     }
     // Split leading numeric prefix + optional unit suffix.
     let bytes = t.as_bytes();
@@ -674,7 +700,7 @@ fn parse_numeric_constant(tok: &str) -> Option<String> {
     if suffix.is_empty() {
         // Pure number: keep significant constants (>= 3 digits or explicit decimal like `0.95`).
         if (digits >= 3 || (dots == 1 && !t.ends_with('.'))) && digits <= 18 {
-            return Some(t.to_string());
+            return Some(t);
         }
         return None;
     }
@@ -684,38 +710,32 @@ fn parse_numeric_constant(tok: &str) -> Option<String> {
         "Hz", "MHz", "GHz", "%", "x", "X", "qps", "QPS", "tps", "TPS", "rpm", "RPM",
     ];
     if UNITS.contains(&suffix) {
-        return Some(t.to_string());
+        return Some(t);
     }
     None
 }
 
 #[inline(never)]
-fn parse_code_identifier(sym: &str) -> Option<String> {
+fn is_code_identifier(sym: &str) -> bool {
     if sym.len() < 4 || sym.len() > 80 {
-        return None;
+        return false;
     }
     let b = sym.as_bytes();
     if !b[0].is_ascii_alphabetic() && b[0] != b'_' {
-        return None;
+        return false;
     }
     if !b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
-        return None;
+        return false;
     }
     // `snake_case` or `SCREAMING_SNAKE_CASE` (contains `_` and >= 2 alphanumeric chars).
     if sym.contains('_') {
         let alpha_count = b.iter().filter(|c| c.is_ascii_alphabetic()).count();
-        if alpha_count >= 3 {
-            return Some(sym.to_string());
-        }
-        return None;
+        return alpha_count >= 3;
     }
     // Multi-hump `CamelCase` (`MerkleDagStore`, `KeyRing`, `CompactionEdge`): >= 2 uppercase & >= 1 lowercase.
     let upper_count = b.iter().filter(|c| c.is_ascii_uppercase()).count();
     let lower_count = b.iter().filter(|c| c.is_ascii_lowercase()).count();
-    if sym.len() >= 5 && upper_count >= 2 && lower_count >= 1 {
-        return Some(sym.to_string());
-    }
-    None
+    sym.len() >= 5 && upper_count >= 2 && lower_count >= 1
 }
 
 #[inline(never)]
@@ -731,24 +751,25 @@ fn extract_backtick_entities(text: &str, out: &mut Vec<ExtractedEntity>, max_len
         };
         let inner = after[..end].trim();
         rest = &after[end + 1..];
-        if inner.is_empty() || inner.len() > 128 || inner.contains(|c: char| c.is_ascii_whitespace()) {
+        if inner.is_empty() || inner.len() > 128 || inner.bytes().any(|b| b.is_ascii_whitespace()) {
             continue;
         }
+        let sym = strip_call_suffix(inner);
         if is_url_token(inner) {
-            out.push(ExtractedEntity::new(EntityKind::Url, inner));
+            push_entity(out, EntityKind::Url, inner);
         } else if let Some(fp) = parse_file_path(inner) {
-            out.push(ExtractedEntity::new(EntityKind::FilePath, fp));
-        } else if let Some(ec) = parse_error_code(strip_call_suffix(inner)) {
-            out.push(ExtractedEntity::new(EntityKind::ErrorCode, ec));
-        } else if let Some(id) = parse_code_identifier(strip_call_suffix(inner)) {
-            out.push(ExtractedEntity::new(EntityKind::Identifier, id));
+            push_entity(out, EntityKind::FilePath, fp);
+        } else if is_error_code(sym) {
+            push_entity(out, EntityKind::ErrorCode, sym);
+        } else if is_code_identifier(sym) {
+            push_entity(out, EntityKind::Identifier, sym);
         } else if inner.len() >= 3
             && inner
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
             && inner.bytes().any(|c| c.is_ascii_alphabetic())
         {
-            out.push(ExtractedEntity::new(EntityKind::Identifier, inner));
+            push_entity(out, EntityKind::Identifier, inner);
         }
     }
 }
@@ -791,7 +812,10 @@ fn extract_constraints(text: &str, out: &mut Vec<ExtractedEntity>, max_len: usiz
             let normalized = normalize_clause(trimmed, 120);
             let word_count = normalized.split_whitespace().count();
             if word_count >= 3 {
-                out.push(ExtractedEntity::new(EntityKind::Constraint, normalized));
+                out.push(ExtractedEntity {
+                    kind: EntityKind::Constraint,
+                    value: normalized,
+                });
             }
         }
     }
@@ -860,8 +884,7 @@ fn normalize_clause(s: &str, max_len: usize) -> String {
             prev_ws = false;
         }
     }
-    out.trim()
-        .trim_start_matches(['-', '*', '#', '>'])
+    trim_ascii_set(out.trim(), b"-*#>", true, false)
         .trim()
         .to_string()
 }
@@ -916,7 +939,7 @@ pub(crate) fn constraint_preserved_in_summary(constraint_lower: &str, summary_lo
     }
     let matched = content_words
         .iter()
-        .filter(|w| summary_lower.contains(**w))
+        .filter(|w| bytes_find_subslice(summary_lower.as_bytes(), w.as_bytes()).is_some())
         .count();
     // Require >= 60% of key content terms in the constraint to survive in the summary.
     matched * 5 >= content_words.len() * 3
@@ -965,15 +988,12 @@ impl EdgeTurn {
             }
             None => h.update(&[0u8]),
         }
-        h.update(&(role.len() as u32).to_le_bytes());
-        h.update(role.as_bytes());
-        h.update(&(content.len() as u32).to_le_bytes());
-        h.update(content.as_bytes());
+        hash_len_str(&mut h, role);
+        hash_len_str(&mut h, content);
         match tool_name {
             Some(tn) => {
                 h.update(&[1u8]);
-                h.update(&(tn.len() as u32).to_le_bytes());
-                h.update(tn.as_bytes());
+                hash_len_str(&mut h, tn);
             }
             None => h.update(&[0u8]),
         }
@@ -1077,10 +1097,8 @@ impl EdgeCompactionRecord {
         let mut h = Blake3Hasher::new();
         h.update(b"trajectdb:edge:compaction_summary:v1\0");
         h.update(&[EDGE_COMPACTION_SUMMARY_TAG]);
-        h.update(&(trace_id.len() as u32).to_le_bytes());
-        h.update(trace_id.as_bytes());
-        h.update(&(tenant_id.len() as u32).to_le_bytes());
-        h.update(tenant_id.as_bytes());
+        hash_len_str(&mut h, trace_id);
+        hash_len_str(&mut h, tenant_id);
         h.update(&compaction_seq.to_le_bytes());
         h.update(pre_compaction_head);
         h.update(&(compacted_turn_hashes.len() as u32).to_le_bytes());
@@ -1098,14 +1116,11 @@ impl EdgeCompactionRecord {
         h.update(&pre_tokens.to_le_bytes());
         h.update(&summary_tokens.to_le_bytes());
         h.update(&timestamp_ns.to_le_bytes());
-        h.update(&(strategy.len() as u32).to_le_bytes());
-        h.update(strategy.as_bytes());
+        hash_len_str(&mut h, strategy);
         h.update(&(metadata.len() as u32).to_le_bytes());
         for (k, v) in metadata {
-            h.update(&(k.len() as u32).to_le_bytes());
-            h.update(k.as_bytes());
-            h.update(&(v.len() as u32).to_le_bytes());
-            h.update(v.as_bytes());
+            hash_len_str(&mut h, k);
+            hash_len_str(&mut h, v);
         }
         h.finalize()
     }
@@ -1182,9 +1197,9 @@ impl EdgeCompactionRecord {
         buf.extend_from_slice(&self.edge_id);
         edge_write_str(buf, &self.trace_id, EDGE_MAX_SHORT_STR_BYTES)?;
         edge_write_str(buf, &self.tenant_id, EDGE_MAX_SHORT_STR_BYTES)?;
-        buf.extend_from_slice(&self.compaction_seq.to_le_bytes());
+        edge_write_u32(buf, self.compaction_seq);
         buf.extend_from_slice(&self.pre_compaction_head);
-        buf.extend_from_slice(&(self.compacted_turn_hashes.len() as u32).to_le_bytes());
+        edge_write_u32(buf, self.compacted_turn_hashes.len() as u32);
         for th in &self.compacted_turn_hashes {
             buf.extend_from_slice(th);
         }
@@ -1196,11 +1211,11 @@ impl EdgeCompactionRecord {
             }
             None => buf.push(0),
         }
-        buf.extend_from_slice(&self.pre_tokens.to_le_bytes());
-        buf.extend_from_slice(&self.summary_tokens.to_le_bytes());
-        buf.extend_from_slice(&self.timestamp_ns.to_le_bytes());
+        edge_write_u64(buf, self.pre_tokens);
+        edge_write_u64(buf, self.summary_tokens);
+        edge_write_i64(buf, self.timestamp_ns);
         edge_write_str(buf, &self.strategy, EDGE_MAX_SHORT_STR_BYTES)?;
-        buf.extend_from_slice(&(self.metadata.len() as u32).to_le_bytes());
+        edge_write_u32(buf, self.metadata.len() as u32);
         for (k, v) in &self.metadata {
             edge_write_str(buf, k, EDGE_MAX_SHORT_STR_BYTES)?;
             edge_write_str(buf, v, EDGE_MAX_SHORT_STR_BYTES)?;
@@ -1740,7 +1755,7 @@ impl EdgeCompactionLedger {
                 "self-referential compaction edge rejected",
             ));
         }
-        let mut seen = HashSet::with_capacity(record.compacted_turn_hashes.len());
+        let mut seen = Hash32Set::with_capacity(record.compacted_turn_hashes.len());
         for &th in &record.compacted_turn_hashes {
             if th == [0u8; 32] || th == record.summary_node_hash || !seen.insert(th) {
                 return Err(crate::edge::inv_arg(
@@ -1854,7 +1869,7 @@ impl EdgeCompactionLedger {
     fn turn_chain_for_tenant(&self, head: [u8; 32], tenant_id: &str) -> Result<Vec<[u8; 32]>> {
         let mut chain = Vec::new();
         let mut curr = Some(head);
-        let mut seen = HashSet::new();
+        let mut seen = Hash32Set::new();
         while let Some(h) = curr {
             if !seen.insert(h) || chain.len() > EDGE_MAX_TURNS {
                 return Err(crate::edge::corrupt("cycle detected in edge turn chain"));
@@ -2185,10 +2200,10 @@ impl EdgeCompactionLedger {
         let mut buf = Vec::with_capacity(256 + self.turns.len() * 112 + self.edges.len() * 192);
         buf.extend_from_slice(&EDGE_COMPACTION_MAGIC);
         buf.push(EDGE_COMPACTION_VERSION_OWNED);
-        buf.extend_from_slice(&(self.turns.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.edges.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.trace_owners.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.trace_heads.len() as u32).to_le_bytes());
+        edge_write_u32(&mut buf, self.turns.len() as u32);
+        edge_write_u32(&mut buf, self.edges.len() as u32);
+        edge_write_u32(&mut buf, self.trace_owners.len() as u32);
+        edge_write_u32(&mut buf, self.trace_heads.len() as u32);
 
         let mut sorted_turns: Vec<&EdgeTurn> = self.turns.iter().collect();
         crate::edge::heapsort_by(&mut sorted_turns, |a, b| a.turn_hash.cmp(&b.turn_hash));
@@ -2210,14 +2225,14 @@ impl EdgeCompactionLedger {
                 }
                 None => buf.push(0),
             }
-            buf.extend_from_slice(&turn.approx_tokens.to_le_bytes());
+            edge_write_u32(&mut buf, turn.approx_tokens);
             if let Some(owners) = self.turn_owners_for(&turn.turn_hash) {
-                buf.extend_from_slice(&(owners.len() as u32).to_le_bytes());
+                edge_write_u32(&mut buf, owners.len() as u32);
                 for o in owners {
                     edge_write_str(&mut buf, o, EDGE_MAX_SHORT_STR_BYTES)?;
                 }
             } else {
-                buf.extend_from_slice(&0u32.to_le_bytes());
+                edge_write_u32(&mut buf, 0);
             }
         }
 
@@ -2249,7 +2264,7 @@ impl EdgeCompactionLedger {
 
     fn tag_turn_chain_owner(&mut self, start: [u8; 32], tenant_id: &str) {
         let mut curr = Some(start);
-        let mut seen = HashSet::new();
+        let mut seen = Hash32Set::new();
         while let Some(h) = curr {
             if !seen.insert(h) || seen.len() > EDGE_MAX_TURNS {
                 break;
@@ -2277,7 +2292,12 @@ impl EdgeCompactionLedger {
             ));
         }
         let body_len = bytes.len() - 4;
-        let stored_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes([
+            bytes[body_len],
+            bytes[body_len + 1],
+            bytes[body_len + 2],
+            bytes[body_len + 3],
+        ]);
         let calc_crc = crc32c(&bytes[..body_len]);
         if stored_crc != calc_crc {
             return Err(crate::edge::corrupt(
@@ -2575,7 +2595,7 @@ fn walk_edge_dag(
     for &h in live_chain.iter().rev() {
         stack.push(Work::Visit { hash: h, depth: 0 });
     }
-    let mut active: HashSet<[u8; 32]> = HashSet::new();
+    let mut active = Hash32Set::new();
     let mut out: Vec<[u8; 32]> = if collect_turns {
         Vec::with_capacity(live_chain.len() * 2)
     } else {
@@ -2740,11 +2760,26 @@ fn expand_edge_at_turn(
 // ================================================================================================
 
 #[inline(never)]
+fn edge_write_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline(never)]
+fn edge_write_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline(never)]
+fn edge_write_i64(buf: &mut Vec<u8>, v: i64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline(never)]
 fn edge_write_str(buf: &mut Vec<u8>, s: &str, max_len: usize) -> Result<()> {
     if s.len() > max_len {
         return Err(crate::edge::too_large("edge string len exceeds cap"));
     }
-    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    edge_write_u32(buf, s.len() as u32);
     buf.extend_from_slice(s.as_bytes());
     Ok(())
 }
@@ -2766,17 +2801,24 @@ fn edge_read_u8(buf: &[u8], cur: &mut usize) -> Result<u8> {
 
 #[inline(never)]
 fn edge_read_u32(buf: &[u8], cur: &mut usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(edge_read_slice(buf, cur, 4)?.try_into().unwrap()))
+    let s = edge_read_slice(buf, cur, 4)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline(never)]
 fn edge_read_u64(buf: &[u8], cur: &mut usize) -> Result<u64> {
-    Ok(u64::from_le_bytes(edge_read_slice(buf, cur, 8)?.try_into().unwrap()))
+    let s = edge_read_slice(buf, cur, 8)?;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
 }
 
 #[inline(never)]
 fn edge_read_i64(buf: &[u8], cur: &mut usize) -> Result<i64> {
-    Ok(i64::from_le_bytes(edge_read_slice(buf, cur, 8)?.try_into().unwrap()))
+    let s = edge_read_slice(buf, cur, 8)?;
+    Ok(i64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
 }
 
 #[inline(never)]

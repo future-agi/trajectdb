@@ -29,8 +29,8 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | Flight response | 64 MiB | Select fewer columns or rows. | [server/grpc.rs:106](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L106) |
 | Flight DoPut | 250,000 rows | Split input batches. | [server/grpc.rs:107](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L107) |
 | Flight DoPut | 32 MiB | Reduce the batch size. | [server/grpc.rs:108](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L108) |
-| Idempotency-Key cache | 16,384 entries | Old entries can be evicted during subsequent checks. | [engine.rs:1823](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1823) |
-| Completed response retention | 600 s | A later retry can execute again. Restart clears the cache. | [engine.rs:1824](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1824) |
+| Idempotency-Key cache | 16,384 entries | Old entries can be evicted during subsequent checks. | [engine.rs:1830](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1830) |
+| Completed response retention | 600 s | A later retry can execute again. Restart clears the cache. | [engine.rs:1831](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1831) |
 | Hot full-text index | 250,000 documents | An incomplete index can require a scan. | [engine.rs:1025](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1025) |
 | Automatic sketch index | 25,000 nodes | Automatic indexing stops. Explicit vectors have separate behavior. | [engine.rs:1020](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1020) |
 | Materialized view seen spans | 65,536 entries | Spill to sorted storage, not a fixed deduplication window. | [storage/materialized_views.rs:64](https://github.com/future-agi/trajectdb/blob/main/src/storage/materialized_views.rs#L64) |
@@ -40,11 +40,11 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | Coordinator fan-in | 64 MiB | Reduce the gathered result or review --max-fanin-mb. | [cluster/coordinator.rs:779](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs#L779) |
 | WAL archive count | 4,096 segments | The oldest history is pruned. | [storage/wal.rs:1020](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs#L1020) |
 | WAL archive size | 512 MiB | Byte pressure also prunes history. | [storage/wal.rs:1021](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs#L1021) |
-| pg-mirror without spill | 64 MiB | Buffered transaction exceeding the budget fails. | [streaming/pg_cdc.rs:447](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L447) |
-| pg-mirror buffer | 250,000 operations | Spill if enabled, otherwise fail. | [streaming/pg_cdc.rs:448](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L448) |
+| pg-mirror without spill | 64 MiB | Buffered transaction exceeding the budget fails. | [streaming/pg_cdc.rs:448](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L448) |
+| pg-mirror buffer | 250,000 operations | Spill if enabled, otherwise fail. | [streaming/pg_cdc.rs:449](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L449) |
 | pg-mirror CLI spill threshold | 32 MiB | Begin disk spill. Set --tx-spill-threshold-mb 0 to disable. | [bin/trajectdb.rs:11990](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs#L11990) |
-| pg-mirror transaction spill | 4,096 MiB | Stop the transaction before exceeding the disk ceiling. | [streaming/pg_cdc.rs:463](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L463) |
-| pg-mirror COPY row | 64 MiB | A snapshot or backfill row over the limit stops the mirror with an error naming the table and writes a halt marker, so restarts refuse until --clear-halt. --max-copy-row-mb raises the limit to at most 128 MiB of wire text with a local sink and one snapshot worker. Each worker holds about six times the limit in memory (limit x workers x 6). The local sink stores at most 128 MiB of JSON-encoded row, which is the effective ceiling. Hex-encoded bytea counts about twice its size. | [streaming/pg_cdc.rs:89](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L89) |
+| pg-mirror transaction spill | 4,096 MiB | Stop the transaction before exceeding the disk ceiling. | [streaming/pg_cdc.rs:464](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L464) |
+| pg-mirror COPY row | 64 MiB | A snapshot or backfill row over the limit stops the mirror with an error naming the table and writes a halt marker, so restarts refuse until --clear-halt. --max-copy-row-mb raises the limit to at most 128 MiB of wire text with a local sink and one snapshot worker. Each worker holds about six times the limit in memory (limit x workers x 6). The local sink stores at most 128 MiB of JSON-encoded row, which is the effective ceiling. Hex-encoded bytea counts about twice its size. | [streaming/pg_cdc.rs:90](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L90) |
 
 ## Retention and retries {#retention}
 
