@@ -1204,8 +1204,13 @@ fn coordinator_without_state_dir_refuses_post_before_any_shard_changes() {
     assert_eq!(status, 200, "{text}");
 }
 
-/// Send an HTTP POST with gzip-compressed body to test auth-before-decode on a peer coordinator.
-fn http_post_gzip(addr: &str, path: &str, token: Option<&str>, raw_body: &[u8]) -> (u16, String) {
+/// Send an HTTP POST with custom headers and a gzip-compressed body to test auth-before-decode.
+fn http_post_gzip_headers(
+    addr: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    raw_body: &[u8],
+) -> (u16, String) {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::{Read, Write};
@@ -1218,11 +1223,12 @@ fn http_post_gzip(addr: &str, path: &str, token: Option<&str>, raw_body: &[u8]) 
 
     let mut stream = TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-    let auth = token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
+    let mut extra = String::new();
+    for (k, v) in headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Content-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
         gz.len()
     );
     stream.write_all(head.as_bytes()).unwrap();
@@ -1238,6 +1244,19 @@ fn http_post_gzip(addr: &str, path: &str, token: Option<&str>, raw_body: &[u8]) 
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(0);
     (status, text)
+}
+
+/// Send an HTTP POST with gzip-compressed body to test auth-before-decode on a peer coordinator.
+fn http_post_gzip(addr: &str, path: &str, token: Option<&str>, raw_body: &[u8]) -> (u16, String) {
+    let bearer;
+    let headers: Vec<(&str, &str)> = match token {
+        Some(t) => {
+            bearer = format!("Bearer {t}");
+            vec![("Authorization", bearer.as_str())]
+        }
+        None => Vec::new(),
+    };
+    http_post_gzip_headers(addr, path, &headers, raw_body)
 }
 
 /// OIDC key rotation and reset posted to one coordinator replicate automatically across peer
@@ -1732,19 +1751,288 @@ fn coordinator_oidc_syncs_across_peers_sharing_state_dir_and_activates_preauth_d
     assert!(text_ok.contains('7'), "{text_ok}");
     assert_eq!(coord_b.body_decompression_count(), before_b + 1);
 
-    // Corrupting or deleting the shared file fails closed: peer B keeps k2 and counts sync failures.
+    // Corrupting or deleting the shared file fails closed: peer B keeps k2, counts sync failures,
+    // exports the counter on /metrics, and continues verifying credentials before decompression
+    // (including rejecting invalid JWTs and bare X-ClickHouse-User headers with 0 decompressions).
     let file = shared_state_dir.join("oidc_settings.bin");
     std::fs::write(&file, b"corrupt-oidc-record").unwrap();
     assert!(coord_b.sync_oidc_settings_now().is_err());
     assert!(verifier_b.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
     assert!(coord_b.state().oidc_sync_failures() >= 1);
 
+    let before_corrupt_b = coord_b.body_decompression_count();
+    let (st_corrupt_jwt, text_corrupt_jwt) = http_post_gzip(
+        &coord_b.addr,
+        "/api/v1/query",
+        Some("invalid.jwt.after.corrupt"),
+        br#"{"query":"SELECT 1"}"#,
+    );
+    assert_eq!(st_corrupt_jwt, 401, "invalid JWT after file corruption must be 401: {text_corrupt_jwt}");
+    let (st_corrupt_bare, text_corrupt_bare) = http_post_gzip_headers(
+        &coord_b.addr,
+        "/api/v1/query",
+        &[("X-ClickHouse-User", "x")],
+        br#"{"query":"SELECT 1"}"#,
+    );
+    assert_eq!(st_corrupt_bare, 401, "bare X-ClickHouse-User after file corruption must be 401: {text_corrupt_bare}");
+    assert_eq!(
+        coord_b.body_decompression_count(),
+        before_corrupt_b,
+        "peer B must decode 0 bodies for rejected requests after file corruption"
+    );
+
     std::fs::remove_file(&file).unwrap();
     assert!(coord_b.sync_oidc_settings_now().is_err());
     assert!(verifier_b.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
     assert!(coord_b.state().oidc_active());
 
+    let before_deleted_b = coord_b.body_decompression_count();
+    let (st_del_k1, text_del_k1) = http_post_gzip(
+        &coord_b.addr,
+        "/api/v1/query",
+        Some(&k1.mint("platform_admin")),
+        br#"{"query":"SELECT 1"}"#,
+    );
+    assert_eq!(st_del_k1, 401, "revoked k1 JWT after file deletion must be 401: {text_del_k1}");
+    let (st_del_bare, text_del_bare) = http_post_gzip_headers(
+        &coord_b.addr,
+        "/api/v1/query",
+        &[("X-ClickHouse-User", "x")],
+        br#"{"query":"SELECT 1"}"#,
+    );
+    assert_eq!(st_del_bare, 401, "bare X-ClickHouse-User after file deletion must be 401: {text_del_bare}");
+    assert_eq!(
+        coord_b.body_decompression_count(),
+        before_deleted_b,
+        "peer B must decode 0 bodies for rejected requests after file deletion"
+    );
+
+    let (st_metrics, metrics_body) = http_call(&coord_b.addr, "GET", "/metrics", "", "");
+    assert_eq!(st_metrics, 200, "GET /metrics on coord B failed: {metrics_body}");
+    assert!(
+        metrics_body.contains("trajectdb_coordinator_oidc_sync_failures_total "),
+        "missing coordinator OIDC sync failure metric: {metrics_body}"
+    );
+    let exported_failures: u64 = metrics_body
+        .lines()
+        .find_map(|l| l.strip_prefix("trajectdb_coordinator_oidc_sync_failures_total "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    assert!(
+        exported_failures >= 2,
+        "expected exported oidc_sync_failures >= 2, got {exported_failures} in:\n{metrics_body}"
+    );
+
     coord_b.stop();
     coord_a.stop();
+    shard.stop();
+}
+
+/// A stale lower-epoch Raft `/topology` snapshot (for example from a lagging Raft follower)
+/// carrying an older OIDC key must never roll back a coordinator that has already applied or
+/// committed a newer OIDC rotation at a higher catalog epoch.
+#[test]
+fn coordinator_oidc_raft_sync_ignores_stale_lower_epoch_snapshots() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::raft_net::{ClusterCatalogCommand, ClusterCatalogStateMachine};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::security::OidcVerifier;
+    use trajectdb::server::http::spawn_server;
+
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let startup = rsa_settings(&[&k1], &["platform_admin", "ops"]);
+
+    let mut shard_cfg = DbConfig::new(root.0.join("shard"));
+    shard_cfg.api_keys = vec![ADMIN_KEY.into()];
+    shard_cfg.oidc_config = Some(startup.clone());
+    let shard = spawn_server(TrajectDb::open(shard_cfg).unwrap(), "127.0.0.1:0", 4).unwrap();
+    let shard_url = format!("http://{}", shard.addr);
+
+    // Mock Raft HTTP endpoint that captures every committed snapshot and can subsequently serve
+    // a stale lower-epoch snapshot (simulating a lagging Raft follower).
+    let current_catalog = Arc::new(Mutex::new(ClusterCatalogStateMachine::default()));
+    let stale_snapshot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let serve_stale = Arc::new(AtomicBool::new(false));
+    let stale_serves = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let raft_http_url = format!("http://{}", listener.local_addr().unwrap());
+    let stop_raft = Arc::new(AtomicBool::new(false));
+
+    let stop_bg = Arc::clone(&stop_raft);
+    let current_bg = Arc::clone(&current_catalog);
+    let stale_bg = Arc::clone(&stale_snapshot);
+    let serve_stale_bg = Arc::clone(&serve_stale);
+    let stale_serves_bg = Arc::clone(&stale_serves);
+    let raft_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut filled = 0usize;
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut buf[filled..]) else {
+                            break None;
+                        };
+                        if n == 0 {
+                            break None;
+                        }
+                        filled += n;
+                        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hend) = header_end else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..hend]).into_owned();
+                    let first = head.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let cl: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body = buf[hend..filled].to_vec();
+                    while body.len() < cl {
+                        let mut chunk = vec![0u8; cl - body.len()];
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let (code, resp_body) = if method == "POST" && path == "/propose" {
+                        match ClusterCatalogCommand::from_bytes(&body) {
+                            Ok(cmd) => {
+                                let mut sm = current_bg.lock().unwrap();
+                                sm.apply(&cmd);
+                                let reply = ClusterCatalogStateMachine::proposal_json(sm.epoch);
+                                (200, reply.to_canonical_string())
+                            }
+                            Err(e) => (400, format!(r#"{{"error":"{e}"}}"#)),
+                        }
+                    } else if path == "/topology" {
+                        if serve_stale_bg.load(Ordering::Acquire)
+                            && let Some(bytes) = stale_bg.lock().unwrap().clone()
+                        {
+                            stale_serves_bg.fetch_add(1, Ordering::AcqRel);
+                            (200, String::from_utf8(bytes).unwrap())
+                        } else {
+                            let sm = current_bg.lock().unwrap();
+                            (200, String::from_utf8(sm.to_snapshot_bytes()).unwrap())
+                        }
+                    } else {
+                        (404, r#"{"error":"not found"}"#.into())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let spawn_peer = || {
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![shard_url.clone()]);
+        let verifier = Arc::new(OidcVerifier::new(Some(startup.clone())));
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.workers = 4;
+        cfg.raft_http_endpoints = vec![raft_http_url.clone()];
+        cfg.oidc_enabled = true;
+        cfg.oidc_verifier = Some(Arc::clone(&verifier));
+        cfg.oidc_startup_config = Some(startup.clone());
+        (spawn_coordinator_with_config(ring, cfg).unwrap(), verifier)
+    };
+
+    let (coord_a, verifier_a) = spawn_peer();
+    let (coord_b, verifier_b) = spawn_peer();
+
+    // Epoch 1: publish settings holding k1 into Raft, and snapshot that epoch-1 topology as stale.
+    let k1_body = startup.to_public_json().to_canonical_string();
+    let (st1, body1) = http_call(
+        &coord_a.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        &k1.mint("platform_admin"),
+        &k1_body,
+    );
+    assert_eq!(st1, 200, "epoch-1 POST failed: {body1}");
+    let epoch1_bytes = current_catalog.lock().unwrap().to_snapshot_bytes();
+    assert_eq!(current_catalog.lock().unwrap().epoch, 1);
+    *stale_snapshot.lock().unwrap() = Some(epoch1_bytes);
+
+    // Epoch 2: rotate k1 -> k2 via Coordinator A and wait for Coordinator B to sync epoch 2.
+    let k2_body = rsa_settings(&[&k2], &["platform_admin"])
+        .to_public_json()
+        .to_canonical_string();
+    let (st2, body2) = http_call(
+        &coord_a.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        &k1.mint("platform_admin"),
+        &k2_body,
+    );
+    assert_eq!(st2, 200, "epoch-2 rotation POST failed: {body2}");
+    assert_eq!(current_catalog.lock().unwrap().epoch, 2);
+
+    let sync_deadline = Instant::now() + Duration::from_secs(10);
+    while verifier_b.verify_jwt(&k1.mint("platform_admin")).is_ok() {
+        assert!(
+            Instant::now() < sync_deadline,
+            "peer B did not sync epoch-2 k2 rotation"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(verifier_b.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+
+    // Now switch /topology to serve the stale epoch-1 snapshot (containing revoked k1) and
+    // trigger both explicit syncs and background poll ticks on both coordinators.
+    serve_stale.store(true, Ordering::Release);
+    assert!(!coord_a.sync_oidc_settings_now().unwrap());
+    assert!(!coord_b.sync_oidc_settings_now().unwrap());
+    let poll_deadline = Instant::now() + Duration::from_secs(5);
+    while stale_serves.load(Ordering::Acquire) < 4 {
+        assert!(
+            Instant::now() < poll_deadline,
+            "expected coordinators to observe stale /topology snapshots"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    // Neither coordinator may roll back to revoked k1, and stale snapshots must not count as errors.
+    assert!(verifier_a.verify_jwt(&k1.mint("platform_admin")).is_err());
+    assert!(verifier_a.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+    assert!(verifier_b.verify_jwt(&k1.mint("platform_admin")).is_err());
+    assert!(verifier_b.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+    assert_eq!(coord_a.state().oidc_sync_failures(), 0);
+    assert_eq!(coord_b.state().oidc_sync_failures(), 0);
+
+    coord_b.stop();
+    coord_a.stop();
+    stop_raft.store(true, Ordering::Release);
+    raft_thread.join().unwrap();
     shard.stop();
 }

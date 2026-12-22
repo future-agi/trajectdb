@@ -1331,8 +1331,10 @@ pub struct CoordinatorState {
     oidc_settings_poll_interval: Duration,
     /// Serializes concurrent `POST /api/v1/security/oidc` updates and peer OIDC sync applies.
     oidc_settings_write_lock: Mutex<()>,
-    /// BLAKE3 digest of the last Raft catalog OIDC settings payload applied or published.
-    synced_raft_oidc_digest: Mutex<Option<[u8; 32]>>,
+    /// Monotonic Raft catalog epoch and BLAKE3 digest of the last Raft OIDC settings payload
+    /// applied or published. Any Raft snapshot with a lower epoch is ignored so a lagging peer
+    /// or concurrent poll can never roll back a newer OIDC generation.
+    synced_raft_oidc: Mutex<SyncedRaftOidcState>,
     /// BLAKE3 digest of the last `oidc_settings.bin` bytes loaded, saved, or reloaded.
     synced_file_oidc_digest: Mutex<Option<[u8; 32]>>,
     /// Count of failed OIDC settings synchronization attempts across coordinator replicas.
@@ -2251,16 +2253,13 @@ impl CoordinatorState {
     /// API keys, so its HTTP listener verifies credentials with
     /// [`Self::check_coord_oidc_credential`] before decoding the request body.
     ///
-    /// When `oidc_apply_failed` is set (the shards accepted an OIDC change that this coordinator
-    /// could not save or apply), it falls back to start-time `oidc_enabled`: a coordinator that
-    /// started without OIDC still refuses anonymous requests via `oidc_active()` before decoding,
-    /// while leaving a corrective settings POST able to reach the shards.
+    /// A failed sync or save keeps an already-configured verifier active (never disabling
+    /// pre-decode JWT verification), while a coordinator that started without OIDC and has never
+    /// successfully configured a verifier still allows a corrective settings POST to reach the
+    /// shards while refusing anonymous requests via `oidc_active()`.
     fn oidc_only_http_auth(&self) -> bool {
         if !self.api_key_hashes.is_empty() || !self.api_key_policies.is_empty() {
             return false;
-        }
-        if self.oidc_apply_failed.load(Ordering::Acquire) {
-            return self.oidc_enabled;
         }
         self.oidc_enabled
             || self
@@ -3115,23 +3114,24 @@ impl CoordinatorHandle {
             let cat = cp.catalog_quorum_checked()?;
             return sync_oidc_from_raft_metadata(
                 &self.state,
+                cat.epoch,
                 cat.metadata.get(COORD_OIDC_SETTINGS_META_KEY).map(String::as_str),
             );
         }
         if !self.state.raft_http_endpoints.is_empty() {
             let before = self
                 .state
-                .synced_raft_oidc_digest
+                .synced_raft_oidc
                 .lock()
                 .ok()
-                .and_then(|g| *g);
+                .map(|g| (g.epoch, g.digest));
             let _ = sync_ring_from_raft_http(&self.state)?;
             let after = self
                 .state
-                .synced_raft_oidc_digest
+                .synced_raft_oidc
                 .lock()
                 .ok()
-                .and_then(|g| *g);
+                .map(|g| (g.epoch, g.digest));
             return Ok(after != before);
         }
         if self.state.oidc_settings_sync_dir.is_some() {
@@ -3692,7 +3692,7 @@ pub fn spawn_coordinator_with_config(
             cfg.oidc_settings_poll_interval_ms.max(25),
         ),
         oidc_settings_write_lock: Mutex::new(()),
-        synced_raft_oidc_digest: Mutex::new(None),
+        synced_raft_oidc: Mutex::new(SyncedRaftOidcState::default()),
         oidc_sync_failures: AtomicU64::new(0),
         started_with_oidc: cfg.oidc_enabled,
         refuse_memory_only_oidc_settings: cfg.refuse_memory_only_oidc_settings,
@@ -4285,6 +4285,9 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
          trajectdb_coordinator_rebalance_active {rebal_active}\n\
          # TYPE trajectdb_coordinator_rebalance_spans_migrated_total counter\n\
          trajectdb_coordinator_rebalance_spans_migrated_total {rebal_migrated}\n\
+         # HELP trajectdb_coordinator_oidc_sync_failures_total Failed OIDC settings synchronization attempts on this coordinator\n\
+         # TYPE trajectdb_coordinator_oidc_sync_failures_total counter\n\
+         trajectdb_coordinator_oidc_sync_failures_total {}\n\
          # HELP trajectdb_reader_pool_size Number of configured/discovered stateless cold reader pods\n\
          # TYPE trajectdb_reader_pool_size gauge\n\
          trajectdb_reader_pool_size {reader_pool_size}\n\
@@ -4305,6 +4308,7 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
         state.coord_query_cache_hits.load(Ordering::Relaxed),
         state.replica_failovers.load(Ordering::Relaxed),
         state.pooled_reuses.load(Ordering::Relaxed),
+        state.oidc_sync_failures.load(Ordering::Relaxed),
         state.reader_routed_queries.load(Ordering::Relaxed),
         state.reader_fallback_queries.load(Ordering::Relaxed),
         state.reader_stale_replies.load(Ordering::Relaxed),
@@ -4569,11 +4573,15 @@ fn sync_ring_from_raft_http_with_min_epoch(
                         *ep_w = next_epoch;
                     }
                 }
-                let raft_oidc_meta = val
-                    .get("metadata")
-                    .and_then(|m| m.get(COORD_OIDC_SETTINGS_META_KEY))
-                    .and_then(|v| v.as_str());
-                let _ = sync_oidc_from_raft_metadata(state, raft_oidc_meta);
+                if epoch >= state.synced_catalog_epoch.load(Ordering::Acquire)
+                    && min_epoch.is_none_or(|req_ep| epoch >= req_ep)
+                {
+                    let raft_oidc_meta = val
+                        .get("metadata")
+                        .and_then(|m| m.get(COORD_OIDC_SETTINGS_META_KEY))
+                        .and_then(|v| v.as_str());
+                    let _ = sync_oidc_from_raft_metadata(state, epoch, raft_oidc_meta);
+                }
                 best_epoch = Some(best_epoch.map_or(epoch, |b| b.max(epoch)));
                 if min_epoch.is_none_or(|req_ep| epoch >= req_ep) {
                     return Ok(best_epoch.unwrap_or(epoch));
@@ -4683,6 +4691,7 @@ fn sync_ring_from_control_plane(state: &CoordinatorState) -> Result<u64> {
     }
     let _ = sync_oidc_from_raft_metadata(
         state,
+        cat.epoch,
         cat.metadata
             .get(COORD_OIDC_SETTINGS_META_KEY)
             .map(String::as_str),
@@ -10471,6 +10480,14 @@ fn parse_oidc_settings_body(
     }
 }
 
+/// Monotonic Raft catalog epoch and BLAKE3 digest of the last Raft OIDC settings payload
+/// applied or published by this coordinator.
+#[derive(Default)]
+struct SyncedRaftOidcState {
+    epoch: u64,
+    digest: Option<[u8; 32]>,
+}
+
 /// Raft catalog metadata key carrying the sealed, base64-encoded OIDC settings record shared
 /// across peer coordinator replicas.
 const COORD_OIDC_SETTINGS_META_KEY: &str = "security.oidc_settings";
@@ -10531,44 +10548,73 @@ fn refresh_synced_file_oidc_digest(state: &CoordinatorState) {
 }
 
 /// Synchronize this coordinator's verifier from the Raft catalog `security.oidc_settings`
-/// metadata value. Runs outside shard-ring write locks. On decode or apply errors, existing
-/// verifier settings stay in force and `oidc_apply_failed` fails closed.
+/// metadata value at `catalog_epoch`. Runs outside shard-ring write locks. Snapshots with a
+/// `catalog_epoch` older than the last applied or published Raft OIDC epoch are ignored so a
+/// lagging follower or concurrent background poll can never roll back a newer OIDC generation.
+/// On decode or apply errors at a current or newer epoch, existing verifier settings stay in
+/// force and `oidc_apply_failed` fails closed.
 fn sync_oidc_from_raft_metadata(
     state: &CoordinatorState,
+    catalog_epoch: u64,
     raw_b64: Option<&str>,
 ) -> Result<bool> {
     if state.oidc_settings_apply.is_none() && state.oidc_verifier.is_none() {
         return Ok(false);
     }
-    let Some(b64) = raw_b64 else {
-        let had_previous = state
-            .synced_raft_oidc_digest
-            .lock()
-            .ok()
-            .is_some_and(|g| g.is_some());
-        if had_previous {
-            state.oidc_apply_failed.store(true, Ordering::Release);
-            let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
-            if failures.is_power_of_two() {
-                eprintln!(
-                    "[trajectdb-coord] warning: Raft catalog OIDC settings record is missing ({failures} total sync failures); keeping current settings"
-                );
-            }
-            return Err(DbError::Storage(
-                "Raft catalog OIDC settings record is missing; current settings kept".into(),
-            ));
+    let candidate_digest = raw_b64.map(|b64| crate::crypto::blake3::hash(b64.as_bytes()));
+    if let Ok(mut g) = state.synced_raft_oidc.lock() {
+        if catalog_epoch < g.epoch {
+            return Ok(false);
         }
-        return Ok(false);
-    };
-    let digest = crate::crypto::blake3::hash(b64.as_bytes());
-    if state
-        .synced_raft_oidc_digest
-        .lock()
-        .ok()
-        .is_some_and(|g| *g == Some(digest))
-    {
-        return Ok(false);
+        if let Some(digest) = candidate_digest {
+            if g.digest == Some(digest) {
+                g.epoch = g.epoch.max(catalog_epoch);
+                return Ok(false);
+            }
+        } else if g.digest.is_none() {
+            return Ok(false);
+        }
     }
+
+    let _write_guard = state
+        .oidc_settings_write_lock
+        .lock()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+    // Re-check monotonicity and digest under `oidc_settings_write_lock` so a concurrent
+    // `broadcast_oidc_settings` commit at a higher epoch is never rolled back by a stale poll.
+    if let Ok(mut g) = state.synced_raft_oidc.lock() {
+        if catalog_epoch < g.epoch {
+            return Ok(false);
+        }
+        match (raw_b64, candidate_digest) {
+            (None, _) => {
+                if g.digest.is_some() {
+                    drop(g);
+                    state.oidc_apply_failed.store(true, Ordering::Release);
+                    let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                    if failures.is_power_of_two() {
+                        eprintln!(
+                            "[trajectdb-coord] warning: Raft catalog OIDC settings record is missing ({failures} total sync failures); keeping current settings"
+                        );
+                    }
+                    return Err(DbError::Storage(
+                        "Raft catalog OIDC settings record is missing; current settings kept"
+                            .into(),
+                    ));
+                }
+                return Ok(false);
+            }
+            (Some(_), Some(digest)) if g.digest == Some(digest) => {
+                g.epoch = g.epoch.max(catalog_epoch);
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+
+    let b64 = raw_b64.expect("checked Some above");
+    let digest = candidate_digest.expect("checked Some above");
     let decoded_bytes = match crate::codec::base64::base64_decode(b64.trim()) {
         Ok(b) => b,
         Err(_) => {
@@ -10601,22 +10647,11 @@ fn sync_oidc_from_raft_metadata(
             return Err(e);
         }
     };
-    let _write_guard = state
-        .oidc_settings_write_lock
-        .lock()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-    if state
-        .synced_raft_oidc_digest
-        .lock()
-        .ok()
-        .is_some_and(|g| *g == Some(digest))
-    {
-        return Ok(false);
-    }
     match apply_local_oidc_settings(state, parsed) {
         Ok(()) => {
-            if let Ok(mut g) = state.synced_raft_oidc_digest.lock() {
-                *g = Some(digest);
+            if let Ok(mut g) = state.synced_raft_oidc.lock() {
+                g.epoch = g.epoch.max(catalog_epoch);
+                g.digest = Some(digest);
             }
             refresh_synced_file_oidc_digest(state);
             state.oidc_apply_failed.store(false, Ordering::Release);
@@ -10645,8 +10680,37 @@ fn sync_oidc_from_state_dir(state: &CoordinatorState) -> Result<bool> {
     ) else {
         return Ok(false);
     };
-    let fetched = crate::engine::oidc_settings::read_local_raw(dir);
-    let raw = match fetched {
+    // Fast unlocked probe so steady-state polling does not contend on `oidc_settings_write_lock`.
+    let initial_raw = match crate::engine::oidc_settings::read_local_raw(dir) {
+        Ok(raw) => raw,
+        Err(e) => {
+            state.oidc_apply_failed.store(true, Ordering::Release);
+            let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures.is_power_of_two() {
+                eprintln!(
+                    "[trajectdb-coord] warning: could not read shared OIDC settings file ({failures} total sync failures); keeping current settings: {e}"
+                );
+            }
+            return Err(e);
+        }
+    };
+    let initial_digest = initial_raw.as_deref().map(crate::crypto::blake3::hash);
+    if state
+        .synced_file_oidc_digest
+        .lock()
+        .ok()
+        .is_some_and(|g| *g == initial_digest)
+    {
+        return Ok(false);
+    }
+
+    let _write_guard = state
+        .oidc_settings_write_lock
+        .lock()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    // Re-read the file under `oidc_settings_write_lock` so a concurrent local POST cannot be
+    // overwritten by stale bytes captured before the lock was acquired.
+    let raw = match crate::engine::oidc_settings::read_local_raw(dir) {
         Ok(raw) => raw,
         Err(e) => {
             state.oidc_apply_failed.store(true, Ordering::Release);
@@ -10660,19 +10724,6 @@ fn sync_oidc_from_state_dir(state: &CoordinatorState) -> Result<bool> {
         }
     };
     let digest = raw.as_deref().map(crate::crypto::blake3::hash);
-    if state
-        .synced_file_oidc_digest
-        .lock()
-        .ok()
-        .is_some_and(|g| *g == digest)
-    {
-        return Ok(false);
-    }
-    let _write_guard = state
-        .oidc_settings_write_lock
-        .lock()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-    // Re-check under the write lock in case a local POST just updated the same file.
     if state
         .synced_file_oidc_digest
         .lock()
@@ -10819,19 +10870,30 @@ fn broadcast_oidc_settings(
             key: COORD_OIDC_SETTINGS_META_KEY.to_string(),
             value: b64,
         };
-        if let Err(e) = propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(10)) {
-            state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed);
-            eprintln!(
-                "[trajectdb-coord] shards and this coordinator applied OIDC settings, but Raft replication to peer coordinators failed: {e}"
-            );
-            return HttpResponse::error_json(
-                500,
-                "shards and this coordinator applied the OIDC settings, but replicating them through the Raft control plane to peer coordinators failed; repeat the POST once Raft quorum is healthy",
-            );
+        let (committed_epoch, _) = match propose_catalog_command_via_raft(
+            state,
+            &cmd,
+            Duration::from_secs(10),
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "[trajectdb-coord] shards and this coordinator applied OIDC settings, but Raft replication to peer coordinators failed: {e}"
+                );
+                return HttpResponse::error_json(
+                    500,
+                    "shards and this coordinator applied the OIDC settings, but replicating them through the Raft control plane to peer coordinators failed; repeat the POST once Raft quorum is healthy",
+                );
+            }
+        };
+        if let Ok(mut g) = state.synced_raft_oidc.lock() {
+            g.epoch = g.epoch.max(committed_epoch);
+            g.digest = Some(digest);
         }
-        if let Ok(mut g) = state.synced_raft_oidc_digest.lock() {
-            *g = Some(digest);
-        }
+        state
+            .synced_catalog_epoch
+            .fetch_max(committed_epoch, Ordering::AcqRel);
     }
     state.oidc_apply_failed.store(false, Ordering::Release);
     resp
