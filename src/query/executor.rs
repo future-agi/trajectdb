@@ -60529,6 +60529,12 @@ fn try_custom_table_fast_agg(
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{CtBivarKind, CustomFastAgg, CustomGroupKey};
 
+    // Route `AS OF` time-travel queries to the generic path so non-Iceberg custom tables return
+    // the canonical Iceberg-only error (while keeping level-1 replicated apply unchanged).
+    if stmt.time_travel.is_some() && !crate::storage::custom_tables::ct_int_expr_legacy() {
+        return Ok(None);
+    }
+
     let jshred = JshredResolver::new(
         db.custom_tables(),
         table,

@@ -500,6 +500,36 @@ fn test_custom_table_vectorized_median_stddev_corr_parity() {
     );
     let gen_res = db.query(queries[0].2).unwrap();
     assert_rows_parity(&legacy_res.rows, &gen_res.rows, 1e-9, "g6_legacy_fallback");
+
+    // `AS OF` time-travel on a custom table must bail cleanly out of `try_custom_table_fast_agg`
+    // and return the generic Iceberg-only error for MEDIAN / STDDEV_SAMP / CORR.
+    for (label, sql) in [
+        (
+            "ct_fast_stats_median_as_of_errors",
+            "SELECT MEDIAN(v3) FROM h2o_x AS OF SNAPSHOT 1",
+        ),
+        (
+            "ct_fast_stats_stddev_as_of_errors",
+            "SELECT id4, STDDEV_SAMP(v3) FROM h2o_x AS OF VERSION 'v1' GROUP BY id4",
+        ),
+        (
+            "ct_fast_stats_corr_as_of_errors",
+            "SELECT CORR(v1, v2) FROM h2o_x AS OF SNAPSHOT 1",
+        ),
+    ] {
+        let before = vectorized_perf_path_hits();
+        let err = db.query(sql).unwrap_err();
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_fast_stats_hits, before.ct_fast_stats_hits,
+            "{label}: AS OF query must not hit custom-table fast-agg path"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("only supported on Apache Iceberg v2 external tables"),
+            "{label}: unexpected error: {msg}"
+        );
+    }
 }
 
 #[test]
