@@ -38411,6 +38411,385 @@ mod tests {
             drop(db_off);
         }
 
+        // Subcase 7: Cost-filtered MVs and rollups (`WHERE cost_usd > 5.0` and
+        // `WHERE cost_usd < 1.0`) across `auto_on` vs `auto_off` at level 2 for BOTH
+        // post-level-2 omitted rows and pre-level-2 (`Legacy`) omitted rows.
+        for case in ["post_l2_cf_explicit_6", "pre_l2_cf_explicit_1"] {
+            type ReplicaHandle = (Arc<TrajectDb>, Arc<ShardRaftGroup>);
+            let open_one = |side: &str, auto_cost: bool| -> Result<ReplicaHandle> {
+                let base = dir.join(format!("{case}_{side}"));
+                let mut cfg = DbConfig::new(base.join("db"));
+                cfg.auto_cost_estimation = auto_cost;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(cfg)?);
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    base.join("raft"),
+                    Arc::clone(&db),
+                );
+                rcfg.preserve_downgrade = true;
+                let grp = ShardRaftGroup::open(rcfg)?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_cf_gt5 ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt, \
+                     sumState(cost_usd) AS sum_c FROM spans WHERE cost_usd > 5.0 GROUP BY model",
+                )?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_cf_lt1 ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt, \
+                     sumState(cost_usd) AS sum_c FROM spans WHERE cost_usd < 1.0 GROUP BY model",
+                )?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_cf_no_cost ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt FROM spans GROUP BY model",
+                )?;
+                for (rname, flt) in [
+                    (
+                        "rv_cf_gt5",
+                        crate::streaming::incremental_mv::RollupFilter::Gt {
+                            field: "cost_usd".into(),
+                            value: 5.0,
+                        },
+                    ),
+                    (
+                        "rv_cf_lt1",
+                        crate::streaming::incremental_mv::RollupFilter::Lt {
+                            field: "cost_usd".into(),
+                            value: 1.0,
+                        },
+                    ),
+                ] {
+                    db.create_rollup_view(RollupViewDef {
+                        name: rname.into(),
+                        tenant_id: String::new(),
+                        time_bucket_ns: 60_000_000_000,
+                        group_by_fields: vec!["model".into()],
+                        where_filters: vec![flt],
+                        metrics: vec![
+                            RollupMetricSpec::count(),
+                            RollupMetricSpec::sum("cost_usd"),
+                            RollupMetricSpec::uniq_hll("user_id"),
+                        ],
+                        max_groups_per_view: 100,
+                        created_ns: 0,
+                    })?;
+                }
+                Ok((db, grp))
+            };
+            let (db_on, grp_on) = open_one("auto_on", true)?;
+            let (db_off, grp_off) = open_one("auto_off", false)?;
+
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let make_cf = |in_tok: u64, cost_usd: f64| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: "cf_op".into(),
+                    model: "gpt-4o".into(),
+                    user_id: "u1".into(),
+                    input_tokens: in_tok,
+                    output_tokens: 0,
+                    cost_usd,
+                    start_ns: 1_770_000_000_000_000_000,
+                    end_ns: 1_770_000_000_001_000_000,
+                    ..Span::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(9));
+                sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+                sp
+            };
+            let apply_both = |entry: &RaftLogEntry| -> Result<()> {
+                assert!(grp_on.apply_single_entry(entry, false)?.apply_error.is_none());
+                assert!(grp_off.apply_single_entry(entry, false)?.apply_error.is_none());
+                Ok(())
+            };
+
+            if case == "post_l2_cf_explicit_6" {
+                apply_both(&RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::AdoptApplyLevel {
+                        level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                    }
+                    .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                })?;
+                apply_both(&RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[make_cf(3_000_000, 0.0)])
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                })?;
+                // Before rewrite: clean on BOTH replicas.
+                for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                    assert!(
+                        !db.mv_catalog().mv_has_retraction("mv_cf_gt5"),
+                        "{case}/{label}"
+                    );
+                    assert!(
+                        !db.mv_catalog().mv_has_retraction("mv_cf_lt1"),
+                        "{case}/{label}"
+                    );
+                    assert!(
+                        db.query_rollup_view("rv_cf_gt5", "", None, None).is_ok(),
+                        "{case}/{label}"
+                    );
+                    assert!(
+                        db.query_rollup_view("rv_cf_lt1", "", None, None).is_ok(),
+                        "{case}/{label}"
+                    );
+                }
+                apply_both(&RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[make_cf(3_000_000, 6.0)])
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                })?;
+            } else {
+                // Pre-level-2 omitted write: `auto_on` stores `7.5` (matches `> 5`, misses `< 1`);
+                // `auto_off` stores `0.0` (misses `> 5` with NO seen record, matches `< 1`).
+                apply_both(&RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[make_cf(3_000_000, 0.0)])
+                        .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                })?;
+                apply_both(&RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::AdoptApplyLevel {
+                        level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                    }
+                    .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                })?;
+                // Identical omitted retry at level 2 must stay a strict no-op on BOTH replicas.
+                apply_both(&RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[make_cf(3_000_000, 0.0)])
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                })?;
+                for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                    assert!(
+                        !db.mv_catalog().mv_has_retraction("mv_cf_gt5"),
+                        "{case}/retry/{label}"
+                    );
+                    assert!(
+                        !db.mv_catalog().mv_has_retraction("mv_cf_lt1"),
+                        "{case}/retry/{label}"
+                    );
+                    assert!(
+                        db.query_rollup_view("rv_cf_gt5", "", None, None).is_ok(),
+                        "{case}/retry/{label}"
+                    );
+                    assert!(
+                        db.query_rollup_view("rv_cf_lt1", "", None, None).is_ok(),
+                        "{case}/retry/{label}"
+                    );
+                }
+                // Equal-version rewrite with explicit `1.0` (fails BOTH `> 5.0` and `< 1.0`!).
+                apply_both(&RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(1, &[make_cf(3_000_000, 1.0)])
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                })?;
+            }
+
+            for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                assert!(
+                    db.mv_catalog().mv_has_retraction("mv_cf_gt5"),
+                    "{case}/{label}: mv_cf_gt5 must set has_retraction identically on BOTH"
+                );
+                assert!(
+                    db.mv_catalog().mv_has_retraction("mv_cf_lt1"),
+                    "{case}/{label}: mv_cf_lt1 must set has_retraction identically on BOTH"
+                );
+                assert!(
+                    !db.mv_catalog().mv_has_retraction("mv_cf_no_cost"),
+                    "{case}/{label}: mv_cf_no_cost must stay clean on BOTH"
+                );
+                assert!(
+                    db.query_rollup_view("rv_cf_gt5", "", None, None).is_err(),
+                    "{case}/{label}: rv_cf_gt5 must invalidate identically on BOTH"
+                );
+                assert!(
+                    db.query_rollup_view("rv_cf_lt1", "", None, None).is_err(),
+                    "{case}/{label}: rv_cf_lt1 must invalidate identically on BOTH"
+                );
+            }
+            drop(grp_on);
+            drop(grp_off);
+            drop(db_on);
+            drop(db_off);
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Regression test: open-time WAL replay (for an unflushed span whose WAL LSN stays above the
+    /// MV/rollup replay watermark) and stateless-S3 Append re-feeds of a post-level-2 omitted-cost
+    /// span MUST stay strict no-ops (`has_retraction == false`, cost+HLL rollups readable) on BOTH
+    /// `auto_cost_estimation = true` and `false`, while a genuine equal-version token-count rewrite
+    /// still retracts/invalidates identically on BOTH.
+    #[test]
+    fn post_level2_omitted_cost_restart_wal_replay_and_refeed_keeps_views_clean() -> Result<()> {
+        use crate::streaming::incremental_mv::{RollupFilter, RollupMetricSpec, RollupViewDef};
+        let dir = temp_dir("post_l2_omitted_restart_wal_replay");
+        for (label, auto_cost) in [("auto_on", true), ("auto_off", false)] {
+            let db_dir = dir.join(label);
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let make_sp = |in_tok: u64| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: "replay_op".into(),
+                    model: "gpt-4o".into(),
+                    user_id: "u1".into(),
+                    input_tokens: in_tok,
+                    output_tokens: 0,
+                    cost_usd: 0.0,
+                    start_ns: 1_770_000_000_000_000_000,
+                    end_ns: 1_770_000_000_001_000_000,
+                    ..Span::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(10));
+                sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+                sp
+            };
+
+            let open_cfg = || {
+                let mut cfg = DbConfig::new(db_dir.clone());
+                cfg.auto_cost_estimation = auto_cost;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                cfg
+            };
+
+            {
+                let db = TrajectDb::open(open_cfg())?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_rep_sum ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt, \
+                     sumState(cost_usd) AS sum_c, minState(cost_usd) AS min_c \
+                     FROM spans GROUP BY model",
+                )?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_rep_cf ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt, \
+                     sumState(cost_usd) AS sum_c FROM spans WHERE cost_usd > 5.0 GROUP BY model",
+                )?;
+                db.create_rollup_view(RollupViewDef {
+                    name: "rv_rep_hll".into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                        RollupMetricSpec::uniq_hll("user_id"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })?;
+                db.create_rollup_view(RollupViewDef {
+                    name: "rv_rep_cf_hll".into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: vec![RollupFilter::Gt {
+                        field: "cost_usd".into(),
+                        value: 5.0,
+                    }],
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                        RollupMetricSpec::uniq_hll("user_id"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })?;
+
+                // Ingest without flushing memtable so the span's WAL LSN stays above the MV and
+                // rollup replay watermarks when reopened.
+                db.ingest_spans_lww(vec![make_sp(3_000_000)])?;
+
+                // Save rollup snapshot without moving the replay watermark (simulates periodic
+                // cadence save). MV `.wal` deltas already persisted the seen records.
+                let rollup_snap = db_dir.join("streaming").join("incremental_mvs.timv");
+                db.rollup_engine().save_snapshot(&rollup_snap, None)?;
+
+                // Direct stateless-S3-style Append re-feed of the exact stored span must stay a
+                // strict no-op on both MVs and rollups.
+                let stored = db.get_trace_spans(&tid)?;
+                assert_eq!(stored.len(), 1);
+                db.mv_catalog().on_spans_ingested(&stored)?;
+                db.rollup_engine().ingest_batch(&stored)?;
+                assert!(
+                    !db.mv_catalog().mv_has_retraction("mv_rep_sum"),
+                    "{label}: stateless re-feed must not retract mv_rep_sum"
+                );
+                assert!(
+                    !db.mv_catalog().mv_has_retraction("mv_rep_cf"),
+                    "{label}: stateless re-feed must not retract mv_rep_cf"
+                );
+                assert!(
+                    db.query_rollup_view("rv_rep_hll", "", None, None).is_ok(),
+                    "{label}: stateless re-feed must keep rv_rep_hll readable"
+                );
+                assert!(
+                    db.query_rollup_view("rv_rep_cf_hll", "", None, None).is_ok(),
+                    "{label}: stateless re-feed must keep rv_rep_cf_hll readable"
+                );
+            }
+
+            // Reopen triggers open-time WAL replay of the unflushed omitted-cost span over the
+            // already-persisted MV and rollup seen records.
+            let db = TrajectDb::open(open_cfg())?;
+            assert!(
+                !db.mv_catalog().mv_has_retraction("mv_rep_sum"),
+                "{label}: restart WAL replay must not retract mv_rep_sum"
+            );
+            assert!(
+                !db.mv_catalog().mv_has_retraction("mv_rep_cf"),
+                "{label}: restart WAL replay must not retract mv_rep_cf"
+            );
+            assert!(
+                db.query_rollup_view("rv_rep_hll", "", None, None).is_ok(),
+                "{label}: restart WAL replay must keep rv_rep_hll readable"
+            );
+            assert!(
+                db.query_rollup_view("rv_rep_cf_hll", "", None, None).is_ok(),
+                "{label}: restart WAL replay must keep rv_rep_cf_hll readable"
+            );
+
+            // Non-vacuity control: a genuine equal-version token-count rewrite (3M -> 2.4M,
+            // cost still omitted) MUST retract both MVs and invalidate both HLL rollups!
+            db.ingest_spans_lww(vec![make_sp(2_400_000)])?;
+            assert!(
+                db.mv_catalog().mv_has_retraction("mv_rep_sum"),
+                "{label}: token-count rewrite must retract mv_rep_sum"
+            );
+            assert!(
+                db.mv_catalog().mv_has_retraction("mv_rep_cf"),
+                "{label}: token-count rewrite must retract mv_rep_cf"
+            );
+            assert!(
+                db.query_rollup_view("rv_rep_hll", "", None, None).is_err(),
+                "{label}: token-count rewrite must invalidate rv_rep_hll"
+            );
+            assert!(
+                db.query_rollup_view("rv_rep_cf_hll", "", None, None).is_err(),
+                "{label}: token-count rewrite must invalidate rv_rep_cf_hll"
+            );
+        }
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

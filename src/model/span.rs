@@ -503,12 +503,15 @@ const INLINE_MESSAGES: &[u8; 4] = b"MSG1";
 // parts table only when necessary, leaving every flat row byte-identical.
 const INLINE_PARTS: &[u8; 4] = b"PRT1";
 // Optional trailing 4-byte provenance markers appended after `embedding` (and any `MSG1`/`PRT1`
-// suffix) ONLY for auto-priceable spans written at apply level >= 2 (or standalone):
-// - `CAE1`: omitted incoming `0.0` filled by `auto_cost_estimation` (`CostProvenance::AutoEstimated`).
-// - `CEV2`: explicit non-zero `cost_usd` supplied by caller (`CostProvenance::ExplicitLevel2`).
-// - `COM2`: omitted incoming `0.0` kept as `0.0` (`CostProvenance::OmittedLevel2`).
-// Pre-level-2 / level-1 / non-auto-priceable rows (`CostProvenance::Legacy`) write NO trailer,
-// staying byte-identical to earlier builds; earlier decoders ignore trailing suffixes.
+// suffix) for every live span written at apply level >= 2 (or standalone):
+// - `CAE1`: auto-priceable span with omitted incoming `0.0` filled by `auto_cost_estimation`
+//   (`CostProvenance::AutoEstimated`).
+// - `CEV2`: explicit non-zero `cost_usd` supplied by caller, or a non-auto-priceable live span
+//   (`CostProvenance::ExplicitLevel2`).
+// - `COM2`: auto-priceable span with omitted incoming `0.0` kept as `0.0`
+//   (`CostProvenance::OmittedLevel2`).
+// Pre-level-2 / level-1 rows and tombstones (`CostProvenance::Legacy`) write NO trailer, staying
+// byte-identical to earlier builds; earlier decoders ignore trailing suffixes.
 const COST_AUTO_MARKER: &[u8; 4] = b"CAE1";
 const COST_EXPLICIT_L2_MARKER: &[u8; 4] = b"CEV2";
 const COST_OMITTED_L2_MARKER: &[u8; 4] = b"COM2";
@@ -518,17 +521,18 @@ const COST_OMITTED_L2_MARKER: &[u8; 4] = b"COM2";
 /// from untrusted input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CostProvenance {
-    /// Pre-level-2 / legacy row (written by earlier builds, at apply level 1, or on a
-    /// non-auto-priceable span): no binary trailer is written.
+    /// Pre-level-2 / legacy row (written by earlier builds, at apply level 1, or on a tombstone):
+    /// no binary trailer is written.
     #[default]
     Legacy,
-    /// Auto-priceable span written at apply level >= 2 (or standalone) whose omitted (`0.0`)
+    /// Auto-priceable live span written at apply level >= 2 (or standalone) whose omitted (`0.0`)
     /// incoming cost was filled by `auto_cost_estimation` (`CAE1` trailer).
     AutoEstimated,
-    /// Auto-priceable span written at apply level >= 2 (or standalone) whose non-zero `cost_usd`
-    /// was explicitly supplied by the caller (`CEV2` trailer).
+    /// Live span written at apply level >= 2 (or standalone) whose cost is replica-independent
+    /// (either an explicit non-zero `cost_usd` supplied by the caller or a non-auto-priceable
+    /// live span, `CEV2` trailer).
     ExplicitLevel2,
-    /// Auto-priceable span written at apply level >= 2 (or standalone) whose omitted (`0.0`)
+    /// Auto-priceable live span written at apply level >= 2 (or standalone) whose omitted (`0.0`)
     /// incoming cost remained `0.0` (`COM2` trailer).
     OmittedLevel2,
 }
@@ -627,23 +631,82 @@ pub fn span_cost_matches_pre_level2_estimate(span: &Span) -> bool {
     v1120 > 0.0 && f64_cost_bit_equal(span.cost_usd, v1120)
 }
 
+/// Deterministic 64-bit fingerprint of a span's pricing-relevant inputs (`model` and all token
+/// counters). Persisted on level-2 omitted-cost MV/rollup seen records (`AutoEstimated` and
+/// `OmittedLevel2`) so identical WAL replays and stateless-S3 Append retries remain strict no-ops
+/// while equal-`_version` token-count or model rewrites with omitted cost retract identically
+/// across `auto_on` and `auto_off` replicas.
+pub fn span_pricing_inputs_hash(span: &Span) -> u64 {
+    let mut buf = Vec::with_capacity(4 + span.model.len() + 40);
+    buf.extend_from_slice(&(span.model.len() as u32).to_le_bytes());
+    buf.extend_from_slice(span.model.as_bytes());
+    buf.extend_from_slice(&span.input_tokens.to_le_bytes());
+    buf.extend_from_slice(&span.output_tokens.to_le_bytes());
+    buf.extend_from_slice(&span.cache_read_tokens.to_le_bytes());
+    buf.extend_from_slice(&span.cache_write_tokens.to_le_bytes());
+    buf.extend_from_slice(&span.reasoning_tokens.to_le_bytes());
+    let out = crate::crypto::blake3::hash(&buf);
+    u64::from_le_bytes(out[..8].try_into().unwrap())
+}
+
+/// Returns `Some(span_pricing_inputs_hash(span))` for post-level-2 omitted auto-priceable spans
+/// (`AutoEstimated` / `OmittedLevel2`), and `None` otherwise (keeping level-1 and explicit seen
+/// records at zero extra bytes).
+#[inline]
+pub fn span_omitted_pricing_hash(span: &Span) -> Option<u64> {
+    matches!(
+        span.cost_provenance,
+        CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2
+    )
+    .then(|| span_pricing_inputs_hash(span))
+}
+
+/// Returns `true` when `existing` is a live span whose stored `cost_usd` depends on node-local
+/// `auto_cost_estimation` (post-level-2 `AutoEstimated`/`OmittedLevel2`, or a pre-level-2
+/// `Legacy` auto-priceable row whose cost is `0.0` or matches `estimate_cost_usd_v1` /
+/// `estimate_cost_usd_v1120`). Evaluates identically on `auto_on` and `auto_off` replicas.
+pub fn span_existing_cost_is_replica_dependent(existing: &Span) -> bool {
+    if existing.is_lww_deleted() {
+        return false;
+    }
+    match existing.cost_provenance {
+        CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2 => true,
+        CostProvenance::ExplicitLevel2 => false,
+        CostProvenance::Legacy => {
+            span_is_auto_priceable(existing)
+                && (existing.cost_usd == 0.0 || span_cost_matches_pre_level2_estimate(existing))
+        }
+    }
+}
+
 /// Returns `true` when an equal-`_version` MV/rollup update with matching preview still requires
 /// checking whether the view reads `cost_usd` so replicas with different `auto_cost_estimation`
-/// settings reach identical `has_retraction` and HLL rollup outcomes on unfiltered views
+/// settings reach identical `has_retraction` and HLL rollup outcomes on both unfiltered views
 /// (including threshold/conditional aggregates such as `countIfState(cost_usd > 5.0)`, token-count
-/// rewrites, and non-auto-priceable rewrites) for both post-level-2 and pre-level-2 rows.
+/// rewrites, and non-auto-priceable rewrites) and `cost_usd`-filtered views, while keeping
+/// identical WAL replays and stateless-S3 Append retries of omitted-cost spans strict no-ops.
 ///
 /// At apply level 2, every live span receives a non-`Legacy` provenance (`AutoEstimated`,
-/// `OmittedLevel2`, or `ExplicitLevel2` — including non-auto-priceable spans), so the only pair
-/// guaranteed to carry identical stored and incoming `cost_usd` across `auto_on` and `auto_off`
-/// replicas is `(ExplicitLevel2, ExplicitLevel2)`. `(Legacy, Legacy)` is unreachable at level 2
-/// and kept `false` for direct unit-level MV/rollup callers outside engine ingest.
-pub fn view_cost_provenance_needs_independence_check(prev: CostProvenance, span: &Span) -> bool {
-    !matches!(
-        (prev, span.cost_provenance),
+/// `OmittedLevel2`, or `ExplicitLevel2` — including non-auto-priceable spans):
+/// - `(ExplicitLevel2, ExplicitLevel2)` and direct unit-level `(Legacy, Legacy)` return `false`.
+/// - `(AutoEstimated, AutoEstimated)` and `(OmittedLevel2, OmittedLevel2)` return `false` when
+///   `prev_pricing_hash == Some(span_pricing_inputs_hash(span))` (identical replay/retry) and
+///   `true` when pricing inputs changed (e.g., token-count rewrite with omitted cost).
+/// - Every other provenance transition returns `true`.
+pub fn view_cost_provenance_needs_independence_check(
+    prev: CostProvenance,
+    prev_pricing_hash: Option<u64>,
+    span: &Span,
+) -> bool {
+    match (prev, span.cost_provenance) {
         (CostProvenance::ExplicitLevel2, CostProvenance::ExplicitLevel2)
-            | (CostProvenance::Legacy, CostProvenance::Legacy)
-    )
+        | (CostProvenance::Legacy, CostProvenance::Legacy) => false,
+        (CostProvenance::AutoEstimated, CostProvenance::AutoEstimated)
+        | (CostProvenance::OmittedLevel2, CostProvenance::OmittedLevel2) => {
+            prev_pricing_hash != Some(span_pricing_inputs_hash(span))
+        }
+        _ => true,
+    }
 }
 
 fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
@@ -794,6 +857,13 @@ pub struct Span {
     /// at apply level >= 2. Never exposed in public JSON/SQL responses or accepted from untrusted
     /// input; persisted via optional 4-byte trailers (`CAE1`/`CEV2`/`COM2`) in [`Self::encode_bin`].
     pub cost_provenance: CostProvenance,
+    /// Transient in-memory hint (never serialized or accepted from external input) set by
+    /// `TrajectDb` during level-2 equal-version replacement/tombstoning of a stored live row whose
+    /// cost depended on node-local `auto_cost_estimation` (e.g. a pre-level-2 `Legacy` omitted row
+    /// that was filtered out of a `WHERE cost_usd ...` view on an `auto_off` replica while present
+    /// on an `auto_on` replica).
+    #[doc(hidden)]
+    pub replaced_eqver_ambiguous_cost: bool,
     pub step_index: u32,
     pub tool_name: String,
     pub mcp_method: String,
@@ -853,6 +923,7 @@ impl Default for Span {
             reasoning_tokens: 0,
             cost_usd: 0.0,
             cost_provenance: CostProvenance::Legacy,
+            replaced_eqver_ambiguous_cost: false,
             step_index: 0,
             tool_name: String::new(),
             mcp_method: String::new(),
@@ -1462,6 +1533,7 @@ impl Span {
             reasoning_tokens,
             cost_usd,
             cost_provenance,
+            replaced_eqver_ambiguous_cost: false,
             step_index,
             tool_name,
             mcp_method,

@@ -489,6 +489,36 @@ impl MvFilter {
             MvFilter::Not(inner) => !inner.eval(row),
         }
     }
+
+    /// Static non-short-circuiting check of whether any predicate in this `WHERE` filter reads
+    /// `cost_usd` (or `cost`). Evaluates every leaf expression against a default `SpanAccessor`
+    /// wrapped in [`CostReadProbeRowAccessor`] so short-circuiting and row values never affect
+    /// the result across replicas.
+    fn reads_cost_usd(&self) -> bool {
+        let dummy = Span::default();
+        let base = SpanAccessor(&dummy);
+        fn visit(filter: &MvFilter, base: &SpanAccessor<'_>) -> bool {
+            let probe = CostReadProbeRowAccessor::new(base);
+            match filter {
+                MvFilter::IsNotNull(f)
+                | MvFilter::IsNotEmpty(f)
+                | MvFilter::Equals { field: f, .. }
+                | MvFilter::NotEquals { field: f, .. }
+                | MvFilter::GreaterThan { field: f, .. }
+                | MvFilter::GreaterOrEqual { field: f, .. }
+                | MvFilter::LessThan { field: f, .. }
+                | MvFilter::LessOrEqual { field: f, .. } => {
+                    let _ = eval_mv_expr(f, &probe);
+                    probe.read_cost()
+                }
+                MvFilter::And(items) | MvFilter::Or(items) => {
+                    items.iter().any(|item| visit(item, base))
+                }
+                MvFilter::Not(inner) => visit(inner, base),
+            }
+        }
+        visit(self, &base)
+    }
 }
 
 fn json_scalar_equals(v: &JsonValue, target: &str) -> bool {
@@ -2236,6 +2266,9 @@ struct SeenSpanRecord {
     /// Provenance of the span's `cost_usd` (encoded in `flags` bits 2..=3; 0 extra bytes, ignored
     /// by older builds).
     cost_provenance: crate::model::span::CostProvenance,
+    /// Optional 64-bit pricing-inputs hash for level-2 omitted auto-priceable spans (`AutoEstimated`
+    /// / `OmittedLevel2`, encoded after `contribs` when `flags` bit 4 is set; `None` at level 1).
+    pricing_hash: Option<u64>,
     group_key: String,
     /// Per-aggregate contribution (`Some(val)` for Sum/Avg/Quantile, `Some(1.0)` for Count, or
     /// deterministic 52-bit fingerprint for Min/Max/Uniq/ArgMin/ArgMax).
@@ -2261,6 +2294,7 @@ impl SeenSpanRecord {
             is_deleted,
             has_full_contribs: false,
             cost_provenance: crate::model::span::CostProvenance::Legacy,
+            pricing_hash: None,
             group_key,
             contribs,
         })
@@ -2270,7 +2304,8 @@ impl SeenSpanRecord {
         out.extend_from_slice(&self.version.to_le_bytes());
         let flags = u8::from(self.is_deleted)
             | if self.has_full_contribs { 2 } else { 0 }
-            | self.cost_provenance.to_mv_flags_bits();
+            | self.cost_provenance.to_mv_flags_bits()
+            | if self.pricing_hash.is_some() { 16 } else { 0 };
         out.push(flags);
         let gk = self.group_key.as_bytes();
         out.extend_from_slice(&(gk.len() as u32).to_le_bytes());
@@ -2285,6 +2320,9 @@ impl SeenSpanRecord {
                 }
                 None => out.push(0),
             }
+        }
+        if let Some(ph) = self.pricing_hash {
+            out.extend_from_slice(&ph.to_le_bytes());
         }
     }
 
@@ -2306,6 +2344,7 @@ impl SeenSpanRecord {
         let is_deleted = (flags & 1) != 0;
         let has_full_contribs = (flags & 2) != 0;
         let cost_provenance = crate::model::span::CostProvenance::from_mv_flags(flags);
+        let has_pricing_hash = (flags & 16) != 0;
         let gk_len = u32::from_le_bytes(take(4, pos)?.try_into().unwrap()) as usize;
         let gk_bytes = take(gk_len, pos)?;
         let group_key = std::str::from_utf8(gk_bytes)
@@ -2322,11 +2361,17 @@ impl SeenSpanRecord {
                 contribs.push(Some(v));
             }
         }
+        let pricing_hash = if has_pricing_hash {
+            Some(u64::from_le_bytes(take(8, pos)?.try_into().unwrap()))
+        } else {
+            None
+        };
         Ok(Self {
             version,
             is_deleted,
             has_full_contribs,
             cost_provenance,
+            pricing_hash,
             group_key,
             contribs,
         })
@@ -3605,6 +3650,11 @@ impl LoadedMv {
         let mut retracted_prior = false;
         let allow_equal_ver_replace =
             crate::cluster::apply_level::equal_version_span_replace_active();
+        let where_reads_cost = self
+            .def
+            .where_filter
+            .as_ref()
+            .is_some_and(MvFilter::reads_cost_usd);
         if let Some(ref key_bytes) = lww_key_bytes
             && let Some(prev) = self
                 .seen_store
@@ -3635,25 +3685,55 @@ impl LoadedMv {
                 && !incoming_del
                 && !prev.is_deleted
                 && self.preview_matches_seen(&probe, &prev)
-                && (!probe.read_cost()
+                && (!(probe.read_cost() || where_reads_cost)
                     || !crate::model::span::view_cost_provenance_needs_independence_check(
                         prev.cost_provenance,
+                        prev.pricing_hash,
                         span,
                     ))
             {
                 // Identical live retry at equal version with identical group & aggregate inputs
                 // -> strictly idempotent no-op (avoids redundant WAL deltas, never double-counts
                 // non-retractable aggregates, and preserves `has_retraction == false`).
-                // When the stored and incoming cost provenances can correspond to a `cost_usd`
-                // transition on a peer with a different `auto_cost_estimation` setting, require
-                // that evaluating the MV never read `cost_usd` (including threshold aggregates and
-                // conditional combinators such as `countIfState(cost_usd > ...)`) so all replicas
-                // agree identically on retraction and `has_retraction`.
+                // When the stored and incoming cost provenances (or omitted-cost pricing inputs)
+                // can correspond to a `cost_usd` transition on a peer with a different
+                // `auto_cost_estimation` setting, require that evaluating the MV never read
+                // `cost_usd` (including threshold aggregates, conditional combinators, and
+                // `WHERE cost_usd` filters) so all replicas agree identically on retraction and
+                // `has_retraction`.
                 return false;
             }
             // Winning higher version, equal-version rewrite, or tombstone: retract prior
             // reversible contributions first!
             self.retract_seen_record(&prev, touched_groups);
+            if incoming_ver == prev.version
+                && !prev.is_deleted
+                && where_reads_cost
+                && (matches!(
+                    prev.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                        | crate::model::span::CostProvenance::OmittedLevel2
+                        | crate::model::span::CostProvenance::Legacy
+                ) || span.replaced_eqver_ambiguous_cost)
+            {
+                // On a peer with the opposite `auto_cost_estimation` setting, `prev` may have
+                // matched the `cost_usd` WHERE filter and been retracted here; keep
+                // `has_retraction` identical across replicas.
+                self.has_retraction = true;
+            }
+            retracted_prior = true;
+        }
+        if !retracted_prior
+            && allow_equal_ver_replace
+            && span.replaced_eqver_ambiguous_cost
+            && where_reads_cost
+            && (!incoming_del || self.def.span_matches_live_scope(span))
+        {
+            // Pre-level-2 omitted row that failed this replica's `cost_usd` WHERE filter (leaving
+            // no prior seen record here) while passing on a peer with the opposite
+            // `auto_cost_estimation` setting: keep `has_retraction` and empty seen-record
+            // promotion identical across replicas.
+            self.has_retraction = true;
             retracted_prior = true;
         }
 
@@ -3670,6 +3750,7 @@ impl LoadedMv {
                     is_deleted: true,
                     has_full_contribs: true,
                     cost_provenance: crate::model::span::CostProvenance::Legacy,
+                    pricing_hash: None,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3680,6 +3761,7 @@ impl LoadedMv {
             return false;
         }
 
+        let pricing_hash = crate::model::span::span_omitted_pricing_hash(span);
         if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor) {
             touched_groups.insert(canon_key.clone());
             if let Some(key_bytes) = lww_key_bytes {
@@ -3688,6 +3770,7 @@ impl LoadedMv {
                     is_deleted: false,
                     has_full_contribs: true,
                     cost_provenance: span.cost_provenance,
+                    pricing_hash,
                     group_key: canon_key,
                     contribs,
                 };
@@ -3695,14 +3778,26 @@ impl LoadedMv {
                 touched_seen.push((key_bytes, rec));
             }
             true
-        } else if retracted_prior {
-            // Prior live span was retracted because the newer version no longer matches `where_filter`.
+        } else if retracted_prior
+            || (where_reads_cost
+                && matches!(
+                    span.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                        | crate::model::span::CostProvenance::OmittedLevel2
+                ))
+        {
+            // Either a prior live span was retracted because the newer version no longer matches
+            // `where_filter`, or this is a post-level-2 omitted auto-priceable span filtered out
+            // by a `cost_usd` WHERE predicate (recorded with empty group/contribs + pricing_hash
+            // so equal-version rewrites match peers whose `auto_cost_estimation` passed the
+            // filter, while identical WAL replays stay no-ops).
             if let Some(key_bytes) = lww_key_bytes {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: false,
                     has_full_contribs: true,
                     cost_provenance: span.cost_provenance,
+                    pricing_hash,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3756,6 +3851,7 @@ impl LoadedMv {
                 is_deleted: false,
                 has_full_contribs: true,
                 cost_provenance: crate::model::span::CostProvenance::Legacy,
+                pricing_hash: None,
                 group_key: canon_key,
                 contribs,
             };
@@ -3768,6 +3864,7 @@ impl LoadedMv {
                 is_deleted: false,
                 has_full_contribs: true,
                 cost_provenance: crate::model::span::CostProvenance::Legacy,
+                pricing_hash: None,
                 group_key: String::new(),
                 contribs: Vec::new(),
             };
@@ -3806,6 +3903,7 @@ impl LoadedMv {
             is_deleted: true,
             has_full_contribs: true,
             cost_provenance: crate::model::span::CostProvenance::Legacy,
+            pricing_hash: None,
             group_key: String::new(),
             contribs: Vec::new(),
         };
@@ -6428,6 +6526,7 @@ impl MaterializedViewCatalog {
             for rec in mv.seen_store.mem.values_mut() {
                 rec.has_full_contribs = false;
                 rec.cost_provenance = crate::model::span::CostProvenance::Legacy;
+                rec.pricing_hash = None;
                 for (slot, &is_nr) in rec.contribs.iter_mut().zip(non_retractable.iter()) {
                     if is_nr {
                         *slot = None;

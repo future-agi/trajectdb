@@ -1563,6 +1563,9 @@ struct RollupSeenRecord {
     /// Cost provenance of the recorded span (persisted via contrib tags `1..=4`, which older
     /// builds all decode identically as `Some(v)`).
     cost_provenance: crate::model::span::CostProvenance,
+    /// Optional 64-bit pricing-inputs hash for level-2 omitted auto-priceable spans (`AutoEstimated`
+    /// / `OmittedLevel2`, persisted in the 18-byte run-record extension; `None` at level 1).
+    pricing_hash: Option<u64>,
     bucket_start_ns: u64,
     group_key: Box<[u8]>,
     contribs: Vec<Option<f64>>,
@@ -1581,11 +1584,40 @@ impl RollupSeenRecord {
             version,
             is_deleted,
             cost_provenance: crate::model::span::CostProvenance::Legacy,
+            pricing_hash: None,
             bucket_start_ns,
             group_key: Box::new([]),
             contribs: Vec::new(),
             reclaim_bucket_ns: bucket_start_ns,
         }
+    }
+
+    fn without_contribution_with_cost_meta(
+        version: u64,
+        is_deleted: bool,
+        bucket_start_ns: u64,
+        cost_provenance: crate::model::span::CostProvenance,
+        pricing_hash: Option<u64>,
+    ) -> Self {
+        Self {
+            version,
+            is_deleted,
+            cost_provenance,
+            pricing_hash,
+            bucket_start_ns,
+            group_key: Box::new([]),
+            contribs: Vec::new(),
+            reclaim_bucket_ns: bucket_start_ns,
+        }
+    }
+
+    /// Whether this record carries metadata (`pricing_hash` or non-`Legacy` provenance on an
+    /// empty-contribution filtered-out record) that requires the 18-byte run-file extension.
+    #[inline]
+    fn needs_extended_run_record(&self) -> bool {
+        self.pricing_hash.is_some()
+            || (self.contribs.is_empty()
+                && self.cost_provenance != crate::model::span::CostProvenance::Legacy)
     }
 
     /// Same layout as one record of the `RLWW01`/`RLWW02` snapshot tail, after its key.
@@ -1636,6 +1668,7 @@ impl RollupSeenRecord {
             version,
             is_deleted,
             cost_provenance,
+            pricing_hash: None,
             bucket_start_ns,
             group_key,
             contribs,
@@ -1647,7 +1680,12 @@ impl RollupSeenRecord {
 impl StoreRecord for RollupSeenRecord {
     fn encode(&self, out: &mut Vec<u8>) {
         self.encode_body(out);
-        if self.reclaim_bucket_ns > self.bucket_start_ns {
+        if self.needs_extended_run_record() {
+            out.extend_from_slice(&self.reclaim_bucket_ns.to_le_bytes());
+            out.push(self.cost_provenance.to_rollup_tag());
+            out.extend_from_slice(&self.pricing_hash.unwrap_or(0).to_le_bytes());
+            out.push(u8::from(self.pricing_hash.is_some()));
+        } else if self.reclaim_bucket_ns > self.bucket_start_ns {
             out.extend_from_slice(&self.reclaim_bucket_ns.to_le_bytes());
         }
     }
@@ -1659,6 +1697,15 @@ impl StoreRecord for RollupSeenRecord {
             0 => {}
             8 => {
                 rec.reclaim_bucket_ns = read_u64_le(bytes, &mut pos)?.max(rec.bucket_start_ns);
+            }
+            18 => {
+                rec.reclaim_bucket_ns = read_u64_le(bytes, &mut pos)?.max(rec.bucket_start_ns);
+                let prov_tag = read_u8(bytes, &mut pos)?;
+                rec.cost_provenance =
+                    crate::model::span::CostProvenance::from_rollup_tag(prov_tag);
+                let hash_val = read_u64_le(bytes, &mut pos)?;
+                let has_hash = read_u8(bytes, &mut pos)? != 0;
+                rec.pricing_hash = has_hash.then_some(hash_val);
             }
             _ => return Err(DbError::Corruption("trailing bytes in rollup record".into())),
         }
@@ -1809,7 +1856,7 @@ impl CompiledRollupView {
         }
     }
 
-    fn reads_cost_usd(&self) -> bool {
+    fn where_reads_cost_usd(&self) -> bool {
         self.filters.iter().any(|f| {
             matches!(
                 f,
@@ -1818,19 +1865,36 @@ impl CompiledRollupView {
                     | CompiledFilter::Lt(NumField::CostUsd, _)
                     | CompiledFilter::Lte(NumField::CostUsd, _)
             )
-        }) || self.metrics.iter().any(|m| {
+        })
+    }
+
+    fn has_non_retractable_metric(&self) -> bool {
+        self.metrics.iter().any(|m| {
             matches!(
                 m,
-                CompiledMetric::Sum(NumField::CostUsd)
-                    | CompiledMetric::Min(NumField::CostUsd)
-                    | CompiledMetric::Max(NumField::CostUsd)
-                    | CompiledMetric::Avg(NumField::CostUsd)
-                    | CompiledMetric::QuantileDDSketch {
-                        field: NumField::CostUsd,
-                        ..
-                    }
+                CompiledMetric::Min(_)
+                    | CompiledMetric::Max(_)
+                    | CompiledMetric::QuantileDDSketch { .. }
+                    | CompiledMetric::UniqHll(_)
             )
         })
+    }
+
+    fn reads_cost_usd(&self) -> bool {
+        self.where_reads_cost_usd()
+            || self.metrics.iter().any(|m| {
+                matches!(
+                    m,
+                    CompiledMetric::Sum(NumField::CostUsd)
+                        | CompiledMetric::Min(NumField::CostUsd)
+                        | CompiledMetric::Max(NumField::CostUsd)
+                        | CompiledMetric::Avg(NumField::CostUsd)
+                        | CompiledMetric::QuantileDDSketch {
+                            field: NumField::CostUsd,
+                            ..
+                        }
+                )
+            })
     }
 
     fn preview_matches_seen(
@@ -1903,6 +1967,7 @@ impl CompiledRollupView {
         // version, so a replay of this version or an older one can never retract the replaced
         // contribution a second time.
         let mut replaced_bucket: Option<u64> = None;
+        let where_reads_cost = self.where_reads_cost_usd();
         if let Some(ref lk) = lww_key
             && let Some(prev) = st.seen.get(lk).cloned()
         {
@@ -1927,6 +1992,7 @@ impl CompiledRollupView {
                 && (!self.reads_cost_usd()
                     || !crate::model::span::view_cost_provenance_needs_independence_check(
                         prev.cost_provenance,
+                        prev.pricing_hash,
                         span,
                     ))
             {
@@ -1968,7 +2034,36 @@ impl CompiledRollupView {
                         st.buckets.remove(&prev.bucket_start_ns);
                     }
                 }
+            } else if in_ver == prev.version
+                && !prev.is_deleted
+                && where_reads_cost
+                && self.has_non_retractable_metric()
+                && (matches!(
+                    prev.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                        | crate::model::span::CostProvenance::OmittedLevel2
+                        | crate::model::span::CostProvenance::Legacy
+                ) || span.replaced_eqver_ambiguous_cost)
+            {
+                // On a peer with the opposite `auto_cost_estimation` setting, `prev` may have
+                // matched the `cost_usd` WHERE filter and been retracted here; keep
+                // `stale_non_retractable` identical across replicas.
+                st.stale_non_retractable = true;
             }
+        }
+        if replaced_bucket.is_none()
+            && allow_equal_ver_replace
+            && span.replaced_eqver_ambiguous_cost
+            && where_reads_cost
+        {
+            // Pre-level-2 omitted row that failed this replica's `cost_usd` WHERE filter (leaving
+            // no prior seen record here) while passing on a peer with the opposite
+            // `auto_cost_estimation` setting: keep `stale_non_retractable` and seen-record
+            // promotion identical across replicas.
+            if self.has_non_retractable_metric() {
+                st.stale_non_retractable = true;
+            }
+            replaced_bucket = Some(bucket_start_ns);
         }
         // A record without a contribution carries the later of the span's bucket and the
         // replaced record's bucket, so bucket eviction never reclaims it before the
@@ -1986,9 +2081,28 @@ impl CompiledRollupView {
             return;
         }
 
+        let pricing_hash = crate::model::span::span_omitted_pricing_hash(span);
         for f in &self.filters {
             if !f.matches(span) {
-                keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+                let record_filtered = replaced_bucket.is_some()
+                    || (where_reads_cost
+                        && matches!(
+                            span.cost_provenance,
+                            crate::model::span::CostProvenance::AutoEstimated
+                                | crate::model::span::CostProvenance::OmittedLevel2
+                        ));
+                if record_filtered && let Some(lk) = lww_key {
+                    st.seen.insert(
+                        lk,
+                        RollupSeenRecord::without_contribution_with_cost_meta(
+                            in_ver,
+                            false,
+                            marker_bucket,
+                            span.cost_provenance,
+                            pricing_hash,
+                        ),
+                    );
+                }
                 return;
             }
         }
@@ -2016,6 +2130,7 @@ impl CompiledRollupView {
                         version: in_ver,
                         is_deleted: false,
                         cost_provenance: span.cost_provenance,
+                        pricing_hash,
                         bucket_start_ns,
                         group_key: key_scratch.as_slice().into(),
                         contribs,
@@ -2090,6 +2205,7 @@ impl CompiledRollupView {
                     version: in_ver,
                     is_deleted: false,
                     cost_provenance: span.cost_provenance,
+                    pricing_hash,
                     bucket_start_ns,
                     group_key: key_box,
                     contribs,
@@ -3742,6 +3858,7 @@ impl IncrementalRollupEngine {
             let lk = encode_rollup_lww_key(sp);
             if let Some(mut rec) = st.seen.get(&lk).cloned() {
                 rec.cost_provenance = crate::model::span::CostProvenance::Legacy;
+                rec.pricing_hash = None;
                 for &slot in &hll_slots {
                     if rec.contribs.get(slot).is_some_and(Option::is_some) {
                         rec.contribs[slot] = Some(1.0);
@@ -4007,7 +4124,8 @@ impl IncrementalRollupEngine {
                         write_len_bytes(&mut inline, lk)?;
                         rec.encode_body(&mut inline);
                         inline_count = inline_count.saturating_add(1);
-                        needs_run |= rec.reclaim_bucket_ns > rec.bucket_start_ns;
+                        needs_run |= rec.reclaim_bucket_ns > rec.bucket_start_ns
+                            || rec.needs_extended_run_record();
                     }
                     if (needs_run || inline_bytes.saturating_add(inline.len()) > max_inline)
                         && let Some(p) = st.seen.begin_spill(keyring, false)
@@ -4436,6 +4554,7 @@ impl IncrementalRollupEngine {
                             version,
                             is_deleted,
                             cost_provenance,
+                            pricing_hash: None,
                             bucket_start_ns,
                             group_key,
                             contribs,
@@ -5083,6 +5202,7 @@ mod record_store_tests {
                             version,
                             is_deleted,
                             cost_provenance,
+                            pricing_hash: None,
                             bucket_start_ns,
                             group_key,
                             contribs,

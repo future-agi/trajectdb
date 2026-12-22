@@ -11866,20 +11866,50 @@ impl TrajectDb {
         let allow_equal_ver_replace = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE,
         );
-        let skip_identical_view_retries = if allow_equal_ver_replace
+        let (skip_identical_view_retries, ambiguous_eqver_view_indices) = if allow_equal_ver_replace
             && !already_lww_reconciled
             && (has_spans_mvs || rollup_spans.is_some() || late_rollup_spans.is_some())
         {
             self.identical_live_retry_indices_for_views(&prepared_spans, source)?
         } else {
-            HashMap::new()
+            (HashMap::new(), HashSet::new())
         };
+        if !already_lww_reconciled {
+            // Clear transient internal hint on non-LWW incoming spans so external callers can
+            // never spoof equal-version cost-filter retraction; only `ambiguous_eqver_view_indices`
+            // (below) may set it for non-LWW paths.
+            for sp in &mut prepared_spans {
+                sp.replaced_eqver_ambiguous_cost = false;
+            }
+            if let Some(ref mut rs) = rollup_spans {
+                for sp in rs.iter_mut() {
+                    sp.replaced_eqver_ambiguous_cost = false;
+                }
+            }
+            if let Some(ref mut lrs) = late_rollup_spans {
+                for sp in lrs.iter_mut() {
+                    sp.replaced_eqver_ambiguous_cost = false;
+                }
+            }
+        }
         // Keep storage `cost_usd` and `cost_provenance` in lockstep with views on skipped
         // identical Append retries (e.g. an omitted-cost resend against a pre-level-2 span across
         // a v1 -> v2 pricing-table change).
         for (&idx, &(ex_cost, ex_prov)) in &skip_identical_view_retries {
             prepared_spans[idx].cost_usd = ex_cost;
             prepared_spans[idx].cost_provenance = ex_prov;
+        }
+        // Mark equal-version replacements of stored rows whose `cost_usd` depended on node-local
+        // `auto_cost_estimation` so `cost_usd`-filtered MVs and rollups stay deterministic even on
+        // replicas where the prior row was filtered out (leaving no prior seen record).
+        for &idx in &ambiguous_eqver_view_indices {
+            prepared_spans[idx].replaced_eqver_ambiguous_cost = true;
+            if let Some(ref mut rs) = rollup_spans {
+                rs[idx].replaced_eqver_ambiguous_cost = true;
+            }
+            if let Some(ref mut lrs) = late_rollup_spans {
+                lrs[idx].replaced_eqver_ambiguous_cost = true;
+            }
         }
         let mvs_need_payloads = has_spans_mvs
             && (self.mv_catalog.spans_mvs_need_payloads()
@@ -28330,28 +28360,29 @@ impl TrajectDb {
         &self,
         spans: &[Span],
         source: SpanWriteSource,
-    ) -> Result<HashMap<usize, (f64, crate::model::span::CostProvenance)>> {
+    ) -> Result<ViewRetryClassification> {
         use crate::storage::columnar_seg::ColMask;
 
         let mut skip = HashMap::new();
+        let mut ambiguous_eqver = HashSet::new();
         if spans.is_empty() || self.stateless_s3.is_some() {
-            return Ok(skip);
+            return Ok((skip, ambiguous_eqver));
         }
         let mut batch_id_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
-        let mut live_indices: Vec<(usize, SpanLwwKey, u64)> = Vec::new();
+        let mut trackable_indices: Vec<(usize, SpanLwwKey, u64, bool)> = Vec::new();
         for (idx, sp) in spans.iter().enumerate() {
-            if sp.span_id.is_zero() || span_is_deleted(sp) {
+            if sp.span_id.is_zero() {
                 continue;
             }
             let key = sp.lww_key();
             batch_id_pairs.insert((key.trace_id, key.span_id));
-            live_indices.push((idx, key, span_lww_version(sp)));
+            trackable_indices.push((idx, key, span_lww_version(sp), span_is_deleted(sp)));
         }
-        if live_indices.is_empty() {
-            return Ok(skip);
+        if trackable_indices.is_empty() {
+            return Ok((skip, ambiguous_eqver));
         }
         let candidate_keys: HashSet<SpanLwwKey> =
-            live_indices.iter().map(|(_, k, _)| k.clone()).collect();
+            trackable_indices.iter().map(|(_, k, _, _)| k.clone()).collect();
 
         struct WinnerProbe {
             max_ver: u64,
@@ -28426,7 +28457,7 @@ impl TrajectDb {
         };
 
         if existing_state.is_empty() && segments_snap.is_empty() {
-            return Ok(skip);
+            return Ok((skip, ambiguous_eqver));
         }
 
         let mut id_mask = ColMask::default();
@@ -28490,17 +28521,22 @@ impl TrajectDb {
         } else {
             CostCompareMode::Standalone
         };
-        // Only skip when the incoming span matches the current winning stored span and no earlier
-        // span in the same batch has already altered that key's state.
+        // Only skip when the incoming live span matches the current winning stored span and no
+        // earlier span in the same batch has already altered that key's state. For any non-skipped
+        // equal-version replacement (live or tombstone) over a stored live span whose `cost_usd`
+        // depended on node-local `auto_cost_estimation`, record `idx` in `ambiguous_eqver`.
         let mut mutated_in_batch: HashSet<SpanLwwKey> = HashSet::new();
-        for (idx, key, in_ver) in live_indices {
+        for (idx, key, in_ver, in_del) in trackable_indices {
             if mutated_in_batch.contains(&key) {
                 continue;
             }
-            let matched_cost = if let Some(ex) = existing_state.get(&key)
-                && !ex.max_ver_has_tombstone
-                && in_ver == ex.max_ver
-                && let Some(ex_sp) = ex.max_ver_span.as_ref()
+            let ex_eqver_live = existing_state.get(&key).and_then(|ex| {
+                (!ex.max_ver_has_tombstone && in_ver == ex.max_ver)
+                    .then_some(ex.max_ver_span.as_ref())
+                    .flatten()
+            });
+            let matched_cost = if !in_del
+                && let Some(ex_sp) = ex_eqver_live
                 && spans_logically_equal(
                     ex_sp,
                     &spans[idx],
@@ -28517,10 +28553,15 @@ impl TrajectDb {
             if let Some(ex_cost_prov) = matched_cost {
                 skip.insert(idx, ex_cost_prov);
             } else {
+                if ex_eqver_live
+                    .is_some_and(crate::model::span::span_existing_cost_is_replica_dependent)
+                {
+                    ambiguous_eqver.insert(idx);
+                }
                 mutated_in_batch.insert(key);
             }
         }
-        Ok(skip)
+        Ok((skip, ambiguous_eqver))
     }
 
     /// Read-only pre-propose check used by a Multi-Raft shard leader while `active_apply_level <
@@ -28548,6 +28589,7 @@ impl TrajectDb {
                 continue;
             }
             let mut sp = raw_sp.clone();
+            sp.replaced_eqver_ambiguous_cost = false;
             if self.ingest_flags.enable_pii_redaction {
                 let _ = redact_span_pii(&mut sp);
             }
@@ -28862,7 +28904,8 @@ impl TrajectDb {
         let mut batch_winners: HashMap<SpanLwwKey, (u64, bool, usize)> =
             HashMap::with_capacity(spans.len());
 
-        for sp in spans {
+        for mut sp in spans {
+            sp.replaced_eqver_ambiguous_cost = false;
             let ver = span_lww_version(&sp);
             let del = span_is_deleted(&sp);
             if sp.span_id.is_zero() {
@@ -29424,7 +29467,7 @@ impl TrajectDb {
         );
 
         for sp_opt in batch_order {
-            let Some(sp) = sp_opt else {
+            let Some(mut sp) = sp_opt else {
                 continue;
             };
             let key = sp.lww_key();
@@ -29457,6 +29500,12 @@ impl TrajectDb {
                         // or a Multi-Raft entry below `LEVEL_EQUAL_VERSION_SPAN_REPLACE`.
                         continue;
                     }
+                    let eqver_replaces_ambiguous_cost = allow_equal_ver_replace
+                        && in_ver == ex.max_ver
+                        && !ex.max_ver_has_tombstone
+                        && ex.max_ver_span.as_ref().is_some_and(
+                            crate::model::span::span_existing_cost_is_replica_dependent,
+                        );
                     if in_del {
                         if ex.is_tombstoned_only
                             && in_ver == ex.max_ver
@@ -29470,7 +29519,11 @@ impl TrajectDb {
                             continue;
                         }
                         applied_tombstone_count += 1;
-                        tombstone_spans_by_key.insert(key.clone(), sp.compact_tombstone_copy());
+                        let mut tomb = sp.compact_tombstone_copy();
+                        if eqver_replaces_ambiguous_cost {
+                            tomb.replaced_eqver_ambiguous_cost = true;
+                        }
+                        tombstone_spans_by_key.insert(key.clone(), tomb);
                         tombstones_to_apply.insert(key.clone(), in_ver);
                         if ex.in_memtable {
                             memtable_tombstone_keys.insert(key.clone(), in_ver);
@@ -29512,6 +29565,9 @@ impl TrajectDb {
                         }
                         // Winning live update (higher version, resurrection over an older
                         // tombstone, or later live write with a changed payload at equal version).
+                        if eqver_replaces_ambiguous_cost {
+                            sp.replaced_eqver_ambiguous_cost = true;
+                        }
                         live_to_insert.push(sp);
                         live_updates_to_prune.insert(key.clone(), in_ver);
                         for &(seg_id, row_idx) in &ex.local_seg_rows {
@@ -31607,39 +31663,63 @@ fn filter_identical_replay_spans(
         return replay_spans;
     }
 
+    let allow_eqver_replay = crate::cluster::apply_level::equal_version_span_replace_active();
     let mut mutated_in_replay: HashSet<SpanLwwKey> = HashSet::new();
     let mut kept = Vec::with_capacity(replay_spans.len());
-    for (idx, sp) in replay_spans.into_iter().enumerate() {
+    for (idx, mut sp) in replay_spans.into_iter().enumerate() {
         if seen_ok.contains(&idx) && !sp.span_id.is_zero() && !span_is_deleted(&sp) {
             let key = sp.lww_key();
             let in_ver = span_lww_version(&sp);
-            let is_identical_pre_wm = !mutated_in_replay.contains(&key)
-                && pre_wm_state.get(&key).is_some_and(|ex| {
-                    !ex.max_ver_has_tombstone
-                        && ex.max_ver_all_identical
-                        && in_ver == ex.max_ver
-                        && ex.max_ver_span.as_ref().is_some_and(|ex_sp| {
-                            spans_logically_equal(
-                                ex_sp,
-                                &sp,
-                                merkle,
-                                SpanWriteSource::StoredRow,
-                                flags,
-                                if replicated_cost_mode {
-                                    CostCompareMode::ReplicatedAppendOrReplay
-                                } else {
-                                    CostCompareMode::Standalone
-                                },
-                            )
-                            .unwrap_or(false)
-                        })
-                });
+            let pre_wm_eqver_live = (!mutated_in_replay.contains(&key))
+                .then(|| pre_wm_state.get(&key))
+                .flatten()
+                .filter(|ex| !ex.max_ver_has_tombstone && in_ver == ex.max_ver);
+            let is_identical_pre_wm = pre_wm_eqver_live.is_some_and(|ex| {
+                ex.max_ver_all_identical
+                    && ex.max_ver_span.as_ref().is_some_and(|ex_sp| {
+                        spans_logically_equal(
+                            ex_sp,
+                            &sp,
+                            merkle,
+                            SpanWriteSource::StoredRow,
+                            flags,
+                            if replicated_cost_mode {
+                                CostCompareMode::ReplicatedAppendOrReplay
+                            } else {
+                                CostCompareMode::Standalone
+                            },
+                        )
+                        .unwrap_or(false)
+                    })
+            });
             if is_identical_pre_wm {
                 continue;
             }
+            if allow_eqver_replay
+                && pre_wm_eqver_live.is_some_and(|ex| {
+                    ex.max_ver_span
+                        .as_ref()
+                        .is_some_and(crate::model::span::span_existing_cost_is_replica_dependent)
+                })
+            {
+                sp.replaced_eqver_ambiguous_cost = true;
+            }
             mutated_in_replay.insert(key);
         } else if !sp.span_id.is_zero() {
-            mutated_in_replay.insert(sp.lww_key());
+            let key = sp.lww_key();
+            if allow_eqver_replay && !mutated_in_replay.contains(&key) {
+                let in_ver = span_lww_version(&sp);
+                if pre_wm_state.get(&key).is_some_and(|ex| {
+                    !ex.max_ver_has_tombstone
+                        && in_ver == ex.max_ver
+                        && ex.max_ver_span.as_ref().is_some_and(
+                            crate::model::span::span_existing_cost_is_replica_dependent,
+                        )
+                }) {
+                    sp.replaced_eqver_ambiguous_cost = true;
+                }
+            }
+            mutated_in_replay.insert(key);
         }
         kept.push(sp);
     }
@@ -42683,6 +42763,11 @@ fn span_has_unhydrated_refs(sp: &Span) -> bool {
             })
         })
 }
+
+type ViewRetryClassification = (
+    HashMap<usize, (f64, crate::model::span::CostProvenance)>,
+    HashSet<usize>,
+);
 
 /// Controls how [`spans_logically_equal`] evaluates `cost_usd`.
 #[derive(Clone, Copy, PartialEq, Eq)]
