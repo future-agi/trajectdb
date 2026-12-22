@@ -67403,10 +67403,34 @@ mod routed_replication_tests {
         };
         wait_label("16");
 
+        // Count non-control Raft log entries (excluding leader no-ops, routed barriers,
+        // apply-level adoptions, and one-time feature activations that may land concurrently
+        // on the first write after level adoption).
+        let data_log_len = |group: &ShardRaftGroup| -> usize {
+            let rt = group.runtime.lock().unwrap();
+            rt.node
+                .log
+                .iter()
+                .filter(|e| {
+                    !matches!(
+                        MultiRaftCmd::from_log_bytes(&e.command),
+                        Ok((
+                            MultiRaftCmd::Noop
+                                | MultiRaftCmd::RoutedReplicationBarrier
+                                | MultiRaftCmd::AdoptApplyLevel { .. }
+                                | MultiRaftCmd::ActivateFeature { .. },
+                            _,
+                            _,
+                        ))
+                    )
+                })
+                .count()
+        };
+
         // 1. Direct ExecuteDdl row mutation: leader commits and drops reply before responding.
         // Router must NOT resend; label must become "16_u", never "16_u_u".
         let leader = leader_pos().expect("leader elected");
-        let log_before = groups[leader].status().unwrap().log_len;
+        let log_before = data_log_len(&groups[leader]);
         nodes[leader].set_test_drop_next_propose_reply(true);
         let err = router
             .propose_ddl_quorum(
@@ -67422,14 +67446,14 @@ mod routed_replication_tests {
         );
         wait_label("16_u");
         assert_eq!(
-            groups[leader].status().unwrap().log_len,
+            data_log_len(&groups[leader]),
             log_before + 1,
             "the UPDATE must be appended exactly once"
         );
 
         // 2. ApplyLocalHttpWrite without Idempotency-Key: same leader reply drop must not resend.
         let leader = leader_pos().expect("leader elected");
-        let log_before = groups[leader].status().unwrap().log_len;
+        let log_before = data_log_len(&groups[leader]);
         nodes[leader].set_test_drop_next_propose_reply(true);
         let err = router
             .propose_local_http_write_quorum(
@@ -67449,7 +67473,7 @@ mod routed_replication_tests {
         );
         wait_label("16_u_v");
         assert_eq!(
-            groups[leader].status().unwrap().log_len,
+            data_log_len(&groups[leader]),
             log_before + 1,
             "the HTTP-replicated UPDATE must be appended exactly once"
         );
