@@ -1668,8 +1668,9 @@ const endNs = "{bucket_end_ns}";
 try {{
   // 1. verifyCompliance
   const comp = await c.verifyCompliance();
+  const safeJson = (v) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x));
   if (comp.all_passed !== true || comp.primitives_tested !== 11) {{
-    throw new Error("verifyCompliance: " + JSON.stringify(comp));
+    throw new Error("verifyCompliance: " + safeJson(comp));
   }}
 
   // 2-5. Rollup MVs
@@ -1695,7 +1696,7 @@ try {{
     topic: "ts.spans",
     sasl_plain: {{ username: "u", password: tsPw }},
   }}, {{ tenant_id: "acme", payload_format: "otlp_json" }});
-  if (JSON.stringify(ssReg).includes(tsPw)) throw new Error("stream source secret leaked");
+  if (safeJson(ssReg).includes(tsPw)) throw new Error("stream source secret leaked");
   const ssList = await c.listStreamSources();
   if (Number(ssList.count) !== 1) throw new Error("listStreamSources");
   const ssDrop = await c.dropStreamSource("ts_kafka_1");
@@ -1708,7 +1709,7 @@ try {{
     url: "https://hooks.example.com/ts",
     hmac_secret: tsHmac,
   }}, {{ tenant_id: "acme", batch_size: 25 }});
-  if (JSON.stringify(cdcReg).includes(tsHmac)) throw new Error("cdc sink secret leaked");
+  if (safeJson(cdcReg).includes(tsHmac)) throw new Error("cdc sink secret leaked");
   const cdcList = await c.listCdcSinks();
   if (Number(cdcList.count) !== 1) throw new Error("listCdcSinks");
   const cdcSt = await c.cdcSinkStats();

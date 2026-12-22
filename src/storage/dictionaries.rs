@@ -8222,8 +8222,85 @@ mod access_control_tests {
             store_c.reload_dictionary("race_file_dict").unwrap();
         }));
 
-        // Trigger passive LIFETIME refresh via a local read outside apply scope.
         let super_scope = make_scope("admin", true, &["*"], Vec::new(), HashMap::new());
+        // First verify that on a standalone (non-Multi-Raft) store, passive LIFETIME auto-refresh
+        // still serves fresh file data to superuser while preserving `has_raw_rls_values = false`
+        // on a legacy dictionary until an explicit level-2 RELOAD runs.
+        {
+            let legacy_file = file_dir.join("legacy_passive.ndjson");
+            fs::write(
+                &legacy_file,
+                r#"{"id":1,"tenant_id":"A","secret":"a_v1","tag":"t1"}"#,
+            )
+            .unwrap();
+            let mut legacy_def = def.clone();
+            legacy_def.name = "legacy_passive_dict".into();
+            legacy_def.source = DictionarySource::JsonFile(legacy_file.clone());
+            {
+                let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                    crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+                );
+                store.create_dictionary(legacy_def, true).unwrap();
+            }
+            {
+                let mut guard = store.dicts.write().unwrap();
+                let loaded = guard.get_mut("legacy_passive_dict").unwrap();
+                assert!(!loaded.has_raw_rls_values);
+                loaded.def.last_loaded_epoch_secs = 1;
+                loaded.def.last_reloaded_ns = 1_000_000_000;
+                store.persist_dict_file(loaded).unwrap();
+            }
+            fs::write(
+                &legacy_file,
+                r#"{"id":1,"tenant_id":"A","secret":"a_v2","tag":"t2"}"#,
+            )
+            .unwrap();
+            let su_val = store
+                .dict_get_authorized(
+                    "legacy_passive_dict",
+                    "secret",
+                    &DictKey::from_u64(1),
+                    &super_scope,
+                )
+                .unwrap();
+            assert_eq!(
+                su_val,
+                Some(DictValue::String("a_v2".into())),
+                "standalone passive LIFETIME auto-refresh must serve fresh file data to superuser"
+            );
+            assert!(
+                !store.is_expired("legacy_passive_dict").unwrap(),
+                "standalone store must refresh expired file dict locally"
+            );
+            let legacy_rls_scope = make_scope(
+                "reader_a",
+                false,
+                &["legacy_passive_dict"],
+                vec![RlsPolicy {
+                    policy_name: "p_a".into(),
+                    table_name: "legacy_passive_dict".into(),
+                    role_name: "reader_a".into(),
+                    filter_column: "tenant_id".into(),
+                    filter_value: "A".into(),
+                    created_ns: 0,
+                }],
+                HashMap::new(),
+            );
+            assert!(
+                matches!(
+                    store.dict_get_authorized(
+                        "legacy_passive_dict",
+                        "secret",
+                        &DictKey::from_u64(1),
+                        &legacy_rls_scope,
+                    ),
+                    Err(DbError::PermissionDenied(_))
+                ),
+                "standalone passive refresh must preserve has_raw_rls_values=false until explicit RELOAD"
+            );
+        }
+
+        // Trigger passive LIFETIME refresh via a local read outside apply scope.
         let val = store
             .dict_get_authorized(
                 "race_file_dict",

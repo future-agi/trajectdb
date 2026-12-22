@@ -25,10 +25,10 @@ func TestQueryResponseDecodesObjectAndPositionalRows(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"columns":["x","y"],"rows":[{"x":100,"y":200},{"x":300,"y":400}],"row_count":2,"elapsed_ms":1.5}`), &distinct); err != nil {
 		t.Fatalf("decode object rows: %v", err)
 	}
-	if distinct.HasDuplicateColumns() || len(distinct.Rows) != 2 || distinct.Rows[1]["y"] != float64(400) || distinct.RowCount != 2 {
+	if distinct.HasDuplicateColumns() || len(distinct.Rows) != 2 || distinct.Rows[1]["y"] != json.Number("400") || distinct.RowCount != 2 {
 		t.Fatalf("object rows decoded wrongly: %+v", distinct)
 	}
-	if want := [][]any{{float64(100), float64(200)}, {float64(300), float64(400)}}; !reflect.DeepEqual(distinct.Values, want) {
+	if want := [][]any{{json.Number("100"), json.Number("200")}, {json.Number("300"), json.Number("400")}}; !reflect.DeepEqual(distinct.Values, want) {
 		t.Fatalf("object rows Values = %v, want %v", distinct.Values, want)
 	}
 
@@ -39,7 +39,7 @@ func TestQueryResponseDecodesObjectAndPositionalRows(t *testing.T) {
 	if !dup.HasDuplicateColumns() || dup.Rows != nil || dup.RowCount != 2 {
 		t.Fatalf("repeated labels must leave Rows nil: %+v", dup)
 	}
-	if want := [][]any{{float64(1), float64(100), "match10"}, {float64(2), float64(100), "match10"}}; !reflect.DeepEqual(dup.Values, want) {
+	if want := [][]any{{json.Number("1"), json.Number("100"), "match10"}, {json.Number("2"), json.Number("100"), "match10"}}; !reflect.DeepEqual(dup.Values, want) {
 		t.Fatalf("positional Values = %v, want %v", dup.Values, want)
 	}
 
@@ -47,7 +47,7 @@ func TestQueryResponseDecodesObjectAndPositionalRows(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"columns":["n"],"rows":[[7]],"row_count":1}`), &positional); err != nil {
 		t.Fatalf("decode positional rows with distinct labels: %v", err)
 	}
-	if len(positional.Rows) != 1 || positional.Rows[0]["n"] != float64(7) || !reflect.DeepEqual(positional.Values, [][]any{{float64(7)}}) {
+	if len(positional.Rows) != 1 || positional.Rows[0]["n"] != json.Number("7") || !reflect.DeepEqual(positional.Values, [][]any{{json.Number("7")}}) {
 		t.Fatalf("positional rows with distinct labels: %+v", positional)
 	}
 
@@ -160,8 +160,60 @@ func TestGoSDKEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Query with repeated labels: %v", err)
 	}
-	if want := [][]any{{float64(100), float64(200)}, {float64(300), float64(400)}}; !reflect.DeepEqual(dup.Columns, []string{"dup", "dup"}) || dup.Rows != nil || !reflect.DeepEqual(dup.Values, want) {
+	if want := [][]any{{json.Number("100"), json.Number("200")}, {json.Number("300"), json.Number("400")}}; !reflect.DeepEqual(dup.Columns, []string{"dup", "dup"}) || dup.Rows != nil || !reflect.DeepEqual(dup.Values, want) {
 		t.Fatalf("repeated-label query: columns=%v rows=%v values=%v, want values %v", dup.Columns, dup.Rows, dup.Values, want)
+	}
+
+	// Exact 64-bit integer write, read, and re-filter round-trip (ns timestamps + Int64/UInt64 extremes).
+	const exactNs int64 = 1766000000123456789
+	nsTrace := NewTraceID()
+	if _, err := cli.IngestSpan(ctx, map[string]any{
+		"trace_id": nsTrace,
+		"span_id":  NewSpanID(),
+		"name":     "go_exact_ns",
+		"kind":     "TOOL",
+		"start_ns": exactNs,
+		"end_ns":   exactNs + 50,
+	}); err != nil {
+		t.Fatalf("IngestSpan(exactNs): %v", err)
+	}
+	nsRes, err := cli.Query(ctx, fmt.Sprintf("SELECT start_ns, end_ns FROM spans WHERE trace_id = '%s'", nsTrace))
+	if err != nil || len(nsRes.Rows) != 1 {
+		t.Fatalf("Query exactNs span: res=%+v err=%v", nsRes, err)
+	}
+	if nsRes.Rows[0]["start_ns"] != json.Number("1766000000123456789") || nsRes.Rows[0]["end_ns"] != json.Number("1766000000123456839") {
+		t.Fatalf("exactNs span rounded: %+v", nsRes.Rows[0])
+	}
+	nsRefilter, err := cli.Query(ctx, fmt.Sprintf("SELECT start_ns FROM spans WHERE trace_id = '%s' AND start_ns = %v", nsTrace, nsRes.Rows[0]["start_ns"]))
+	if err != nil || len(nsRefilter.Rows) != 1 || nsRefilter.Rows[0]["start_ns"] != json.Number("1766000000123456789") {
+		t.Fatalf("re-filter exactNs failed: res=%+v err=%v", nsRefilter, err)
+	}
+
+	for _, stmt := range []string{
+		"CREATE TABLE go_int64_exact (id UInt64, s Int64, u UInt64) ENGINE = MergeTree ORDER BY id",
+		"INSERT INTO go_int64_exact VALUES (1, 1766000000123456789, 9007199254740993), (2, -9223372036854775808, 9223372036854775807), (3, 9223372036854775807, 1766000000123456789)",
+	} {
+		if _, err := cli.Query(ctx, stmt); err != nil {
+			t.Fatalf("Query(%q): %v", stmt, err)
+		}
+	}
+	exactRows, err := cli.Query(ctx, "SELECT id, s, u FROM go_int64_exact ORDER BY id")
+	if err != nil || len(exactRows.Rows) != 3 {
+		t.Fatalf("Query go_int64_exact: res=%+v err=%v", exactRows, err)
+	}
+	wantExact := []map[string]any{
+		{"id": json.Number("1"), "s": json.Number("1766000000123456789"), "u": json.Number("9007199254740993")},
+		{"id": json.Number("2"), "s": json.Number("-9223372036854775808"), "u": json.Number("9223372036854775807")},
+		{"id": json.Number("3"), "s": json.Number("9223372036854775807"), "u": json.Number("1766000000123456789")},
+	}
+	if !reflect.DeepEqual(exactRows.Rows, wantExact) {
+		t.Fatalf("go_int64_exact rows = %#v, want %#v", exactRows.Rows, wantExact)
+	}
+	for _, row := range exactRows.Rows {
+		rf, err := cli.Query(ctx, fmt.Sprintf("SELECT id, s, u FROM go_int64_exact WHERE s = %v AND u = %v", row["s"], row["u"]))
+		if err != nil || len(rf.Rows) != 1 || !reflect.DeepEqual(rf.Rows[0], row) {
+			t.Fatalf("re-filter go_int64_exact row %#v failed: res=%+v err=%v", row, rf, err)
+		}
 	}
 
 	arrowBytes, err := cli.QueryArrowIPC(ctx, "SELECT trace_id, model FROM spans")
@@ -291,7 +343,7 @@ func TestQueryRetryAfterLostReplyIsReplayed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if len(qr.Rows) != 1 || qr.Rows[0]["n"] != float64(1) {
+	if len(qr.Rows) != 1 || qr.Rows[0]["n"] != json.Number("1") {
 		t.Fatalf("a lost-reply retry must insert once, got %+v", qr)
 	}
 }
