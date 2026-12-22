@@ -11954,8 +11954,11 @@ pub(crate) fn execute_statement_inner(
             if let Some(lim) = limit {
                 cfg.max_cliffs = lim;
             }
+            let pid = where_clause
+                .as_ref()
+                .and_then(|w| extract_analysis_project_id_pushdown(db, w));
             let (mut spans, mut merkle_handle) =
-                db.scan_spans_for_analysis_with_ctx(active_role, Some(qctx))?;
+                db.scan_spans_for_analysis_with_ctx(pid.as_deref(), active_role, Some(qctx))?;
             if let Some(ref w) = where_clause {
                 filter_analysis_spans_where(
                     db,
@@ -11991,8 +11994,11 @@ pub(crate) fn execute_statement_inner(
                 limit,
                 ..Default::default()
             };
+            let pid = where_clause
+                .as_ref()
+                .and_then(|w| extract_analysis_project_id_pushdown(db, w));
             let (mut spans, merkle_handle) =
-                db.scan_spans_for_analysis_with_ctx(active_role, Some(qctx))?;
+                db.scan_spans_for_analysis_with_ctx(pid.as_deref(), active_role, Some(qctx))?;
             if let Some(ref w) = where_clause {
                 filter_analysis_spans_where(
                     db,
@@ -102083,6 +102089,52 @@ fn collect_and_validate_analysis_where(
                 .into(),
         )),
     }
+}
+
+/// Extract a sound top-level conjunctive `project_id = '<lit>'` pushdown hint for
+/// `ANALYZE KV_CACHE` / `DETECT AGENT_LOOPS` so unrelated project segments are pruned before
+/// memory-budgeted span decoding. Skips pushdown when the predicate contains `TRAJECTORY`
+/// (sibling spans of a trace may carry a different `project_id`), when `project_id` is declared
+/// as a built-in extension column, or when the literal parses as a number (preserving numeric
+/// SQL comparison coercions).
+fn extract_analysis_project_id_pushdown(db: &TrajectDb, where_expr: &Expr) -> Option<String> {
+    let mut trajectory_patterns = Vec::new();
+    if collect_and_validate_analysis_where(where_expr, &mut trajectory_patterns).is_err()
+        || !trajectory_patterns.is_empty()
+    {
+        return None;
+    }
+    if db
+        .builtin_table_extensions("spans")
+        .iter()
+        .any(|ext| ext.name.eq_ignore_ascii_case("project_id"))
+    {
+        return None;
+    }
+    for conj in split_and_conjuncts_vec(where_expr) {
+        if let Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } = conj
+        {
+            match (left.as_ref(), right.as_ref()) {
+                (Expr::Column(c), Expr::Literal(Literal::Str(s)))
+                | (Expr::Literal(Literal::Str(s)), Expr::Column(c))
+                    if !s.is_empty()
+                        && parse_comparison_number(s).is_none()
+                        && (c.eq_ignore_ascii_case("project_id")
+                            || c.rsplit('.')
+                                .next()
+                                .is_some_and(|b| b.eq_ignore_ascii_case("project_id"))) =>
+                {
+                    return Some(s.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// Filter spans for `ANALYZE KV_CACHE WHERE ...` and `DETECT AGENT_LOOPS WHERE ...` using the

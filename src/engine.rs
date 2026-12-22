@@ -11595,16 +11595,20 @@ impl TrajectDb {
         )
     }
 
-    /// Scan RLS-filtered spans together with a Merkle read handle for SQL analysis statements
-    /// (`ANALYZE KV_CACHE`, `DETECT AGENT_LOOPS`) so the executor can evaluate arbitrary SQL
-    /// `WHERE` predicates over the spans.
+    /// Scan RLS-filtered spans with optional `project_id` zonemap/bloom pushdown together with a
+    /// Merkle read handle for SQL analysis statements (`ANALYZE KV_CACHE`, `DETECT AGENT_LOOPS`)
+    /// so the executor can evaluate arbitrary SQL `WHERE` predicates over the spans without
+    /// scanning unrelated projects.
     pub(crate) fn scan_spans_for_analysis_with_ctx(
         &self,
+        project_id: Option<&str>,
         active_role: Option<&str>,
         qctx: Option<&QueryExecutionContext>,
     ) -> Result<(Vec<Span>, crate::storage::merkle_dag::MerkleReadHandle)> {
         let (span_pols, merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
+        let project_filter = project_id.filter(|p| !p.is_empty());
         let scan_filter = SpanScanFilter {
+            project_id: project_filter,
             rls_policies: if span_pols.is_empty() {
                 None
             } else {
