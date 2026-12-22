@@ -349,7 +349,7 @@ spec:
 
 ### Monitoring Query P99 Latency & Materialized View Row Counts via SQL
 
-In addition to Prometheus counters, query `system.query_log`, `system.processes` and `system.tables` from Grafana or a lightweight exporter to track exact query P99 latency and MV row-count growth. `system.tables` has no refresh-time or lag column, so it cannot show how far a materialized view is behind. With authentication enabled, `system.query_log` (`query_log`, `SHOW QUERIES`) and `system.processes` (`SHOW PROCESSES`, `KILL QUERY`) are not filtered by row-level security and require a superuser or an unscoped admin role (non-admin explicit `GRANT SELECT ON query_log` / `system.processes` grants remain honored for `SELECT` and `SHOW QUERIES`).
+In addition to Prometheus counters, query `system.query_log`, `system.processes` and `system.tables` from Grafana or a lightweight exporter to track exact query P99 latency and MV row-count growth. `system.tables` has no refresh-time or lag column, so it cannot show how far a materialized view is behind. With authentication enabled, `system.query_log` (`query_log`, `SHOW QUERIES`) and `system.processes` (`SHOW PROCESSES`, `KILL QUERY`) are not filtered by row-level security and require a superuser or an unscoped admin role (an explicit `GRANT SELECT ON query_log` remains honored for `SELECT`, `EXPLAIN`, and `SHOW QUERIES`).
 
 <!-- illustrative -->
 ```sql
