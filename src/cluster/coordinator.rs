@@ -56,7 +56,8 @@ use crate::server::http::non_unix_first_line_timeout;
 #[cfg(unix)]
 use crate::server::http::{run_keepalive_mux, KeepAliveMux, HEADER_DEADLINE_SECS};
 use crate::server::http::{
-    admission_503_response, decompress_http_request_body_owned, read_http_request_from_reader_raw,
+    admission_503_response, close_http_error_conn, decompress_http_request_body_owned,
+    read_http_request_from_reader_raw,
     update_socket_deadline, wake_blocking_listener, write_http_response, write_ready_overload_503,
     HttpRequest, HttpResponse, KeepAliveConn, RefusedNewConn, WorkItem, WorkQueue,
     DEFAULT_ADMISSION_QUEUE_TIMEOUT, MAX_DECOMPRESSED_HTTP_BODY_BYTES, OVERLOADED_HEADER,
@@ -629,6 +630,9 @@ pub struct CoordinatorConfig {
     pub client_tls: Option<TlsClientConfig>,
     /// Dedicated inter-shard mutual-TLS (mTLS) client config using `connect_tls_client`.
     pub mtls_client: Option<TlsClientConfig>,
+    /// Optional shared cluster peer secret (`--raft-peer-token` / `TRAJECTDB_RAFT_PEER_TOKEN`)
+    /// authenticating coordinator-to-shard `/api/v1/internal/dremel/query` calls.
+    pub internal_peer_token: Option<String>,
     /// Dedicated mTLS client config for polling Raft `/topology` endpoints using the Raft CA
     /// (isolated from the shard-mesh CA and external client CA). Falls back to `client_tls` if unset.
     pub raft_client_tls: Option<TlsClientConfig>,
@@ -761,6 +765,7 @@ impl CoordinatorConfig {
             server_tls: None,
             client_tls: None,
             mtls_client: None,
+            internal_peer_token: None,
             raft_client_tls: None,
             control_plane: None,
             multi_raft_router: None,
@@ -1212,10 +1217,13 @@ pub struct CoordinatorState {
     pub(crate) origin_policy: crate::server::http::HttpOriginPolicy,
     pub client_tls: Option<TlsClientConfig>,
     pub mtls_client: Option<TlsClientConfig>,
+    pub internal_peer_token: Option<String>,
     pub raft_client_tls: Option<TlsClientConfig>,
     pub control_plane: Option<Arc<NetworkedRaftNode>>,
     pub multi_raft_router: Option<Arc<ShardLeaderRouter>>,
     pub raft_http_endpoints: Vec<String>,
+    raft_endpoint_latencies_ms: Mutex<HashMap<String, u64>>,
+    raft_endpoint_cursor: AtomicUsize,
     pub synced_catalog_epoch: AtomicU64,
     quorum_lease_valid: AtomicBool,
     draining: Arc<AtomicBool>,
@@ -1320,6 +1328,8 @@ pub struct CoordinatorState {
     dual_writes_total: AtomicU64,
     warm_query_latency: LockFreeLatencyHistogram,
     cold_query_latency: LockFreeLatencyHistogram,
+    /// Bounded in-memory ClickHouse HTTP session `readonly` state (`?session_id=...`).
+    ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore,
 }
 
 const COORD_QUERY_CACHE_MAX_ENTRIES: usize = 256;
@@ -2502,6 +2512,7 @@ impl CoordinatorState {
         raw_rows: &mut [JsonValue],
         ring: &ConsistentHashRing,
         fwd_hdrs: &[(String, String)],
+        require_existing_trace: bool,
     ) -> ScoreWritePolicyResult {
         let Some(policy) = self.resolve_caller_policy(req)? else {
             return Ok(None);
@@ -2584,97 +2595,265 @@ impl CoordinatorState {
         }
 
         // Pass 3: Trace-ownership check via owning shard lookup BEFORE Multi-Raft or shard write!
-        // Ensures a tenant cannot attach scores to another tenant's trace_id.
-        let mut unique_tids: HashSet<String> = HashSet::new();
+        // Ensures a tenant cannot attach scores to another tenant's or not-yet-ingested trace/span.
+        fn extract_row_span_id(row: &JsonValue) -> Option<&str> {
+            ["span_id", "observation_id", "observation_span_id"]
+                .iter()
+                .filter_map(|k| row.get(k).and_then(|v| v.as_str()).map(str::trim))
+                .find(|s| !s.is_empty() && !crate::model::span::is_nil_uuid_or_zero_hex(s))
+        }
+        let norm_span_id = |sid: &str| -> String {
+            crate::model::ids::SpanId::parse_flexible(sid)
+                .map(|id| id.to_hex())
+                .unwrap_or_else(|_| sid.to_ascii_lowercase())
+        };
+        let mut trace_level_tids: HashSet<String> = HashSet::new();
+        let mut required_spans_by_tid: HashMap<String, BTreeMap<String, String>> = HashMap::new();
         for row in raw_rows.iter() {
-            if let Some(tid) = row
+            let tid_opt = row
                 .get("trace_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && s.bytes().any(|b| b != b'0' && b != b'-'))
-            {
-                unique_tids.insert(tid.to_string());
+                .filter(|s| !s.is_empty() && !crate::model::span::is_nil_uuid_or_zero_hex(s));
+            let sid_opt = extract_row_span_id(row);
+            let Some(tid) = tid_opt else {
+                let has_session_id = row
+                    .get("session_id")
+                    .or_else(|| row.get("trace_session_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|s| {
+                        !s.is_empty() && !crate::model::span::is_nil_uuid_or_zero_hex(s)
+                    });
+                if has_session_id && sid_opt.is_none() {
+                    continue;
+                }
+                if require_existing_trace {
+                    return Err((
+                        403,
+                        format!(
+                            "forbidden: cross-tenant score write rejected: missing or empty trace_id under active RLS policy for role '{}'",
+                            policy.role
+                        ),
+                    ));
+                }
+                continue;
+            };
+            if let Some(sid) = sid_opt {
+                let norm = norm_span_id(sid);
+                let query_tok = crate::model::ids::SpanId::parse_flexible(sid)
+                    .map(|id| id.to_hex())
+                    .unwrap_or_else(|_| sid.to_string());
+                required_spans_by_tid
+                    .entry(tid.to_string())
+                    .or_default()
+                    .insert(norm, query_tok);
+            } else {
+                trace_level_tids.insert(tid.to_string());
             }
         }
-        for tid_raw in unique_tids {
+        let mut all_tids: HashSet<String> = trace_level_tids.clone();
+        all_tids.extend(required_spans_by_tid.keys().cloned());
+        for tid_raw in all_tids {
             let shard_key = canonical_shard_key(&tid_raw);
             let Some(sg) = ring.route(&shard_key) else {
                 continue;
             };
             let check_hdrs: Vec<(String, String)> = fwd_hdrs
                 .iter()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("idempotency-key")
+                        && !k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                })
                 .cloned()
                 .collect();
-            let mut candidate_rows: Vec<JsonValue> = Vec::new();
-            let trace_path = format!("/api/v1/traces/{tid_raw}");
-            if let Ok((200, resp_bytes)) = send_with_safe_failover(
-                self,
-                &sg.endpoints,
-                "GET",
-                &trace_path,
-                &[],
-                &check_hdrs,
-                true,
-                1024 * 1024,
-            ) && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
-                && let Ok(v) = json::parse(resp_str)
-            {
-                if let Some(spans) = v.get("spans").and_then(|s| s.as_array()) {
-                    candidate_rows.extend(spans.iter().cloned());
-                } else if let Some(arr) = v.as_array() {
-                    candidate_rows.extend(arr.iter().cloned());
-                }
-            }
-            if candidate_rows.is_empty() {
-                let escaped = tid_raw.replace('\'', "''");
-                let check_sql = format!(
-                    "SELECT user_id, session_id, attributes FROM spans WHERE trace_id = '{escaped}' LIMIT 4"
-                );
-                let mut q_obj = BTreeMap::new();
-                q_obj.insert("query".into(), JsonValue::String(check_sql));
-                let body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
-                if let Ok((200, resp_bytes)) = send_with_safe_failover(
+            let escaped_tid = tid_raw.replace('\'', "''");
+
+            // Trace-level rows check trace existence and ensure no span in the trace belongs to
+            // a foreign tenant.
+            if trace_level_tids.contains(&tid_raw) {
+                let mut candidate_rows: Vec<JsonValue> = Vec::new();
+                let mut probe_succeeded = false;
+                let trace_path = format!("/api/v1/traces/{tid_raw}");
+                if let Ok((st, resp_bytes)) = send_with_safe_failover(
                     self,
                     &sg.endpoints,
-                    "POST",
-                    "/api/v1/query",
-                    &body,
+                    "GET",
+                    &trace_path,
+                    &[],
                     &check_hdrs,
                     true,
                     1024 * 1024,
-                ) && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
-                    && let Ok(v) = json::parse(resp_str)
-                    && let (Some(cols), Some(rows)) = (
-                        v.get("columns").and_then(|c| c.as_array()),
-                        v.get("rows").and_then(|r| r.as_array()),
-                    )
-                {
-                    for r in rows {
-                        let Some(cells) = r.as_array() else {
-                            continue;
-                        };
-                        let mut row_obj = BTreeMap::new();
-                        for (c, val) in cols.iter().zip(cells.iter()) {
-                            if let Some(cname) = c.as_str() {
-                                row_obj.insert(cname.to_string(), val.clone());
-                            }
+                ) {
+                    if st == 404 {
+                        probe_succeeded = true;
+                    } else if st == 200
+                        && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
+                        && let Ok(v) = json::parse(resp_str)
+                    {
+                        probe_succeeded = true;
+                        if let Some(spans) = v.get("spans").and_then(|s| s.as_array()) {
+                            candidate_rows.extend(spans.iter().cloned());
+                        } else if let Some(arr) = v.as_array() {
+                            candidate_rows.extend(arr.iter().cloned());
                         }
-                        candidate_rows.push(JsonValue::Object(row_obj));
+                    }
+                }
+                if candidate_rows.is_empty() {
+                    let check_sql = format!(
+                        "SELECT span_id, user_id, session_id, attributes FROM spans WHERE trace_id = '{escaped_tid}' LIMIT 16"
+                    );
+                    let mut q_obj = BTreeMap::new();
+                    q_obj.insert("query".into(), JsonValue::String(check_sql));
+                    let body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
+                    if let Ok((200, resp_bytes)) = send_with_safe_failover(
+                        self,
+                        &sg.endpoints,
+                        "POST",
+                        "/api/v1/query",
+                        &body,
+                        &check_hdrs,
+                        true,
+                        1024 * 1024,
+                    ) && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
+                        && let Ok(v) = json::parse(resp_str)
+                        && let (Some(cols), Some(rows)) = (
+                            v.get("columns").and_then(|c| c.as_array()),
+                            v.get("rows").and_then(|r| r.as_array()),
+                        )
+                    {
+                        probe_succeeded = true;
+                        for r in rows {
+                            let row_json = if let Some(cells) = r.as_array() {
+                                let mut row_obj = BTreeMap::new();
+                                for (c, val) in cols.iter().zip(cells.iter()) {
+                                    if let Some(cname) = c.as_str() {
+                                        row_obj.insert(cname.to_string(), val.clone());
+                                    }
+                                }
+                                JsonValue::Object(row_obj)
+                            } else if r.as_object().is_some() {
+                                r.clone()
+                            } else {
+                                continue;
+                            };
+                            candidate_rows.push(row_json);
+                        }
+                    }
+                }
+                if require_existing_trace && candidate_rows.is_empty() && probe_succeeded {
+                    return Err((
+                        403,
+                        format!(
+                            "forbidden: cross-tenant score write rejected: cannot score unknown or invisible trace '{tid_raw}' under active RLS policy for role '{}'",
+                            policy.role
+                        ),
+                    ));
+                }
+                for row_json in &candidate_rows {
+                    for (col, allowed) in &policy.tenant_scopes {
+                        let vals = extract_json_scope_values(row_json, col);
+                        if !vals.is_empty() && !vals.iter().any(|ev| allowed.iter().any(|a| a == ev))
+                        {
+                            return Err((
+                                403,
+                                format!(
+                                    "forbidden: cross-tenant score write rejected: trace '{tid_raw}' belongs to a foreign tenant outside role '{}'",
+                                    policy.role
+                                ),
+                            ));
+                        }
                     }
                 }
             }
-            for row_json in &candidate_rows {
-                for (col, allowed) in &policy.tenant_scopes {
-                    let vals = extract_json_scope_values(row_json, col);
-                    if !vals.is_empty() && !vals.iter().any(|ev| allowed.iter().any(|a| a == ev)) {
-                        return Err((
-                            403,
-                            format!(
-                                "forbidden: cross-tenant score write rejected: trace '{tid_raw}' belongs to a foreign tenant outside role '{}'",
-                                policy.role
-                            ),
-                        ));
+
+            // Span-level rows run an exact `span_id IN (...)` probe in bounded chunks so large
+            // traces never suffer false 403s from sampling and cross-tenant sibling spans never
+            // block scoring the caller's own visible span.
+            if let Some(req_spans) = required_spans_by_tid.get(&tid_raw) {
+                const SPAN_CHECK_CHUNK: usize = 128;
+                let entries: Vec<(&String, &String)> = req_spans.iter().collect();
+                for chunk in entries.chunks(SPAN_CHECK_CHUNK) {
+                    let in_list = chunk
+                        .iter()
+                        .map(|(_, tok)| format!("'{}'", tok.replace('\'', "''")))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let check_sql = format!(
+                        "SELECT span_id, user_id, session_id, attributes FROM spans WHERE trace_id = '{escaped_tid}' AND span_id IN ({in_list})"
+                    );
+                    let mut q_obj = BTreeMap::new();
+                    q_obj.insert("query".into(), JsonValue::String(check_sql));
+                    let body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
+                    let mut visible_sids: HashSet<String> = HashSet::new();
+                    let mut probe_succeeded = false;
+                    if let Ok((200, resp_bytes)) = send_with_safe_failover(
+                        self,
+                        &sg.endpoints,
+                        "POST",
+                        "/api/v1/query",
+                        &body,
+                        &check_hdrs,
+                        true,
+                        4 * 1024 * 1024,
+                    ) && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
+                        && let Ok(v) = json::parse(resp_str)
+                        && let (Some(cols), Some(rows)) = (
+                            v.get("columns").and_then(|c| c.as_array()),
+                            v.get("rows").and_then(|r| r.as_array()),
+                        )
+                    {
+                        probe_succeeded = true;
+                        for r in rows {
+                            let row_json = if let Some(cells) = r.as_array() {
+                                let mut row_obj = BTreeMap::new();
+                                for (c, val) in cols.iter().zip(cells.iter()) {
+                                    if let Some(cname) = c.as_str() {
+                                        row_obj.insert(cname.to_string(), val.clone());
+                                    }
+                                }
+                                JsonValue::Object(row_obj)
+                            } else if r.as_object().is_some() {
+                                r.clone()
+                            } else {
+                                continue;
+                            };
+                            let row_sid = row_json
+                                .get("span_id")
+                                .and_then(|s| s.as_str())
+                                .map(|s| norm_span_id(s.trim()));
+                            for (col, allowed) in &policy.tenant_scopes {
+                                let vals = extract_json_scope_values(&row_json, col);
+                                if !vals.is_empty()
+                                    && !vals.iter().any(|ev| allowed.iter().any(|a| a == ev))
+                                {
+                                    let sid_disp = row_sid.as_deref().unwrap_or("");
+                                    return Err((
+                                        403,
+                                        format!(
+                                            "forbidden: cross-tenant score write rejected: span '{tid_raw}:{sid_disp}' belongs to a foreign tenant outside role '{}'",
+                                            policy.role
+                                        ),
+                                    ));
+                                }
+                            }
+                            if let Some(sid) = row_sid {
+                                visible_sids.insert(sid);
+                            }
+                        }
+                    }
+                    if require_existing_trace && probe_succeeded {
+                        for (norm_sid, _) in chunk {
+                            if !visible_sids.contains(*norm_sid) {
+                                return Err((
+                                    403,
+                                    format!(
+                                        "forbidden: cross-tenant score write rejected: cannot score unknown or invisible span '{tid_raw}:{norm_sid}' under active RLS policy for role '{}'",
+                                        policy.role
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2697,6 +2876,48 @@ impl CoordinatorState {
         persist_retained_exclusions_atomic(dir, items)
     }
 
+    fn ordered_raft_http_endpoints(&self) -> Vec<String> {
+        let eps = &self.raft_http_endpoints;
+        if eps.len() <= 1 {
+            return eps.clone();
+        }
+        let latencies = self
+            .raft_endpoint_latencies_ms
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut indexed: Vec<(usize, u64, String)> = eps
+            .iter()
+            .enumerate()
+            .map(|(idx, ep)| {
+                let lat = latencies.get(ep).copied().unwrap_or(0);
+                (idx, lat, ep.clone())
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, lat, _)| (*lat, *idx));
+        let fastest = indexed[0].1;
+        // Rotate among fast healthy endpoints (within 2x of the fastest, floor 50 ms) while
+        // keeping measurably slower endpoints at the back as fallbacks.
+        let fast_cutoff = fastest.saturating_mul(2).max(50);
+        let fast_len = indexed.iter().take_while(|(_, lat, _)| *lat <= fast_cutoff).count();
+        if fast_len > 1 {
+            let shift = self.raft_endpoint_cursor.fetch_add(1, Ordering::Relaxed) % fast_len;
+            indexed[..fast_len].rotate_left(shift);
+        }
+        indexed.into_iter().map(|(_, _, ep)| ep).collect()
+    }
+
+    fn record_raft_endpoint_latency(&self, ep: &str, elapsed_ms: u64) {
+        if let Ok(mut g) = self.raft_endpoint_latencies_ms.lock() {
+            let next = match g.get(ep).copied() {
+                Some(prev) if elapsed_ms > prev => elapsed_ms,
+                Some(prev) => (prev.saturating_add(elapsed_ms)) / 2,
+                None => elapsed_ms,
+            };
+            g.insert(ep.to_string(), next);
+        }
+    }
+
     fn record_retained_exclusion(
         &self,
         mig: &ActiveMigration,
@@ -2705,13 +2926,11 @@ impl CoordinatorState {
         if mig.prune_source || mig.source_shards.is_empty() {
             return Ok(());
         }
-        let encoded_opt = {
+        {
             let Ok(mut g) = self.retained_exclusions.write() else {
                 return Err(DbError::LockPoisoned("retained exclusions lock poisoned".into()));
             };
-            if g.iter().any(|r| r.migration_id == mig.migration_id) {
-                None
-            } else {
+            if !g.iter().any(|r| r.migration_id == mig.migration_id) {
                 g.push(RetainedSourceExclusion {
                     migration_id: mig.migration_id.clone(),
                     new_shard_id: mig.new_shard_id,
@@ -2719,21 +2938,52 @@ impl CoordinatorState {
                     source_shards: mig.source_shards.clone(),
                 });
                 self.persist_retained_exclusions_snapshot(&g)?;
-                Some(encode_retained_exclusions_json(&g).to_canonical_string())
             }
-        };
-        if publish_raft
-            && let Some(val_str) = encoded_opt
-            && has_raft_control_plane(self)
-        {
-            let _ = propose_catalog_command_via_raft(
-                self,
-                &ClusterCatalogCommand::SetMetadata {
-                    key: "rebalance.retained_exclusions".into(),
-                    value: val_str,
-                },
-                Duration::from_secs(5),
-            );
+        }
+        if publish_raft && has_raft_control_plane(self) {
+            let catalog_items = fetch_raft_catalog_retained_exclusions(self)?;
+            let catalog_ids: HashSet<&str> = catalog_items
+                .iter()
+                .map(|r| r.migration_id.as_str())
+                .collect();
+            let encoded_if_needed = {
+                let Ok(mut g) = self.retained_exclusions.write() else {
+                    return Err(DbError::LockPoisoned("retained exclusions lock poisoned".into()));
+                };
+                let mut local_changed = false;
+                for item in &catalog_items {
+                    if !g.iter().any(|r| r.migration_id == item.migration_id) {
+                        g.push(item.clone());
+                        local_changed = true;
+                    }
+                }
+                if local_changed {
+                    self.persist_retained_exclusions_snapshot(&g)?;
+                }
+                let catalog_has_all = g
+                    .iter()
+                    .all(|r| catalog_ids.contains(r.migration_id.as_str()));
+                if catalog_has_all {
+                    None
+                } else {
+                    Some(encode_retained_exclusions_json(&g).to_canonical_string())
+                }
+            };
+            if let Some(val_str) = encoded_if_needed {
+                propose_catalog_command_via_raft(
+                    self,
+                    &ClusterCatalogCommand::SetMetadata {
+                        key: "rebalance.retained_exclusions".into(),
+                        value: val_str,
+                    },
+                    Duration::from_secs(10),
+                )
+                .map_err(|e| {
+                    DbError::Http(format!(
+                        "Raft rebalance.retained_exclusions proposal failed: {e}"
+                    ))
+                })?;
+            }
         }
         Ok(())
     }
@@ -3283,10 +3533,13 @@ pub fn spawn_coordinator_with_config(
         origin_policy,
         client_tls: cfg.client_tls,
         mtls_client: cfg.mtls_client,
+        internal_peer_token: cfg.internal_peer_token,
         raft_client_tls: cfg.raft_client_tls,
         control_plane: cfg.control_plane,
         multi_raft_router: cfg.multi_raft_router,
         raft_http_endpoints: cfg.raft_http_endpoints,
+        raft_endpoint_latencies_ms: Mutex::new(HashMap::new()),
+        raft_endpoint_cursor: AtomicUsize::new(0),
         synced_catalog_epoch: AtomicU64::new(0),
         quorum_lease_valid: AtomicBool::new(true),
         draining: draining.clone(),
@@ -3354,6 +3607,7 @@ pub fn spawn_coordinator_with_config(
         dual_writes_total: AtomicU64::new(0),
         warm_query_latency: LockFreeLatencyHistogram::new(),
         cold_query_latency: LockFreeLatencyHistogram::new(),
+        ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore::default(),
     });
     if state.readers_headless_dns.is_some() {
         let _ = state.refresh_readers_from_dns();
@@ -4051,13 +4305,22 @@ fn next_route_epoch(current: u64) -> Result<u64> {
 
 /// Poll external Raft control-plane HTTPS/mTLS `/topology` endpoints for stateless HPA Coordinators!
 fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
+    sync_ring_from_raft_http_with_min_epoch(state, None)
+}
+
+fn sync_ring_from_raft_http_with_min_epoch(
+    state: &CoordinatorState,
+    min_epoch: Option<u64>,
+) -> Result<u64> {
     let mut last_err = DbError::Http("no Raft topology endpoints configured".into());
     let raft_tls = state
         .raft_client_tls
         .as_ref()
         .or_else(|| state.effective_client_tls());
     let require_https_shards = state.effective_client_tls().is_some() || state.server_tls_enabled;
-    for ep in &state.raft_http_endpoints {
+    let ordered = state.ordered_raft_http_endpoints();
+    let mut best_epoch: Option<u64> = None;
+    for ep in &ordered {
         let Some(norm_ep) = normalize_valid_endpoint(ep, require_https_shards) else {
             last_err = DbError::InvalidArgument(if require_https_shards {
                 format!(
@@ -4068,6 +4331,7 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
             });
             continue;
         };
+        let started = Instant::now();
         match http_call_pooled_with_tls(
             state,
             &norm_ep,
@@ -4081,9 +4345,11 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
             raft_tls,
         ) {
             Ok((200, body)) => {
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                state.record_raft_endpoint_latency(ep, elapsed_ms.max(1));
                 let txt = String::from_utf8_lossy(&body);
                 let val = json::parse(&txt)?;
-                // A negative or fractional epoch is an error, not a silent 0 (`TRA-65`).
+                // A negative or fractional epoch is an error, not a silent 0.
                 let epoch =
                     crate::cluster::raft::optional_lossless_u64(&val, "epoch")?.unwrap_or(0);
                 if epoch > state.synced_catalog_epoch.load(Ordering::Acquire)
@@ -4137,7 +4403,7 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
                             "refusing Raft topology containing only invalid or plaintext shard URLs".into(),
                         ));
                     }
-                    if new_ring.shard_count() > 0
+                    if (new_ring.shard_count() > 0 || shards_obj.is_empty())
                         && let Ok(mut ep_w) = state.route_epoch.write()
                         && let Ok(mut ret_w) = state.retained_exclusions.write()
                         && let Ok(mut mig_w) = state.active_migration.write()
@@ -4145,14 +4411,16 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
                         && epoch > state.synced_catalog_epoch.load(Ordering::Acquire)
                     {
                         let next_epoch = next_route_epoch(*ep_w)?;
-                        retain_sources_during_raft_seed(
-                            &mut new_ring,
-                            &ring_w,
-                            val.get("metadata")
-                                .and_then(|m| m.get("rebalance.dual_write"))
-                                .and_then(|v| v.as_str()),
-                        );
-                        *ring_w = new_ring;
+                        if new_ring.shard_count() > 0 {
+                            retain_sources_during_raft_seed(
+                                &mut new_ring,
+                                &ring_w,
+                                val.get("metadata")
+                                    .and_then(|m| m.get("rebalance.dual_write"))
+                                    .and_then(|v| v.as_str()),
+                            );
+                            *ring_w = new_ring;
+                        }
                         let catalog_sids: HashSet<u32> = shards_obj
                             .keys()
                             .filter_map(|k| k.parse::<u32>().ok())
@@ -4177,17 +4445,25 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
                         *ep_w = next_epoch;
                     }
                 }
-                return Ok(epoch);
+                best_epoch = Some(best_epoch.map_or(epoch, |b| b.max(epoch)));
+                if min_epoch.is_none_or(|req_ep| epoch >= req_ep) {
+                    return Ok(best_epoch.unwrap_or(epoch));
+                }
             }
             Ok((code, _)) => {
+                state.record_raft_endpoint_latency(ep, 30_000);
                 last_err = DbError::Http(format!("Raft topology endpoint {ep} returned HTTP {code}"));
             }
             Err(ShardCallError::ConnectFailed(e))
             | Err(ShardCallError::InFlightFailed(e))
             | Err(ShardCallError::PayloadTooLarge(e)) => {
+                state.record_raft_endpoint_latency(ep, 30_000);
                 last_err = e;
             }
         }
+    }
+    if let Some(ep_ok) = best_epoch {
+        return Ok(ep_ok);
     }
     Err(last_err)
 }
@@ -4358,6 +4634,7 @@ fn serve_single_coord_request(
         Err((status, msg)) => {
             let resp = HttpResponse::error_json(status, &msg);
             let _ = write_http_response(conn.reader.get_mut(), resp, false, None);
+            close_http_error_conn(conn.reader.get_mut());
             return false;
         }
     };
@@ -4368,6 +4645,10 @@ fn serve_single_coord_request(
         && conn.requests_served < MAX_KEEPALIVE_REQUESTS;
 
     let mut req = parsed.req;
+    // Strip internal coordinator-to-shard headers at the coordinator HTTP listener edge so
+    // external clients can never spoof or forward them.
+    req.headers.remove("x-trajectdb-internal-dremel");
+    req.headers.remove("x-trajectdb-cluster-token");
     conn.note_request(&req);
     let cors_origin = match state.origin_policy.validate_request(&req) {
         Err(mut reject_resp) => {
@@ -5171,6 +5452,11 @@ fn propose_http_write_via_multiraft(
         {
             Ok(multiraft_outcome_unknown_reply(msg))
         }
+        Err(DbError::Timeout(msg))
+            if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG) =>
+        {
+            Ok(multiraft_outcome_unknown_reply(msg))
+        }
         Err(
             DbError::InvalidArgument(msg)
             | DbError::QueryParse(msg)
@@ -5185,6 +5471,18 @@ fn propose_http_write_via_multiraft(
             Ok((400, b))
         }
         Err(DbError::NotFound(msg)) => Ok(multiraft_not_found_reply(msg)),
+        Err(DbError::Conflict(msg)) if msg.contains("Idempotency-Key") => {
+            let b = if msg.trim().starts_with('{') {
+                msg.into_bytes()
+            } else {
+                format!(
+                    r#"{{"error":{},"retry_after_ms":1000}}"#,
+                    JsonValue::String(msg).to_canonical_string()
+                )
+                .into_bytes()
+            };
+            Ok((409, b))
+        }
         Err(DbError::PayloadTooLarge(msg)) => Ok((
             413,
             format!(r#"{{"error":{}}}"#, JsonValue::String(msg).to_canonical_string())
@@ -5230,7 +5528,7 @@ fn retry_after_secs(retry_after_ms: u64) -> u64 {
 /// Add a `Retry-After` header to an HTTP 503 whose JSON body has a top-level `retry_after_ms`
 /// and that has no `Retry-After` yet.
 fn add_retry_after_from_json_body(resp: &mut HttpResponse) {
-    if resp.status != 503
+    if (resp.status != 503 && resp.status != 409)
         || resp.stream.is_some()
         || resp.body.first() != Some(&b'{')
         || resp
@@ -5352,21 +5650,56 @@ fn is_stale_route_reply(res: &Result<(u16, Vec<u8>)>) -> bool {
     matches!(res, Ok((409, body)) if crate::server::route_fence::is_stale_route_body(body))
 }
 
-/// After a stale-route refusal: sync the topology from the Raft control plane once, and return
-/// `fwd_hdrs` stamped with the catalog epoch synced now, for sending the refused write by the
-/// new ring. `None` without a Raft control plane or when the catalog cannot be read; the caller
-/// then returns the refusal.
+/// Extract the `min_route_epoch` reported by a shard's 409 `stale_route` refusal, if present.
+fn stale_route_min_epoch(res: &Result<(u16, Vec<u8>)>) -> Option<u64> {
+    let Ok((409, body)) = res else {
+        return None;
+    };
+    if !crate::server::route_fence::is_stale_route_body(body) {
+        return None;
+    }
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .and_then(|v| v.get("min_route_epoch").and_then(|e| e.as_u64()))
+}
+
+/// After a stale-route refusal: sync the topology from the Raft control plane (aiming for at
+/// least `min_epoch` when known), and return `fwd_hdrs` stamped with the catalog epoch synced
+/// now, for sending the refused write by the new ring. `None` without a Raft control plane or
+/// when the catalog cannot be read; the caller then returns the refusal.
 fn resync_for_stale_route_retry(
     state: &CoordinatorState,
     fwd_hdrs: &[(String, String)],
+    min_epoch: Option<u64>,
 ) -> Option<Vec<(String, String)>> {
     if !has_raft_control_plane(state) {
         return None;
     }
-    if let Err(e) = sync_topology_from_raft(state) {
-        eprintln!(
-            "[trajectdb-coord] warning: topology sync after a stale-route refusal failed: {e}; returning the refusal"
-        );
+    let mut synced_ok = false;
+    for attempt in 0..3u32 {
+        match sync_topology_from_raft_min_epoch(state, min_epoch) {
+            Ok(_) => {
+                synced_ok = true;
+                if min_epoch.is_none_or(|req_ep| {
+                    state.synced_catalog_epoch.load(Ordering::Acquire) >= req_ep
+                }) {
+                    break;
+                }
+            }
+            Err(e) if attempt == 2 && !synced_ok => {
+                eprintln!(
+                    "[trajectdb-coord] warning: topology sync after a stale-route refusal failed: {e}; returning the refusal"
+                );
+                return None;
+            }
+            Err(_) => {}
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if !synced_ok {
         return None;
     }
     state.quorum_lease_valid.store(true, Ordering::Release);
@@ -5405,7 +5738,8 @@ fn send_keyed_write_rerouting_stale(
     if !reroute || !is_stale_route_reply(&first) {
         return (sid, first);
     }
-    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs) else {
+    let min_epoch = stale_route_min_epoch(&first);
+    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs, min_epoch) else {
         return (sid, first);
     };
     let Ok((_write_guard, ring, dual_write_target)) = state.enter_write_snapshot() else {
@@ -5435,11 +5769,12 @@ fn send_keyed_write_rerouting_stale(
 type SpanBatchOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
 
 /// Resend the spans of every batch that a shard fenced at a newer routing epoch refused, after
-/// one topology sync, to their owners in the new ring. Only for a request without a rebalance
-/// dual-write, where each span went to exactly one shard; a refused batch stored nothing, so
-/// its spans are sent once more and only to one shard each. `jobs` and `outcomes` are in the
-/// same order. Without a Raft control plane, with Multi-Raft shards, or when the topology cannot
-/// be synced, `outcomes` are returned unchanged.
+/// one topology sync, to their owners in the synced ring (including dual-write target copies
+/// when a rebalance dual-write is active after the sync). A refused batch stored nothing on the
+/// refusing shard, and any dual-write or post-dual-write resend uses `dedup_span_id=1` with
+/// pinned concrete IDs so spans are stored once without double-counting. `jobs` and `outcomes`
+/// are in the same order. Without a Raft control plane, with Multi-Raft shards, or when the
+/// topology cannot be synced, `outcomes` are returned unchanged.
 fn resend_stale_refused_span_batches(
     state: &CoordinatorState,
     jobs: &[(u32, Vec<String>, bool, Vec<JsonValue>)],
@@ -5449,19 +5784,31 @@ fn resend_stale_refused_span_batches(
     if state.multi_raft_router.is_some() {
         return outcomes;
     }
-    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs) else {
+    let min_epoch = outcomes
+        .iter()
+        .filter_map(|(_, _, _, res)| stale_route_min_epoch(res))
+        .max();
+    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs, min_epoch) else {
         return outcomes;
     };
     let Ok((_write_guard, ring, dual_write_target)) = state.enter_write_snapshot() else {
         return outcomes;
     };
-    if dual_write_target.is_some() {
-        return outcomes;
-    }
+    let had_dual_jobs = jobs.iter().any(|(_, _, is_dual, _)| *is_dual);
     let mut out = Vec::with_capacity(outcomes.len());
-    let mut by_shard: BTreeMap<u32, (Vec<String>, Vec<JsonValue>)> = BTreeMap::new();
+    let mut by_shard: BTreeMap<(u32, bool), (Vec<String>, Vec<JsonValue>)> = BTreeMap::new();
+    let mut resent_primary_span_ids: HashSet<String> = HashSet::new();
+    let mut refused_dual_jobs: Vec<(&[JsonValue], SpanBatchOutcome)> = Vec::new();
     for ((_, _, is_dual, batch), outcome) in jobs.iter().zip(outcomes) {
-        let refused = !*is_dual && is_stale_route_reply(&outcome.3);
+        if *is_dual {
+            if is_stale_route_reply(&outcome.3) {
+                refused_dual_jobs.push((batch.as_slice(), outcome));
+            } else {
+                out.push(outcome);
+            }
+            continue;
+        }
+        let refused = is_stale_route_reply(&outcome.3);
         // `None` keeps the refusal: the batch was not refused, or a span has no owner.
         let routed: Option<Vec<(u32, Vec<String>)>> = if refused {
             batch
@@ -5476,32 +5823,118 @@ fn resend_stale_refused_span_batches(
         };
         match routed {
             Some(owners) => {
-                for ((sid, eps), sp) in owners.into_iter().zip(batch) {
+                for ((sid, eps), orig_sp) in owners.into_iter().zip(batch) {
+                    let mut sp = orig_sp.clone();
+                    let key = extract_span_json_partition_key(&sp);
+                    let needs_dual = if let Some((new_sid, _, ref t_ring)) = dual_write_target {
+                        t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
+                            && sid != new_sid
+                    } else {
+                        false
+                    };
+                    if needs_dual && let JsonValue::Object(ref mut map) = sp {
+                        let has_tid = map
+                            .get("trace_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty());
+                        if !has_tid {
+                            map.insert("trace_id".into(), JsonValue::String(key.clone()));
+                        }
+                        let has_sid = map
+                            .get("span_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty());
+                        if !has_sid {
+                            map.insert(
+                                "span_id".into(),
+                                JsonValue::String(SpanId::new_random().to_hex()),
+                            );
+                        }
+                    }
+                    if let Some(span_id) = sp.get("span_id").and_then(|v| v.as_str())
+                        && !span_id.is_empty()
+                    {
+                        resent_primary_span_ids.insert(span_id.to_string());
+                    }
+                    if needs_dual && let Some((new_sid, ref new_eps, _)) = dual_write_target {
+                        by_shard
+                            .entry((new_sid, true))
+                            .or_insert_with(|| (new_eps.clone(), Vec::new()))
+                            .1
+                            .push(sp.clone());
+                    }
                     by_shard
-                        .entry(sid)
+                        .entry((sid, false))
                         .or_insert_with(|| (eps, Vec::new()))
                         .1
-                        .push(sp.clone());
+                        .push(sp);
                 }
             }
             None => out.push(outcome),
         }
     }
-    for (sid, (eps, batch)) in by_shard {
+    // Any refused dual-write batch whose primary batch already succeeded on its old source shard
+    // still needs its spans delivered to the target shard (deduped by span_id against any
+    // refused primary batch already re-routed above, and marked `is_dual = true` so the caller
+    // does not double-count `total_ingested`).
+    for (batch, outcome) in refused_dual_jobs {
+        let mut pending: Vec<(u32, Vec<String>, JsonValue)> = Vec::new();
+        let mut unroutable = false;
+        for sp in batch {
+            if let Some(span_id) = sp.get("span_id").and_then(|v| v.as_str())
+                && !span_id.is_empty()
+                && resent_primary_span_ids.contains(span_id)
+            {
+                continue;
+            }
+            let key = extract_span_json_partition_key(sp);
+            let target_opt = if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
+                && t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
+            {
+                Some((new_sid, new_eps.clone()))
+            } else {
+                ring.route(&key).map(|sg| (sg.shard_id, sg.endpoints.clone()))
+            };
+            match target_opt {
+                Some((sid, eps)) => pending.push((sid, eps, sp.clone())),
+                None => {
+                    unroutable = true;
+                    break;
+                }
+            }
+        }
+        if unroutable {
+            out.push(outcome);
+        } else {
+            for (sid, eps, sp) in pending {
+                by_shard
+                    .entry((sid, true))
+                    .or_insert_with(|| (eps, Vec::new()))
+                    .1
+                    .push(sp);
+            }
+        }
+    }
+    for ((sid, is_dual), (eps, batch)) in by_shard {
         let cnt = batch.len();
         let payload = JsonValue::Array(batch).to_canonical_string().into_bytes();
         let sh_hdrs = derive_shard_headers(&hdrs, sid);
+        let path = if is_dual || had_dual_jobs {
+            "/api/v1/spans/batch?dedup_span_id=1"
+        } else {
+            "/api/v1/spans/batch"
+        };
         let res = send_with_safe_failover(
             state,
             &eps,
             "POST",
-            "/api/v1/spans/batch",
+            path,
             &payload,
             &sh_hdrs,
             false,
             state.max_fanin_bytes,
         );
-        out.push((sid, false, cnt, res));
+        out.push((sid, is_dual, cnt, res));
     }
     out
 }
@@ -5517,6 +5950,11 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
         }
         DbError::QueryExec(msg)
             if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX) =>
+        {
+            multiraft_outcome_unknown_reply(msg)
+        }
+        DbError::Timeout(msg)
+            if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG) =>
         {
             multiraft_outcome_unknown_reply(msg)
         }
@@ -5549,7 +5987,15 @@ fn multiraft_not_found_reply(msg: String) -> (u16, Vec<u8>) {
 /// command may have committed. 500 with `retryable: false`, as for a committed write whose
 /// reply was lost; the message starts with `SQLSTATE 40003: `, which the SQL front ends decode.
 fn multiraft_outcome_unknown_reply(msg: String) -> (u16, Vec<u8>) {
-    let error = JsonValue::String(msg).to_canonical_string();
+    let prefixed = if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX) {
+        msg
+    } else {
+        format!(
+            "{}{msg}",
+            crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX
+        )
+    };
+    let error = JsonValue::String(prefixed).to_canonical_string();
     (500, format!(r#"{{"error":{error},"retryable":false}}"#).into_bytes())
 }
 
@@ -5645,6 +6091,7 @@ fn try_route_sql_insert(
         table,
         columns,
         values,
+        ..
     }) = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect)
     else {
         return None;
@@ -5907,6 +6354,7 @@ fn fanout_broadcast_dim_sql_dml(
     let mut committed_shards = Vec::new();
     let mut failed_shards = Vec::new();
     let mut first_err_code = 502u16;
+    let mut any_outcome_unknown = false;
     let mut first_ok_body: Option<Vec<u8>> = None;
     let mut hints = ShardRetryHints::default();
     for (sid, res) in outcomes {
@@ -5918,14 +6366,17 @@ fn fanout_broadcast_dim_sql_dml(
                 committed_shards.push(sid);
             }
             Ok((code, b)) => {
+                let body_text = String::from_utf8_lossy(&b);
+                if code == 500
+                    && crate::server::clickhouse_tcp::is_outcome_unknown_message(&body_text)
+                {
+                    any_outcome_unknown = true;
+                }
                 if failed_shards.is_empty() {
                     first_err_code = code;
                 }
                 hints.observe_body(&b);
-                failed_shards.push((
-                    sid,
-                    format!("HTTP {code}: {}", String::from_utf8_lossy(&b).trim()),
-                ));
+                failed_shards.push((sid, format!("HTTP {code}: {}", body_text.trim())));
             }
             Err(e) => {
                 hints.observe_error(&e);
@@ -5965,8 +6416,13 @@ fn fanout_broadcast_dim_sql_dml(
                     .collect(),
             ),
         );
-        hints.insert_into(&mut obj);
-        return HttpResponse::json(first_err_code, JsonValue::Object(obj).to_canonical_string());
+        let status = if any_outcome_unknown {
+            500
+        } else {
+            hints.insert_into(&mut obj);
+            first_err_code
+        };
+        return HttpResponse::json(status, JsonValue::Object(obj).to_canonical_string());
     }
     state.routed_writes.fetch_add(1, Ordering::Relaxed);
     if let Some(ok_body) = first_ok_body {
@@ -6060,6 +6516,7 @@ fn extract_fwd_headers(req: &HttpRequest) -> Vec<(String, String)> {
         "x-clickhouse-key",
         "x-clickhouse-user",
         "x-clickhouse-database",
+        "x-clickhouse-readonly",
         "idempotency-key",
         "content-type",
         "x-trajectdb-trace-id",
@@ -6068,6 +6525,7 @@ fn extract_fwd_headers(req: &HttpRequest) -> Vec<(String, String)> {
         "x-trajectdb-max-staleness",
         "x-trajectdb-read-only",
         "x-trajectdb-sql-dialect",
+        "x-trajectdb-branch",
     ] {
         if let Some(v) = req.headers.get(k) {
             if k == "x-clickhouse-key" || k == "x-api-key" || k == "authorization" {
@@ -6108,16 +6566,11 @@ fn derive_shard_headers(fwd_hdrs: &[(String, String)], shard_id: u32) -> Vec<(St
 }
 
 fn coord_request_is_read_only(req: &HttpRequest) -> bool {
-    req.headers
-        .get("x-trajectdb-read-only")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    crate::server::ch_http_format::request_clickhouse_readonly_mode(req).is_active()
 }
 
 fn fwd_hdrs_is_read_only(fwd_hdrs: &[(String, String)]) -> bool {
-    fwd_hdrs.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("x-trajectdb-read-only")
-            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-    })
+    crate::server::ch_http_format::fwd_hdrs_clickhouse_readonly_mode(fwd_hdrs).is_active()
 }
 
 fn is_sql_readonly_statement(stmt: &crate::query::ast::Statement) -> bool {
@@ -6290,9 +6743,12 @@ fn is_write_request(req: &HttpRequest) -> bool {
 
 fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResponse {
     let mut fwd_hdrs = extract_fwd_headers(req);
-    // Fanout rebuilds the request path, so carry the validated URL database as a header.
+    // Fanout rebuilds the request path, so carry the validated URL database and ClickHouse
+    // `readonly` setting as headers for shard-level defense-in-depth.
     if matches!(req.path.as_str(), "/" | "/api/v1/query")
-        && (!req.query.is_empty() || req.headers.contains_key("x-clickhouse-database"))
+        && (!req.query.is_empty()
+            || req.headers.contains_key("x-clickhouse-database")
+            || req.headers.contains_key("x-clickhouse-readonly"))
     {
         match crate::server::routes::resolve_clickhouse_http_database(req) {
             Ok((database, true)) => {
@@ -6301,6 +6757,31 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
             }
             Ok(_) => {}
             Err(msg) => return HttpResponse::error_json(400, &msg),
+        }
+        match crate::server::ch_http_format::parse_request_clickhouse_readonly(req) {
+            Ok(req_ro) => {
+                if let Some(ro_val) = req_ro.mode.as_header_value() {
+                    fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-clickhouse-readonly"));
+                    fwd_hdrs.push(("x-clickhouse-readonly".into(), ro_val.into()));
+                    if !fwd_hdrs
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-read-only"))
+                    {
+                        fwd_hdrs.push(("x-trajectdb-read-only".into(), "1".into()));
+                    }
+                }
+            }
+            Err(msg) => {
+                if req.path == "/" {
+                    return coord_clickhouse_error(
+                        400,
+                        crate::server::clickhouse_tcp::CH_ERR_BAD_ARGUMENTS,
+                        &msg,
+                        "TabSeparated",
+                    );
+                }
+                return HttpResponse::error_json(400, &msg);
+            }
         }
     }
     if !state.admin_api_key_hashes.is_empty() && state.check_coord_admin_auth(req) {
@@ -6378,7 +6859,9 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         let is_sql_route = is_ro_sql_or_export_post
             || (req.method == "GET"
                 && (req.path == "/api/v1/query" || (req.path == "/" && !req.query.is_empty())));
-        if is_sql_route && sql_request_is_mutating(req) {
+        // ClickHouse HTTP `/` enforces `readonly=1` / `readonly=2`, `SET`, inline `SETTINGS`,
+        // and session settings inside `scatter_gather_clickhouse` with ClickHouse error code 164.
+        if req.path != "/" && is_sql_route && sql_request_is_mutating(req) {
             return HttpResponse::error_json(
                 403,
                 "read-only request: only read-only SQL statements are permitted",
@@ -6391,6 +6874,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         ("GET", "/health") | ("GET", "/healthz") => {
             HttpResponse::json(200, r#"{"status":"ok","role":"coordinator"}"#.into())
                 .with_header("X-TrajectDB-Read-Only-Support", "1")
+                .with_header("X-TrajectDB-Internal-Dremel", "1")
         }
         ("GET", "/readyz") => match state.check_readiness() {
             Ok(()) => HttpResponse::json(200, r#"{"status":"ready","role":"coordinator"}"#.into()),
@@ -6542,29 +7026,10 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("POST", "/api/v1/admin/scrub")
         | ("POST", "/api/v1/admin/vacuum")
         | ("POST", "/api/v1/admin/retention")
+        | ("POST", "/api/v1/admin/retention/policy")
         | ("POST", "/api/v1/security/kms/rotate") => broadcast_write_all_shards(state, req, &fwd_hdrs),
         ("POST", "/api/v1/security/oidc") => broadcast_oidc_settings(state, req, &fwd_hdrs),
-        ("POST", "/api/v1/datasets/promote") => {
-            // Route dataset promotion by the target dataset name so `GET /api/v1/datasets/<name>`
-            // always finds promoted versions. The key is derived exactly as the shard handler
-            // (`handle_promote_dataset`) picks the dataset: the string `name` field as sent, else
-            // "golden". It reads no other field (`dataset_name` is ignored there), so routing by
-            // any other field would send the promotion to a shard other than the one that
-            // stores the dataset it writes (`TRA-334`).
-            let target_name = std::str::from_utf8(&req.body)
-                .ok()
-                .and_then(|s| json::parse(s).ok())
-                .and_then(|v| v.get("name").and_then(|x| x.as_str()).map(str::to_string))
-                .unwrap_or_else(|| "golden".to_string());
-            forward_to_key_shard(
-                state,
-                &target_name,
-                "POST",
-                &full_target_path(req),
-                &req.body,
-                &fwd_hdrs,
-            )
-        }
+        ("POST", "/api/v1/datasets/promote") => coordinator_promote_dataset(state, req, &fwd_hdrs),
         ("POST", "/api/v1/vectors/build")
         | ("POST", "/api/v1/rl/mine/dpo")
         | ("POST", "/api/v1/rl/mine/grpo") => forward_write_to_first_shard(state, req, &fwd_hdrs),
@@ -6583,6 +7048,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("GET", "/api/v1/system/capabilities")
         | ("GET", "/api/v1/admin/scrub")
         | ("GET", "/api/v1/admin/tiers")
+        | ("GET", "/api/v1/admin/retention/policy")
         | ("GET", "/api/v1/admin/queries")
         | ("GET", "/api/v1/security/attestation-key")
         | ("GET", "/api/v1/security/compliance-report")
@@ -7035,6 +7501,51 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                     &req.body,
                     &fwd_hdrs,
                 );
+            }
+            if req.method == "POST"
+                && segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "branches"
+                && segs[4] == "spans"
+            {
+                return route_span_write(state, req, &fwd_hdrs);
+            }
+            if req.method == "GET"
+                && segs.len() == 6
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "branches"
+                && segs[4] == "traces"
+            {
+                let decoded_tid = crate::server::routes::url_decode_path_segment(segs[5]);
+                let key = canonical_shard_key(&decoded_tid);
+                return forward_to_key_shard(
+                    state,
+                    &key,
+                    "GET",
+                    &full_target_path(req),
+                    &req.body,
+                    &fwd_hdrs,
+                );
+            }
+            // Listing a branch's spans and the Iceberg export schedules have no declared routing
+            // class yet (they are in `route_classes::DEDICATED_ROUTES`). They keep the behaviour
+            // they had before routing classes: a read goes to the first shard and a write is
+            // broadcast to every shard.
+            if segs.len() >= 4
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && ((segs.len() == 5
+                    && segs[2] == "branches"
+                    && segs[4] == "spans"
+                    && matches!(req.method.as_str(), "GET" | "HEAD"))
+                    || (segs.len() <= 5 && segs[2] == "iceberg" && segs[3] == "schedules"))
+            {
+                if matches!(req.method.as_str(), "GET" | "HEAD") {
+                    return forward_read_to_first_shard(state, req, &fwd_hdrs);
+                }
+                return broadcast_write_all_shards(state, req, &fwd_hdrs);
             }
             // Routes with a declared routing class (keyed, split, scatter, node-local, reference
             // or refused); see `crate::cluster::route_classes`.
@@ -7994,6 +8505,52 @@ fn scatter_gather_json_array_list(
 
 /// Parallel multi-shard span batch router with per-shard deterministic `Idempotency-Key`
 /// and structured partial-failure reporting!
+fn extract_span_branch_target(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
+    let trimmed = req.path.trim_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    let from_path = if segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "branches"
+        && segs[4] == "spans"
+    {
+        Some(crate::server::routes::url_decode_path_segment(segs[3]))
+    } else {
+        None
+    };
+    from_path
+        .or_else(|| parse_query_param(&req.query, "branch"))
+        .or_else(|| req.headers.get("x-trajectdb-branch").cloned())
+        .or_else(|| {
+            body_val
+                .and_then(|v| v.get("branch").or_else(|| v.get("branch_name")))
+                .and_then(|b| b.as_str())
+                .map(ToString::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != crate::storage::branching::MAIN_BRANCH)
+}
+
+fn with_optional_branch_header(
+    fwd_hdrs: &[(String, String)],
+    branch: Option<&str>,
+) -> Vec<(String, String)> {
+    let Some(br) = branch else {
+        return fwd_hdrs.to_vec();
+    };
+    let mut out: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"))
+        .cloned()
+        .collect();
+    out.push(("x-trajectdb-branch".into(), br.to_string()));
+    out
+}
+
 fn route_span_write(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -8006,6 +8563,8 @@ fn route_span_write(
         return HttpResponse::error_json(400, "invalid JSON");
     };
 
+    let branch_target = extract_span_branch_target(req, Some(&val));
+    let span_fwd_hdrs = with_optional_branch_header(fwd_hdrs, branch_target.as_deref());
     let mut spans: Vec<JsonValue> = if let Some(arr) = val.as_array() {
         arr.to_vec()
     } else if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
@@ -8048,7 +8607,8 @@ fn route_span_write(
         }
         spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
     }
-    let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
+    let allow_direct_multiraft = branch_target.is_none()
+        && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
     // A scope is stamped on the spans above and carried as data only when the coordinator
     // proposes the batch itself. A shard handling a forwarded or whole-request write would see
     // the batch without it, so refuse every other path before anything is written.
@@ -8122,6 +8682,7 @@ fn route_span_write(
         .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
         .collect();
 
+    let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shard_jobs
@@ -8185,7 +8746,7 @@ fn route_span_write(
                         let payload = JsonValue::Array(batch.clone())
                             .to_canonical_string()
                             .into_bytes();
-                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                        let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
@@ -8200,7 +8761,7 @@ fn route_span_write(
                     let payload = JsonValue::Array(batch.clone())
                         .to_canonical_string()
                         .into_bytes();
-                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                    let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {
@@ -8234,13 +8795,11 @@ fn route_span_write(
             })
             .collect()
     });
-    // A shard fenced at a newer routing epoch refused a batch before running it. Without a
-    // rebalance dual-write each span went to one shard only, so sync the topology once and
-    // send the refused spans to their owners in the new ring.
-    let outcomes = if dual_write_target.is_none()
-        && outcomes.iter().any(|(_, _, _, res)| is_stale_route_reply(res))
-    {
-        resend_stale_refused_span_batches(state, &shard_jobs, outcomes, fwd_hdrs)
+    // A shard fenced at a newer routing epoch refused a batch before running it. Sync the
+    // topology once and send the refused spans to their owners in the synced ring (with
+    // dual-write target copies when dual-write is active).
+    let outcomes = if outcomes.iter().any(|(_, _, _, res)| is_stale_route_reply(res)) {
+        resend_stale_refused_span_batches(state, &shard_jobs, outcomes, span_fwd_hdrs_ref)
     } else {
         outcomes
     };
@@ -8610,7 +9169,7 @@ fn route_keyed_write(
         let (caller_role, caller_tenant_scope) = if !state.api_key_policies.is_empty()
             || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty())
         {
-            match state.enforce_score_write_policy(req, &mut raw_items, &ring, fwd_hdrs) {
+            match state.enforce_score_write_policy(req, &mut raw_items, &ring, fwd_hdrs, true) {
                 Ok(Some((r, ts))) => (Some(r), ts),
                 Ok(None) => (None, None),
                 Err((code, msg)) => return HttpResponse::error_json(code, &msg),
@@ -8834,9 +9393,14 @@ fn route_keyed_write(
             Some(v) => vec![v.clone()],
             None => Vec::new(),
         };
-        if let Err((code, msg)) =
-            state.enforce_score_write_policy(req, &mut rows_to_check, &ring, fwd_hdrs)
-        {
+        let require_existing_trace = req.path == "/api/v1/annotations";
+        if let Err((code, msg)) = state.enforce_score_write_policy(
+            req,
+            &mut rows_to_check,
+            &ring,
+            fwd_hdrs,
+            require_existing_trace,
+        ) {
             return HttpResponse::error_json(code, &msg);
         }
     }
@@ -9034,6 +9598,260 @@ fn lookup_cached_media_track_shard(track_id: &str) -> Option<u32> {
         .lock()
         .ok()
         .and_then(|mut cache| cache.get(track_id))
+}
+
+fn percent_encode_path_segment(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn coordinator_promote_dataset(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    use crate::model::ids::{ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID};
+
+    let Ok(s) = std::str::from_utf8(&req.body) else {
+        return HttpResponse::error_json(400, "invalid utf8");
+    };
+    let val = match json::parse(s) {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+    };
+    // Route dataset promotion by the target dataset name so `GET /api/v1/datasets/<name>`
+    // always finds promoted versions. The key is derived exactly as `handle_promote_dataset`
+    // picks the dataset: the string `name` field as sent, else "golden" (`dataset_name` is
+    // ignored there).
+    let target_name = val
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("golden");
+    if let Err(e) = crate::DatasetSnapshot::validate_name(target_name) {
+        return HttpResponse::error_json(e.http_status(), &e.to_string());
+    }
+    let desc = val
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let raw_trace_ids: Vec<&str> = val
+        .get("trace_ids")
+        .and_then(JsonValue::as_array)
+        .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
+        .unwrap_or_default();
+
+    let read_hdrs: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+        .cloned()
+        .collect();
+    let get_ds_path = format!(
+        "/api/v1/datasets/{}",
+        percent_encode_path_segment(target_name)
+    );
+
+    let fetch_existing_dataset =
+        || -> std::result::Result<Option<crate::DatasetSnapshot>, HttpResponse> {
+            let resp = forward_to_key_shard(
+                state,
+                target_name,
+                "GET",
+                &get_ds_path,
+                &[],
+                &read_hdrs,
+            );
+            match resp.status {
+                200..=299 => match crate::DatasetSnapshot::decode_bin(&resp.body) {
+                    Ok(ds) => Ok(Some(ds)),
+                    Err(e) => Err(HttpResponse::error_json(
+                        502,
+                        &format!("invalid dataset snapshot from shard: {e}"),
+                    )),
+                },
+                404 => Ok(None),
+                _ => Err(resp),
+            }
+        };
+
+    let initial_prev = match fetch_existing_dataset() {
+        Ok(ds) => ds,
+        Err(resp) => return resp,
+    };
+
+    // Resolve every newly promoted trace on its owning shard before writing the dataset so
+    // cross-shard promotions include complete span metadata and fail closed if any trace lacks
+    // span data.
+    let mut seen_tids: HashSet<TraceId> = initial_prev
+        .as_ref()
+        .map(|p| p.items.iter().filter_map(|i| i.source_trace_id).collect())
+        .unwrap_or_default();
+    let mut resolved_traces: Vec<(TraceId, SpanId, BTreeMap<String, JsonValue>)> = Vec::new();
+    for raw_tid in raw_trace_ids {
+        let (tid, raw_tid_opt) = TraceId::parse_lossless(raw_tid);
+        if tid.is_zero() {
+            return HttpResponse::error_json(400, "invalid trace_id");
+        }
+        if !seen_tids.insert(tid) {
+            continue;
+        }
+        let shard_key = canonical_shard_key(raw_tid);
+        let endpoints = {
+            let Ok(ring) = state.ring.read() else {
+                return HttpResponse::error_json(500, "shard ring lock poisoned");
+            };
+            match ring.route(&shard_key) {
+                Some(sg) => sg.endpoints.clone(),
+                None => {
+                    return HttpResponse::error_json(503, "coordinator has no shards configured");
+                }
+            }
+        };
+        let trace_path = format!("/api/v1/traces/{}", percent_encode_path_segment(raw_tid));
+        let (status, body) = match send_with_safe_failover(
+            state,
+            &endpoints,
+            "GET",
+            &trace_path,
+            &[],
+            &read_hdrs,
+            true,
+            state.max_fanin_bytes,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("413") { 413 } else { 502 };
+                return HttpResponse::error_json(code, &msg);
+            }
+        };
+        if status != 200 {
+            return HttpResponse::bytes(status, "application/json; charset=utf-8", body);
+        }
+        let Ok(text) = std::str::from_utf8(&body) else {
+            return HttpResponse::error_json(502, "invalid utf8 in trace lookup response");
+        };
+        let doc = match json::parse(text) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::error_json(
+                    502,
+                    &format!("invalid json in trace lookup response: {e}"),
+                );
+            }
+        };
+        let Some(spans) = doc.get("spans").and_then(JsonValue::as_array) else {
+            return HttpResponse::error_json(502, "trace lookup response missing spans array");
+        };
+        let Some(first) = spans.first() else {
+            return HttpResponse::error_json(
+                404,
+                &format!("trace '{raw_tid}' has no spans; cannot promote without span data"),
+            );
+        };
+        let Some(raw_span_id_str) = first
+            .get("span_id")
+            .and_then(JsonValue::as_str)
+            .filter(|x| !x.is_empty())
+        else {
+            return HttpResponse::error_json(
+                502,
+                &format!("trace '{raw_tid}' first span missing span_id"),
+            );
+        };
+        let (sid, raw_sid_opt) = SpanId::parse_lossless(raw_span_id_str);
+        let mut meta = BTreeMap::new();
+        let resolved_raw_tid = raw_tid_opt.or_else(|| {
+            spans.iter().find_map(|sp| {
+                sp.get("trace_id")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|t| TraceId::parse_lossless(t).1)
+            })
+        });
+        if let Some(raw) = resolved_raw_tid {
+            meta.insert(ATTR_RAW_TRACE_ID.into(), JsonValue::String(raw));
+        }
+        if let Some(raw) = raw_sid_opt {
+            meta.insert(ATTR_RAW_SPAN_ID.into(), JsonValue::String(raw));
+        }
+        if let Some(agent) = first
+            .get("agent_name")
+            .and_then(JsonValue::as_str)
+            .filter(|x| !x.is_empty())
+        {
+            meta.insert("agent_name".into(), JsonValue::String(agent.to_owned()));
+        }
+        if let Some(model) = first
+            .get("model")
+            .and_then(JsonValue::as_str)
+            .filter(|x| !x.is_empty())
+        {
+            meta.insert("model".into(), JsonValue::String(model.to_owned()));
+        }
+        resolved_traces.push((tid, sid, meta));
+    }
+
+    const MAX_CONFLICT_RETRIES: usize = 8;
+    let mut prev = initial_prev;
+    for attempt in 0..MAX_CONFLICT_RETRIES {
+        let parent_version = prev.as_ref().map(|p| p.version);
+        let Some(version) = parent_version.unwrap_or(0).checked_add(1) else {
+            return HttpResponse::error_json(409, "dataset version limit reached");
+        };
+        let mut items = prev.map(|p| p.items).unwrap_or_default();
+        let mut existing_traces: HashSet<TraceId> =
+            items.iter().filter_map(|i| i.source_trace_id).collect();
+        let mut existing_item_ids: HashSet<String> =
+            items.iter().map(|i| i.item_id.clone()).collect();
+        for (tid, sid, meta) in &resolved_traces {
+            if !existing_traces.insert(*tid) {
+                continue;
+            }
+            let item_id = crate::engine::promoted_trace_item_id(tid, &mut existing_item_ids);
+            items.push(crate::DatasetItem {
+                item_id,
+                input: None,
+                expected: None,
+                source_trace_id: Some(*tid),
+                source_span_id: Some(*sid),
+                metadata: meta.clone(),
+                tags: vec!["promoted_from_prod".into()],
+            });
+        }
+        let snap = crate::DatasetSnapshot {
+            name: target_name.to_string(),
+            version,
+            parent_version,
+            description: desc.to_string(),
+            created_ns: now_unix_nanos(),
+            items,
+        };
+        let payload = snap.to_json().to_canonical_string();
+        let resp = forward_to_key_shard(
+            state,
+            target_name,
+            "POST",
+            "/api/v1/datasets",
+            payload.as_bytes(),
+            fwd_hdrs,
+        );
+        if resp.status == 409 && attempt + 1 < MAX_CONFLICT_RETRIES {
+            prev = match fetch_existing_dataset() {
+                Ok(ds) => ds,
+                Err(err_resp) => return err_resp,
+            };
+            continue;
+        }
+        return resp;
+    }
+    HttpResponse::error_json(409, "dataset promote conflicted with concurrent updates")
 }
 
 fn fanout_merge_datasets_list(
@@ -10764,6 +11582,7 @@ struct ShardQueryPayload {
     segments_scanned: i64,
     segments_pruned: i64,
     text_output: Option<String>,
+    no_cache: bool,
 }
 
 /// Encode tabular query results directly into TrajectDB's compact internal binary frame (`TDBR`).
@@ -11143,6 +11962,7 @@ fn decode_tdbr_with_opts(
         segments_scanned: segments_scanned.min(i64::MAX as u64) as i64,
         segments_pruned: segments_pruned.min(i64::MAX as u64) as i64,
         text_output: None,
+        no_cache: false,
     })
 }
 
@@ -11244,6 +12064,7 @@ fn decode_shard_query_response_raw(
                 segments_scanned,
                 segments_pruned,
                 text_output: None,
+                no_cache: false,
             });
         }
     }
@@ -11400,6 +12221,7 @@ fn decode_shard_query_response_opts(
         segments_scanned,
         segments_pruned,
         text_output,
+        no_cache: false,
     })
 }
 
@@ -11475,6 +12297,7 @@ struct MergedQueryResult {
     segments_scanned: i64,
     segments_pruned: i64,
     elapsed_ms: f64,
+    no_cache: bool,
 }
 
 impl MergedQueryResult {
@@ -12223,7 +13046,7 @@ impl CoordinatorClickHouseHandler {
         database: &str,
     ) -> Result<crate::query::executor::QueryResult> {
         if cancelled.load(Ordering::Acquire) {
-            return Err(DbError::QueryExec("Query was cancelled".into()));
+            return Err(DbError::QueryCancelled("Query was cancelled".into()));
         }
         let _operation = self.state.admit_operation()?;
         let (synthetic_req, fwd_hdrs) =
@@ -12296,7 +13119,7 @@ impl CoordinatorClickHouseHandler {
             Err((status, msg)) => Err(match status {
                 401 | 403 => DbError::PermissionDenied(msg),
                 404 => DbError::NotFound(msg),
-                499 => DbError::QueryExec(msg),
+                499 => DbError::QueryCancelled(msg),
                 _ => DbError::InvalidArgument(msg),
             }),
         }
@@ -12407,50 +13230,144 @@ impl CoordinatorClickHouseHandler {
         let Some(tbl) = table_hint else {
             return res.clickhouse_column_types(sql_hint);
         };
-        if crate::server::clickhouse_tcp::default_insert_schema_for_table(&tbl, &[]).is_some() {
-            return res.clickhouse_column_types(sql_hint);
-        }
-        // Validate every identifier segment strictly (never interpolate untrusted
-        // SQL into admin DESCRIBE) and preserve optional database qualifier.
-        let parts: Vec<&str> = tbl
-            .split('.')
-            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"'))
-            .collect();
-        if parts.is_empty()
-            || parts.len() > 2
-            || parts.iter().any(|p| {
-                p.is_empty()
-                    || !p
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            })
-        {
-            return res.clickhouse_column_types(sql_hint);
-        }
-        let describe_target = parts
-            .iter()
-            .map(|p| format!("`{p}`"))
-            .collect::<Vec<_>>()
-            .join(".");
-        let describe_sql = format!("DESCRIBE TABLE {describe_target}");
-        if let Ok(merged) = execute_scatter_gather_sql(&self.state, &describe_sql, None, fwd_hdrs) {
-            let mut schema_cols: Vec<(String, String)> = Vec::new();
-            for row in MergedQueryResult::take_positional_rows(&merged.columns, merged.rows) {
-                if let (Some(JsonValue::String(name)), Some(JsonValue::String(ty_str))) =
-                    (row.first(), row.get(1))
-                {
-                    schema_cols.push((name.clone(), ty_str.clone()));
-                }
-            }
-            if !schema_cols.is_empty() {
-                return res.clickhouse_column_types_with_table_schema(
-                    sql_hint,
-                    &tbl,
-                    &schema_cols,
-                );
-            }
+        if let Some(schema_cols) = describe_custom_table_schema(&self.state, &tbl, fwd_hdrs) {
+            return res.clickhouse_column_types_with_table_schema(
+                sql_hint,
+                &tbl,
+                &schema_cols,
+            );
         }
         res.clickhouse_column_types(sql_hint)
+    }
+}
+
+fn describe_custom_table_schema(
+    state: &CoordinatorState,
+    tbl: &str,
+    fwd_hdrs: &[(String, String)],
+) -> Option<Vec<(String, String)>> {
+    if crate::server::clickhouse_tcp::default_insert_schema_for_table(tbl, &[]).is_some() {
+        return None;
+    }
+    // Validate every identifier segment strictly (never interpolate untrusted
+    // SQL into admin DESCRIBE) and preserve optional database qualifier.
+    let parts: Vec<&str> = tbl
+        .split('.')
+        .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"'))
+        .collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+    {
+        return None;
+    }
+    let describe_target = parts
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(".");
+    let describe_sql = format!("DESCRIBE TABLE {describe_target}");
+    let merged = execute_scatter_gather_sql(state, &describe_sql, None, fwd_hdrs).ok()?;
+    let mut schema_cols: Vec<(String, String)> = Vec::new();
+    for row in MergedQueryResult::take_positional_rows(&merged.columns, merged.rows) {
+        if let (Some(JsonValue::String(name)), Some(JsonValue::String(ty_str))) =
+            (row.first(), row.get(1))
+        {
+            schema_cols.push((name.clone(), ty_str.clone()));
+        }
+    }
+    if schema_cols.is_empty() {
+        None
+    } else {
+        Some(schema_cols)
+    }
+}
+
+/// Resolves whether each `SUM_IF` / `SUM(...) FILTER (WHERE ...)` `SumOrZero` spec in `plan`
+/// targets a declared integer column or wide-integer expression so all-empty distributed results
+/// return `Int(0)` rather than `Float(0.0)`, matching single-node `eval_agg_expr` semantics
+/// while keeping `SUMORNULLIF` on shards so mixed empty/non-empty shards never coerce `Int` to `Float`.
+fn resolve_dremel_sum_or_zero_int_types(
+    state: &CoordinatorState,
+    sel: &crate::query::ast::SelectStmt,
+    fwd_hdrs: &[(String, String)],
+    plan: &mut DremelPlan,
+) {
+    let has_sum_or_zero = plan
+        .final_specs
+        .iter()
+        .chain(plan.having_aggs.iter().map(|(_, sp)| sp))
+        .any(|sp| matches!(sp, FinalColSpec::SumOrZero { val_expr: Some(_), .. }));
+    if !has_sum_or_zero {
+        return;
+    }
+
+    let mut table_refs: Vec<(String, Option<String>)> = Vec::new();
+    let mut push_table = |tref: &crate::query::ast::TableRef,
+                          raw: Option<&str>,
+                          alias: Option<&str>| {
+        let tbl_name = match tref {
+            crate::query::ast::TableRef::MaterializedView(n)
+            | crate::query::ast::TableRef::RollupView { name: n } => {
+                raw.unwrap_or(n.as_str()).to_string()
+            }
+            _ => return,
+        };
+        table_refs.push((tbl_name, alias.map(str::to_string)));
+    };
+    push_table(
+        &sel.from,
+        sel.from_raw_name.as_deref(),
+        sel.from_alias.as_deref(),
+    );
+    for j in &sel.joins {
+        push_table(&j.table, j.table_raw_name.as_deref(), j.alias.as_deref());
+    }
+
+    let mut col_types: HashMap<String, crate::storage::custom_tables::CustomColType> =
+        HashMap::new();
+    for (tbl, alias) in &table_refs {
+        if let Some(schema_cols) = describe_custom_table_schema(state, tbl, fwd_hdrs) {
+            let tbl_low = tbl.to_ascii_lowercase();
+            let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+            let alias_low = alias.as_deref().map(str::to_ascii_lowercase);
+            for (cname, ty_str) in schema_cols {
+                if let Ok(cty) = crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
+                {
+                    let clow = cname.to_ascii_lowercase();
+                    col_types.entry(clow.clone()).or_insert_with(|| cty.clone());
+                    col_types.insert(format!("{tbl_bare}.{clow}"), cty.clone());
+                    if let Some(ref al) = alias_low {
+                        col_types.insert(format!("{al}.{clow}"), cty);
+                    }
+                }
+            }
+        }
+    }
+    let col_types_opt = if col_types.is_empty() {
+        None
+    } else {
+        Some(&col_types)
+    };
+    for sp in plan
+        .final_specs
+        .iter_mut()
+        .chain(plan.having_aggs.iter_mut().map(|(_, sp)| sp))
+    {
+        if let FinalColSpec::SumOrZero {
+            val_expr: Some(expr),
+            int_zero,
+            ..
+        } = sp
+        {
+            *int_zero =
+                crate::query::executor::expr_is_declared_int_for_sum_if(expr, col_types_opt);
+        }
     }
 }
 
@@ -12618,6 +13535,20 @@ impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHou
         database: &str,
     ) -> Result<crate::query::executor::QueryResult> {
         self.execute_in_database(sql, principal, self.cancel_flag.as_ref(), database)
+    }
+
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &crate::engine::AuthenticatedPrincipal,
+        _session_id: &str,
+        database: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<crate::query::executor::QueryResult> {
+        if self.cancel_flag.load(Ordering::Acquire) {
+            cancel.store(true, Ordering::Release);
+        }
+        self.execute_in_database(sql, principal, cancel.as_ref(), database)
     }
 
     fn describe_insert_target(
@@ -13154,9 +14085,11 @@ fn execute_scatter_gather_sql_cancellable(
         extra_req_obj,
         fwd_hdrs,
         0,
+        false,
         cancelled,
     )?;
-    if let Some(ck) = cache_key
+    if !res.no_cache
+        && let Some(ck) = cache_key
         && state.current_cache_epoch() == start_epoch
     {
         let approx_bytes = estimate_merged_result_bytes(&res);
@@ -13184,6 +14117,7 @@ fn execute_scatter_gather_sql_depth(
     extra_req_obj: Option<JsonValue>,
     fwd_hdrs: &[(String, String)],
     subquery_depth: usize,
+    allow_mv_state: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     execute_scatter_gather_sql_depth_cancellable(
         state,
@@ -13191,8 +14125,31 @@ fn execute_scatter_gather_sql_depth(
         extra_req_obj,
         fwd_hdrs,
         subquery_depth,
+        allow_mv_state,
         None,
     )
+}
+
+fn is_legacy_dremel_mv_state_unsupported_err(code: u16, msg: &str) -> bool {
+    matches!(code, 401 | 403 | 404)
+        || (code == 400
+            && msg
+                .to_ascii_lowercase()
+                .contains("unknown sql function __mv_state_merge__"))
+}
+
+fn is_definite_legacy_dremel_route_error(code: u16, msg: &str) -> bool {
+    if code == 404 {
+        return true;
+    }
+    let low = msg.to_ascii_lowercase();
+    if code == 400 && low.contains("unknown sql function __mv_state_merge__") {
+        return true;
+    }
+    code == 403
+        && (low.contains("mutating http endpoints are not permitted")
+            || low.contains("cannot access post /api/v1/internal/dremel/query")
+            || low.contains("route not found"))
 }
 
 fn execute_scatter_gather_sql_depth_cancellable(
@@ -13201,6 +14158,30 @@ fn execute_scatter_gather_sql_depth_cancellable(
     extra_req_obj: Option<JsonValue>,
     fwd_hdrs: &[(String, String)],
     subquery_depth: usize,
+    allow_mv_state: bool,
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<MergedQueryResult, (u16, String)> {
+    execute_scatter_gather_sql_depth_cancellable_ex(
+        state,
+        sql_text,
+        extra_req_obj,
+        fwd_hdrs,
+        subquery_depth,
+        allow_mv_state,
+        true,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_scatter_gather_sql_depth_cancellable_ex(
+    state: &CoordinatorState,
+    sql_text: &str,
+    extra_req_obj: Option<JsonValue>,
+    fwd_hdrs: &[(String, String)],
+    subquery_depth: usize,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
     cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     const MAX_DERIVED_SUBQUERY_DEPTH: usize = 8;
@@ -13217,10 +14198,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
     state.scatter_queries.fetch_add(1, Ordering::Relaxed);
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
     let parsed_stmt = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect).ok();
-    let req_read_only = fwd_hdrs.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("x-trajectdb-read-only")
-            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-    });
+    let req_read_only = fwd_hdrs_is_read_only(fwd_hdrs);
     if req_read_only && !sql_text.trim().is_empty() {
         let allowed = match parsed_stmt.as_ref() {
             Some(stmt) => crate::query::executor::is_read_only_sql_stmt(stmt),
@@ -13235,6 +14213,15 @@ fn execute_scatter_gather_sql_depth_cancellable(
     }
     if let Some(target) = parsed_stmt.as_ref().and_then(first_unsupported_cast_target) {
         return Err((400, format!("unsupported CAST target type '{target}'")));
+    }
+    if parsed_stmt
+        .as_ref()
+        .is_some_and(stmt_contains_internal_dremel_agg)
+    {
+        return Err((
+            400,
+            "internal distributed merge function cannot be called directly in user SQL".into(),
+        ));
     }
     let explain_mode = match parsed_stmt.as_ref() {
         Some(crate::query::ast::Statement::Explain(inner)) if is_sql_readonly_statement(inner) => {
@@ -13267,6 +14254,10 @@ fn execute_scatter_gather_sql_depth_cancellable(
         };
     // Read-only SHOWs over sharded data: never a Raft write, never answered by shard 0 alone.
     let sharded_show = parsed_stmt.as_ref().and_then(sharded_data_show_name);
+    let is_prove_erasure = matches!(
+        parsed_stmt,
+        Some(crate::query::ast::Statement::ProveErasure { .. })
+    );
     let is_read_only_select = single_shard_meta
         || sharded_show.is_some()
         || explain_mode.is_some()
@@ -13309,10 +14300,16 @@ fn execute_scatter_gather_sql_depth_cancellable(
         Some(crate::query::ast::Statement::Select(sel)) => Some(sel),
         _ => None,
     };
-    if let Some(ref sel) = parsed_select
-        && let Err(e) = crate::query::executor::validate_constant_regexes_in_select_pub(sel)
-    {
-        return Err((400, e.to_string()));
+    if let Some(ref sel) = parsed_select {
+        if select_contains_internal_dremel_agg(sel) {
+            return Err((
+                400,
+                "unknown SQL function __MV_STATE_MERGE__".into(),
+            ));
+        }
+        if let Err(e) = crate::query::executor::validate_constant_regexes_in_select_pub(sel) {
+            return Err((400, e.to_string()));
+        }
     }
 
     // Determine canonical project/trace affinity key for BLAKE3 HRW NVMe cache routing on readers.
@@ -13405,6 +14402,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 fwd_hdrs,
                 start,
                 subquery_depth,
+                allow_mv_state,
             );
         }
         if let Some(ref mut sel) = parsed_select {
@@ -13434,6 +14432,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     fwd_hdrs,
                     start,
                     subquery_depth,
+                    allow_mv_state,
                 );
             }
             // Distributed Arrow IPC Shuffle Exchange:
@@ -13443,14 +14442,17 @@ fn execute_scatter_gather_sql_depth_cancellable(
             // 2. Cross-shard `users` & `conversations` (`sessions`) full accumulator shuffle + post-merge SQL!
             let has_agg_or_gb = !sel.group_by.is_empty()
                 || !sel.group_by_exprs.is_empty()
+                || sel.having.is_some()
                 || sel.projections.iter().any(|p| match p {
                     crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
                     _ => false,
                 });
             let colocated_join = is_trace_colocated_join(sel)
                 && !select_has_any_subquery(sel)
-                && !select_has_unmergeable_cross_shard_ops(sel)
-                && (!has_agg_or_gb || build_dremel_plan_with_dialect(sql_text, sel, sql_dialect).is_some());
+                && !select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state)
+                && (!has_agg_or_gb
+                    || build_dremel_plan_with_dialect_ex(sql_text, sel, sql_dialect, allow_mv_state)
+                        .is_some());
             let can_shuffle_join =
                 !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(sel);
             let can_shuffle_entity = can_shuffle_virtual_entity(state, &shards[0].1, sel, fwd_hdrs);
@@ -13515,15 +14517,16 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     segments_scanned: qr.segments_scanned as i64,
                     segments_pruned: qr.segments_pruned as i64,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    no_cache: can_shuffle_join,
                 });
             }
-            if select_has_unmergeable_cross_shard_ops(sel) {
+            if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state) {
                 return Err((
                     400,
-                    "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP (route by trace_id or query COUNT/COUNT(DISTINCT)/SUM/MIN/MAX/AVG/STDDEV/VAR/P50..P99/COUNT_IF/CASE/DISTINCT/HAVING/JOIN)".into(),
+                    "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate (route by trace_id or use a mergeable aggregate)".into(),
                 ));
             }
-        } else if !is_read_only_select && !sql_text.is_empty() {
+        } else if !is_read_only_select && !is_prove_erasure && !sql_text.is_empty() {
             return Err((
                 400,
                 "distributed scatter-gather only allows read-only SELECT, HYBRID SEARCH, EXPLAIN, EXPLAIN ANALYZE, and STATS statements across multiple shards".into(),
@@ -13543,23 +14546,36 @@ fn execute_scatter_gather_sql_depth_cancellable(
     // Rewrites AVG -> (SUM, COUNT), STDDEV/VAR -> Chan's (COUNT, SUM, VARPOP),
     // COUNT(DISTINCT) -> exact key union, UNIQ -> HLL_SKETCH, P25..P99/QUANTILE -> DDSKETCH,
     // COUNT_IF/SUM_IF/AVG_IF, post-aggregate CASE WHEN / arithmetic / scalar functions, and HAVING!
-    let dremel_plan = if shards.len() > 1
+    let mut dremel_plan = if shards.len() > 1
         && !colocated_trace_gb_topk
         && let Some(ref sel) = parsed_select
     {
-        build_dremel_plan_with_dialect(sql_text, sel, sql_dialect)
+        build_dremel_plan_with_dialect_full(
+            sql_text,
+            sel,
+            sql_dialect,
+            allow_mv_state,
+            allow_internal_mv_state_merge,
+        )
     } else {
         None
     };
+    if let (Some(plan), Some(sel)) = (dremel_plan.as_mut(), parsed_select.as_ref()) {
+        plan.mem_budget = DremelMemBudget::new(state.coordinator_memory_limit_bytes);
+        resolve_dremel_sum_or_zero_int_types(state, sel, fwd_hdrs, plan);
+    }
 
-    // Inject hidden trailing `ORDER BY` expressions when a non-grouped, non-DISTINCT multi-shard
-    // query sorts by a column not present in its `SELECT` list so global Top-K merge is 100% exact!
+    // Inject hidden trailing `ORDER BY` and `LIMIT N BY` expressions when a non-grouped,
+    // non-DISTINCT multi-shard query sorts or caps by a column not present in its `SELECT` list
+    // so global Top-K merge and cross-shard `LIMIT N BY` are 100% exact!
     let mut hidden_order_aliases: Vec<(usize, String)> = Vec::new();
+    let mut hidden_limit_by_aliases: Vec<(usize, String)> = Vec::new();
+    let mut injected_hidden_col_count: usize = 0;
     let sql_with_hidden_ord = if dremel_plan.is_none()
         && shards.len() > 1
         && let Some(ref sel) = parsed_select
         && !sel.distinct
-        && !sel.order_by.is_empty()
+        && (!sel.order_by.is_empty() || sel.limit_by.is_some())
         && sel.group_by.is_empty()
         && sel.group_by_exprs.is_empty()
         && !sel
@@ -13587,6 +14603,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
             })
             .collect();
         let mut extras: Vec<String> = Vec::new();
+        let mut extra_expr_aliases: Vec<(String, String)> = Vec::new();
         for (ob_idx, ob) in sel.order_by.iter().enumerate() {
             if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
                 &ob.expr
@@ -13612,19 +14629,66 @@ fn execute_scatter_gather_sql_depth_cancellable(
             {
                 continue;
             }
-            let expr_sql = ob
-                .expr
-                .as_ref()
-                .and_then(|e| format_expr_sql_with_dialect(e, sql_dialect))
-                .unwrap_or_else(|| ob.column.clone());
+            let expr_sql = match ob.expr.as_ref() {
+                Some(e) => format_expr_sql_with_dialect(e, sql_dialect)
+                    .unwrap_or_else(|| ob.column.clone()),
+                None => format_sql_column_ref(&ob.column),
+            };
             let alias = format!("__tdb_ord_{ob_idx}");
             extras.push(format!("{expr_sql} AS {alias}"));
+            extra_expr_aliases.push((expr_sql.to_ascii_lowercase(), alias.clone()));
             hidden_order_aliases.push((ob_idx, alias));
+        }
+        if let Some((_, ref by_exprs)) = sel.limit_by {
+            for (lb_idx, be) in by_exprs.iter().enumerate() {
+                if let Some(key_name) = format_expr_label(be)
+                    && (projected_names
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&key_name))
+                        || key_name.rsplit('.').next().is_some_and(|bare| {
+                            projected_names.iter().any(|c| c.eq_ignore_ascii_case(bare))
+                        }))
+                {
+                    continue;
+                }
+                if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
+                    && projected_expr_sqls
+                        .iter()
+                        .any(|pe| pe.as_deref() == Some(be_sql.as_str()))
+                {
+                    continue;
+                }
+                let Some(expr_sql) = format_expr_sql_with_dialect(be, sql_dialect) else {
+                    continue;
+                };
+                let expr_low = expr_sql.to_ascii_lowercase();
+                if let Some((_, existing_alias)) =
+                    extra_expr_aliases.iter().find(|(s, _)| s == &expr_low)
+                {
+                    hidden_limit_by_aliases.push((lb_idx, existing_alias.clone()));
+                    continue;
+                }
+                let alias = format!("__tdb_lb_{lb_idx}");
+                extras.push(format!("{expr_sql} AS {alias}"));
+                extra_expr_aliases.push((expr_low, alias.clone()));
+                hidden_limit_by_aliases.push((lb_idx, alias));
+            }
         }
         if extras.is_empty() {
             None
-        } else {
+        } else if let Some(rewritten) =
             inject_extra_select_items_with_dialect(sql_text, &extras, sql_dialect)
+        {
+            injected_hidden_col_count = extras.len();
+            Some(rewritten)
+        } else {
+            hidden_order_aliases.clear();
+            hidden_limit_by_aliases.clear();
+            return Err((
+                400,
+                "distributed scatter-gather could not inject hidden ORDER BY or LIMIT BY projection (fail-closed)"
+                    .into(),
+            ));
         }
     } else {
         None
@@ -13645,14 +14709,15 @@ fn execute_scatter_gather_sql_depth_cancellable(
             .iter()
             .any(|p| matches!(p, crate::query::ast::SelectItem::Wildcard))
     {
+        let mut all_simple_or_non_agg = true;
         let col_kinds: Vec<DremelAggKind> = sel
             .projections
             .iter()
             .map(|proj| match proj {
                 crate::query::ast::SelectItem::Expr {
-                    expr: crate::query::ast::Expr::Function { name, .. },
+                    expr: crate::query::ast::Expr::Function { name, args },
                     ..
-                } => match name.as_str() {
+                } if !args.iter().any(expr_contains_any_agg) => match name.as_str() {
                     "COUNT" | "COUNT_IF" | "COUNTIF" => DremelAggKind::Count,
                     "SUM" | "SUM_IF" | "SUMIF" => DremelAggKind::Sum,
                     "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" => DremelAggKind::Min,
@@ -13661,16 +14726,33 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     "ANYLAST" | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF" => {
                         DremelAggKind::AnyLastVal
                     }
-                    _ => DremelAggKind::GroupKey,
+                    _ => {
+                        if expr_contains_any_agg(&crate::query::ast::Expr::Function {
+                            name: name.clone(),
+                            args: args.clone(),
+                        }) {
+                            all_simple_or_non_agg = false;
+                        }
+                        DremelAggKind::GroupKey
+                    }
                 },
-                _ => DremelAggKind::GroupKey,
+                crate::query::ast::SelectItem::Expr { expr, .. } => {
+                    if expr_contains_any_agg(expr) {
+                        all_simple_or_non_agg = false;
+                    }
+                    DremelAggKind::GroupKey
+                }
+                _ => {
+                    all_simple_or_non_agg = false;
+                    DremelAggKind::GroupKey
+                }
             })
             .collect();
         let has_agg = col_kinds.iter().any(|k| !matches!(k, DremelAggKind::GroupKey));
         let is_grouped_or_scalar = !sel.group_by.is_empty()
             || !sel.group_by_exprs.is_empty()
             || col_kinds.iter().all(|k| !matches!(k, DremelAggKind::GroupKey));
-        if has_agg && is_grouped_or_scalar {
+        if all_simple_or_non_agg && has_agg && is_grouped_or_scalar {
             Some(col_kinds)
         } else {
             None
@@ -13679,27 +14761,53 @@ fn execute_scatter_gather_sql_depth_cancellable(
         None
     };
 
+    // Fail-closed invariant: NEVER silently concatenate per-shard partial aggregate or GROUP BY
+    // rows across multiple shards if neither Dremel nor simple associative merge planned the query!
+    if shards.len() > 1
+        && !colocated_trace_gb_topk
+        && dremel_plan.is_none()
+        && simple_agg_col_kinds.is_none()
+        && let Some(ref sel) = parsed_select
+    {
+        let needs_merge = !sel.group_by.is_empty()
+            || !sel.group_by_exprs.is_empty()
+            || sel.having.is_some()
+            || sel.projections.iter().any(|p| match p {
+                crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
+                _ => false,
+            });
+        if needs_merge {
+            return Err((
+                400,
+                "distributed scatter-gather cannot merge this aggregate or GROUP BY query across shards (fail-closed)".into(),
+            ));
+        }
+    }
+
     let rewritten_sql = if let Some(ref plan) = dremel_plan {
         Some(plan.map_sql.clone())
     } else if shards.len() > 1
         && let Some(ref sel) = parsed_select
         && simple_agg_col_kinds.is_some()
-        && sel.limit_by.is_none()
         && sel.having.is_none()
         && sel.ctes.is_empty()
         && sel.set_ops.is_empty()
-        && (!sel.order_by.is_empty() || sel.limit.is_some() || sel.offset > 0)
+        && (!sel.order_by.is_empty()
+            || sel.limit_by.is_some()
+            || sel.limit.is_some()
+            || sel.offset > 0)
     {
         // Non-colocated multi-shard grouped/scalar simple-agg query (e.g. C7 `GROUP BY end_user_id`):
-        // Coordinator performs global merge + `ORDER BY` + `OFFSET`/`LIMIT`, so strip redundant
-        // shard-side `ORDER BY` + `LIMIT`/`OFFSET` (avoids sorting 4,000 partial groups on every shard!).
+        // Coordinator performs global merge + `ORDER BY` + `LIMIT N BY` + `OFFSET`/`LIMIT`, so
+        // strip shard-side `ORDER BY` + `LIMIT N BY` + `LIMIT`/`OFFSET` (avoids sorting or
+        // prematurely capping partial groups on each shard!).
         Some(strip_trailing_order_limit_offset_with_dialect(
             effective_base_sql,
             sql_dialect,
         ))
     } else if shards.len() > 1
         && let Some(ref sel) = parsed_select
-        && (sel.limit.is_some() || sel.offset > 0)
+        && (sel.limit.is_some() || sel.offset > 0 || sel.limit_by.is_some())
     {
         let has_agg = sel.projections.iter().any(|p| match p {
             crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
@@ -13712,19 +14820,26 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 let top_k = sel.offset.saturating_add(lim);
                 Some(format!(
                     "{} LIMIT {}",
-                    strip_trailing_limit_offset_with_dialect(effective_base_sql, sql_dialect),
+                    strip_trailing_limit_offset_opts(effective_base_sql, sql_dialect, true),
                     top_k
                 ))
-            } else {
-                Some(strip_trailing_limit_offset_with_dialect(
+            } else if sel.offset > 0 {
+                Some(strip_trailing_limit_offset_opts(
                     effective_base_sql,
                     sql_dialect,
+                    true,
                 ))
+            } else {
+                // Plain `LIMIT n BY <exprs>` without outer `LIMIT`/`OFFSET`: forward unchanged
+                // so shards apply per-key cap after their local sort and coordinator re-applies
+                // global `LIMIT n BY` after merging.
+                sql_with_hidden_ord.clone()
             }
         } else {
-            Some(strip_trailing_limit_offset_with_dialect(
+            Some(strip_trailing_limit_offset_opts(
                 effective_base_sql,
                 sql_dialect,
+                false,
             ))
         }
     } else {
@@ -13732,8 +14847,22 @@ fn execute_scatter_gather_sql_depth_cancellable(
     };
 
     let body = {
-        let mut req_obj = extra_req_obj;
-        let final_sql = rewritten_sql.as_deref().unwrap_or(sql_text);
+        let mut req_obj = extra_req_obj.clone();
+        let base_final_sql = rewritten_sql.as_deref().unwrap_or(sql_text);
+        // Derived-table inner subqueries using ClickHouse `*State` combinators must be wrapped
+        // as a subquery when forwarded to shards so shard-side validation allows `*State` while
+        // keeping standalone client-submitted top-level `*State` queries strictly rejected.
+        let wrapped_mv_state_sql = if allow_mv_state
+            && parsed_select.as_ref().is_some_and(select_contains_mv_state)
+        {
+            Some(format!(
+                "SELECT * FROM ({}) AS __tdb_mv_sub",
+                base_final_sql.trim().trim_end_matches(';')
+            ))
+        } else {
+            None
+        };
+        let final_sql = wrapped_mv_state_sql.as_deref().unwrap_or(base_final_sql);
         if let Some(JsonValue::Object(ref mut m)) = req_obj {
             if m.contains_key("query") {
                 m.insert("query".into(), JsonValue::String(final_sql.to_string()));
@@ -13748,10 +14877,24 @@ fn execute_scatter_gather_sql_depth_cancellable(
         }
     };
 
+    let use_internal_dremel_route = dremel_plan
+        .as_ref()
+        .is_some_and(|p| p.uses_internal_mv_state_merge);
+    let shard_query_path = if use_internal_dremel_route {
+        "/api/v1/internal/dremel/query"
+    } else {
+        "/api/v1/query"
+    };
     let per_shard_cap = state.max_fanin_bytes;
     let fanin_bytes = AtomicU64::new(0);
     let max_fanin = state.max_fanin_bytes as u64;
-    let shard_hdrs = build_internal_tdbr_headers(fwd_hdrs);
+    let mut shard_hdrs = build_internal_tdbr_headers(fwd_hdrs);
+    if use_internal_dremel_route {
+        shard_hdrs.push(("X-TrajectDB-Internal-Dremel".into(), "1".into()));
+        if let Some(ref tok) = state.internal_peer_token {
+            shard_hdrs.push(("X-TrajectDB-Cluster-Token".into(), tok.clone()));
+        }
+    }
     let predecode_kinds: Option<&[DremelAggKind]> = dremel_plan.as_ref().and_then(|p| {
         if p.map_kinds
             .iter()
@@ -13864,12 +15007,13 @@ fn execute_scatter_gather_sql_depth_cancellable(
         if let Some(ex_hdr) = exclude_by_shard.get(&shard_id) {
             eff_hdrs.push(("X-TrajectDB-Exclude-Migrated-To".into(), ex_hdr.clone()));
         }
-        let (code, rbody) = if !is_read_only_select
+        let (code, no_cache, rbody) = if !is_read_only_select
+            && !is_prove_erasure
             && !sql_text.is_empty()
             && state.multi_raft_router.is_some()
         {
             let sh_hdrs = derive_shard_headers(&eff_hdrs, shard_id);
-            send_shard_write(
+            let (c, rb) = send_shard_write(
                 state,
                 shard_id,
                 writer_eps,
@@ -13882,13 +15026,14 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 let msg = e.to_string();
                 let st = if msg.contains("413") { 413 } else { 503 };
                 (st, msg)
-            })?
+            })?;
+            (c, false, rb)
         } else if use_readers {
             let hrw_key = format!("shard:{shard_id}:{hrw_affinity_scope}");
             let reader_cands = state.resolve_reader_candidates(shard_id, &hrw_key);
             let mut reader_hdrs = eff_hdrs.clone();
             reader_hdrs.push(("x-trajectdb-target-shard".into(), shard_id.to_string()));
-            let mut reader_hit: Option<(u16, Vec<u8>)> = None;
+            let mut reader_hit: Option<(u16, bool, Vec<u8>)> = None;
             let mut last_reader_err: Option<(u16, String)> = None;
             for rep in &reader_cands {
                 if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -13901,7 +15046,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     state,
                     rep,
                     "POST",
-                    "/api/v1/query",
+                    shard_query_path,
                     &body,
                     &reader_hdrs,
                     per_shard_cap,
@@ -13991,15 +15136,25 @@ fn execute_scatter_gather_sql_depth_cancellable(
                         state.health.record_success(rep);
                         state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
                         used_cold_reader.store(true, Ordering::Relaxed);
-                        reader_hit = Some((c, rb));
+                        let shard_no_cache = resp_hdrs
+                            .get("x-trajectdb-no-coord-cache")
+                            .is_some_and(|v| v.trim() == "1");
+                        reader_hit = Some((c, shard_no_cache, rb));
                         break;
                     }
-                    Ok((400 | 404, _resp_hdrs, rb)) => {
+                    Ok((c @ (400 | 404), _resp_hdrs, rb)) => {
                         // Fail-closed multi-shard reader miss (e.g., shard not mounted on this
                         // reader): try next reader, fall back to owning shard writer if allowed,
                         // or return 503 under ReadRoutingPolicy::ReadersOnly!
+                        // Preserve 404 when calling `/api/v1/internal/dremel/query` so a legacy
+                        // reader pod triggers mixed-version fallback cleanly.
+                        let err_code = if use_internal_dremel_route && c == 404 {
+                            404
+                        } else {
+                            503
+                        };
                         last_reader_err = Some((
-                            503,
+                            err_code,
                             format!(
                                 "reader pod does not serve target shard {shard_id}: {}",
                                 String::from_utf8_lossy(&rb)
@@ -14027,7 +15182,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                         state.health.record_success(rep);
                         state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
                         used_cold_reader.store(true, Ordering::Relaxed);
-                        reader_hit = Some((c, rb));
+                        reader_hit = Some((c, false, rb));
                         break;
                     }
                     Err(ShardCallError::PayloadTooLarge(e)) => {
@@ -14050,14 +15205,14 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
                     return Err((499, "Query was cancelled".into()));
                 }
-                send_with_safe_failover_budgeted(
+                let (c, resp_hdrs, rb) = send_with_safe_failover_budgeted_with_headers(
                     state,
                     writer_eps,
                     "POST",
-                    "/api/v1/query",
+                    shard_query_path,
                     &body,
                     &eff_hdrs,
-                    is_read_only_select,
+                    is_read_only_select || is_prove_erasure,
                     per_shard_cap,
                     Some((&fanin_bytes, max_fanin)),
                 )
@@ -14065,7 +15220,11 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     let msg = e.to_string();
                     let st = if msg.contains("413") { 413 } else { 502 };
                     (st, msg)
-                })?
+                })?;
+                let shard_no_cache = resp_hdrs
+                    .get("x-trajectdb-no-coord-cache")
+                    .is_some_and(|v| v.trim() == "1");
+                (c, shard_no_cache, rb)
             } else {
                 return Err(last_reader_err.unwrap_or_else(|| {
                     (
@@ -14076,14 +15235,14 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 }));
             }
         } else {
-            send_with_safe_failover_budgeted(
+            let (c, resp_hdrs, rb) = send_with_safe_failover_budgeted_with_headers(
                 state,
                 writer_eps,
                 "POST",
-                "/api/v1/query",
+                shard_query_path,
                 &body,
                 &eff_hdrs,
-                is_read_only_select,
+                is_read_only_select || is_prove_erasure,
                 per_shard_cap,
                 Some((&fanin_bytes, max_fanin)),
             )
@@ -14091,7 +15250,11 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 let msg = e.to_string();
                 let st = if msg.contains("413") { 413 } else { 502 };
                 (st, msg)
-            })?
+            })?;
+            let shard_no_cache = resp_hdrs
+                .get("x-trajectdb-no-coord-cache")
+                .is_some_and(|v| v.trim() == "1");
+            (c, shard_no_cache, rb)
         };
         if !(200..300).contains(&code) {
             return Err((
@@ -14102,13 +15265,15 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 ),
             ));
         }
-        decode_shard_query_response_raw(
+        let mut payload = decode_shard_query_response_raw(
             rbody,
             per_shard_cap,
             predecode_kinds,
             prepart_cfg,
             raw_tdbr_expected_cols,
-        )
+        )?;
+        payload.no_cache = no_cache;
+        Ok(payload)
     };
 
     // Bounded worker pool (<= MAX_FANOUT_WORKERS = 32) so 256-shard clusters NEVER exhaust OS threads!
@@ -14175,6 +15340,54 @@ fn execute_scatter_gather_sql_depth_cancellable(
     }
     results.sort_by_key(|(idx, _, _)| *idx);
 
+    // Mixed-version rolling-upgrade compatibility: if one or more legacy shards/readers do not
+    // implement `/api/v1/internal/dremel/query` (`__MV_STATE_MERGE__`) — answering 404, 403 (e.g.
+    // role-scoped or `X-TrajectDB-Read-Only: 1` caller rejected before route dispatch on older
+    // shards), 401, or 400 `unknown SQL function __MV_STATE_MERGE__` — automatically replan
+    // associative `*Merge` queries (`count*Merge*`, `sum*Merge*`, `min*Merge*`, `max*Merge*`)
+    // onto standard `/api/v1/query` (which still enforces the caller's exact auth/RBAC/read-only
+    // checks), or fail closed with HTTP 501 for non-associative `*Merge` on legacy shards!
+    if use_internal_dremel_route
+        && allow_internal_mv_state_merge
+        && results.iter().any(|(_, _, r)| {
+            matches!(
+                r,
+                Err((code, msg)) if is_legacy_dremel_mv_state_unsupported_err(*code, msg)
+            )
+        })
+    {
+        if parsed_select.as_ref().is_some_and(|sel| {
+            build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, false)
+                .is_some()
+        }) {
+            drop(_read_guard);
+            return execute_scatter_gather_sql_depth_cancellable_ex(
+                state,
+                sql_text,
+                extra_req_obj,
+                fwd_hdrs,
+                subquery_depth,
+                allow_mv_state,
+                false,
+                cancelled,
+            );
+        }
+        if results.iter().any(|(_, _, r)| {
+            matches!(
+                r,
+                Err((code, msg)) if is_definite_legacy_dremel_route_error(*code, msg)
+            )
+        }) {
+            return Err((
+                501,
+                "distributed non-associative *Merge aggregate requires all shards to support \
+                 /api/v1/internal/dremel/query (__MV_STATE_MERGE__); upgrade legacy shards or \
+                 readers before running this query across shards"
+                    .into(),
+            ));
+        }
+    }
+
     // Distributed `EXPLAIN` / `EXPLAIN ANALYZE` / `EXPLAIN ESTIMATE` cross-shard aggregation!
     if let Some(emode) = explain_mode
         && shards.len() > 1
@@ -14235,6 +15448,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 segments_scanned: total_scanned,
                 segments_pruned: total_pruned,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                no_cache: true,
             });
         }
 
@@ -14284,6 +15498,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
             segments_scanned: total_scanned,
             segments_pruned: total_pruned,
             elapsed_ms,
+            no_cache: true,
         });
     }
 
@@ -14291,6 +15506,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
     let mut total_scanned = 0i64;
     let mut total_pruned = 0i64;
     let mut total_rows_est = 0usize;
+    let mut any_no_cache = false;
     let mut payloads: Vec<ShardQueryPayload> = Vec::with_capacity(results.len());
 
     for (_, _, r) in results {
@@ -14301,6 +15517,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
         total_scanned += p.segments_scanned;
         total_pruned += p.segments_pruned;
         total_rows_est += p.rows.len();
+        any_no_cache |= p.no_cache;
         payloads.push(p);
     }
 
@@ -14384,6 +15601,12 @@ fn execute_scatter_gather_sql_depth_cancellable(
         };
         if plan.numeric.invalid.load(Ordering::Relaxed) {
             return Err((400, crate::query::executor::invalid_numeric_comparison().to_string()));
+        }
+        if let Some(err) = plan.mem_budget.error_message() {
+            return Err((429, err.to_string()));
+        }
+        if let Some(err) = plan.merge_error.get() {
+            return Err((502, err.clone()));
         }
         columns = final_cols;
         out_rows
@@ -14537,6 +15760,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 segments_scanned: total_scanned,
                 segments_pruned: total_pruned,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                no_cache: any_no_cache,
             });
         }
         rows_acc
@@ -14562,18 +15786,19 @@ fn execute_scatter_gather_sql_depth_cancellable(
         });
     }
 
-    // Re-apply global ORDER BY (supports aliases, columns, expressions, 1-based ordinals, AND hidden unprojected ORDER BY!), OFFSET & LIMIT
+    // Re-apply global ORDER BY (supports aliases, columns, expressions, 1-based ordinals,
+    // `NULLS FIRST`/`NULLS LAST`, AND hidden unprojected ORDER BY!), `LIMIT N BY`, OFFSET & LIMIT
     if let Some(ref sel) = parsed_select {
         if !sel.order_by.is_empty() {
             let specs = resolve_select_order_by_specs(sel, &columns, &hidden_order_aliases);
             if !specs.is_empty() {
                 let cmp_rows = |ra: &Vec<JsonValue>, rb: &Vec<JsonValue>| {
-                    for &(idx, desc) in &specs {
+                    for &(idx, desc, nulls_first) in &specs {
                         let va = ra.get(idx).unwrap_or(&JsonValue::Null);
                         let vb = rb.get(idx).unwrap_or(&JsonValue::Null);
-                        let ord = cell_sort_cmp(va, vb);
+                        let ord = cell_sort_cmp_with_nulls(va, vb, desc, nulls_first);
                         if ord != std::cmp::Ordering::Equal {
-                            return if desc { ord.reverse() } else { ord };
+                            return ord;
                         }
                     }
                     std::cmp::Ordering::Equal
@@ -14605,35 +15830,85 @@ fn execute_scatter_gather_sql_depth_cancellable(
         if shards.len() > 1
             && let Some((lim_n, ref by_exprs)) = sel.limit_by
         {
-            let by_indices: Vec<Option<usize>> = by_exprs
+            let proj_expr_sqls: Vec<Option<String>> = sel
+                .projections
                 .iter()
-                .map(|be| {
-                    let key_name = format_expr_sql(be)?;
-                    columns
-                        .iter()
-                        .position(|c| c.eq_ignore_ascii_case(&key_name))
+                .map(|p| match p {
+                    crate::query::ast::SelectItem::Expr { expr, .. } => {
+                        format_expr_sql(expr).map(|s| s.to_ascii_lowercase())
+                    }
+                    _ => None,
                 })
                 .collect();
-            let mut by_counts: HashMap<Vec<String>, usize> = HashMap::new();
-            let mut kept = Vec::with_capacity(merged_rows.len());
-            for row in merged_rows {
-                let gkey: Vec<String> = by_indices
-                    .iter()
-                    .map(|opt| match opt {
-                        Some(idx) => row
-                            .get(*idx)
-                            .map(|v| v.to_canonical_string())
-                            .unwrap_or_default(),
-                        None => String::new(),
-                    })
-                    .collect();
-                let entry = by_counts.entry(gkey).or_insert(0);
-                if *entry < lim_n {
-                    *entry += 1;
-                    kept.push(row);
+            let by_indices: Vec<Option<usize>> = by_exprs
+                .iter()
+                .enumerate()
+                .map(|(lb_idx, be)| {
+                    if let Some((_, alias)) =
+                        hidden_limit_by_aliases.iter().find(|(i, _)| *i == lb_idx)
+                        && let Some(idx) = columns.iter().position(|c| c == alias)
+                    {
+                        return Some(idx);
+                    }
+                    if let Some(key_name) = format_expr_label(be) {
+                        if let Some(idx) = columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(&key_name))
+                        {
+                            return Some(idx);
+                        }
+                        if let Some(bare) = key_name.rsplit('.').next()
+                            && let Some(idx) =
+                                columns.iter().position(|c| c.eq_ignore_ascii_case(bare))
+                        {
+                            return Some(idx);
+                        }
+                    }
+                    if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
+                        && let Some(idx) = proj_expr_sqls
+                            .iter()
+                            .position(|pe| pe.as_deref() == Some(be_sql.as_str()))
+                        && idx < columns.len()
+                    {
+                        return Some(idx);
+                    }
+                    None
+                })
+                .collect();
+            let resolved_by_indices: Vec<usize> =
+                match by_indices.into_iter().collect::<Option<Vec<usize>>>() {
+                    Some(v) => v,
+                    None => {
+                        if !merged_rows.is_empty() || !columns.is_empty() {
+                            return Err((
+                                400,
+                                "distributed scatter-gather cannot evaluate unprojected LIMIT BY expression across shards (fail-closed)"
+                                    .into(),
+                            ));
+                        }
+                        Vec::new()
+                    }
+                };
+            if !merged_rows.is_empty() {
+                let mut by_counts: HashMap<Vec<String>, usize> = HashMap::new();
+                let mut kept = Vec::with_capacity(merged_rows.len());
+                for row in merged_rows {
+                    let gkey: Vec<String> = resolved_by_indices
+                        .iter()
+                        .map(|&idx| {
+                            row.get(idx)
+                                .map(|v| v.to_canonical_string())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    let entry = by_counts.entry(gkey).or_insert(0);
+                    if *entry < lim_n {
+                        *entry += 1;
+                        kept.push(row);
+                    }
                 }
+                merged_rows = kept;
             }
-            merged_rows = kept;
         }
         // With a single target shard the forwarded SQL still carries the user's
         // `OFFSET`, so the shard already skipped those rows; skipping again here
@@ -14670,9 +15945,9 @@ fn execute_scatter_gather_sql_depth_cancellable(
         total_pruned += p2_pruned;
     }
 
-    // Strip any synthetic `__tdb_ord_*` columns injected for unprojected global Top-K sorting.
-    if !hidden_order_aliases.is_empty() && columns.len() >= hidden_order_aliases.len() {
-        let keep_len = columns.len() - hidden_order_aliases.len();
+    // Strip any synthetic `__tdb_ord_*` / `__tdb_lb_*` columns injected for unprojected sorting / LIMIT BY.
+    if injected_hidden_col_count > 0 && columns.len() >= injected_hidden_col_count {
+        let keep_len = columns.len() - injected_hidden_col_count;
         columns.truncate(keep_len);
         for row in &mut merged_rows {
             row.truncate(keep_len);
@@ -14686,6 +15961,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
         segments_scanned: total_scanned,
         segments_pruned: total_pruned,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        no_cache: any_no_cache,
     })
 }
 
@@ -14787,6 +16063,9 @@ pub fn is_cluster_broadcast_ddl(sql: &str) -> bool {
             | ["DROP", "POLICY", ..]
             | ["CREATE", "ROLE", ..]
             | ["DROP", "ROLE", ..]
+            | ["CREATE", "ENCRYPTION", "KEY", ..]
+            | ["SHRED", "ENCRYPTION", "KEY", ..]
+            | ["ROTATE", "ENCRYPTION", "KEY", ..]
             | ["GRANT", ..]
             | ["REVOKE", ..]
             | ["REFRESH", "MATERIALIZED", "VIEW", ..]
@@ -14958,6 +16237,23 @@ fn broadcast_cluster_ddl(
              OPTIMIZE TABLE without FINAL for cluster-wide compaction.",
         ));
     }
+    if state.multi_raft_router.is_some() {
+        let words = extract_first_n_sql_words_upper(sql, 4);
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        if matches!(
+            refs.as_slice(),
+            ["CREATE", "ENCRYPTION", "KEY", ..]
+                | ["ROTATE", "ENCRYPTION", "KEY", ..]
+                | ["SHRED", "ENCRYPTION", "KEY", ..]
+                | ["DROP", "ENCRYPTION", "KEY", ..]
+        ) {
+            return Err(HttpResponse::error_json(
+                400,
+                "ENCRYPTION KEY DDL is not replicated through the Multi-Raft coordinator: \
+                 key creation/rotation cannot be safely logged in Raft and SHRED requires a higher apply level",
+            ));
+        }
+    }
     // Every Multi-Raft replica runs this SQL itself at apply. Materialize the volatile calls
     // `rewrite_volatile_sql_calls_with_dialect` covers (e.g. `UPDATE ... SET col = now()`) once
     // here, before the per-shard fan-out, so every shard receives the same value instead of each
@@ -14986,7 +16282,7 @@ fn broadcast_cluster_ddl(
         .to_ascii_uppercase();
     let is_data_mutation = matches!(
         upper_first.as_str(),
-        "DELETE" | "PURGE" | "UPDATE" | "TRUNCATE" | "ALTER" | "DROP"
+        "DELETE" | "PURGE" | "UPDATE" | "TRUNCATE" | "ALTER" | "DROP" | "SHRED"
     );
     let _mut_lock = if is_data_mutation && state.has_active_migration_in_flight() {
         let g = state.migration_mutation_lock.lock().ok();
@@ -15127,16 +16423,23 @@ fn broadcast_cluster_ddl(
     let mut committed = Vec::new();
     let mut failed = Vec::new();
     let mut first_code = 502u16;
+    let mut any_outcome_unknown = false;
     let mut hints = ShardRetryHints::default();
     for (sid, res) in outcomes {
         match res {
             Ok((200..=299, _)) => committed.push(sid),
             Ok((code, body)) => {
+                let body_text = String::from_utf8_lossy(&body);
+                if code == 500
+                    && crate::server::clickhouse_tcp::is_outcome_unknown_message(&body_text)
+                {
+                    any_outcome_unknown = true;
+                }
                 if failed.is_empty() {
                     first_code = code;
                 }
                 hints.observe_body(&body);
-                failed.push((sid, format!("HTTP {code}: {}", String::from_utf8_lossy(&body))));
+                failed.push((sid, format!("HTTP {code}: {body_text}")));
             }
             Err(e) => {
                 hints.observe_error(&e);
@@ -15144,9 +16447,20 @@ fn broadcast_cluster_ddl(
             }
         }
     }
+    // Invalidate coordinator query cache again AFTER fan-out completes so any concurrent
+    // read that raced between pre-fan-out invalidation and shard commit cannot stay cached.
+    state.invalidate_query_cache();
     if !failed.is_empty() {
+        let (status, effective_hints) = if any_outcome_unknown {
+            (500, ShardRetryHints::default())
+        } else {
+            (first_code, hints)
+        };
         return Err(build_multi_shard_insert_error_response_with_hints(
-            first_code, &committed, &failed, &hints,
+            status,
+            &committed,
+            &failed,
+            &effective_hints,
         ));
     }
     Ok((committed.len(), shards.len()))
@@ -15581,9 +16895,11 @@ fn route_clickhouse_jsoneachrow_insert(
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
-        return HttpResponse::error_json(
+        return coord_clickhouse_error(
             403,
-            "read-only request: ClickHouse INSERT statements are not permitted",
+            crate::server::clickhouse_tcp::CH_ERR_READONLY,
+            "Cannot execute INSERT query in read-only mode (READONLY)",
+            "JSONEachRow",
         );
     }
     let raw_target_clean = header_part[12..]
@@ -16259,7 +17575,7 @@ fn route_clickhouse_jsoneachrow_insert(
     // Score / evaluation / annotation target routing by `trace_id`!
     // Enforce Coordinator `can_write` + tenant write-scope isolation + trace ownership BEFORE Multi-Raft or HTTP!
     let (caller_role, caller_tenant_scope) =
-        match state.enforce_score_write_policy(req, &mut rows_json, &ring, fwd_hdrs) {
+        match state.enforce_score_write_policy(req, &mut rows_json, &ring, fwd_hdrs, true) {
             Ok(Some((r, ts))) => (Some(r), ts),
             Ok(None) => (None, None),
             Err((code, msg)) => {
@@ -16472,16 +17788,106 @@ fn route_clickhouse_jsoneachrow_insert(
 /// ClickHouse-compatible HTTP SQL interface across the distributed cluster (`GET /?query=...` or `POST /`).
 /// Supports both streaming `INSERT INTO <table> FORMAT JSONEachRow` shard routing (spans & scores)
 /// AND distributed scatter-gather `SELECT ...` queries across all shards!
+fn coord_clickhouse_error(
+    status: u16,
+    code: i32,
+    msg: &str,
+    format_name: &str,
+) -> HttpResponse {
+    let body = if msg.starts_with("Code: ") {
+        if msg.ends_with('\n') {
+            msg.to_string()
+        } else {
+            format!("{msg}\n")
+        }
+    } else {
+        format!("Code: {code}. DB::Exception: {msg}\n")
+    };
+    HttpResponse::bytes(status, "text/plain; charset=utf-8", body.into_bytes())
+        .with_header("X-ClickHouse-Exception-Code", code.to_string())
+        .with_header("X-ClickHouse-Format", format_name)
+}
+
 fn scatter_gather_clickhouse(
     state: &CoordinatorState,
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    use crate::server::ch_http_format::{
+        apply_inline_settings_readonly, check_clickhouse_readonly_sql,
+        parse_clickhouse_set_statement, parse_request_clickhouse_readonly,
+        resolve_clickhouse_session_key, resolve_effective_readonly, ClickHouseReadOnlyMode,
+        ParsedClickHouseSet,
+    };
+    use crate::server::clickhouse_tcp::{
+        CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_READONLY,
+    };
 
-    // Fast-path: ClickHouse `INSERT INTO <table> ... FORMAT JSONEachRow`
+    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    let default_format = parse_query_param(&req.query, "default_format")
+        .or_else(|| req.headers.get("x-clickhouse-format").cloned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "TabSeparated".into());
+    let default_fmt_canon =
+        crate::server::ch_http_format::canonical_clickhouse_format_name(&default_format)
+            .unwrap_or("TabSeparated");
+
+    let req_ro = match parse_request_clickhouse_readonly(req) {
+        Ok(r) => r,
+        Err(msg) => {
+            return coord_clickhouse_error(400, CH_ERR_BAD_ARGUMENTS, &msg, default_fmt_canon);
+        }
+    };
+    let actor_key = CoordinatorState::extract_coord_auth_token(req)
+        .map(|tok| crate::codec::base64::hex_encode(&blake3::hash(tok.as_bytes())))
+        .unwrap_or_else(|| "anonymous".to_string());
+    let ch_session_key = resolve_clickhouse_session_key(req, &actor_key);
+    let session_ro = ch_session_key
+        .as_deref()
+        .map(|k| state.ch_http_sessions.get_readonly(k))
+        .unwrap_or(ClickHouseReadOnlyMode::Off);
+    let mut effective_ro = match resolve_effective_readonly(req_ro, session_ro) {
+        Ok(mode) => mode,
+        Err(msg) => {
+            return coord_clickhouse_error(403, CH_ERR_READONLY, msg, default_fmt_canon);
+        }
+    };
+    let mut is_clickhouse_readonly = req_ro.explicit_readonly_setting || session_ro.is_active();
+
+    // Fast-path: ClickHouse `INSERT INTO <table> ... FORMAT Native | JSONEachRow`
     // (supports `?query=INSERT INTO ... FORMAT JSONEachRow` + NDJSON body, multi-line body, OR inline body!)
     if req.method == "POST" {
+        if let Some((ins_fmt, inline_ro)) =
+            crate::server::routes::clickhouse_http_insert_readonly_info(&q_param, &req.body)
+        {
+            if let Some(raw_ro) = inline_ro {
+                match ClickHouseReadOnlyMode::parse_value(&raw_ro) {
+                    Ok(m) => {
+                        if m.is_active() {
+                            is_clickhouse_readonly = true;
+                        }
+                        effective_ro = effective_ro.strictest(m);
+                    }
+                    Err(msg) => {
+                        return coord_clickhouse_error(400, CH_ERR_BAD_ARGUMENTS, &msg, ins_fmt);
+                    }
+                }
+            }
+            if effective_ro.is_active() {
+                let (code, msg) = if is_clickhouse_readonly {
+                    (
+                        CH_ERR_READONLY,
+                        "Cannot execute INSERT query in read-only mode (READONLY)",
+                    )
+                } else {
+                    (
+                        CH_ERR_ACCESS_DENIED,
+                        "read-only request: write and DDL statements are not permitted",
+                    )
+                };
+                return coord_clickhouse_error(403, code, msg, ins_fmt);
+            }
+        }
         let body_str = match std::str::from_utf8(&req.body) {
             Ok(s) => s,
             Err(_) => {
@@ -16510,6 +17916,20 @@ fn scatter_gather_clickhouse(
                     b"Code: 516. DB::Exception: Authentication failed: valid API key required\n"
                         .to_vec(),
                 );
+            }
+            if effective_ro.is_active() {
+                let (code, msg) = if is_clickhouse_readonly {
+                    (
+                        CH_ERR_READONLY,
+                        "Cannot execute INSERT query in read-only mode (READONLY)",
+                    )
+                } else {
+                    (
+                        CH_ERR_ACCESS_DENIED,
+                        "read-only request: write and DDL statements are not permitted",
+                    )
+                };
+                return coord_clickhouse_error(403, code, msg, "JSONEachRow");
             }
             // The coordinator routes these rows without a span write's `lww_scope`, so refuse
             // one instead of storing the rows without it.
@@ -16557,13 +17977,11 @@ fn scatter_gather_clickhouse(
             }
         }
     }
-    let mut format = parse_query_param(&req.query, "default_format")
-        .or_else(|| req.headers.get("x-clickhouse-format").cloned())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "TabSeparated".into());
+    let mut format = default_format;
 
-    // Strip optional trailing `FORMAT <fmt>` ClickHouse clause BEFORE substituting parameter values!
-    let (stripped_sql, trailing_fmt) = strip_trailing_clickhouse_format(&sql);
+    // Strip optional trailing `FORMAT <fmt>` / `SETTINGS ...` ClickHouse clause BEFORE substituting parameter values!
+    let (stripped_sql, trailing_fmt, trailing_settings) =
+        crate::server::routes::strip_trailing_clickhouse_format_and_settings(&sql);
     sql = stripped_sql;
     if let Some(tf) = trailing_fmt {
         format = tf;
@@ -16579,6 +17997,157 @@ fn scatter_gather_clickhouse(
             )
             .with_header("X-ClickHouse-Format", "TabSeparated");
     };
+
+    if sql.trim().is_empty() {
+        return HttpResponse::error_json(400, "empty ClickHouse HTTP query");
+    }
+
+    if trailing_settings
+        .iter()
+        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+    {
+        is_clickhouse_readonly = true;
+    }
+    effective_ro = match apply_inline_settings_readonly(effective_ro, &trailing_settings) {
+        Ok(mode) => mode,
+        Err((status, code, msg)) => {
+            let eff_code = if status == 403 && !is_clickhouse_readonly {
+                CH_ERR_ACCESS_DENIED
+            } else {
+                code
+            };
+            return coord_clickhouse_error(status, eff_code, &msg, canon_fmt);
+        }
+    };
+
+    let ro_code = if is_clickhouse_readonly {
+        CH_ERR_READONLY
+    } else {
+        CH_ERR_ACCESS_DENIED
+    };
+
+    match parse_clickhouse_set_statement(&sql) {
+        ParsedClickHouseSet::NotSet => {}
+        ParsedClickHouseSet::TrajectDbSet | ParsedClickHouseSet::MalformedOrMulti => {
+            if effective_ro.is_active() {
+                let msg = if is_clickhouse_readonly {
+                    "Cannot modify settings in read-only mode (READONLY)"
+                } else {
+                    "read-only request: write and DDL statements are not permitted"
+                };
+                return coord_clickhouse_error(403, ro_code, msg, canon_fmt);
+            }
+            if req.method == "GET" {
+                return coord_clickhouse_error(
+                    405,
+                    CH_ERR_ACCESS_DENIED,
+                    "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+                    canon_fmt,
+                );
+            }
+        }
+        ParsedClickHouseSet::Settings(assignments) => {
+            if !state.check_coord_auth(req) {
+                return HttpResponse::bytes(
+                    401,
+                    "text/plain; charset=utf-8",
+                    b"Code: 516. DB::Exception: Authentication failed: valid API key required\n"
+                        .to_vec(),
+                );
+            }
+            if req.method == "GET" {
+                if effective_ro.is_active() {
+                    let msg = if is_clickhouse_readonly {
+                        "Cannot modify settings in read-only mode (READONLY)"
+                    } else {
+                        "read-only request: write and DDL statements are not permitted"
+                    };
+                    return coord_clickhouse_error(403, ro_code, msg, canon_fmt);
+                }
+                return coord_clickhouse_error(
+                    405,
+                    CH_ERR_ACCESS_DENIED,
+                    "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+                    canon_fmt,
+                );
+            }
+            match effective_ro {
+                ClickHouseReadOnlyMode::Strict => {
+                    let msg = if is_clickhouse_readonly {
+                        "Cannot modify settings in read-only mode (READONLY)"
+                    } else {
+                        "read-only request: write and DDL statements are not permitted"
+                    };
+                    return coord_clickhouse_error(403, ro_code, msg, canon_fmt);
+                }
+                ClickHouseReadOnlyMode::AllowSettings => {
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        return coord_clickhouse_error(
+                            403,
+                            CH_ERR_READONLY,
+                            "Cannot modify 'readonly' setting in read-only mode (READONLY)",
+                            canon_fmt,
+                        );
+                    }
+                    return HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new())
+                        .with_header("X-ClickHouse-Format", canon_fmt);
+                }
+                ClickHouseReadOnlyMode::Off => {
+                    // Under `readonly=0`, only intercept explicit `SET readonly = ...` statements
+                    // (which latch onto `?session_id=`); leave other `SET` statements to the SQL parser.
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        let mut new_ro = ClickHouseReadOnlyMode::Off;
+                        for a in &assignments {
+                            if a.key.eq_ignore_ascii_case("readonly") {
+                                match ClickHouseReadOnlyMode::parse_value(&a.value) {
+                                    Ok(m) => new_ro = new_ro.strictest(m),
+                                    Err(msg) => {
+                                        return coord_clickhouse_error(
+                                            400,
+                                            CH_ERR_BAD_ARGUMENTS,
+                                            &msg,
+                                            canon_fmt,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if new_ro.is_active()
+                            && let Some(ref sk) = ch_session_key
+                        {
+                            state.ch_http_sessions.record_readonly(sk, new_ro);
+                        }
+                        return HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new())
+                            .with_header("X-ClickHouse-Format", canon_fmt);
+                    }
+                }
+            }
+        }
+    }
+
+    if effective_ro.is_active() {
+        if let Err(msg) = check_clickhouse_readonly_sql(&sql) {
+            let eff_msg = if is_clickhouse_readonly {
+                msg
+            } else {
+                "read-only request: write and DDL statements are not permitted"
+            };
+            return coord_clickhouse_error(403, ro_code, eff_msg, canon_fmt);
+        }
+    } else if req.method == "GET" && check_clickhouse_readonly_sql(&sql).is_err() {
+        return coord_clickhouse_error(
+            405,
+            CH_ERR_ACCESS_DENIED,
+            "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+            canon_fmt,
+        );
+    }
 
     // Substitute ClickHouse HTTP `?param_<name>=<val>` into `{name:Type}` and `%(name)s` safely!
     let ch_params = extract_clickhouse_query_params(&req.query);
@@ -16598,12 +18167,43 @@ fn scatter_gather_clickhouse(
         return HttpResponse::error_json(400, "empty ClickHouse HTTP query");
     }
 
+    if effective_ro.is_active()
+        && let Err(msg) = check_clickhouse_readonly_sql(&sql)
+    {
+        let eff_msg = if is_clickhouse_readonly {
+            msg
+        } else {
+            "read-only request: write and DDL statements are not permitted"
+        };
+        return coord_clickhouse_error(403, ro_code, eff_msg, canon_fmt);
+    } else if !effective_ro.is_active()
+        && req.method == "GET"
+        && check_clickhouse_readonly_sql(&sql).is_err()
+    {
+        return coord_clickhouse_error(
+            405,
+            CH_ERR_ACCESS_DENIED,
+            "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+            canon_fmt,
+        );
+    }
+
     let mut ch_fwd_hdrs = fwd_hdrs.to_vec();
     if !ch_fwd_hdrs
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-sql-dialect"))
     {
         ch_fwd_hdrs.push(("X-TrajectDB-Sql-Dialect".into(), "clickhouse".into()));
+    }
+    if let Some(ro_val) = effective_ro.as_header_value() {
+        ch_fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-clickhouse-readonly"));
+        ch_fwd_hdrs.push(("x-clickhouse-readonly".into(), ro_val.into()));
+        if !ch_fwd_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-read-only"))
+        {
+            ch_fwd_hdrs.push(("x-trajectdb-read-only".into(), "1".into()));
+        }
     }
     let fwd_hdrs = &ch_fwd_hdrs;
 
@@ -16633,6 +18233,9 @@ fn scatter_gather_clickhouse(
 
     let merged = match execute_scatter_gather_sql(state, &sql, None, fwd_hdrs) {
         Ok(m) => m,
+        Err((403, msg)) if effective_ro.is_active() => {
+            return coord_clickhouse_error(403, ro_code, &msg, canon_fmt);
+        }
         Err((code, msg)) => {
             return HttpResponse::bytes(
                 code,
@@ -16644,18 +18247,34 @@ fn scatter_gather_clickhouse(
 
     let row_count = merged.rows.len() as i64;
     let rows_pos = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
-    let (_, ch_expr_types) = crate::query::executor::extract_sql_column_type_hints_pub(Some(&sql));
-    let ch_col_types: Vec<String> = merged
-        .columns
-        .iter()
-        .map(|c| {
-            ch_expr_types
-                .get(c)
-                .or_else(|| ch_expr_types.get(&c.to_ascii_lowercase()))
-                .cloned()
-                .unwrap_or_else(|| "String".into())
-        })
-        .collect();
+    let (table_hint, ch_expr_types) =
+        crate::query::executor::extract_sql_column_type_hints_pub(Some(&sql));
+    let ch_col_types: Vec<String> = if let Some(ref tbl) = table_hint
+        && let Some(schema_cols) = describe_custom_table_schema(state, tbl, fwd_hdrs)
+    {
+        let sample = crate::query::executor::QueryResult {
+            columns: merged.columns.clone(),
+            rows: rows_pos.iter().take(64).cloned().collect(),
+            elapsed_ms: merged.elapsed_ms,
+            segments_scanned: 0,
+            segments_pruned: 0,
+            text_output: None,
+            extra_json: None,
+        };
+        sample.clickhouse_column_types_with_table_schema(Some(&sql), tbl, &schema_cols)
+    } else {
+        merged
+            .columns
+            .iter()
+            .map(|c| {
+                ch_expr_types
+                    .get(c)
+                    .or_else(|| ch_expr_types.get(&c.to_ascii_lowercase()))
+                    .cloned()
+                    .unwrap_or_else(|| "String".into())
+            })
+            .collect()
+    };
     let ch_cell = |v: JsonValue, idx: usize| -> JsonValue {
         if let Some(date) = ch_col_types
             .get(idx)
@@ -16663,10 +18282,16 @@ fn scatter_gather_clickhouse(
         {
             return JsonValue::String(date);
         }
+        if let Some(dt) = ch_col_types
+            .get(idx)
+            .and_then(|t| crate::server::clickhouse_tcp::ch_datetime_json_text_cell(&v, t))
+        {
+            return JsonValue::String(dt);
+        }
         if let JsonValue::Bool(b) = v
-            && ch_col_types
-                .get(idx)
-                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+            && ch_col_types.get(idx).is_some_and(|t| {
+                t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+            })
         {
             return JsonValue::Int(i64::from(b));
         }
@@ -16761,10 +18386,15 @@ fn scatter_gather_clickhouse(
                             .and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(&v, t))
                         {
                             JsonValue::String(date)
+                        } else if let Some(dt) = types_owned.get(idx).and_then(|t| {
+                            crate::server::clickhouse_tcp::ch_datetime_json_text_cell(&v, t)
+                        }) {
+                            JsonValue::String(dt)
                         } else if let JsonValue::Bool(b) = v
-                            && types_owned
-                                .get(idx)
-                                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+                            && types_owned.get(idx).is_some_and(|t| {
+                                t.eq_ignore_ascii_case("UInt8")
+                                    || t.eq_ignore_ascii_case("Nullable(UInt8)")
+                            })
                         {
                             JsonValue::Int(i64::from(b))
                         } else {
@@ -19608,6 +21238,32 @@ fn send_with_safe_failover_budgeted(
     max_resp_bytes: usize,
     shared_fanin: Option<(&AtomicU64, u64)>,
 ) -> Result<(u16, Vec<u8>)> {
+    let (status, _hdrs, rbody) = send_with_safe_failover_budgeted_with_headers(
+        state,
+        endpoints,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        allow_in_flight_retry,
+        max_resp_bytes,
+        shared_fanin,
+    )?;
+    Ok((status, rbody))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_with_safe_failover_budgeted_with_headers(
+    state: &CoordinatorState,
+    endpoints: &[String],
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    allow_in_flight_retry: bool,
+    max_resp_bytes: usize,
+    shared_fanin: Option<(&AtomicU64, u64)>,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     let has_idemp_key = fwd_hdrs.iter().any(|(k, v)| {
         let t = v.trim();
         k.eq_ignore_ascii_case("idempotency-key") && !t.is_empty() && t.len() <= 256
@@ -19656,7 +21312,7 @@ fn send_with_safe_failover_budgeted(
                         release_fanin(counter, rbody);
                     }
                 } else {
-                    return Ok((503, rbody));
+                    return Ok((503, resp_hdrs, rbody));
                 }
             }
             Ok((503, _resp_hdrs, rbody)) if is_read_idempotent && ep_idx + 1 < ordered.len() => {
@@ -19672,7 +21328,7 @@ fn send_with_safe_failover_budgeted(
                     release_fanin(counter, rbody);
                 }
             }
-            Ok((status, _resp_hdrs, rbody)) => {
+            Ok((status, resp_hdrs, rbody)) => {
                 state.health.record_success(ep);
                 if primary.is_some_and(|p| p != ep.as_str()) {
                     state.replica_failovers.fetch_add(1, Ordering::Relaxed);
@@ -19682,7 +21338,7 @@ fn send_with_safe_failover_budgeted(
                 if status == 409 && crate::server::route_fence::is_stale_route_body(&rbody) {
                     state.quorum_lease_valid.store(false, Ordering::Release);
                 }
-                return Ok((status, rbody));
+                return Ok((status, resp_hdrs, rbody));
             }
             Err(ShardCallError::ConnectFailed(e)) => {
                 state.health.record_failure(ep, true);
@@ -19695,7 +21351,7 @@ fn send_with_safe_failover_budgeted(
                 // Retry a keyed write once at the same endpoint. Only that process
                 // may have its receipt, and even there a restart or eviction loses it.
                 if !is_read_idempotent && has_idemp_key
-                    && let Ok(resp) = http_call_pooled_budgeted(
+                    && let Ok((st, hdrs, rbody)) = http_call_pooled_with_headers(
                         state,
                         ep,
                         method,
@@ -19705,12 +21361,13 @@ fn send_with_safe_failover_budgeted(
                         max_resp_bytes,
                         shared_fanin,
                         true,
+                        state.effective_client_tls(),
                     ) {
                         state.health.record_success(ep);
                         if primary.is_some_and(|p| p != ep.as_str()) {
                             state.replica_failovers.fetch_add(1, Ordering::Relaxed);
                         }
-                        return Ok(resp);
+                        return Ok((st, hdrs, rbody));
                     }
                 state.health.record_failure(ep, false);
                 last_err = e;
@@ -19827,32 +21484,6 @@ fn normalize_valid_endpoint(endpoint: &str, require_https: bool) -> Option<Strin
 
 /// Pooled HTTP/1.1 Keep-Alive shard RPC with safe stale-socket recovery, global fan-in byte
 /// budgeting, and full `Content-Length` + `Transfer-Encoding: chunked` response decoding!
-#[allow(clippy::too_many_arguments)]
-fn http_call_pooled_budgeted(
-    state: &CoordinatorState,
-    endpoint: &str,
-    method: &str,
-    path: &str,
-    body: &[u8],
-    fwd_hdrs: &[(String, String)],
-    max_resp_bytes: usize,
-    shared_fanin: Option<(&AtomicU64, u64)>,
-    allow_stale_read_retry: bool,
-) -> std::result::Result<(u16, Vec<u8>), ShardCallError> {
-    http_call_pooled_with_tls(
-        state,
-        endpoint,
-        method,
-        path,
-        body,
-        fwd_hdrs,
-        max_resp_bytes,
-        shared_fanin,
-        allow_stale_read_retry,
-        state.effective_client_tls(),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn http_call_pooled_with_tls(
     state: &CoordinatorState,
@@ -20483,6 +22114,9 @@ fn route_otlp_write(
     {
         return HttpResponse::error_json(code, &msg);
     }
+    let otlp_branch_target = extract_span_branch_target(req, None);
+    let otlp_fwd_hdrs = with_optional_branch_header(fwd_hdrs, otlp_branch_target.as_deref());
+    let otlp_fwd_hdrs_ref = otlp_fwd_hdrs.as_slice();
     let lww_scope = match state.requested_span_lww_scope(req) {
         Ok(scope) => scope,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
@@ -20492,8 +22126,8 @@ fn route_otlp_write(
     {
         return HttpResponse::error_json(400, &e.to_string());
     }
-    let allow_direct_multiraft =
-        state.can_use_direct_multiraft_write(req, otlp_caller_role.as_deref());
+    let allow_direct_multiraft = otlp_branch_target.is_none()
+        && state.can_use_direct_multiraft_write(req, otlp_caller_role.as_deref());
     // As for native span writes: the stamped scope survives only when the coordinator proposes
     // the batch itself, so refuse every other path before anything is written.
     let proposes_directly = state.multi_raft_router.is_some() && allow_direct_multiraft;
@@ -20586,7 +22220,7 @@ fn route_otlp_write(
                             JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
                                 .to_canonical_string()
                                 .into_bytes();
-                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                        let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
@@ -20600,7 +22234,7 @@ fn route_otlp_write(
                     let payload = JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
                         .to_canonical_string()
                         .into_bytes();
-                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                    let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {
@@ -20824,157 +22458,217 @@ fn expr_has_unmergeable_agg(e: &crate::query::ast::Expr) -> bool {
     }
 }
 
-fn is_dremel_leaf_agg_name(name: &str) -> bool {
+fn is_mv_merge_agg_name(name: &str) -> bool {
     matches!(
         name,
-        "COUNT"
-            | "SUM"
-            | "SUMORNULL"
-            | "SUMORNULLIF"
-            | "SUMIFORNULL"
-            | "SUMKAHAN"
-            | "SUMKAHANIF"
-            | "SUMARRAY"
-            | "SUMFOREACH"
+        "COUNTMERGE"
+            | "COUNTIFMERGE"
+            | "COUNTMERGEIF"
             | "SUMMERGE"
             | "SUMIFMERGE"
-            | "COUNTARRAY"
-            | "COUNTFOREACH"
-            | "COUNTMERGE"
-            | "COUNTIFMERGE"
-            | "MIN"
-            | "MAX"
-            | "MINIF"
-            | "MIN_IF"
-            | "MINORNULL"
-            | "MINORNULLIF"
-            | "MINIFORNULL"
-            | "MINARRAY"
-            | "MINFOREACH"
+            | "SUMMERGEIF"
+            | "AVGMERGE"
+            | "AVGIFMERGE"
             | "MINMERGE"
             | "MINIFMERGE"
-            | "MAXIF"
-            | "MAX_IF"
-            | "MAXORNULL"
-            | "MAXORNULLIF"
-            | "MAXIFORNULL"
-            | "MAXARRAY"
-            | "MAXFOREACH"
             | "MAXMERGE"
             | "MAXIFMERGE"
-            | "AVG"
-            | "AVGORNULL"
-            | "AVGORNULLIF"
-            | "AVGIFORNULL"
-            | "AVGARRAY"
-            | "AVGFOREACH"
-            | "COUNT_IF"
-            | "COUNTIF"
-            | "SUM_IF"
-            | "SUMIF"
-            | "AVG_IF"
-            | "AVGIF"
-            | "UNIQ"
-            | "UNIQIF"
-            | "UNIQ_IF"
-            | "UNIQCOMBINEDIF"
-            | "UNIQCOMBINED64IF"
-            | "UNIQHLL12IF"
-            | "UNIQARRAY"
-            | "UNIQEXACT"
-            | "UNIQ_EXACT"
-            | "UNIQEXACTIF"
-            | "UNIQ_EXACT_IF"
-            | "UNIQCOMBINED"
-            | "UNIQCOMBINED64"
-            | "UNIQHLL12"
-            | "P25"
-            | "P50"
-            | "P75"
-            | "P90"
-            | "P95"
-            | "P99"
-            | "MEDIAN"
-            | "QUANTILE"
-            | "PERCENTILE_DISC_ASC"
-            | "PERCENTILE_DISC_DESC"
-            | "QUANTILEEXACT"
-            | "QUANTILETDIGEST"
-            | "QUANTILEIF"
-            | "QUANTILE_IF"
-            | "QUANTILEEXACTIF"
-            | "QUANTILETDIGESTIF"
-            | "QUANTILEEXACTWEIGHTED"
-            | "QUANTILEEXACTWEIGHTEDIF"
-            | "QUANTILES"
-            | "QUANTILESEXACT"
-            | "QUANTILESTDIGEST"
-            | "QUANTILESIF"
-            | "QUANTILES_IF"
-            | "QUANTILESEXACTIF"
-            | "QUANTILESTDIGESTIF"
-            | "QUANTILESEXACTWEIGHTED"
-            | "QUANTILESEXACTWEIGHTEDIF"
-            | "STDDEV"
-            | "STDDEVPOP"
-            | "STDDEV_POP"
-            | "STDDEVSAMP"
-            | "STDDEV_SAMP"
-            | "VAR"
-            | "VARPOP"
-            | "VAR_POP"
-            | "VARSAMP"
-            | "VAR_SAMP"
-            | "VARIANCE"
-            | "CORR"
-            | "COVARPOP"
-            | "COVAR_POP"
-            | "COVARSAMP"
-            | "COVAR_SAMP"
-            | "PASS_AT_K"
-            | "PASS_POW_K"
-            | "ANY"
-            | "ANYLAST"
-            | "ANY_LAST"
-            | "ANYHEAVY"
-            | "ANYIF"
-            | "ANY_IF"
-            | "ANYLASTIF"
-            | "ANY_LAST_IF"
-            | "ARGMAX"
-            | "ARG_MAX"
-            | "ARGMIN"
-            | "ARG_MIN"
-            | "ARGMAXIF"
-            | "ARG_MAX_IF"
-            | "ARGMINIF"
-            | "ARG_MIN_IF"
-            | "GROUPARRAY"
-            | "GROUP_ARRAY"
-            | "ARRAY_AGG"
-            | "GROUPARRAYIF"
-            | "GROUP_ARRAY_IF"
-            | "GROUPARRAYSORTED"
-            | "GROUP_ARRAY_SORTED"
-            | "GROUPARRAYSORTEDIF"
-            | "GROUP_ARRAY_SORTED_IF"
-            | "GROUPARRAYSORTEDFOREACH"
-            | "GROUP_ARRAY_SORTED_FOR_EACH"
-            | "GROUPARRAYARRAY"
-            | "GROUPARRAYARRAYIF"
-            | "GROUPUNIQARRAY"
-            | "GROUP_UNIQ_ARRAY"
-            | "GROUPUNIQARRAYIF"
-            | "GROUP_UNIQ_ARRAY_IF"
-            | "GROUPUNIQARRAYARRAY"
-            | "GROUPUNIQARRAYARRAYIF"
-            | "STRING_AGG"
-            | "GROUP_CONCAT"
-            | "TOPK"
-            | "TOP_K"
-            | "TOPKIF"
-            | "TOP_K_IF"
+            | "UNIQMERGE"
+            | "UNIQIFMERGE"
+            | "UNIQEXACTMERGE"
+            | "UNIQEXACTIFMERGE"
+            | "QUANTILEMERGE"
+            | "QUANTILESMERGE"
+            | "QUANTILETDIGESTMERGE"
+            | "QUANTILESTDIGESTMERGE"
+            | "QUANTILEEXACTMERGE"
+            | "QUANTILESEXACTMERGE"
+            | "QUANTILEIFMERGE"
+            | "QUANTILEEXACTIFMERGE"
+            | "ARGMAXMERGE"
+            | "ARG_MAX_MERGE"
+            | "ARGMAXIFMERGE"
+            | "ARGMINMERGE"
+            | "ARG_MIN_MERGE"
+            | "ARGMINIFMERGE"
     )
+}
+
+fn is_quantile_merge_agg_name(name: &str) -> bool {
+    matches!(
+        name,
+        "QUANTILEMERGE"
+            | "QUANTILESMERGE"
+            | "QUANTILETDIGESTMERGE"
+            | "QUANTILESTDIGESTMERGE"
+            | "QUANTILEEXACTMERGE"
+            | "QUANTILESEXACTMERGE"
+            | "QUANTILEIFMERGE"
+            | "QUANTILEEXACTIFMERGE"
+    )
+}
+
+fn is_dremel_leaf_agg_name_ex(name: &str, allow_mv_state: bool) -> bool {
+    is_dremel_leaf_agg_name(name)
+        || (allow_mv_state && crate::query::executor::is_mv_state_function(name))
+}
+
+fn is_dremel_leaf_agg_name(name: &str) -> bool {
+    is_mv_merge_agg_name(name)
+        || matches!(
+            name,
+            "COUNT"
+                | "SUM"
+                | "SUM_DISTINCT"
+                | "SUM_DISTINCT_IF"
+                | "SUMORNULL"
+                | "SUMORNULLIF"
+                | "SUMIFORNULL"
+                | "SUMKAHAN"
+                | "SUMKAHANIF"
+                | "SUMARRAY"
+                | "SUMFOREACH"
+                | "COUNTARRAY"
+                | "COUNTFOREACH"
+                | "MIN"
+                | "MAX"
+                | "MINIF"
+                | "MIN_IF"
+                | "MINORNULL"
+                | "MINORNULLIF"
+                | "MINIFORNULL"
+                | "MINARRAY"
+                | "MINFOREACH"
+                | "MAXIF"
+                | "MAX_IF"
+                | "MAXORNULL"
+                | "MAXORNULLIF"
+                | "MAXIFORNULL"
+                | "MAXARRAY"
+                | "MAXFOREACH"
+                | "AVG"
+                | "AVG_DISTINCT"
+                | "AVG_DISTINCT_IF"
+                | "AVGORNULL"
+                | "AVGORNULLIF"
+                | "AVGIFORNULL"
+                | "AVGARRAY"
+                | "AVGFOREACH"
+                | "COUNT_IF"
+                | "COUNTIF"
+                | "SUM_IF"
+                | "SUMIF"
+                | "AVG_IF"
+                | "AVGIF"
+                | "UNIQ"
+                | "UNIQIF"
+                | "UNIQ_IF"
+                | "UNIQCOMBINEDIF"
+                | "UNIQCOMBINED64IF"
+                | "UNIQHLL12IF"
+                | "UNIQARRAY"
+                | "UNIQEXACT"
+                | "UNIQ_EXACT"
+                | "UNIQEXACTIF"
+                | "UNIQ_EXACT_IF"
+                | "UNIQCOMBINED"
+                | "UNIQCOMBINED64"
+                | "UNIQHLL12"
+                | "HLL_SKETCH"
+                | "DDSKETCH"
+                | "EXACT_DISTINCT_SET"
+                | "TOPK_COUNTS"
+                | "WEIGHTED_PAIRS"
+                | "P25"
+                | "P50"
+                | "P75"
+                | "P90"
+                | "P95"
+                | "P99"
+                | "MEDIAN"
+                | "QUANTILE"
+                | "PERCENTILE_DISC_ASC"
+                | "PERCENTILE_DISC_DESC"
+                | "QUANTILEEXACT"
+                | "QUANTILETDIGEST"
+                | "QUANTILEIF"
+                | "QUANTILE_IF"
+                | "QUANTILEEXACTIF"
+                | "QUANTILETDIGESTIF"
+                | "QUANTILEEXACTWEIGHTED"
+                | "QUANTILEEXACTWEIGHTEDIF"
+                | "QUANTILES"
+                | "QUANTILESEXACT"
+                | "QUANTILESTDIGEST"
+                | "QUANTILESIF"
+                | "QUANTILES_IF"
+                | "QUANTILESEXACTIF"
+                | "QUANTILESTDIGESTIF"
+                | "QUANTILESEXACTWEIGHTED"
+                | "QUANTILESEXACTWEIGHTEDIF"
+                | "STDDEV"
+                | "STDDEVPOP"
+                | "STDDEV_POP"
+                | "STDDEVSAMP"
+                | "STDDEV_SAMP"
+                | "VAR"
+                | "VARPOP"
+                | "VAR_POP"
+                | "VARSAMP"
+                | "VAR_SAMP"
+                | "VARIANCE"
+                | "CORR"
+                | "COVARPOP"
+                | "COVAR_POP"
+                | "COVARSAMP"
+                | "COVAR_SAMP"
+                | "PASS_AT_K"
+                | "PASS_POW_K"
+                | "PASS_TOTAL"
+                | "PASS_COUNT"
+                | "ANY"
+                | "ANYLAST"
+                | "ANY_LAST"
+                | "ANYHEAVY"
+                | "ANYIF"
+                | "ANY_IF"
+                | "ANYLASTIF"
+                | "ANY_LAST_IF"
+                | "ARGMAX"
+                | "ARG_MAX"
+                | "ARGMIN"
+                | "ARG_MIN"
+                | "ARGMAXIF"
+                | "ARG_MAX_IF"
+                | "ARGMINIF"
+                | "ARG_MIN_IF"
+                | "GROUPARRAY"
+                | "GROUP_ARRAY"
+                | "ARRAY_AGG"
+                | "GROUPARRAYIF"
+                | "GROUP_ARRAY_IF"
+                | "GROUPARRAYSORTED"
+                | "GROUP_ARRAY_SORTED"
+                | "GROUPARRAYSORTEDIF"
+                | "GROUP_ARRAY_SORTED_IF"
+                | "GROUPARRAYSORTEDFOREACH"
+                | "GROUP_ARRAY_SORTED_FOR_EACH"
+                | "GROUPARRAYARRAY"
+                | "GROUPARRAYARRAYIF"
+                | "GROUPUNIQARRAY"
+                | "GROUP_UNIQ_ARRAY"
+                | "GROUPUNIQARRAYIF"
+                | "GROUP_UNIQ_ARRAY_IF"
+                | "GROUPUNIQARRAYARRAY"
+                | "GROUPUNIQARRAYARRAYIF"
+                | "STRING_AGG"
+                | "STRING_AGG_DISTINCT"
+                | "GROUP_CONCAT"
+                | "TOPK"
+                | "TOP_K"
+                | "TOPKIF"
+                | "TOP_K_IF"
+        )
 }
 
 fn is_dremel_post_scalar_fn(name: &str) -> bool {
@@ -21065,44 +22759,51 @@ fn post_scalar_args_supported(name: &str, args: &[crate::query::ast::Expr]) -> b
         || (args.len() == 3 && crate::query::executor::is_date_add_unit(&args[0]))
 }
 
+#[cfg(test)]
 fn having_expr_supported(e: &crate::query::ast::Expr) -> bool {
-    having_expr_supported_strict(e)
+    having_expr_supported_strict(e, false)
 }
 
-fn having_expr_supported_strict(e: &crate::query::ast::Expr) -> bool {
+fn having_expr_supported_strict(e: &crate::query::ast::Expr, allow_mv_state: bool) -> bool {
     use crate::query::ast::Expr;
-    if !dremel_expr_supported(e) {
+    if !dremel_expr_supported_ex(e, allow_mv_state) {
         return false;
     }
     match e {
         Expr::Function { name, args } => {
-            if is_dremel_leaf_agg_name(name.as_str()) {
+            if is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state) {
                 true
             } else {
                 is_dremel_post_scalar_fn(name.as_str())
-                    && args.iter().all(having_expr_supported_strict)
+                    && args
+                        .iter()
+                        .all(|a| having_expr_supported_strict(a, allow_mv_state))
                     && post_scalar_args_supported(name.as_str(), args)
             }
         }
         Expr::Binary { left, op, right } => {
-            // `max(d) + INTERVAL 1 MONTH`: the interval is shifted after the merge (`TRA-87`).
+            // `max(d) + INTERVAL 1 MONTH`: the interval is shifted after the merge.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
-                return shift.operands().into_iter().all(having_expr_supported_strict);
+                return shift
+                    .operands()
+                    .into_iter()
+                    .all(|a| having_expr_supported_strict(a, allow_mv_state));
             }
-            having_expr_supported_strict(left) && having_expr_supported_strict(right)
+            having_expr_supported_strict(left, allow_mv_state)
+                && having_expr_supported_strict(right, allow_mv_state)
         }
         Expr::UnaryNeg(x)
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
         | Expr::InList { expr: x, .. }
-        | Expr::NotInList { expr: x, .. } => having_expr_supported_strict(x),
+        | Expr::NotInList { expr: x, .. } => having_expr_supported_strict(x, allow_mv_state),
         Expr::Between {
             expr, low, high, ..
         } => {
-            having_expr_supported_strict(expr)
-                && having_expr_supported_strict(low)
-                && having_expr_supported_strict(high)
+            having_expr_supported_strict(expr, allow_mv_state)
+                && having_expr_supported_strict(low, allow_mv_state)
+                && having_expr_supported_strict(high, allow_mv_state)
         }
         Expr::Case {
             operand,
@@ -21111,27 +22812,34 @@ fn having_expr_supported_strict(e: &crate::query::ast::Expr) -> bool {
         } => {
             operand
                 .as_deref()
-                .is_none_or(having_expr_supported_strict)
-                && branches
-                    .iter()
-                    .all(|(c, v)| having_expr_supported_strict(c) && having_expr_supported_strict(v))
+                .is_none_or(|o| having_expr_supported_strict(o, allow_mv_state))
+                && branches.iter().all(|(c, v)| {
+                    having_expr_supported_strict(c, allow_mv_state)
+                        && having_expr_supported_strict(v, allow_mv_state)
+                })
                 && else_expr
                     .as_deref()
-                    .is_none_or(having_expr_supported_strict)
+                    .is_none_or(|el| having_expr_supported_strict(el, allow_mv_state))
         }
         _ => true,
     }
 }
 
-/// Returns true if `e` contains ANY aggregate function (even associative ones like COUNT/SUM/MIN/MAX).
+/// Returns true if `e` contains ANY aggregate or `*State` function known to the SQL engine.
+/// Consulting `executor::is_known_agg_function` + `executor::is_mv_state_function` guarantees
+/// fail-closed behavior: no aggregate can silently fall through to raw per-shard concatenation.
 fn expr_contains_any_agg(e: &crate::query::ast::Expr) -> bool {
     use crate::query::ast::Expr;
     match e {
         Expr::CountDistinct(_) | Expr::Window { .. } => true,
         Expr::Function { name, args } => {
-            is_dremel_leaf_agg_name(name.as_str())
+            let up = name.to_ascii_uppercase();
+            crate::query::executor::is_known_agg_function(up.as_str())
+                || crate::query::executor::is_mv_state_function(up.as_str())
+                || crate::query::executor::is_internal_dremel_agg_function(up.as_str())
+                || is_dremel_leaf_agg_name(up.as_str())
                 || matches!(
-                    name.as_str(),
+                    up.as_str(),
                     "HLL_SKETCH"
                         | "DDSKETCH"
                         | "PERCENTILE"
@@ -21147,7 +22855,12 @@ fn expr_contains_any_agg(e: &crate::query::ast::Expr) -> bool {
         Expr::UnaryNeg(x)
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
-        | Expr::IsNull { expr: x, .. } => expr_contains_any_agg(x),
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::Lambda { body: x, .. }
+        | Expr::InSubquery { expr: x, .. }
+        | Expr::NotInSubquery { expr: x, .. } => expr_contains_any_agg(x),
         Expr::Between {
             expr, low, high, ..
         } => expr_contains_any_agg(expr) || expr_contains_any_agg(low) || expr_contains_any_agg(high),
@@ -21166,6 +22879,180 @@ fn expr_contains_any_agg(e: &crate::query::ast::Expr) -> bool {
     }
 }
 
+fn expr_contains_mv_state(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::Function { name, args } => {
+            crate::query::executor::is_mv_state_function(name.to_ascii_uppercase().as_str())
+                || args.iter().any(expr_contains_mv_state)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_mv_state(left) || expr_contains_mv_state(right)
+        }
+        Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::CountDistinct(x)
+        | Expr::Lambda { body: x, .. } => expr_contains_mv_state(x),
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_contains_mv_state(expr) || expr_contains_mv_state(low) || expr_contains_mv_state(high),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_mv_state)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_contains_mv_state(c) || expr_contains_mv_state(v))
+                || else_expr.as_deref().is_some_and(expr_contains_mv_state)
+        }
+        _ => false,
+    }
+}
+
+fn select_contains_mv_state(sel: &crate::query::ast::SelectStmt) -> bool {
+    sel.projections.iter().any(|p| match p {
+        crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_mv_state(expr),
+        _ => false,
+    }) || sel.having.as_ref().is_some_and(expr_contains_mv_state)
+        || sel.order_by.iter().any(|ob| ob.expr.as_ref().is_some_and(expr_contains_mv_state))
+}
+
+fn expr_contains_internal_dremel_agg(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::Function { name, args } => {
+            crate::query::executor::is_internal_dremel_agg_function(
+                name.to_ascii_uppercase().as_str(),
+            ) || args.iter().any(expr_contains_internal_dremel_agg)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_internal_dremel_agg(left) || expr_contains_internal_dremel_agg(right)
+        }
+        Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::CountDistinct(x)
+        | Expr::Lambda { body: x, .. } => expr_contains_internal_dremel_agg(x),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_internal_dremel_agg(expr)
+                || expr_contains_internal_dremel_agg(low)
+                || expr_contains_internal_dremel_agg(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_internal_dremel_agg)
+                || branches.iter().any(|(c, v)| {
+                    expr_contains_internal_dremel_agg(c) || expr_contains_internal_dremel_agg(v)
+                })
+                || else_expr.as_deref().is_some_and(expr_contains_internal_dremel_agg)
+        }
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            expr_contains_internal_dremel_agg(expr) || select_contains_internal_dremel_agg(subquery)
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => select_contains_internal_dremel_agg(sub),
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_contains_internal_dremel_agg)
+                || partition_by_exprs.iter().any(expr_contains_internal_dremel_agg)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_internal_dremel_agg))
+        }
+        _ => false,
+    }
+}
+
+fn select_contains_internal_dremel_agg(sel: &crate::query::ast::SelectStmt) -> bool {
+    let from_sub = matches!(&sel.from, crate::query::ast::TableRef::Subquery(sub) if select_contains_internal_dremel_agg(sub));
+    from_sub
+        || sel
+            .ctes
+            .iter()
+            .any(|c| select_contains_internal_dremel_agg(&c.query))
+        || sel.joins.iter().any(|j| {
+            matches!(&j.table, crate::query::ast::TableRef::Subquery(sub) if select_contains_internal_dremel_agg(sub))
+                || j.on.as_ref().is_some_and(expr_contains_internal_dremel_agg)
+        })
+        || sel.projections.iter().any(|p| match p {
+            crate::query::ast::SelectItem::Expr { expr, .. } => {
+                expr_contains_internal_dremel_agg(expr)
+            }
+            _ => false,
+        })
+        || sel
+            .where_clause
+            .as_ref()
+            .is_some_and(expr_contains_internal_dremel_agg)
+        || sel
+            .group_by_exprs
+            .iter()
+            .any(expr_contains_internal_dremel_agg)
+        || sel.having.as_ref().is_some_and(expr_contains_internal_dremel_agg)
+        || sel
+            .order_by
+            .iter()
+            .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_internal_dremel_agg))
+        || sel
+            .set_ops
+            .iter()
+            .any(|(_, s)| select_contains_internal_dremel_agg(s))
+}
+
+fn stmt_contains_internal_dremel_agg(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::Select(sel) => select_contains_internal_dremel_agg(sel),
+        Statement::SetOp {
+            left,
+            right,
+            order_by,
+            ..
+        } => {
+            stmt_contains_internal_dremel_agg(left)
+                || stmt_contains_internal_dremel_agg(right)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_internal_dremel_agg))
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => stmt_contains_internal_dremel_agg(inner),
+        _ => false,
+    }
+}
+
+fn stmt_contains_mv_state(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::Select(sel) => select_contains_mv_state(sel),
+        Statement::SetOp { left, right, .. } => {
+            stmt_contains_mv_state(left) || stmt_contains_mv_state(right)
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => stmt_contains_mv_state(inner),
+        _ => false,
+    }
+}
+
 fn projection_output_name(p: &crate::query::ast::SelectItem) -> Option<String> {
     use crate::query::ast::{Expr, SelectItem};
     match p {
@@ -21175,7 +23062,7 @@ fn projection_output_name(p: &crate::query::ast::SelectItem) -> Option<String> {
             expr: Expr::Column(c),
             alias: None,
         } => Some(c.clone()),
-        SelectItem::Expr { expr, alias: None } => format_expr_sql(expr),
+        SelectItem::Expr { expr, alias: None } => format_expr_label(expr),
     }
 }
 
@@ -21314,6 +23201,7 @@ fn is_trace_colocated_join(sel: &crate::query::ast::SelectStmt) -> bool {
 fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool {
     use crate::query::ast::Expr;
     if sel.limit.is_none()
+        || sel.limit_by.is_some()
         || !sel.joins.is_empty()
         || !sel.ctes.is_empty()
         || sel.distinct
@@ -21352,6 +23240,13 @@ fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool
 }
 
 fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -> bool {
+    select_has_unmergeable_cross_shard_ops_ex(sel, false)
+}
+
+fn select_has_unmergeable_cross_shard_ops_ex(
+    sel: &crate::query::ast::SelectStmt,
+    allow_mv_state: bool,
+) -> bool {
     if (!sel.joins.is_empty() && !is_trace_colocated_join(sel))
         || !sel.ctes.is_empty()
         || sel.with_rollup
@@ -21360,7 +23255,7 @@ fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -
         return true;
     }
     if let Some(ref hav) = sel.having
-        && !having_expr_supported(hav)
+        && !having_expr_supported_strict(hav, allow_mv_state)
     {
         return true;
     }
@@ -21391,7 +23286,7 @@ fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -
             if expr_has_unmergeable_agg(expr) {
                 return true;
             }
-            if expr_contains_any_agg(expr) && !dremel_expr_supported(expr) {
+            if expr_contains_any_agg(expr) && !dremel_expr_supported_ex(expr, allow_mv_state) {
                 return true;
             }
         }
@@ -21442,10 +23337,38 @@ fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -
             return true;
         }
     }
+    if !has_star
+        && let Some((_, ref by_exprs)) = sel.limit_by
+    {
+        for be in by_exprs {
+            if let Some(key_name) = format_expr_label(be)
+                && (projected_names
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&key_name))
+                    || key_name.rsplit('.').next().is_some_and(|bare| {
+                        projected_names.iter().any(|c| c.eq_ignore_ascii_case(bare))
+                    }))
+            {
+                continue;
+            }
+            if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
+                && projected_expr_sqls.iter().any(|pe| pe == &be_sql)
+            {
+                continue;
+            }
+            // Allow unprojected `LIMIT n BY` keys on non-grouped, non-DISTINCT scans via hidden
+            // `__tdb_lb_*` projection injection (same eligibility as hidden `__tdb_ord_*`).
+            if can_inject_hidden_order && !expr_contains_any_agg(be) && format_expr_sql(be).is_some()
+            {
+                continue;
+            }
+            return true;
+        }
+    }
     false
 }
 
-fn dremel_expr_supported(e: &crate::query::ast::Expr) -> bool {
+fn dremel_expr_supported_ex(e: &crate::query::ast::Expr, allow_mv_state: bool) -> bool {
     use crate::query::ast::{BinOp, Expr};
     match e {
         Expr::Literal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => true,
@@ -21453,22 +23376,26 @@ fn dremel_expr_supported(e: &crate::query::ast::Expr) -> bool {
             !expr_contains_any_agg(inner) && format_expr_sql(inner).is_some()
         }
         Expr::Function { name, args } => {
-            if is_dremel_leaf_agg_name(name.as_str()) {
+            if is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state) {
                 args.iter()
                     .all(|a| !expr_contains_any_agg(a) && format_expr_sql(a).is_some())
             } else if expr_contains_any_agg(e) {
                 is_dremel_post_scalar_fn(name.as_str())
-                    && args.iter().all(dremel_expr_supported)
+                    && args
+                        .iter()
+                        .all(|a| dremel_expr_supported_ex(a, allow_mv_state))
                     && post_scalar_args_supported(name.as_str(), args)
             } else {
                 format_expr_sql(e).is_some()
             }
         }
         Expr::Binary { left, op, right } => {
-            // A date shift resolves its date and interval operands after the merge, so an
-            // aggregate count (`INTERVAL(max(k), 'month')`) is supported (`TRA-87`).
+            // A date shift resolves its date and interval operands after the merge.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
-                return shift.operands().into_iter().all(dremel_expr_supported);
+                return shift
+                    .operands()
+                    .into_iter()
+                    .all(|a| dremel_expr_supported_ex(a, allow_mv_state));
             }
             matches!(
                 op,
@@ -21494,53 +23421,101 @@ fn dremel_expr_supported(e: &crate::query::ast::Expr) -> bool {
                     | BinOp::IRegex
                     | BinOp::NotRegex
                     | BinOp::NotIRegex
-            ) && dremel_expr_supported(left)
-                && dremel_expr_supported(right)
+            ) && dremel_expr_supported_ex(left, allow_mv_state)
+                && dremel_expr_supported_ex(right, allow_mv_state)
         }
         Expr::UnaryNeg(x)
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
         | Expr::InList { expr: x, .. }
-        | Expr::NotInList { expr: x, .. } => dremel_expr_supported(x),
+        | Expr::NotInList { expr: x, .. } => dremel_expr_supported_ex(x, allow_mv_state),
         Expr::Between {
             expr, low, high, ..
-        } => dremel_expr_supported(expr) && dremel_expr_supported(low) && dremel_expr_supported(high),
+        } => {
+            dremel_expr_supported_ex(expr, allow_mv_state)
+                && dremel_expr_supported_ex(low, allow_mv_state)
+                && dremel_expr_supported_ex(high, allow_mv_state)
+        }
         Expr::Case {
             operand,
             branches,
             else_expr,
         } => {
-            operand.as_deref().is_none_or(dremel_expr_supported)
-                && branches
-                    .iter()
-                    .all(|(c, v)| dremel_expr_supported(c) && dremel_expr_supported(v))
-                && else_expr.as_deref().is_none_or(dremel_expr_supported)
+            operand
+                .as_deref()
+                .is_none_or(|o| dremel_expr_supported_ex(o, allow_mv_state))
+                && branches.iter().all(|(c, v)| {
+                    dremel_expr_supported_ex(c, allow_mv_state)
+                        && dremel_expr_supported_ex(v, allow_mv_state)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|el| dremel_expr_supported_ex(el, allow_mv_state))
         }
         _ => false,
     }
 }
 
-/// Strip top-level trailing `LIMIT ...` and/or `OFFSET ...` clauses (ignoring quoted literals and
-/// nested parentheses) so individual shards never truncate partial GROUP BY/ORDER BY results before
-/// the coordinator performs the global merge!
+/// Advance `i` past ASCII whitespace, `-- ...` line comments, and `/* ... */` block comments.
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        return i;
+    }
+}
+
+/// Strip top-level trailing `LIMIT ...` and/or `OFFSET ...` clauses (ignoring quoted literals,
+/// SQL comments, and nested parentheses) so individual shards never truncate partial results
+/// before the coordinator performs the global merge.
+///
+/// Preserves ClickHouse `LIMIT <n> BY <exprs>` when followed by an outer `LIMIT`/`OFFSET` so
+/// per-key limiting stays intact while only the outer pagination clause is rewritten.
 #[allow(dead_code)]
 fn strip_trailing_limit_offset(sql: &str) -> String {
     strip_trailing_limit_offset_with_dialect(sql, crate::query::lexer::SqlDialect::Standard)
 }
 
+#[allow(dead_code)]
 fn strip_trailing_limit_offset_with_dialect(
     sql: &str,
     dialect: crate::query::lexer::SqlDialect,
+) -> String {
+    strip_trailing_limit_offset_opts(sql, dialect, true)
+}
+
+fn strip_trailing_limit_offset_opts(
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+    preserve_limit_by: bool,
 ) -> String {
     let ch_bs = dialect == crate::query::lexer::SqlDialect::ClickHouse;
     let trimmed = sql.trim().trim_end_matches(';');
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut cut_at: Option<usize> = None;
     let mut i = 0usize;
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
@@ -21569,22 +23544,74 @@ fn strip_trailing_limit_offset_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
-                let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
-                if prev_ws {
+                let prev_delim =
+                    i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.');
+                if prev_delim {
                     let rem = &trimmed[i..];
-                    if (rem.len() >= 6
+                    let is_limit = rem.len() >= 6
                         && rem[..5].eq_ignore_ascii_case("LIMIT")
-                        && rem.as_bytes()[5].is_ascii_whitespace())
-                        || (rem.len() >= 7
-                            && rem[..6].eq_ignore_ascii_case("OFFSET")
-                            && rem.as_bytes()[6].is_ascii_whitespace())
-                    {
+                        && !is_ident_char(rem.as_bytes()[5]);
+                    if is_limit {
+                        if preserve_limit_by {
+                            let j = skip_ws_and_comments(bytes, i + 5);
+                            let mut k = j;
+                            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                                k += 1;
+                            }
+                            if k > j && (k == bytes.len() || !is_ident_char(bytes[k])) {
+                                let after_n = skip_ws_and_comments(bytes, k);
+                                if after_n + 2 <= bytes.len()
+                                    && trimmed[after_n..after_n + 2].eq_ignore_ascii_case("BY")
+                                    && (after_n + 2 == bytes.len()
+                                        || !is_ident_char(bytes[after_n + 2]))
+                                {
+                                    // Preserve `LIMIT <n> BY <exprs>` and keep scanning for
+                                    // any trailing outer `LIMIT` or `OFFSET`.
+                                    i = after_n + 2;
+                                    continue;
+                                }
+                            }
+                        }
+                        cut_at = Some(i);
+                        break;
+                    }
+                    let is_offset = rem.len() >= 7
+                        && rem[..6].eq_ignore_ascii_case("OFFSET")
+                        && !is_ident_char(rem.as_bytes()[6]);
+                    if is_offset {
                         cut_at = Some(i);
                         break;
                     }
@@ -21617,6 +23644,7 @@ fn strip_trailing_order_limit_offset_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut cut_at: Option<usize> = None;
     let mut i = 0usize;
@@ -21648,6 +23676,17 @@ fn strip_trailing_order_limit_offset_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -21666,6 +23705,7 @@ fn strip_trailing_order_limit_offset_with_dialect(
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -21710,7 +23750,121 @@ fn strip_trailing_order_limit_offset_with_dialect(
 // PASS_AT_K/PASS_POW_K, general post-aggregate CASE WHEN / Cast / Between / scalar expressions,
 // leaf map-expression deduplication, and post-reduce HAVING!
 
-const DREMEL_MAX_ARRAY_ELEMS: usize = 100_000;
+/// Working-memory accounting for distributed coordinator aggregate merges (charged against
+/// [`CoordinatorConfig::coordinator_memory_limit_bytes`]). Exceeding the budget stops reduction
+/// and returns HTTP `429` instead of silently truncating array or string aggregates.
+struct DremelMemBudget {
+    limit_bytes: usize,
+    used_bytes: AtomicUsize,
+    exceeded: std::sync::OnceLock<String>,
+}
+
+impl DremelMemBudget {
+    fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit_bytes,
+            used_bytes: AtomicUsize::new(0),
+            exceeded: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn reserve(&self, bytes: usize) -> bool {
+        if self.exceeded.get().is_some() {
+            return false;
+        }
+        if bytes == 0 || self.limit_bytes == 0 {
+            return true;
+        }
+        let prev = self.used_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let total = prev.saturating_add(bytes);
+        if total > self.limit_bytes {
+            let _ = self.exceeded.set(format!(
+                "query exceeded coordinator_memory_limit_bytes budget ({total} > {} bytes)",
+                self.limit_bytes
+            ));
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn is_exceeded(&self) -> bool {
+        self.exceeded.get().is_some()
+    }
+
+    fn error_message(&self) -> Option<&str> {
+        self.exceeded.get().map(String::as_str)
+    }
+}
+
+/// Estimated retained memory in bytes for a `JsonValue` (slot + heap payloads), iterative so
+/// arbitrarily nested values never overflow the stack.
+#[inline]
+fn dremel_json_value_mem_bytes(v: &JsonValue) -> usize {
+    const SLOT: usize = std::mem::size_of::<JsonValue>();
+    match v {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => SLOT,
+        JsonValue::String(s) => SLOT.saturating_add(s.len()),
+        JsonValue::Array(_) | JsonValue::Object(_) => {
+            let mut total = 0usize;
+            let mut stack = vec![v];
+            while let Some(cur) = stack.pop() {
+                total = total.saturating_add(SLOT);
+                match cur {
+                    JsonValue::Null
+                    | JsonValue::Bool(_)
+                    | JsonValue::Int(_)
+                    | JsonValue::Float(_) => {}
+                    JsonValue::String(s) => total = total.saturating_add(s.len()),
+                    JsonValue::Array(items) => {
+                        for item in items {
+                            stack.push(item);
+                        }
+                    }
+                    JsonValue::Object(map) => {
+                        for (k, val) in map {
+                            total = total
+                                .saturating_add(std::mem::size_of::<String>())
+                                .saturating_add(k.len());
+                            stack.push(val);
+                        }
+                    }
+                }
+            }
+            total
+        }
+    }
+}
+
+#[inline]
+fn dremel_distinct_key_mem_bytes(k: &DistinctValKey) -> usize {
+    let base = std::mem::size_of::<DistinctValKey>();
+    match k {
+        DistinctValKey::Str(s) => base.saturating_add(s.len()),
+        _ => base,
+    }
+}
 
 #[derive(Clone, Copy)]
 enum BivarKind {
@@ -21728,6 +23882,440 @@ enum ForEachOp {
     Sorted { limit: Option<usize> },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DistinctValKey {
+    Null,
+    Bool(bool),
+    Int(i64),
+    FloatBits(u64),
+    Str(String),
+}
+
+fn distinct_val_key(v: &JsonValue) -> DistinctValKey {
+    match v {
+        JsonValue::Null => DistinctValKey::Null,
+        JsonValue::Bool(b) => DistinctValKey::Bool(*b),
+        JsonValue::Int(i) => DistinctValKey::Int(*i),
+        JsonValue::Float(f) => {
+            if f.is_nan() {
+                DistinctValKey::FloatBits(f64::NAN.to_bits())
+            } else if *f == 0.0 {
+                DistinctValKey::Int(0)
+            } else if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= (i64::MIN as f64)
+                && *f < 9_223_372_036_854_775_808.0
+                && ((*f as i64) as f64) == *f
+            {
+                DistinctValKey::Int(*f as i64)
+            } else {
+                DistinctValKey::FloatBits(f.to_bits())
+            }
+        }
+        JsonValue::String(s) => DistinctValKey::Str(s.clone()),
+        other => DistinctValKey::Str(other.to_canonical_string()),
+    }
+}
+
+enum MvStateAcc {
+    Empty,
+    Mv(Box<crate::storage::materialized_views::AggregateState>),
+    ChAvg {
+        sum: f64,
+        cnt: i64,
+    },
+    ChUniq {
+        vals: Vec<JsonValue>,
+        seen: HashSet<DistinctValKey>,
+    },
+    ChArgExtreme {
+        want_max: bool,
+        key: Option<JsonValue>,
+        val: JsonValue,
+    },
+    ChQuantileVals(Vec<f64>),
+    ScalarIntSum(i64),
+    ScalarMin(JsonValue),
+    ScalarMax(JsonValue),
+    ScalarFirst(JsonValue),
+    Error(String),
+}
+
+impl MvStateAcc {
+    fn error_message(&self) -> Option<&str> {
+        match self {
+            MvStateAcc::Error(msg) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+
+    fn from_json(v: &JsonValue) -> Self {
+        if matches!(v, JsonValue::Null) {
+            return MvStateAcc::Empty;
+        }
+        let JsonValue::Object(m) = v else {
+            return MvStateAcc::Error(format!(
+                "corrupt MV partial state: expected object or null, got {}",
+                v.to_canonical_string()
+            ));
+        };
+        if let Some(inner) = m.get("__tdb_mv_state__") {
+            return match crate::storage::materialized_views::AggregateState::from_json(inner) {
+                Ok(s) => MvStateAcc::Mv(Box::new(s)),
+                Err(e) => MvStateAcc::Error(format!("corrupt MV partial state: {e}")),
+            };
+        }
+        if let Some(kind_v) = m.get("__ch_state__") {
+            let Some(kind) = kind_v.as_str() else {
+                return MvStateAcc::Error("corrupt CH partial state: non-string kind".into());
+            };
+            match kind {
+                "avg" => {
+                    let Some(sum) = m.get("sum").and_then(|x| x.as_f64()) else {
+                        return MvStateAcc::Error("corrupt CH avg partial state: invalid sum".into());
+                    };
+                    let Some(cnt) = m.get("cnt").and_then(|x| x.as_i64()) else {
+                        return MvStateAcc::Error("corrupt CH avg partial state: invalid cnt".into());
+                    };
+                    return MvStateAcc::ChAvg { sum, cnt };
+                }
+                "uniqSet" => {
+                    let Some(JsonValue::Array(items)) = m.get("items") else {
+                        return MvStateAcc::Error(
+                            "corrupt CH uniqSet partial state: invalid items".into(),
+                        );
+                    };
+                    let mut vals = Vec::new();
+                    let mut seen = HashSet::new();
+                    for it in items {
+                        if !matches!(it, JsonValue::Null) && seen.insert(distinct_val_key(it)) {
+                            vals.push(it.clone());
+                        }
+                    }
+                    return MvStateAcc::ChUniq { vals, seen };
+                }
+                "argMax" | "argMin" => {
+                    let want_max = kind == "argMax";
+                    let key = m
+                        .get("key")
+                        .filter(|k| !matches!(k, JsonValue::Null))
+                        .cloned();
+                    let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
+                    return MvStateAcc::ChArgExtreme { want_max, key, val };
+                }
+                "quantileVals" => {
+                    let Some(JsonValue::Array(arr)) = m.get("vals") else {
+                        return MvStateAcc::Error(
+                            "corrupt CH quantileVals partial state: invalid vals".into(),
+                        );
+                    };
+                    let mut vals = Vec::with_capacity(arr.len());
+                    for x in arr {
+                        let Some(f) = x.as_f64() else {
+                            return MvStateAcc::Error(
+                                "corrupt CH quantileVals partial state: non-numeric entry".into(),
+                            );
+                        };
+                        vals.push(f);
+                    }
+                    return MvStateAcc::ChQuantileVals(vals);
+                }
+                other => {
+                    return MvStateAcc::Error(format!(
+                        "unsupported CH partial state kind '{other}'"
+                    ));
+                }
+            }
+        }
+        if let Some(skind_v) = m.get("__tdb_scalar_merge__") {
+            let Some(skind) = skind_v.as_str() else {
+                return MvStateAcc::Error(
+                    "corrupt scalar merge partial state: non-string kind".into(),
+                );
+            };
+            let val = m.get("v").cloned().unwrap_or(JsonValue::Null);
+            return match skind {
+                "int_sum" => match val {
+                    JsonValue::Null => MvStateAcc::ScalarIntSum(0),
+                    other => match other.as_i64() {
+                        Some(i) => MvStateAcc::ScalarIntSum(i),
+                        None => MvStateAcc::Error(
+                            "corrupt scalar int_sum partial state: non-integer value".into(),
+                        ),
+                    },
+                },
+                "min" => MvStateAcc::ScalarMin(val),
+                "max" => MvStateAcc::ScalarMax(val),
+                "first" => MvStateAcc::ScalarFirst(val),
+                other => MvStateAcc::Error(format!(
+                    "unsupported scalar merge partial state kind '{other}'"
+                )),
+            };
+        }
+        MvStateAcc::Error("corrupt MV partial state: unrecognized state object".into())
+    }
+
+    fn merge_from(&mut self, incoming: MvStateAcc) {
+        if matches!(self, MvStateAcc::Error(_)) {
+            return;
+        }
+        if matches!(incoming, MvStateAcc::Error(_)) {
+            *self = incoming;
+            return;
+        }
+        if matches!(incoming, MvStateAcc::Empty) {
+            return;
+        }
+        if matches!(self, MvStateAcc::Empty) {
+            *self = incoming;
+            return;
+        }
+        let mut merge_err: Option<String> = None;
+        match (&mut *self, incoming) {
+            (MvStateAcc::Mv(a), MvStateAcc::Mv(b)) => {
+                if let Err(e) = a.merge(&b) {
+                    merge_err = Some(format!("failed to merge MV partial states: {e}"));
+                }
+            }
+            (
+                MvStateAcc::ChAvg { sum, cnt },
+                MvStateAcc::ChAvg { sum: s2, cnt: c2 },
+            ) => {
+                *sum += s2;
+                *cnt = cnt.saturating_add(c2);
+            }
+            (
+                MvStateAcc::ChUniq { vals, seen },
+                MvStateAcc::ChUniq { vals: v2, .. },
+            ) => {
+                for it in v2 {
+                    if !matches!(it, JsonValue::Null) && seen.insert(distinct_val_key(&it)) {
+                        vals.push(it);
+                    }
+                }
+            }
+            (
+                MvStateAcc::ChArgExtreme {
+                    want_max: w1,
+                    key,
+                    val,
+                },
+                MvStateAcc::ChArgExtreme {
+                    want_max: w2,
+                    key: cand_key,
+                    val: v2,
+                },
+            ) if *w1 == w2 => {
+                if let Some(cand_k) = cand_key {
+                    let take = match key {
+                        None => true,
+                        Some(bk) => {
+                            let ord = cell_sort_cmp(&cand_k, bk);
+                            if *w1 {
+                                ord == std::cmp::Ordering::Greater
+                            } else {
+                                ord == std::cmp::Ordering::Less
+                            }
+                        }
+                    };
+                    if take {
+                        *key = Some(cand_k);
+                        *val = v2;
+                    }
+                }
+            }
+            (MvStateAcc::ChQuantileVals(a), MvStateAcc::ChQuantileVals(b)) => {
+                a.extend(b);
+            }
+            (MvStateAcc::ScalarIntSum(a), MvStateAcc::ScalarIntSum(b)) => {
+                *a = a.saturating_add(b);
+            }
+            (MvStateAcc::ScalarMin(a), MvStateAcc::ScalarMin(b)) => {
+                if matches!(a, JsonValue::Null)
+                    || (!matches!(b, JsonValue::Null)
+                        && cell_sort_cmp(&b, a) == std::cmp::Ordering::Less)
+                {
+                    *a = b;
+                }
+            }
+            (MvStateAcc::ScalarMax(a), MvStateAcc::ScalarMax(b)) => {
+                if matches!(a, JsonValue::Null)
+                    || (!matches!(b, JsonValue::Null)
+                        && cell_sort_cmp(&b, a) == std::cmp::Ordering::Greater)
+                {
+                    *a = b;
+                }
+            }
+            (MvStateAcc::ScalarFirst(a), MvStateAcc::ScalarFirst(b)) => {
+                if matches!(a, JsonValue::Null) && !matches!(b, JsonValue::Null) {
+                    *a = b;
+                }
+            }
+            (lhs, _) => {
+                *lhs = MvStateAcc::Error(
+                    "mismatched MV partial state kinds across shards".into(),
+                );
+            }
+        }
+        if let Some(err) = merge_err {
+            *self = MvStateAcc::Error(err);
+        }
+    }
+
+    fn to_wire_json(&self) -> JsonValue {
+        match self {
+            MvStateAcc::Empty | MvStateAcc::Error(_) => JsonValue::Null,
+            MvStateAcc::Mv(st) => {
+                let mut m = BTreeMap::new();
+                m.insert("__tdb_mv_state__".into(), st.to_json());
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ChAvg { sum, cnt } => {
+                let mut m = BTreeMap::new();
+                m.insert("__ch_state__".into(), JsonValue::String("avg".into()));
+                m.insert("sum".into(), JsonValue::Float(*sum));
+                m.insert("cnt".into(), JsonValue::Int(*cnt));
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ChUniq { vals, .. } => {
+                let mut m = BTreeMap::new();
+                m.insert("__ch_state__".into(), JsonValue::String("uniqSet".into()));
+                m.insert("items".into(), JsonValue::Array(vals.clone()));
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ChArgExtreme { want_max, key, val } => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "__ch_state__".into(),
+                    JsonValue::String(if *want_max { "argMax" } else { "argMin" }.into()),
+                );
+                m.insert("val".into(), val.clone());
+                m.insert("key".into(), key.clone().unwrap_or(JsonValue::Null));
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ChQuantileVals(vals) => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "__ch_state__".into(),
+                    JsonValue::String("quantileVals".into()),
+                );
+                m.insert(
+                    "vals".into(),
+                    JsonValue::Array(vals.iter().map(|&f| JsonValue::Float(f)).collect()),
+                );
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ScalarIntSum(v) => JsonValue::Int(*v),
+            MvStateAcc::ScalarMin(v) | MvStateAcc::ScalarMax(v) | MvStateAcc::ScalarFirst(v) => {
+                v.clone()
+            }
+        }
+    }
+
+    fn finalize_for_merge(&self, merge_fn: &str, q_params: &[f64]) -> JsonValue {
+        match self {
+            MvStateAcc::Error(_) => JsonValue::Null,
+            MvStateAcc::Empty => match merge_fn {
+                "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" | "UNIQMERGE"
+                | "UNIQIFMERGE" | "UNIQEXACTMERGE" | "UNIQEXACTIFMERGE" => JsonValue::Int(0),
+                "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => JsonValue::Float(0.0),
+                _ => JsonValue::Null,
+            },
+            MvStateAcc::Mv(st) => {
+                if is_quantile_merge_agg_name(merge_fn)
+                    && !q_params.is_empty()
+                    && let crate::storage::materialized_views::AggregateState::Quantile(qs) =
+                        st.as_ref()
+                {
+                    let norm_p = |q: f64| if q > 1.0 { q / 100.0 } else { q }.clamp(0.0, 1.0);
+                    let is_multi = matches!(
+                        merge_fn,
+                        "QUANTILESTDIGESTMERGE" | "QUANTILESMERGE" | "QUANTILESEXACTMERGE"
+                    );
+                    if q_params.len() == 1 && !is_multi {
+                        return qs
+                            .quantile(norm_p(q_params[0]))
+                            .map(JsonValue::Float)
+                            .unwrap_or(JsonValue::Null);
+                    }
+                    return JsonValue::Array(
+                        q_params
+                            .iter()
+                            .map(|&p| {
+                                qs.quantile(norm_p(p))
+                                    .map(JsonValue::Float)
+                                    .unwrap_or(JsonValue::Null)
+                            })
+                            .collect(),
+                    );
+                }
+                st.finalize()
+            }
+            MvStateAcc::ChAvg { sum, cnt } => {
+                if *cnt == 0 {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(*sum / (*cnt as f64))
+                }
+            }
+            MvStateAcc::ChUniq { vals, .. } => JsonValue::Int(vals.len() as i64),
+            MvStateAcc::ChArgExtreme { val, .. } => val.clone(),
+            MvStateAcc::ChQuantileVals(all_vals) => {
+                let qs: Vec<f64> = if q_params.is_empty() {
+                    vec![0.5]
+                } else {
+                    q_params.to_vec()
+                };
+                let as_pct = |q: f64| if q <= 1.0 { q * 100.0 } else { q };
+                let as_level = crate::eval::stats::quantile_exact_ch_level;
+                let is_multi = matches!(
+                    merge_fn,
+                    "QUANTILESTDIGESTMERGE" | "QUANTILESMERGE" | "QUANTILESEXACTMERGE"
+                );
+                let is_ch_exact = matches!(
+                    merge_fn,
+                    "QUANTILEEXACTMERGE" | "QUANTILESEXACTMERGE" | "QUANTILEEXACTIFMERGE"
+                );
+                if !is_multi && qs.len() == 1 {
+                    return if all_vals.is_empty() {
+                        JsonValue::Null
+                    } else if is_ch_exact {
+                        JsonValue::Float(crate::eval::stats::quantile_exact_ch_at_level(
+                            all_vals,
+                            as_level(qs[0]),
+                        ))
+                    } else {
+                        JsonValue::Float(crate::eval::stats::percentile(all_vals, as_pct(qs[0])))
+                    };
+                }
+                JsonValue::Array(
+                    qs.into_iter()
+                        .map(|q| {
+                            if all_vals.is_empty() {
+                                JsonValue::Null
+                            } else if is_ch_exact {
+                                JsonValue::Float(crate::eval::stats::quantile_exact_ch_at_level(
+                                    all_vals,
+                                    as_level(q),
+                                ))
+                            } else {
+                                JsonValue::Float(crate::eval::stats::percentile(
+                                    all_vals,
+                                    as_pct(q),
+                                ))
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            MvStateAcc::ScalarIntSum(v) => JsonValue::Int(*v),
+            MvStateAcc::ScalarMin(v) | MvStateAcc::ScalarMax(v) | MvStateAcc::ScalarFirst(v) => {
+                v.clone()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum DremelAggKind {
     GroupKey,
@@ -21740,6 +24328,11 @@ enum DremelAggKind {
     Hll,
     /// Exact union of shard key sets. HLL decoding is reserved for legacy shard responses.
     ExactDistinct,
+    /// Unbounded exact distinct values (preserving typed `JsonValue`) for `SUM(DISTINCT)`,
+    /// `AVG(DISTINCT)`, `STRING_AGG(DISTINCT)`, and `EXACT_DISTINCT_SET`.
+    ExactUniqValues,
+    /// Partial `AggregateState` / `__ch_state__` / scalar fallback state merge for `*Merge` & `*State`.
+    MvStateMerge,
     DdSketch,
     /// Exact weighted `(value, weight)` histogram merge for `quantileExactWeighted*`.
     WeightedPairs,
@@ -21749,7 +24342,7 @@ enum DremelAggKind {
     ArgExtreme { ord_idx: usize, want_max: bool },
     /// Exact distributed `GROUPARRAY`/`GROUPARRAYIF`/`STRING_AGG` concatenation (bounded).
     ArrayConcat { limit: Option<usize> },
-    /// Exact unbounded array concatenation for distributed `PERCENTILE_DISC` (>100k per group, `TRA-57`).
+    /// Exact unbounded array concatenation for distributed `PERCENTILE_DISC` (>100k per group).
     ExactUnboundedArray,
     /// Exact distributed `GROUPARRAYSORTED`/`GROUPARRAYSORTEDIF` global sorted top-N merge.
     ArraySorted { limit: Option<usize> },
@@ -21776,6 +24369,11 @@ enum DremelAcc {
         set: HashSet<String>,
         hll: Option<Box<HllSketch>>,
     },
+    ExactUniqValues {
+        vals: Vec<JsonValue>,
+        seen: HashSet<DistinctValKey>,
+    },
+    MvState(MvStateAcc),
     Dd(Box<DdSketch>),
     WeightedPairs(BTreeMap<u64, (f64, f64)>),
     ChanVar {
@@ -21790,7 +24388,7 @@ enum DremelAcc {
     Array(Vec<JsonValue>),
     ArrayUniq {
         vals: Vec<JsonValue>,
-        seen: HashSet<String>,
+        seen: HashSet<DistinctValKey>,
     },
     ForEachCells(Vec<JsonValue>),
     FreqMap(HashMap<String, u64>),
@@ -21805,7 +24403,14 @@ enum DremelAcc {
 }
 
 impl DremelAcc {
-    fn from_cell_owned(kind: DremelAggKind, v: JsonValue) -> Self {
+    fn from_cell_owned(
+        kind: DremelAggKind,
+        v: JsonValue,
+        budget: Option<&DremelMemBudget>,
+    ) -> Self {
+        if budget.is_some_and(DremelMemBudget::is_exceeded) {
+            return Self::zero_for_kind(kind);
+        }
         match kind {
             DremelAggKind::Hll => {
                 let sk = v
@@ -21816,13 +24421,43 @@ impl DremelAcc {
             }
             DremelAggKind::ExactDistinct => match v {
                 JsonValue::Array(arr) => {
-                    let mut set = HashSet::with_capacity(arr.len());
+                    let mut set = HashSet::with_capacity(arr.len().min(16_384));
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in arr {
-                        if let JsonValue::String(s) = item {
+                        let s = match item {
+                            JsonValue::String(s) => s,
+                            JsonValue::Null => continue,
+                            other => other.to_canonical_string(),
+                        };
+                        if !set.contains(s.as_str()) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(std::mem::size_of::<String>())
+                                .saturating_add(s.len());
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return DremelAcc::ExactDistinct {
+                                        set: HashSet::new(),
+                                        hll: None,
+                                    };
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
                             set.insert(s);
-                        } else if !matches!(item, JsonValue::Null) {
-                            set.insert(item.to_canonical_string());
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::ExactDistinct {
+                            set: HashSet::new(),
+                            hll: None,
+                        };
                     }
                     DremelAcc::ExactDistinct { set, hll: None }
                 }
@@ -21838,6 +24473,51 @@ impl DremelAcc {
                     hll: None,
                 },
             },
+            DremelAggKind::ExactUniqValues => {
+                let mut vals = Vec::new();
+                let mut seen = HashSet::new();
+                if let JsonValue::Array(arr) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in arr {
+                        if matches!(item, JsonValue::Null) {
+                            continue;
+                        }
+                        let key = distinct_val_key(&item);
+                        if !seen.contains(&key) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(dremel_distinct_key_mem_bytes(&key))
+                                .saturating_add(dremel_json_value_mem_bytes(&item));
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return DremelAcc::ExactUniqValues {
+                                        vals: Vec::new(),
+                                        seen: HashSet::new(),
+                                    };
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
+                            seen.insert(key);
+                            vals.push(item);
+                        }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::ExactUniqValues {
+                            vals: Vec::new(),
+                            seen: HashSet::new(),
+                        };
+                    }
+                }
+                DremelAcc::ExactUniqValues { vals, seen }
+            }
+            DremelAggKind::MvStateMerge => DremelAcc::MvState(MvStateAcc::from_json(&v)),
             DremelAggKind::DdSketch => {
                 let sk = v
                     .as_str()
@@ -21870,82 +24550,232 @@ impl DremelAcc {
                 DremelAcc::WeightedPairs(map)
             }
             DremelAggKind::ArrayConcat { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
-                let mut vals = match v {
-                    JsonValue::Array(a) => a,
-                    _ => Vec::new(),
-                };
-                if vals.len() > cap {
-                    vals.truncate(cap);
-                }
-                DremelAcc::Array(vals)
-            }
-            DremelAggKind::ExactUnboundedArray => {
-                let vals = match v {
-                    JsonValue::Array(a) => a
-                        .into_iter()
-                        .filter(|item| {
-                            !matches!(item, JsonValue::Null)
-                                && !matches!(item, JsonValue::Float(f) if !f.is_finite())
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                DremelAcc::Array(vals)
-            }
-            DremelAggKind::ArraySorted { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
-                let mut vals = match v {
-                    JsonValue::Array(a) => a,
-                    _ => Vec::new(),
-                };
-                vals.sort_by(cell_sort_cmp);
-                if vals.len() > cap {
-                    vals.truncate(cap);
-                }
-                DremelAcc::Array(vals)
-            }
-            DremelAggKind::ForEach(_) => {
-                let cells = match v {
-                    JsonValue::Array(a) => a,
-                    _ => Vec::new(),
-                };
-                DremelAcc::ForEachCells(cells)
-            }
-            DremelAggKind::ArrayUniq { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
                 let mut vals = Vec::new();
-                let mut seen = HashSet::new();
-                if let JsonValue::Array(arr) = v {
-                    for item in arr {
-                        if vals.len() >= cap {
+                if let JsonValue::Array(a) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in a {
+                        if let Some(cap) = limit
+                            && vals.len() >= cap
+                        {
                             break;
                         }
                         if matches!(item, JsonValue::Null) {
                             continue;
                         }
-                        if seen.insert(item.to_canonical_string()) {
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(&item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return DremelAcc::Array(Vec::new());
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        vals.push(item);
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::Array(Vec::new());
+                    }
+                }
+                DremelAcc::Array(vals)
+            }
+            DremelAggKind::ExactUnboundedArray => {
+                let mut vals = Vec::new();
+                if let JsonValue::Array(a) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in a {
+                        if matches!(item, JsonValue::Null)
+                            || matches!(item, JsonValue::Float(f) if !f.is_finite())
+                        {
+                            continue;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(&item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return DremelAcc::Array(Vec::new());
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        vals.push(item);
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::Array(Vec::new());
+                    }
+                }
+                DremelAcc::Array(vals)
+            }
+            DremelAggKind::ArraySorted { limit } => {
+                let mut vals = Vec::new();
+                if let JsonValue::Array(a) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in a {
+                        if matches!(item, JsonValue::Null) {
+                            continue;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(&item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return DremelAcc::Array(Vec::new());
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        vals.push(item);
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::Array(Vec::new());
+                    }
+                }
+                vals.sort_by(cell_sort_cmp);
+                if let Some(cap) = limit
+                    && vals.len() > cap
+                {
+                    if let Some(b) = budget {
+                        let mut dropped_bytes = 0usize;
+                        for dropped in &vals[cap..] {
+                            dropped_bytes =
+                                dropped_bytes.saturating_add(dremel_json_value_mem_bytes(dropped));
+                        }
+                        b.release(dropped_bytes);
+                    }
+                    vals.truncate(cap);
+                }
+                DremelAcc::Array(vals)
+            }
+            DremelAggKind::ForEach(op) => {
+                let mut cells = match v {
+                    JsonValue::Array(a) => a,
+                    _ => Vec::new(),
+                };
+                if let ForEachOp::Sorted { limit } = op {
+                    for cell in &mut cells {
+                        if let JsonValue::Array(arr) = cell {
+                            arr.retain(|item| !matches!(item, JsonValue::Null));
+                            arr.sort_by(cell_sort_cmp);
+                            if let Some(cap) = limit
+                                && arr.len() > cap
+                            {
+                                arr.truncate(cap);
+                            }
+                        }
+                    }
+                }
+                if let Some(b) = budget {
+                    let mut total = 0usize;
+                    for cell in &cells {
+                        total = total.saturating_add(dremel_json_value_mem_bytes(cell));
+                    }
+                    if !b.reserve(total) {
+                        return DremelAcc::ForEachCells(Vec::new());
+                    }
+                }
+                DremelAcc::ForEachCells(cells)
+            }
+            DremelAggKind::ArrayUniq { limit } => {
+                let mut vals = Vec::new();
+                let mut seen = HashSet::new();
+                if let JsonValue::Array(arr) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in arr {
+                        if let Some(cap) = limit
+                            && vals.len() >= cap
+                        {
+                            break;
+                        }
+                        if matches!(item, JsonValue::Null) {
+                            continue;
+                        }
+                        let key = distinct_val_key(&item);
+                        if !seen.contains(&key) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(dremel_distinct_key_mem_bytes(&key))
+                                .saturating_add(dremel_json_value_mem_bytes(&item));
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return DremelAcc::ArrayUniq {
+                                        vals: Vec::new(),
+                                        seen: HashSet::new(),
+                                    };
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
+                            seen.insert(key);
                             vals.push(item);
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::ArrayUniq {
+                            vals: Vec::new(),
+                            seen: HashSet::new(),
+                        };
                     }
                 }
                 DremelAcc::ArrayUniq { vals, seen }
             }
             DremelAggKind::FreqMap => {
-                let mut freq = HashMap::new();
+                let mut freq: HashMap<String, u64> = HashMap::new();
                 if let JsonValue::Object(map) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for (k, cnt_v) in map {
                         if let Some(c) = cnt_v.as_i64()
                             && c > 0
                         {
-                            *freq.entry(k).or_insert(0) += c as u64;
+                            if let Some(cur) = freq.get_mut(k.as_str()) {
+                                *cur = cur.saturating_add(c as u64);
+                            } else {
+                                batch_bytes = batch_bytes
+                                    .saturating_add(std::mem::size_of::<String>())
+                                    .saturating_add(k.len())
+                                    .saturating_add(16);
+                                batch_cnt += 1;
+                                if batch_cnt >= 256 {
+                                    if let Some(b) = budget
+                                        && !b.reserve(batch_bytes)
+                                    {
+                                        return DremelAcc::FreqMap(HashMap::new());
+                                    }
+                                    batch_bytes = 0;
+                                    batch_cnt = 0;
+                                }
+                                freq.insert(k, c as u64);
+                            }
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::FreqMap(HashMap::new());
                     }
                 }
                 DremelAcc::FreqMap(freq)
@@ -21954,7 +24784,11 @@ impl DremelAcc {
         }
     }
 
-    fn from_dremel_cell_owned(kind: DremelAggKind, cell: DremelCell) -> Self {
+    fn from_dremel_cell_owned(
+        kind: DremelAggKind,
+        cell: DremelCell,
+        budget: Option<&DremelMemBudget>,
+    ) -> Self {
         match (kind, cell) {
             (DremelAggKind::Hll, DremelCell::Hll(sk)) => DremelAcc::Hll(sk),
             (DremelAggKind::DdSketch, DremelCell::Dd(sk)) => DremelAcc::Dd(sk),
@@ -21962,7 +24796,7 @@ impl DremelAcc {
                 set: HashSet::new(),
                 hll: Some(sk),
             },
-            (k, DremelCell::Json(v)) => Self::from_cell_owned(k, v),
+            (k, DremelCell::Json(v)) => Self::from_cell_owned(k, v, budget),
             (k, _) => Self::zero_for_kind(k),
         }
     }
@@ -22062,6 +24896,11 @@ impl DremelAcc {
                 set: HashSet::new(),
                 hll: None,
             },
+            DremelAggKind::ExactUniqValues => DremelAcc::ExactUniqValues {
+                vals: Vec::new(),
+                seen: HashSet::new(),
+            },
+            DremelAggKind::MvStateMerge => DremelAcc::MvState(MvStateAcc::Empty),
             DremelAggKind::DdSketch => DremelAcc::Dd(Box::new(DdSketch::new(0.01))),
             DremelAggKind::WeightedPairs => DremelAcc::WeightedPairs(BTreeMap::new()),
             DremelAggKind::ChanVar { .. } => DremelAcc::ChanVar {
@@ -22116,6 +24955,8 @@ impl DremelAcc {
                 Some(h) => JsonValue::Int(h.estimate() as i64),
                 None => JsonValue::Int(set.len() as i64),
             },
+            DremelAcc::ExactUniqValues { vals, .. } => JsonValue::Array(vals.clone()),
+            DremelAcc::MvState(ms) => ms.to_wire_json(),
             DremelAcc::Dd(d) => JsonValue::String(d.to_wire_b64()),
             DremelAcc::WeightedPairs(m) => JsonValue::Array(
                 m.values()
@@ -22156,6 +24997,8 @@ impl DremelAcc {
                 Some(h) => JsonValue::Int(h.estimate() as i64),
                 None => JsonValue::Int(set.len() as i64),
             },
+            DremelAcc::ExactUniqValues { vals, .. } => JsonValue::Array(vals),
+            DremelAcc::MvState(ms) => ms.to_wire_json(),
             DremelAcc::Dd(d) => JsonValue::String(d.to_wire_b64()),
             DremelAcc::WeightedPairs(m) => JsonValue::Array(
                 m.into_values()
@@ -22199,6 +25042,35 @@ enum FinalColSpec {
     HllCount {
         name: String,
         map_idx: usize,
+    },
+    HllSketch {
+        name: String,
+        map_idx: usize,
+    },
+    SumOrZero {
+        name: String,
+        map_idx: usize,
+        val_expr: Option<crate::query::ast::Expr>,
+        int_zero: bool,
+    },
+    SumDistinct {
+        name: String,
+        map_idx: usize,
+    },
+    AvgDistinct {
+        name: String,
+        map_idx: usize,
+    },
+    StringJoinDistinct {
+        name: String,
+        map_idx: usize,
+        sep: String,
+    },
+    MvStateMerge {
+        name: String,
+        map_idx: usize,
+        merge_fn: String,
+        q_params: Vec<f64>,
     },
     Quantile {
         name: String,
@@ -22286,6 +25158,12 @@ impl FinalColSpec {
             FinalColSpec::Direct { name, .. }
             | FinalColSpec::Avg { name, .. }
             | FinalColSpec::HllCount { name, .. }
+            | FinalColSpec::HllSketch { name, .. }
+            | FinalColSpec::SumOrZero { name, .. }
+            | FinalColSpec::SumDistinct { name, .. }
+            | FinalColSpec::AvgDistinct { name, .. }
+            | FinalColSpec::StringJoinDistinct { name, .. }
+            | FinalColSpec::MvStateMerge { name, .. }
             | FinalColSpec::Quantile { name, .. }
             | FinalColSpec::Quantiles { name, .. }
             | FinalColSpec::Variance { name, .. }
@@ -22322,6 +25200,9 @@ struct NumericComparisons {
 
 struct DremelPlan {
     numeric: NumericComparisons,
+    mem_budget: DremelMemBudget,
+    merge_error: std::sync::OnceLock<String>,
+    uses_internal_mv_state_merge: bool,
     map_sql: String,
     map_kinds: Vec<DremelAggKind>,
     final_specs: Vec<FinalColSpec>,
@@ -22331,8 +25212,101 @@ struct DremelPlan {
     /// Lookup from canonical group-key expression SQL / alias -> `map_idx` for post-agg expressions.
     group_key_map: Vec<(String, usize)>,
     has_group_by: bool,
+    allow_mv_state: bool,
     late_payload: Option<LatePayloadPass>,
     sql_dialect: crate::query::lexer::SqlDialect,
+}
+
+fn sql_ident_needs_quoting(seg: &str) -> bool {
+    if seg.is_empty() {
+        return true;
+    }
+    let bytes = seg.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return true;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+    {
+        return true;
+    }
+    if crate::query::parser::is_clause_keyword(seg) {
+        return true;
+    }
+    matches!(
+        seg.to_ascii_uppercase().as_str(),
+        "SELECT"
+            | "DISTINCT"
+            | "ALL"
+            | "AS"
+            | "ASC"
+            | "DESC"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "CASE"
+            | "CAST"
+            | "NOT"
+            | "IS"
+            | "IN"
+            | "BETWEEN"
+            | "LIKE"
+            | "ILIKE"
+            | "SIMILAR"
+            | "TO"
+            | "ESCAPE"
+            | "EXISTS"
+            | "ANY"
+            | "SOME"
+            | "ARRAY"
+            | "INTERVAL"
+            | "EXTRACT"
+            | "POSITION"
+            | "SUBSTRING"
+            | "SUBSTR"
+            | "NULLS"
+            | "GLOBAL"
+    )
+}
+
+fn format_sql_ident(ident: &str) -> String {
+    if ident == "*" {
+        return "*".to_string();
+    }
+    if sql_ident_needs_quoting(ident) {
+        format!("`{}`", ident.replace('`', "``"))
+    } else {
+        ident.to_string()
+    }
+}
+
+fn format_sql_column_ref(col: &str) -> String {
+    if col.contains('.') {
+        col.split('.')
+            .map(format_sql_ident)
+            .collect::<Vec<_>>()
+            .join(".")
+    } else {
+        format_sql_ident(col)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprFormatMode {
+    /// Executable SQL forwarded to shards: quotes identifiers that need backticks so
+    /// shards re-parse keyword / special-character column references as `Expr::Column`.
+    Sql,
+    /// Unquoted display / output-header label matching `dev` and single-shard column names.
+    Label,
+}
+
+fn format_expr_label(e: &crate::query::ast::Expr) -> Option<String> {
+    format_expr_with_mode(
+        e,
+        crate::query::lexer::SqlDialect::Standard,
+        ExprFormatMode::Label,
+    )
 }
 
 fn format_expr_sql(e: &crate::query::ast::Expr) -> Option<String> {
@@ -22343,9 +25317,21 @@ fn format_expr_sql_with_dialect(
     e: &crate::query::ast::Expr,
     dialect: crate::query::lexer::SqlDialect,
 ) -> Option<String> {
+    format_expr_with_mode(e, dialect, ExprFormatMode::Sql)
+}
+
+fn format_expr_with_mode(
+    e: &crate::query::ast::Expr,
+    dialect: crate::query::lexer::SqlDialect,
+    mode: ExprFormatMode,
+) -> Option<String> {
     use crate::query::ast::{BinOp, Expr, Literal};
+    let fmt_col = |c: &str| match mode {
+        ExprFormatMode::Sql => format_sql_column_ref(c),
+        ExprFormatMode::Label => c.to_string(),
+    };
     match e {
-        Expr::Column(c) => Some(c.clone()),
+        Expr::Column(c) => Some(fmt_col(c)),
         Expr::Literal(lit) => Some(match lit {
             Literal::Null => "NULL".into(),
             Literal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
@@ -22363,23 +25349,29 @@ fn format_expr_sql_with_dialect(
             // a custom table's own `Map` column of that name. A shard on an earlier release
             // parses `attrs_string['k']` as the same span lookup as `attributes->'k'`.
             Some(match source_column.written_column(column) {
-                Some(written) => format!("{written}[{key}]"),
-                None => format!("{column}->{key}"),
+                Some(written) => format!("{}[{key}]", fmt_col(&written)),
+                None => format!("{}->{key}", fmt_col(column)),
             })
         }
         Expr::CountDistinct(inner) => Some(format!(
             "COUNT(DISTINCT {})",
-            format_expr_sql_with_dialect(inner, dialect)?
+            format_expr_with_mode(inner, dialect, mode)?
         )),
         Expr::Function { name, args } => {
             let mut parts = Vec::with_capacity(args.len());
             for a in args {
-                parts.push(format_expr_sql_with_dialect(a, dialect)?);
+                parts.push(format_expr_with_mode(a, dialect, mode)?);
             }
             Some(format!("{name}({})", parts.join(", ")))
         }
-        Expr::UnaryNeg(inner) => Some(format!("-({})", format_expr_sql_with_dialect(inner, dialect)?)),
-        Expr::Not(inner) => Some(format!("NOT ({})", format_expr_sql_with_dialect(inner, dialect)?)),
+        Expr::UnaryNeg(inner) => Some(format!(
+            "-({})",
+            format_expr_with_mode(inner, dialect, mode)?
+        )),
+        Expr::Not(inner) => Some(format!(
+            "NOT ({})",
+            format_expr_with_mode(inner, dialect, mode)?
+        )),
         // `mapContains(attrs_string, 'k')` renders as written, so a shard binds it to a custom
         // table's own `Map` column as `mapContains`, not as the subscript `attrs_string['k']`.
         Expr::IsNull {
@@ -22401,18 +25393,21 @@ fn format_expr_sql_with_dialect(
             };
             let key = sql_quote_string_literal_for_dialect(path, dialect);
             Some(match source_column.written_column(column) {
-                Some(written) => format!("mapContains({written}, {key})"),
-                None => format!("({column}->{key} IS NOT NULL)"),
+                Some(written) => format!("mapContains({}, {key})", fmt_col(&written)),
+                None => format!("({}->{key} IS NOT NULL)", fmt_col(column)),
             })
         }
         Expr::IsNull { expr, negated } => Some(if *negated {
-            format!("({} IS NOT NULL)", format_expr_sql_with_dialect(expr, dialect)?)
+            format!(
+                "({} IS NOT NULL)",
+                format_expr_with_mode(expr, dialect, mode)?
+            )
         } else {
-            format!("({} IS NULL)", format_expr_sql_with_dialect(expr, dialect)?)
+            format!("({} IS NULL)", format_expr_with_mode(expr, dialect, mode)?)
         }),
         Expr::Cast { expr, target_type } => Some(format!(
             "CAST({} AS {target_type})",
-            format_expr_sql_with_dialect(expr, dialect)?
+            format_expr_with_mode(expr, dialect, mode)?
         )),
         Expr::Binary { left, op, right } => {
             let op_s = match op {
@@ -22441,23 +25436,31 @@ fn format_expr_sql_with_dialect(
             };
             Some(format!(
                 "({} {op_s} {})",
-                format_expr_sql_with_dialect(left, dialect)?,
-                format_expr_sql_with_dialect(right, dialect)?
+                format_expr_with_mode(left, dialect, mode)?,
+                format_expr_with_mode(right, dialect, mode)?
             ))
         }
         Expr::InList { expr, list } => {
-            let lhs = format_expr_sql_with_dialect(expr, dialect)?;
+            let lhs = format_expr_with_mode(expr, dialect, mode)?;
             let mut vals = Vec::with_capacity(list.len());
             for v in list {
-                vals.push(format_expr_sql_with_dialect(&Expr::Literal(v.clone()), dialect)?);
+                vals.push(format_expr_with_mode(
+                    &Expr::Literal(v.clone()),
+                    dialect,
+                    mode,
+                )?);
             }
             Some(format!("({lhs} IN ({}))", vals.join(", ")))
         }
         Expr::NotInList { expr, list } => {
-            let lhs = format_expr_sql_with_dialect(expr, dialect)?;
+            let lhs = format_expr_with_mode(expr, dialect, mode)?;
             let mut vals = Vec::with_capacity(list.len());
             for v in list {
-                vals.push(format_expr_sql_with_dialect(&Expr::Literal(v.clone()), dialect)?);
+                vals.push(format_expr_with_mode(
+                    &Expr::Literal(v.clone()),
+                    dialect,
+                    mode,
+                )?);
             }
             Some(format!("({lhs} NOT IN ({}))", vals.join(", ")))
         }
@@ -22470,9 +25473,9 @@ fn format_expr_sql_with_dialect(
             let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
             Some(format!(
                 "({} {kw} {} AND {})",
-                format_expr_sql_with_dialect(expr, dialect)?,
-                format_expr_sql_with_dialect(low, dialect)?,
-                format_expr_sql_with_dialect(high, dialect)?
+                format_expr_with_mode(expr, dialect, mode)?,
+                format_expr_with_mode(low, dialect, mode)?,
+                format_expr_with_mode(high, dialect, mode)?
             ))
         }
         Expr::Case {
@@ -22482,17 +25485,20 @@ fn format_expr_sql_with_dialect(
         } => {
             let mut out = String::from("CASE");
             if let Some(op) = operand {
-                out.push_str(&format!(" {}", format_expr_sql_with_dialect(op, dialect)?));
+                out.push_str(&format!(" {}", format_expr_with_mode(op, dialect, mode)?));
             }
             for (c, v) in branches {
                 out.push_str(&format!(
                     " WHEN {} THEN {}",
-                    format_expr_sql_with_dialect(c, dialect)?,
-                    format_expr_sql_with_dialect(v, dialect)?
+                    format_expr_with_mode(c, dialect, mode)?,
+                    format_expr_with_mode(v, dialect, mode)?
                 ));
             }
             if let Some(el) = else_expr {
-                out.push_str(&format!(" ELSE {}", format_expr_sql_with_dialect(el, dialect)?));
+                out.push_str(&format!(
+                    " ELSE {}",
+                    format_expr_with_mode(el, dialect, mode)?
+                ));
             }
             out.push_str(" END");
             Some(out)
@@ -22522,6 +25528,7 @@ fn inject_extra_select_items_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut from_pos: Option<usize> = None;
     let mut i = 0usize;
@@ -22553,18 +25560,46 @@ fn inject_extra_select_items_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
-                let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
-                if prev_ws {
+                let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+                let prev_ok = i == 0 || (!is_ident(bytes[i - 1]) && bytes[i - 1] != b'.');
+                if prev_ok {
                     let rem = &trimmed[i..];
                     if rem.len() > 4
                         && rem[..4].eq_ignore_ascii_case("FROM")
-                        && rem.as_bytes()[4].is_ascii_whitespace()
+                        && !is_ident(rem.as_bytes()[4])
                     {
                         from_pos = Some(i);
                         break;
@@ -22576,12 +25611,22 @@ fn inject_extra_select_items_with_dialect(
         i += 1;
     }
     let pos = from_pos?;
-    Some(format!(
-        "{}, {} {}",
-        trimmed[..pos].trim_end(),
-        extras.join(", "),
-        &trimmed[pos..]
-    ))
+    let prefix = &trimmed[..pos];
+    let trimmed_prefix = prefix.trim_end();
+    let has_trailing_nl = prefix[trimmed_prefix.len()..].contains('\n');
+    if has_trailing_nl {
+        Some(format!(
+            "{trimmed_prefix}\n, {} {}",
+            extras.join(", "),
+            &trimmed[pos..]
+        ))
+    } else {
+        Some(format!(
+            "{trimmed_prefix}, {} {}",
+            extras.join(", "),
+            &trimmed[pos..]
+        ))
+    }
 }
 
 /// Canonicalize an AST expression into a deterministic lookup key that lowercases SQL identifiers
@@ -22769,6 +25814,8 @@ fn canonical_agg_fn_name(name: &str) -> String {
         "ANY_LAST" => "ANYLAST".into(),
         "ANY_LAST_IF" => "ANYLASTIF".into(),
         "GROUP_CONCAT" => "STRING_AGG".into(),
+        "ARG_MAX_MERGE" => "ARGMAXMERGE".into(),
+        "ARG_MIN_MERGE" => "ARGMINMERGE".into(),
         _ => up,
     }
 }
@@ -22797,6 +25844,7 @@ fn extract_from_to_where_slice_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut from_pos: Option<usize> = None;
     let mut end_pos = trimmed.len();
@@ -22829,9 +25877,21 @@ fn extract_from_to_where_slice_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -22909,6 +25969,8 @@ fn register_dremel_leaf_agg(
     map_dedup: &mut HashMap<String, usize>,
     having_aggs: &mut Vec<(String, FinalColSpec)>,
     sql_dialect: crate::query::lexer::SqlDialect,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
 ) -> Option<FinalColSpec> {
     use crate::query::ast::{Expr, Literal};
     let format_expr_sql = |e: &Expr| format_expr_sql_with_dialect(e, sql_dialect);
@@ -23095,6 +26157,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let level = crate::eval::stats::quantile_exact_ch_level(q_raw);
                 let arg_sql = format_expr_sql(&args[1])?;
                 let arg_key = canonical_expr_key(&args[1])?;
@@ -23124,6 +26189,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let q_pct = if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw };
                 let arg_sql = format_expr_sql(&args[1])?;
                 let arg_key = canonical_expr_key(&args[1])?;
@@ -23188,6 +26256,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     levels.push(crate::eval::stats::quantile_exact_ch_level(q_raw));
                 }
                 let val_arg = args.last()?;
@@ -23221,6 +26292,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     q_pcts.push(if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw });
                 }
                 let val_arg = args.last()?;
@@ -23252,6 +26326,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let level = crate::eval::stats::quantile_exact_ch_level(q_raw);
                 let val_sql = format_expr_sql(&args[1])?;
                 let cond_sql = format_expr_sql(&args[2])?;
@@ -23287,6 +26364,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let q_pct = if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw };
                 let val_sql = format_expr_sql(&args[1])?;
                 let cond_sql = format_expr_sql(&args[2])?;
@@ -23322,6 +26402,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     levels.push(crate::eval::stats::quantile_exact_ch_level(q_raw));
                 }
                 let val_arg = &args[args.len() - 2];
@@ -23362,6 +26445,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     q_pcts.push(if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw });
                 }
                 let val_arg = &args[args.len() - 2];
@@ -23594,13 +26680,11 @@ fn register_dremel_leaf_agg(
                 let val_arg = args.first()?;
                 let val_sql = format_expr_sql(val_arg)?;
                 let val_key = canonical_expr_key(val_arg)?;
-                let sep = args
-                    .get(1)
-                    .and_then(|a| match a {
-                        Expr::Literal(Literal::Str(s)) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| ",".into());
+                let sep = match args.get(1) {
+                    None => ",".into(),
+                    Some(Expr::Literal(Literal::Str(s))) => s.clone(),
+                    Some(_) => return None,
+                };
                 let map_idx = push_or_reuse_map_item(
                     format!("sagg:{val_key}"),
                     format!("GROUPARRAY({val_sql}) AS __tdb_sagg_{seq}"),
@@ -23618,6 +26702,350 @@ fn register_dremel_leaf_agg(
                     && !having_aggs.iter().any(|(k, _)| k == &key)
                 {
                     having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "STRING_AGG_DISTINCT" => {
+                if args.is_empty() || args.len() > 2 {
+                    return None;
+                }
+                let val_arg = args.first()?;
+                let val_sql = format_expr_sql(val_arg)?;
+                let val_key = canonical_expr_key(val_arg)?;
+                let sep = match args.get(1) {
+                    None => ",".into(),
+                    Some(Expr::Literal(Literal::Str(s))) => s.clone(),
+                    Some(_) => return None,
+                };
+                let map_idx = push_or_reuse_map_item(
+                    format!("uvals:{val_key}"),
+                    format!("GROUPUNIQARRAY({val_sql}) AS __tdb_saggd_{seq}"),
+                    DremelAggKind::ExactUniqValues,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::StringJoinDistinct {
+                    name: col_name,
+                    map_idx,
+                    sep,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "SUM_DISTINCT" | "SUM_DISTINCT_IF" | "AVG_DISTINCT" | "AVG_DISTINCT_IF" => {
+                let is_if = name.ends_with("_IF");
+                let is_avg = name.starts_with("AVG");
+                if args.len() != if is_if { 2 } else { 1 } {
+                    return None;
+                }
+                let val_sql = format_expr_sql(&args[0])?;
+                let val_key = canonical_expr_key(&args[0])?;
+                let (dedup_key, sql_item) = if is_if {
+                    let cond_sql = format_expr_sql(&args[1])?;
+                    let cond_key = canonical_expr_key(&args[1])?;
+                    (
+                        format!("uvals_if:{val_key}:{cond_key}"),
+                        format!("GROUPUNIQARRAYIF({val_sql}, {cond_sql}) AS __tdb_distif_{seq}"),
+                    )
+                } else {
+                    (
+                        format!("uvals:{val_key}"),
+                        format!("GROUPUNIQARRAY({val_sql}) AS __tdb_dist_{seq}"),
+                    )
+                };
+                let map_idx = push_or_reuse_map_item(
+                    dedup_key,
+                    sql_item,
+                    DremelAggKind::ExactUniqValues,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = if is_avg {
+                    FinalColSpec::AvgDistinct {
+                        name: col_name,
+                        map_idx,
+                    }
+                } else {
+                    FinalColSpec::SumDistinct {
+                        name: col_name,
+                        map_idx,
+                    }
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "PASS_TOTAL" | "PASS_COUNT" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let arg_sql = format_expr_sql(&args[0])?;
+                let arg_key = canonical_expr_key(&args[0])?;
+                let prefix = if name == "PASS_TOTAL" { "pk_tot" } else { "pk_pass" };
+                let map_idx = push_or_reuse_map_item(
+                    format!("{prefix}:{arg_key}"),
+                    format!("{name}({arg_sql}) AS __tdb_{prefix}_{seq}"),
+                    DremelAggKind::Count,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::Direct {
+                    name: col_name,
+                    map_idx,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "HLL_SKETCH" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let arg_sql = format_expr_sql(&args[0])?;
+                let arg_key = canonical_expr_key(&args[0])?;
+                let map_idx = push_or_reuse_map_item(
+                    format!("hll:{arg_key}"),
+                    format!("HLL_SKETCH({arg_sql}) AS __tdb_hll_{seq}"),
+                    DremelAggKind::Hll,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::HllSketch {
+                    name: col_name,
+                    map_idx,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "DDSKETCH" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let arg_sql = format_expr_sql(&args[0])?;
+                let arg_key = canonical_expr_key(&args[0])?;
+                let map_idx = push_or_reuse_map_item(
+                    format!("dds:{arg_key}"),
+                    format!("DDSKETCH({arg_sql}) AS __tdb_dds_{seq}"),
+                    DremelAggKind::DdSketch,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::Direct {
+                    name: col_name,
+                    map_idx,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "EXACT_DISTINCT_SET" | "TOPK_COUNTS" | "WEIGHTED_PAIRS" => {
+                let expr_sql = format_expr_sql(expr)?;
+                let agg_key = normalize_agg_key(name, args)?;
+                let kind = match name.as_str() {
+                    "EXACT_DISTINCT_SET" => {
+                        if args.is_empty() || args.len() > 2 {
+                            return None;
+                        }
+                        DremelAggKind::ExactUniqValues
+                    }
+                    "TOPK_COUNTS" => {
+                        if args.is_empty() || args.len() > 2 {
+                            return None;
+                        }
+                        DremelAggKind::FreqMap
+                    }
+                    _ => {
+                        if args.len() < 2 || args.len() > 3 {
+                            return None;
+                        }
+                        DremelAggKind::WeightedPairs
+                    }
+                };
+                let map_idx = push_or_reuse_map_item(
+                    format!("rawagg:{agg_key}"),
+                    format!("{expr_sql} AS __tdb_raw_{seq}"),
+                    kind,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::Direct {
+                    name: col_name,
+                    map_idx,
+                };
+                if !having_aggs.iter().any(|(k, _)| k == &agg_key) {
+                    having_aggs.push((agg_key, spec.clone()));
+                }
+                Some(spec)
+            }
+            _ if is_mv_merge_agg_name(name.as_str()) => {
+                let is_merge_if = name.ends_with("MERGEIF");
+                let (eff_args, cond_opt) = if is_merge_if {
+                    if args.len() < 2 {
+                        return None;
+                    }
+                    (&args[..args.len() - 1], args.last())
+                } else {
+                    (args.as_slice(), None)
+                };
+                let is_q = is_quantile_merge_agg_name(name.as_str());
+                let (q_params, col_arg) = if is_q && eff_args.len() >= 2 {
+                    let mut qs = Vec::with_capacity(eff_args.len() - 1);
+                    for p in &eff_args[..eff_args.len() - 1] {
+                        let q_raw = match p {
+                            Expr::Literal(Literal::Float(f)) => *f,
+                            Expr::Literal(Literal::Int(i)) => *i as f64,
+                            _ => return None,
+                        };
+                        if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                            return None;
+                        }
+                        qs.push(q_raw);
+                    }
+                    (qs, eff_args.last()?)
+                } else if eff_args.len() == 1 {
+                    (Vec::new(), &eff_args[0])
+                } else {
+                    return None;
+                };
+                if !allow_internal_mv_state_merge {
+                    // Legacy mixed-version fallback: only associative plain-leaf `*Merge`
+                    // combinators can be reduced safely from native shard `*Merge` outputs.
+                    let (kind, use_sum_or_zero) = match name.as_str() {
+                        "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" => {
+                            (DremelAggKind::Count, false)
+                        }
+                        "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => (DremelAggKind::Sum, true),
+                        "MINMERGE" | "MINIFMERGE" => (DremelAggKind::Min, false),
+                        "MAXMERGE" | "MAXIFMERGE" => (DremelAggKind::Max, false),
+                        _ => return None,
+                    };
+                    let expr_sql = format_expr_sql(expr)?;
+                    let agg_key = normalize_agg_key(name, args)?;
+                    let map_idx = push_or_reuse_map_item(
+                        format!("mvm_legacy:{agg_key}"),
+                        format!("{expr_sql} AS __tdb_mvm_{seq}"),
+                        kind,
+                        map_items,
+                        map_kinds,
+                        map_dedup,
+                    );
+                    let spec = if use_sum_or_zero {
+                        FinalColSpec::SumOrZero {
+                            name: col_name,
+                            map_idx,
+                            val_expr: None,
+                            int_zero: false,
+                        }
+                    } else {
+                        FinalColSpec::Direct {
+                            name: col_name,
+                            map_idx,
+                        }
+                    };
+                    if !having_aggs.iter().any(|(k, _)| k == &agg_key) {
+                        having_aggs.push((agg_key, spec.clone()));
+                    }
+                    return Some(spec);
+                }
+                let col_sql = format_expr_sql(col_arg)?;
+                let col_key = canonical_expr_key(col_arg)?;
+                let (dedup_key, sql_item) = if let Some(cond) = cond_opt {
+                    let cond_sql = format_expr_sql(cond)?;
+                    let cond_key = canonical_expr_key(cond)?;
+                    (
+                        format!("mvm:{name}:{col_key}:{cond_key}"),
+                        format!(
+                            "__MV_STATE_MERGE__('{name}', {col_sql}, {cond_sql}) AS __tdb_mvm_{seq}"
+                        ),
+                    )
+                } else {
+                    (
+                        format!("mvm:{name}:{col_key}"),
+                        format!("__MV_STATE_MERGE__('{name}', {col_sql}) AS __tdb_mvm_{seq}"),
+                    )
+                };
+                let map_idx = push_or_reuse_map_item(
+                    dedup_key,
+                    sql_item,
+                    DremelAggKind::MvStateMerge,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::MvStateMerge {
+                    name: col_name,
+                    map_idx,
+                    merge_fn: name.clone(),
+                    q_params,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            _ if allow_mv_state && crate::query::executor::is_mv_state_function(name.as_str()) => {
+                let expr_sql = format_expr_sql(expr)?;
+                let agg_key = normalize_agg_key(name, args)?;
+                let (kind, use_sum_or_zero) = match name.as_str() {
+                    "COUNTSTATE" | "COUNTIFSTATE" | "COUNTSTATEIF" => (DremelAggKind::Count, false),
+                    "SUMSTATE" | "SUMIFSTATE" | "SUMSTATEIF" => (DremelAggKind::Sum, true),
+                    "MINSTATE" | "MINIFSTATE" | "MINSTATEIF" => (DremelAggKind::Min, false),
+                    "MAXSTATE" | "MAXIFSTATE" | "MAXSTATEIF" => (DremelAggKind::Max, false),
+                    _ => (DremelAggKind::MvStateMerge, false),
+                };
+                let sql_item = if let Some(al) = alias_opt {
+                    format!("{expr_sql} AS {al}")
+                } else {
+                    format!("{expr_sql} AS __tdb_st_{seq}")
+                };
+                let map_idx = push_or_reuse_map_item(
+                    format!("mvst:{agg_key}"),
+                    sql_item,
+                    kind,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = if use_sum_or_zero {
+                    FinalColSpec::SumOrZero {
+                        name: col_name,
+                        map_idx,
+                        val_expr: None,
+                        int_zero: false,
+                    }
+                } else {
+                    FinalColSpec::Direct {
+                        name: col_name,
+                        map_idx,
+                    }
+                };
+                if !having_aggs.iter().any(|(k, _)| k == &agg_key) {
+                    having_aggs.push((agg_key, spec.clone()));
                 }
                 Some(spec)
             }
@@ -23780,6 +27208,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let q_frac = if q_raw > 1.0 { q_raw / 100.0 } else { q_raw }.clamp(0.0, 1.0);
                 let val_sql = format_expr_sql(&args[1])?;
                 let w_sql = format_expr_sql(&args[2])?;
@@ -23832,6 +27263,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     q_fracs.push(if q_raw > 1.0 { q_raw / 100.0 } else { q_raw }.clamp(0.0, 1.0));
                 }
                 let val_arg = &args[args.len() - tail];
@@ -24106,23 +27540,27 @@ fn register_dremel_leaf_agg(
                 }
                 Some(spec)
             }
-            "COUNT" | "COUNTARRAY" | "COUNTMERGE" | "COUNTIFMERGE" | "SUM" | "SUMORNULL"
-            | "SUMORNULLIF" | "SUMIFORNULL" | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY"
-            | "SUMMERGE" | "SUMIFMERGE" | "MIN" | "MAX" | "MINIF" | "MIN_IF" | "MINORNULL"
-            | "MINORNULLIF" | "MINIFORNULL" | "MINARRAY" | "MINMERGE" | "MINIFMERGE" | "MAXIF"
-            | "MAX_IF" | "MAXORNULL" | "MAXORNULLIF" | "MAXIFORNULL" | "MAXARRAY" | "MAXMERGE"
-            | "MAXIFMERGE" | "COUNT_IF" | "COUNTIF" | "SUM_IF" | "SUMIF" | "ANY" | "ANYLAST"
-            | "ANY_LAST" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLASTIF" | "ANY_LAST_IF" => {
-                let expr_sql = format_expr_sql(expr)?;
+            "COUNT" | "COUNTARRAY" | "SUM" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
+            | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" | "MIN" | "MAX" | "MINIF" | "MIN_IF"
+            | "MINORNULL" | "MINORNULLIF" | "MINIFORNULL" | "MINARRAY" | "MAXIF" | "MAX_IF"
+            | "MAXORNULL" | "MAXORNULLIF" | "MAXIFORNULL" | "MAXARRAY" | "COUNT_IF" | "COUNTIF"
+            | "SUM_IF" | "SUMIF" | "ANY" | "ANYLAST" | "ANY_LAST" | "ANYHEAVY" | "ANYIF"
+            | "ANY_IF" | "ANYLASTIF" | "ANY_LAST_IF" => {
+                let is_sum_if_zero = matches!(name.as_str(), "SUM_IF" | "SUMIF");
+                let is_sum_kahan_if = name == "SUMKAHANIF";
+                let expr_sql = if is_sum_if_zero && args.len() == 2 {
+                    let val_sql = format_expr_sql(&args[0])?;
+                    let cond_sql = format_expr_sql(&args[1])?;
+                    format!("SUMORNULLIF({val_sql}, {cond_sql})")
+                } else {
+                    format_expr_sql(expr)?
+                };
                 let kind = match name.as_str() {
-                    "COUNT" | "COUNT_IF" | "COUNTIF" | "COUNTARRAY" | "COUNTMERGE"
-                    | "COUNTIFMERGE" => DremelAggKind::Count,
+                    "COUNT" | "COUNT_IF" | "COUNTIF" | "COUNTARRAY" => DremelAggKind::Count,
                     "SUM" | "SUM_IF" | "SUMIF" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
-                    | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" | "SUMMERGE" | "SUMIFMERGE" => {
-                        DremelAggKind::Sum
-                    }
+                    | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" => DremelAggKind::Sum,
                     "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" | "MINORNULLIF" | "MINIFORNULL"
-                    | "MINARRAY" | "MINMERGE" | "MINIFMERGE" => DremelAggKind::Min,
+                    | "MINARRAY" => DremelAggKind::Min,
                     "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => DremelAggKind::AnyVal,
                     "ANYLAST" | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF" => {
                         DremelAggKind::AnyLastVal
@@ -24140,6 +27578,13 @@ fn register_dremel_leaf_agg(
                         }
                     }
                     "SUM" => format!("sum:{}", canonical_expr_key(args.first()?)?),
+                    "SUM_IF" | "SUMIF" if args.len() == 2 => {
+                        format!(
+                            "sumif:{}:{}",
+                            canonical_expr_key(&args[0])?,
+                            canonical_expr_key(&args[1])?
+                        )
+                    }
                     _ => format!("leaf:{}", normalize_agg_key(name, args)?),
                 };
                 let sql_item = if let Some(al) = alias_opt {
@@ -24155,9 +27600,25 @@ fn register_dremel_leaf_agg(
                     map_kinds,
                     map_dedup,
                 );
-                let spec = FinalColSpec::Direct {
-                    name: col_name,
-                    map_idx,
+                let spec = if is_sum_if_zero && args.len() == 2 {
+                    FinalColSpec::SumOrZero {
+                        name: col_name,
+                        map_idx,
+                        val_expr: Some(args[0].clone()),
+                        int_zero: false,
+                    }
+                } else if is_sum_kahan_if {
+                    FinalColSpec::SumOrZero {
+                        name: col_name,
+                        map_idx,
+                        val_expr: None,
+                        int_zero: false,
+                    }
+                } else {
+                    FinalColSpec::Direct {
+                        name: col_name,
+                        map_idx,
+                    }
                 };
                 if let Some(key) = normalize_agg_key(name, args)
                     && !having_aggs.iter().any(|(k, _)| k == &key)
@@ -24172,6 +27633,7 @@ fn register_dremel_leaf_agg(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_dremel_expr_leaves(
     e: &crate::query::ast::Expr,
     map_items: &mut Vec<String>,
@@ -24179,6 +27641,8 @@ fn collect_dremel_expr_leaves(
     map_dedup: &mut HashMap<String, usize>,
     having_aggs: &mut Vec<(String, FinalColSpec)>,
     sql_dialect: crate::query::lexer::SqlDialect,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
 ) -> Option<()> {
     use crate::query::ast::Expr;
     match e {
@@ -24194,11 +27658,13 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             Some(())
         }
-        Expr::Function { name, args } if is_dremel_leaf_agg_name(name.as_str()) => {
+        Expr::Function { name, args } if is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state) => {
             let key = normalize_agg_key(name, args)?;
             if !having_aggs.iter().any(|(k, _)| k == &key) {
                 register_dremel_leaf_agg(
@@ -24210,6 +27676,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             Some(())
@@ -24223,6 +27691,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             Some(())
@@ -24235,6 +27705,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )?;
             collect_dremel_expr_leaves(
                 right,
@@ -24243,6 +27715,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )
         }
         Expr::Not(x)
@@ -24257,6 +27731,8 @@ fn collect_dremel_expr_leaves(
             map_dedup,
             having_aggs,
             sql_dialect,
+            allow_mv_state,
+            allow_internal_mv_state_merge,
         ),
         Expr::Between {
             expr, low, high, ..
@@ -24268,6 +27744,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )?;
             collect_dremel_expr_leaves(
                 low,
@@ -24276,6 +27754,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )?;
             collect_dremel_expr_leaves(
                 high,
@@ -24284,6 +27764,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )
         }
         Expr::Case {
@@ -24299,6 +27781,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             for (c, v) in branches {
@@ -24309,6 +27793,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
                 collect_dremel_expr_leaves(
                     v,
@@ -24317,6 +27803,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             if let Some(el) = else_expr {
@@ -24327,6 +27815,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             Some(())
@@ -24425,7 +27915,7 @@ fn detect_late_payload_plan(
 ) -> Option<(String, usize, HashSet<usize>)> {
     use crate::query::ast::{Expr, SelectItem};
     let lim = sel.limit?;
-    if lim == 0 || lim > 2000 || !sel.joins.is_empty() || sel.distinct {
+    if lim == 0 || lim > 2000 || !sel.joins.is_empty() || sel.distinct || sel.limit_by.is_some() {
         return None;
     }
     let raw_gbs: Vec<Expr> = if !sel.group_by_exprs.is_empty() {
@@ -24466,7 +27956,7 @@ fn detect_late_payload_plan(
     let Expr::Column(ref gb_col) = resolved_gb else {
         return None;
     };
-    let group_col_sql = gb_col.clone();
+    let group_col_sql = format_sql_column_ref(gb_col);
     // Group column must be directly projected so Pass-1 winning rows carry its value!
     let group_out_idx = sel.projections.iter().position(|p| match p {
         SelectItem::Expr {
@@ -24486,7 +27976,7 @@ fn detect_late_payload_plan(
             if let Some(a) = alias {
                 deferred_names.push(a.to_ascii_lowercase());
             }
-            if let Some(s) = format_expr_sql(expr) {
+            if let Some(s) = format_expr_label(expr) {
                 deferred_names.push(s.to_ascii_lowercase());
             }
         }
@@ -24535,13 +28025,29 @@ fn detect_late_payload_plan(
 }
 
 fn build_dremel_plan(sql_text: &str, sel: &crate::query::ast::SelectStmt) -> Option<DremelPlan> {
-    build_dremel_plan_with_dialect(sql_text, sel, crate::query::lexer::SqlDialect::Standard)
+    build_dremel_plan_with_dialect_ex(
+        sql_text,
+        sel,
+        crate::query::lexer::SqlDialect::Standard,
+        false,
+    )
 }
 
-fn build_dremel_plan_with_dialect(
+fn build_dremel_plan_with_dialect_ex(
     sql_text: &str,
     sel: &crate::query::ast::SelectStmt,
     sql_dialect: crate::query::lexer::SqlDialect,
+    allow_mv_state: bool,
+) -> Option<DremelPlan> {
+    build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, true)
+}
+
+fn build_dremel_plan_with_dialect_full(
+    sql_text: &str,
+    sel: &crate::query::ast::SelectStmt,
+    sql_dialect: crate::query::lexer::SqlDialect,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
 ) -> Option<DremelPlan> {
     use crate::query::ast::{Expr, SelectItem};
     let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
@@ -24578,15 +28084,22 @@ fn build_dremel_plan_with_dialect(
     } else {
         false
     };
+    let has_any_agg_proj = sel.projections.iter().any(|p| match p {
+        SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
+        _ => false,
+    });
     let needs_dremel = sel.having.is_some()
         || has_unprojected_gb
+        || (has_group_by && !has_any_agg_proj)
+        || (allow_mv_state && select_contains_mv_state(sel))
         || sel.projections.iter().any(|p| match p {
             SelectItem::Expr { expr, .. } => match expr {
                 Expr::CountDistinct(_) => true,
                 Expr::Function { name, .. } => {
-                    (is_dremel_leaf_agg_name(name.as_str())
+                    (is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
                         && !matches!(name.as_str(), "COUNT" | "SUM" | "MIN" | "MAX"))
-                        || (!is_dremel_leaf_agg_name(name.as_str()) && expr_contains_any_agg(expr))
+                        || (!is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
+                            && expr_contains_any_agg(expr))
                 }
                 other => expr_contains_any_agg(other),
             },
@@ -24612,7 +28125,7 @@ fn build_dremel_plan_with_dialect(
         };
         let col_name = alias
             .clone()
-            .or_else(|| format_expr_sql(expr))
+            .or_else(|| format_expr_label(expr))
             .unwrap_or_else(|| "expr".into());
         if let Some((_, _, ref defer_set)) = late_payload_info
             && defer_set.contains(&proj_idx)
@@ -24632,9 +28145,18 @@ fn build_dremel_plan_with_dialect(
             &mut map_dedup,
             &mut having_aggs,
             sql_dialect,
+            allow_mv_state,
+            allow_internal_mv_state_merge,
         ) {
             final_specs.push(spec);
         } else if expr_contains_any_agg(expr) {
+            // Fail-closed: if a leaf aggregate function was NOT handled by `register_dremel_leaf_agg`
+            // (e.g. bad argument shape or unsupported aggregate), do NOT pretend it's a post-scalar!
+            if let Expr::Function { name, .. } = expr
+                && is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
+            {
+                return None;
+            }
             // Post-aggregate expression (e.g. `CASE WHEN count() = 0 THEN 0.0 ELSE ... END`,
             // `avg(sc.value_num) * 100.0`, `COALESCE(P95(latency_ms), 0.0)`, `COUNT_IF(...) / greatest(count(), 1)`)
             collect_dremel_expr_leaves(
@@ -24644,6 +28166,8 @@ fn build_dremel_plan_with_dialect(
                 &mut map_dedup,
                 &mut having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )?;
             final_specs.push(FinalColSpec::PostExpr {
                 name: col_name,
@@ -24653,7 +28177,7 @@ fn build_dremel_plan_with_dialect(
             let expr_sql = format_expr_sql_with_dialect(expr, sql_dialect)?;
             let map_idx = map_items.len();
             if let Some(al) = alias {
-                map_items.push(format!("{expr_sql} AS {al}"));
+                map_items.push(format!("{expr_sql} AS {}", format_sql_ident(al)));
                 group_key_map.push((al.to_ascii_lowercase(), map_idx));
             } else {
                 map_items.push(expr_sql.clone());
@@ -24733,6 +28257,8 @@ fn build_dremel_plan_with_dialect(
             &mut map_dedup,
             &mut having_aggs,
             sql_dialect,
+            allow_mv_state,
+            allow_internal_mv_state_merge,
         )?;
     }
 
@@ -24742,6 +28268,7 @@ fn build_dremel_plan_with_dialect(
         format!(" GROUP BY {}", gb_sql_items.join(", "))
     };
     let map_sql = format!("SELECT {} {from_where_slice}{gb_clause}", map_items.join(", "));
+    let uses_internal_mv_state_merge = map_sql.contains("__MV_STATE_MERGE__(");
     let late_payload = late_payload_info.and_then(|(group_col_sql, group_out_idx, _)| {
         if deferred_payload_cols.is_empty() {
             None
@@ -24759,6 +28286,9 @@ fn build_dremel_plan_with_dialect(
             sources: crate::query::executor::ComparisonSources::for_select(sel),
             ..Default::default()
         },
+        mem_budget: DremelMemBudget::new(256 * 1024 * 1024),
+        merge_error: std::sync::OnceLock::new(),
+        uses_internal_mv_state_merge,
         map_sql,
         map_kinds,
         final_specs,
@@ -24766,6 +28296,7 @@ fn build_dremel_plan_with_dialect(
         having_aggs,
         group_key_map,
         has_group_by,
+        allow_mv_state,
         late_payload,
         sql_dialect,
     })
@@ -24781,6 +28312,7 @@ fn split_from_and_where_with_dialect(
     let bytes = from_where_slice.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -24811,9 +28343,21 @@ fn split_from_and_where_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -25072,8 +28616,20 @@ pub enum CoordinatorQueryPlanKind {
 pub fn validate_coordinator_multi_shard_sql(
     sql_text: &str,
 ) -> std::result::Result<CoordinatorQueryPlanKind, String> {
+    validate_coordinator_multi_shard_sql_depth(sql_text, false)
+}
+
+fn validate_coordinator_multi_shard_sql_depth(
+    sql_text: &str,
+    allow_mv_state: bool,
+) -> std::result::Result<CoordinatorQueryPlanKind, String> {
     let stmt = crate::query::parser::parse_query(sql_text)
         .map_err(|e| format!("SQL parse error: {e}"))?;
+    if stmt_contains_internal_dremel_agg(&stmt) {
+        return Err(
+            "internal distributed merge function cannot be called directly in user SQL".into(),
+        );
+    }
     let parsed_opt = Some(stmt.clone());
     if is_single_shard_metadata_sql(sql_text, &parsed_opt) {
         return Ok(CoordinatorQueryPlanKind::SingleShardMetadata);
@@ -25113,7 +28669,13 @@ pub fn validate_coordinator_multi_shard_sql(
         crate::query::ast::Statement::Stats => {
             Ok(CoordinatorQueryPlanKind::SimpleScatterGather { distinct: false })
         }
-        crate::query::ast::Statement::SetOp { .. } => {
+        crate::query::ast::Statement::SetOp { left, right, .. } => {
+            if !allow_mv_state && (stmt_contains_mv_state(&left) || stmt_contains_mv_state(&right))
+            {
+                return Err(
+                    "distributed scatter-gather rejects top-level *State combinators inside set operations".into(),
+                );
+            }
             Ok(CoordinatorQueryPlanKind::SimpleScatterGather { distinct: false })
         }
         crate::query::ast::Statement::Select(sel) => {
@@ -25121,21 +28683,35 @@ pub fn validate_coordinator_multi_shard_sql(
                 return Err(NODE_METADATA_SHARDED_SUBQUERY_MSG.into());
             }
             if can_exec_derived_subquery(&sel) {
+                if !allow_mv_state && select_contains_mv_state(&sel) {
+                    return Err(
+                        "distributed scatter-gather rejects top-level *State combinators".into(),
+                    );
+                }
+                validate_derived_outer_aggs(&sel).map_err(|(_, msg)| msg)?;
                 let inner_sql = extract_derived_subquery_sql(sql_text)
                     .ok_or_else(|| "failed to extract derived-table subquery SQL".to_string())?;
-                validate_coordinator_multi_shard_sql(&inner_sql)?;
+                validate_coordinator_multi_shard_sql_depth(&inner_sql, true)?;
                 return Ok(CoordinatorQueryPlanKind::DerivedSubquery);
             }
             let has_agg_or_gb = !sel.group_by.is_empty()
                 || !sel.group_by_exprs.is_empty()
+                || sel.having.is_some()
                 || sel.projections.iter().any(|p| match p {
                     crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
                     _ => false,
                 });
             let colocated_join = is_trace_colocated_join(&sel)
                 && !select_has_any_subquery(&sel)
-                && !select_has_unmergeable_cross_shard_ops(&sel)
-                && (!has_agg_or_gb || build_dremel_plan(sql_text, &sel).is_some());
+                && !select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state)
+                && (!has_agg_or_gb
+                    || build_dremel_plan_with_dialect_ex(
+                        sql_text,
+                        &sel,
+                        crate::query::lexer::SqlDialect::Standard,
+                        allow_mv_state,
+                    )
+                    .is_some());
             let can_shuffle_join =
                 !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(&sel);
             if can_shuffle_join {
@@ -25155,20 +28731,73 @@ pub fn validate_coordinator_multi_shard_sql(
             if can_shuffle_entity {
                 return Ok(CoordinatorQueryPlanKind::ShuffleEntity);
             }
-            if select_has_unmergeable_cross_shard_ops(&sel) {
+            if select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state) {
                 return Err(
-                    "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP".into(),
+                    "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate".into(),
                 );
             }
             if is_trace_colocated_group_by_topk(&sel) {
                 return Ok(CoordinatorQueryPlanKind::ColocatedTraceGroupByTopK);
             }
-            if let Some(plan) = build_dremel_plan(sql_text, &sel) {
+            if let Some(plan) = build_dremel_plan_with_dialect_ex(
+                sql_text,
+                &sel,
+                crate::query::lexer::SqlDialect::Standard,
+                allow_mv_state,
+            ) {
                 crate::query::parser::parse_query(&plan.map_sql)
                     .map_err(|e| format!("Dremel map_sql parse error ({e}): {}", plan.map_sql))?;
                 return Ok(CoordinatorQueryPlanKind::DremelMapReduce {
                     map_sql: plan.map_sql,
                 });
+            }
+            // Mirror live fail-closed invariant: if the query has aggregates or GROUP BY and
+            // neither Dremel nor simple associative merge accepts it, reject it.
+            if has_agg_or_gb {
+                let all_simple = !sel
+                    .projections
+                    .iter()
+                    .any(|p| matches!(p, crate::query::ast::SelectItem::Wildcard))
+                    && sel.projections.iter().all(|p| match p {
+                        crate::query::ast::SelectItem::Expr {
+                            expr: crate::query::ast::Expr::Function { name, args },
+                            ..
+                        } if !args.iter().any(expr_contains_any_agg) => {
+                            matches!(
+                                name.as_str(),
+                                "COUNT" | "COUNT_IF" | "COUNTIF" | "SUM" | "SUM_IF" | "SUMIF"
+                                    | "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" | "MAX" | "MAXIF"
+                                    | "MAX_IF" | "MAXORNULL" | "ANY" | "ANYHEAVY" | "ANYIF"
+                                    | "ANY_IF" | "ANYLAST" | "ANY_LAST" | "ANYLASTIF"
+                                    | "ANY_LAST_IF"
+                            ) || !expr_contains_any_agg(&crate::query::ast::Expr::Function {
+                                name: name.clone(),
+                                args: args.clone(),
+                            })
+                        }
+                        crate::query::ast::SelectItem::Expr { expr, .. } => {
+                            !expr_contains_any_agg(expr)
+                        }
+                        _ => false,
+                    });
+                let has_simple_agg = sel.projections.iter().any(|p| match p {
+                    crate::query::ast::SelectItem::Expr {
+                        expr: crate::query::ast::Expr::Function { name, .. },
+                        ..
+                    } => matches!(
+                        name.as_str(),
+                        "COUNT" | "COUNT_IF" | "COUNTIF" | "SUM" | "SUM_IF" | "SUMIF" | "MIN"
+                            | "MINIF" | "MIN_IF" | "MINORNULL" | "MAX" | "MAXIF" | "MAX_IF"
+                            | "MAXORNULL" | "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLAST"
+                            | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF"
+                    ),
+                    _ => false,
+                });
+                if !(all_simple && has_simple_agg) {
+                    return Err(
+                        "distributed scatter-gather cannot merge this aggregate or GROUP BY query across shards (fail-closed)".into(),
+                    );
+                }
             }
             Ok(CoordinatorQueryPlanKind::SimpleScatterGather {
                 distinct: sel.distinct,
@@ -25184,6 +28813,7 @@ fn seed_dremel_acc_cells(
     mut row: Vec<DremelCell>,
     col_kinds: &[DremelAggKind],
     has_cross_col_ref: bool,
+    budget: Option<&DremelMemBudget>,
 ) -> Vec<DremelAcc> {
     if row.len() < col_kinds.len() {
         row.resize_with(col_kinds.len(), || DremelCell::Json(JsonValue::Null));
@@ -25192,7 +28822,7 @@ fn seed_dremel_acc_cells(
         return row
             .into_iter()
             .zip(col_kinds.iter())
-            .map(|(cell, &k)| DremelAcc::from_dremel_cell_owned(k, cell))
+            .map(|(cell, &k)| DremelAcc::from_dremel_cell_owned(k, cell, budget))
             .collect();
     }
     // Pass 1: evaluate cross-column accumulators (`ChanVar`, `ArgExtreme`, `PebayCov`) on untouched `&row`.
@@ -25207,7 +28837,7 @@ fn seed_dremel_acc_cells(
         .zip(prebuilt.iter_mut())
         .map(|((cell, &k), slot)| {
             slot.take()
-                .unwrap_or_else(|| DremelAcc::from_dremel_cell_owned(k, cell))
+                .unwrap_or_else(|| DremelAcc::from_dremel_cell_owned(k, cell, budget))
         })
         .collect()
 }
@@ -25244,13 +28874,20 @@ fn merge_row_into_dremel_acc_cells(
     acc: &mut [DremelAcc],
     row: &[DremelCell],
     col_kinds: &[DremelAggKind],
+    budget: Option<&DremelMemBudget>,
 ) {
+    if budget.is_some_and(DremelMemBudget::is_exceeded) {
+        return;
+    }
     let cell_json = |idx: usize| -> &JsonValue {
         row.get(idx)
             .and_then(DremelCell::as_json)
             .unwrap_or(&JsonValue::Null)
     };
     for (ci, &k) in col_kinds.iter().enumerate() {
+        if budget.is_some_and(DremelMemBudget::is_exceeded) {
+            return;
+        }
         match k {
             DremelAggKind::GroupKey => continue,
             DremelAggKind::Hll => {
@@ -25303,6 +28940,8 @@ fn merge_row_into_dremel_acc_cells(
                             sk.merge(src);
                         }
                         Some(DremelCell::Json(JsonValue::Array(arr))) => {
+                            let mut batch_bytes = 0usize;
+                            let mut batch_cnt = 0usize;
                             for item in arr {
                                 let key: std::borrow::Cow<'_, str> = match item {
                                     JsonValue::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
@@ -25312,8 +28951,27 @@ fn merge_row_into_dremel_acc_cells(
                                 if let Some(ref mut sk) = *hll {
                                     sk.insert_bytes(key.as_bytes());
                                 } else if !set.contains(key.as_ref()) {
+                                    batch_bytes = batch_bytes
+                                        .saturating_add(std::mem::size_of::<String>())
+                                        .saturating_add(key.len());
+                                    batch_cnt += 1;
+                                    if batch_cnt >= 256 {
+                                        if let Some(b) = budget
+                                            && !b.reserve(batch_bytes)
+                                        {
+                                            return;
+                                        }
+                                        batch_bytes = 0;
+                                        batch_cnt = 0;
+                                    }
                                     set.insert(key.into_owned());
                                 }
+                            }
+                            if batch_bytes > 0
+                                && let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return;
                             }
                         }
                         Some(DremelCell::Json(JsonValue::String(s))) => {
@@ -25553,44 +29211,109 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::ArrayConcat { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
                 if let (DremelAcc::Array(dst), JsonValue::Array(src)) = (&mut acc[ci], incoming) {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in src {
-                        if dst.len() >= cap {
+                        if let Some(cap) = limit
+                            && dst.len() >= cap
+                        {
                             break;
                         }
-                        if !matches!(item, JsonValue::Null) {
-                            dst.push(item.clone());
+                        if matches!(item, JsonValue::Null) {
+                            continue;
                         }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return;
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        dst.push(item.clone());
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                 }
             }
             DremelAggKind::ExactUnboundedArray => {
                 if let (DremelAcc::Array(dst), JsonValue::Array(src)) = (&mut acc[ci], incoming) {
-                    dst.reserve(src.len());
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in src {
-                        if !matches!(item, JsonValue::Null)
-                            && !matches!(item, JsonValue::Float(f) if !f.is_finite())
+                        if matches!(item, JsonValue::Null)
+                            || matches!(item, JsonValue::Float(f) if !f.is_finite())
                         {
-                            dst.push(item.clone());
+                            continue;
                         }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return;
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        dst.push(item.clone());
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                 }
             }
             DremelAggKind::ArraySorted { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
                 if let (DremelAcc::Array(dst), JsonValue::Array(src)) = (&mut acc[ci], incoming) {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in src {
-                        if !matches!(item, JsonValue::Null) {
-                            dst.push(item.clone());
+                        if matches!(item, JsonValue::Null) {
+                            continue;
                         }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return;
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        dst.push(item.clone());
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                     dst.sort_by(cell_sort_cmp);
-                    if dst.len() > cap {
+                    if let Some(cap) = limit
+                        && dst.len() > cap
+                    {
+                        if let Some(b) = budget {
+                            let mut dropped_bytes = 0usize;
+                            for dropped in &dst[cap..] {
+                                dropped_bytes = dropped_bytes
+                                    .saturating_add(dremel_json_value_mem_bytes(dropped));
+                            }
+                            b.release(dropped_bytes);
+                        }
                         dst.truncate(cap);
                     }
                 }
@@ -25638,9 +29361,6 @@ fn merge_row_into_dremel_acc_cells(
                                 }
                             }
                             ForEachOp::Sorted { limit } => {
-                                let cap = limit
-                                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                                    .min(DREMEL_MAX_ARRAY_ELEMS);
                                 let mut cur = match std::mem::replace(
                                     &mut cells[pos],
                                     JsonValue::Null,
@@ -25649,14 +29369,48 @@ fn merge_row_into_dremel_acc_cells(
                                     _ => Vec::new(),
                                 };
                                 if let JsonValue::Array(more) = item {
-                                    cur.extend(
-                                        more.iter()
-                                            .filter(|v| !matches!(v, JsonValue::Null))
-                                            .cloned(),
-                                    );
+                                    let mut batch_bytes = 0usize;
+                                    let mut batch_cnt = 0usize;
+                                    for v in more {
+                                        if matches!(v, JsonValue::Null) {
+                                            continue;
+                                        }
+                                        batch_bytes = batch_bytes
+                                            .saturating_add(dremel_json_value_mem_bytes(v));
+                                        batch_cnt += 1;
+                                        if batch_cnt >= 256 {
+                                            if let Some(b) = budget
+                                                && !b.reserve(batch_bytes)
+                                            {
+                                                cells[pos] = JsonValue::Array(cur);
+                                                return;
+                                            }
+                                            batch_bytes = 0;
+                                            batch_cnt = 0;
+                                        }
+                                        cur.push(v.clone());
+                                    }
+                                    if batch_bytes > 0
+                                        && let Some(b) = budget
+                                        && !b.reserve(batch_bytes)
+                                    {
+                                        cells[pos] = JsonValue::Array(cur);
+                                        return;
+                                    }
                                 }
                                 cur.sort_by(cell_sort_cmp);
-                                if cur.len() > cap {
+                                if let Some(cap) = limit
+                                    && cur.len() > cap
+                                {
+                                    if let Some(b) = budget {
+                                        let mut dropped_bytes = 0usize;
+                                        for dropped in &cur[cap..] {
+                                            dropped_bytes = dropped_bytes.saturating_add(
+                                                dremel_json_value_mem_bytes(dropped),
+                                            );
+                                        }
+                                        b.release(dropped_bytes);
+                                    }
                                     cur.truncate(cap);
                                 }
                                 cells[pos] = JsonValue::Array(cur);
@@ -25666,22 +29420,44 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::ArrayUniq { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
                 if let (DremelAcc::ArrayUniq { vals, seen }, JsonValue::Array(src)) =
                     (&mut acc[ci], incoming)
                 {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in src {
-                        if vals.len() >= cap {
+                        if let Some(cap) = limit
+                            && vals.len() >= cap
+                        {
                             break;
                         }
                         if matches!(item, JsonValue::Null) {
                             continue;
                         }
-                        if seen.insert(item.to_canonical_string()) {
+                        let key = distinct_val_key(item);
+                        if !seen.contains(&key) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(dremel_distinct_key_mem_bytes(&key))
+                                .saturating_add(dremel_json_value_mem_bytes(item));
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return;
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
+                            seen.insert(key);
                             vals.push(item.clone());
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                 }
             }
@@ -25689,17 +29465,83 @@ fn merge_row_into_dremel_acc_cells(
                 if let (DremelAcc::FreqMap(dst), JsonValue::Object(src)) =
                     (&mut acc[ci], incoming)
                 {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for (k, v) in src {
                         if let Some(c) = v.as_i64()
                             && c > 0
                         {
                             if let Some(cur) = dst.get_mut(k.as_str()) {
                                 *cur = cur.saturating_add(c as u64);
-                            } else if dst.len() < DREMEL_MAX_ARRAY_ELEMS {
+                            } else {
+                                batch_bytes = batch_bytes
+                                    .saturating_add(std::mem::size_of::<String>())
+                                    .saturating_add(k.len())
+                                    .saturating_add(16);
+                                batch_cnt += 1;
+                                if batch_cnt >= 256 {
+                                    if let Some(b) = budget
+                                        && !b.reserve(batch_bytes)
+                                    {
+                                        return;
+                                    }
+                                    batch_bytes = 0;
+                                    batch_cnt = 0;
+                                }
                                 dst.insert(k.clone(), c as u64);
                             }
                         }
                     }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
+                    }
+                }
+            }
+            DremelAggKind::ExactUniqValues => {
+                if let (
+                    DremelAcc::ExactUniqValues { vals, seen },
+                    JsonValue::Array(src),
+                ) = (&mut acc[ci], incoming)
+                {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in src {
+                        if matches!(item, JsonValue::Null) {
+                            continue;
+                        }
+                        let key = distinct_val_key(item);
+                        if !seen.contains(&key) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(dremel_distinct_key_mem_bytes(&key))
+                                .saturating_add(dremel_json_value_mem_bytes(item));
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return;
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
+                            seen.insert(key);
+                            vals.push(item.clone());
+                        }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
+                    }
+                }
+            }
+            DremelAggKind::MvStateMerge => {
+                if let DremelAcc::MvState(dst) = &mut acc[ci] {
+                    dst.merge_from(MvStateAcc::from_json(incoming));
                 }
             }
             DremelAggKind::PebayCov {
@@ -25790,10 +29632,11 @@ fn reduce_single_key_chunks(
     gci: usize,
     col_kinds: &[DremelAggKind],
     has_cross_col_ref: bool,
+    budget: Option<&DremelMemBudget>,
 ) -> Vec<Vec<DremelAcc>> {
     use crate::query::executor::{FastBuildHasher, FastHashMap};
     let total_rows: usize = chunks.iter().map(Vec::len).sum();
-    if total_rows == 0 {
+    if total_rows == 0 || budget.is_some_and(DremelMemBudget::is_exceeded) {
         return Vec::new();
     }
     let est_cap = (total_rows / 4).clamp(16, 16_384);
@@ -25816,6 +29659,9 @@ fn reduce_single_key_chunks(
     }
     for rows in chunks {
         for row in rows {
+            if budget.is_some_and(DremelMemBudget::is_exceeded) {
+                return Vec::new();
+            }
             match row
                 .get(gci)
                 .and_then(DremelCell::as_json)
@@ -25823,28 +29669,28 @@ fn reduce_single_key_chunks(
             {
                 JsonValue::String(s) => {
                     if let Some(acc) = str_groups.get_mut(s.as_str()) {
-                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds, budget);
                     } else {
                         let key = s.clone();
-                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref);
+                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, budget);
                         str_groups.insert(key, seed);
                     }
                 }
                 JsonValue::Int(k) => {
                     let k = *k;
                     if let Some(acc) = int_groups.get_mut(&k) {
-                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds, budget);
                     } else {
-                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref);
+                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, budget);
                         int_groups.insert(k, seed);
                     }
                 }
                 other => {
                     let key = other.to_canonical_string();
                     if let Some(acc) = other_groups.get_mut(key.as_str()) {
-                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds, budget);
                     } else {
-                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref);
+                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, budget);
                         other_groups.insert(key, seed);
                     }
                 }
@@ -25863,11 +29709,12 @@ fn reduce_single_key_partition(
     gci: usize,
     col_kinds: &[DremelAggKind],
     has_cross_col_ref: bool,
+    budget: Option<&DremelMemBudget>,
 ) -> Vec<Vec<DremelAcc>> {
     if rows.is_empty() {
         return Vec::new();
     }
-    reduce_single_key_chunks(vec![rows], gci, col_kinds, has_cross_col_ref)
+    reduce_single_key_chunks(vec![rows], gci, col_kinds, has_cross_col_ref, budget)
 }
 
 /// Zero-copy transpose of `S` shards × `P` pre-partitioned buckets into `P` partition chunk lists
@@ -25938,10 +29785,11 @@ fn reduce_and_finalize_prepartitioned_dremel_plan(
     if dremel_partition_count(total_rows, has_heavy_sketch) <= 1 {
         let mut out = Vec::new();
         for chunks in part_chunks {
-            if chunks.is_empty() {
+            if chunks.is_empty() || plan.mem_budget.is_exceeded() {
                 continue;
             }
-            let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false);
+            let local_groups =
+                reduce_single_key_chunks(chunks, gci, col_kinds, false, Some(&plan.mem_budget));
             out.extend(finalize_dremel_groups(local_groups, plan));
         }
         return out;
@@ -25952,7 +29800,13 @@ fn reduce_and_finalize_prepartitioned_dremel_plan(
             .filter(|c| !c.is_empty())
             .map(|chunks| {
                 scope.spawn(move || {
-                    let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false);
+                    let local_groups = reduce_single_key_chunks(
+                        chunks,
+                        gci,
+                        col_kinds,
+                        false,
+                        Some(&plan.mem_budget),
+                    );
                     finalize_dremel_groups(local_groups, plan)
                 })
             })
@@ -25987,7 +29841,7 @@ fn reduce_prepartitioned_simple_agg(
             if chunks.is_empty() {
                 continue;
             }
-            let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false);
+            let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false, None);
             out.extend(
                 local_groups
                     .into_iter()
@@ -26002,7 +29856,8 @@ fn reduce_prepartitioned_simple_agg(
             .filter(|c| !c.is_empty())
             .map(|chunks| {
                 scope.spawn(move || {
-                    let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false);
+                    let local_groups =
+                        reduce_single_key_chunks(chunks, gci, col_kinds, false, None);
                     local_groups
                         .into_iter()
                         .map(|accs| accs.into_iter().map(|a| a.into_json()).collect())
@@ -26023,13 +29878,13 @@ fn reduce_prepartitioned_simple_agg(
     out
 }
 
-/// Resolve `SELECT ... ORDER BY` clauses to `(column_idx, desc)` pairs matching ordinals,
-/// hidden order aliases, column names/aliases, and projected expression SQL.
+/// Resolve `SELECT ... ORDER BY` clauses to `(column_idx, desc, nulls_first)` tuples matching
+/// ordinals, hidden order aliases, column names/aliases, and projected expression SQL.
 fn resolve_select_order_by_specs(
     sel: &crate::query::ast::SelectStmt,
     columns: &[String],
     hidden_order_aliases: &[(usize, String)],
-) -> Vec<(usize, bool)> {
+) -> Vec<(usize, bool, Option<bool>)> {
     let proj_expr_sqls: Vec<Option<String>> = sel
         .projections
         .iter()
@@ -26050,19 +29905,19 @@ fn resolve_select_order_by_specs(
             {
                 let idx = (*ord - 1) as usize;
                 if idx < columns.len() {
-                    return Some((idx, ob.desc));
+                    return Some((idx, ob.desc, ob.nulls_first));
                 }
             }
             if let Some((_, alias)) = hidden_order_aliases.iter().find(|(i, _)| *i == ob_idx)
                 && let Some(idx) = columns.iter().position(|c| c == alias)
             {
-                return Some((idx, ob.desc));
+                return Some((idx, ob.desc, ob.nulls_first));
             }
             if let Some(idx) = columns
                 .iter()
                 .position(|c| c.eq_ignore_ascii_case(&ob.column))
             {
-                return Some((idx, ob.desc));
+                return Some((idx, ob.desc, ob.nulls_first));
             }
             if let Some(ob_sql) = ob
                 .expr
@@ -26074,7 +29929,7 @@ fn resolve_select_order_by_specs(
                     .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
                 && idx < columns.len()
             {
-                return Some((idx, ob.desc));
+                return Some((idx, ob.desc, ob.nulls_first));
             }
             None
         })
@@ -26890,6 +30745,45 @@ fn reduce_raw_tdbr_int_partition<'a>(
     Ok((InlineKeys::Int(keys), scalars, hlls))
 }
 
+#[inline]
+fn inline_sort_cmp_with_nulls(
+    a: InlineSortVal<'_>,
+    b: InlineSortVal<'_>,
+    desc: bool,
+    nulls_first: Option<bool>,
+) -> std::cmp::Ordering {
+    match (
+        matches!(a, InlineSortVal::Null),
+        matches!(b, InlineSortVal::Null),
+    ) {
+        (true, true) => return std::cmp::Ordering::Equal,
+        (true, false) => {
+            if let Some(nf) = nulls_first {
+                return if nf {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+        }
+        (false, true) => {
+            if let Some(nf) = nulls_first {
+                return if nf {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                };
+            }
+        }
+        (false, false) => {}
+    }
+    let ord = inline_sort_cmp(a, b);
+    if desc { ord.reverse() } else { ord }
+}
+
+type InlineOrderSpec = (usize, bool, Option<bool>);
+type InlineTopK<'a> = (usize, &'a [InlineOrderSpec]);
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_inline_partition<'a>(
     keys: InlineKeys<'a>,
@@ -26902,7 +30796,7 @@ fn materialize_inline_partition<'a>(
     num_scalars: usize,
     num_hlls: usize,
     final_mode: InlineFinalMode<'_>,
-    top_k_opt: Option<(usize, &[(usize, bool)])>,
+    top_k_opt: Option<InlineTopK<'_>>,
 ) -> Vec<Vec<JsonValue>> {
     let n_groups = keys.len();
     if n_groups == 0 {
@@ -26930,13 +30824,15 @@ fn materialize_inline_partition<'a>(
                     indices.select_nth_unstable_by(keep - 1, |&ia, &ib| {
                         let ga = ia as usize;
                         let gb = ib as usize;
-                        for &(ci, desc) in order_specs {
-                            let ord = inline_sort_cmp(
+                        for &(ci, desc, nulls_first) in order_specs {
+                            let ord = inline_sort_cmp_with_nulls(
                                 sort_val_simple(ga, ci),
                                 sort_val_simple(gb, ci),
+                                desc,
+                                nulls_first,
                             );
                             if ord != std::cmp::Ordering::Equal {
-                                return if desc { ord.reverse() } else { ord };
+                                return ord;
                             }
                         }
                         std::cmp::Ordering::Equal
@@ -27043,7 +30939,7 @@ fn materialize_inline_partition<'a>(
                         return Vec::new();
                     }
                     if n_groups > keep && !order_specs.is_empty() {
-                        let order_uses_hll = order_specs.iter().any(|&(ci, _)| {
+                        let order_uses_hll = order_specs.iter().any(|&(ci, _, _)| {
                             matches!(plan.final_specs.get(ci), Some(FinalColSpec::HllCount { .. }))
                         });
                         let cached_ests: Option<Vec<u64>> = if order_uses_hll && num_hlls > 0 {
@@ -27059,14 +30955,16 @@ fn materialize_inline_partition<'a>(
                         indices.select_nth_unstable_by(keep - 1, |&ia, &ib| {
                             let ga = ia as usize;
                             let gb = ib as usize;
-                            for &(ci, desc) in order_specs {
+                            for &(ci, desc, nulls_first) in order_specs {
                                 let sp = &plan.final_specs[ci];
-                                let ord = inline_sort_cmp(
+                                let ord = inline_sort_cmp_with_nulls(
                                     eval_spec_sort(ga, sp, cached_ests.as_deref()),
                                     eval_spec_sort(gb, sp, cached_ests.as_deref()),
+                                    desc,
+                                    nulls_first,
                                 );
                                 if ord != std::cmp::Ordering::Equal {
-                                    return if desc { ord.reverse() } else { ord };
+                                    return ord;
                                 }
                             }
                             std::cmp::Ordering::Equal
@@ -27197,7 +31095,7 @@ fn reduce_raw_tdbr_single_key(
     gci: usize,
     col_kinds: &[DremelAggKind],
     final_mode: InlineFinalMode<'_>,
-    top_k_opt: Option<(usize, &[(usize, bool)])>,
+    top_k_opt: Option<InlineTopK<'_>>,
 ) -> std::result::Result<Vec<Vec<JsonValue>>, RawTdbrErr> {
     let key_tag_opt = detect_raw_tdbr_key_tag(frames, gci)?;
     let Some(key_tag) = key_tag_opt else {
@@ -27376,9 +31274,10 @@ fn reduce_multi_key_partition(
     gk_indices: &[usize],
     col_kinds: &[DremelAggKind],
     has_cross_col_ref: bool,
+    budget: Option<&DremelMemBudget>,
 ) -> Vec<Vec<DremelAcc>> {
     use crate::query::executor::{FastBuildHasher, FastHashMap};
-    if rows.is_empty() {
+    if rows.is_empty() || budget.is_some_and(DremelMemBudget::is_exceeded) {
         return Vec::new();
     }
     let est_cap = (rows.len() / 4).clamp(16, 16_384);
@@ -27386,6 +31285,9 @@ fn reduce_multi_key_partition(
         HashMap::with_capacity_and_hasher(est_cap, FastBuildHasher::new());
     let mut gkey_scratch: Vec<String> = Vec::with_capacity(gk_indices.len());
     for row in rows {
+        if budget.is_some_and(DremelMemBudget::is_exceeded) {
+            return Vec::new();
+        }
         gkey_scratch.clear();
         for &ci in gk_indices {
             let s = row
@@ -27396,10 +31298,10 @@ fn reduce_multi_key_partition(
             gkey_scratch.push(s);
         }
         if let Some(acc) = groups.get_mut(&gkey_scratch) {
-            merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+            merge_row_into_dremel_acc_cells(acc, &row, col_kinds, budget);
         } else {
             let key = gkey_scratch.clone();
-            let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref);
+            let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, budget);
             groups.insert(key, seed);
         }
     }
@@ -27483,6 +31385,9 @@ fn finalize_dremel_groups(
     groups: Vec<Vec<DremelAcc>>,
     plan: &DremelPlan,
 ) -> Vec<Vec<JsonValue>> {
+    if plan.mem_budget.is_exceeded() {
+        return Vec::new();
+    }
     let has_post_expr = plan
         .final_specs
         .iter()
@@ -27494,6 +31399,9 @@ fn finalize_dremel_groups(
     };
     let mut out_rows = Vec::with_capacity(groups.len());
     for acc in groups {
+        if plan.mem_budget.is_exceeded() {
+            return Vec::new();
+        }
         if let Some(ref hav) = plan.having
             && !eval_dremel_having(hav, &acc, plan)
         {
@@ -27501,6 +31409,9 @@ fn finalize_dremel_groups(
         }
         let mut vals: Vec<JsonValue> = Vec::with_capacity(plan.final_specs.len());
         for (idx, sp) in plan.final_specs.iter().enumerate() {
+            if plan.mem_budget.is_exceeded() {
+                return Vec::new();
+            }
             if has_post_expr {
                 active_specs.clear();
             }
@@ -27545,9 +31456,9 @@ fn reduce_dremel_rows_with_parts(
         let mut single: Option<Vec<DremelAcc>> = None;
         for row in rows {
             if let Some(ref mut acc) = single {
-                merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                merge_row_into_dremel_acc_cells(acc, &row, col_kinds, None);
             } else {
-                single = Some(seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref));
+                single = Some(seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, None));
             }
         }
         return single.into_iter().collect();
@@ -27563,9 +31474,9 @@ fn reduce_dremel_rows_with_parts(
 
     if num_parts <= 1 {
         return if gk_indices.len() == 1 {
-            reduce_single_key_partition(rows, gk_indices[0], col_kinds, has_cross_col_ref)
+            reduce_single_key_partition(rows, gk_indices[0], col_kinds, has_cross_col_ref, None)
         } else {
-            reduce_multi_key_partition(rows, &gk_indices, col_kinds, has_cross_col_ref)
+            reduce_multi_key_partition(rows, &gk_indices, col_kinds, has_cross_col_ref, None)
         };
     }
 
@@ -27584,6 +31495,7 @@ fn reduce_dremel_rows_with_parts(
                             gk_ref[0],
                             col_kinds,
                             has_cross_col_ref,
+                            None,
                         )
                     } else {
                         reduce_multi_key_partition(
@@ -27591,6 +31503,7 @@ fn reduce_dremel_rows_with_parts(
                             gk_ref,
                             col_kinds,
                             has_cross_col_ref,
+                            None,
                         )
                     }
                 })
@@ -27652,10 +31565,18 @@ fn reduce_and_finalize_dremel_plan(
     if gk_indices.is_empty() {
         let mut single: Option<Vec<DremelAcc>> = None;
         for row in rows {
+            if plan.mem_budget.is_exceeded() {
+                return Vec::new();
+            }
             if let Some(ref mut acc) = single {
-                merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                merge_row_into_dremel_acc_cells(acc, &row, col_kinds, Some(&plan.mem_budget));
             } else {
-                single = Some(seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref));
+                single = Some(seed_dremel_acc_cells(
+                    row,
+                    col_kinds,
+                    has_cross_col_ref,
+                    Some(&plan.mem_budget),
+                ));
             }
         }
         let mut groups: Vec<Vec<DremelAcc>> = single.into_iter().collect();
@@ -27680,9 +31601,21 @@ fn reduce_and_finalize_dremel_plan(
 
     if num_parts <= 1 {
         let groups = if gk_indices.len() == 1 {
-            reduce_single_key_partition(rows, gk_indices[0], col_kinds, has_cross_col_ref)
+            reduce_single_key_partition(
+                rows,
+                gk_indices[0],
+                col_kinds,
+                has_cross_col_ref,
+                Some(&plan.mem_budget),
+            )
         } else {
-            reduce_multi_key_partition(rows, &gk_indices, col_kinds, has_cross_col_ref)
+            reduce_multi_key_partition(
+                rows,
+                &gk_indices,
+                col_kinds,
+                has_cross_col_ref,
+                Some(&plan.mem_budget),
+            )
         };
         return finalize_dremel_groups(groups, plan);
     }
@@ -27701,6 +31634,7 @@ fn reduce_and_finalize_dremel_plan(
                             gk_ref[0],
                             col_kinds,
                             has_cross_col_ref,
+                            Some(&plan.mem_budget),
                         )
                     } else {
                         reduce_multi_key_partition(
@@ -27708,6 +31642,7 @@ fn reduce_and_finalize_dremel_plan(
                             gk_ref,
                             col_kinds,
                             has_cross_col_ref,
+                            Some(&plan.mem_budget),
                         )
                     };
                     finalize_dremel_groups(local_groups, plan)
@@ -27766,10 +31701,18 @@ fn eval_final_spec_guarded(
         return JsonValue::Null;
     }
     let out = match spec {
-        FinalColSpec::Direct { map_idx, .. } => acc
-            .get(*map_idx)
-            .map(DremelAcc::to_final_json)
-            .unwrap_or(JsonValue::Null),
+        FinalColSpec::Direct { map_idx, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::MvState(ms)) => {
+                if let Some(err) = ms.error_message() {
+                    let _ = plan.merge_error.set(err.to_string());
+                    JsonValue::Null
+                } else {
+                    ms.to_wire_json()
+                }
+            }
+            Some(a) => a.to_final_json(),
+            None => JsonValue::Null,
+        },
         FinalColSpec::Avg {
             sum_idx, cnt_idx, ..
         } => {
@@ -27790,6 +31733,200 @@ fn eval_final_spec_guarded(
         FinalColSpec::HllCount { map_idx, .. } => match acc.get(*map_idx) {
             Some(DremelAcc::Hll(h)) => JsonValue::Int(h.estimate() as i64),
             _ => JsonValue::Int(0),
+        },
+        FinalColSpec::HllSketch { map_idx, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::Hll(h)) => JsonValue::String(h.to_wire_b64()),
+            _ => JsonValue::String(HllSketch::new().to_wire_b64()),
+        },
+        FinalColSpec::SumOrZero {
+            map_idx, int_zero, ..
+        } => {
+            let empty_zero = || {
+                if *int_zero {
+                    JsonValue::Int(0)
+                } else {
+                    JsonValue::Float(0.0)
+                }
+            };
+            match acc.get(*map_idx) {
+                Some(a) => {
+                    let v = a.to_final_json();
+                    if matches!(v, JsonValue::Null) {
+                        empty_zero()
+                    } else {
+                        v
+                    }
+                }
+                None => empty_zero(),
+            }
+        }
+        FinalColSpec::SumDistinct { map_idx, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::ExactUniqValues { vals, .. }) => {
+                let mut int_sum: i128 = 0;
+                let mut float_sum: f64 = 0.0;
+                let mut has_float = false;
+                let mut any = false;
+                for v in vals {
+                    match v {
+                        JsonValue::Int(i) => {
+                            any = true;
+                            if has_float {
+                                float_sum += *i as f64;
+                            } else {
+                                int_sum += *i as i128;
+                            }
+                        }
+                        JsonValue::Float(f) => {
+                            any = true;
+                            if !has_float {
+                                float_sum = int_sum as f64;
+                                has_float = true;
+                            }
+                            float_sum += *f;
+                        }
+                        JsonValue::Bool(b) => {
+                            any = true;
+                            let iv = i128::from(*b);
+                            if has_float {
+                                float_sum += iv as f64;
+                            } else {
+                                int_sum += iv;
+                            }
+                        }
+                        other => {
+                            if let Some(f) = other.as_f64() {
+                                any = true;
+                                if !has_float {
+                                    float_sum = int_sum as f64;
+                                    has_float = true;
+                                }
+                                float_sum += f;
+                            }
+                        }
+                    }
+                }
+                if !any {
+                    JsonValue::Null
+                } else if !has_float {
+                    if int_sum >= i64::MIN as i128 && int_sum <= i64::MAX as i128 {
+                        JsonValue::Int(int_sum as i64)
+                    } else {
+                        JsonValue::Float(int_sum as f64)
+                    }
+                } else {
+                    JsonValue::Float(float_sum)
+                }
+            }
+            _ => JsonValue::Null,
+        },
+        FinalColSpec::AvgDistinct { map_idx, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::ExactUniqValues { vals, .. }) => {
+                let mut sum = 0.0f64;
+                let mut cnt = 0u64;
+                for v in vals {
+                    if let Some(f) = v.as_f64() {
+                        sum += f;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(sum / (cnt as f64))
+                }
+            }
+            _ => JsonValue::Null,
+        },
+        FinalColSpec::StringJoinDistinct { map_idx, sep, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::ExactUniqValues { vals, .. }) => {
+                use std::borrow::Cow;
+                let mut seen: HashSet<Cow<'_, str>> = HashSet::new();
+                let mut parts: Vec<Cow<'_, str>> = Vec::new();
+                let mut raw_len = 0usize;
+                let mut dedup_reserved = 0usize;
+                let mut batch_bytes = 0usize;
+                let mut batch_cnt = 0usize;
+                for v in vals {
+                    if matches!(v, JsonValue::Null) {
+                        continue;
+                    }
+                    let s: Cow<'_, str> = match v {
+                        JsonValue::String(st) => Cow::Borrowed(st.as_str()),
+                        other => Cow::Owned(json_val_to_string(other)),
+                    };
+                    if !seen.contains(&s) {
+                        let owned_extra = match &s {
+                            Cow::Owned(st) => st.len(),
+                            Cow::Borrowed(_) => 0,
+                        };
+                        batch_bytes = batch_bytes
+                            .saturating_add(std::mem::size_of::<Cow<'_, str>>() * 2)
+                            .saturating_add(owned_extra)
+                            .saturating_add(16);
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if !plan.mem_budget.reserve(batch_bytes) {
+                                plan.mem_budget.release(dedup_reserved);
+                                return JsonValue::Null;
+                            }
+                            dedup_reserved = dedup_reserved.saturating_add(batch_bytes);
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        raw_len = raw_len.saturating_add(s.len());
+                        seen.insert(s.clone());
+                        parts.push(s);
+                    }
+                }
+                if batch_bytes > 0 {
+                    if !plan.mem_budget.reserve(batch_bytes) {
+                        plan.mem_budget.release(dedup_reserved);
+                        return JsonValue::Null;
+                    }
+                    dedup_reserved = dedup_reserved.saturating_add(batch_bytes);
+                }
+                drop(seen);
+                if parts.is_empty() {
+                    plan.mem_budget.release(dedup_reserved);
+                    JsonValue::Null
+                } else {
+                    let joined_len = raw_len.saturating_add(
+                        parts.len().saturating_sub(1).saturating_mul(sep.len()),
+                    );
+                    if !plan.mem_budget.reserve(joined_len) {
+                        plan.mem_budget.release(dedup_reserved);
+                        JsonValue::Null
+                    } else {
+                        let mut out = String::with_capacity(joined_len);
+                        for (idx, p) in parts.iter().enumerate() {
+                            if idx > 0 {
+                                out.push_str(sep);
+                            }
+                            out.push_str(p);
+                        }
+                        drop(parts);
+                        plan.mem_budget.release(dedup_reserved);
+                        JsonValue::String(out)
+                    }
+                }
+            }
+            _ => JsonValue::Null,
+        },
+        FinalColSpec::MvStateMerge {
+            map_idx,
+            merge_fn,
+            q_params,
+            ..
+        } => match acc.get(*map_idx) {
+            Some(DremelAcc::MvState(ms)) => {
+                if let Some(err) = ms.error_message() {
+                    let _ = plan.merge_error.set(err.to_string());
+                    JsonValue::Null
+                } else {
+                    ms.finalize_for_merge(merge_fn, q_params)
+                }
+            }
+            _ => MvStateAcc::Empty.finalize_for_merge(merge_fn, q_params),
         },
         FinalColSpec::Quantile { map_idx, q_pct, .. } => match acc.get(*map_idx) {
             Some(DremelAcc::Dd(d)) if !d.is_empty() => {
@@ -27925,12 +32062,43 @@ fn eval_final_spec_guarded(
         }
         FinalColSpec::StringJoin { map_idx, sep, .. } => match acc.get(*map_idx) {
             Some(DremelAcc::Array(vals)) => {
-                let parts: Vec<String> = vals
-                    .iter()
-                    .filter(|v| !matches!(v, JsonValue::Null))
-                    .map(json_val_to_string)
-                    .collect();
-                JsonValue::String(parts.join(sep))
+                use std::borrow::Cow;
+                let mut raw_len = 0usize;
+                let mut non_null_cnt = 0usize;
+                for v in vals {
+                    if matches!(v, JsonValue::Null) {
+                        continue;
+                    }
+                    non_null_cnt += 1;
+                    let piece_len = match v {
+                        JsonValue::String(s) => s.len(),
+                        other => json_val_to_string(other).len(),
+                    };
+                    raw_len = raw_len.saturating_add(piece_len);
+                }
+                let joined_len = raw_len
+                    .saturating_add(non_null_cnt.saturating_sub(1).saturating_mul(sep.len()));
+                if !plan.mem_budget.reserve(joined_len) {
+                    JsonValue::Null
+                } else {
+                    let mut out = String::with_capacity(joined_len);
+                    let mut first = true;
+                    for v in vals {
+                        if matches!(v, JsonValue::Null) {
+                            continue;
+                        }
+                        if !first {
+                            out.push_str(sep);
+                        }
+                        first = false;
+                        let s: Cow<'_, str> = match v {
+                            JsonValue::String(st) => Cow::Borrowed(st.as_str()),
+                            other => Cow::Owned(json_val_to_string(other)),
+                        };
+                        out.push_str(&s);
+                    }
+                    JsonValue::String(out)
+                }
             }
             _ => JsonValue::String(String::new()),
         },
@@ -28481,7 +32649,7 @@ fn eval_having_val_guarded(
             })
             .unwrap_or(JsonValue::Null),
         Expr::Function { name, args } => {
-            if is_dremel_leaf_agg_name(name.as_str()) {
+            if is_dremel_leaf_agg_name_ex(name.as_str(), plan.allow_mv_state) {
                 return normalize_agg_key(name, args)
                     .and_then(|key| {
                         plan.having_aggs
@@ -28767,6 +32935,7 @@ fn execute_distributed_set_op(
     fwd_hdrs: &[(String, String)],
     start: Instant,
     subquery_depth: usize,
+    allow_mv_state: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     use crate::query::ast::SetOpKind;
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -28829,6 +32998,7 @@ fn execute_distributed_set_op(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut parts: Vec<(Option<SetOpKind>, String)> = Vec::new();
     let mut seg_start = 0usize;
@@ -28862,9 +33032,21 @@ fn execute_distributed_set_op(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
@@ -28941,6 +33123,7 @@ fn execute_distributed_set_op(
     let mut total_shards = 0usize;
     let mut total_scanned = 0i64;
     let mut total_pruned = 0i64;
+    let mut any_no_cache = false;
 
     let mut evaluated: Vec<(Option<SetOpKind>, Vec<JsonValue>)> = Vec::with_capacity(parts.len());
     for (idx, (op_opt, branch_sql)) in parts.into_iter().enumerate() {
@@ -28950,10 +33133,12 @@ fn execute_distributed_set_op(
             None,
             fwd_hdrs,
             subquery_depth + 1,
+            allow_mv_state,
         )?;
         total_shards = total_shards.max(b_res.shards_queried);
         total_scanned += b_res.segments_scanned;
         total_pruned += b_res.segments_pruned;
+        any_no_cache |= b_res.no_cache;
         if idx == 0 {
             columns = b_res.columns;
         }
@@ -29052,7 +33237,7 @@ fn execute_distributed_set_op(
                 {
                     return Some((idx, ob.desc, ob.nulls_first));
                 }
-                if let Some(ob_sql) = ob.expr.as_ref().and_then(format_expr_sql)
+                if let Some(ob_sql) = ob.expr.as_ref().and_then(format_expr_label)
                     && let Some(idx) = columns.iter().position(|c| c.eq_ignore_ascii_case(&ob_sql))
                 {
                     return Some((idx, ob.desc, ob.nulls_first));
@@ -29106,6 +33291,7 @@ fn execute_distributed_set_op(
         segments_scanned: total_scanned,
         segments_pruned: total_pruned,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        no_cache: any_no_cache,
     })
 }
 
@@ -29182,6 +33368,7 @@ fn extract_derived_subquery_sql_with_dialect(
     let mut in_single = false;
     let mut bs_esc = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
 
@@ -29232,6 +33419,17 @@ fn extract_derived_subquery_sql_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
             in_line_comment = true;
             i += 2;
@@ -29251,6 +33449,7 @@ fn extract_derived_subquery_sql_with_dialect(
                         && (i < 2 || !is_ident(bytes[i - 2])));
             }
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -29297,6 +33496,7 @@ fn extract_derived_subquery_sql_with_dialect(
     let mut sub_depth = 1usize;
     in_single = false;
     in_double = false;
+    in_backtick = false;
     in_line_comment = false;
     in_block_comment = false;
 
@@ -29344,6 +33544,17 @@ fn extract_derived_subquery_sql_with_dialect(
             k += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if k + 1 < n && bytes[k + 1] == b'`' {
+                    k += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            k += 1;
+            continue;
+        }
         if b == b'-' && k + 1 < n && bytes[k + 1] == b'-' {
             in_line_comment = true;
             k += 2;
@@ -29363,6 +33574,7 @@ fn extract_derived_subquery_sql_with_dialect(
                         && (k < 2 || !is_ident(bytes[k - 2])));
             }
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => sub_depth += 1,
             b')' => {
                 sub_depth -= 1;
@@ -29717,15 +33929,408 @@ fn exact_sorted_quantile_ch(sorted: &[f64], q_frac: f64) -> JsonValue {
     JsonValue::Float(sorted[idx])
 }
 
+fn is_derived_outer_agg_supported(upper: &str, arg_count: usize) -> bool {
+    match upper {
+        "COUNT"
+        | "COUNT_IF"
+        | "COUNTIF"
+        | "SUM"
+        | "SUMORNULL"
+        | "SUMKAHAN"
+        | "SUM_IF"
+        | "SUMIF"
+        | "SUMKAHANIF"
+        | "SUMORNULLIF"
+        | "SUMIFORNULL"
+        | "AVG"
+        | "AVGORNULL"
+        | "AVG_IF"
+        | "AVGIF"
+        | "AVGORNULLIF"
+        | "AVGIFORNULL"
+        | "MIN"
+        | "MAX"
+        | "MINORNULL"
+        | "MAXORNULL"
+        | "MINIF"
+        | "MIN_IF"
+        | "MINORNULLIF"
+        | "MINIFORNULL"
+        | "MAXIF"
+        | "MAX_IF"
+        | "MAXORNULLIF"
+        | "MAXIFORNULL"
+        | "STDDEV"
+        | "STDDEVPOP"
+        | "STDDEV_POP"
+        | "STDDEVSAMP"
+        | "STDDEV_SAMP"
+        | "VAR"
+        | "VARPOP"
+        | "VAR_POP"
+        | "VARSAMP"
+        | "VAR_SAMP"
+        | "VARIANCE"
+        | "UNIQ"
+        | "UNIQEXACT"
+        | "UNIQ_EXACT"
+        | "UNIQCOMBINED"
+        | "UNIQCOMBINED64"
+        | "UNIQHLL12"
+        | "UNIQIF"
+        | "UNIQ_IF"
+        | "UNIQEXACTIF"
+        | "UNIQ_EXACT_IF"
+        | "UNIQCOMBINEDIF"
+        | "UNIQCOMBINED64IF"
+        | "UNIQHLL12IF"
+        | "P25"
+        | "P50"
+        | "P75"
+        | "P90"
+        | "P95"
+        | "P99"
+        | "MEDIAN"
+        | "PASS_AT_K"
+        | "PASS_POW_K"
+        | "PASS_TOTAL"
+        | "PASS_COUNT"
+        | "SUM_DISTINCT"
+        | "SUM_DISTINCT_IF"
+        | "AVG_DISTINCT"
+        | "AVG_DISTINCT_IF"
+        | "STRING_AGG"
+        | "GROUP_CONCAT"
+        | "STRING_AGG_DISTINCT"
+        | "ARGMAX"
+        | "ARG_MAX"
+        | "ARGMIN"
+        | "ARG_MIN"
+        | "ARGMAXIF"
+        | "ARG_MAX_IF"
+        | "ARGMINIF"
+        | "ARG_MIN_IF"
+        | "GROUPARRAY"
+        | "GROUP_ARRAY"
+        | "ARRAY_AGG"
+        | "GROUPARRAYIF"
+        | "GROUP_ARRAY_IF"
+        | "GROUPUNIQARRAY"
+        | "GROUP_UNIQ_ARRAY"
+        | "GROUPUNIQARRAYIF"
+        | "GROUP_UNIQ_ARRAY_IF"
+        | "GROUPARRAYSORTED"
+        | "GROUP_ARRAY_SORTED"
+        | "GROUPARRAYSORTEDIF"
+        | "GROUP_ARRAY_SORTED_IF"
+        | "ANY"
+        | "ANYHEAVY"
+        | "ANYIF"
+        | "ANY_IF"
+        | "ANYLAST"
+        | "ANY_LAST"
+        | "ANYLASTIF"
+        | "ANY_LAST_IF" => true,
+        "QUANTILE" | "QUANTILEEXACT" | "QUANTILETDIGEST" => arg_count >= 1,
+        "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" | "QUANTILES" | "QUANTILESEXACT"
+        | "QUANTILESTDIGEST" => arg_count >= 2,
+        "QUANTILEEXACTIF" | "QUANTILESEXACTIF" => arg_count >= 3,
+        _ => is_mv_merge_agg_name(upper),
+    }
+}
+
+fn validate_const_quantile_level(
+    e: &crate::query::ast::Expr,
+    allow_percent: bool,
+    allow_null: bool,
+    fn_name: &str,
+) -> std::result::Result<Option<f64>, (u16, String)> {
+    use crate::query::ast::{Expr, Literal};
+    if allow_null && matches!(e, Expr::Literal(Literal::Null)) {
+        return Ok(None);
+    }
+    let q = match e {
+        Expr::Literal(Literal::Float(f)) => *f,
+        Expr::Literal(Literal::Int(i)) => *i as f64,
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Float(f)) => -*f,
+            Expr::Literal(Literal::Int(i)) => -(*i as f64),
+            _ => {
+                return Err((
+                    400,
+                    format!("{fn_name} level must be a numeric literal"),
+                ));
+            }
+        },
+        _ => {
+            return Err((
+                400,
+                format!("{fn_name} level must be a numeric literal"),
+            ));
+        }
+    };
+    let max_val = if allow_percent { 100.0 } else { 1.0 };
+    if !q.is_finite() || !(0.0..=max_val).contains(&q) {
+        return Err((
+            400,
+            format!("{fn_name} level {q} out of range [0.0, {max_val:.1}]"),
+        ));
+    }
+    Ok(Some(q))
+}
+
+fn validate_derived_outer_agg_args(
+    name: &str,
+    upper: &str,
+    args: &[crate::query::ast::Expr],
+) -> std::result::Result<(), (u16, String)> {
+    match upper {
+        "QUANTILE" | "QUANTILEEXACT" | "QUANTILETDIGEST" if args.len() >= 2 => {
+            validate_const_quantile_level(&args[0], true, false, name)?;
+        }
+        "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" if args.len() >= 2 => {
+            validate_const_quantile_level(&args[0], false, true, "PERCENTILE_DISC")?;
+        }
+        "QUANTILES" | "QUANTILESEXACT" | "QUANTILESTDIGEST" if args.len() >= 2 => {
+            for lvl in &args[..args.len() - 1] {
+                validate_const_quantile_level(lvl, true, false, name)?;
+            }
+        }
+        "QUANTILEEXACTIF" if args.len() >= 3 => {
+            validate_const_quantile_level(&args[0], true, false, name)?;
+        }
+        "QUANTILESEXACTIF" if args.len() >= 3 => {
+            for lvl in &args[..args.len() - 2] {
+                validate_const_quantile_level(lvl, true, false, name)?;
+            }
+        }
+        _ if is_quantile_merge_agg_name(upper) => {
+            let eff_args = if upper.ends_with("MERGEIF") && args.len() >= 2 {
+                &args[..args.len() - 1]
+            } else {
+                args
+            };
+            if eff_args.len() >= 2 {
+                for lvl in &eff_args[..eff_args.len() - 1] {
+                    validate_const_quantile_level(lvl, true, false, name)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_derived_outer_aggs_expr(
+    e: &crate::query::ast::Expr,
+    depth: usize,
+) -> std::result::Result<(), (u16, String)> {
+    use crate::query::ast::Expr;
+    if depth > 64 {
+        return Ok(());
+    }
+    match e {
+        Expr::Function { name, args } => {
+            let upper = name.to_ascii_uppercase();
+            if is_dremel_leaf_agg_name(upper.as_str())
+                || crate::query::executor::is_known_agg_function(upper.as_str())
+                || crate::query::executor::is_mv_state_function(upper.as_str())
+            {
+                if !is_derived_outer_agg_supported(upper.as_str(), args.len()) {
+                    return Err((
+                        400,
+                        format!("derived-table query does not support outer aggregate function '{name}'"),
+                    ));
+                }
+                validate_derived_outer_agg_args(name, upper.as_str(), args)?;
+            }
+            for a in args {
+                validate_derived_outer_aggs_expr(a, depth + 1)?;
+            }
+            Ok(())
+        }
+        Expr::CountDistinct(inner) | Expr::UnaryNeg(inner) | Expr::Not(inner) => {
+            validate_derived_outer_aggs_expr(inner, depth + 1)
+        }
+        Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            validate_derived_outer_aggs_expr(expr, depth + 1)
+        }
+        Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
+            validate_derived_outer_aggs_expr(expr, depth + 1)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_derived_outer_aggs_expr(expr, depth + 1)?;
+            validate_derived_outer_aggs_expr(low, depth + 1)?;
+            validate_derived_outer_aggs_expr(high, depth + 1)
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_derived_outer_aggs_expr(left, depth + 1)?;
+            validate_derived_outer_aggs_expr(right, depth + 1)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_derived_outer_aggs_expr(op, depth + 1)?;
+            }
+            for (c, v) in branches {
+                validate_derived_outer_aggs_expr(c, depth + 1)?;
+                validate_derived_outer_aggs_expr(v, depth + 1)?;
+            }
+            if let Some(el) = else_expr {
+                validate_derived_outer_aggs_expr(el, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_derived_outer_aggs(
+    sel: &crate::query::ast::SelectStmt,
+) -> std::result::Result<(), (u16, String)> {
+    for p in &sel.projections {
+        if let crate::query::ast::SelectItem::Expr { expr, .. } = p {
+            validate_derived_outer_aggs_expr(expr, 0)?;
+        }
+    }
+    if let Some(ref hav) = sel.having {
+        validate_derived_outer_aggs_expr(hav, 0)?;
+    }
+    for ob in &sel.order_by {
+        if let Some(ref expr) = ob.expr {
+            validate_derived_outer_aggs_expr(expr, 0)?;
+        }
+    }
+    Ok(())
+}
+
 fn eval_derived_leaf_agg(
     name: &str,
     args: &[crate::query::ast::Expr],
     group: &[&[JsonValue]],
     ctx: &DerivedEvalCtx<'_>,
+) -> std::result::Result<JsonValue, (u16, String)> {
+    use crate::query::ast::Expr;
+    let upper = name.to_ascii_uppercase();
+    if !is_derived_outer_agg_supported(upper.as_str(), args.len()) {
+        return Err((
+            400,
+            format!("derived-table query does not support outer aggregate function '{name}'"),
+        ));
+    }
+    validate_derived_outer_agg_args(name, upper.as_str(), args)?;
+    if is_mv_merge_agg_name(upper.as_str()) {
+        let is_merge_if = upper.ends_with("MERGEIF");
+        let (eff_args, filtered_group): (&[Expr], Vec<&[JsonValue]>) = if is_merge_if
+            && args.len() >= 2
+        {
+            let cond = args.last().unwrap();
+            let fg: Vec<&[JsonValue]> = group
+                .iter()
+                .copied()
+                .filter(|r| json_val_is_truthy(&eval_derived_row_expr(cond, r, ctx, 0)))
+                .collect();
+            (&args[..args.len() - 1], fg)
+        } else {
+            (args, group.to_vec())
+        };
+        let is_q = is_quantile_merge_agg_name(upper.as_str());
+        let (q_params, col_arg): (Vec<f64>, Option<&Expr>) = if is_q && eff_args.len() >= 2 {
+            let mut qs = Vec::with_capacity(eff_args.len() - 1);
+            for p in &eff_args[..eff_args.len() - 1] {
+                if let Some(q) = validate_const_quantile_level(p, true, false, name)? {
+                    qs.push(q);
+                }
+            }
+            (qs, eff_args.last())
+        } else {
+            (Vec::new(), eff_args.first())
+        };
+        let Some(col_e) = col_arg else {
+            return Ok(MvStateAcc::Empty.finalize_for_merge(&upper, &q_params));
+        };
+        if filtered_group.is_empty() {
+            return Ok(MvStateAcc::Empty.finalize_for_merge(&upper, &q_params));
+        }
+        let cell_vals: Vec<JsonValue> = filtered_group
+            .iter()
+            .map(|r| eval_derived_row_expr(col_e, r, ctx, 0))
+            .collect();
+        if cell_vals.iter().any(|v| {
+            matches!(
+                v,
+                JsonValue::Object(m)
+                    if m.contains_key("__ch_state__") || m.contains_key("__tdb_mv_state__")
+            )
+        }) {
+            let mut acc = MvStateAcc::Empty;
+            for v in &cell_vals {
+                acc.merge_from(MvStateAcc::from_json(v));
+            }
+            if let Some(err) = acc.error_message() {
+                return Err((400, err.to_string()));
+            }
+            return Ok(acc.finalize_for_merge(&upper, &q_params));
+        }
+        let val = match upper.as_str() {
+            "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" | "UNIQMERGE" | "UNIQIFMERGE"
+            | "UNIQEXACTMERGE" | "UNIQEXACTIFMERGE" => {
+                let total: i64 = cell_vals.iter().filter_map(|v| v.as_i64()).sum();
+                JsonValue::Int(total)
+            }
+            "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => {
+                let total: f64 = cell_vals.iter().filter_map(|v| v.as_f64()).sum();
+                JsonValue::Float(total)
+            }
+            "AVGMERGE" | "AVGIFMERGE" => {
+                let mut sum = 0.0f64;
+                let mut cnt = 0u64;
+                for v in &cell_vals {
+                    if let Some(f) = v.as_f64() {
+                        sum += f;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(sum / (cnt as f64))
+                }
+            }
+            "MINMERGE" | "MINIFMERGE" | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
+                cell_vals
+                    .into_iter()
+                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .min_by(cell_sort_cmp)
+                    .unwrap_or(JsonValue::Null)
+            }
+            "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE" => {
+                cell_vals
+                    .into_iter()
+                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .max_by(cell_sort_cmp)
+                    .unwrap_or(JsonValue::Null)
+            }
+            _ => cell_vals.into_iter().next().unwrap_or(JsonValue::Null),
+        };
+        return Ok(val);
+    }
+    Ok(eval_derived_leaf_agg_inner(&upper, args, group, ctx))
+}
+
+fn eval_derived_leaf_agg_inner(
+    upper: &str,
+    args: &[crate::query::ast::Expr],
+    group: &[&[JsonValue]],
+    ctx: &DerivedEvalCtx<'_>,
 ) -> JsonValue {
     use crate::query::ast::{Expr, Literal};
-    let upper = name.to_ascii_uppercase();
-    match upper.as_str() {
+    match upper {
         "COUNT" => {
             if args.is_empty() || matches!(args.first(), Some(Expr::Column(c)) if c == "*") {
                 JsonValue::Int(group.len() as i64)
@@ -29754,7 +34359,7 @@ fn eval_derived_leaf_agg(
                 .count();
             JsonValue::Int(cnt as i64)
         }
-        "SUM" => {
+        "SUM" | "SUMORNULL" | "SUMKAHAN" => {
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
@@ -29834,7 +34439,7 @@ fn eval_derived_leaf_agg(
                 JsonValue::Null
             }
         }
-        "AVG" => {
+        "AVG" | "AVGORNULL" => {
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
@@ -29852,7 +34457,7 @@ fn eval_derived_leaf_agg(
                 JsonValue::Float(sum / (cnt as f64))
             }
         }
-        "AVG_IF" | "AVGIF" => {
+        "AVG_IF" | "AVGIF" | "AVGORNULLIF" | "AVGIFORNULL" => {
             let (Some(val_e), Some(cond_e)) = (args.first(), args.get(1)) else {
                 return JsonValue::Null;
             };
@@ -29873,11 +34478,11 @@ fn eval_derived_leaf_agg(
                 JsonValue::Float(sum / (cnt as f64))
             }
         }
-        "MIN" | "MAX" => {
+        "MIN" | "MAX" | "MINORNULL" | "MAXORNULL" => {
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
-            let want_ord = if upper == "MIN" {
+            let want_ord = if upper.starts_with("MIN") {
                 std::cmp::Ordering::Less
             } else {
                 std::cmp::Ordering::Greater
@@ -29885,6 +34490,31 @@ fn eval_derived_leaf_agg(
             let mut best: Option<JsonValue> = None;
             for r in group {
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
+                if matches!(v, JsonValue::Null) {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| cell_sort_cmp(&v, b) == want_ord) {
+                    best = Some(v);
+                }
+            }
+            best.unwrap_or(JsonValue::Null)
+        }
+        "MINIF" | "MIN_IF" | "MINORNULLIF" | "MINIFORNULL" | "MAXIF" | "MAX_IF"
+        | "MAXORNULLIF" | "MAXIFORNULL" => {
+            let (Some(val_e), Some(cond_e)) = (args.first(), args.get(1)) else {
+                return JsonValue::Null;
+            };
+            let want_ord = if upper.starts_with("MIN") {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+            let mut best: Option<JsonValue> = None;
+            for r in group {
+                if !json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
                 if matches!(v, JsonValue::Null) {
                     continue;
                 }
@@ -29912,7 +34542,7 @@ fn eval_derived_leaf_agg(
                 }
             }
             let is_sample = matches!(
-                upper.as_str(),
+                upper,
                 "STDDEVSAMP" | "STDDEV_SAMP" | "VARSAMP" | "VAR_SAMP"
             );
             if cnt == 0 || (is_sample && cnt < 2) {
@@ -29925,21 +34555,38 @@ fn eval_derived_leaf_agg(
                 };
                 let var = (m2 / denom).max(0.0);
                 let is_std = matches!(
-                    upper.as_str(),
+                    upper,
                     "STDDEV" | "STDDEVPOP" | "STDDEV_POP" | "STDDEVSAMP" | "STDDEV_SAMP"
                 );
                 JsonValue::Float(if is_std { var.sqrt() } else { var })
             }
         }
-        "UNIQ" | "UNIQEXACT" | "UNIQCOMBINED" | "UNIQCOMBINED64" | "UNIQHLL12" => {
+        "UNIQ" | "UNIQEXACT" | "UNIQ_EXACT" | "UNIQCOMBINED" | "UNIQCOMBINED64" | "UNIQHLL12" => {
             let Some(arg) = args.first() else {
                 return JsonValue::Int(0);
             };
-            let mut uniq: HashSet<String> = HashSet::new();
+            let mut uniq: HashSet<DistinctValKey> = HashSet::new();
             for r in group {
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
                 if !matches!(v, JsonValue::Null) {
-                    uniq.insert(v.to_canonical_string());
+                    uniq.insert(distinct_val_key(&v));
+                }
+            }
+            JsonValue::Int(uniq.len() as i64)
+        }
+        "UNIQIF" | "UNIQ_IF" | "UNIQEXACTIF" | "UNIQ_EXACT_IF" | "UNIQCOMBINEDIF"
+        | "UNIQCOMBINED64IF" | "UNIQHLL12IF" => {
+            let (Some(val_e), Some(cond_e)) = (args.first(), args.get(1)) else {
+                return JsonValue::Int(0);
+            };
+            let mut uniq: HashSet<DistinctValKey> = HashSet::new();
+            for r in group {
+                if !json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if !matches!(v, JsonValue::Null) {
+                    uniq.insert(distinct_val_key(&v));
                 }
             }
             JsonValue::Int(uniq.len() as i64)
@@ -29948,7 +34595,7 @@ fn eval_derived_leaf_agg(
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
-            let q_frac = match upper.as_str() {
+            let q_frac = match upper {
                 "P25" => 0.25,
                 "P50" | "MEDIAN" => 0.50,
                 "P75" => 0.75,
@@ -29962,7 +34609,7 @@ fn eval_derived_leaf_agg(
                 .filter(|f| f.is_finite())
                 .collect();
             vals.sort_by(|a, b| a.total_cmp(b));
-            if name == "QUANTILEEXACT" {
+            if upper == "QUANTILEEXACT" {
                 exact_sorted_quantile_ch(&vals, q_frac)
             } else {
                 exact_sorted_quantile(&vals, q_frac)
@@ -29988,14 +34635,14 @@ fn eval_derived_leaf_agg(
                 .filter(|f| f.is_finite())
                 .collect();
             vals.sort_by(|a, b| a.total_cmp(b));
-            if name == "QUANTILEEXACT" {
+            if upper == "QUANTILEEXACT" {
                 exact_sorted_quantile_ch(&vals, q_frac)
             } else {
                 exact_sorted_quantile(&vals, q_frac)
             }
         }
         "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" if args.len() >= 2 => {
-            let desc = name == "PERCENTILE_DISC_DESC";
+            let desc = upper == "PERCENTILE_DISC_DESC";
             let p_raw = match &args[0] {
                 Expr::Literal(Literal::Float(f)) => *f,
                 Expr::Literal(Literal::Int(i)) => *i as f64,
@@ -30044,7 +34691,7 @@ fn eval_derived_leaf_agg(
                 .filter(|f| f.is_finite())
                 .collect();
             vals.sort_by(|a, b| a.total_cmp(b));
-            let use_ch_exact = name == "QUANTILESEXACT";
+            let use_ch_exact = upper == "QUANTILESEXACT";
             JsonValue::Array(
                 q_fracs
                     .into_iter()
@@ -30104,9 +34751,13 @@ fn eval_derived_leaf_agg(
                     .collect(),
             )
         }
-        "PASS_AT_K" | "PASS_POW_K" => {
+        "PASS_AT_K" | "PASS_POW_K" | "PASS_TOTAL" | "PASS_COUNT" => {
             let Some(arg) = args.first() else {
-                return JsonValue::Float(0.0);
+                return if matches!(upper, "PASS_TOTAL" | "PASS_COUNT") {
+                    JsonValue::Int(0)
+                } else {
+                    JsonValue::Float(0.0)
+                };
             };
             let k = args
                 .get(1)
@@ -30118,14 +34769,33 @@ fn eval_derived_leaf_agg(
             let mut n = 0usize;
             let mut c = 0usize;
             for r in group {
-                let v = eval_derived_row_expr(arg, r, ctx, 0);
-                if matches!(v, JsonValue::Null) {
-                    continue;
+                match eval_derived_row_expr(arg, r, ctx, 0) {
+                    JsonValue::Bool(b) => {
+                        n += 1;
+                        if b {
+                            c += 1;
+                        }
+                    }
+                    JsonValue::Float(f) => {
+                        n += 1;
+                        if f >= 0.5 {
+                            c += 1;
+                        }
+                    }
+                    JsonValue::Int(i) => {
+                        n += 1;
+                        if i > 0 {
+                            c += 1;
+                        }
+                    }
+                    _ => {}
                 }
-                n += 1;
-                if json_val_is_truthy(&v) {
-                    c += 1;
-                }
+            }
+            if upper == "PASS_TOTAL" {
+                return JsonValue::Int(n as i64);
+            }
+            if upper == "PASS_COUNT" {
+                return JsonValue::Int(c as i64);
             }
             let val = if upper == "PASS_POW_K" {
                 crate::eval::stats::pass_pow_k(n, c, k)
@@ -30134,11 +34804,223 @@ fn eval_derived_leaf_agg(
             };
             JsonValue::Float(val)
         }
-        "ANY" | "ANYHEAVY" => {
+        "SUM_DISTINCT" | "SUM_DISTINCT_IF" => {
+            let is_if = upper == "SUM_DISTINCT_IF";
+            let Some(val_e) = args.first() else {
+                return JsonValue::Null;
+            };
+            if is_if && args.len() < 2 {
+                return JsonValue::Null;
+            }
+            let mut seen: HashSet<DistinctValKey> = HashSet::new();
+            let mut int_sum: i128 = 0;
+            let mut float_sum: f64 = 0.0;
+            let mut has_float = false;
+            let mut any = false;
+            for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if matches!(v, JsonValue::Null) || !seen.insert(distinct_val_key(&v)) {
+                    continue;
+                }
+                match v {
+                    JsonValue::Int(i) => {
+                        any = true;
+                        if has_float {
+                            float_sum += i as f64;
+                        } else {
+                            int_sum += i as i128;
+                        }
+                    }
+                    JsonValue::Float(f) => {
+                        any = true;
+                        if !has_float {
+                            float_sum = int_sum as f64;
+                            has_float = true;
+                        }
+                        float_sum += f;
+                    }
+                    other => {
+                        if let Some(f) = other.as_f64() {
+                            any = true;
+                            if !has_float {
+                                float_sum = int_sum as f64;
+                                has_float = true;
+                            }
+                            float_sum += f;
+                        }
+                    }
+                }
+            }
+            if !any {
+                JsonValue::Null
+            } else if !has_float {
+                if int_sum >= i64::MIN as i128 && int_sum <= i64::MAX as i128 {
+                    JsonValue::Int(int_sum as i64)
+                } else {
+                    JsonValue::Float(int_sum as f64)
+                }
+            } else {
+                JsonValue::Float(float_sum)
+            }
+        }
+        "AVG_DISTINCT" | "AVG_DISTINCT_IF" => {
+            let is_if = upper == "AVG_DISTINCT_IF";
+            let Some(val_e) = args.first() else {
+                return JsonValue::Null;
+            };
+            if is_if && args.len() < 2 {
+                return JsonValue::Null;
+            }
+            let mut seen: HashSet<DistinctValKey> = HashSet::new();
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if matches!(v, JsonValue::Null) {
+                    continue;
+                }
+                if let Some(f) = v.as_f64()
+                    && seen.insert(distinct_val_key(&v))
+                {
+                    sum += f;
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 {
+                JsonValue::Null
+            } else {
+                JsonValue::Float(sum / (cnt as f64))
+            }
+        }
+        "STRING_AGG" | "GROUP_CONCAT" | "STRING_AGG_DISTINCT" => {
+            let is_distinct = upper == "STRING_AGG_DISTINCT";
+            let Some(val_e) = args.first() else {
+                return if is_distinct {
+                    JsonValue::Null
+                } else {
+                    JsonValue::String(String::new())
+                };
+            };
+            let sep = args
+                .get(1)
+                .and_then(|a| match a {
+                    Expr::Literal(Literal::Str(s)) => Some(s.clone()),
+                    _ => group
+                        .first()
+                        .map(|r| json_val_to_string(&eval_derived_row_expr(a, r, ctx, 0))),
+                })
+                .unwrap_or_else(|| ",".into());
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut parts: Vec<String> = Vec::new();
+            for r in group {
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if matches!(v, JsonValue::Null) {
+                    continue;
+                }
+                let s = json_val_to_string(&v);
+                if !is_distinct || seen.insert(s.clone()) {
+                    parts.push(s);
+                }
+            }
+            if is_distinct && parts.is_empty() {
+                JsonValue::Null
+            } else {
+                JsonValue::String(parts.join(&sep))
+            }
+        }
+        "ARGMAX" | "ARG_MAX" | "ARGMIN" | "ARG_MIN" | "ARGMAXIF" | "ARG_MAX_IF" | "ARGMINIF"
+        | "ARG_MIN_IF" => {
+            let is_if = upper.ends_with("IF");
+            let want_max = upper.contains("MAX");
+            if args.len() < if is_if { 3 } else { 2 } {
+                return JsonValue::Null;
+            }
+            let mut best_ord: Option<JsonValue> = None;
+            let mut best_val = JsonValue::Null;
+            for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[2], r, ctx, 0)) {
+                    continue;
+                }
+                let ord_v = eval_derived_row_expr(&args[1], r, ctx, 0);
+                if matches!(ord_v, JsonValue::Null) {
+                    continue;
+                }
+                let val_v = eval_derived_row_expr(&args[0], r, ctx, 0);
+                let take = match &best_ord {
+                    None => true,
+                    Some(bo) => {
+                        let cmp = cell_sort_cmp(&ord_v, bo);
+                        if want_max {
+                            cmp == std::cmp::Ordering::Greater
+                        } else {
+                            cmp == std::cmp::Ordering::Less
+                        }
+                    }
+                };
+                if take {
+                    best_ord = Some(ord_v);
+                    best_val = val_v;
+                }
+            }
+            best_val
+        }
+        "GROUPARRAY" | "GROUP_ARRAY" | "ARRAY_AGG" | "GROUPARRAYIF" | "GROUP_ARRAY_IF"
+        | "GROUPUNIQARRAY" | "GROUP_UNIQ_ARRAY" | "GROUPUNIQARRAYIF" | "GROUP_UNIQ_ARRAY_IF"
+        | "GROUPARRAYSORTED" | "GROUP_ARRAY_SORTED" | "GROUPARRAYSORTEDIF"
+        | "GROUP_ARRAY_SORTED_IF" => {
+            let is_if = upper.ends_with("IF");
+            let is_uniq = upper.contains("UNIQ");
+            let is_sorted = upper.contains("SORTED");
+            let Some(val_e) = args.first() else {
+                return JsonValue::Array(Vec::new());
+            };
+            if is_if && args.len() < 2 {
+                return JsonValue::Array(Vec::new());
+            }
+            let lim = args.get(if is_if { 2 } else { 1 }).and_then(|a| match a {
+                Expr::Literal(Literal::Int(i)) if *i >= 0 => Some(*i as usize),
+                _ => None,
+            });
+            let mut seen: HashSet<DistinctValKey> = HashSet::new();
+            let mut vals: Vec<JsonValue> = Vec::new();
+            for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if matches!(v, JsonValue::Null) {
+                    continue;
+                }
+                if !is_uniq || seen.insert(distinct_val_key(&v)) {
+                    vals.push(v);
+                }
+            }
+            if is_sorted {
+                vals.sort_by(cell_sort_cmp);
+            }
+            if let Some(n) = lim {
+                vals.truncate(n);
+            }
+            JsonValue::Array(vals)
+        }
+        "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => {
+            let is_if = upper.ends_with("IF");
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
+            if is_if && args.len() < 2 {
+                return JsonValue::Null;
+            }
             for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
                 if !matches!(v, JsonValue::Null) {
                     return v;
@@ -30146,11 +35028,18 @@ fn eval_derived_leaf_agg(
             }
             JsonValue::Null
         }
-        "ANYLAST" => {
+        "ANYLAST" | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF" => {
+            let is_if = upper.ends_with("IF");
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
+            if is_if && args.len() < 2 {
+                return JsonValue::Null;
+            }
             for r in group.iter().rev() {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
                 if !matches!(v, JsonValue::Null) {
                     return v;
@@ -30177,14 +35066,14 @@ fn eval_derived_group_expr(
     ctx: &DerivedEvalCtx<'_>,
     active_projs: &mut HashSet<usize>,
     depth: usize,
-) -> JsonValue {
+) -> std::result::Result<JsonValue, (u16, String)> {
     use crate::query::ast::Expr;
     let numeric = &ctx.numeric;
     if depth > 64 {
-        return JsonValue::Null;
+        return Ok(JsonValue::Null);
     }
     match e {
-        Expr::Literal(lit) => eval_literal_json(lit),
+        Expr::Literal(lit) => Ok(eval_literal_json(lit)),
         Expr::CountDistinct(inner) => {
             let mut uniq: HashSet<String> = HashSet::new();
             for r in group {
@@ -30193,7 +35082,7 @@ fn eval_derived_group_expr(
                     uniq.insert(v.to_canonical_string());
                 }
             }
-            JsonValue::Int(uniq.len() as i64)
+            Ok(JsonValue::Int(uniq.len() as i64))
         }
         Expr::Column(c) => {
             // Prefer aggregate outer projection alias (e.g. `HAVING avg_val > 1.0`),
@@ -30209,10 +35098,10 @@ fn eval_derived_group_expr(
                 return val;
             }
             if let Some(col_idx) = resolve_derived_col_idx(c, ctx.from_alias, ctx.in_cols) {
-                return group
+                return Ok(group
                     .first()
                     .and_then(|r| r.get(col_idx).cloned())
-                    .unwrap_or(JsonValue::Null);
+                    .unwrap_or(JsonValue::Null));
             }
             if let Some((idx, (_, pe))) = ctx
                 .outer_projs
@@ -30225,29 +35114,33 @@ fn eval_derived_group_expr(
                 active_projs.remove(&idx);
                 return val;
             }
-            JsonValue::Null
+            Ok(JsonValue::Null)
         }
-        Expr::JsonExtract { .. } => group
+        Expr::JsonExtract { .. } => Ok(group
             .first()
             .map(|r| eval_derived_row_expr(e, r, ctx, depth + 1))
-            .unwrap_or(JsonValue::Null),
+            .unwrap_or(JsonValue::Null)),
         Expr::Function { name, args } => {
-            if is_dremel_leaf_agg_name(name.as_str()) {
+            let upper = name.to_ascii_uppercase();
+            if is_dremel_leaf_agg_name(upper.as_str())
+                || crate::query::executor::is_known_agg_function(upper.as_str())
+                || crate::query::executor::is_mv_state_function(upper.as_str())
+            {
                 return eval_derived_leaf_agg(name, args, group, ctx);
             }
             if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
-                let cond = eval_derived_group_expr(&args[0], group, ctx, active_projs, depth + 1);
+                let cond = eval_derived_group_expr(&args[0], group, ctx, active_projs, depth + 1)?;
                 return if json_val_is_truthy(&cond) {
                     eval_derived_group_expr(&args[1], group, ctx, active_projs, depth + 1)
                 } else {
                     eval_derived_group_expr(&args[2], group, ctx, active_projs, depth + 1)
                 };
             }
-            let eval_args: Vec<JsonValue> = args
-                .iter()
-                .map(|a| eval_derived_group_expr(a, group, ctx, active_projs, depth + 1))
-                .collect();
-            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
+            let mut eval_args: Vec<JsonValue> = Vec::with_capacity(args.len());
+            for a in args {
+                eval_args.push(eval_derived_group_expr(a, group, ctx, active_projs, depth + 1)?);
+            }
+            Ok(eval_dremel_scalar_fn(&upper, args, eval_args))
         }
         Expr::Case {
             operand,
@@ -30255,11 +35148,16 @@ fn eval_derived_group_expr(
             else_expr,
         } => {
             if let Some(op) = operand {
-                let ov = eval_derived_group_expr(op, group, ctx, active_projs, depth + 1);
+                let ov = eval_derived_group_expr(op, group, ctx, active_projs, depth + 1)?;
                 if !matches!(ov, JsonValue::Null) {
                     for (when_expr, val) in branches {
-                        let wv =
-                            eval_derived_group_expr(when_expr, group, ctx, active_projs, depth + 1);
+                        let wv = eval_derived_group_expr(
+                            when_expr,
+                            group,
+                            ctx,
+                            active_projs,
+                            depth + 1,
+                        )?;
                         if !matches!(wv, JsonValue::Null)
                             && predicate_cmp(&ov, &wv, numeric, Some((op, when_expr)))
                                 == Some(std::cmp::Ordering::Equal)
@@ -30276,7 +35174,7 @@ fn eval_derived_group_expr(
                 }
             } else {
                 for (cond, val) in branches {
-                    let cv = eval_derived_group_expr(cond, group, ctx, active_projs, depth + 1);
+                    let cv = eval_derived_group_expr(cond, group, ctx, active_projs, depth + 1)?;
                     if json_val_is_truthy(&cv) {
                         return eval_derived_group_expr(val, group, ctx, active_projs, depth + 1);
                     }
@@ -30284,12 +35182,12 @@ fn eval_derived_group_expr(
             }
             match else_expr {
                 Some(el) => eval_derived_group_expr(el, group, ctx, active_projs, depth + 1),
-                None => JsonValue::Null,
+                None => Ok(JsonValue::Null),
             }
         }
         Expr::Cast { expr, target_type } => {
-            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1);
-            eval_dremel_cast(v, target_type)
+            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
+            Ok(eval_dremel_cast(v, target_type))
         }
         Expr::Between {
             expr,
@@ -30297,25 +35195,25 @@ fn eval_derived_group_expr(
             high,
             negated,
         } => {
-            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1);
-            let lo = eval_derived_group_expr(low, group, ctx, active_projs, depth + 1);
-            let hi = eval_derived_group_expr(high, group, ctx, active_projs, depth + 1);
+            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
+            let lo = eval_derived_group_expr(low, group, ctx, active_projs, depth + 1)?;
+            let hi = eval_derived_group_expr(high, group, ctx, active_projs, depth + 1)?;
             if matches!(v, JsonValue::Null)
                 || matches!(lo, JsonValue::Null)
                 || matches!(hi, JsonValue::Null)
             {
-                return JsonValue::Null;
+                return Ok(JsonValue::Null);
             }
             let lower = predicate_cmp(&v, &lo, numeric, None);
             let upper = predicate_cmp(&v, &hi, numeric, None);
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
-            JsonValue::Bool(if *negated { !inside } else { inside })
+            Ok(JsonValue::Bool(if *negated { !inside } else { inside }))
         }
         Expr::InList { expr, list } => {
-            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1);
+            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
             if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
+                return Ok(JsonValue::Null);
             }
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
@@ -30323,12 +35221,12 @@ fn eval_derived_group_expr(
                     && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
                         == Some(std::cmp::Ordering::Equal)
             });
-            JsonValue::Bool(found)
+            Ok(JsonValue::Bool(found))
         }
         Expr::NotInList { expr, list } => {
-            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1);
+            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
             if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
+                return Ok(JsonValue::Null);
             }
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
@@ -30336,37 +35234,52 @@ fn eval_derived_group_expr(
                     && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
                         == Some(std::cmp::Ordering::Equal)
             });
-            JsonValue::Bool(!found)
+            Ok(JsonValue::Bool(!found))
         }
-        Expr::UnaryNeg(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1) {
+        Expr::UnaryNeg(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1)? {
             // Int64 negation wraps (`-i64::MIN == i64::MIN`), as on a single node (`TRA-164`).
-            JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
-            JsonValue::Float(f) => JsonValue::Float(-f),
-            _ => JsonValue::Null,
+            JsonValue::Int(i) => Ok(JsonValue::Int(i.wrapping_neg())),
+            JsonValue::Float(f) => Ok(JsonValue::Float(-f)),
+            _ => Ok(JsonValue::Null),
         },
-        Expr::Not(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1) {
-            JsonValue::Bool(b) => JsonValue::Bool(!b),
-            _ => JsonValue::Null,
+        Expr::Not(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1)? {
+            JsonValue::Bool(b) => Ok(JsonValue::Bool(!b)),
+            _ => Ok(JsonValue::Null),
         },
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(
-                eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1),
+                eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?,
                 JsonValue::Null
             );
-            JsonValue::Bool(if *negated { !is_n } else { is_n })
+            Ok(JsonValue::Bool(if *negated { !is_n } else { is_n }))
         }
         Expr::Binary { left, op, right } => {
             // Calendar date shifts over derived groups (`TRA-87`); see `eval_having_val_guarded`.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
-                return shift
-                    .eval(|arg| eval_derived_group_expr(arg, group, ctx, active_projs, depth + 1))
+                let mut shift_err: Option<(u16, String)> = None;
+                let out = shift
+                    .eval(|arg| {
+                        match eval_derived_group_expr(arg, group, ctx, active_projs, depth + 1) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if shift_err.is_none() {
+                                    shift_err = Some(e);
+                                }
+                                JsonValue::Null
+                            }
+                        }
+                    })
                     .unwrap_or(JsonValue::Null);
+                if let Some(err) = shift_err {
+                    return Err(err);
+                }
+                return Ok(out);
             }
-            let lv = eval_derived_group_expr(left, group, ctx, active_projs, depth + 1);
-            let rv = eval_derived_group_expr(right, group, ctx, active_projs, depth + 1);
-            eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape)
+            let lv = eval_derived_group_expr(left, group, ctx, active_projs, depth + 1)?;
+            let rv = eval_derived_group_expr(right, group, ctx, active_projs, depth + 1)?;
+            Ok(eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape))
         }
-        _ => JsonValue::Null,
+        _ => Ok(JsonValue::Null),
     }
 }
 
@@ -30397,6 +35310,7 @@ fn eval_select_over_derived_table_with_dialect(
     sql_dialect: crate::query::lexer::SqlDialect,
 ) -> DerivedTableResult {
     use crate::query::ast::{Expr, Literal, SelectItem};
+    validate_derived_outer_aggs(sel)?;
     let from_alias = sel.from_alias.as_deref();
 
     let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
@@ -30425,7 +35339,7 @@ fn eval_select_over_derived_table_with_dialect(
             SelectItem::Expr { expr, alias } => {
                 let name = alias
                     .clone()
-                    .or_else(|| format_expr_sql(expr))
+                    .or_else(|| format_expr_label(expr))
                     .unwrap_or_else(|| "expr".into());
                 out_cols.push(name.clone());
                 proj_expr_sqls.push(format_expr_sql(expr).map(|s| s.to_ascii_lowercase()));
@@ -30550,7 +35464,7 @@ fn eval_select_over_derived_table_with_dialect(
         for grp in groups.into_values() {
             if let Some(ref hav) = sel.having {
                 let mut active = HashSet::new();
-                if !json_val_is_truthy(&eval_derived_group_expr(hav, &grp, ctx, &mut active, 0)) {
+                if !json_val_is_truthy(&eval_derived_group_expr(hav, &grp, ctx, &mut active, 0)?) {
                     continue;
                 }
             }
@@ -30568,52 +35482,50 @@ fn eval_select_over_derived_table_with_dialect(
                     SelectItem::Expr { expr, .. } => {
                         let mut active = HashSet::new();
                         active.insert(proj_cursor);
-                        vals.push(eval_derived_group_expr(expr, &grp, ctx, &mut active, 0));
+                        vals.push(eval_derived_group_expr(expr, &grp, ctx, &mut active, 0)?);
                         proj_cursor += 1;
                     }
                 }
             }
-            let sort_keys: Vec<JsonValue> = sel
-                .order_by
-                .iter()
-                .map(|ob| {
-                    if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
-                        && *ord >= 1
-                        && (*ord as usize) <= vals.len()
-                    {
-                        return vals[(*ord - 1) as usize].clone();
-                    }
-                    if let Some(idx) = out_cols
+            let mut sort_keys: Vec<JsonValue> = Vec::with_capacity(sel.order_by.len());
+            for ob in &sel.order_by {
+                let key = if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                    && *ord >= 1
+                    && (*ord as usize) <= vals.len()
+                {
+                    vals[(*ord - 1) as usize].clone()
+                } else if let Some(idx) = out_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&ob.column))
+                {
+                    vals[idx].clone()
+                } else if let Some(ob_sql) = ob
+                    .expr
+                    .as_ref()
+                    .and_then(format_expr_sql)
+                    .map(|s| s.to_ascii_lowercase())
+                    && let Some(idx) = proj_expr_sqls
                         .iter()
-                        .position(|c| c.eq_ignore_ascii_case(&ob.column))
-                    {
-                        return vals[idx].clone();
-                    }
-                    if let Some(ob_sql) = ob
-                        .expr
-                        .as_ref()
-                        .and_then(format_expr_sql)
-                        .map(|s| s.to_ascii_lowercase())
-                        && let Some(idx) = proj_expr_sqls
-                            .iter()
-                            .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
-                        && idx < vals.len()
-                    {
-                        return vals[idx].clone();
-                    }
+                        .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
+                    && idx < vals.len()
+                {
+                    vals[idx].clone()
+                } else {
                     let mut active = HashSet::new();
                     if let Some(ref e) = ob.expr {
-                        return eval_derived_group_expr(e, &grp, ctx, &mut active, 0);
+                        eval_derived_group_expr(e, &grp, ctx, &mut active, 0)?
+                    } else {
+                        eval_derived_group_expr(
+                            &Expr::Column(ob.column.clone()),
+                            &grp,
+                            ctx,
+                            &mut active,
+                            0,
+                        )?
                     }
-                    eval_derived_group_expr(
-                        &Expr::Column(ob.column.clone()),
-                        &grp,
-                        ctx,
-                        &mut active,
-                        0,
-                    )
-                })
-                .collect();
+                };
+                sort_keys.push(key);
+            }
             rows_with_sort.push((vals, sort_keys));
         }
     }
@@ -30631,16 +35543,20 @@ fn eval_select_over_derived_table_with_dialect(
         return Err((400, crate::query::executor::invalid_numeric_comparison().to_string()));
     }
 
-    // Apply outer `ORDER BY`.
+    // Apply outer `ORDER BY` (honoring `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST`).
     if !sel.order_by.is_empty() {
-        let descs: Vec<bool> = sel.order_by.iter().map(|ob| ob.desc).collect();
+        let order_specs: Vec<(bool, Option<bool>)> = sel
+            .order_by
+            .iter()
+            .map(|ob| (ob.desc, ob.nulls_first))
+            .collect();
         rows_with_sort.sort_by(|(_, ka), (_, kb)| {
-            for (i, &desc) in descs.iter().enumerate() {
+            for (i, &(desc, nulls_first)) in order_specs.iter().enumerate() {
                 let va = ka.get(i).unwrap_or(&JsonValue::Null);
                 let vb = kb.get(i).unwrap_or(&JsonValue::Null);
-                let ord = cell_sort_cmp(va, vb);
+                let ord = cell_sort_cmp_with_nulls(va, vb, desc, nulls_first);
                 if ord != std::cmp::Ordering::Equal {
-                    return if desc { ord.reverse() } else { ord };
+                    return ord;
                 }
             }
             std::cmp::Ordering::Equal
@@ -30670,7 +35586,17 @@ fn execute_derived_subquery_select(
     fwd_hdrs: &[(String, String)],
     start: Instant,
     subquery_depth: usize,
+    allow_mv_state: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
+    if select_contains_internal_dremel_agg(outer_sel) {
+        return Err((400, "unknown SQL function __MV_STATE_MERGE__".into()));
+    }
+    if !allow_mv_state && select_contains_mv_state(outer_sel) {
+        return Err((
+            400,
+            "top-level SELECT cannot return unmerged *State aggregate (wrap with *Merge)".into(),
+        ));
+    }
     // `outer_sel` was parsed with this same header-derived dialect (see the caller's
     // `parse_query_with_dialect`), so the outer `LIKE` must use the same default escape.
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -30686,6 +35612,7 @@ fn execute_derived_subquery_select(
         None,
         fwd_hdrs,
         subquery_depth + 1,
+        true,
     )?;
     let inner_rows_pos =
         MergedQueryResult::take_positional_rows(&inner_res.columns, inner_res.rows);
@@ -30702,6 +35629,7 @@ fn execute_derived_subquery_select(
         segments_scanned: inner_res.segments_scanned,
         segments_pruned: inner_res.segments_pruned,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        no_cache: inner_res.no_cache,
     })
 }
 
@@ -31356,11 +36284,13 @@ fn propose_catalog_command_via_raft_http(
     let deadline = Instant::now() + timeout;
     let mut last_err = String::from("no Raft HTTP endpoint accepted /propose");
     loop {
-        for ep in &state.raft_http_endpoints {
+        let ordered = state.ordered_raft_http_endpoints();
+        for ep in &ordered {
             let Some(norm_ep) = normalize_valid_endpoint(ep, require_https) else {
                 last_err = format!("invalid Raft endpoint '{ep}'");
                 continue;
             };
+            let started = Instant::now();
             match http_call_pooled_with_tls(
                 state,
                 &norm_ep,
@@ -31374,8 +36304,10 @@ fn propose_catalog_command_via_raft_http(
                 raft_tls,
             ) {
                 Ok((200, resp_body)) => {
+                    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    state.record_raft_endpoint_latency(ep, elapsed_ms.max(1));
                     // The entry committed, but a reply without a valid epoch leaves the outcome
-                    // unconfirmed: report it to the caller instead of epoch 0 (`TRA-65`).
+                    // unconfirmed: report it to the caller instead of epoch 0.
                     *outcome_unknown = true;
                     let txt = String::from_utf8_lossy(&resp_body);
                     let reply = json::parse(&txt).map_err(|e| {
@@ -31388,6 +36320,7 @@ fn propose_catalog_command_via_raft_http(
                     return Ok((ep_num, state.raft_http_endpoints.len()));
                 }
                 Ok((code, resp_body)) => {
+                    state.record_raft_endpoint_latency(ep, 30_000);
                     // 400 (invalid command), 401/403 (caller refused) and 404 (no propose
                     // route) are answered before the command is proposed.
                     if !matches!(code, 400 | 401 | 403 | 404) {
@@ -31399,9 +36332,11 @@ fn propose_catalog_command_via_raft_http(
                     );
                 }
                 Err(ShardCallError::ConnectFailed(e)) => {
+                    state.record_raft_endpoint_latency(ep, 30_000);
                     last_err = format!("Raft endpoint {ep} /propose failed: {e}");
                 }
                 Err(ShardCallError::InFlightFailed(e) | ShardCallError::PayloadTooLarge(e)) => {
+                    state.record_raft_endpoint_latency(ep, 30_000);
                     *outcome_unknown = true;
                     last_err = format!("Raft endpoint {ep} /propose failed: {e}");
                 }
@@ -31670,10 +36605,11 @@ fn fetch_raft_catalog_shards_and_dual_write(
         .as_ref()
         .or_else(|| state.effective_client_tls());
     let require_https = state.effective_client_tls().is_some() || state.server_tls_enabled;
-    for ep in &state.raft_http_endpoints {
+    for ep in &state.ordered_raft_http_endpoints() {
         let Some(norm_ep) = normalize_valid_endpoint(ep, require_https) else {
             continue;
         };
+        let started = Instant::now();
         if let Ok((200, body)) = http_call_pooled_with_tls(
             state,
             &norm_ep,
@@ -31688,6 +36624,8 @@ fn fetch_raft_catalog_shards_and_dual_write(
         ) && let Ok(val) = json::parse(&String::from_utf8_lossy(&body))
             && let Some(shards_obj) = val.get("shards").and_then(|v| v.as_object())
         {
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            state.record_raft_endpoint_latency(ep, elapsed_ms.max(1));
             let dual_write = val
                 .get("metadata")
                 .and_then(|m| m.get("rebalance.dual_write"))
@@ -31703,6 +36641,142 @@ fn fetch_raft_catalog_shards_and_dual_write(
         }
     }
     None
+}
+
+/// Read the `rebalance.retained_exclusions` catalog metadata from the Raft control plane.
+/// Fails closed with an error if the catalog cannot be read so callers never overwrite
+/// previously committed retained exclusions with a partial local list.
+fn fetch_raft_catalog_retained_exclusions(
+    state: &CoordinatorState,
+) -> Result<Vec<RetainedSourceExclusion>> {
+    let require_https = state.effective_client_tls().is_some() || state.server_tls_enabled;
+    if let Some(ref cp) = state.control_plane {
+        let cat = cp.catalog_quorum_checked()?;
+        return match cat.metadata.get("rebalance.retained_exclusions") {
+            Some(raw) => {
+                let val = json::parse(raw)?;
+                parse_retained_exclusions_json(&val, require_https)
+            }
+            None => Ok(Vec::new()),
+        };
+    }
+    let raft_tls = state
+        .raft_client_tls
+        .as_ref()
+        .or_else(|| state.effective_client_tls());
+    let min_synced = state.synced_catalog_epoch.load(Ordering::Acquire);
+    let mut best: Option<(u64, Vec<RetainedSourceExclusion>)> = None;
+    let mut last_err = DbError::Http("no Raft topology endpoints configured".into());
+    for ep in &state.ordered_raft_http_endpoints() {
+        let Some(norm_ep) = normalize_valid_endpoint(ep, require_https) else {
+            last_err = DbError::InvalidArgument(format!("invalid Raft endpoint '{ep}'"));
+            continue;
+        };
+        let started = Instant::now();
+        match http_call_pooled_with_tls(
+            state,
+            &norm_ep,
+            "GET",
+            "/topology",
+            &[],
+            &[],
+            1024 * 1024,
+            None,
+            true,
+            raft_tls,
+        ) {
+            Ok((200, body)) => {
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                state.record_raft_endpoint_latency(ep, elapsed_ms.max(1));
+                let val = json::parse(&String::from_utf8_lossy(&body))?;
+                let epoch =
+                    crate::cluster::raft::optional_lossless_u64(&val, "epoch")?.unwrap_or(0);
+                let parsed = match val
+                    .get("metadata")
+                    .and_then(|m| m.get("rebalance.retained_exclusions"))
+                    .and_then(|v| v.as_str())
+                {
+                    Some(raw) => {
+                        let rv = json::parse(raw)?;
+                        parse_retained_exclusions_json(&rv, require_https)?
+                    }
+                    None => Vec::new(),
+                };
+                if best.as_ref().is_none_or(|(b_ep, _)| epoch >= *b_ep) {
+                    best = Some((epoch, parsed));
+                }
+                if epoch >= min_synced {
+                    break;
+                }
+            }
+            Ok((code, _)) => {
+                state.record_raft_endpoint_latency(ep, 30_000);
+                last_err = DbError::Http(format!("Raft topology endpoint {ep} returned HTTP {code}"));
+            }
+            Err(ShardCallError::ConnectFailed(e))
+            | Err(ShardCallError::InFlightFailed(e))
+            | Err(ShardCallError::PayloadTooLarge(e)) => {
+                state.record_raft_endpoint_latency(ep, 30_000);
+                last_err = e;
+            }
+        }
+    }
+    best.map(|(_, items)| items).ok_or(last_err)
+}
+
+/// Before a new rebalance overwrites the single `rebalance.pruning` catalog record, ensure
+/// any retained exclusions from earlier `prune_source: false` migrations (including any still
+/// carried only in `rebalance.pruning` or in local coordinator state) are durably committed in
+/// `rebalance.retained_exclusions`.
+fn sync_and_publish_pending_retained_exclusions(state: &CoordinatorState) -> Result<()> {
+    if !has_raft_control_plane(state) {
+        return Ok(());
+    }
+    let _ = sync_topology_from_raft(state);
+    let catalog_items = fetch_raft_catalog_retained_exclusions(state)?;
+    let catalog_ids: HashSet<&str> = catalog_items
+        .iter()
+        .map(|r| r.migration_id.as_str())
+        .collect();
+    let encoded_if_needed = {
+        let Ok(mut g) = state.retained_exclusions.write() else {
+            return Err(DbError::LockPoisoned("retained exclusions lock poisoned".into()));
+        };
+        let mut local_changed = false;
+        for item in &catalog_items {
+            if !g.iter().any(|r| r.migration_id == item.migration_id) {
+                g.push(item.clone());
+                local_changed = true;
+            }
+        }
+        if local_changed {
+            state.persist_retained_exclusions_snapshot(&g)?;
+        }
+        let catalog_has_all = g
+            .iter()
+            .all(|r| catalog_ids.contains(r.migration_id.as_str()));
+        if catalog_has_all {
+            None
+        } else {
+            Some(encode_retained_exclusions_json(&g).to_canonical_string())
+        }
+    };
+    if let Some(val_str) = encoded_if_needed {
+        propose_catalog_command_via_raft(
+            state,
+            &ClusterCatalogCommand::SetMetadata {
+                key: "rebalance.retained_exclusions".into(),
+                value: val_str,
+            },
+            Duration::from_secs(10),
+        )
+        .map_err(|e| {
+            DbError::Http(format!(
+                "Raft rebalance.retained_exclusions carry-forward proposal failed: {e}"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn handle_cluster_rebalance(
@@ -31898,9 +36972,9 @@ fn handle_cluster_rebalance(
         );
     }
 
-    // TRA-66: Refuse live rebalance when multiple coordinators run WITHOUT a Raft control plane
+    // Refuse live rebalance when multiple coordinators run WITHOUT a Raft control plane
     // (sibling coordinators cannot converge atomically; pruning sources would cause silent data loss).
-    // External Raft StatefulSet mode (`--raft-endpoints`) IS supported via `POST /propose`.
+    // External Raft StatefulSet mode (`--raft-endpoints`) is supported via `POST /propose`.
     if state.control_plane.is_none()
         && state.raft_http_endpoints.is_empty()
         && state.coordinator_replicas > 1
@@ -32219,16 +37293,30 @@ fn handle_cluster_rebalance(
             key: "rebalance.dual_write".into(),
             value: JsonValue::Object(dw_meta).to_canonical_string(),
         };
-        let peers_cnt = match propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(10))
-        {
-            Ok((_, pc)) => pc,
-            Err(e) => {
-                return abort_migration(
-                    format!("Raft control-plane rebalance dual-write activation failed: {e}"),
-                    503,
-                );
+        let (dw_epoch, peers_cnt) =
+            match propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(10)) {
+                Ok(v) => v,
+                Err(e) => {
+                    return abort_migration(
+                        format!("Raft control-plane rebalance dual-write activation failed: {e}"),
+                        503,
+                    );
+                }
+            };
+        // Advance this coordinator's catalog epoch to at least `dw_epoch` before raising the
+        // dual-write routing fence on shards, so this coordinator's own concurrent writes
+        // carry the fenced epoch immediately.
+        let _ = sync_topology_from_raft_min_epoch(state, (dw_epoch > 0).then_some(dw_epoch));
+        if dw_epoch > 0 {
+            state.synced_catalog_epoch.fetch_max(dw_epoch, Ordering::AcqRel);
+            let mut dw_fenced = source_shards.clone();
+            dw_fenced.push((new_shard_id, norm_eps.clone()));
+            if let Err(msg) =
+                raise_route_fence_on_shards(state, dw_epoch, &dw_fenced, &internal_hdrs)
+            {
+                return abort_migration(msg, 503);
             }
-        };
+        }
         if peers_cnt > 0 {
             thread::sleep(raft_sibling_fence_duration());
         }
@@ -32340,6 +37428,29 @@ fn handle_cluster_rebalance(
             self.0.store(false, Ordering::Release);
         }
     }
+    // Acquire the single-flight roll-forward latch BEFORE proposing `rebalance.pruning` and
+    // `RegisterShard` so this coordinator's own 250 ms catalog sync and background roll-forward
+    // worker can never steal the roll-forward slot while the foreground rebalance is still
+    // completing the Raft cutover or sleeping `raft_sibling_fence_duration()`.
+    struct ForegroundRfGuard<'a>(&'a AtomicBool);
+    impl Drop for ForegroundRfGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _fg_rf_guard = {
+        let wait_start = Instant::now();
+        while state.roll_forward_in_progress.swap(true, Ordering::AcqRel) {
+            if wait_start.elapsed() > Duration::from_secs(10) {
+                return abort_migration(
+                    "previous post-cutover roll-forward still in progress".to_string(),
+                    503,
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        ForegroundRfGuard(&state.roll_forward_in_progress)
+    };
     let _cutover_started = {
         let Ok(guard) = state.active_migration.write() else {
             return abort_migration("rebalance lock poisoned".into(), 500);
@@ -32356,10 +37467,20 @@ fn handle_cluster_rebalance(
         CutoverStartedGuard(&state.rebalance_cutover_started)
     };
     let committed_cat_epoch = if has_raft_control_plane(state) {
+        // Carry forward any prior `prune_source: false` retained exclusions into
+        // `rebalance.retained_exclusions` BEFORE overwriting the single `rebalance.pruning` key.
+        if let Err(e) = sync_and_publish_pending_retained_exclusions(state) {
+            return abort_migration(
+                format!(
+                    "Raft control-plane retained exclusions carry-forward failed before cutover: {e}"
+                ),
+                503,
+            );
+        }
         // Ensure all existing `source_shards` are registered in the Raft catalog BEFORE registering
         // `new_shard_id`, so Raft topology sync on restart NEVER drops pre-existing CLI `--shards`!
         // Nothing of this cutover is committed yet, so an unreadable catalog still takes the
-        // pre-cutover abort; it must not be read as "no shard registered" (`TRA-18`).
+        // pre-cutover abort; it must not be read as "no shard registered".
         let Some(existing_shards) = fetch_raft_catalog_shard_ids(state) else {
             return abort_migration(
                 "Raft control-plane catalog could not be read before cutover".into(),
@@ -32595,35 +37716,6 @@ fn handle_cluster_rebalance(
         Fail(String, u16),
     }
     let raft_cutover_committed = committed_cat_epoch.is_some();
-    // Acquire the single-flight roll-forward latch BEFORE setting `RebalancePhase::Pruning`
-    // and sleeping `raft_sibling_fence_duration()` so the 250 ms background roll-forward loop
-    // never steals the foreground rebalance's roll-forward slot during the sibling fence sleep.
-    struct ForegroundRfGuard<'a>(&'a AtomicBool);
-    impl Drop for ForegroundRfGuard<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
-    }
-    let _fg_rf_guard = {
-        let wait_start = Instant::now();
-        while state.roll_forward_in_progress.swap(true, Ordering::AcqRel) {
-            if wait_start.elapsed() > Duration::from_secs(10) {
-                let reason = "previous post-cutover roll-forward still in progress".to_string();
-                if raft_cutover_committed {
-                    // The Raft cutover is committed: keep the target (`TRA-18`).
-                    return HttpResponse::error_json(
-                        503,
-                        &format!(
-                            "{reason}; the Raft cutover to shard {new_shard_id} is already committed, so the target shard is kept and the catalog sync rolls the migration forward"
-                        ),
-                    );
-                }
-                return abort_migration(reason, 503);
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        ForegroundRfGuard(&state.roll_forward_in_progress)
-    };
     let mut retained_mig_snap: Option<ActiveMigration> = None;
     let swap_outcome = 'swap: {
         let Ok(mut ep_w) = state.route_epoch.write() else {
@@ -32944,10 +38036,17 @@ fn raise_route_fence_on_shards(
 
 /// Sync the ring from the Raft control plane now and return the catalog epoch read.
 fn sync_topology_from_raft(state: &CoordinatorState) -> Result<u64> {
+    sync_topology_from_raft_min_epoch(state, None)
+}
+
+fn sync_topology_from_raft_min_epoch(
+    state: &CoordinatorState,
+    min_epoch: Option<u64>,
+) -> Result<u64> {
     if state.control_plane.is_some() {
         sync_ring_from_control_plane(state)
     } else {
-        sync_ring_from_raft_http(state)
+        sync_ring_from_raft_http_with_min_epoch(state, min_epoch)
     }
 }
 
@@ -33099,10 +38198,18 @@ fn run_post_cutover_roll_forward_foreground(
     initial_migrated: Option<&mut HashMap<u32, HashSet<String>>>,
     quiescence_timeout: Duration,
 ) -> std::result::Result<JsonValue, (u16, String)> {
-    // Wait briefly if background roll-forward is mid-step so foreground takes ownership cleanly.
+    // Wait up to `quiescence_timeout` (minimum 30 s) if the background roll-forward worker is
+    // mid-step; if the worker finishes and commits while we wait, return its committed status.
+    let wait_budget = quiescence_timeout.max(Duration::from_secs(30));
     let wait_start = Instant::now();
     while state.roll_forward_in_progress.swap(true, Ordering::AcqRel) {
-        if wait_start.elapsed() > Duration::from_secs(10) {
+        if let Ok(g) = state.active_migration.read()
+            && let Some(ref m) = *g
+            && m.phase == RebalancePhase::Committed
+        {
+            return Ok(m.to_json());
+        }
+        if wait_start.elapsed() > wait_budget {
             return Err((
                 503,
                 "post-cutover roll-forward already in progress; retry shortly".into(),
@@ -33396,6 +38503,20 @@ fn run_post_cutover_roll_forward_inner(
     }
 
     // Step 5: Every pending source shard is confirmed pruned -> transition `Pruning -> Committed`!
+    // For `prune_source: false` migrations, durably commit `rebalance.retained_exclusions` to
+    // Raft BEFORE clearing `rebalance.pruning` so a subsequent rebalance or coordinator restart
+    // can never lose this migration's retained source exclusions.
+    if !snapshot.prune_source
+        && !snapshot.source_shards.is_empty()
+        && let Err(e) = state.record_retained_exclusion(&snapshot, true)
+    {
+        return Err(record_pruning_err(
+            format!(
+                "Raft rebalance.retained_exclusions commit failed before clearing rebalance.pruning (rolling forward): {e}"
+            ),
+            503,
+        ));
+    }
     // In Raft mode, clear `rebalance.pruning` FIRST (returning an error to keep roll-forward active
     // if Raft commit fails so stale `active=true` can never re-enter `Pruning`!).
     if has_raft_control_plane(state) {
@@ -33457,9 +38578,6 @@ fn run_post_cutover_roll_forward_inner(
             ROUTE_FENCE_REPORT_KEY.into(),
             JsonValue::String(status.as_str().into()),
         );
-    }
-    if !snapshot.prune_source {
-        let _ = state.record_retained_exclusion(&snapshot, true);
     }
     if snapshot.source_shards.is_empty() {
         state.record_shard_split_completed(0, done_ns);
@@ -34933,20 +40051,33 @@ fn format_clickhouse_param_value(
         });
     }
     match t_low.as_str() {
-        "int8" | "int16" | "int32" | "int64" | "int128" | "int256" | "int" | "integer"
-        | "bigint" => {
+        "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {
             let v = raw
                 .trim()
                 .parse::<i64>()
                 .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
             Ok(v.to_string())
         }
-        "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" => {
+        "int128" | "int256" => {
+            let v = raw
+                .trim()
+                .parse::<i128>()
+                .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
+            Ok(crate::server::routes::wide_int_param_literal(v))
+        }
+        "uint8" | "uint16" | "uint32" | "uint64" => {
             let v = raw
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
             Ok(v.to_string())
+        }
+        "uint128" | "uint256" => {
+            let v = raw
+                .trim()
+                .parse::<u128>()
+                .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
+            Ok(crate::server::routes::wide_uint_param_literal(v))
         }
         "float32" | "float64" | "float" | "double" => {
             let v = raw
@@ -35090,33 +40221,7 @@ fn substitute_clickhouse_params(
 }
 
 fn strip_trailing_clickhouse_format(sql: &str) -> (String, Option<String>) {
-    let trimmed = sql.trim_end().trim_end_matches(';').trim_end();
-    let bytes = trimmed.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 && !bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    let fmt_token = &trimmed[end..];
-    if fmt_token.is_empty()
-        || !fmt_token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return (sql.to_string(), None);
-    }
-    let before_fmt = trimmed[..end].trim_end();
-    let mut kw_start = before_fmt.len();
-    let bf_bytes = before_fmt.as_bytes();
-    while kw_start > 0 && !bf_bytes[kw_start - 1].is_ascii_whitespace() {
-        kw_start -= 1;
-    }
-    if before_fmt[kw_start..].eq_ignore_ascii_case("FORMAT") && kw_start > 0 {
-        return (
-            before_fmt[..kw_start].trim_end().to_string(),
-            Some(fmt_token.to_string()),
-        );
-    }
-    (sql.to_string(), None)
+    crate::server::routes::strip_trailing_clickhouse_format(sql)
 }
 
 #[cfg(test)]
@@ -35749,6 +40854,106 @@ mod tests {
         assert!(text.contains(r#""retryable":false"#), "{text}");
         assert_eq!(pg_sqlstate(&envelope(status, body), false), "40003");
         assert_eq!(pg_sqlstate(&DbError::QueryExec(unknown), false), "40003");
+
+        // A non-retrying propose whose attempt had an unknown outcome maps to HTTP 500 with
+        // `retryable: false` and SQLSTATE 40003 on both direct DDL and HTTP write paths.
+        let mk_non_resend = || {
+            DbError::Timeout(format!(
+                "{} for shard 0: the command was not resent because it may already be in the log",
+                crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG
+            ))
+        };
+        let non_resend = mk_non_resend();
+        assert!(ShardLeaderRouter::is_propose_outcome_unknown(&non_resend));
+        assert!(multiraft_propose_outcome_unknown(&non_resend));
+        assert_eq!(pg_sqlstate(&non_resend, false), "40003");
+        let (status, body) = map_direct_ddl_propose_err_to_http(
+            0,
+            "ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = 16",
+            non_resend,
+        );
+        assert_eq!(status, 500);
+        let text = String::from_utf8(body.clone()).unwrap();
+        assert!(text.contains(r#""retryable":false"#), "{text}");
+        assert!(
+            text.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{text}"
+        );
+        assert_eq!(pg_sqlstate(&envelope(status, body), false), "40003");
+        let (status, body) = map_multiraft_propose_err_to_http(0, mk_non_resend());
+        assert_eq!(status, 500);
+        assert!(String::from_utf8(body).unwrap().contains(r#""retryable":false"#));
+
+        // End-to-end through `propose_http_write_via_multiraft`: replica 1 reads the propose and
+        // closes without a reply; replica 2 would answer 200. Without an Idempotency-Key the
+        // coordinator must return 500 outcome-unknown and never contact replica 2.
+        let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap().to_string();
+        drop_listener.set_nonblocking(true).unwrap();
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        let drop_stop = Arc::new(AtomicBool::new(false));
+        let (drop_hits_bg, drop_stop_bg) = (drop_hits.clone(), drop_stop.clone());
+        let drop_thread = thread::spawn(move || {
+            while !drop_stop_bg.load(Ordering::Acquire) {
+                match drop_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        if s.read(&mut buf).is_ok_and(|n| n > 0) {
+                            drop_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let (standby_addr, standby_seen) = spawn_recording_json_http(
+            r#"{"committed":true,"shard_id":0,"index":9,"term":2,"leader_id":2,"http_status":200}"#
+                .to_string(),
+        );
+        let router = ShardLeaderRouter::with_replicas(
+            HashMap::from([(
+                0u32,
+                vec![
+                    ShardReplicaEndpoint::new(1, 0, drop_addr.clone(), drop_addr.clone()),
+                    ShardReplicaEndpoint::new(2, 0, standby_addr.clone(), standby_addr.clone()),
+                ],
+            )]),
+            None,
+            "localhost",
+        );
+        router.tracker().update_leader(0, 1, &drop_addr, 1);
+        for addr in [&drop_addr, &standby_addr] {
+            router.tracker().update_replica_supported_ops(
+                0,
+                addr,
+                vec!["apply_local_http_write".to_string()],
+            );
+        }
+        let (http_status, http_body) = propose_http_write_via_multiraft(
+            &router,
+            0,
+            "POST",
+            "/api/v1/query",
+            br#"{"query":"ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = 16"}"#,
+            &[],
+        )
+        .expect("outcome-unknown maps to an HTTP error reply");
+        assert_eq!(http_status, 500, "{}", String::from_utf8_lossy(&http_body));
+        let http_text = String::from_utf8(http_body).unwrap();
+        assert!(http_text.contains(r#""retryable":false"#), "{http_text}");
+        assert!(
+            http_text.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{http_text}"
+        );
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            standby_seen.lock().unwrap().is_empty(),
+            "standby replica must not receive a resent non-idempotent write"
+        );
+        drop_stop.store(true, Ordering::Release);
+        drop_thread.join().unwrap();
     }
 
     #[test]
@@ -36242,7 +41447,7 @@ mod tests {
             DremelCell::Json(JsonValue::Float(1_733_900_000_123_457_024.0)),
             DremelCell::Json(JsonValue::Float(1_733_900_000_123_456_768.0)),
         ];
-        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds);
+        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds, None);
         assert_eq!(acc[0].as_cell(), &JsonValue::Int(1_733_900_000_123_456_789));
         assert_eq!(acc[1].as_cell(), &JsonValue::Int(1_733_900_000_123_456_900));
 
@@ -36255,7 +41460,7 @@ mod tests {
             DremelCell::Json(JsonValue::Int(1_733_900_000_123_456_789)),
             DremelCell::Json(JsonValue::Int(1_733_900_000_123_456_900)),
         ];
-        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds);
+        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds, None);
         assert_eq!(acc[0].as_cell(), &JsonValue::Int(1_733_900_000_123_456_789));
         assert_eq!(acc[1].as_cell(), &JsonValue::Int(1_733_900_000_123_456_900));
 
@@ -36288,7 +41493,7 @@ mod tests {
                 .map(|i| JsonValue::String(format!("k{i:07}")))
                 .collect();
             let row = [DremelCell::Json(JsonValue::Array(keys))];
-            merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds);
+            merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds, None);
         }
         assert_eq!(
             acc[0].to_final_json(),
@@ -36306,9 +41511,9 @@ mod tests {
             JsonValue::String("a".into()),
             JsonValue::String("b".into()),
         ]))];
-        merge_row_into_dremel_acc_cells(&mut acc, &exact_row, &kinds);
+        merge_row_into_dremel_acc_cells(&mut acc, &exact_row, &kinds, None);
         let legacy_row = [DremelCell::Json(JsonValue::String(legacy.to_wire_b64()))];
-        merge_row_into_dremel_acc_cells(&mut acc, &legacy_row, &kinds);
+        merge_row_into_dremel_acc_cells(&mut acc, &legacy_row, &kinds, None);
         assert_eq!(acc[0].to_final_json(), JsonValue::Int(102));
     }
 
@@ -37561,7 +42766,7 @@ mod tests {
         assert_eq!(norm_c7(got_full_c7), norm_c7(ref_full_c7.clone()));
 
         // Verify per-partition Top-50 (allocating <= 200 Strings instead of 4,000!) matches global Top-50 bit-for-bit!
-        let order_c7 = [(2usize, true), (0usize, false)];
+        let order_c7 = [(2usize, true, None), (0usize, false, None)];
         let mut got_topk_c7 = reduce_raw_tdbr_single_key(
             &frame_refs_c7,
             16_000,
@@ -37622,7 +42827,7 @@ mod tests {
             raw_frames_c8.push(make_raw_frame(&map_cols_c8, &srows));
         }
         let frame_refs_c8: Vec<&RawTdbrFrame> = raw_frames_c8.iter().collect();
-        let order_c8 = [(2usize, true), (0usize, false)];
+        let order_c8 = [(2usize, true, None), (0usize, false, None)];
         let mut got_c8 = reduce_raw_tdbr_single_key(
             &frame_refs_c8,
             2_400,
@@ -37777,6 +42982,179 @@ mod tests {
             !matches!(plan_self, CoordinatorQueryPlanKind::ShuffleJoin),
             "trace-colocated spans self-join should stay shard-local"
         );
+    }
+
+    #[test]
+    fn test_coordinator_dremel_and_hidden_order_by_preserve_backtick_keyword_columns() {
+        let sql = "SELECT `group`, SUM(`from`) AS total_from, COUNT(`order`) AS cnt \
+                   FROM kw_bt GROUP BY `group` HAVING SUM(`from`) >= 300";
+        let plan = validate_coordinator_multi_shard_sql(sql)
+            .unwrap_or_else(|e| panic!("expected valid Dremel plan for backtick keywords: {e}"));
+        let CoordinatorQueryPlanKind::DremelMapReduce { map_sql } = plan else {
+            panic!("expected DremelMapReduce for HAVING query, got {plan:?}");
+        };
+        assert!(
+            map_sql.contains("`group`"),
+            "map_sql must keep `group` quoted: {map_sql}"
+        );
+        assert!(
+            map_sql.contains("`from`"),
+            "map_sql must keep `from` quoted: {map_sql}"
+        );
+        assert!(
+            map_sql.contains("`order`"),
+            "map_sql must keep `order` quoted: {map_sql}"
+        );
+        crate::query::parser::parse_query(&map_sql)
+            .unwrap_or_else(|e| panic!("map_sql must parse on shards: {e}\nSQL: {map_sql}"));
+
+        // Literal keyword columns (`null`, `true`, `false`) must stay quoted so shards do not
+        // re-parse them as literals.
+        let lit_sql =
+            "SELECT `null`, count() FROM kw_bt GROUP BY `null` HAVING count() >= 1";
+        let lit_plan = validate_coordinator_multi_shard_sql(lit_sql)
+            .unwrap_or_else(|e| panic!("expected valid Dremel plan for `null` column: {e}"));
+        let CoordinatorQueryPlanKind::DremelMapReduce {
+            map_sql: lit_map_sql,
+        } = lit_plan
+        else {
+            panic!("expected DremelMapReduce for `null` query, got {lit_plan:?}");
+        };
+        assert!(
+            lit_map_sql.contains("`null`"),
+            "map_sql must keep `null` quoted: {lit_map_sql}"
+        );
+        let crate::query::ast::Statement::Select(parsed_map) =
+            crate::query::parser::parse_query(&lit_map_sql).unwrap()
+        else {
+            panic!("expected Select from lit_map_sql: {lit_map_sql}");
+        };
+        assert!(matches!(
+            &parsed_map.projections[0],
+            crate::query::ast::SelectItem::Expr {
+                expr: crate::query::ast::Expr::Column(c),
+                ..
+            } if c == "null"
+        ));
+
+        // Hidden ORDER BY injection keeps keyword columns quoted and ignores backticked `from`.
+        let injected = inject_extra_select_items_with_dialect(
+            "SELECT `from`, `group` FROM kw_bt ORDER BY `order` DESC LIMIT 2",
+            &[format!("{} AS __tdb_ord_0", format_sql_column_ref("order"))],
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("inject hidden ORDER BY");
+        assert!(
+            injected.contains("`order` AS __tdb_ord_0 FROM kw_bt"),
+            "hidden ORDER BY projection must keep `order` quoted: {injected}"
+        );
+        crate::query::parser::parse_query(&injected)
+            .unwrap_or_else(|e| panic!("injected SQL must parse: {e}\nSQL: {injected}"));
+    }
+
+    #[test]
+    fn test_coordinator_output_headers_preserve_unquoted_dev_column_names() {
+        use crate::query::ast::Statement;
+
+        // 1. Dremel output headers must match `dev` (no raw backticks) for dev-valid column
+        // names including `timestamp`, `date`, `key`, `index`, `first`, `last`, `format`,
+        // `default`, and identifiers containing `$`.
+        let dev_sql = "SELECT service, max(timestamp), min(date), count(key), sum(index), \
+                       any(first), anyLast(last), max(format), min(default), max(a$b) \
+                       FROM t GROUP BY service HAVING count() > 1";
+        let Statement::Select(dev_sel) = crate::query::parser::parse_query(dev_sql).unwrap() else {
+            panic!("expected Select");
+        };
+        let dev_plan = build_dremel_plan(dev_sql, &dev_sel).expect("expected Dremel plan");
+        let dev_headers: Vec<&str> = dev_plan.final_specs.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            dev_headers,
+            vec![
+                "service",
+                "MAX(timestamp)",
+                "MIN(date)",
+                "COUNT(key)",
+                "SUM(index)",
+                "ANY(first)",
+                "ANYLAST(last)",
+                "MAX(format)",
+                "MIN(default)",
+                "MAX(a$b)",
+            ],
+            "Dremel output headers must not add backticks around dev-valid columns"
+        );
+        assert!(
+            !dev_plan.map_sql.contains('`'),
+            "map_sql should not needlessly quote dev-valid bare identifiers: {}",
+            dev_plan.map_sql
+        );
+        crate::query::parser::parse_query(&dev_plan.map_sql)
+            .unwrap_or_else(|e| panic!("map_sql must parse: {e}\nSQL: {}", dev_plan.map_sql));
+
+        // 2. Unaliased aggregates over reserved SQL keyword columns still quote in `map_sql`
+        // for shard forwarding, while keeping output headers unquoted like single-node execution.
+        let kw_sql = "SELECT `group`, MAX(`from`), COUNT(`order`), MIN(`null`) \
+                      FROM kw_bt GROUP BY `group` HAVING count() > 0";
+        let Statement::Select(kw_sel) = crate::query::parser::parse_query(kw_sql).unwrap() else {
+            panic!("expected Select");
+        };
+        let kw_plan = build_dremel_plan(kw_sql, &kw_sel).expect("expected Dremel plan");
+        let kw_headers: Vec<&str> = kw_plan.final_specs.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            kw_headers,
+            vec!["group", "MAX(from)", "COUNT(order)", "MIN(null)"],
+            "Dremel output headers must stay unquoted even for reserved keyword columns"
+        );
+        for quoted in ["`group`", "`from`", "`order`", "`null`"] {
+            assert!(
+                kw_plan.map_sql.contains(quoted),
+                "map_sql must keep {quoted} quoted for shards: {}",
+                kw_plan.map_sql
+            );
+        }
+        crate::query::parser::parse_query(&kw_plan.map_sql)
+            .unwrap_or_else(|e| panic!("map_sql must parse: {e}\nSQL: {}", kw_plan.map_sql));
+
+        // 3. `projection_output_name` returns unquoted headers for expressions.
+        let proj_names: Vec<String> = dev_sel
+            .projections
+            .iter()
+            .filter_map(projection_output_name)
+            .collect();
+        assert_eq!(proj_names, dev_headers);
+        let kw_proj_names: Vec<String> = kw_sel
+            .projections
+            .iter()
+            .filter_map(projection_output_name)
+            .collect();
+        assert_eq!(kw_proj_names, kw_headers);
+
+        // 4. Derived-table outer SELECT headers also preserve unquoted labels.
+        let derived_sql =
+            "SELECT service, max(timestamp), min(date), max(a$b) FROM sub GROUP BY service";
+        let Statement::Select(derived_sel) =
+            crate::query::parser::parse_query(derived_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        let in_cols: Vec<String> = ["service", "timestamp", "date", "a$b"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let in_rows = vec![vec![
+            JsonValue::String("api".into()),
+            JsonValue::Int(100_i64),
+            JsonValue::Int(20250101_i64),
+            JsonValue::Int(7_i64),
+        ]];
+        let (out_cols, out_rows) =
+            eval_select_over_derived_table(&derived_sel, &in_cols, &in_rows)
+                .expect("derived table evaluation must succeed");
+        assert_eq!(
+            out_cols,
+            vec!["service", "MAX(timestamp)", "MIN(date)", "MAX(a$b)"]
+        );
+        assert_eq!(out_rows.len(), 1);
     }
 
     #[test]
@@ -38456,6 +43834,509 @@ mod tests {
         let aborted = handle_cluster_rebalance_abort(st, &[]);
         assert_eq!(aborted.status, 200);
         assert!(matches!(phase_of(st), Some(RebalancePhase::Aborted(_))));
+        drop(coord);
+    }
+
+    /// Retaining a `prune_source: false` exclusion must still propose `rebalance.retained_exclusions`
+    /// to Raft even if the coordinator's own catalog sync already inserted the entry locally, must
+    /// merge with earlier catalog exclusions instead of clobbering them, and must propagate Raft
+    /// proposal failures instead of dropping them.
+    #[test]
+    fn test_retained_exclusion_publishes_to_raft_even_when_already_local_and_fails_closed() {
+        let src_ep = "http://127.0.0.1:19100".to_string();
+        let target3 = "http://127.0.0.1:19103".to_string();
+        let target4 = "http://127.0.0.1:19104".to_string();
+        let ring0 = parse_shard_spec(&format!("0={src_ep}")).unwrap();
+        let mut ring3 = ring0.clone();
+        ring3.add_shard(3, vec![target3.clone()]);
+        let mut ring4 = ring3.clone();
+        ring4.add_shard(4, vec![target4.clone()]);
+
+        let earlier = RetainedSourceExclusion {
+            migration_id: "rebal-prior-3".into(),
+            new_shard_id: 3,
+            target_ring: ring3.clone(),
+            source_shards: vec![(0, vec![src_ep.clone()])],
+        };
+        let earlier_json =
+            JsonValue::String(encode_retained_exclusions_json(&[earlier]).to_canonical_string())
+                .to_canonical_string();
+        let topo = format!(
+            r#"{{"epoch":5,"shards":{{"0":["{src_ep}"],"3":["{target3}"],"4":["{target4}"]}},"metadata":{{"rebalance.retained_exclusions":{earlier_json}}}}}"#
+        );
+
+        let propose_fail = Arc::new(AtomicBool::new(true));
+        let propose_fail_c = propose_fail.clone();
+        let seen_propose = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_propose_c = seen_propose.clone();
+        let raft_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let raft_addr = raft_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in raft_listener.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&mut s);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty()
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let (code, resp_body) = if req_line.starts_with("POST /propose") {
+                    seen_propose_c
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&body).into_owned());
+                    if propose_fail_c.swap(false, Ordering::AcqRel) {
+                        (503u16, r#"{"error":"temporary leader unavailable"}"#.to_string())
+                    } else {
+                        (200u16, r#"{"epoch":6}"#.to_string())
+                    }
+                } else {
+                    (200u16, topo.clone())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 200;
+        let coord = spawn_coordinator_with_config(ring3.clone(), cfg).unwrap();
+        let st = coord.state();
+
+        let mut mig4 = ActiveMigration::new(4, vec![target4], ring4.clone());
+        mig4.migration_id = "rebal-new-4".into();
+        mig4.prune_source = false;
+        mig4.source_shards = vec![(0, vec![src_ep.clone()]), (3, vec![target3.clone()])];
+
+        // Simulate catalog sync inserting `rebal-new-4` locally before `record_retained_exclusion`.
+        st.retained_exclusions
+            .write()
+            .unwrap()
+            .push(RetainedSourceExclusion {
+                migration_id: mig4.migration_id.clone(),
+                new_shard_id: 4,
+                target_ring: ring4,
+                source_shards: mig4.source_shards.clone(),
+            });
+
+        // First `/propose` returns HTTP 503; `record_retained_exclusion` must retry via
+        // `propose_catalog_command_via_raft` and publish the merged exclusion list even though
+        // the local list already contained `rebal-new-4`.
+        st.record_retained_exclusion(&mig4, true)
+            .expect("must publish merged retained exclusions even when already in local list");
+
+        let proposed = seen_propose.lock().unwrap().clone();
+        assert!(
+            proposed.len() >= 2,
+            "expected transient 503 retry before commit, got {} attempt(s): {proposed:?}",
+            proposed.len()
+        );
+        let last = proposed.last().unwrap();
+        assert!(
+            last.contains("rebalance.retained_exclusions")
+                && last.contains("rebal-prior-3")
+                && last.contains("rebal-new-4"),
+            "proposed metadata must keep prior catalog exclusion and add new one: {last}"
+        );
+        drop(coord);
+
+        // Unreachable Raft catalog must fail closed (never silently return Ok).
+        let dead_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cfg_dead = CoordinatorConfig::new("127.0.0.1:0");
+        cfg_dead.raft_http_endpoints = vec![format!("http://127.0.0.1:{dead_port}")];
+        cfg_dead.shard_connect_timeout_ms = 150;
+        let coord_dead = spawn_coordinator_with_config(ring3, cfg_dead).unwrap();
+        assert!(
+            coord_dead.state().record_retained_exclusion(&mig4, true).is_err(),
+            "unreachable Raft catalog must return Err instead of silently succeeding"
+        );
+        drop(coord_dead);
+    }
+
+    /// For a `prune_source: false` migration, roll-forward must commit
+    /// `rebalance.retained_exclusions` to Raft BEFORE clearing `rebalance.pruning` (`active: false`),
+    /// and must stay in `Pruning` if publishing `rebalance.retained_exclusions` fails.
+    #[test]
+    fn test_roll_forward_commits_retained_exclusions_before_clearing_pruning() {
+        let spawn_stub_shard = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            thread::spawn(move || {
+                for stream in l.incoming().flatten() {
+                    let mut s = stream;
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(&mut s);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                        continue;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).is_err()
+                            || h == "\r\n"
+                            || h == "\n"
+                            || h.is_empty()
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    let (code, body) = if req_line.contains("/route_fence") {
+                        (200u16, r#"{"min_route_epoch":7,"drained":true}"#)
+                    } else if req_line.contains("/export_scores") {
+                        (200u16, r#"{"scores":[]}"#)
+                    } else if req_line.contains("/export") {
+                        (200u16, r#"{"spans":[]}"#)
+                    } else {
+                        (200u16, r#"{"ok":true}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        };
+        let src = spawn_stub_shard();
+        let target = spawn_stub_shard();
+        let topo = format!(
+            r#"{{"epoch":7,"shards":{{"0":["{src}"],"3":["{target}"]}},"metadata":{{}}}}"#
+        );
+        let propose_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let propose_bodies_c = propose_bodies.clone();
+        let raft_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let raft_addr = raft_l.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in raft_l.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&mut s);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty()
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let (code, resp_body) = if req_line.starts_with("POST /propose") {
+                    propose_bodies_c
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&body).into_owned());
+                    (200u16, r#"{"epoch":8}"#.to_string())
+                } else {
+                    (200u16, topo.clone())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0={src}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 300;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st = coord.state();
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+
+        let mut t_ring = ring;
+        t_ring.add_shard(3, vec![target.clone()]);
+        let mut mig = ActiveMigration::new(3, vec![target], t_ring);
+        mig.migration_id = "rebal-keep-3".into();
+        mig.phase = RebalancePhase::Pruning;
+        mig.dual_write_active = false;
+        mig.prune_source = false;
+        mig.source_shards = vec![(0, vec![src])];
+        mig.pending_prune_sources = Vec::new();
+        mig.route_fence_epoch = 7;
+        // Pre-populate locally (as catalog sync does) to prove Step 5 still commits to Raft.
+        st.retained_exclusions
+            .write()
+            .unwrap()
+            .push(RetainedSourceExclusion {
+                migration_id: mig.migration_id.clone(),
+                new_shard_id: 3,
+                target_ring: mig.target_ring.clone(),
+                source_shards: mig.source_shards.clone(),
+            });
+        *st.active_migration.write().unwrap() = Some(mig);
+
+        run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(2))
+            .expect("roll-forward should commit");
+        st.roll_forward_in_progress.store(false, Ordering::Release);
+
+        let props = propose_bodies.lock().unwrap().clone();
+        let ret_pos = props
+            .iter()
+            .position(|b| b.contains("rebalance.retained_exclusions") && b.contains("rebal-keep-3"))
+            .expect("roll-forward must propose rebalance.retained_exclusions");
+        let clear_pos = props
+            .iter()
+            .position(|b| b.contains("rebalance.pruning"))
+            .expect("roll-forward must clear rebalance.pruning");
+        assert!(
+            ret_pos < clear_pos,
+            "rebalance.retained_exclusions must commit BEFORE clearing rebalance.pruning: {props:?}"
+        );
+        drop(coord);
+    }
+
+    /// External Raft topology sync must apply `rebalance.dual_write` even when the catalog's
+    /// `shards` map is still empty (the first rebalance before CLI shards are seeded), and must
+    /// prefer a fast Raft endpoint over a measurably slower first endpoint.
+    #[test]
+    fn test_external_raft_sync_applies_dual_write_with_empty_shards_and_avoids_slow_endpoint() {
+        let src_ep = "http://127.0.0.1:19200".to_string();
+        let target_ep = "http://127.0.0.1:19203".to_string();
+        let dw_json = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            "rebal-first-3",
+            false,
+        ))
+        .to_canonical_string();
+        let topo_ep1 = format!(
+            r#"{{"epoch":1,"shards":{{}},"metadata":{{"rebalance.dual_write":{dw_json}}}}}"#
+        );
+        let topo_ep2 = format!(
+            r#"{{"epoch":2,"shards":{{}},"metadata":{{"rebalance.dual_write":{dw_json}}}}}"#
+        );
+
+        let slow_hits = Arc::new(AtomicU32::new(0));
+        let slow_hits_c = slow_hits.clone();
+        let slow_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_l.local_addr().unwrap();
+        let topo_slow = topo_ep1.clone();
+        thread::spawn(move || {
+            for stream in slow_l.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&mut s);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty()
+                    {
+                        break;
+                    }
+                }
+                slow_hits_c.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(350));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{topo_slow}",
+                    topo_slow.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let fast_hits = Arc::new(AtomicU32::new(0));
+        let fast_hits_c = fast_hits.clone();
+        let fast_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_addr = fast_l.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in fast_l.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&mut s);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty()
+                    {
+                        break;
+                    }
+                }
+                fast_hits_c.fetch_add(1, Ordering::Relaxed);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{topo_ep2}",
+                    topo_ep2.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0={src_ep}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        // Slow endpoint listed first, matching the production slow-raft-0 scenario.
+        cfg.raft_http_endpoints = vec![format!("http://{slow_addr}"), format!("http://{fast_addr}")];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st = coord.state();
+
+        // After startup poll measured slow_addr (~350ms), subsequent syncs must pick fast_addr.
+        let ep = sync_ring_from_raft_http(st).expect("sync succeeds");
+        assert_eq!(ep, 2, "must reach fast endpoint with epoch 2");
+        assert!(
+            st.active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|m| m.dual_write_active && m.new_shard_id == 3),
+            "empty-shards Raft catalog must still install rebalance.dual_write"
+        );
+        assert_eq!(
+            st.ring.read().unwrap().shard_count(),
+            1,
+            "empty-shards Raft catalog must preserve CLI seed ring"
+        );
+
+        let slow_before = slow_hits.load(Ordering::Relaxed);
+        let fast_before = fast_hits.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            let _ = sync_ring_from_raft_http(st).expect("fast sync");
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "subsequent syncs must avoid the 350ms slow first endpoint"
+        );
+        assert_eq!(
+            slow_hits.load(Ordering::Relaxed),
+            slow_before,
+            "slow first endpoint must not be queried while fast peer is healthy"
+        );
+        assert!(fast_hits.load(Ordering::Relaxed) >= fast_before + 3);
+        drop(coord);
+    }
+
+    /// When a stale sibling receives HTTP 409 `stale_route` from a dual-write fence, resending
+    /// must sync the active dual-write metadata and write migrating spans to BOTH primary and
+    /// target shard (`?dedup_span_id=1`) without returning 409 or double-counting.
+    #[test]
+    fn test_stale_route_refused_span_batches_resend_with_active_dual_write() {
+        let (src_addr, src_seen) = spawn_recording_json_http(r#"{"ingested":1}"#.to_string());
+        let (target_addr, target_seen) = spawn_recording_json_http(r#"{"ingested":1}"#.to_string());
+        let src_ep = format!("http://{src_addr}");
+        let target_ep = format!("http://{target_addr}");
+        let dw_json = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            "rebal-dw-fence-3",
+            false,
+        ))
+        .to_canonical_string();
+        let topo = format!(
+            r#"{{"epoch":5,"shards":{{}},"metadata":{{"rebalance.dual_write":{dw_json}}}}}"#
+        );
+        let (raft_addr, _) = spawn_recording_json_http(topo);
+
+        let ring = parse_shard_spec(&format!("0={src_ep}")).unwrap();
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+
+        // Pick a non-zero trace_id that migrates to shard 3 in `target_ring`
+        // (TraceId::ZERO is treated as absent by `span_partition_key` and falls back to random).
+        let migrating_tid = (1..1000u32)
+            .map(|i| format!("{i:032x}"))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                target_ring.route(&key).map(|s| s.shard_id) == Some(3)
+            })
+            .expect("find migrating trace_id");
+
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st = coord.state();
+
+        let sp = json::parse(&format!(
+            r#"{{"trace_id":"{migrating_tid}","span_id":"0123456789abcdef","name":"dw_retry"}}"#
+        ))
+        .unwrap();
+        let jobs = vec![(0u32, vec![src_ep], false, vec![sp])];
+        let refusal = br#"{"error":"stale route","error_class":"stale_route","min_route_epoch":5}"#
+            .to_vec();
+        let outcomes: Vec<SpanBatchOutcome> = vec![(0, false, 1, Ok((409, refusal)))];
+
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[]);
+        assert!(
+            out.iter()
+                .any(|(sid, is_dual, cnt, res)| *sid == 0 && !*is_dual && *cnt == 1 && matches!(res, Ok((200, _)))),
+            "must resend primary copy to shard 0: {out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|(sid, is_dual, cnt, res)| *sid == 3 && *is_dual && *cnt == 1 && matches!(res, Ok((200, _)))),
+            "must dual-write migrating span to target shard 3: {out:?}"
+        );
+        assert!(
+            src_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/spans/batch")),
+            "source shard must receive resent batch"
+        );
+        assert!(
+            target_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/spans/batch?dedup_span_id=1")),
+            "target shard must receive dual-write batch with dedup_span_id=1"
+        );
         drop(coord);
     }
 
@@ -40960,6 +46841,106 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_dimension_dml_outcome_unknown_overrides_retry_hints() {
+        let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap().to_string();
+        drop_listener.set_nonblocking(true).unwrap();
+        let drop_stop = Arc::new(AtomicBool::new(false));
+        let drop_stop_bg = drop_stop.clone();
+        let drop_thread = thread::spawn(move || {
+            while !drop_stop_bg.load(Ordering::Acquire) {
+                match drop_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        let _ = s.read(&mut buf);
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let gate_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap().to_string();
+        gate_listener.set_nonblocking(true).unwrap();
+        let gate_stop = Arc::new(AtomicBool::new(false));
+        let gate_stop_bg = gate_stop.clone();
+        let gate_thread = thread::spawn(move || {
+            let body = r#"{"error":"shard 0 mixed-version gate: peer 2 does not support Multi-Raft op 'apply_local_http_write'","reason":"mixed_version_gate","processed":false,"retry_after_ms":5000}"#;
+            while !gate_stop_bg.load(Ordering::Acquire) {
+                match gate_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        if s.read(&mut buf).is_ok_and(|n| n > 0) {
+                            let resp = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([
+                (
+                    0u32,
+                    vec![ShardReplicaEndpoint::new(1, 0, &gate_addr, &gate_addr)],
+                ),
+                (
+                    1u32,
+                    vec![ShardReplicaEndpoint::new(2, 1, &drop_addr, &drop_addr)],
+                ),
+            ]),
+            None,
+            "localhost",
+        ));
+        router.tracker().update_replica_supported_ops(
+            0,
+            &gate_addr,
+            vec!["apply_local_http_write".to_string()],
+        );
+        router.tracker().update_replica_supported_ops(
+            1,
+            &drop_addr,
+            vec!["apply_local_http_write".to_string()],
+        );
+        let ring =
+            parse_shard_spec(&format!("0=http://{gate_addr},1=http://{drop_addr}")).unwrap();
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let resp = fanout_broadcast_dim_sql_dml(
+            coord.state(),
+            &[
+                (0, vec![format!("http://{gate_addr}")]),
+                (1, vec![format!("http://{drop_addr}")]),
+            ],
+            br#"{"query":"UPDATE end_users SET name = concat(name, '_u') WHERE id = 1"}"#,
+            &[],
+        );
+        assert_eq!(resp.status, 500, "{}", String::from_utf8_lossy(&resp.body));
+        let body_text = String::from_utf8(resp.body).unwrap();
+        let v = json::parse(&body_text).unwrap();
+        assert!(v.get("retry_after_ms").is_none(), "{body_text}");
+        assert!(
+            body_text.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{body_text}"
+        );
+        drop_stop.store(true, Ordering::Release);
+        gate_stop.store(true, Ordering::Release);
+        drop_thread.join().unwrap();
+        gate_thread.join().unwrap();
+    }
+
+    #[test]
     fn multi_raft_migration_keeps_the_shard_retry_hint() {
         let coord = coordinator_with_gated_shard();
         let resp = broadcast_admin_all_replicas(
@@ -41986,5 +47967,504 @@ mod route_fence_cutover_tests {
         assert!(seen[0].contains(r#""trace_id":"aa""#) && seen[0].contains(r#""trace_id":"bb""#));
         assert!(!seen[0].contains(r#""trace_id":"cc""#));
         drop(coord);
+    }
+
+    #[test]
+    fn coordinator_mv_state_acc_errors_and_fail_closed_validation() {
+        // 1. Corrupt and unknown partial states must surface MvStateAcc::Error rather than dropping.
+        let corrupt_scalar = MvStateAcc::from_json(&JsonValue::Int(42));
+        assert!(
+            corrupt_scalar.error_message().is_some(),
+            "non-object partial state must error"
+        );
+
+        let unknown_ch = MvStateAcc::from_json(
+            &json::parse(r#"{"__ch_state__":"unknownKind"}"#).unwrap(),
+        );
+        assert!(
+            unknown_ch.error_message().is_some(),
+            "unknown __ch_state__ kind must error"
+        );
+
+        let bad_avg = MvStateAcc::from_json(
+            &json::parse(r#"{"__ch_state__":"avg","sum":"oops","cnt":1}"#).unwrap(),
+        );
+        assert!(
+            bad_avg.error_message().is_some(),
+            "corrupt CH avg partial state must error"
+        );
+
+        // 2. Mismatched partial state kinds across shards must error when merged.
+        let mut avg_acc = MvStateAcc::from_json(
+            &json::parse(r#"{"__ch_state__":"avg","sum":10.0,"cnt":2}"#).unwrap(),
+        );
+        assert!(avg_acc.error_message().is_none());
+        let uniq_acc = MvStateAcc::from_json(
+            &json::parse(r#"{"__ch_state__":"uniqSet","items":["a","b"]}"#).unwrap(),
+        );
+        avg_acc.merge_from(uniq_acc);
+        assert!(
+            avg_acc.error_message().is_some(),
+            "merging mismatched CH state kinds must error"
+        );
+
+        // 3. Offline multi-shard validator rejects direct internal merge calls and top-level *State in SetOps.
+        assert!(
+            validate_coordinator_multi_shard_sql(
+                "SELECT __MV_STATE_MERGE__('AVGMERGE', k) FROM traces"
+            )
+            .is_err(),
+            "direct __MV_STATE_MERGE__ must be rejected"
+        );
+        assert!(
+            validate_coordinator_multi_shard_sql(
+                "SELECT avgState(duration_ms) FROM traces UNION ALL SELECT avgState(duration_ms) FROM traces"
+            )
+            .is_err(),
+            "top-level *State inside UNION ALL must be rejected"
+        );
+
+        // 4. Derived-table outer evaluator fails closed (HTTP 400) on unimplemented outer aggregates,
+        //    including over 0 input rows.
+        let cols = vec!["a".to_string(), "b".to_string()];
+        let empty_rows: Vec<Vec<JsonValue>> = Vec::new();
+        for sql in [
+            "SELECT corr(a, b) FROM t",
+            "SELECT covarPop(a, b) FROM t",
+            "SELECT topK(2)(a) FROM t",
+            "SELECT sumArray(a) FROM t",
+            "SELECT groupArrayArray(a) FROM t",
+            "SELECT quantile(a)(b) FROM t",
+            "SELECT quantile(-0.1)(b) FROM t",
+            "SELECT quantile(150)(b) FROM t",
+            "SELECT quantileExact(a)(b) FROM t",
+            "SELECT quantiles(a, 0.5)(b) FROM t",
+            "SELECT PERCENTILE_DISC(1.5) WITHIN GROUP (ORDER BY b) FROM t",
+            "SELECT PERCENTILE_DISC(-0.1) WITHIN GROUP (ORDER BY b) FROM t",
+            "SELECT PERCENTILE_DISC(a) WITHIN GROUP (ORDER BY b) FROM t",
+        ] {
+            let crate::query::ast::Statement::Select(sel) =
+                crate::query::parser::parse_query(sql).unwrap()
+            else {
+                panic!("expected SELECT for {sql}");
+            };
+            let res = eval_select_over_derived_table(&sel, &cols, &empty_rows);
+            assert!(
+                matches!(res, Err((400, _))),
+                "derived outer query `{sql}` must fail closed with HTTP 400, got {res:?}"
+            );
+        }
+
+        // 5. Legacy mixed-version Dremel fallback replans associative *Merge onto native shard
+        //    SQL without `__MV_STATE_MERGE__` and declines non-associative *Merge.
+        let assoc_sql =
+            "SELECT model, countMerge(c) AS c, sumMerge(s) AS s, minMerge(mn) AS mn, maxMerge(mx) AS mx FROM mv_t GROUP BY model";
+        let crate::query::ast::Statement::Select(assoc_sel) =
+            crate::query::parser::parse_query(assoc_sql).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        let legacy_plan = build_dremel_plan_with_dialect_full(
+            assoc_sql,
+            &assoc_sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            false,
+        )
+        .expect("associative *Merge must have a legacy fallback plan");
+        assert!(
+            !legacy_plan.uses_internal_mv_state_merge
+                && !legacy_plan.map_sql.contains("__MV_STATE_MERGE__"),
+            "legacy fallback map_sql must not emit __MV_STATE_MERGE__: {}",
+            legacy_plan.map_sql
+        );
+
+        let non_assoc_sql = "SELECT avgMerge(a) AS a FROM mv_t";
+        let crate::query::ast::Statement::Select(non_assoc_sel) =
+            crate::query::parser::parse_query(non_assoc_sql).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        assert!(
+            build_dremel_plan_with_dialect_full(
+                non_assoc_sql,
+                &non_assoc_sel,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                false,
+            )
+            .is_none(),
+            "non-associative avgMerge must not produce a legacy plan without __MV_STATE_MERGE__"
+        );
+    }
+
+    #[test]
+    fn coordinator_clickhouse_wide_int_params_parse_and_execute_losslessly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tdb_coord_wide_int_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&tmp_dir))
+            .expect("open temp db");
+        let i128_max = "170141183460469231731687303715884105727";
+        let i128_min = "-170141183460469231731687303715884105728";
+        let u128_max = "340282366920938463463374607431768211455";
+        let two_63 = "9223372036854775808";
+
+        db.query("CREATE TABLE coord_wide_ints (id Int64, i Int128, u UInt128) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(&format!(
+            "INSERT INTO coord_wide_ints VALUES \
+             (1, '{i128_max}', '{u128_max}'), \
+             (2, '{i128_min}', '{two_63}'), \
+             (3, '{two_63}', 42)"
+        ))
+        .unwrap();
+
+        let bind_and_run = |sql: &str, val: &str| {
+            let mut params = BTreeMap::new();
+            params.insert("x".to_string(), val.to_string());
+            let bound = substitute_clickhouse_params(sql, &params)
+                .unwrap_or_else(|e| panic!("bind failed for `{sql}` with {val:?}: {e}"));
+            let _ = crate::query::parser::parse_query(&bound)
+                .unwrap_or_else(|e| panic!("lexer/parser rejected bound SQL `{bound}`: {e}"));
+            db.query(&bound)
+                .unwrap_or_else(|e| panic!("query failed for bound SQL `{bound}`: {e}"))
+        };
+
+        // 1. SELECT {x:Int128} / {x:UInt128} / {x:Int256} (including leading '+' and wide bounds)
+        for (sql, val, expected_str) in [
+            ("SELECT {x:Int128}", i128_max, i128_max),
+            ("SELECT {x:Int128}", i128_min, i128_min),
+            ("SELECT {x:Int128}", two_63, two_63),
+            ("SELECT {x:Int128}", "42", "42"),
+            ("SELECT {x:Int128}", "+5", "5"),
+            ("SELECT {x:Int256}", "+5", "5"),
+            ("SELECT {x:UInt128}", u128_max, u128_max),
+            ("SELECT {x:UInt128}", two_63, two_63),
+            ("SELECT {x:UInt128}", "0", "0"),
+            ("SELECT {x:UInt256}", u128_max, u128_max),
+        ] {
+            let res = bind_and_run(sql, val);
+            let got = match &res.rows[0][0] {
+                JsonValue::String(s) => s.clone(),
+                JsonValue::Int(i) => i.to_string(),
+                other => panic!("unexpected result for `{sql}` with {val:?}: {other:?}"),
+            };
+            assert_eq!(got, expected_str, "`{sql}` with {val:?}");
+        }
+
+        // 2. WHERE i = {x:Int128} and WHERE u = {x:UInt128}
+        for (sql, val, expected_id) in [
+            ("SELECT id FROM coord_wide_ints WHERE i = {x:Int128}", i128_max, 1),
+            ("SELECT id FROM coord_wide_ints WHERE i = {x:Int128}", i128_min, 2),
+            ("SELECT id FROM coord_wide_ints WHERE i = {x:Int128}", two_63, 3),
+            ("SELECT id FROM coord_wide_ints WHERE u = {x:UInt128}", u128_max, 1),
+            ("SELECT id FROM coord_wide_ints WHERE u = {x:UInt128}", two_63, 2),
+            ("SELECT id FROM coord_wide_ints WHERE u = {x:UInt128}", "42", 3),
+        ] {
+            let res = bind_and_run(sql, val);
+            assert_eq!(res.rows.len(), 1, "`{sql}` with {val:?}");
+            assert_eq!(res.rows[0][0].as_i64(), Some(expected_id), "`{sql}` with {val:?}");
+        }
+
+        // 3. Out-of-range and non-numeric values are rejected by the binder (Code 456)
+        for (sql, bad) in [
+            ("SELECT {x:Int128}", "170141183460469231731687303715884105728"),
+            ("SELECT {x:Int128}", "-170141183460469231731687303715884105729"),
+            ("SELECT {x:Int256}", "170141183460469231731687303715884105728"),
+            ("SELECT {x:UInt128}", "-1"),
+            ("SELECT {x:UInt128}", "340282366920938463463374607431768211456"),
+            ("SELECT {x:UInt256}", "340282366920938463463374607431768211456"),
+            ("SELECT {x:Int128}", "1 OR 1=1"),
+        ] {
+            let mut params = BTreeMap::new();
+            params.insert("x".to_string(), bad.to_string());
+            assert!(
+                substitute_clickhouse_params(sql, &params).is_err(),
+                "expected binder rejection for `{sql}` with {bad:?}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn strip_trailing_limit_offset_preserves_limit_by_and_strips_outer_pagination() {
+        let base = "SELECT trace_id, span_id FROM spans ORDER BY trace_id, span_id LIMIT 2 BY trace_id";
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} LIMIT 6")),
+            base
+        );
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} LIMIT 6 OFFSET 20")),
+            base
+        );
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} LIMIT 20, 6")),
+            base
+        );
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} OFFSET 20 LIMIT 6")),
+            base
+        );
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} OFFSET 20")),
+            base
+        );
+        assert_eq!(strip_trailing_limit_offset(base), base);
+
+        let multi_expr = "SELECT trace_id, name FROM spans WHERE name != 'LIMIT 9 BY x LIMIT 1' /* LIMIT 3 */ ORDER BY trace_id LIMIT 2 BY trace_id, lower(name)";
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{multi_expr} LIMIT 10 OFFSET 4")),
+            multi_expr
+        );
+
+        // Non-colocated grouped queries can strip `LIMIT n BY` too when `preserve_limit_by = false`.
+        assert_eq!(
+            strip_trailing_limit_offset_opts(
+                "SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp LIMIT 2 BY grp LIMIT 6",
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+            ),
+            "SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp"
+        );
+    }
+
+    #[test]
+    fn dremel_array_and_string_aggs_exceed_100k_and_enforce_memory_budget() {
+        use crate::query::ast::Statement;
+
+        // 3 shards * 40,000 rows = 120,000 rows (> old silent 100,000 clamp).
+        let per_shard = 40_000i64;
+        let total_rows = (per_shard * 3) as usize;
+
+        for (sql, expected_len) in [
+            ("SELECT length(groupArray(id)) AS n FROM t", total_rows as i64),
+            (
+                "SELECT length(groupArray(150000)(id)) AS n FROM t",
+                total_rows as i64,
+            ),
+            ("SELECT length(groupArray(50)(id)) AS n FROM t", 50),
+            (
+                "SELECT length(groupUniqArray(id)) AS n FROM t",
+                total_rows as i64,
+            ),
+            (
+                "SELECT length(groupArraySorted(150000)(id)) AS n FROM t",
+                total_rows as i64,
+            ),
+            (
+                "SELECT length(string_agg(s, ',')) AS n FROM t",
+                (total_rows as i64) * 9 - 1,
+            ),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select");
+            };
+            let plan = build_dremel_plan(sql, &sel).expect("dremel plan");
+            let is_str = sql.contains("string_agg");
+            let shard_rows: Vec<Vec<DremelCell>> = (0..3i64)
+                .map(|s_idx| {
+                    let start = s_idx * per_shard;
+                    let arr: Vec<JsonValue> = (start..start + per_shard)
+                        .map(|id| {
+                            if is_str {
+                                JsonValue::String(format!("r{id:07}"))
+                            } else {
+                                JsonValue::Int(id)
+                            }
+                        })
+                        .collect();
+                    vec![DremelCell::Json(JsonValue::Array(arr))]
+                })
+                .collect();
+
+            let out = reduce_and_finalize_dremel_plan(shard_rows.clone(), &plan);
+            assert!(
+                plan.mem_budget.error_message().is_none(),
+                "default 256 MiB budget must succeed for `{sql}`: {:?}",
+                plan.mem_budget.error_message()
+            );
+            assert_eq!(out.len(), 1);
+            assert_eq!(
+                out[0][0].as_i64(),
+                Some(expected_len),
+                "exact merged length for `{sql}`"
+            );
+
+            // Tight 512 KiB budget must fail with a budget error for >100k arrays/strings,
+            // while an explicit small `N = 50` must still succeed.
+            let mut tight_plan = build_dremel_plan(sql, &sel).expect("dremel plan");
+            tight_plan.mem_budget = DremelMemBudget::new(512 * 1024);
+            let tight_out = reduce_and_finalize_dremel_plan(shard_rows, &tight_plan);
+            if expected_len == 50 {
+                assert!(tight_plan.mem_budget.error_message().is_none());
+                assert_eq!(tight_out[0][0].as_i64(), Some(50));
+            } else {
+                let err = tight_plan
+                    .mem_budget
+                    .error_message()
+                    .unwrap_or_else(|| panic!("expected budget error for `{sql}`, got {tight_out:?}"));
+                assert!(
+                    err.contains("coordinator_memory_limit_bytes"),
+                    "unexpected error for `{sql}`: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_order_by_specs_and_raw_tdbr_topk_honor_nulls_first_last() {
+        use crate::query::ast::Statement;
+
+        let cols = vec!["nk".to_string(), "cnt".to_string()];
+        for (sql, want_desc, want_nf) in [
+            ("SELECT nk, cnt FROM t ORDER BY nk ASC NULLS LAST", false, Some(false)),
+            ("SELECT nk, cnt FROM t ORDER BY nk ASC NULLS FIRST", false, Some(true)),
+            ("SELECT nk, cnt FROM t ORDER BY nk DESC NULLS FIRST", true, Some(true)),
+            ("SELECT nk, cnt FROM t ORDER BY nk DESC NULLS LAST", true, Some(false)),
+            ("SELECT nk, cnt FROM t ORDER BY nk DESC", true, None),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select");
+            };
+            let specs = resolve_select_order_by_specs(&sel, &cols, &[]);
+            assert_eq!(specs, vec![(0, want_desc, want_nf)], "specs for `{sql}`");
+        }
+
+        // Verify raw TDBR inline Top-K honors `NULLS LAST` and `DESC NULLS FIRST` on nullable
+        // aggregate columns (`MIN(val)` where some groups have all-NULL values).
+        let tdbr_cols = vec!["g".to_string(), "mv".to_string()];
+        let kinds = vec![DremelAggKind::GroupKey, DremelAggKind::Min];
+        let rows = vec![
+            vec![JsonValue::String("g_null_1".into()), JsonValue::Null],
+            vec![JsonValue::String("g_null_2".into()), JsonValue::Null],
+            vec![JsonValue::String("g_10".into()), JsonValue::Int(10)],
+            vec![JsonValue::String("g_20".into()), JsonValue::Int(20)],
+            vec![JsonValue::String("g_30".into()), JsonValue::Int(30)],
+        ];
+        let buf = encode_tdbr(&tdbr_cols, &rows, 0.0, 0, 0).unwrap();
+        let (_, _, _, _, rows_offset, _, num_rows) =
+            validate_tdbr_header_only(&buf, usize::MAX).unwrap();
+        let frame = RawTdbrFrame {
+            bytes: buf,
+            rows_offset,
+            num_rows,
+        };
+
+        // ASC NULLS LAST LIMIT 2 -> must select {g_10, g_20}, NOT NULLs.
+        let spec_asc_nl = [(1usize, false, Some(false)), (0usize, false, None)];
+        let mut got_nl = reduce_raw_tdbr_single_key(
+            &[&frame],
+            rows.len(),
+            0,
+            &kinds,
+            InlineFinalMode::SimpleAgg,
+            Some((2, &spec_asc_nl)),
+        )
+        .unwrap();
+        got_nl.sort_by(|a, b| cell_sort_cmp_with_nulls(&a[1], &b[1], false, Some(false)));
+        assert_eq!(
+            got_nl.iter().map(|r| r[0].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["g_10", "g_20"]
+        );
+
+        // DESC NULLS FIRST LIMIT 2 -> must select both NULL groups first.
+        let spec_desc_nf = [(1usize, true, Some(true)), (0usize, false, None)];
+        let got_nf = reduce_raw_tdbr_single_key(
+            &[&frame],
+            rows.len(),
+            0,
+            &kinds,
+            InlineFinalMode::SimpleAgg,
+            Some((2, &spec_desc_nf)),
+        )
+        .unwrap();
+        assert!(
+            got_nf.iter().all(|r| matches!(r[1], JsonValue::Null)),
+            "DESC NULLS FIRST LIMIT 2 must return the 2 NULL groups, got {got_nf:?}"
+        );
+    }
+
+    #[test]
+    fn inject_extra_select_items_handles_comments_and_unprojected_limit_by_fail_closed() {
+        use crate::query::ast::Statement;
+
+        let extras = vec!["start_time AS __tdb_ord_0".to_string()];
+        // Block comment directly touching `FROM` must still locate `FROM` cleanly.
+        let rewritten_block = inject_extra_select_items_with_dialect(
+            "SELECT span_id/*c*/FROM spans ORDER BY start_time DESC LIMIT 5",
+            &extras,
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("block comment before FROM must rewrite");
+        assert_eq!(
+            rewritten_block,
+            "SELECT span_id/*c*/, start_time AS __tdb_ord_0 FROM spans ORDER BY start_time DESC LIMIT 5"
+        );
+
+        // Line comment before newline + `FROM` must not comment out the injected projection.
+        let rewritten_line = inject_extra_select_items_with_dialect(
+            "SELECT span_id -- keep\nFROM spans ORDER BY start_time DESC LIMIT 5",
+            &extras,
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("line comment before FROM must rewrite");
+        assert_eq!(
+            rewritten_line,
+            "SELECT span_id -- keep\n, start_time AS __tdb_ord_0 FROM spans ORDER BY start_time DESC LIMIT 5"
+        );
+
+        // `FROM` inside a comment must be skipped in favor of the real `FROM`.
+        let rewritten_from_in_comment = inject_extra_select_items_with_dialect(
+            "SELECT span_id /* FROM fake */ FROM spans ORDER BY start_time DESC LIMIT 5",
+            &extras,
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("FROM inside comment must be ignored");
+        assert_eq!(
+            rewritten_from_in_comment,
+            "SELECT span_id /* FROM fake */, start_time AS __tdb_ord_0 FROM spans ORDER BY start_time DESC LIMIT 5"
+        );
+
+        // Queries without `FROM` return `None`.
+        assert!(
+            inject_extra_select_items_with_dialect(
+                "SELECT 1",
+                &extras,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .is_none()
+        );
+
+        // Unprojected `LIMIT n BY` on DISTINCT or GROUP BY must be rejected (fail-closed)
+        // instead of collapsing into a single bucket; non-grouped scans remain allowed.
+        for (sql, want_unmergeable) in [
+            ("SELECT DISTINCT grp FROM events ORDER BY grp LIMIT 1 BY sub", true),
+            ("SELECT grp, count(*) AS c FROM events GROUP BY grp ORDER BY grp LIMIT 1 BY sub", true),
+            ("SELECT grp, sub, count(*) AS c FROM events GROUP BY grp, sub ORDER BY grp LIMIT 1 BY grp", false),
+            ("SELECT seq FROM events ORDER BY seq LIMIT 1 BY k", false),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops(&sel),
+                want_unmergeable,
+                "unmergeable check for `{sql}`"
+            );
+        }
+
+        // Late-payload hydration must opt out when `LIMIT n BY` is present.
+        let Statement::Select(sel_lp) = crate::query::parser::parse_query(
+            "SELECT trace_id, ANY(input) AS inp FROM spans GROUP BY trace_id ORDER BY trace_id LIMIT 1 BY trace_id LIMIT 5",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        assert!(detect_late_payload_plan(&sel_lp).is_none());
     }
 }

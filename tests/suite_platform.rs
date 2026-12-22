@@ -1,5 +1,7 @@
 //! Consolidated integration test harness: HTTP, gRPC, OTLP, Flight, SDK, CLI, and platform suites.
 
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/postgres.rs"]
 mod postgres_fixture;
 #[path = "support/require.rs"]
@@ -11,9 +13,17 @@ mod adversarial_fuzz;
 mod ci_required_gate;
 #[path = "concurrency_stress.rs"]
 mod concurrency_stress;
+#[path = "e2e_alerts_cdc_atql_pgwire_pricing.rs"]
+mod e2e_alerts_cdc_atql_pgwire_pricing;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_branch_writes_lake_refresh_retention.rs"]
+mod e2e_branch_writes_lake_refresh_retention;
+#[path = "e2e_streaming_kafka_compressed_and_nats_checkpoints.rs"]
+mod e2e_streaming_kafka_compressed_and_nats_checkpoints;
+#[path = "e2e_sdk_idempotency_routes.rs"]
+mod e2e_sdk_idempotency_routes;
 #[cfg(unix)]
 #[path = "e2e_tra01_soak_vm_isolation.rs"]
 mod e2e_tra01_soak_vm_isolation;
@@ -170,6 +180,8 @@ mod e2e_tra52_origin_host_cors;
 mod e2e_tra54_oidc_no_local_role_escalation;
 #[path = "e2e_tra55_otlp_retry_status.rs"]
 mod e2e_tra55_otlp_retry_status;
+#[path = "e2e_otlp_drain_idempotency_and_enospc_metrics.rs"]
+mod e2e_otlp_drain_idempotency_and_enospc_metrics;
 #[path = "e2e_tra56_pcm16_lossless.rs"]
 mod e2e_tra56_pcm16_lossless;
 #[path = "e2e_tra57_percentile_disc.rs"]
@@ -287,6 +299,8 @@ mod e2e_v190_post_quantum_proofs;
 mod e2e_v190_robotics_voice_mcap;
 #[path = "e2e_v190_streaming_alerts.rs"]
 mod e2e_v190_streaming_alerts;
+#[path = "e2e_zoned_datetime64_sql_native_parity.rs"]
+mod e2e_zoned_datetime64_sql_native_parity;
 #[path = "merkle_dedup.rs"]
 mod merkle_dedup;
 #[path = "no_silent_skip_lint.rs"]
@@ -360,5 +374,7 @@ mod tra77_report;
 mod tra99_named_catalog;
 #[path = "voice_and_multimodal_streams.rs"]
 mod voice_and_multimodal_streams;
+#[path = "e2e_wire_native_params_int128_pgwire_types_and_414.rs"]
+mod e2e_wire_native_params_int128_pgwire_types_and_414;
 #[path = "wide_attrs_and_multilevel.rs"]
 mod wide_attrs_and_multilevel;

@@ -5,6 +5,25 @@ edition = "2024"
 rust-version = "1.88"
 description = "Frontier-lab production Rust database for AI agent telemetry, Merkle-DAG trajectories, RLVR/evals, voice/multimodal streams, mTLS Raft control plane, and S3-primary stateless compute."
 license = "Apache-2.0"
+repository = "https://github.com/future-agi/trajectdb"
+documentation = "https://future-agi.github.io/trajectdb/"
+readme = "README.md"
+keywords = ["database", "olap", "ai-agents", "telemetry", "vector-search"]
+categories = ["database-implementations", "command-line-utilities"]
+exclude = [
+    "benchmarks/**",
+    "deploy/**",
+    "docs/**",
+    "Formula/**",
+    "fuzz/**",
+    "scripts/**",
+    "sdk/**",
+    "studio/**",
+    "Dockerfile",
+    "docker-compose.yml",
+    "Makefile",
+    "mkdocs.yml",
+]
 autotests = false
 
 [lib]

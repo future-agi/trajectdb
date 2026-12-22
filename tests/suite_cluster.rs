@@ -1,6 +1,8 @@
 //! Consolidated integration test harness: cluster, Raft, coordinator, DST, and CDC suites.
 
 mod cluster_http_common;
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/postgres.rs"]
 mod postgres_fixture;
 #[path = "support/require.rs"]
@@ -10,6 +12,8 @@ mod require;
 mod distributed_cluster;
 #[path = "dst_fault_injection.rs"]
 mod dst_fault_injection;
+#[path = "e2e_apply_level_2_adoption.rs"]
+mod e2e_apply_level_2_adoption;
 #[path = "e2e_cdc_live_tra250.rs"]
 mod e2e_cdc_live_tra250;
 #[path = "e2e_cdc_live_tra251.rs"]
@@ -32,10 +36,22 @@ mod e2e_cluster_bench_node_metrics;
 #[cfg(feature = "full")]
 #[path = "e2e_cluster_bench_require_uncached.rs"]
 mod e2e_cluster_bench_require_uncached;
+#[path = "e2e_coordinator_distributed_agg_merge.rs"]
+mod e2e_coordinator_distributed_agg_merge;
+#[path = "e2e_coordinator_limit_by_array_agg_nulls.rs"]
+mod e2e_coordinator_limit_by_array_agg_nulls;
+#[path = "e2e_geo_residency_and_wan_lww_convergence.rs"]
+mod e2e_geo_residency_and_wan_lww_convergence;
 #[path = "e2e_mixed_version_matrix.rs"]
 mod e2e_mixed_version_matrix;
+#[path = "e2e_multiraft_apply_hydration_and_cold_halt.rs"]
+mod e2e_multiraft_apply_hydration_and_cold_halt;
 #[path = "e2e_multiraft_shard_snapshot_keyed_scope.rs"]
 mod e2e_multiraft_shard_snapshot_keyed_scope;
+#[path = "e2e_pg_mirror_pub_filters_and_ddl_recovery.rs"]
+mod e2e_pg_mirror_pub_filters_and_ddl_recovery;
+#[path = "e2e_pg_mirror_streaming_throughput_and_wal_lag.rs"]
+mod e2e_pg_mirror_streaming_throughput_and_wal_lag;
 #[path = "e2e_tra100_multiraft_auth_before_decompression.rs"]
 mod e2e_tra100_multiraft_auth_before_decompression;
 #[path = "e2e_tra123_coordinator_clickhouse_funcs.rs"]

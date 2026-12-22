@@ -18,9 +18,19 @@ spec:
         - podSelector:
             matchLabels:
               app: trajectdb-coordinator
+        - podSelector:
+            matchLabels:
+              app: trajectdb-shard
       ports:
         - protocol: TCP
           port: 4318
+    - from:
+        - podSelector:
+            matchLabels:
+              app: trajectdb-coordinator
+      ports:
+        - protocol: TCP
+          port: 5432
     - from:
         - namespaceSelector:
             matchLabels:
@@ -29,6 +39,13 @@ spec:
         - protocol: TCP
           port: 8081
   egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: trajectdb-shard
+      ports:
+        - protocol: TCP
+          port: 4318
     - ports:
         - protocol: UDP
           port: 53
@@ -87,7 +104,7 @@ spec:
         - protocol: TCP
           port: 53
 ---
-# 3. Stateless Compactor & GC jobs allow ONLY monitoring scrape ingress and S3/DNS egress
+# 3. Stateless Compactor allows ONLY monitoring scrape ingress and S3/DNS egress
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -108,6 +125,28 @@ spec:
       ports:
         - protocol: TCP
           port: 8081
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: TCP
+          port: 443
+---
+# 4. GC CronJob pods accept no ingress and allow ONLY S3/DNS egress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trajectdb-gc-netpol
+  namespace: trajectdb
+spec:
+  podSelector:
+    matchLabels:
+      app: trajectdb-gc
+  policyTypes:
+    - Ingress
+    - Egress
   egress:
     - ports:
         - protocol: UDP

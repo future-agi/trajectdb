@@ -25,6 +25,8 @@ pub enum DbError {
     ResourceExhausted(String),
     /// Cooperative query deadline or network timeout exceeded (retryable).
     Timeout(String),
+    /// Query cancelled cooperatively by client request or `KILL QUERY` (non-retryable).
+    QueryCancelled(String),
     /// RBAC, RLS, or mTLS identity authorization failure (non-retryable).
     PermissionDenied(String),
     /// Request or response fan-in exceeded configured byte/row guardrails (non-retryable).
@@ -101,7 +103,8 @@ impl DbError {
             | DbError::PermissionDenied(_)
             | DbError::PayloadTooLarge(_)
             | DbError::NotFound(_)
-            | DbError::Conflict(_) => RetryClass::RequestInvalid,
+            | DbError::Conflict(_)
+            | DbError::QueryCancelled(_) => RetryClass::RequestInvalid,
             DbError::ResourceExhausted(_) => RetryClass::Overloaded,
             DbError::Io(_)
             | DbError::Storage(_)
@@ -153,6 +156,7 @@ impl DbError {
             DbError::LockPoisoned(s) => DbError::LockPoisoned(s.clone()),
             DbError::ResourceExhausted(s) => DbError::ResourceExhausted(s.clone()),
             DbError::Timeout(s) => DbError::Timeout(s.clone()),
+            DbError::QueryCancelled(s) => DbError::QueryCancelled(s.clone()),
             DbError::PermissionDenied(s) => DbError::PermissionDenied(s.clone()),
             DbError::PayloadTooLarge(s) => DbError::PayloadTooLarge(s.clone()),
             DbError::StorageFull(s) => DbError::StorageFull(s.clone()),
@@ -189,6 +193,7 @@ impl DbError {
             DbError::LockPoisoned(_) => "ERR_INTERNAL_LOCK",
             DbError::ResourceExhausted(_) => "ERR_RESOURCE_EXHAUSTED",
             DbError::Timeout(_) => "ERR_TIMEOUT",
+            DbError::QueryCancelled(_) => "ERR_QUERY_CANCELLED",
             DbError::PermissionDenied(_) => "ERR_PERMISSION_DENIED",
             DbError::PayloadTooLarge(_) => "ERR_PAYLOAD_TOO_LARGE",
             DbError::StorageFull(_) => "ERR_STORAGE_FULL",
@@ -211,6 +216,7 @@ impl DbError {
             DbError::StorageFull(_) => 507,
             DbError::ResourceExhausted(_) => 429,
             DbError::Timeout(_) => 504,
+            DbError::QueryCancelled(_) => 499,
             DbError::Http(_) => 502,
             DbError::Io(_)
             | DbError::Corruption(_)
@@ -268,6 +274,41 @@ impl DbError {
         }
         JsonValue::Object(m)
     }
+    /// Compact error formatting shared by edge/WASM paths without pulling `std::io::Error::fmt`
+    /// into `wasm32` binaries. Produces byte-for-byte identical strings to `Display for DbError`.
+    #[inline(never)]
+    pub(crate) fn format_edge_error(&self) -> String {
+        let (prefix, detail) = match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            DbError::Io(e) => return format!("I/O error: {e}"),
+            #[cfg(target_arch = "wasm32")]
+            DbError::Io(_) => return "I/O error".to_string(),
+            DbError::Corruption(s) => ("Data corruption: ", s.as_str()),
+            DbError::Codec(s) => ("Codec error: ", s.as_str()),
+            DbError::Json(s) => ("JSON error: ", s.as_str()),
+            DbError::Protobuf(s) => ("Protobuf error: ", s.as_str()),
+            DbError::QueryParse(s) => ("Query parse error: ", s.as_str()),
+            DbError::QueryExec(s) => ("Query execution error: ", s.as_str()),
+            DbError::NotFound(s) => ("Not found: ", s.as_str()),
+            DbError::Conflict(s) => ("Conflict: ", s.as_str()),
+            DbError::InvalidArgument(s) => ("Invalid argument: ", s.as_str()),
+            DbError::Http(s) => ("HTTP error: ", s.as_str()),
+            DbError::Storage(s) => ("Storage error: ", s.as_str()),
+            DbError::LockPoisoned(s) => ("Lock poisoned: ", s.as_str()),
+            DbError::ResourceExhausted(s) => ("Resource exhausted: ", s.as_str()),
+            DbError::Timeout(s) => ("Timeout exceeded: ", s.as_str()),
+            DbError::QueryCancelled(s) => ("Query cancelled: ", s.as_str()),
+            DbError::PermissionDenied(s) => ("Permission denied: ", s.as_str()),
+            DbError::PayloadTooLarge(s) => ("Payload too large: ", s.as_str()),
+            DbError::StorageFull(s) => ("Storage full: ", s.as_str()),
+            #[cfg(feature = "full")]
+            DbError::Unavailable { msg, .. } => ("Unavailable: ", msg.as_str()),
+        };
+        let mut out = String::with_capacity(prefix.len() + detail.len());
+        out.push_str(prefix);
+        out.push_str(detail);
+        out
+    }
 }
 
 impl fmt::Display for DbError {
@@ -291,6 +332,7 @@ impl fmt::Display for DbError {
             DbError::LockPoisoned(s) => ("Lock poisoned: ", s.as_str()),
             DbError::ResourceExhausted(s) => ("Resource exhausted: ", s.as_str()),
             DbError::Timeout(s) => ("Timeout exceeded: ", s.as_str()),
+            DbError::QueryCancelled(s) => ("Query cancelled: ", s.as_str()),
             DbError::PermissionDenied(s) => ("Permission denied: ", s.as_str()),
             DbError::PayloadTooLarge(s) => ("Payload too large: ", s.as_str()),
             DbError::StorageFull(s) => ("Storage full: ", s.as_str()),
@@ -361,6 +403,7 @@ mod tests {
             (DbError::InvalidArgument("bad".into()), RetryClass::RequestInvalid),
             (DbError::Protobuf("truncated".into()), RetryClass::RequestInvalid),
             (DbError::PayloadTooLarge("big".into()), RetryClass::RequestInvalid),
+            (DbError::QueryCancelled("cancelled".into()), RetryClass::RequestInvalid),
             (DbError::ResourceExhausted("busy".into()), RetryClass::Overloaded),
             (DbError::Storage("PUT".into()), RetryClass::NodeUnavailable),
             (DbError::StorageFull("ENOSPC".into()), RetryClass::NodeUnavailable),
@@ -381,6 +424,7 @@ mod tests {
             DbError::Storage("PUT failed".into()),
             DbError::StorageFull("disk full".into()),
             DbError::Codec("bad block".into()),
+            DbError::QueryCancelled("client cancel".into()),
             DbError::unavailable("wal_sync_failed", 10_000, true, "fsync failed"),
         ];
         for err in errors {

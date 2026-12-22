@@ -16,16 +16,30 @@ mod custom_table_delete_rows_and_cleanup;
 mod custom_table_recovery_fail_closed;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
 mod e2e_backup_tape_and_query_regressions;
+#[path = "e2e_embedded_memory_symlink_and_cli_jsonl.rs"]
+mod e2e_embedded_memory_symlink_and_cli_jsonl;
+#[path = "e2e_merkle_lww_reclaim.rs"]
+mod e2e_merkle_lww_reclaim;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
+#[path = "e2e_optimize_spans_under_lww_updates.rs"]
+mod e2e_optimize_spans_under_lww_updates;
+#[path = "e2e_relational_wal_row_delta.rs"]
+mod e2e_relational_wal_row_delta;
 #[path = "e2e_remote_ctseg_mount_round_trips.rs"]
 mod e2e_remote_ctseg_mount_round_trips;
 #[path = "e2e_remote_ctseg_refresh_parallel.rs"]
 mod e2e_remote_ctseg_refresh_parallel;
+#[path = "e2e_span_hydration_errors.rs"]
+mod e2e_span_hydration_errors;
 #[path = "e2e_stateless_custom_insert_durability.rs"]
 mod e2e_stateless_custom_insert_durability;
 #[path = "e2e_stateless_retired_segment_queue.rs"]
 mod e2e_stateless_retired_segment_queue;
+#[path = "e2e_stateless_vector_insert_defaults_and_unpack.rs"]
+mod e2e_stateless_vector_insert_defaults_and_unpack;
+#[path = "e2e_storage_pack_manifest_and_compression.rs"]
+mod e2e_storage_pack_manifest_and_compression;
 #[path = "e2e_tra09_custom_table_ttl.rs"]
 mod e2e_tra09_custom_table_ttl;
 #[path = "e2e_tra125_fsync_power_loss.rs"]
@@ -184,6 +198,8 @@ mod frontier_lab_hardening;
 mod frontier_v2_production_e2e;
 #[path = "frontier_v3_holistic_e2e.rs"]
 mod frontier_v3_holistic_e2e;
+#[path = "gdpr_purge_trace_linked_lsm.rs"]
+mod gdpr_purge_trace_linked_lsm;
 #[path = "manifest_wal_recovery.rs"]
 mod manifest_wal_recovery;
 #[path = "multimodal_tiering_enterprise.rs"]
@@ -200,5 +216,7 @@ mod tra326;
 mod tra359_media_slice_cap_and_lock;
 #[path = "tra53_replay.rs"]
 mod tra53_replay;
+#[path = "e2e_object_store_primary_manifest_refresh.rs"]
+mod e2e_object_store_primary_manifest_refresh;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;

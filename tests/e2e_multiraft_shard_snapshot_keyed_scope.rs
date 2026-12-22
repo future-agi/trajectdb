@@ -184,6 +184,18 @@ fn future_version_ns() -> u64 {
     now.saturating_add(60_000_000_000)
 }
 
+fn router_for(
+    nodes: &[Arc<MultiRaftClusterNode>],
+    shard_id: u32,
+    member_indices: &[usize],
+) -> ShardLeaderRouter {
+    ShardLeaderRouter::with_replicas(
+        HashMap::from([(shard_id, replica_endpoints(nodes, member_indices, shard_id))]),
+        None,
+        "localhost",
+    )
+}
+
 fn propose_memory(
     router: &ShardLeaderRouter,
     shard_id: u32,
@@ -285,11 +297,6 @@ fn shared_db_group1_snapshot_preserves_direct_group0_update_delete_and_recreate(
     let g1_leader = wait_for_leader(&nodes, &all, 1);
     let target = (g1_leader + 1) % 3;
 
-    let mut topology = HashMap::new();
-    topology.insert(0, replica_endpoints(&nodes, &all, 0));
-    topology.insert(1, replica_endpoints(&nodes, &all, 1));
-    let router = ShardLeaderRouter::with_replicas(topology, None, "localhost");
-
     // Seed shared baseline rows directly across all 3 nodes at version 100.
     for db in &dbs {
         db.put_memory(memory_record("k_upd", "u_upd", 100, "v1"))
@@ -335,7 +342,10 @@ fn shared_db_group1_snapshot_preserves_direct_group0_update_delete_and_recreate(
                 .expect("seed direct positive control");
         }
     }
-    let ctrl_idx = propose_memory(&router, 1, "ctrl_raft", "u_ctrl_r", 100, "raft_ok");
+    let active_members: Vec<usize> = all.iter().copied().filter(|&i| i != target).collect();
+    let _ = wait_for_leader(&nodes, &active_members, 1);
+    let active_router = router_for(&nodes, 1, &active_members);
+    let ctrl_idx = propose_memory(&active_router, 1, "ctrl_raft", "u_ctrl_r", 100, "raft_ok");
     wait_until(
         Duration::from_secs(10),
         "active group-1 replicas apply positive control",
@@ -477,16 +487,17 @@ fn shared_db_group1_snapshot_preserves_raft_group0_update_delete_and_recreate() 
     // on {1, 2} through group 0's own Raft log while node 0 stays at v1 for group 0.
     nodes[0].set_partitioned(true);
     let _ = wait_for_leader(&nodes, &[1, 2], 0);
-    propose_memory(&router, 0, "g0_upd", "u_g0_upd", 200, "v2");
-    propose_media(&router, 0, "g0_asset", "u_g0_media", g0_media_tid, 200, "m_v2");
-    router
+    let g0_live_router = router_for(&nodes, 0, &[1, 2]);
+    propose_memory(&g0_live_router, 0, "g0_upd", "u_g0_upd", 200, "v2");
+    propose_media(&g0_live_router, 0, "g0_asset", "u_g0_media", g0_media_tid, 200, "m_v2");
+    g0_live_router
         .propose_delete_by_filter_quorum(0, None, Some("u_g0_del".into()), None, Duration::from_secs(8))
         .expect("group-0 delete g0_del");
-    router
+    g0_live_router
         .propose_delete_by_filter_quorum(0, None, Some("u_g0_rec".into()), None, Duration::from_secs(8))
         .expect("group-0 delete g0_rec");
     let g0_adv_idx = propose_memory(
-        &router,
+        &g0_live_router,
         0,
         "g0_rec",
         "u_g0_rec",
@@ -516,9 +527,10 @@ fn shared_db_group1_snapshot_preserves_raft_group0_update_delete_and_recreate() 
     nodes[0].set_partitioned(false);
 
     let _ = wait_for_leader(&nodes, &[0, 3], 1);
-    propose_memory(&router, 1, "g1_ctrl", "u_g1_ctrl", 100, "g1_ok");
-    propose_media(&router, 1, "g1_asset", "u_g1_media", g1_media_tid, 100, "g1_media_ok");
-    let g1_del_receipt = router
+    let g1_live_router = router_for(&nodes, 1, &[0, 3]);
+    propose_memory(&g1_live_router, 1, "g1_ctrl", "u_g1_ctrl", 100, "g1_ok");
+    propose_media(&g1_live_router, 1, "g1_asset", "u_g1_media", g1_media_tid, 100, "g1_media_ok");
+    let g1_del_receipt = g1_live_router
         .propose_delete_by_filter_quorum(1, None, Some("u_g1_del".into()), None, Duration::from_secs(8))
         .expect("group-1 delete g1_del");
     wait_until(
@@ -689,7 +701,8 @@ fn shared_db_group1_trace_reconciliation_preserves_cross_group_trace_linked_over
     // trace reconciliation (`purge_trace_for_shard_snapshot`) on snapshot install!
     nodes[2].set_partitioned(true);
     let _ = wait_for_leader(&nodes, &[0, 3], 1);
-    let g1_reingest_idx = router
+    let g1_live_router = router_for(&nodes, 1, &[0, 3]);
+    let g1_reingest_idx = g1_live_router
         .propose_ddl_quorum(
             1,
             "DELETE FROM spans WHERE name = 'drop_span'".to_string(),
@@ -849,7 +862,8 @@ fn owned_keys_rebuild_from_retained_raft_log_and_single_group_follower_stays_aut
         .expect("advance g0_log_mem on node 2");
 
     let _ = wait_for_leader(&nodes, &[0, 1], 1);
-    let bump_idx = propose_memory(&router2, 1, "g1_bump", "u_g1_bump", 100, "bump");
+    let g1_live_router = router_for(&nodes, 1, &[0, 1]);
+    let bump_idx = propose_memory(&g1_live_router, 1, "g1_bump", "u_g1_bump", 100, "bump");
     wait_until(
         Duration::from_secs(10),
         "nodes 0 and 1 apply group-1 bump",
@@ -1073,7 +1087,8 @@ fn v112_upgrade_sequential_add_shard_with_separate_raft_dirs_preserves_both_shar
         .expect("advance g0_post_log on node 2");
 
     let _ = wait_for_leader(&nodes, &[0, 1], 1);
-    let g1_bump_idx = propose_memory(&router, 1, "g1_after_part", "u_g1_ap", 100, "g1_ap_ok");
+    let g1_live_router = router_for(&nodes, 1, &[0, 1]);
+    let g1_bump_idx = propose_memory(&g1_live_router, 1, "g1_after_part", "u_g1_ap", 100, "g1_ap_ok");
     wait_until(
         Duration::from_secs(10),
         "nodes 0 and 1 apply g1_after_part",

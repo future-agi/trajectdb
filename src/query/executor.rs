@@ -14,7 +14,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::codec::json::JsonValue;
-use crate::engine::{load_effective_table_in, BuiltinColumnExtension, TrajectDb, DEFAULT_TX_SESSION};
+use crate::engine::{
+    effective_table_exists_in, load_effective_table_columns_in, load_effective_table_in,
+    BuiltinColumnExtension, TrajectDb, DEFAULT_TX_SESSION,
+};
 use crate::error::{DbError, Result};
 use crate::eval::stats::{
     pass_pow_k, percentile, percentile_disc_in_place, percentile_in_place, unbiased_pass_at_k,
@@ -41,8 +44,8 @@ use crate::storage::custom_tables::{
     CustomTableEngine, CustomTableSchema, TableCheckPartReport,
 };
 use crate::storage::dictionaries::{
-    DictKey, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef, DictionaryLayout,
-    DictionarySource, DictionaryStore,
+    DictKey, DictReadScope, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef,
+    DictionaryLayout, DictionarySource, DictionaryStore,
 };
 use crate::storage::materialized_views::{
     merge_states, AggregateState, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvFilter,
@@ -323,6 +326,16 @@ pub struct QueryExecutionContext {
     /// When `true`, reject all non-read-only SQL statements (including `EXPLAIN ANALYZE <write>`)
     /// with `DbError::PermissionDenied` (`TRA-74`).
     pub read_only_request: bool,
+    /// Optional TrajectDB CoW data branch name (`?branch=` / `X-TrajectDB-Branch`).
+    pub branch: Option<String>,
+    /// Optional LSN floor for incremental Iceberg refresh (skip segments with `max_lsn <= wm`).
+    pub min_lsn_exclusive: Option<u64>,
+    /// Optional LSN ceiling for incremental Iceberg refresh (keep segments with `max_lsn <= cutoff`).
+    pub max_lsn_inclusive: Option<u64>,
+    /// When `true` and LWW read dedup is inactive, skip reading active/flushing memtables.
+    pub skip_memtable: bool,
+    /// Optional atomic flag set to `true` when execution falls back to full LWW deduplication scan.
+    pub lww_scan_used: Option<Arc<AtomicBool>>,
     /// Per-query cache of evaluated lazy live SQL `VIEW`s (e.g., TPC-H Q15 `revenue0` evaluated once
     /// across both outer join and scalar `MAX(...)` subquery within the same query!).
     pub live_view_cache: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
@@ -467,6 +480,11 @@ impl QueryExecutionContext {
             clickhouse_dialect: false,
             exclude_migrated_ring: None,
             read_only_request: false,
+            branch: None,
+            min_lsn_exclusive: None,
+            max_lsn_inclusive: None,
+            skip_memtable: false,
+            lww_scan_used: None,
             live_view_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             exec_stats: Arc::new(QueryExecStats::default()),
         }
@@ -494,6 +512,39 @@ impl QueryExecutionContext {
     /// Enforce read-only SQL execution (`is_read_only_stmt`) for this request (`TRA-74`).
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only_request = read_only;
+        self
+    }
+
+    /// Scope `spans`/`traces`/`scores` reads to CoW branch `branch`.
+    pub fn with_branch(mut self, branch: impl Into<String>) -> Self {
+        let trimmed = branch.into();
+        if !trimmed.trim().is_empty() {
+            self.branch = Some(trimmed);
+        }
+        self
+    }
+
+    /// Skip flushed segments whose `max_lsn` is at or below `lsn` when safe (`!lww_active`).
+    pub fn with_min_lsn_exclusive(mut self, lsn: Option<u64>) -> Self {
+        self.min_lsn_exclusive = lsn;
+        self
+    }
+
+    /// Keep only flushed segments whose `max_lsn` is at or below `lsn` when safe (`!lww_active`).
+    pub fn with_max_lsn_inclusive(mut self, lsn: Option<u64>) -> Self {
+        self.max_lsn_inclusive = lsn;
+        self
+    }
+
+    /// Skip reading memtable spans when safe (`!lww_active`).
+    pub fn with_skip_memtable(mut self, skip: bool) -> Self {
+        self.skip_memtable = skip;
+        self
+    }
+
+    /// Record whether execution used a full LWW-reconciled scan (bypassing LSN window filters).
+    pub fn with_lww_scan_used(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.lww_scan_used = Some(flag);
         self
     }
 
@@ -573,11 +624,22 @@ impl QueryExecutionContext {
         }
     }
 
+    /// Build a lightweight custom-table storage budget sharing this query's deadline, cancel flag,
+    /// and atomic memory counter.
+    pub(crate) fn to_ct_query_budget(&self) -> crate::storage::custom_tables::CtQueryBudget {
+        crate::storage::custom_tables::CtQueryBudget::new(
+            self.deadline,
+            Arc::clone(&self.cancel),
+            self.max_memory_bytes,
+            Arc::clone(&self.used_bytes),
+        )
+    }
+
     /// Check cancellation and deadline mid-query (called between every segment and every row group!).
     #[inline]
     pub fn check(&self) -> Result<()> {
         if self.cancel.load(AtomicOrdering::Relaxed) {
-            return Err(DbError::QueryExec(
+            return Err(DbError::QueryCancelled(
                 "query cancelled by client request".into(),
             ));
         }
@@ -817,6 +879,12 @@ impl QueryResult {
                     if let Some(ty) = pos_ty {
                         return ty.clone();
                     }
+                    if let Some(elem_hints) = hints.array_zip_positional.get(&idx) {
+                        return infer_array_zip_sample_type(&self.rows, idx, elem_hints);
+                    }
+                    if let Some(elem_hints) = hints.tuple_positional.get(&idx) {
+                        return infer_tuple_sample_type(&self.rows, idx, elem_hints);
+                    }
                     if is_computed {
                         if let Some(sample_ty) = infer_sample_ch_type_from_rows(&self.rows, idx) {
                             return sample_ty;
@@ -830,6 +898,20 @@ impl QueryResult {
                     .or_else(|| hints.expr_types.get(&low))
                 {
                     return explicit.clone();
+                }
+                if let Some(elem_hints) = hints
+                    .array_zip_by_name
+                    .get(col_name)
+                    .or_else(|| hints.array_zip_by_name.get(&low))
+                {
+                    return infer_array_zip_sample_type(&self.rows, idx, elem_hints);
+                }
+                if let Some(elem_hints) = hints
+                    .tuple_by_name
+                    .get(col_name)
+                    .or_else(|| hints.tuple_by_name.get(&low))
+                {
+                    return infer_tuple_sample_type(&self.rows, idx, elem_hints);
                 }
                 if hints.computed_cols.contains(&low) {
                     if let Some(sample_ty) = infer_sample_ch_type_from_rows(&self.rows, idx) {
@@ -1031,30 +1113,151 @@ fn infer_json_value_ch_type(v: &JsonValue) -> String {
         JsonValue::Bool(_) => "Bool".into(),
         JsonValue::Object(_) => "Map(String, String)".into(),
         JsonValue::Array(arr) => {
-            let elem_ty = arr
-                .iter()
-                .find(|x| !matches!(x, JsonValue::Null))
-                .map(|x| match x {
-                    JsonValue::Float(_) => "Float64",
-                    JsonValue::Int(_) => "Int64",
-                    JsonValue::Bool(_) => "Bool",
-                    _ => "String",
-                })
-                .unwrap_or("String");
-            format!("Array({elem_ty})")
+            let mut has_null = false;
+            let mut has_int = false;
+            let mut has_float = false;
+            let mut has_bool = false;
+            let mut has_other = false;
+            for x in arr {
+                match x {
+                    JsonValue::Null => has_null = true,
+                    JsonValue::Int(_) => has_int = true,
+                    JsonValue::Float(_) => has_float = true,
+                    JsonValue::Bool(_) => has_bool = true,
+                    _ => has_other = true,
+                }
+            }
+            let base = if has_int && !has_float && !has_bool && !has_other {
+                "Int64"
+            } else if has_float && !has_bool && !has_other {
+                "Float64"
+            } else if has_bool && !has_int && !has_float && !has_other {
+                "Bool"
+            } else {
+                "String"
+            };
+            if has_null {
+                format!("Array(Nullable({base}))")
+            } else {
+                format!("Array({base})")
+            }
         }
         JsonValue::String(_) | JsonValue::Null => "String".into(),
     }
 }
 
+fn infer_array_zip_sample_type(
+    rows: &[Vec<JsonValue>],
+    idx: usize,
+    elem_hints: &[Option<String>],
+) -> String {
+    let arity = elem_hints.len();
+    let mut fields: Vec<String> = Vec::with_capacity(arity);
+    for (field_i, static_hint) in elem_hints.iter().enumerate() {
+        if let Some(ty) = static_hint {
+            fields.push(ty.clone());
+            continue;
+        }
+        let mut acc: Option<String> = None;
+        let mut has_null = false;
+        'scan: for row in rows {
+            let Some(JsonValue::Array(outer)) = row.get(idx) else {
+                continue;
+            };
+            for tup in outer {
+                let JsonValue::Array(elems) = tup else {
+                    continue;
+                };
+                let Some(val) = elems.get(field_i) else {
+                    continue;
+                };
+                if matches!(val, JsonValue::Null) {
+                    has_null = true;
+                } else {
+                    let cur = infer_json_value_ch_type(val);
+                    acc = Some(match acc {
+                        None => cur,
+                        Some(prev) if prev == cur => prev,
+                        Some(prev) => common_ch_supertype(&prev, &cur),
+                    });
+                }
+                if has_null && acc.as_deref() == Some("String") {
+                    break 'scan;
+                }
+            }
+        }
+        let field_ty = match acc {
+            None if has_null => "Nullable(Nothing)".to_string(),
+            None => "Nothing".to_string(),
+            Some(ty) if has_null => wrap_nullable_ch_type(ty),
+            Some(ty) => ty,
+        };
+        fields.push(field_ty);
+    }
+    format!("Array(Tuple({}))", fields.join(", "))
+}
+
+fn infer_tuple_sample_type(
+    rows: &[Vec<JsonValue>],
+    idx: usize,
+    elem_hints: &[Option<String>],
+) -> String {
+    let arity = elem_hints.len();
+    let mut fields: Vec<String> = Vec::with_capacity(arity);
+    for (field_i, static_hint) in elem_hints.iter().enumerate() {
+        if let Some(ty) = static_hint {
+            fields.push(ty.clone());
+            continue;
+        }
+        let mut acc: Option<String> = None;
+        let mut has_null = false;
+        for row in rows {
+            let Some(JsonValue::Array(elems)) = row.get(idx) else {
+                continue;
+            };
+            let Some(val) = elems.get(field_i) else {
+                continue;
+            };
+            if matches!(val, JsonValue::Null) {
+                has_null = true;
+            } else {
+                let cur = infer_json_value_ch_type(val);
+                acc = Some(match acc {
+                    None => cur,
+                    Some(prev) if prev == cur => prev,
+                    Some(prev) => common_ch_supertype(&prev, &cur),
+                });
+            }
+            if has_null && acc.as_deref() == Some("String") {
+                break;
+            }
+        }
+        let field_ty = match acc {
+            None if has_null => "Nullable(Nothing)".to_string(),
+            None => "Nothing".to_string(),
+            Some(ty) if has_null => wrap_nullable_ch_type(ty),
+            Some(ty) => ty,
+        };
+        fields.push(field_ty);
+    }
+    format!("Tuple({})", fields.join(", "))
+}
+
 fn infer_sample_ch_type_from_rows(rows: &[Vec<JsonValue>], idx: usize) -> Option<String> {
     let mut acc: Option<String> = None;
     let mut non_null_seen = 0usize;
+    let mut saw_empty_array = false;
     for row in rows {
         let Some(v) = row.get(idx) else {
             continue;
         };
         if matches!(v, JsonValue::Null) {
+            continue;
+        }
+        if let JsonValue::Array(arr) = v
+            && arr.is_empty()
+        {
+            saw_empty_array = true;
             continue;
         }
         let cur = infer_json_value_ch_type(v);
@@ -1068,7 +1271,15 @@ fn infer_sample_ch_type_from_rows(rows: &[Vec<JsonValue>], idx: usize) -> Option
             break;
         }
     }
-    acc
+    if saw_empty_array {
+        match acc {
+            None => Some("Array(String)".into()),
+            Some(ref prev) if strip_ch_type_wrapper(prev, "Array").is_some() => acc,
+            Some(prev) => Some(common_ch_supertype(&prev, "Array(String)")),
+        }
+    } else {
+        acc
+    }
 }
 
 fn clickhouse_column_type_unqualified_fallback(col_name: &str) -> String {
@@ -1154,23 +1365,301 @@ pub fn clickhouse_column_type(
     clickhouse_column_type_unqualified_fallback(col_name)
 }
 
+const MAX_CH_TYPE_DEPTH: usize = 16;
+const MAX_EXPR_INFER_DEPTH: usize = 128;
+
+fn strip_ch_type_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let trimmed = s.trim();
+    if trimmed.len() < prefix.len() + 2 {
+        return None;
+    }
+    let head = trimmed.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = trimmed.get(prefix.len()..)?.trim();
+    if !rest.starts_with('(') || !rest.ends_with(')') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i != bytes.len() - 1 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if depth == 0 && quote.is_none() {
+        Some(rest[1..rest.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+fn split_ch_type_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    let part = s[start..i].trim();
+                    if !part.is_empty() {
+                        out.push(part);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn is_valid_ch_type_or_nothing_depth(ty: &str, depth: usize) -> bool {
+    if depth >= MAX_CH_TYPE_DEPTH {
+        return false;
+    }
+    let s = ty.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.eq_ignore_ascii_case("Nothing")
+        || s.eq_ignore_ascii_case("Null")
+        || CustomColType::parse_ch_type(s).is_ok()
+    {
+        return true;
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Nullable")
+        .or_else(|| strip_ch_type_wrapper(s, "LowCardinality"))
+        .or_else(|| strip_ch_type_wrapper(s, "Array"))
+    {
+        return is_valid_ch_type_or_nothing_depth(inner, depth + 1);
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Map") {
+        let parts = split_ch_type_top_level_commas(inner);
+        return parts.len() == 2
+            && is_valid_ch_type_or_nothing_depth(parts[0], depth + 1)
+            && is_valid_ch_type_or_nothing_depth(parts[1], depth + 1);
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Tuple") {
+        let parts = split_ch_type_top_level_commas(inner);
+        return !parts.is_empty()
+            && parts.len() <= 64
+            && parts.iter().all(|p| {
+                let (_, elem_ty) = split_ch_named_tuple_element(p);
+                is_valid_ch_type_or_nothing_depth(elem_ty, depth + 1)
+            });
+    }
+    false
+}
+
+fn split_ch_named_tuple_element(elem: &str) -> (Option<String>, &str) {
+    let s = elem.trim();
+    // Parse multi-word SQL/ClickHouse types (e.g. `DOUBLE PRECISION`, `CHARACTER VARYING`,
+    // `TIMESTAMP WITH TIME ZONE`) as standalone unnamed types BEFORE splitting on whitespace.
+    if s.eq_ignore_ascii_case("Nothing")
+        || s.eq_ignore_ascii_case("Null")
+        || CustomColType::parse_ch_type(s).is_ok()
+    {
+        return (None, s);
+    }
+    let bytes = s.as_bytes();
+    if let Some(&first) = bytes.first()
+        && (first == b'`' || first == b'"')
+    {
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == first {
+                if i + 1 < bytes.len() && bytes[i + 1] == first {
+                    i += 2;
+                    continue;
+                }
+                let rest = s[i + 1..].trim();
+                if !rest.is_empty() && !rest.starts_with('(') && !rest.starts_with('=') {
+                    let raw_name = &s[1..i];
+                    let q = first as char;
+                    let unescaped = raw_name
+                        .replace(&format!("{q}{q}"), &q.to_string())
+                        .replace(&format!("\\{q}"), &q.to_string());
+                    return (Some(unescaped), rest);
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+    if let Some((lead, rest)) = s.split_once(char::is_whitespace) {
+        let rest = rest.trim();
+        let lead_is_sql_type_modifier = lead.eq_ignore_ascii_case("UNSIGNED")
+            || lead.eq_ignore_ascii_case("SIGNED")
+            || lead.eq_ignore_ascii_case("DOUBLE")
+            || lead.eq_ignore_ascii_case("CHARACTER")
+            || lead.eq_ignore_ascii_case("TIMESTAMP");
+        if !lead.is_empty()
+            && (!lead_is_sql_type_modifier || is_valid_ch_type_or_nothing_depth(rest, 0))
+            && !lead.contains('(')
+            && !lead.contains(')')
+            && !lead.contains('\'')
+            && !lead.contains(',')
+            && !rest.is_empty()
+            && !rest.starts_with('(')
+            && !rest.starts_with('=')
+        {
+            return (Some(lead.to_string()), rest);
+        }
+    }
+    (None, s)
+}
+
+fn strip_ch_named_tuple_element(elem: &str) -> &str {
+    split_ch_named_tuple_element(elem).1
+}
+
+fn normalize_ch_type_str_depth(ty: &str, depth: usize) -> Option<String> {
+    if depth >= MAX_CH_TYPE_DEPTH {
+        return None;
+    }
+    let s = ty.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Nullable") {
+        let norm = normalize_ch_type_str_depth(inner, depth + 1)?;
+        return Some(format!("Nullable({norm})"));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "LowCardinality") {
+        let norm = normalize_ch_type_str_depth(inner, depth + 1)?;
+        return Some(format!("LowCardinality({norm})"));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Array") {
+        let norm = normalize_ch_type_str_depth(inner, depth + 1)?;
+        return Some(format!("Array({norm})"));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Map") {
+        let parts = split_ch_type_top_level_commas(inner);
+        if parts.len() != 2 {
+            return None;
+        }
+        let k = normalize_ch_type_str_depth(parts[0], depth + 1)?;
+        let v = normalize_ch_type_str_depth(parts[1], depth + 1)?;
+        return Some(format!("Map({k}, {v})"));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Tuple") {
+        let parts = split_ch_type_top_level_commas(inner);
+        if parts.is_empty() || parts.len() > 64 {
+            return None;
+        }
+        let mut elems = Vec::with_capacity(parts.len());
+        for part in parts {
+            let elem_ty = strip_ch_named_tuple_element(part);
+            elems.push(normalize_ch_type_str_depth(elem_ty, depth + 1)?);
+        }
+        return Some(format!("Tuple({})", elems.join(", ")));
+    }
+    Some(s.to_string())
+}
+
+fn contains_ch_nothing_depth(ty: &str, depth: usize) -> bool {
+    if depth >= MAX_CH_TYPE_DEPTH {
+        return true;
+    }
+    let s = ty.trim();
+    if s.eq_ignore_ascii_case("Nothing") || s.eq_ignore_ascii_case("Null") {
+        return true;
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Nullable")
+        .or_else(|| strip_ch_type_wrapper(s, "LowCardinality"))
+        .or_else(|| strip_ch_type_wrapper(s, "Array"))
+    {
+        return contains_ch_nothing_depth(inner, depth + 1);
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Map") {
+        return split_ch_type_top_level_commas(inner)
+            .into_iter()
+            .any(|p| contains_ch_nothing_depth(p, depth + 1));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Tuple") {
+        return split_ch_type_top_level_commas(inner)
+            .into_iter()
+            .any(|p| contains_ch_nothing_depth(strip_ch_named_tuple_element(p), depth + 1));
+    }
+    false
+}
+
+fn is_structural_or_nothing_ch_type(ty: &str) -> bool {
+    let (inner, _) = unwrap_ch_type_wrappers(ty);
+    strip_ch_type_wrapper(inner, "Array").is_some()
+        || strip_ch_type_wrapper(inner, "Tuple").is_some()
+        || strip_ch_type_wrapper(inner, "Map").is_some()
+        || contains_ch_nothing_depth(inner, 0)
+}
+
 fn unwrap_ch_type_wrappers(ty: &str) -> (&str, bool) {
     let mut cur = ty.trim();
     let mut nullable = false;
-    loop {
-        if let Some(inner) = cur
-            .strip_prefix("Nullable(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
+    for _ in 0..MAX_CH_TYPE_DEPTH {
+        if let Some(inner) = strip_ch_type_wrapper(cur, "Nullable") {
             nullable = true;
-            cur = inner.trim();
+            cur = inner;
             continue;
         }
-        if let Some(inner) = cur
-            .strip_prefix("LowCardinality(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            cur = inner.trim();
+        if let Some(inner) = strip_ch_type_wrapper(cur, "LowCardinality") {
+            cur = inner;
             continue;
         }
         break;
@@ -1219,6 +1708,10 @@ fn is_float_ch_type(ty: &str) -> bool {
 }
 
 fn common_ch_supertype(a: &str, b: &str) -> String {
+    common_ch_supertype_depth(a, b, 0, false)
+}
+
+fn common_ch_supertype_depth(a: &str, b: &str, depth: usize, legacy_mode: bool) -> String {
     if a.eq_ignore_ascii_case(b) {
         return a.to_string();
     }
@@ -1239,6 +1732,9 @@ fn common_ch_supertype(a: &str, b: &str) -> String {
         }
     };
 
+    if !legacy_mode && depth >= MAX_CH_TYPE_DEPTH {
+        return wrap("String".into());
+    }
     if ia.eq_ignore_ascii_case(ib) {
         return wrap(ia.to_string());
     }
@@ -1247,6 +1743,49 @@ fn common_ch_supertype(a: &str, b: &str) -> String {
     }
     if ib.eq_ignore_ascii_case("Nothing") || ib.eq_ignore_ascii_case("Null") {
         return wrap(ia.to_string());
+    }
+    if !legacy_mode {
+        if let (Some(ea), Some(eb)) = (
+            strip_ch_type_wrapper(ia, "Array"),
+            strip_ch_type_wrapper(ib, "Array"),
+        ) {
+            let elem = common_ch_supertype_depth(ea, eb, depth + 1, false);
+            return format!("Array({elem})");
+        }
+        if let (Some(ma), Some(mb)) = (
+            strip_ch_type_wrapper(ia, "Map"),
+            strip_ch_type_wrapper(ib, "Map"),
+        ) {
+            let pa = split_ch_type_top_level_commas(ma);
+            let pb = split_ch_type_top_level_commas(mb);
+            if pa.len() == 2 && pb.len() == 2 {
+                let k = common_ch_supertype_depth(pa[0], pb[0], depth + 1, false);
+                let v = common_ch_supertype_depth(pa[1], pb[1], depth + 1, false);
+                return format!("Map({k}, {v})");
+            }
+        }
+        if let (Some(ta), Some(tb)) = (
+            strip_ch_type_wrapper(ia, "Tuple"),
+            strip_ch_type_wrapper(ib, "Tuple"),
+        ) {
+            let pa = split_ch_type_top_level_commas(ta);
+            let pb = split_ch_type_top_level_commas(tb);
+            if !pa.is_empty() && pa.len() == pb.len() && pa.len() <= 64 {
+                let merged: Vec<String> = pa
+                    .into_iter()
+                    .zip(pb)
+                    .map(|(ea, eb)| {
+                        common_ch_supertype_depth(
+                            strip_ch_named_tuple_element(ea),
+                            strip_ch_named_tuple_element(eb),
+                            depth + 1,
+                            false,
+                        )
+                    })
+                    .collect();
+                return format!("Tuple({})", merged.join(", "));
+            }
+        }
     }
     if is_float_ch_type(ia) || is_float_ch_type(ib) {
         if (is_float_ch_type(ia) || is_integer_ch_type(ia))
@@ -1307,7 +1846,173 @@ fn strip_trailing_format_clause(sql: &str) -> &str {
     trimmed
 }
 
+fn extract_int_literal(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(Literal::Int(i)) => Some(*i),
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Int(i)) => i.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_zero_literal(mut expr: &Expr) -> bool {
+    while let Expr::UnaryNeg(inner) = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Literal(Literal::Int(0)))
+        || matches!(expr, Expr::Literal(Literal::Float(v)) if *v == 0.0)
+}
+
+fn wrap_nullable_ch_type(ty: String) -> String {
+    let t = ty.trim();
+    if let Some(lc_inner) = strip_ch_type_wrapper(t, "LowCardinality") {
+        return format!(
+            "LowCardinality({})",
+            wrap_nullable_ch_type(lc_inner.to_string())
+        );
+    }
+    if t.starts_with("Nullable(")
+        || t.starts_with("Array(")
+        || t.starts_with("Map(")
+        || t.starts_with("Tuple(")
+    {
+        ty
+    } else {
+        format!("Nullable({t})")
+    }
+}
+
+fn extract_tuple_elem_hints(ty: &str) -> Option<Vec<Option<String>>> {
+    let tuple_inner = strip_ch_type_wrapper(ty, "Tuple")?;
+    let parts = split_ch_type_top_level_commas(tuple_inner);
+    if parts.is_empty() || parts.len() > 64 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let elem = strip_ch_named_tuple_element(part);
+        let norm = normalize_ch_type_str_depth(elem, 0)?;
+        out.push(Some(norm));
+    }
+    Some(out)
+}
+
+fn extract_array_tuple_elem_hints(ty: &str) -> Option<Vec<Option<String>>> {
+    let inner = strip_ch_type_wrapper(ty, "Array")?;
+    extract_tuple_elem_hints(inner)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InferMode {
+    /// Column-hint inference: untyped sub-expressions are conservatively treated as possibly
+    /// Nullable so NULL values inside arrays/tuples are never coerced to non-null defaults.
+    Hints,
+    /// `toTypeName` evaluation: untyped sub-expressions (e.g. subquery literals not bound in
+    /// `subscript_column_types`) are not speculatively wrapped in `Nullable(...)`.
+    TypeName,
+    /// Replicated-apply compatibility mode matching earlier binary versions.
+    Legacy,
+}
+
+impl InferMode {
+    fn is_legacy(self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    fn unknown_is_nullable(self) -> bool {
+        matches!(self, Self::Hints)
+    }
+}
+
+fn ch_type_opt_is_nullable(expr: &Expr, ty: Option<&str>, unknown_is_nullable: bool) -> bool {
+    matches!(expr, Expr::Literal(Literal::Null))
+        || match ty {
+            Some(t) => unwrap_ch_type_wrappers(t).1,
+            None => unknown_is_nullable,
+        }
+}
+
+fn infer_ch_element_expr_type(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+    mode: InferMode,
+) -> Option<String> {
+    if depth >= MAX_EXPR_INFER_DEPTH {
+        return None;
+    }
+    if let Some(i) = extract_int_literal(expr) {
+        return Some(clickhouse_int_type_name(i).into());
+    }
+    if matches!(expr, Expr::Literal(Literal::Null)) {
+        return Some("Nullable(Nothing)".into());
+    }
+    infer_expr_ch_type_depth(expr, column_type, depth, mode)
+}
+
 fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    infer_expr_ch_type_depth(expr, column_type, 0, InferMode::Hints)
+}
+
+fn infer_expr_ch_type_for_name(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    infer_expr_ch_type_depth(expr, column_type, 0, InferMode::TypeName)
+}
+
+fn infer_expr_ch_type_legacy(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    infer_expr_ch_type_depth(expr, column_type, 0, InferMode::Legacy)
+}
+
+fn expr_is_nullable_ch_type(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+    mode: InferMode,
+) -> bool {
+    matches!(expr, Expr::Literal(Literal::Null))
+        || match infer_expr_ch_type_depth(expr, column_type, depth, mode) {
+            Some(t) => unwrap_ch_type_wrappers(&t).1,
+            None => mode.unknown_is_nullable(),
+        }
+}
+
+fn any_arg_nullable_ch_type(
+    args: &[Expr],
+    column_type: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+    mode: InferMode,
+) -> bool {
+    args.iter()
+        .any(|arg| expr_is_nullable_ch_type(arg, column_type, depth, mode))
+}
+
+fn maybe_wrap_nullable(ty: &str, wrap: bool) -> String {
+    if wrap {
+        wrap_nullable_ch_type(ty.to_string())
+    } else {
+        ty.to_string()
+    }
+}
+
+fn infer_expr_ch_type_depth(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+    mode: InferMode,
+) -> Option<String> {
+    let legacy_mode = mode.is_legacy();
+    // Keep legacy replicated-apply inference unbounded so deep arithmetic trees (e.g. a 17-term
+    // sum) keep the exact pre-change `toTypeName` result across rolling upgrades.
+    if !legacy_mode && depth >= MAX_EXPR_INFER_DEPTH {
+        return None;
+    }
     match expr {
         Expr::Column(c) => column_type(c),
         Expr::Literal(lit) => match lit {
@@ -1317,11 +2022,25 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             Literal::Str(_) => Some("String".into()),
             Literal::Null => None,
         },
-        Expr::UnaryNeg(inner) => match infer_expr_ch_type(inner, column_type).as_deref() {
-            Some(t) if is_float_ch_type(t) => Some("Float64".into()),
-            Some(t) if is_integer_ch_type(t) => Some("Int64".into()),
-            _ => None,
-        },
+        Expr::UnaryNeg(inner) => {
+            match infer_expr_ch_type_depth(inner, column_type, depth + 1, mode).as_deref() {
+                Some(t) if is_float_ch_type(t) => {
+                    if !legacy_mode && unwrap_ch_type_wrappers(t).1 {
+                        Some("Nullable(Float64)".into())
+                    } else {
+                        Some("Float64".into())
+                    }
+                }
+                Some(t) if is_integer_ch_type(t) => {
+                    if !legacy_mode && unwrap_ch_type_wrappers(t).1 {
+                        Some("Nullable(Int64)".into())
+                    } else {
+                        Some("Int64".into())
+                    }
+                }
+                _ => None,
+            }
+        }
         Expr::CountDistinct(_) => Some("UInt64".into()),
         Expr::Cast { target_type, .. } => {
             if let Ok(ct) = CustomColType::parse_ch_type(target_type) {
@@ -1337,34 +2056,81 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "UNIQIF" | "UNIQ_IF" | "UNIQCOMBINEDIF" | "UNIQCOMBINED64IF" | "UNIQHLL12IF"
             | "UNIQARRAY"
             | "UNIQ_EXACT" | "UNIQEXACTIF" | "UNIQ_EXACT_IF" | "UNIQMERGE" | "UNIQEXACTMERGE"
-            | "TOUINT64" | "TOUINT32" | "TOUINT16" | "TOUINT8" | "DICTGETUINT64"
-            | "DICTGETUINT64ORDEFAULT" | "DICTGETUINT32" | "DICTGETUINT8" | "LENGTH" | "LEN"
-            | "ARRAYLENGTH" | "ARRAY_LENGTH" | "OCTET_LENGTH" => {
+            | "DICTGETUINT64ORDEFAULT" => {
                 Some("UInt64".into())
             }
+            "TOUINT64" | "TOUINT32" | "TOUINT16" | "TOUINT8" | "DICTGETUINT64"
+            | "DICTGETUINT32" | "DICTGETUINT8" | "LENGTH" | "LEN" | "ARRAYLENGTH"
+            | "ARRAY_LENGTH" | "OCTET_LENGTH" | "DAMERAULEVENSHTEINDISTANCE" => {
+                Some(maybe_wrap_nullable(
+                    "UInt64",
+                    !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+                ))
+            }
             "ISNULL" | "ISNOTNULL" | "NOTEMPTY" | "ISNOTEMPTY" | "MAPCONTAINS" | "HAS"
-            | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL" | "CONTAINS"
-            | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" | "MAPCONTAINS_COLUMN"
-            | "JSONHAS" | "SEARCH_TEXT" | "TEXT_SEARCH" | "ANY_ATTR_CONTAINS"
-            | "SEARCH_ALL_ATTRS" | "PHRASE_SEARCH" | "FUZZY_SEARCH" | "ST_DWITHIN"
-            | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS" | "HASTOKEN" | "HASALLTOKENS"
-            | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => Some("Bool".into()),
+            | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL"
+            | "MAPCONTAINS_COLUMN" | "JSONHAS" | "SEARCH_TEXT" | "TEXT_SEARCH"
+            | "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" | "PHRASE_SEARCH" | "FUZZY_SEARCH"
+            | "ST_DWITHIN" | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS"
+            | "HASALLTOKENS" | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => {
+                Some("Bool".into())
+            }
+            "HASTOKEN" => {
+                if crate::cluster::apply_level::hastoken_legacy_for_current_thread() {
+                    Some("Bool".into())
+                } else {
+                    Some("UInt8".into())
+                }
+            }
+            "HASTOKENCASEINSENSITIVE" => {
+                if crate::cluster::apply_level::hastoken_legacy_for_current_thread() {
+                    None
+                } else {
+                    Some("UInt8".into())
+                }
+            }
+            "CONTAINS" | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" => {
+                Some(maybe_wrap_nullable(
+                    "Bool",
+                    !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+                ))
+            }
             "MATCH" | "REGEXP_LIKE" | "LIKE" | "ILIKE" | "NOTLIKE" | "NOTILIKE"
             | "__LIKE_ESCAPE__" | "__ILIKE_ESCAPE__" | "__NOT_LIKE_ESCAPE__"
             | "__NOT_ILIKE_ESCAPE__" | "TOHOUR" | "TOMINUTE" | "TOSECOND" | "TOQUARTER" => {
-                Some("UInt8".into())
+                Some(maybe_wrap_nullable(
+                    "UInt8",
+                    !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+                ))
             }
-            "DAMERAULEVENSHTEINDISTANCE" => Some("UInt64".into()),
             "TOKENS" => Some("Array(String)".into()),
             "DICTHAS" => Some("UInt8".into()),
-            "TOINT64" | "TOINT32" | "TOINT16" | "TOINT8" | "DICTGETINT64"
-            | "DICTGETINT64ORDEFAULT" | "DICTGETINT32" | "TOUNIXTIMESTAMP"
-            | "TOUNIXTIMESTAMP64MICRO" | "TOUNIXTIMESTAMP64MILLI" | "TOUNIXTIMESTAMP64NANO"
-            | "DATEDIFF" | "DATE_DIFF" | "NOW" | "REVISION" | "UPTIME" | "TOYEAR" | "TOMONTH"
-            | "TODAYOFMONTH" | "TODAYOFWEEK" => Some("Int64".into()),
+            "DICTGETINT64ORDEFAULT" | "NOW" | "REVISION" | "UPTIME" => Some("Int64".into()),
+            "TOINT64" | "TOINT32" | "TOINT16" | "TOINT8" | "DICTGETINT64" | "DICTGETINT32"
+            | "TOUNIXTIMESTAMP" | "TOUNIXTIMESTAMP64MICRO" | "TOUNIXTIMESTAMP64MILLI"
+            | "TOUNIXTIMESTAMP64NANO" | "DATEDIFF" | "DATE_DIFF" | "TOYEAR" | "TOMONTH"
+            | "TODAYOFMONTH" | "TODAYOFWEEK" => Some(maybe_wrap_nullable(
+                "Int64",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
             "SUM" | "SUM_IF" | "SUMIF" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
             | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" | "SUMMERGE" => {
-                match args.first().and_then(|a| infer_expr_ch_type(a, column_type)) {
+                match args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))
+                {
+                    Some(ref t)
+                        if !join_exact_int_agg_legacy()
+                            && unsigned_int_bits(t).is_some_and(|b| b >= 128) =>
+                    {
+                        Some(unwrap_ch_type_wrappers(t).0.to_string())
+                    }
+                    Some(ref t)
+                        if !join_exact_int_agg_legacy()
+                            && signed_int_bits(t).is_some_and(|b| b >= 128) =>
+                    {
+                        Some(unwrap_ch_type_wrappers(t).0.to_string())
+                    }
                     Some(ref t) if is_unsigned_int_ch_type(t) => Some("UInt64".into()),
                     Some(ref t) if is_signed_int_ch_type(t) => Some("Int64".into()),
                     _ => Some("Float64".into()),
@@ -1378,16 +2144,19 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "QUANTILEMERGE" | "QUANTILETDIGESTMERGE"
             | "QUANTILEEXACTMERGE" | "STDDEV" | "STDDEVPOP" | "STDDEV_POP" | "STDDEVSAMP"
             | "STDDEV_SAMP" | "VAR" | "VARPOP" | "VAR_POP" | "VARSAMP" | "VAR_SAMP" | "VARIANCE"
-            | "CORR" | "COVARPOP" | "COVAR_POP" | "COVARSAMP" | "COVAR_SAMP" | "ROUND" | "ABS"
-            | "CEIL" | "CEILING" | "FLOOR" | "SQRT" | "LN" | "LOG" | "LOG2" | "LOG10" | "EXP"
-            | "POWER" | "POW"
-            | "TOFLOAT64" | "TOFLOAT32" | "DICTGETFLOAT64" | "DICTGETFLOAT64ORDEFAULT"
-            | "DICTGETFLOAT32" | "COSINEDISTANCE" | "COSINE_DISTANCE" | "L2_DISTANCE"
-            | "L2DISTANCE" | "EUCLIDEAN_DISTANCE" | "DOT_PRODUCT" | "DOTPRODUCT"
-            | "INNER_PRODUCT" | "RRF" | "RECIPROCAL_RANK_FUSION" | "PASS_AT_K" | "PASS_POW_K"
-            | "BM25_SCORE" | "BM25" | "ST_DISTANCE" | "ST_IOU_3D" => {
+            | "CORR" | "COVARPOP" | "COVAR_POP" | "COVARSAMP" | "COVAR_SAMP"
+            | "DICTGETFLOAT64ORDEFAULT" | "RRF" | "RECIPROCAL_RANK_FUSION" | "PASS_AT_K"
+            | "PASS_POW_K" | "BM25_SCORE" | "BM25" => {
                 Some("Float64".into())
             }
+            "ROUND" | "ABS" | "CEIL" | "CEILING" | "FLOOR" | "SQRT" | "LN" | "LOG" | "LOG2"
+            | "LOG10" | "EXP" | "POWER" | "POW" | "TOFLOAT64" | "TOFLOAT32" | "DICTGETFLOAT64"
+            | "DICTGETFLOAT32" | "COSINEDISTANCE" | "COSINE_DISTANCE" | "L2_DISTANCE"
+            | "L2DISTANCE" | "EUCLIDEAN_DISTANCE" | "DOT_PRODUCT" | "DOTPRODUCT"
+            | "INNER_PRODUCT" | "ST_DISTANCE" | "ST_IOU_3D" => Some(maybe_wrap_nullable(
+                "Float64",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
             "QUANTILES" | "QUANTILESEXACT" | "QUANTILESTDIGEST" | "QUANTILESIF"
             | "QUANTILESEXACTIF" | "QUANTILESTDIGESTIF" | "QUANTILESEXACTWEIGHTED"
             | "QUANTILESEXACTWEIGHTEDIF" | "QUANTILESTDIGESTMERGE"
@@ -1403,18 +2172,40 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "TOSTARTOFMONTH"
             | "DATE_TRUNC"
             | "TIME_BUCKET"
-            | "DICTGETDATETIME" => Some("DateTime64(9)".into()),
-            "TODATE" | "TODATE32" | "TODAY" | "YESTERDAY" => Some("Date".into()),
+            | "DICTGETDATETIME" => Some(maybe_wrap_nullable(
+                "DateTime64(9)",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
+            "TODAY" | "YESTERDAY" => Some("Date".into()),
+            "TODATE" | "TODATE32" => Some(maybe_wrap_nullable(
+                "Date",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
             "TOSTARTOFQUARTER" | "TOSTARTOFYEAR" => {
-                if args
+                // Infer argument once to avoid exponential blowup on nested calls.
+                let first_ty = args
                     .first()
-                    .and_then(|a| infer_expr_ch_type(a, column_type))
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Date") || t.eq_ignore_ascii_case("Date32"))
-                {
-                    Some("Date".into())
-                } else {
-                    Some("DateTime64(9)".into())
-                }
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode));
+                let is_date = first_ty.as_deref().is_some_and(|t| {
+                    let base = if legacy_mode {
+                        t
+                    } else {
+                        unwrap_ch_type_wrappers(t).0
+                    };
+                    base.eq_ignore_ascii_case("Date") || base.eq_ignore_ascii_case("Date32")
+                });
+                let base = if is_date { "Date" } else { "DateTime64(9)" };
+                let nullable = !legacy_mode
+                    && (!args.is_empty()
+                        && (ch_type_opt_is_nullable(
+                            &args[0],
+                            first_ty.as_deref(),
+                            mode.unknown_is_nullable(),
+                        ) || args
+                            .iter()
+                            .skip(1)
+                            .any(|arg| expr_is_nullable_ch_type(arg, column_type, depth + 1, mode))));
+                Some(maybe_wrap_nullable(base, nullable))
             }
             "DATEADD" | "DATE_ADD" => {
                 let unit_is_date = args.first().is_some_and(|u| match u {
@@ -1425,71 +2216,528 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
                     ),
                     _ => false,
                 });
-                let arg_is_date = args
+                // Infer the date/timestamp operand once to avoid exponential blowup on nested calls.
+                let target_ty = args
                     .get(2)
-                    .and_then(|a| infer_expr_ch_type(a, column_type))
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Date") || t.eq_ignore_ascii_case("Date32"));
-                if unit_is_date && arg_is_date {
-                    Some("Date".into())
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode));
+                let arg_is_date = target_ty.as_deref().is_some_and(|t| {
+                    let base = if legacy_mode {
+                        t
+                    } else {
+                        unwrap_ch_type_wrappers(t).0
+                    };
+                    base.eq_ignore_ascii_case("Date") || base.eq_ignore_ascii_case("Date32")
+                });
+                let base = if unit_is_date && arg_is_date {
+                    "Date"
                 } else {
-                    Some("DateTime64(9)".into())
-                }
+                    "DateTime64(9)"
+                };
+                let nullable = !legacy_mode
+                    && (args.get(2).is_some_and(|arg| {
+                        ch_type_opt_is_nullable(
+                            arg,
+                            target_ty.as_deref(),
+                            mode.unknown_is_nullable(),
+                        )
+                    }) || args
+                        .get(1)
+                        .is_some_and(|arg| {
+                            expr_is_nullable_ch_type(arg, column_type, depth + 1, mode)
+                        }));
+                Some(maybe_wrap_nullable(base, nullable))
             }
+            "STRING_AGG" | "GROUP_CONCAT" | "DICTGETSTRINGORDEFAULT" | "VERSION"
+            | "CURRENT_DATABASE" | "CURRENTDATABASE" | "CURRENT_SCHEMA" | "TIMEZONE"
+            | "SERVERTIMEZONE" | "SERVER_TIMEZONE" | "DISPLAYNAME" | "DISPLAY_NAME"
+            | "CURRENTUSER" | "CURRENT_USER" | "TOTYPENAME" => Some("String".into()),
             "TOSTRING" | "TOUUID" | "LOWER" | "LOWERUTF8" | "UPPER" | "UPPERUTF8" | "TRIM"
-            | "REPLACE" | "SUBSTR" | "SUBSTRING" | "CONCAT" | "SPLIT_PART" | "STRING_AGG"
-            | "GROUP_CONCAT" | "HEX" | "DICTGETSTRING" | "DICTGETSTRINGORDEFAULT"
-            | "DICTGETUUID" | "VERSION" | "CURRENT_DATABASE" | "CURRENTDATABASE"
-            | "CURRENT_SCHEMA" | "TIMEZONE" | "SERVERTIMEZONE" | "SERVER_TIMEZONE"
-            | "DISPLAYNAME" | "DISPLAY_NAME" | "CURRENTUSER" | "CURRENT_USER"
-            | "JSONEXTRACTSTRING" | "TOTYPENAME" => {
-                Some("String".into())
-            }
+            | "REPLACE" | "SUBSTR" | "SUBSTRING" | "CONCAT" | "SPLIT_PART" | "HEX"
+            | "DICTGETSTRING" | "DICTGETUUID" | "JSONEXTRACTSTRING" => Some(maybe_wrap_nullable(
+                "String",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
             "MIN" | "MAX" | "MINIF" | "MIN_IF" | "MAXIF" | "MAX_IF" | "MINORNULL" | "MAXORNULL"
             | "MINMERGE" | "MAXMERGE" | "ARGMAX" | "ARG_MAX" | "ARGMIN" | "ARG_MIN" | "ARGMAXIF"
             | "ARG_MAX_IF" | "ARGMINIF" | "ARG_MIN_IF" | "ARGMAXMERGE" | "ARGMINMERGE" | "ANY"
             | "ANYLAST" | "ANY_LAST" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLASTIF"
             | "ANY_LAST_IF" => args
                 .first()
-                .and_then(|a| infer_expr_ch_type(a, column_type)),
+                .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode)),
+            "MINORNULLIF" | "MINIFORNULL" | "MAXORNULLIF" | "MAXIFORNULL"
+                if !join_exact_int_agg_legacy() =>
+            {
+                args.first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))
+            }
             "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" => args
                 .get(1)
                 .map(percentile_disc_ordered_expr)
-                .and_then(|a| infer_expr_ch_type(a, column_type)),
-            "COALESCE" | "IFNULL" => {
-                let mut acc: Option<String> = None;
+                .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode)),
+            "ARRAY" if !legacy_mode => {
+                if args.is_empty() {
+                    return Some("Array(Nothing)".into());
+                }
+                let mut all_int_or_null = true;
+                let mut has_null = false;
+                let mut int_bounds: Option<(i64, i64)> = None;
                 for arg in args {
-                    if let Some(ty) = infer_expr_ch_type(arg, column_type) {
-                        acc = Some(match acc {
-                            None => ty,
-                            Some(prev) => common_ch_supertype(&prev, &ty),
+                    if let Some(i) = extract_int_literal(arg) {
+                        int_bounds = Some(match int_bounds {
+                            None => (i, i),
+                            Some((mn, mx)) => (mn.min(i), mx.max(i)),
                         });
+                    } else if matches!(arg, Expr::Literal(Literal::Null)) {
+                        has_null = true;
+                    } else {
+                        all_int_or_null = false;
+                        break;
                     }
                 }
-                acc
+                if all_int_or_null {
+                    let elem = match int_bounds {
+                        None => "Nullable(Nothing)".to_string(),
+                        Some((mn, mx)) => {
+                            let base = if mn >= 0 {
+                                clickhouse_int_type_name(mx)
+                            } else if mn >= i64::from(i8::MIN) && mx <= i64::from(i8::MAX) {
+                                "Int8"
+                            } else if mn >= i64::from(i16::MIN) && mx <= i64::from(i16::MAX) {
+                                "Int16"
+                            } else if mn >= i64::from(i32::MIN) && mx <= i64::from(i32::MAX) {
+                                "Int32"
+                            } else {
+                                "Int64"
+                            };
+                            if has_null {
+                                format!("Nullable({base})")
+                            } else {
+                                base.to_string()
+                            }
+                        }
+                    };
+                    return Some(format!("Array({elem})"));
+                }
+                let mut inferred_elems: Vec<(Option<i64>, String)> = Vec::with_capacity(args.len());
+                for arg in args {
+                    let lit_i = extract_int_literal(arg);
+                    let ty = infer_ch_element_expr_type(arg, column_type, depth + 1, mode)?;
+                    inferred_elems.push((lit_i, ty));
+                }
+                let has_signed = inferred_elems
+                    .iter()
+                    .any(|(_, t)| is_signed_int_ch_type(t));
+                let mut acc: Option<String> = None;
+                for (lit_i, mut ty) in inferred_elems {
+                    if has_signed && lit_i.is_some() && ty == "UInt64" {
+                        ty = "Int64".into();
+                    }
+                    acc = Some(match acc {
+                        None => ty,
+                        Some(prev) => common_ch_supertype_depth(&prev, &ty, depth + 1, false),
+                    });
+                }
+                acc.map(|elem| format!("Array({elem})"))
+            }
+            "TUPLE" if !legacy_mode => {
+                if args.is_empty() || args.len() > 64 {
+                    return None;
+                }
+                let mut elems = Vec::with_capacity(args.len());
+                for arg in args {
+                    elems.push(infer_ch_element_expr_type(arg, column_type, depth + 1, mode)?);
+                }
+                Some(format!("Tuple({})", elems.join(", ")))
+            }
+            "TUPLECONCAT" if !legacy_mode => {
+                if args.is_empty() {
+                    return None;
+                }
+                let mut out_elems = Vec::new();
+                for arg in args {
+                    let ty = infer_expr_ch_type_depth(arg, column_type, depth + 1, mode)?;
+                    let inner = strip_ch_type_wrapper(&ty, "Tuple")?;
+                    for part in split_ch_type_top_level_commas(inner) {
+                        let cleaned = strip_ch_named_tuple_element(part);
+                        let norm = normalize_ch_type_str_depth(cleaned, depth + 1)?;
+                        out_elems.push(norm);
+                    }
+                }
+                if out_elems.is_empty() || out_elems.len() > 64 {
+                    return None;
+                }
+                Some(format!("Tuple({})", out_elems.join(", ")))
+            }
+            "ARRAYZIP" if !legacy_mode => {
+                if args.is_empty() || args.len() > 64 {
+                    return None;
+                }
+                let mut tuple_elems = Vec::with_capacity(args.len());
+                for arg in args {
+                    let ty = infer_expr_ch_type_depth(arg, column_type, depth + 1, mode)?;
+                    let inner = strip_ch_type_wrapper(&ty, "Array")?;
+                    let norm = normalize_ch_type_str_depth(inner, 0)?;
+                    tuple_elems.push(norm);
+                }
+                Some(format!("Array(Tuple({}))", tuple_elems.join(", ")))
+            }
+            "SPLITBYCHAR" | "SPLITBYSTRING" | "SPLITBYWHITESPACE" | "SPLITBYNONALPHA"
+            | "SPLITBYREGEXP" | "EXTRACTALL" | "JSONEXTRACTARRAYRAW" | "JSONEXTRACTKEYS"
+                if !legacy_mode =>
+            {
+                Some("Array(String)".into())
+            }
+            "MAPKEYS" if !legacy_mode => {
+                let key_ty = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))
+                    .and_then(|ty| {
+                        let inner = strip_ch_type_wrapper(&ty, "Map")?;
+                        let parts = split_ch_type_top_level_commas(inner);
+                        parts.first().and_then(|k| normalize_ch_type_str_depth(k, 0))
+                    })
+                    .unwrap_or_else(|| "String".into());
+                Some(format!("Array({key_ty})"))
+            }
+            "MAPVALUES" if !legacy_mode => {
+                let ty = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                let inner = strip_ch_type_wrapper(&ty, "Map")?;
+                let parts = split_ch_type_top_level_commas(inner);
+                let val_ty = parts
+                    .get(1)
+                    .and_then(|v| normalize_ch_type_str_depth(v, 0))?;
+                Some(format!("Array({val_ty})"))
+            }
+            "GROUPARRAY" | "GROUP_ARRAY" | "ARRAY_AGG" | "GROUPARRAYIF" | "GROUP_ARRAY_IF"
+            | "GROUPUNIQARRAY" | "GROUP_UNIQ_ARRAY" | "GROUPUNIQARRAYIF"
+            | "GROUPARRAYSORTED" | "GROUP_ARRAY_SORTED" | "GROUPARRAYSORTEDIF"
+                if !legacy_mode =>
+            {
+                let elem = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))
+                    .and_then(|t| normalize_ch_type_str_depth(&t, 0))?;
+                Some(format!("Array({elem})"))
+            }
+            "ARRAYENUMERATE" | "RANGE" if !legacy_mode => Some("Array(Int64)".into()),
+            "ARRAYDISTINCT" | "ARRAYCOMPACT" | "ARRAYSLICE" | "ARRAYREVERSE"
+                if !legacy_mode =>
+            {
+                let ty = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                strip_ch_type_wrapper(&ty, "Array")?;
+                normalize_ch_type_str_depth(&ty, 0)
+            }
+            "ARRAYFILTER" if !legacy_mode => {
+                let ty = args
+                    .get(1)
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                strip_ch_type_wrapper(&ty, "Array")?;
+                normalize_ch_type_str_depth(&ty, 0)
+            }
+            "ARRAYSORT" | "ARRAYREVERSESORT" if !legacy_mode => {
+                let arr_arg = if matches!(args.first(), Some(Expr::Lambda { .. })) {
+                    args.get(1)
+                } else {
+                    args.first()
+                };
+                let ty = arr_arg
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                strip_ch_type_wrapper(&ty, "Array")?;
+                normalize_ch_type_str_depth(&ty, 0)
+            }
+            "ARRAYCONCAT" if !legacy_mode => {
+                if args.is_empty() {
+                    return None;
+                }
+                let mut acc: Option<String> = None;
+                for arg in args {
+                    let ty = infer_expr_ch_type_depth(arg, column_type, depth + 1, mode)?;
+                    let inner = strip_ch_type_wrapper(&ty, "Array")?;
+                    let norm = normalize_ch_type_str_depth(inner, 0)?;
+                    acc = Some(match acc {
+                        None => norm,
+                        Some(prev) => common_ch_supertype_depth(&prev, &norm, 0, false),
+                    });
+                }
+                acc.map(|elem| format!("Array({elem})"))
+            }
+            "ARRAYMAP" if !legacy_mode => {
+                let Some(Expr::Lambda { params, body }) = args.first() else {
+                    return None;
+                };
+                if args.len() < 2 {
+                    return None;
+                }
+                // Always shadow every lambda parameter name so an untyped array argument never
+                // falls through to a same-named outer table column.
+                let mut bindings: HashMap<String, Option<String>> =
+                    HashMap::with_capacity(params.len());
+                let mut unknown_params: HashSet<String> = HashSet::new();
+                for (idx, param) in params.iter().enumerate() {
+                    let elem_ty = args
+                        .get(idx + 1)
+                        .and_then(|arr_arg| {
+                            infer_expr_ch_type_depth(arr_arg, column_type, depth + 1, mode)
+                        })
+                        .and_then(|arr_ty| {
+                            let inner = strip_ch_type_wrapper(&arr_ty, "Array")?;
+                            normalize_ch_type_str_depth(inner, 0)
+                        });
+                    let low = param.to_ascii_lowercase();
+                    if elem_ty.is_none() {
+                        unknown_params.insert(low.clone());
+                    }
+                    bindings.insert(low, elem_ty);
+                }
+                if !unknown_params.is_empty() && expr_references_any_col_in(body, &unknown_params) {
+                    return None;
+                }
+                let lambda_col_type = |c: &str| -> Option<String> {
+                    if let Some(bound) = bindings.get(&c.to_ascii_lowercase()) {
+                        return bound.clone();
+                    }
+                    column_type(c)
+                };
+                let body_ty = infer_ch_element_expr_type(body, &lambda_col_type, depth + 1, mode)?;
+                let norm = normalize_ch_type_str_depth(&body_ty, 0)?;
+                Some(format!("Array({norm})"))
+            }
+            "JSONEXTRACTKEYSANDVALUESRAW" if !legacy_mode => {
+                Some("Array(Tuple(String, String))".into())
+            }
+            "JSONEXTRACTKEYSANDVALUES" if !legacy_mode => {
+                if args.len() < 2 {
+                    return None;
+                }
+                let Expr::Literal(Literal::Str(type_spec)) = args.last()? else {
+                    return None;
+                };
+                let ct = CustomColType::parse_ch_type(type_spec).ok()?;
+                let val_ty = normalize_ch_type_str_depth(&ct.to_ch_type_str(), depth + 1)?;
+                Some(format!("Array(Tuple(String, {val_ty}))"))
+            }
+            "COALESCE" | "IFNULL" => {
+                let mut acc: Option<String> = None;
+                let mut saw_unknown = false;
+                for arg in args {
+                    if let Some(ty) =
+                        infer_expr_ch_type_depth(arg, column_type, depth + 1, mode)
+                    {
+                        acc = Some(match acc {
+                            None => ty,
+                            Some(prev) => {
+                                common_ch_supertype_depth(&prev, &ty, depth + 1, legacy_mode)
+                            }
+                        });
+                    } else if !legacy_mode && !matches!(arg, Expr::Literal(Literal::Null)) {
+                        saw_unknown = true;
+                    }
+                }
+                // Match `IF`: never adopt a one-sided branch type when another non-NULL argument
+                // is untyped (it may return a wider type such as Float64 or NULL).
+                if !legacy_mode && saw_unknown {
+                    None
+                } else {
+                    acc
+                }
+            }
+            "NULLIF" if !legacy_mode => {
+                let a_ty = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                if is_structural_or_nothing_ch_type(&a_ty) {
+                    None
+                } else {
+                    Some(wrap_nullable_ch_type(a_ty))
+                }
             }
             "IF" if args.len() >= 3 => {
+                let n1 = matches!(&args[1], Expr::Literal(Literal::Null));
+                let n2 = matches!(&args[2], Expr::Literal(Literal::Null));
                 match (
-                    infer_expr_ch_type(&args[1], column_type),
-                    infer_expr_ch_type(&args[2], column_type),
+                    infer_expr_ch_type_depth(&args[1], column_type, depth + 1, mode),
+                    infer_expr_ch_type_depth(&args[2], column_type, depth + 1, mode),
                 ) {
-                    (Some(a), Some(b)) => Some(common_ch_supertype(&a, &b)),
-                    (Some(a), None) | (None, Some(a)) => Some(a),
-                    (None, None) => None,
+                    (Some(a), Some(b)) => {
+                        Some(common_ch_supertype_depth(&a, &b, depth + 1, legacy_mode))
+                    }
+                    (Some(a), None) => {
+                        if legacy_mode {
+                            Some(a)
+                        } else if n2 {
+                            if is_structural_or_nothing_ch_type(&a) {
+                                None
+                            } else {
+                                Some(wrap_nullable_ch_type(a))
+                            }
+                        } else {
+                            // Never adopt a one-sided branch type when the other branch is an
+                            // untyped non-NULL expression (it may return NULL or a wider type).
+                            None
+                        }
+                    }
+                    (None, Some(b)) => {
+                        if legacy_mode {
+                            Some(b)
+                        } else if n1 {
+                            if is_structural_or_nothing_ch_type(&b) {
+                                None
+                            } else {
+                                Some(wrap_nullable_ch_type(b))
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    (None, None) => {
+                        if !legacy_mode && n1 && n2 {
+                            Some("Nullable(Nothing)".into())
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            "MULTIIF" if !legacy_mode && args.len() >= 3 && (args.len() & 1 == 1) => {
+                let mut acc: Option<String> = None;
+                let mut saw_null = false;
+                let mut saw_unknown = false;
+                let mut idx = 1usize;
+                while idx < args.len() {
+                    let br = &args[idx];
+                    if matches!(br, Expr::Literal(Literal::Null)) {
+                        saw_null = true;
+                    } else if let Some(ty) =
+                        infer_expr_ch_type_depth(br, column_type, depth + 1, mode)
+                    {
+                        acc = Some(match acc {
+                            None => ty,
+                            Some(prev) => common_ch_supertype_depth(&prev, &ty, 0, false),
+                        });
+                    } else {
+                        saw_unknown = true;
+                    }
+                    idx = if idx + 2 < args.len() {
+                        idx + 2
+                    } else if idx + 1 < args.len() {
+                        args.len() - 1
+                    } else {
+                        break;
+                    };
+                }
+                if saw_unknown {
+                    None
+                } else if let Some(ty) = acc {
+                    if saw_null {
+                        if is_structural_or_nothing_ch_type(&ty) {
+                            None
+                        } else {
+                            Some(wrap_nullable_ch_type(ty))
+                        }
+                    } else {
+                        Some(ty)
+                    }
+                } else if saw_null {
+                    Some("Nullable(Nothing)".into())
+                } else {
+                    None
                 }
             }
             _ => None,
         },
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } if !legacy_mode => {
+            let mut acc: Option<String> = None;
+            let mut saw_null = else_expr.is_none();
+            let mut saw_unknown = false;
+            for (_, val_expr) in branches {
+                if matches!(val_expr, Expr::Literal(Literal::Null)) {
+                    saw_null = true;
+                } else if let Some(ty) =
+                    infer_expr_ch_type_depth(val_expr, column_type, depth + 1, mode)
+                {
+                    acc = Some(match acc {
+                        None => ty,
+                        Some(prev) => common_ch_supertype_depth(&prev, &ty, 0, false),
+                    });
+                } else {
+                    saw_unknown = true;
+                }
+            }
+            if let Some(el) = else_expr.as_deref() {
+                if matches!(el, Expr::Literal(Literal::Null)) {
+                    saw_null = true;
+                } else if let Some(ty) =
+                    infer_expr_ch_type_depth(el, column_type, depth + 1, mode)
+                {
+                    acc = Some(match acc {
+                        None => ty,
+                        Some(prev) => common_ch_supertype_depth(&prev, &ty, 0, false),
+                    });
+                } else {
+                    saw_unknown = true;
+                }
+            }
+            if saw_unknown {
+                None
+            } else if let Some(ty) = acc {
+                if saw_null {
+                    if is_structural_or_nothing_ch_type(&ty) {
+                        None
+                    } else {
+                        Some(wrap_nullable_ch_type(ty))
+                    }
+                } else {
+                    Some(ty)
+                }
+            } else if saw_null {
+                Some("Nullable(Nothing)".into())
+            } else {
+                None
+            }
+        }
         Expr::Binary { op, left, right } => match op {
             BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And
-            | BinOp::Or => Some("Bool".into()),
+            | BinOp::Or => {
+                let any_null = !legacy_mode
+                    && (expr_is_nullable_ch_type(left, column_type, depth + 1, mode)
+                        || expr_is_nullable_ch_type(right, column_type, depth + 1, mode));
+                Some(maybe_wrap_nullable("Bool", any_null))
+            }
             BinOp::Like | BinOp::ILike | BinOp::NotLike | BinOp::NotILike | BinOp::Regex
-            | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex => Some("UInt8".into()),
+            | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex => {
+                let any_null = !legacy_mode
+                    && (expr_is_nullable_ch_type(left, column_type, depth + 1, mode)
+                        || expr_is_nullable_ch_type(right, column_type, depth + 1, mode));
+                Some(maybe_wrap_nullable("UInt8", any_null))
+            }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                let lt = infer_expr_ch_type(left, column_type);
-                let rt = infer_expr_ch_type(right, column_type);
+                // Infer each operand exactly once so deep left-associated chains stay linear.
+                let lt = infer_expr_ch_type_depth(left, column_type, depth + 1, mode);
+                let rt = infer_expr_ch_type_depth(right, column_type, depth + 1, mode);
+                let l_null_lit = matches!(left.as_ref(), Expr::Literal(Literal::Null));
+                let r_null_lit = matches!(right.as_ref(), Expr::Literal(Literal::Null));
+                let mod_div_zero = matches!(op, BinOp::Mod) && is_zero_literal(right);
+                let any_null = !legacy_mode
+                    && (mod_div_zero
+                        || l_null_lit
+                        || r_null_lit
+                        || ch_type_opt_is_nullable(left, lt.as_deref(), mode.unknown_is_nullable())
+                        || ch_type_opt_is_nullable(
+                            right,
+                            rt.as_deref(),
+                            mode.unknown_is_nullable(),
+                        ));
                 match (lt.as_deref(), rt.as_deref()) {
                     (Some(l), Some(r)) if is_integer_ch_type(l) && is_integer_ch_type(r) => {
-                        Some("Int64".into())
+                        Some(if any_null { "Nullable(Int64)" } else { "Int64" }.into())
                     }
                     (Some(l), Some(r))
                         if l.starts_with("Float")
@@ -1497,23 +2745,75 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
                             || r.starts_with("Float")
                             || r.starts_with("Nullable(Float") =>
                     {
-                        Some("Float64".into())
+                        Some(if any_null { "Nullable(Float64)" } else { "Float64" }.into())
+                    }
+                    (Some(l), None) if !legacy_mode && r_null_lit => {
+                        if is_float_ch_type(l) {
+                            Some("Nullable(Float64)".into())
+                        } else if is_integer_ch_type(l) {
+                            Some("Nullable(Int64)".into())
+                        } else {
+                            None
+                        }
+                    }
+                    (None, Some(r)) if !legacy_mode && l_null_lit => {
+                        if is_float_ch_type(r) {
+                            Some("Nullable(Float64)".into())
+                        } else if is_integer_ch_type(r) {
+                            Some("Nullable(Int64)".into())
+                        } else {
+                            None
+                        }
                     }
                     (Some(l), None) | (None, Some(l))
-                        if l.starts_with("Float") || l.starts_with("Nullable(Float") =>
+                        if legacy_mode
+                            && (l.starts_with("Float") || l.starts_with("Nullable(Float")) =>
                     {
                         Some("Float64".into())
                     }
                     _ => None,
                 }
             }
-            BinOp::Div => Some("Float64".into()),
-            BinOp::Concat => Some("String".into()),
+            BinOp::Div => {
+                if legacy_mode {
+                    Some("Float64".into())
+                } else {
+                    // Explicit division by a zero literal always yields NULL at runtime; otherwise
+                    // Div is nullable only when either operand is nullable (or untyped in Hints).
+                    let div_zero = is_zero_literal(right);
+                    let any_null = div_zero
+                        || expr_is_nullable_ch_type(left, column_type, depth + 1, mode)
+                        || expr_is_nullable_ch_type(right, column_type, depth + 1, mode);
+                    Some(if any_null { "Nullable(Float64)" } else { "Float64" }.into())
+                }
+            }
+            BinOp::Concat => {
+                if legacy_mode {
+                    Some("String".into())
+                } else {
+                    let any_null = expr_is_nullable_ch_type(left, column_type, depth + 1, mode)
+                        || expr_is_nullable_ch_type(right, column_type, depth + 1, mode);
+                    Some(if any_null { "Nullable(String)" } else { "String" }.into())
+                }
+            }
         },
-        Expr::Not(inner) => match infer_expr_ch_type(inner, column_type).as_deref() {
-            Some("UInt8") => Some("UInt8".into()),
-            _ => Some("Bool".into()),
-        },
+        Expr::Not(inner) => {
+            // Infer operand once so nested NOT chains stay linear.
+            let inner_ty = infer_expr_ch_type_depth(inner, column_type, depth + 1, mode);
+            if legacy_mode {
+                return match inner_ty.as_deref() {
+                    Some("UInt8") => Some("UInt8".into()),
+                    _ => Some("Bool".into()),
+                };
+            }
+            let is_null =
+                ch_type_opt_is_nullable(inner, inner_ty.as_deref(), mode.unknown_is_nullable());
+            let base = match inner_ty.as_deref().map(|t| unwrap_ch_type_wrappers(t).0) {
+                Some("UInt8") => "UInt8",
+                _ => "Bool",
+            };
+            Some(maybe_wrap_nullable(base, is_null))
+        }
         _ => None,
     }
 }
@@ -1535,15 +2835,42 @@ fn percentile_disc_ordered_expr(ordered: &Expr) -> &Expr {
     ordered
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct SqlColumnTypeHints {
     table_hint: Option<String>,
     expr_types: HashMap<String, String>,
     /// Positional projections: `(output_name, inferred_type, is_computed_expr)`.
     positional: Vec<(String, Option<String>, bool)>,
+    /// Positions whose projection expression is literally `NULL`, so `merge_set_op_hints`
+    /// preserves a paired branch's scalar type wrapped in `Nullable(...)`.
+    null_lit_positional: HashSet<usize>,
+    /// Partial element type hints for `arrayZip(...)` projections whose full static type is unknown.
+    array_zip_positional: HashMap<usize, Vec<Option<String>>>,
+    array_zip_by_name: HashMap<String, Vec<Option<String>>>,
+    /// Partial element type hints for unnested `ARRAY JOIN` tuple projections.
+    tuple_positional: HashMap<usize, Vec<Option<String>>>,
+    tuple_by_name: HashMap<String, Vec<Option<String>>>,
     /// Lowercase names of projections produced by non-column expressions.
     computed_cols: HashSet<String>,
     has_wildcard: bool,
+    /// First positional index affected by a wildcard whose full column list could not
+    /// be resolved in order (for example a physical table without a complete schema,
+    /// a JOIN wildcard, or `s.*` / `* EXCEPT (...)`).
+    unresolved_wildcard_from: Option<usize>,
+}
+
+impl SqlColumnTypeHints {
+    fn record_unresolved_wildcard(&mut self, pos: usize) {
+        self.unresolved_wildcard_from = Some(match self.unresolved_wildcard_from {
+            Some(prev) => prev.min(pos),
+            None => pos,
+        });
+    }
+}
+
+fn is_wildcard_expr(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(c) if c == "*" || c.ends_with(".*"))
+        || matches!(expr, Expr::Function { name, .. } if name == "__WILDCARD_EXCEPT__")
 }
 
 pub(crate) fn extract_sql_column_type_hints_pub(
@@ -1553,15 +2880,43 @@ pub(crate) fn extract_sql_column_type_hints_pub(
     (hints.table_hint, hints.expr_types)
 }
 
-type TableSchemaCols = (Vec<(String, String)>, HashMap<String, String>);
+type ArrayZipHintsMap = HashMap<String, Vec<Option<String>>>;
+
+#[derive(Default, Clone)]
+struct ResolvedSourceSchema {
+    /// Ordered columns: `(name, inferred_type, is_computed)`.
+    /// Keeping `None`-typed columns preserves exact column positions when expanding `SELECT *`.
+    ordered: Vec<(String, Option<String>, bool)>,
+    map: HashMap<String, String>,
+    null_lit_positional: HashSet<usize>,
+    array_zip_positional: HashMap<usize, Vec<Option<String>>>,
+    array_zip_by_name: ArrayZipHintsMap,
+    tuple_positional: HashMap<usize, Vec<Option<String>>>,
+    tuple_by_name: ArrayZipHintsMap,
+    unresolved_wildcard_from: Option<usize>,
+}
+
+impl ResolvedSourceSchema {
+    fn from_hints(h: &SqlColumnTypeHints) -> Self {
+        Self {
+            ordered: h.positional.clone(),
+            map: h.expr_types.clone(),
+            null_lit_positional: h.null_lit_positional.clone(),
+            array_zip_positional: h.array_zip_positional.clone(),
+            array_zip_by_name: h.array_zip_by_name.clone(),
+            tuple_positional: h.tuple_positional.clone(),
+            tuple_by_name: h.tuple_by_name.clone(),
+            unresolved_wildcard_from: h.unresolved_wildcard_from,
+        }
+    }
+}
 
 fn lookup_table_schema_columns(
     db: Option<&TrajectDb>,
     schema_override: Option<(&str, &[(String, String)])>,
     table_name: &str,
-) -> TableSchemaCols {
-    let mut ordered = Vec::new();
-    let mut map = HashMap::new();
+) -> ResolvedSourceSchema {
+    let mut out = ResolvedSourceSchema::default();
     if let Some((ov_tbl, cols)) = schema_override {
         let ov_bare = ov_tbl
             .rsplit('.')
@@ -1575,15 +2930,16 @@ fn lookup_table_schema_columns(
             .trim_matches(|c| c == '`' || c == '"');
         if ov_tbl.eq_ignore_ascii_case(table_name) || ov_bare.eq_ignore_ascii_case(tbl_bare) {
             for (name, ty) in cols {
-                ordered.push((name.clone(), ty.clone()));
-                map.insert(name.clone(), ty.clone());
-                map.insert(name.to_ascii_lowercase(), ty.clone());
+                out.ordered.push((name.clone(), Some(ty.clone()), false));
+                out.map.insert(name.clone(), ty.clone());
+                out.map.insert(name.to_ascii_lowercase(), ty.clone());
             }
-            return (ordered, map);
+            return out;
         }
     }
     let Some(db) = db else {
-        return (ordered, map);
+        out.unresolved_wildcard_from = Some(0);
+        return out;
     };
     if let Ok(cs) = db
         .custom_tables()
@@ -1592,11 +2948,11 @@ fn lookup_table_schema_columns(
     {
         for c in &cs.columns {
             let ty = c.col_type.to_ch_type_str();
-            ordered.push((c.name.clone(), ty.clone()));
-            map.insert(c.name.clone(), ty.clone());
-            map.insert(c.name.to_ascii_lowercase(), ty);
+            out.ordered.push((c.name.clone(), Some(ty.clone()), false));
+            out.map.insert(c.name.clone(), ty.clone());
+            out.map.insert(c.name.to_ascii_lowercase(), ty);
         }
-        return (ordered, map);
+        return out;
     }
     if let Some(mv) = db
         .mv_catalog()
@@ -1613,26 +2969,28 @@ fn lookup_table_schema_columns(
         for gk in &mv.group_by_keys {
             let name = gk.output_name().to_string();
             let ty = mv_group_key_ch_type(gk);
-            ordered.push((name.clone(), ty.clone()));
-            map.insert(name.clone(), ty.clone());
-            map.insert(name.to_ascii_lowercase(), ty);
+            out.ordered.push((name.clone(), Some(ty.clone()), false));
+            out.map.insert(name.clone(), ty.clone());
+            out.map.insert(name.to_ascii_lowercase(), ty);
         }
         for agg in &mv.aggregates {
             let ty = mv_agg_ch_type(&agg.func);
-            ordered.push((agg.alias.clone(), ty.clone()));
-            map.insert(agg.alias.clone(), ty.clone());
-            map.insert(agg.alias.to_ascii_lowercase(), ty);
+            out.ordered.push((agg.alias.clone(), Some(ty.clone()), false));
+            out.map.insert(agg.alias.clone(), ty.clone());
+            out.map.insert(agg.alias.to_ascii_lowercase(), ty);
         }
-        return (ordered, map);
+        return out;
     }
     if let Some(tbl) = normalize_builtin_extensible_table(table_name) {
         for ext in db.builtin_table_extensions(tbl) {
             let ty = ext.col_type.to_ch_type_str();
-            ordered.push((ext.name.clone(), ty.clone()));
-            map.insert(ext.name.clone(), ty.clone());
-            map.insert(ext.name.to_ascii_lowercase(), ty);
+            out.ordered.push((ext.name.clone(), Some(ty.clone()), false));
+            out.map.insert(ext.name.clone(), ty.clone());
+            out.map.insert(ext.name.to_ascii_lowercase(), ty);
         }
-        return (ordered, map);
+        // Only extension columns are listed here; built-in columns are not included in order.
+        out.unresolved_wildcard_from = Some(0);
+        return out;
     }
     if let Some(view) = db
         .list_materialized_views()
@@ -1645,44 +3003,165 @@ fn lookup_table_schema_columns(
             .unwrap_or(&view.query_sql);
         let (clean, _) = strip_view_dialect_prefix(raw);
         let vhints = extract_sql_column_type_hints_with_db(Some(db), Some(clean));
-        for (name, ty_opt, _) in vhints.positional {
-            if let Some(ty) = ty_opt {
-                ordered.push((name.clone(), ty.clone()));
-                map.insert(name.clone(), ty.clone());
-                map.insert(name.to_ascii_lowercase(), ty);
-            }
+        let mut res = ResolvedSourceSchema::from_hints(&vhints);
+        if res.ordered.is_empty() {
+            res.unresolved_wildcard_from = Some(0);
         }
-        for (k, v) in vhints.expr_types {
-            map.entry(k).or_insert(v);
-        }
+        return res;
     }
-    (ordered, map)
+    out.unresolved_wildcard_from = Some(0);
+    out
 }
 
 fn merge_set_op_hints(mut base: SqlColumnTypeHints, other: SqlColumnTypeHints) -> SqlColumnTypeHints {
+    let unresolved_from = match (base.unresolved_wildcard_from, other.unresolved_wildcard_from) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let n = base.positional.len().min(other.positional.len());
+    let mut merged_az_pos: HashMap<usize, Vec<Option<String>>> = HashMap::new();
+    let mut merged_tup_pos: HashMap<usize, Vec<Option<String>>> = HashMap::new();
     for i in 0..n {
+        let lhs_az = base
+            .array_zip_positional
+            .get(&i)
+            .cloned()
+            .or_else(|| {
+                base.positional[i]
+                    .1
+                    .as_deref()
+                    .and_then(extract_array_tuple_elem_hints)
+            });
+        let rhs_az = other
+            .array_zip_positional
+            .get(&i)
+            .cloned()
+            .or_else(|| {
+                other.positional[i]
+                    .1
+                    .as_deref()
+                    .and_then(extract_array_tuple_elem_hints)
+            });
+        let lhs_tup = base
+            .tuple_positional
+            .get(&i)
+            .cloned()
+            .or_else(|| {
+                base.positional[i]
+                    .1
+                    .as_deref()
+                    .and_then(extract_tuple_elem_hints)
+            });
+        let rhs_tup = other
+            .tuple_positional
+            .get(&i)
+            .cloned()
+            .or_else(|| {
+                other.positional[i]
+                    .1
+                    .as_deref()
+                    .and_then(extract_tuple_elem_hints)
+            });
         let merged_ty = match (&base.positional[i].1, &other.positional[i].1) {
             (Some(a), Some(b)) => Some(common_ch_supertype(a, b)),
-            (Some(a), None) => Some(a.clone()),
-            (None, Some(b)) => Some(b.clone()),
-            (None, None) => None,
+            (Some(a), None) if other.null_lit_positional.contains(&i) => {
+                Some(wrap_nullable_ch_type(a.clone()))
+            }
+            (None, Some(b)) if base.null_lit_positional.contains(&i) => {
+                Some(wrap_nullable_ch_type(b.clone()))
+            }
+            // Never adopt a one-sided type in UNION/CTE when the other branch is unknown;
+            // leave it None so runtime sampling sees both branches' real values (e.g. Float64 vs Int64).
+            (Some(_), None) | (None, Some(_)) | (None, None) => None,
         };
+        if merged_ty.is_none() {
+            if let (Some(la), Some(ra)) = (lhs_az, rhs_az)
+                && la.len() == ra.len()
+                && !la.is_empty()
+            {
+                let combined: Vec<Option<String>> = la
+                    .into_iter()
+                    .zip(ra)
+                    .map(|(lf, rf)| match (lf, rf) {
+                        (Some(a), Some(b)) => Some(common_ch_supertype(&a, &b)),
+                        // Never adopt a one-sided field type when the other branch is unknown;
+                        // leave it None so runtime tuple sampling inspects both branches' rows.
+                        _ => None,
+                    })
+                    .collect();
+                merged_az_pos.insert(i, combined);
+            } else if let (Some(lt), Some(rt)) = (lhs_tup, rhs_tup)
+                && lt.len() == rt.len()
+                && !lt.is_empty()
+            {
+                let combined: Vec<Option<String>> = lt
+                    .into_iter()
+                    .zip(rt)
+                    .map(|(lf, rf)| match (lf, rf) {
+                        (Some(a), Some(b)) => Some(common_ch_supertype(&a, &b)),
+                        _ => None,
+                    })
+                    .collect();
+                merged_tup_pos.insert(i, combined);
+            }
+        }
         base.positional[i].1 = merged_ty;
+        // Preserve `null_lit_positional` only when BOTH merged branches are pure NULL literals.
+        // Otherwise an unknown non-NULL branch (e.g. `NULL UNION ALL arrayElement(...)`) would
+        // stay tagged as NULL and adopt a later branch's narrower type on a subsequent UNION.
+        if !(base.null_lit_positional.contains(&i) && other.null_lit_positional.contains(&i)) {
+            base.null_lit_positional.remove(&i);
+        }
         base.positional[i].2 = base.positional[i].2 || other.positional[i].2;
     }
+    if base.has_wildcard || other.has_wildcard {
+        for i in n..base.positional.len() {
+            base.positional[i].1 = None;
+            base.null_lit_positional.remove(&i);
+        }
+    }
+    if let Some(u) = unresolved_from {
+        for i in u..base.positional.len() {
+            base.positional[i].1 = None;
+            base.null_lit_positional.remove(&i);
+            merged_az_pos.remove(&i);
+            merged_tup_pos.remove(&i);
+        }
+    }
     base.has_wildcard = base.has_wildcard || other.has_wildcard;
+    base.unresolved_wildcard_from = unresolved_from;
     base.table_hint = None;
     base.expr_types.clear();
+    base.array_zip_positional = merged_az_pos;
+    base.array_zip_by_name.clear();
+    base.tuple_positional = merged_tup_pos;
+    base.tuple_by_name.clear();
     base.computed_cols.clear();
-    for (name, ty_opt, is_computed) in &base.positional {
+    let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(base.positional.len());
+    for (name, _, _) in &base.positional {
+        *name_counts.entry(name.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for (idx, (name, ty_opt, is_computed)) in base.positional.iter().enumerate() {
         let low = name.to_ascii_lowercase();
         if *is_computed {
             base.computed_cols.insert(low.clone());
         }
+        // Omit duplicate output names from by-name maps so wildcard fallback never applies one
+        // duplicate column's narrower type to another position.
+        if name_counts.get(&low).copied().unwrap_or(0) > 1 {
+            continue;
+        }
         if let Some(ty) = ty_opt {
             base.expr_types.insert(name.clone(), ty.clone());
-            base.expr_types.insert(low, ty.clone());
+            base.expr_types.insert(low.clone(), ty.clone());
+        } else if let Some(az) = base.array_zip_positional.get(&idx) {
+            base.array_zip_by_name.insert(name.clone(), az.clone());
+            base.array_zip_by_name.insert(low, az.clone());
+        } else if let Some(tup) = base.tuple_positional.get(&idx) {
+            base.tuple_by_name.insert(name.clone(), tup.clone());
+            base.tuple_by_name.insert(low, tup.clone());
         }
     }
     base
@@ -1711,101 +3190,267 @@ fn extract_select_column_type_hints(
     schema_override: Option<(&str, &[(String, String)])>,
     outer_ctes: &HashMap<String, SqlColumnTypeHints>,
     depth: usize,
-) -> SqlColumnTypeHints {
+) -> (SqlColumnTypeHints, HashMap<String, SqlColumnTypeHints>) {
     let mut out = SqlColumnTypeHints::default();
+    let mut visible_ctes: HashMap<String, SqlColumnTypeHints> = outer_ctes.clone();
     if depth >= 8 {
-        return out;
+        out.unresolved_wildcard_from = Some(0);
+        return (out, visible_ctes);
     }
 
-    let mut cte_map: HashMap<String, TableSchemaCols> = HashMap::new();
-    for (k, v) in outer_ctes {
-        let ordered = v
-            .positional
-            .iter()
-            .filter_map(|(n, ty, _)| ty.as_ref().map(|t| (n.clone(), t.clone())))
-            .collect();
-        cte_map.insert(k.clone(), (ordered, v.expr_types.clone()));
-    }
     for cte in &sel.ctes {
-        let cte_hints = extract_select_column_type_hints(
+        let (cte_hints, _) = extract_select_column_type_hints(
             &cte.query,
             db,
             schema_override,
-            outer_ctes,
+            &visible_ctes,
             depth + 1,
         );
-        let ordered = cte_hints
-            .positional
-            .iter()
-            .filter_map(|(n, ty, _)| ty.as_ref().map(|t| (n.clone(), t.clone())))
-            .collect();
-        cte_map.insert(
-            cte.name.to_ascii_lowercase(),
-            (ordered, cte_hints.expr_types),
-        );
+        visible_ctes.insert(cte.name.to_ascii_lowercase(), cte_hints);
     }
 
-    let (table_hint, (source_ordered, source_map)): (Option<String>, TableSchemaCols) =
+    let (table_hint, mut source): (Option<String>, ResolvedSourceSchema) =
         if let TableRef::Subquery(ref inner_sel) = sel.from {
-            let ih = extract_select_column_type_hints(
+            let (ih, _) = extract_select_column_type_hints(
                 inner_sel,
                 db,
                 schema_override,
-                outer_ctes,
+                &visible_ctes,
                 depth + 1,
             );
-            let ordered = ih
-                .positional
-                .iter()
-                .filter_map(|(n, ty, _)| ty.as_ref().map(|t| (n.clone(), t.clone())))
-                .collect();
             // Outer query reads from the subquery's projected schema, NOT a built-in table directly.
-            (None, (ordered, ih.expr_types))
+            (None, ResolvedSourceSchema::from_hints(&ih))
         } else {
             let th = resolve_physical_table_name(sel.from_raw_name.as_deref(), &sel.from);
             if let Some(ref name) = th
-                && let Some((ordered, map)) = cte_map.get(&name.to_ascii_lowercase())
+                && let Some(cte_hints) = visible_ctes.get(&name.to_ascii_lowercase())
             {
-                (None, (ordered.clone(), map.clone()))
+                (None, ResolvedSourceSchema::from_hints(cte_hints))
             } else if let Some(ref name) = th {
                 (
                     Some(name.clone()),
                     lookup_table_schema_columns(db, schema_override, name),
                 )
             } else {
-                (None, (Vec::new(), HashMap::new()))
+                (
+                    None,
+                    ResolvedSourceSchema {
+                        unresolved_wildcard_from: Some(0),
+                        ..Default::default()
+                    },
+                )
             }
         };
 
     // Also index columns from JOINed tables so qualified/unqualified source column references work.
+    let mut qual_map: HashMap<String, String> = HashMap::new();
+    if let Some(from_qual) = sel.from_alias.as_deref().or(table_hint.as_deref()) {
+        let qlow = from_qual.to_ascii_lowercase();
+        for (k, v) in &source.map {
+            qual_map
+                .entry(format!("{qlow}.{}", k.to_ascii_lowercase()))
+                .or_insert_with(|| v.clone());
+        }
+    }
     let mut join_map: HashMap<String, String> = HashMap::new();
+    let mut join_az_map: ArrayZipHintsMap = HashMap::new();
+    let mut join_tup_map: ArrayZipHintsMap = HashMap::new();
     for j in &sel.joins {
         if let TableRef::Subquery(ref sub) = j.table {
-            let jh = extract_select_column_type_hints(
+            let (jh, _) = extract_select_column_type_hints(
                 sub,
                 db,
                 schema_override,
-                outer_ctes,
+                &visible_ctes,
                 depth + 1,
             );
+            let jqual = j.alias.as_deref().map(str::to_ascii_lowercase);
             for (k, v) in jh.expr_types {
+                if let Some(ref jq) = jqual {
+                    qual_map
+                        .entry(format!("{jq}.{}", k.to_ascii_lowercase()))
+                        .or_insert_with(|| v.clone());
+                }
                 join_map.entry(k).or_insert(v);
             }
+            for (k, v) in jh.array_zip_by_name {
+                join_az_map.entry(k).or_insert(v);
+            }
+            for (k, v) in jh.tuple_by_name {
+                join_tup_map.entry(k).or_insert(v);
+            }
         } else if let Some(jtbl) = resolve_physical_table_name(j.table_raw_name.as_deref(), &j.table) {
-            if let Some((_, cmap)) = cte_map.get(&jtbl.to_ascii_lowercase()) {
-                for (k, v) in cmap {
+            let jlow = jtbl.to_ascii_lowercase();
+            let jqual = j
+                .alias
+                .as_deref()
+                .unwrap_or(&jtbl)
+                .to_ascii_lowercase();
+            if let Some(cte_hints) = visible_ctes.get(&jlow) {
+                for (k, v) in &cte_hints.expr_types {
+                    qual_map
+                        .entry(format!("{jqual}.{}", k.to_ascii_lowercase()))
+                        .or_insert_with(|| v.clone());
                     join_map.entry(k.clone()).or_insert_with(|| v.clone());
                 }
+                for (k, v) in &cte_hints.array_zip_by_name {
+                    join_az_map.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                for (k, v) in &cte_hints.tuple_by_name {
+                    join_tup_map.entry(k.clone()).or_insert_with(|| v.clone());
+                }
             } else {
-                let (_, jcols) = lookup_table_schema_columns(db, schema_override, &jtbl);
-                for (k, v) in jcols {
+                let jschema = lookup_table_schema_columns(db, schema_override, &jtbl);
+                for (k, v) in jschema.map {
+                    qual_map
+                        .entry(format!("{jqual}.{}", k.to_ascii_lowercase()))
+                        .or_insert_with(|| v.clone());
                     join_map.entry(k).or_insert(v);
                 }
             }
         }
     }
 
+    let source_ordered = &mut source.ordered;
+    let source_map = &mut source.map;
+    let source_az_map = &mut source.array_zip_by_name;
+    let source_tup_map = &mut source.tuple_by_name;
+
+    // Apply `ARRAY JOIN` / `LEFT ARRAY JOIN`: unnest `Array(T) -> T` (and move partial
+    // `arrayZip` hints to single-tuple hints) so projected unnested columns never announce the
+    // pre-join `Array(...)` type.
+    for aj in &sel.array_joins {
+        let target_name = aj.alias.clone().unwrap_or_else(|| match &aj.expr {
+            Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
+            other => default_expr_name(other),
+        });
+        let target_low = target_name.to_ascii_lowercase();
+        let pre_join_ty = {
+            let lookup = |c: &str| -> Option<String> {
+                let bare = c.rsplit('.').next().unwrap_or(c);
+                let low = bare.to_ascii_lowercase();
+                if let Some(ty) = source_map.get(bare).or_else(|| source_map.get(&low)) {
+                    return Some(ty.clone());
+                }
+                if let Some(ty) = join_map.get(bare).or_else(|| join_map.get(&low)) {
+                    return Some(ty.clone());
+                }
+                if table_hint.as_deref().is_some_and(is_known_builtin_table) {
+                    return known_builtin_column_type(table_hint.as_deref(), bare);
+                }
+                None
+            };
+            infer_expr_ch_type(&aj.expr, &lookup)
+        };
+        let az_elems: Option<Vec<Option<String>>> = if pre_join_ty.is_none() {
+            match &aj.expr {
+                Expr::Column(c) => {
+                    let bare = c.rsplit('.').next().unwrap_or(c);
+                    let bare_low = bare.to_ascii_lowercase();
+                    source_az_map
+                        .get(bare)
+                        .or_else(|| source_az_map.get(&bare_low))
+                        .or_else(|| join_az_map.get(bare))
+                        .or_else(|| join_az_map.get(&bare_low))
+                        .cloned()
+                }
+                Expr::Function { name, args }
+                    if name.eq_ignore_ascii_case("ARRAYZIP")
+                        && !args.is_empty()
+                        && args.len() <= 64 =>
+                {
+                    let lookup = |c: &str| -> Option<String> {
+                        let bare = c.rsplit('.').next().unwrap_or(c);
+                        let low = bare.to_ascii_lowercase();
+                        source_map
+                            .get(bare)
+                            .or_else(|| source_map.get(&low))
+                            .or_else(|| join_map.get(bare))
+                            .or_else(|| join_map.get(&low))
+                            .cloned()
+                            .or_else(|| {
+                                table_hint
+                                    .as_deref()
+                                    .is_some_and(is_known_builtin_table)
+                                    .then(|| known_builtin_column_type(table_hint.as_deref(), bare))
+                                    .flatten()
+                            })
+                    };
+                    Some(
+                        args.iter()
+                            .map(|a| {
+                                infer_expr_ch_type(a, &lookup).and_then(|ty| {
+                                    let inner = strip_ch_type_wrapper(&ty, "Array")?;
+                                    normalize_ch_type_str_depth(inner, 0)
+                                })
+                            })
+                            .collect(),
+                    )
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(elem_hints) = az_elems {
+            source_map.remove(&target_name);
+            source_map.remove(&target_low);
+            source_az_map.remove(&target_name);
+            source_az_map.remove(&target_low);
+            if let Some((_, slot, is_comp)) = source_ordered
+                .iter_mut()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&target_name))
+            {
+                *slot = None;
+                *is_comp = true;
+            }
+            source_tup_map.insert(target_name, elem_hints.clone());
+            source_tup_map.insert(target_low, elem_hints);
+        } else if let Some(elem_ty) = pre_join_ty
+            .as_deref()
+            .and_then(|ty| strip_ch_type_wrapper(ty, "Array"))
+            .and_then(|inner| normalize_ch_type_str_depth(inner, 0))
+        {
+            source_az_map.remove(&target_name);
+            source_az_map.remove(&target_low);
+            source_tup_map.remove(&target_name);
+            source_tup_map.remove(&target_low);
+            source_map.insert(target_name.clone(), elem_ty.clone());
+            source_map.insert(target_low, elem_ty.clone());
+            if let Some((_, slot, is_comp)) = source_ordered
+                .iter_mut()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&target_name))
+            {
+                *slot = Some(elem_ty);
+                *is_comp = true;
+            } else {
+                source_ordered.push((target_name, Some(elem_ty), true));
+            }
+        } else {
+            source_map.remove(&target_name);
+            source_map.remove(&target_low);
+            source_az_map.remove(&target_name);
+            source_az_map.remove(&target_low);
+            source_tup_map.remove(&target_name);
+            source_tup_map.remove(&target_low);
+            if let Some((_, slot, is_comp)) = source_ordered
+                .iter_mut()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&target_name))
+            {
+                *slot = None;
+                *is_comp = true;
+            }
+        }
+    }
+
     let source_col_ty = |c: &str| -> Option<String> {
+        if let Some((al, bare)) = c.split_once('.') {
+            let key = format!("{}.{}", al.to_ascii_lowercase(), bare.to_ascii_lowercase());
+            if let Some(ty) = qual_map.get(&key) {
+                return Some(ty.clone());
+            }
+        }
         let bare = c.rsplit('.').next().unwrap_or(c);
         let low = bare.to_ascii_lowercase();
         if let Some(ty) = source_map.get(bare).or_else(|| source_map.get(&low)) {
@@ -1820,17 +3465,89 @@ fn extract_select_column_type_hints(
         None
     };
 
+    let has_agg = !sel.group_by.is_empty()
+        || !sel.group_by_exprs.is_empty()
+        || sel.having.is_some()
+        || sel.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            _ => false,
+        });
+
     out.table_hint = table_hint.clone();
     for proj in &sel.projections {
         match proj {
             SelectItem::Wildcard => {
+                let base_pos = out.positional.len();
                 out.has_wildcard = true;
-                for (k, v) in &source_ordered {
-                    out.positional.push((k.clone(), Some(v.clone()), false));
+                if has_agg {
+                    // Aggregation expands `*` in `GROUP BY` order rather than source schema order,
+                    // so positional pairing cannot trust source order.
+                    out.record_unresolved_wildcard(base_pos);
+                    for (k, _, is_comp) in source_ordered.iter() {
+                        if *is_comp {
+                            out.computed_cols.insert(k.to_ascii_lowercase());
+                        }
+                    }
+                } else {
+                    if !sel.joins.is_empty() || !sel.array_joins.is_empty() {
+                        out.record_unresolved_wildcard(base_pos);
+                    }
+                    for (col_idx, (k, v_opt, is_comp)) in source_ordered.iter().enumerate() {
+                        if source.unresolved_wildcard_from == Some(col_idx) {
+                            out.record_unresolved_wildcard(out.positional.len());
+                        }
+                        if out.positional.iter().any(|(existing, _, _)| existing == k) {
+                            continue;
+                        }
+                        let pos_idx = out.positional.len();
+                        out.positional.push((k.clone(), v_opt.clone(), *is_comp));
+                        if *is_comp {
+                            out.computed_cols.insert(k.to_ascii_lowercase());
+                        }
+                        if source.null_lit_positional.contains(&col_idx) {
+                            out.null_lit_positional.insert(pos_idx);
+                        }
+                        if let Some(az) = source.array_zip_positional.get(&col_idx) {
+                            out.array_zip_positional.insert(pos_idx, az.clone());
+                        }
+                        if let Some(tup) = source.tuple_positional.get(&col_idx) {
+                            out.tuple_positional.insert(pos_idx, tup.clone());
+                        }
+                    }
+                    if let Some(u) = source.unresolved_wildcard_from
+                        && u >= source_ordered.len()
+                    {
+                        out.record_unresolved_wildcard(out.positional.len());
+                    }
                 }
-                for (k, v) in &source_map {
-                    out.expr_types.insert(k.clone(), v.clone());
+                for (k, v) in source_map.iter() {
+                    out.expr_types.entry(k.clone()).or_insert_with(|| v.clone());
                 }
+                for (k, v) in source_az_map.iter() {
+                    out.array_zip_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                for (k, v) in &join_az_map {
+                    out.array_zip_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                for (k, v) in source_tup_map.iter() {
+                    out.tuple_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                for (k, v) in &join_tup_map {
+                    out.tuple_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+            }
+            SelectItem::Expr { expr, .. } if is_wildcard_expr(expr) => {
+                let pos_idx = out.positional.len();
+                out.has_wildcard = true;
+                out.record_unresolved_wildcard(pos_idx);
             }
             SelectItem::Expr { expr, alias } => {
                 let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
@@ -1843,6 +3560,54 @@ fn extract_select_column_type_hints(
                 if let Some(ref ty) = inferred {
                     out.expr_types.insert(out_name.clone(), ty.clone());
                     out.expr_types.insert(low, ty.clone());
+                } else if let Expr::Column(c) = expr {
+                    let bare = c.rsplit('.').next().unwrap_or(c);
+                    let bare_low = bare.to_ascii_lowercase();
+                    if let Some(elem_hints) = source_az_map
+                        .get(bare)
+                        .or_else(|| source_az_map.get(&bare_low))
+                        .or_else(|| join_az_map.get(bare))
+                        .or_else(|| join_az_map.get(&bare_low))
+                    {
+                        let pos_idx = out.positional.len();
+                        out.array_zip_positional.insert(pos_idx, elem_hints.clone());
+                        out.array_zip_by_name
+                            .insert(out_name.clone(), elem_hints.clone());
+                        out.array_zip_by_name.insert(low, elem_hints.clone());
+                    } else if let Some(elem_hints) = source_tup_map
+                        .get(bare)
+                        .or_else(|| source_tup_map.get(&bare_low))
+                        .or_else(|| join_tup_map.get(bare))
+                        .or_else(|| join_tup_map.get(&bare_low))
+                    {
+                        let pos_idx = out.positional.len();
+                        out.tuple_positional.insert(pos_idx, elem_hints.clone());
+                        out.tuple_by_name
+                            .insert(out_name.clone(), elem_hints.clone());
+                        out.tuple_by_name.insert(low, elem_hints.clone());
+                    }
+                } else if let Expr::Function { name, args } = expr
+                    && name.eq_ignore_ascii_case("ARRAYZIP")
+                    && !args.is_empty()
+                    && args.len() <= 64
+                {
+                    let elem_hints: Vec<Option<String>> = args
+                        .iter()
+                        .map(|a| {
+                            infer_expr_ch_type(a, &source_col_ty).and_then(|ty| {
+                                let inner = strip_ch_type_wrapper(&ty, "Array")?;
+                                normalize_ch_type_str_depth(inner, 0)
+                            })
+                        })
+                        .collect();
+                    let pos_idx = out.positional.len();
+                    out.array_zip_positional.insert(pos_idx, elem_hints.clone());
+                    out.array_zip_by_name.insert(out_name.clone(), elem_hints.clone());
+                    out.array_zip_by_name.insert(low, elem_hints);
+                }
+                let pos_idx = out.positional.len();
+                if matches!(expr, Expr::Literal(Literal::Null)) {
+                    out.null_lit_positional.insert(pos_idx);
                 }
                 out.positional.push((out_name, inferred, is_computed));
             }
@@ -1850,16 +3615,16 @@ fn extract_select_column_type_hints(
     }
 
     for (_, rhs) in &sel.set_ops {
-        let rhs_hints = extract_select_column_type_hints(
+        let (rhs_hints, _) = extract_select_column_type_hints(
             rhs,
             db,
             schema_override,
-            outer_ctes,
+            &visible_ctes,
             depth + 1,
         );
         out = merge_set_op_hints(out, rhs_hints);
     }
-    out
+    (out, visible_ctes)
 }
 
 fn extract_stmt_column_type_hints(
@@ -1869,14 +3634,19 @@ fn extract_stmt_column_type_hints(
     depth: usize,
 ) -> SqlColumnTypeHints {
     if depth >= 16 {
-        return SqlColumnTypeHints::default();
+        return SqlColumnTypeHints {
+            unresolved_wildcard_from: Some(0),
+            ..Default::default()
+        };
     }
     match stmt {
         Statement::Select(s) => {
             let empty_ctes = HashMap::new();
-            extract_select_column_type_hints(s, db, schema_override, &empty_ctes, depth)
+            extract_select_column_type_hints(s, db, schema_override, &empty_ctes, depth).0
         }
         Statement::SetOp { left, right, .. } => {
+            // Top-level SetOp branches execute independently without sharing left-branch CTEs,
+            // so never let a left-side CTE shadow a real table in the right branch.
             let lh = extract_stmt_column_type_hints(left, db, schema_override, depth + 1);
             let rh = extract_stmt_column_type_hints(right, db, schema_override, depth + 1);
             merge_set_op_hints(lh, rh)
@@ -3391,12 +5161,27 @@ fn check_table_and_rls(
         )));
     }
     let mut pols = Vec::new();
+    let case_insensitive_role = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
     for p in guard.all_policies_effective()? {
-        if p.role_name == role_name && (p.table_name == table_lower || p.table_name == "*") {
+        let role_matches = if case_insensitive_role {
+            p.role_name.eq_ignore_ascii_case(role_name)
+        } else {
+            p.role_name == role_name
+        };
+        if role_matches && (p.table_name == table_lower || p.table_name == "*") {
             pols.push(p);
         }
     }
     Ok(pols)
+}
+
+pub(crate) fn span_satisfies_rls_policies(span: &Span, policies: &[RlsPolicy]) -> bool {
+    if policies.is_empty() {
+        return true;
+    }
+    row_satisfies_rls(&span_to_row(span), policies)
 }
 
 fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
@@ -3461,6 +5246,38 @@ fn visible_and_matches(
     row_satisfies_rls(row, policies) && terms.iter().all(|term| eval_bool(term, row, ctx))
 }
 
+thread_local! {
+    /// Worker-side copy of whether the calling thread keeps legacy (apply-level-1) `TRAJECTORY`
+    /// evaluation semantics during replicated apply, forwarded exclusively for this gate by
+    /// `morsel::run_scoped` and `morsel::run_scoped_limited`.
+    static WORKER_TRAJECTORY_PREFILTER_LEGACY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// `true` while this thread (or the caller that dispatched this scoped pool worker) must keep
+/// level-1 `TRAJECTORY` prefilter, fast-path, and visibility semantics during replicated apply
+/// (`LEVEL_TRAJECTORY_PREFILTER_ORDER`).
+pub(crate) fn trajectory_prefilter_legacy() -> bool {
+    WORKER_TRAJECTORY_PREFILTER_LEGACY.with(std::cell::Cell::get)
+        || crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_TRAJECTORY_PREFILTER_ORDER,
+        )
+}
+
+/// Run `f` with this thread's [`WORKER_TRAJECTORY_PREFILTER_LEGACY`] worker flag set to `legacy`,
+/// restoring the previous value afterwards (including on unwind).
+pub(crate) fn with_trajectory_prefilter_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            WORKER_TRAJECTORY_PREFILTER_LEGACY.with(|c| c.set(prev));
+        }
+    }
+    let _restore = Restore(WORKER_TRAJECTORY_PREFILTER_LEGACY.with(|c| c.replace(legacy)));
+    f()
+}
+
 /// A policy on an offloaded attribute must see the decoded value. Inspect
 /// only its keys and extension aliases, rather than walking the entire row.
 fn deferred_policy_value(
@@ -3507,11 +5324,83 @@ pub(crate) fn parse_view_sql_with_dialect(sql: &str) -> Result<(Statement, bool)
     ))
 }
 
+/// True when executing inside replicated log apply where node-local deadlines must not fire.
+fn in_replicated_apply_context() -> bool {
+    crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+}
+
+fn regex_abort_error(qctx: &QueryExecutionContext) -> DbError {
+    if qctx.cancel.load(AtomicOrdering::Relaxed) {
+        DbError::QueryCancelled("query cancelled by client request".into())
+    } else {
+        DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
+    }
+}
+
+/// Deadline and cancel flag handed to the regex engine so a long match loop stops near
+/// `max_query_ms` or on `KILL QUERY` instead of running to completion. Disabled during
+/// replicated log apply so mixed-timing replicas never diverge on committed entries.
+fn regex_abort_hook_from_qctx(qctx: &QueryExecutionContext) -> Option<RegexAbortHook> {
+    if in_replicated_apply_context() {
+        return None;
+    }
+    Some((qctx.deadline, Arc::clone(&qctx.cancel)))
+}
+
+type RegexAbortHook = (Option<Instant>, Arc<AtomicBool>);
+
+/// Install the query's deadline / cancel hook for the current thread (and any scoped pool
+/// helpers spawned from it). During replicated log apply, suspends any outer hook so replicas
+/// never diverge on node-local timing.
+fn regex_abort_scope_from_qctx(
+    qctx: &QueryExecutionContext,
+) -> Option<crate::query::regex::AbortGuard> {
+    if in_replicated_apply_context() {
+        return Some(crate::query::regex::suspend_abort());
+    }
+    let (deadline, cancel) = regex_abort_hook_from_qctx(qctx)?;
+    Some(crate::query::regex::install_abort(deadline, cancel))
+}
+
+/// Install the query's deadline / cancel hook for one regex call.
+fn regex_abort_scope(ctx: &EvalContext) -> Option<crate::query::regex::AbortGuard> {
+    let (deadline, cancel) = ctx.extras.as_deref()?.regex_abort.as_ref()?;
+    Some(crate::query::regex::install_abort(*deadline, Arc::clone(cancel)))
+}
+
+/// If the regex call was cut short by the deadline or cancel flag, record the matching error
+/// on `ctx` and return true; the caller then discards its partial result.
+fn regex_abort_tripped(ctx: &EvalContext, guard: &Option<crate::query::regex::AbortGuard>) -> bool {
+    let tripped = guard
+        .as_ref()
+        .map_or_else(crate::query::regex::is_tripped, |g| g.tripped());
+    if !tripped {
+        return false;
+    }
+    let cancelled = ctx
+        .extras
+        .as_deref()
+        .and_then(|e| e.regex_abort.as_ref())
+        .map_or_else(
+            crate::query::regex::is_cancelled,
+            |(_, c)| c.load(AtomicOrdering::Relaxed),
+        );
+    ctx.record_eval_error(if cancelled {
+        DbError::QueryCancelled("query cancelled by client request".into())
+    } else {
+        DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
+    });
+    true
+}
+
 fn eval_ctx_extras_from_qctx(qctx: &QueryExecutionContext) -> Option<Box<EvalContextExtras>> {
-    if qctx.pg_dialect || qctx.clickhouse_dialect {
+    let regex_abort = regex_abort_hook_from_qctx(qctx);
+    if qctx.pg_dialect || qctx.clickhouse_dialect || regex_abort.is_some() {
         Some(Box::new(EvalContextExtras {
             pg_dialect: qctx.pg_dialect,
             clickhouse_dialect: qctx.clickhouse_dialect,
+            regex_abort,
             ..EvalContextExtras::default()
         }))
     } else {
@@ -3519,8 +5408,198 @@ fn eval_ctx_extras_from_qctx(qctx: &QueryExecutionContext) -> Option<Box<EvalCon
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ActiveQueryCheck {
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+impl ActiveQueryCheck {
+    #[inline]
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.cancel.load(AtomicOrdering::Relaxed) {
+            return Err(DbError::QueryCancelled(
+                "query cancelled by client request".into(),
+            ));
+        }
+        if let Some(dl) = self.deadline
+            && Instant::now() >= dl
+        {
+            return Err(DbError::Timeout(
+                "query exceeded max_query_ms deadline during execution".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn is_in_replicated_apply() -> bool {
+    crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+}
+
 thread_local! {
     static ACTIVE_LIVE_VIEWS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ACTIVE_QUERY_EXEC_CTX: std::cell::RefCell<Option<QueryExecutionContext>> =
+        const { std::cell::RefCell::new(None) };
+    static ACTIVE_QUERY_CHECK: std::cell::RefCell<Option<ActiveQueryCheck>> =
+        const { std::cell::RefCell::new(None) };
+    static EVAL_THREAD_CHARGED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+const EVAL_CHECK_STRIDE: usize = 256;
+const JSON_VALUE_SLOT_BYTES: usize = std::mem::size_of::<JsonValue>();
+
+#[inline]
+fn eval_thread_charged() -> usize {
+    EVAL_THREAD_CHARGED_BYTES.with(std::cell::Cell::get)
+}
+
+/// Snapshot the active query's cancel/deadline probe so worker threads in
+/// [`crate::query::morsel::ScopedWorkerPool`] can check limits cooperatively without cloning
+/// the full [`QueryExecutionContext`]. Returns `None` during replicated apply.
+#[inline]
+pub(crate) fn active_query_check_to_pin() -> Option<ActiveQueryCheck> {
+    if is_in_replicated_apply() {
+        return None;
+    }
+    ACTIVE_QUERY_CHECK.with(|cell| cell.borrow().clone())
+}
+
+/// Temporarily install a parent thread's [`ActiveQueryCheck`] on a scoped worker thread.
+#[inline]
+pub(crate) fn with_pinned_active_query_check<R>(
+    check: &ActiveQueryCheck,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<ActiveQueryCheck>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            ACTIVE_QUERY_CHECK.with(|cell| *cell.borrow_mut() = prev);
+        }
+    }
+    let prev = ACTIVE_QUERY_CHECK.with(|cell| cell.borrow_mut().replace(check.clone()));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Fast cooperative cancel + deadline check for storage scans and parallel workers.
+/// No-op when no active query context is installed or during replicated apply.
+#[inline]
+pub(crate) fn check_active_query_limits() -> Result<()> {
+    if is_in_replicated_apply() {
+        return Ok(());
+    }
+    ACTIVE_QUERY_CHECK.with(|cell| {
+        if let Some(ref chk) = *cell.borrow() {
+            chk.check()
+        } else {
+            Ok(())
+        }
+    })
+}
+
+struct ActiveQueryExecCtxGuard {
+    prev_ctx: Option<QueryExecutionContext>,
+    prev_check: Option<ActiveQueryCheck>,
+    prev_charged: usize,
+    _ct_budget: crate::storage::custom_tables::CtQueryBudgetScope,
+}
+
+impl ActiveQueryExecCtxGuard {
+    fn enter(qctx: &QueryExecutionContext) -> Self {
+        let prev_ctx = ACTIVE_QUERY_EXEC_CTX.with(|cell| cell.borrow_mut().replace(qctx.clone()));
+        let next_check = (!is_in_replicated_apply()).then(|| ActiveQueryCheck {
+            cancel: Arc::clone(&qctx.cancel),
+            deadline: qctx.deadline,
+        });
+        let prev_check = ACTIVE_QUERY_CHECK.with(|cell| {
+            let mut b = cell.borrow_mut();
+            std::mem::replace(&mut *b, next_check)
+        });
+        let prev_charged = EVAL_THREAD_CHARGED_BYTES.with(|c| c.replace(0));
+        let _ct_budget =
+            crate::storage::custom_tables::enter_ct_query_budget(Some(qctx.to_ct_query_budget()));
+        Self {
+            prev_ctx,
+            prev_check,
+            prev_charged,
+            _ct_budget,
+        }
+    }
+}
+
+impl Drop for ActiveQueryExecCtxGuard {
+    fn drop(&mut self) {
+        let prev_ctx = self.prev_ctx.take();
+        ACTIVE_QUERY_EXEC_CTX.with(|cell| {
+            *cell.borrow_mut() = prev_ctx;
+        });
+        let prev_check = self.prev_check.take();
+        ACTIVE_QUERY_CHECK.with(|cell| {
+            *cell.borrow_mut() = prev_check;
+        });
+        EVAL_THREAD_CHARGED_BYTES.with(|c| c.set(self.prev_charged));
+    }
+}
+
+struct EvalMemReleaseGuard<'a> {
+    ctx: &'a EvalContext,
+    bytes: usize,
+}
+
+impl<'a> EvalMemReleaseGuard<'a> {
+    #[inline]
+    fn new(ctx: &'a EvalContext, bytes: usize) -> Self {
+        Self { ctx, bytes }
+    }
+
+    #[inline]
+    fn add(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for EvalMemReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.ctx.release_eval_memory(self.bytes);
+        }
+    }
+}
+
+/// Memory estimate for a materialized `JsonValue` (slot + owned heap data) across arbitrary
+/// nesting depth (iterative so deeply nested arrays/objects cannot bypass accounting or overflow
+/// the call stack).
+fn json_value_mem_bytes(v: &JsonValue) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&JsonValue> = vec![v];
+    while let Some(cur) = stack.pop() {
+        total = total.saturating_add(JSON_VALUE_SLOT_BYTES);
+        match cur {
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => {}
+            JsonValue::String(s) => {
+                total = total.saturating_add(s.len());
+            }
+            JsonValue::Array(items) => {
+                stack.extend(items.iter());
+            }
+            JsonValue::Object(map) => {
+                for (k, val) in map {
+                    total = total.saturating_add(k.len()).saturating_add(48);
+                    stack.push(val);
+                }
+            }
+        }
+    }
+    total
 }
 
 struct LiveViewDepthGuard;
@@ -4258,6 +6337,10 @@ fn enforce_explain_select_access(
     if active_role.is_none() {
         return Ok(());
     }
+    let caller = resolve_caller_identity(db, active_role)?;
+    if let Some(scope) = db.dict_read_scope(active_role, caller.tenant_scope)? {
+        authorize_select_dict_reads(db, sel, &scope)?;
+    }
     let mut ctes = parent_ctes.clone();
     for cte in &sel.ctes {
         enforce_explain_select_access(db, &cte.query, active_role, &ctes)?;
@@ -4342,15 +6425,18 @@ fn enforce_explain_access(
         | Statement::DiffBranch { tenant, .. }
         | Statement::MergeBranch { tenant, .. }
         | Statement::DropBranch { tenant, .. }
-        | Statement::CreateContinuousAlert { tenant, .. }
-        | Statement::ShowContinuousAlerts { tenant, .. }
-        | Statement::DropContinuousAlert { tenant, .. }
-        | Statement::ShowAlertHistory { tenant, .. }
         | Statement::MineScenarios { tenant, .. }
         | Statement::SliceVideo { tenant, .. }
         | Statement::UpdateTrainingPriority { tenant, .. }
         | Statement::ShowTrainingStreamStats { tenant, .. } => {
             let _ = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
+            Ok(())
+        }
+        Statement::CreateContinuousAlert { tenant, .. }
+        | Statement::ShowContinuousAlerts { tenant, .. }
+        | Statement::DropContinuousAlert { tenant, .. }
+        | Statement::ShowAlertHistory { tenant, .. } => {
+            let _ = resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?;
             Ok(())
         }
         Statement::AnalyzeCohortRetention {
@@ -4640,6 +6726,7 @@ fn insert_span_lww_filtered(
 }
 
 mod linked_rls;
+mod lww_count;
 
 #[inline]
 fn trace_id_to_hex_stack(bytes: &[u8; 16]) -> [u8; 32] {
@@ -4754,6 +6841,22 @@ pub(crate) enum BindMode {
 
 pub(crate) fn execute_statement_inner(
     db: &TrajectDb,
+    stmt: Statement,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    binding: BindMode,
+) -> Result<QueryResult> {
+    let _regex_abort_guard = regex_abort_scope_from_qctx(qctx);
+    let res = execute_statement_inner_body(db, stmt, active_role, session_id, qctx, binding)?;
+    if _regex_abort_guard.as_ref().is_some_and(|g| g.tripped()) {
+        return Err(regex_abort_error(qctx));
+    }
+    Ok(res)
+}
+
+fn execute_statement_inner_body(
+    db: &TrajectDb,
     mut stmt: Statement,
     active_role: Option<&str>,
     session_id: &str,
@@ -4762,6 +6865,7 @@ pub(crate) fn execute_statement_inner(
 ) -> Result<QueryResult> {
     let _raft_stmt_scope = (!matches!(binding, BindMode::Bound))
         .then(crate::cluster::multi_raft::ScopedRaftApplyStatement::enter);
+    let _active_qctx_guard = ActiveQueryExecCtxGuard::enter(qctx);
     let start = Instant::now();
     qctx.check()?;
     ensure_sql_writable_if_mutating(db, &stmt, qctx)?;
@@ -4796,7 +6900,7 @@ pub(crate) fn execute_statement_inner(
         }
         return Err(err);
     }
-    ensure_tx_writable_if_mutating(db, session_id, &stmt)?;
+    ensure_tx_writable_if_mutating(db, session_id, &stmt, active_role)?;
     // Ensure custom_tables shares the database master `KeyRing` (if whole-DB TDE is enabled).
     if db.custom_tables().key_ring_clone().is_none()
         && db.has_key_ring()
@@ -4819,13 +6923,100 @@ pub(crate) fn execute_statement_inner(
             limit,
             offset,
         } => {
+            let l_branch = if !order_by.is_empty() && !join_exact_int_agg_legacy() {
+                infer_setop_branch_types(db, &left, 0)
+            } else {
+                (Vec::new(), HashMap::new())
+            };
+            let r_branch = if !order_by.is_empty() && !join_exact_int_agg_legacy() {
+                infer_setop_branch_types(db, &right, 0)
+            } else {
+                (Vec::new(), HashMap::new())
+            };
             let lres = execute_statement_inner(db, *left, active_role, session_id, qctx, BindMode::Bound)?;
             let rres = execute_statement_inner(db, *right, active_role, session_id, qctx, BindMode::Bound)?;
+            let lcols = lres.columns.clone();
+            let rcols = rres.columns.clone();
             let cols = if !lres.columns.is_empty() {
                 lres.columns
             } else {
                 rres.columns
             };
+            let (col_sort_types, merged_col_types, merged_sort_types) =
+                if order_by.is_empty() || join_exact_int_agg_legacy() {
+                    (vec![None; cols.len()], HashMap::new(), HashMap::new())
+                } else {
+                    let mut col_types = Vec::with_capacity(cols.len());
+                    let mut cmap = HashMap::new();
+                    let mut smap = HashMap::new();
+                    for (i, cname) in cols.iter().enumerate() {
+                        let static_lt = l_branch
+                            .0
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .or_else(|| {
+                                lcols
+                                    .get(i)
+                                    .and_then(|c| l_branch.1.get(&c.to_ascii_lowercase()))
+                            });
+                        let static_rt = r_branch
+                            .0
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .or_else(|| {
+                                rcols
+                                    .get(i)
+                                    .and_then(|c| r_branch.1.get(&c.to_ascii_lowercase()))
+                            });
+                        let either_wide =
+                            is_wide_sort_type(static_lt) || is_wide_sort_type(static_rt);
+                        let lt_refined = if either_wide
+                            && matches!(static_lt, None | Some(SortExprType::WideWithUnknown))
+                        {
+                            Some(infer_runtime_values_sort_type(
+                                lres.rows.iter().filter_map(|r| r.get(i)),
+                                matches!(static_lt, Some(SortExprType::WideWithUnknown)),
+                            ))
+                        } else {
+                            static_lt.cloned()
+                        };
+                        let rt_refined = if either_wide
+                            && matches!(static_rt, None | Some(SortExprType::WideWithUnknown))
+                        {
+                            Some(infer_runtime_values_sort_type(
+                                rres.rows.iter().filter_map(|r| r.get(i)),
+                                matches!(static_rt, Some(SortExprType::WideWithUnknown)),
+                            ))
+                        } else {
+                            static_rt.cloned()
+                        };
+                        let mut merged =
+                            merge_sort_expr_types(lt_refined.as_ref(), rt_refined.as_ref());
+                        if either_wide
+                            && !matches!(
+                                merged,
+                                Some(
+                                    SortExprType::WideInt(_)
+                                        | SortExprType::WideFloat
+                                        | SortExprType::NonNumeric
+                                )
+                            )
+                        {
+                            merged = Some(match merged {
+                                Some(SortExprType::Float) => SortExprType::WideFloat,
+                                _ => SortExprType::WideInt(CustomColType::Int128),
+                            });
+                        }
+                        if let Some(ref m) = merged {
+                            if let SortExprType::WideInt(ty) = m {
+                                cmap.insert(cname.to_ascii_lowercase(), ty.clone());
+                            }
+                            smap.insert(cname.to_ascii_lowercase(), m.clone());
+                        }
+                        col_types.push(merged);
+                    }
+                    (col_types, cmap, smap)
+                };
             let row_key = |r: &[JsonValue]| -> Vec<TypedGroupKey> {
                 r.iter().map(to_group_key).collect()
             };
@@ -4876,13 +7067,67 @@ pub(crate) fn execute_statement_inner(
                         validate_constant_regexes_in_expr(e)?;
                     }
                 }
-                let eval_ctx = EvalContext {
+                let caller = resolve_caller_identity(db, active_role)?;
+                let dict_access =
+                    db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                ) && let Some(ref scope) = dict_access
+                {
+                    let ob_ctx = DictPrecheckCtx {
+                        scope,
+                        mode: DictPrecheckMode::SelectUpfront,
+                        dialect: crate::query::lexer::SqlDialect::Standard,
+                        depth: 0,
+                        pending_prepared: None,
+                    };
+                    for ob in &order_by {
+                        if let Some(ref e) = ob.expr {
+                            authorize_expr_dict_reads_with_ctx(db, e, &ob_ctx)?;
+                        }
+                    }
+                }
+                let mut eval_ctx = EvalContext {
                     dictionaries: Some(Arc::clone(db.dictionaries())),
+                    caller_tenant: caller.tenant_scope,
+                    is_admin: caller.is_admin,
+                    is_superuser: caller.is_superuser,
+                    dict_access,
                     db: Some(db.clone()),
                     active_role: active_role.map(str::to_string),
                     normalize_otel_trace_id: false,
+                    extras: eval_ctx_extras_from_qctx(qctx),
+                    join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                     ..EvalContext::default()
                 };
+                if !merged_col_types.is_empty() {
+                    eval_ctx.bind_subscript_types_map(&merged_col_types, None);
+                }
+                if !merged_sort_types.is_empty() {
+                    eval_ctx.bind_wide_sort_types_map(&merged_sort_types, None);
+                }
+                let ob_sort_types: Vec<Option<SortExprType>> = order_by
+                    .iter()
+                    .map(|ob| {
+                        if join_exact_int_agg_legacy() {
+                            return None;
+                        }
+                        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                            && *ord >= 1
+                        {
+                            return col_sort_types.get((*ord - 1) as usize).cloned().flatten();
+                        }
+                        if let Some(pos) = cols
+                            .iter()
+                            .position(|c| c == &ob.column || c.eq_ignore_ascii_case(&ob.column))
+                        {
+                            return col_sort_types.get(pos).cloned().flatten();
+                        }
+                        ob.expr
+                            .as_ref()
+                            .and_then(|e| infer_sort_expr_type(e, &eval_ctx))
+                    })
+                    .collect();
                 let eval_setop_ob = |ob: &OrderByItem, row: &[JsonValue]| -> JsonValue {
                     if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
                         && *ord >= 1
@@ -4917,9 +7162,27 @@ pub(crate) fn execute_statement_inner(
                     }
                     keyed.push((keys, r));
                 }
+                let ob_wide_flags: Vec<Option<bool>> = ob_sort_types
+                    .iter()
+                    .enumerate()
+                    .map(|(k_idx, ty)| {
+                        resolve_wide_flag_from_sort_type(
+                            ty.as_ref(),
+                            keyed.iter().map(|(keys, _)| &keys[k_idx]),
+                        )
+                    })
+                    .collect();
                 keyed.sort_by(|(ka, _), (kb, _)| {
-                    for ((va, vb), ob) in ka.iter().zip(kb.iter()).zip(order_by.iter()) {
-                        let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
+                    for (((va, vb), ob), &wide_unsigned) in
+                        ka.iter().zip(kb.iter()).zip(order_by.iter()).zip(&ob_wide_flags)
+                    {
+                        let ord = compare_json_ordered_maybe_wide(
+                            va,
+                            vb,
+                            ob.desc,
+                            ob.nulls_first,
+                            wide_unsigned,
+                        );
                         if ord != Ordering::Equal {
                             return ord;
                         }
@@ -4985,7 +7248,7 @@ pub(crate) fn execute_statement_inner(
                 for c in &columns {
                     let col_type = match c.col_type.trim().to_ascii_uppercase().as_str() {
                         "INT" | "INTEGER" | "BIGINT" => CustomColType::Int64,
-                        "FLOAT" | "DOUBLE" | "REAL" => CustomColType::Float64,
+                        "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => CustomColType::Float64,
                         "BOOL" | "BOOLEAN" => CustomColType::Bool,
                         "TEXT" | "JSON" | "VARCHAR" => CustomColType::String,
                         _ => CustomColType::parse_ch_type(&c.col_type)
@@ -5044,7 +7307,7 @@ pub(crate) fn execute_statement_inner(
                     return Err(DbError::InvalidArgument(format!("cannot create reserved table '{db_name}.{name}'")));
                 }
                 let guard = db.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                if crate::engine::load_effective_table_in(&guard, session_id, &name.to_ascii_lowercase())?.is_some() {
+                if effective_table_exists_in(&guard, session_id, &name.to_ascii_lowercase())? {
                     return Err(DbError::InvalidArgument(format!(
                         "cannot create '{db_name}.{name}': table name is in use in database 'default'"
                     )));
@@ -5065,10 +7328,14 @@ pub(crate) fn execute_statement_inner(
                 let caller = resolve_caller_identity(db, active_role)?;
                 let mut registered = 0usize;
                 if let Some(builtin_tbl) = normalize_builtin_extensible_table(&name) {
+                    let dict_access =
+                        db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
                     let empty_ctx = EvalContext {
                         dictionaries: Some(Arc::clone(db.dictionaries())),
                         caller_tenant: caller.tenant_scope.clone(),
                         is_admin: caller.is_admin,
+                        is_superuser: caller.is_superuser,
+                        dict_access,
                         ..EvalContext::default()
                     };
                     let empty_row = BTreeMap::new();
@@ -5079,7 +7346,19 @@ pub(crate) fn execute_statement_inner(
                                 (None, Some(expr_to_sql(dexpr)))
                             }
                             Some(ref dexpr) => {
-                                (Some(eval_expr(dexpr, &empty_row, &empty_ctx)), None)
+                                let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                                if crate::cluster::apply_level::apply_semantics_at_least(
+                                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                                ) && let Some(msg) = empty_ctx.permission_error.get()
+                                {
+                                    return Err(DbError::PermissionDenied(msg.clone()));
+                                }
+                                if !in_replicated_apply_context()
+                                    && crate::query::regex::is_tripped()
+                                {
+                                    return Err(regex_abort_error(qctx));
+                                }
+                                (Some(val), None)
                             }
                             None => (None, None),
                         };
@@ -5125,10 +7404,13 @@ pub(crate) fn execute_statement_inner(
                     allow_shared_retry = if_not_exists && role.allows_table(&table_lower);
                 }
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -5140,7 +7422,17 @@ pub(crate) fn execute_statement_inner(
                     if expr_is_dynamic_default(dexpr) {
                         def = def.with_default_expr(expr_to_sql(dexpr));
                     } else {
-                        def = def.with_default(eval_expr(dexpr, &empty_row, &empty_ctx));
+                        let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                        if crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                        ) && let Some(msg) = empty_ctx.permission_error.get()
+                        {
+                            return Err(DbError::PermissionDenied(msg.clone()));
+                        }
+                        if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                            return Err(regex_abort_error(qctx));
+                        }
+                        def = def.with_default(val);
                     }
                 }
                 if let Some(ref mexpr) = c.materialized_expr {
@@ -5258,6 +7550,13 @@ pub(crate) fn execute_statement_inner(
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
             let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            db.ensure_writable()?;
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML row evaluation so scalar helpers such as
             // `MERKLE_LCA`/`DIVERGENCE_POINT`/`MERKLE_PREFIX_SHARE` never re-enter
             // `db.inner.read()` while this thread holds `db.inner.write()` (`TRA-181`).
@@ -5265,6 +7564,8 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: is_spans_table_alias(&table),
                 comparison_sources: ComparisonSources {
@@ -5272,6 +7573,7 @@ pub(crate) fn execute_statement_inner(
                     ..Default::default()
                 },
                 extras: eval_ctx_extras_from_qctx(qctx),
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -5281,6 +7583,7 @@ pub(crate) fn execute_statement_inner(
             // The copy keeps the cancel flag and the memory budget.
             let mut post_commit_qctx = qctx.clone();
             post_commit_qctx.deadline = None;
+            let _post_commit_qctx_guard = ActiveQueryExecCtxGuard::enter(&post_commit_qctx);
 
             if let Some(actual_name) = resolve_custom_table_name(db, &table) {
                 let mut affected = 0usize;
@@ -5289,6 +7592,14 @@ pub(crate) fn execute_statement_inner(
                         (action_idx + 1) as u32,
                     );
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
+                    // After action 0 commits, clear the regex deadline in both the thread hook
+                    // and `ctx.extras` so a later action is never aborted as a retryable timeout.
+                    let _post_commit_regex_guard = (action_idx > 0)
+                        .then(|| regex_abort_scope_from_qctx(action_qctx))
+                        .flatten();
+                    if action_idx > 0 {
+                        ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
+                    }
                     match action {
                         AlterTableAction::AddColumn {
                             if_not_exists,
@@ -5669,6 +7980,9 @@ pub(crate) fn execute_statement_inner(
                             affected += deleted;
                         }
                     }
+                    if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
+                        return Err(regex_abort_error(action_qctx));
+                    }
                     alter_action_test_pause();
                 }
                 db.bump_data_generation();
@@ -5683,6 +7997,14 @@ pub(crate) fn execute_statement_inner(
                         (action_idx + 1) as u32,
                     );
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
+                    // After action 0 commits, clear the regex deadline in both the thread hook
+                    // and `ctx.extras` so a later action is never aborted as a retryable timeout.
+                    let _post_commit_regex_guard = (action_idx > 0)
+                        .then(|| regex_abort_scope_from_qctx(action_qctx))
+                        .flatten();
+                    if action_idx > 0 {
+                        ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
+                    }
                     match action {
                         AlterTableAction::AddColumn {
                             if_not_exists,
@@ -5862,6 +8184,9 @@ pub(crate) fn execute_statement_inner(
                             )));
                         }
                     }
+                    if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
+                        return Err(regex_abort_error(action_qctx));
+                    }
                     alter_action_test_pause();
                 }
                 db.bump_data_generation();
@@ -5873,6 +8198,14 @@ pub(crate) fn execute_statement_inner(
             let mut affected = 0usize;
             for (action_idx, action) in actions.into_iter().enumerate() {
                 let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
+                // After action 0 commits, clear the regex deadline in both the thread hook
+                // and `ctx.extras` so a later action is never aborted as a retryable timeout.
+                let _post_commit_regex_guard = (action_idx > 0)
+                    .then(|| regex_abort_scope_from_qctx(action_qctx))
+                    .flatten();
+                if action_idx > 0 {
+                    ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
+                }
                 match action {
                     AlterTableAction::AddColumn {
                         column,
@@ -5907,26 +8240,25 @@ pub(crate) fn execute_statement_inner(
                             session_id,
                             action_qctx,
                         )?;
-                        let deleted = db.mutate_user_table_in(session_id, &table, |tbl| {
-                            prepare_relational_comparisons(&mut where_clause, &tbl.columns)?;
-                            let before = tbl.rows.len();
-                            let mut kept = Vec::with_capacity(tbl.rows.len());
-                            for row in &tbl.rows {
-                                if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
-                                    kept.push(row.clone());
-                                    continue;
+                        let deleted = db.delete_from_user_table_in(
+                            session_id,
+                            &table,
+                            move |cols| {
+                                prepare_relational_comparisons(&mut where_clause, cols)?;
+                                Ok(where_clause)
+                            },
+                            |wc, row| {
+                                if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies)
+                                {
+                                    return Ok(false);
                                 }
-                                let should_del = eval_bool(&where_clause, row, &ctx);
+                                let should_del = eval_bool(wc, row, &ctx);
                                 if let Some(err) = ctx.take_eval_error() {
                                     return Err(err);
                                 }
-                                if !should_del {
-                                    kept.push(row.clone());
-                                }
-                            }
-                            tbl.rows = kept;
-                            Ok(before - tbl.rows.len())
-                        })?;
+                                Ok(should_del)
+                            },
+                        )?;
                         affected += deleted;
                     }
                     AlterTableAction::Update {
@@ -5960,44 +8292,43 @@ pub(crate) fn execute_statement_inner(
                                 action_qctx,
                             )?;
                         }
-                        let updated = db.mutate_user_table_in(session_id, &table, |tbl| {
-                            prepare_relational_comparisons(&mut where_clause, &tbl.columns)?;
-                            let mut count = 0usize;
-                            let mut next_rows = Vec::with_capacity(tbl.rows.len());
-                            for row in &tbl.rows {
-                                if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
-                                    next_rows.push(row.clone());
-                                    continue;
+                        let updated = db.update_user_table_in(
+                            session_id,
+                            &table,
+                            move |cols| {
+                                prepare_relational_comparisons(&mut where_clause, cols)?;
+                                Ok(where_clause)
+                            },
+                            |wc, row| {
+                                if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies)
+                                {
+                                    return Ok(None);
                                 }
-                                let matches = eval_bool(&where_clause, row, &ctx);
+                                let matches = eval_bool(wc, row, &ctx);
                                 if let Some(err) = ctx.take_eval_error() {
                                     return Err(err);
                                 }
-                                if matches {
-                                    let mut next_row = row.clone();
-                                    for (col, expr) in &assignments {
-                                        let val = eval_expr(expr, row, &ctx);
-                                        if let Some(err) = ctx.take_eval_error() {
-                                            return Err(err);
-                                        }
-                                        next_row.insert(col.clone(), val);
-                                    }
-                                    if !rls_policies.is_empty()
-                                        && !row_satisfies_rls(&next_row, &rls_policies)
-                                    {
-                                        return Err(DbError::PermissionDenied(format!(
-                                            "updated row violates row-level security policy for table '{table}'"
-                                        )));
-                                    }
-                                    next_rows.push(next_row);
-                                    count += 1;
-                                } else {
-                                    next_rows.push(row.clone());
+                                if !matches {
+                                    return Ok(None);
                                 }
-                            }
-                            tbl.rows = next_rows;
-                            Ok(count)
-                        })?;
+                                let mut next_row = row.clone();
+                                for (col, expr) in &assignments {
+                                    let val = eval_expr_temp(expr, row, &ctx);
+                                    if let Some(err) = ctx.take_eval_error() {
+                                        return Err(err);
+                                    }
+                                    next_row.insert(col.clone(), val);
+                                }
+                                if !rls_policies.is_empty()
+                                    && !row_satisfies_rls(&next_row, &rls_policies)
+                                {
+                                    return Err(DbError::PermissionDenied(format!(
+                                        "updated row violates row-level security policy for table '{table}'"
+                                    )));
+                                }
+                                Ok(Some(next_row))
+                            },
+                        )?;
                         affected += updated;
                     }
                     other => {
@@ -6005,6 +8336,9 @@ pub(crate) fn execute_statement_inner(
                             "ALTER TABLE action {other:?} is not supported on legacy table '{table}'"
                         )));
                     }
+                }
+                if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
+                    return Err(regex_abort_error(action_qctx));
                 }
                 alter_action_test_pause();
             }
@@ -6026,6 +8360,7 @@ pub(crate) fn execute_statement_inner(
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
             )?;
+            db.dictionaries().invalidate_table_source(&actual_old);
             db.bump_table_idempotency_generation(&actual_old);
             if !old_name.eq_ignore_ascii_case(&actual_old) {
                 db.bump_table_idempotency_generation(&old_name);
@@ -6072,11 +8407,7 @@ pub(crate) fn execute_statement_inner(
                     "only an admin/superuser may TRUNCATE legacy user table '{name}'"
                 )));
             }
-            match db.mutate_user_table_in(session_id, &name, |tbl| {
-                let n = tbl.rows.len();
-                tbl.rows.clear();
-                Ok(n)
-            }) {
+            match db.truncate_user_table_in(session_id, &name) {
                 Ok(n) => {
                     db.bump_table_idempotency_generation(&name);
                     db.bump_data_generation();
@@ -6105,6 +8436,7 @@ pub(crate) fn execute_statement_inner(
                     return Err(DbError::NotFound(format!("table '{database}.{name}' not found")));
                 }
                 if dropped {
+                    db.dictionaries().invalidate_table_source(&actual_name);
                     db.bump_table_idempotency_generation(&actual_name);
                     if !name.eq_ignore_ascii_case(&actual_name) {
                         db.bump_table_idempotency_generation(&name);
@@ -6142,14 +8474,19 @@ pub(crate) fn execute_statement_inner(
             table,
             columns,
             values,
+            branch,
         } => {
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
             let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
+                extras: eval_ctx_extras_from_qctx(qctx),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -6178,6 +8515,9 @@ pub(crate) fn execute_statement_inner(
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
                     }
+                    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                        return Err(regex_abort_error(qctx));
+                    }
                     if !rls_policies.is_empty() && !row_satisfies_rls(&m, &rls_policies) {
                         return Err(DbError::PermissionDenied(format!(
                             "new row violates row-level security policy for table '{table}'"
@@ -6193,6 +8533,63 @@ pub(crate) fn execute_statement_inner(
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
             }
+            if table.eq_ignore_ascii_case("spans")
+                || table.eq_ignore_ascii_case("observations")
+                || table.eq_ignore_ascii_case("tracer_observation_span")
+            {
+                let eff_branch = branch.as_deref().or(qctx.branch.as_deref());
+                let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                let target_cols: Vec<String> = if columns.is_empty() {
+                    vec![
+                        "trace_id".into(),
+                        "span_id".into(),
+                        "name".into(),
+                        "kind".into(),
+                        "model".into(),
+                        "output_text".into(),
+                        "step_index".into(),
+                        "status".into(),
+                    ]
+                } else {
+                    columns.clone()
+                };
+                let mut spans = Vec::with_capacity(values.len());
+                for tuple in values {
+                    if tuple.len() > target_cols.len() {
+                        return Err(DbError::InvalidArgument(format!(
+                            "INSERT INTO {table}: row has {} values for {} columns",
+                            tuple.len(),
+                            target_cols.len()
+                        )));
+                    }
+                    let mut obj = BTreeMap::new();
+                    for (col, expr) in target_cols.iter().zip(tuple.iter()) {
+                        let val = eval_expr(expr, &empty_row, &empty_ctx);
+                        obj.insert(col.clone(), val);
+                    }
+                    if let Some(err) = empty_ctx.take_eval_error() {
+                        return Err(err);
+                    }
+                    let span = crate::model::span::Span::from_json(&JsonValue::Object(obj))?;
+                    spans.push(span);
+                }
+                let written = if let Some(br) = eff_branch
+                    && br != crate::storage::branching::MAIN_BRANCH
+                {
+                    db.write_spans_to_branch_as_role(br, &eff_tenant, spans, active_role)?
+                        .len()
+                } else {
+                    db.ingest_spans_dedup_as_role(spans, active_role)?.len()
+                };
+                db.bump_data_generation();
+                return Ok(ok_status_res("INSERT", written as i64, start));
+            }
+            if branch.is_some() {
+                return Err(DbError::InvalidArgument(format!(
+                    "INSERT INTO ... BRANCH is currently supported on 'spans' (got '{table}')"
+                )));
+            }
             if let Some(dict_def) = db
                 .dictionaries()
                 .get_dictionary(&table)?
@@ -6203,11 +8600,17 @@ pub(crate) fn execute_statement_inner(
                         .flatten()
                 })
             {
-                dict_def.check_owner_access(
-                    caller.role_name.as_deref(),
-                    caller.is_admin,
-                    caller.tenant_scope.as_deref(),
-                )?;
+                if !caller.is_admin
+                    && dict_def
+                        .check_owner_access(
+                            caller.role_name.as_deref(),
+                            false,
+                            caller.tenant_scope.as_deref(),
+                        )
+                        .is_err()
+                {
+                    return Err(DbError::NotFound(format!("table '{table}' not found")));
+                }
                 let target_cols: Vec<String> = if columns.is_empty() {
                     let mut all = dict_def.primary_keys.clone();
                     for a in &dict_def.attributes {
@@ -6226,6 +8629,9 @@ pub(crate) fn execute_statement_inner(
                     }
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
+                    }
+                    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                        return Err(regex_abort_error(qctx));
                     }
                     if !caller.is_admin
                         && let Some(ref tenant) = caller.tenant_scope
@@ -6248,18 +8654,18 @@ pub(crate) fn execute_statement_inner(
                 db.bump_data_generation();
                 return Ok(ok_status_res("INSERT", inserted as i64, start));
             }
-            let loaded_table = {
+            let loaded_cols = {
                 let guard = db
                     .inner
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                load_effective_table_in(&guard, session_id, &table.to_ascii_lowercase())?
+                load_effective_table_columns_in(&guard, session_id, &table.to_ascii_lowercase())?
             };
-            let Some(t) = loaded_table else {
+            let Some(t_cols) = loaded_cols else {
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{table}' not found")));
             };
-            let schema_cols: Vec<String> = t.columns.into_iter().map(|c| c.name).collect();
+            let schema_cols: Vec<String> = t_cols.into_iter().map(|c| c.name).collect();
             let target_cols = if columns.is_empty() {
                 schema_cols
             } else {
@@ -6273,6 +8679,9 @@ pub(crate) fn execute_statement_inner(
                 }
                 if let Some(err) = empty_ctx.take_eval_error() {
                     return Err(err);
+                }
+                if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                    return Err(regex_abort_error(qctx));
                 }
                 if !rls_policies.is_empty() && !row_satisfies_rls(&m, &rls_policies) {
                     return Err(DbError::InvalidArgument(format!(
@@ -6323,16 +8732,25 @@ pub(crate) fn execute_statement_inner(
             for (_, expr) in &assignments {
                 validate_constant_regexes_in_expr(expr)?;
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML evaluation so Merkle functions never take
             // `db.inner.read()` while holding `db.inner.write()` (`TRA-181`).
             let mut ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: false,
                 comparison_sources,
                 extras: eval_ctx_extras_from_qctx(qctx),
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                 ..EvalContext::default()
             };
             if let (Some(actual_name), Some(schema)) = (custom_target.as_deref(), custom_schema.as_ref()) {
@@ -6379,46 +8797,40 @@ pub(crate) fn execute_statement_inner(
                 return Ok(ok_status_res("UPDATE", updated as i64, start));
             }
             qctx.check()?;
-            let updated = db.mutate_user_table_in(session_id, &table, |tbl| {
-                prepare_user_predicate(&mut where_clause, &tbl.columns)?;
-                let mut count = 0usize;
-                let mut next_rows = Vec::with_capacity(tbl.rows.len());
-                for row in &tbl.rows {
+            let updated = db.update_user_table_in(
+                session_id,
+                &table,
+                move |cols| {
+                    prepare_user_predicate(&mut where_clause, cols)?;
+                    Ok(where_clause)
+                },
+                |wc, row| {
                     if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
-                        next_rows.push(row.clone());
-                        continue;
+                        return Ok(None);
                     }
-                    let matches = where_clause
-                        .as_ref()
-                        .map(|w| eval_bool(w, row, &ctx))
-                        .unwrap_or(true);
+                    let matches = wc.as_ref().map(|w| eval_bool(w, row, &ctx)).unwrap_or(true);
                     if let Some(err) = ctx.take_eval_error() {
                         return Err(err);
                     }
-                    if matches {
-                        let mut next_row = row.clone();
-                        for (col, expr) in &assignments {
-                            let val = eval_expr(expr, row, &ctx);
-                            if let Some(err) = ctx.take_eval_error() {
-                                return Err(err);
-                            }
-                            next_row.insert(col.clone(), val);
-                        }
-                        if !rls_policies.is_empty() && !row_satisfies_rls(&next_row, &rls_policies)
-                        {
-                            return Err(DbError::InvalidArgument(format!(
-                                "updated row violates row-level security policy for table '{table}'"
-                            )));
-                        }
-                        next_rows.push(next_row);
-                        count += 1;
-                    } else {
-                        next_rows.push(row.clone());
+                    if !matches {
+                        return Ok(None);
                     }
-                }
-                tbl.rows = next_rows;
-                Ok(count)
-            })?;
+                    let mut next_row = row.clone();
+                    for (col, expr) in &assignments {
+                        let val = eval_expr_temp(expr, row, &ctx);
+                        if let Some(err) = ctx.take_eval_error() {
+                            return Err(err);
+                        }
+                        next_row.insert(col.clone(), val);
+                    }
+                    if !rls_policies.is_empty() && !row_satisfies_rls(&next_row, &rls_policies) {
+                        return Err(DbError::InvalidArgument(format!(
+                            "updated row violates row-level security policy for table '{table}'"
+                        )));
+                    }
+                    Ok(Some(next_row))
+                },
+            )?;
             db.bump_data_generation();
             Ok(ok_status_res("UPDATE", updated as i64, start))
         }
@@ -6455,6 +8867,12 @@ pub(crate) fn execute_statement_inner(
             if let Some(ref wc) = where_clause {
                 validate_constant_regexes_in_expr(wc)?;
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML evaluation so Merkle functions never take
             // `db.inner.read()` while holding `db.inner.write()`; restore `normalize_otel_trace_id`
             // for `DELETE FROM spans` so uppercase/dashed trace IDs match and flush (`TRA-181`).
@@ -6462,10 +8880,13 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: is_spans,
                 comparison_sources: ComparisonSources { bare_spans: is_spans, ..comparison_sources },
                 extras: eval_ctx_extras_from_qctx(qctx),
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                 ..EvalContext::default()
             };
             if let (Some(actual_name), Some(schema)) = (custom_target.as_deref(), custom_schema.as_ref()) {
@@ -6520,30 +8941,25 @@ pub(crate) fn execute_statement_inner(
                 db.sync_catalog_to_stateless_s3()?;
                 return Ok(ok_status_res("DELETE", deleted as i64, start));
             }
-            let deleted = db.mutate_user_table_in(session_id, &table, |tbl| {
-                prepare_user_predicate(&mut where_clause, &tbl.columns)?;
-                let before = tbl.rows.len();
-                let mut kept = Vec::with_capacity(tbl.rows.len());
-                for row in tbl.rows.drain(..) {
+            let deleted = db.delete_from_user_table_in(
+                session_id,
+                &table,
+                move |cols| {
+                    prepare_user_predicate(&mut where_clause, cols)?;
+                    Ok(where_clause)
+                },
+                |wc, row| {
                     // Rows outside this role's RLS tenant slice MUST NOT be deleted!
-                    if !rls_policies.is_empty() && !row_satisfies_rls(&row, &rls_policies) {
-                        kept.push(row);
-                        continue;
+                    if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
+                        return Ok(false);
                     }
-                    let should_del = where_clause
-                        .as_ref()
-                        .map(|w| eval_bool(w, &row, &ctx))
-                        .unwrap_or(true);
+                    let should_del = wc.as_ref().map(|w| eval_bool(w, row, &ctx)).unwrap_or(true);
                     if let Some(err) = ctx.take_eval_error() {
                         return Err(err);
                     }
-                    if !should_del {
-                        kept.push(row);
-                    }
-                }
-                tbl.rows = kept;
-                Ok(before - tbl.rows.len())
-            })?;
+                    Ok(should_del)
+                },
+            )?;
             db.bump_data_generation();
             Ok(ok_status_res("DELETE", deleted as i64, start))
         }
@@ -8100,8 +10516,8 @@ pub(crate) fn execute_statement_inner(
                             .into_iter()
                             .map(|c| (c, "String".into()))
                             .collect()
-                    } else if let Some(ut) = load_effective_table_in(&g, session_id, &low)? {
-                        ut.columns
+                    } else if let Some(ut_cols) = load_effective_table_columns_in(&g, session_id, &low)? {
+                        ut_cols
                             .into_iter()
                             .map(|c| {
                                 let ch_ty = CustomColType::parse_ch_type(&c.col_type)
@@ -8683,10 +11099,13 @@ pub(crate) fn execute_statement_inner(
                 .iter()
                 .map(|k| k.to_ascii_lowercase())
                 .collect();
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -8698,6 +11117,15 @@ pub(crate) fn execute_statement_inner(
                 let attr_type = DictionaryAttrType::parse(&col.ch_type)?;
                 let default_value = if let Some(ref dexpr) = col.default_expr {
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
+                    if crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                    ) && let Some(msg) = empty_ctx.permission_error.get()
+                    {
+                        return Err(DbError::PermissionDenied(msg.clone()));
+                    }
+                    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                        return Err(regex_abort_error(qctx));
+                    }
                     DictValue::from_json(&jv)
                 } else {
                     default_dict_value_for_type(&attr_type)
@@ -8755,13 +11183,22 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::DropDictionary { name, if_exists } => {
             let caller = resolve_caller_identity(db, active_role)?;
-            let existed = db.dictionaries().drop_dictionary_checked(
+            let existed = match db.dictionaries().drop_dictionary_checked(
                 &name,
                 caller.role_name.as_deref(),
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
-            )?;
+            ) {
+                Ok(existed) => existed,
+                Err(DbError::PermissionDenied(_)) if !caller.is_admin => {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
+                Err(e) => return Err(e),
+            };
             if !existed && !if_exists {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
                 return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
             }
             Ok(ok_status_res(&format!("DROP DICTIONARY {name}"), 0, start))
@@ -8770,13 +11207,21 @@ pub(crate) fn execute_statement_inner(
             let caller = resolve_caller_identity(db, active_role)?;
             let dict_opt = db.dictionaries().get_dictionary(&name)?;
             let Some(def) = dict_opt else {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
                 return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
             };
-            def.check_owner_access(
-                caller.role_name.as_deref(),
-                caller.is_admin,
-                caller.tenant_scope.as_deref(),
-            )?;
+            if def
+                .check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )
+                .is_err()
+            {
+                return Err(dict_ddl_denied(&caller, &name));
+            }
             let count = match &def.source {
                 DictionarySource::JsonFile(_) => {
                     if !caller.is_admin {
@@ -9775,7 +12220,13 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::DiffTrajectories { trace_a, trace_b } => {
-            let diff = db.diff_trajectories_merkle_with_role(&trace_a, &trace_b, true, active_role)?;
+            let diff = db.diff_trajectories_merkle_with_ctx(
+                &trace_a,
+                &trace_b,
+                true,
+                active_role,
+                Some(qctx),
+            )?;
             let (cols, row) = diff.to_sql_row();
             let summary = format!(
                 "MerkleBranchDiff({} vs {}): lca={} depth={} div_step={} shared_tokens={} share_ratio={:.3} chunk_reads={}",
@@ -10225,6 +12676,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -10323,6 +12775,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -10458,6 +12911,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -10594,6 +13048,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -10791,6 +13246,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -10833,7 +13289,15 @@ pub(crate) fn execute_statement_inner(
             from_step,
         } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
-            let plan = db.create_replay_plan(&tid, from_step)?;
+            let plan = if let Some(ref br) = qctx.branch
+                && br != crate::storage::branching::MAIN_BRANCH
+            {
+                let tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                db.create_replay_plan_on_branch(&tid, from_step, br, &tenant)?
+            } else {
+                db.create_replay_plan(&tid, from_step)?
+            };
             let txt = format!(
                 "Created Replay Checkpoint {} for trace {} at step {}\nReconstructed {} messages from Merkle-DAG | {} prior cassettes | {} remaining playback cassettes\nSuggested fork trace_id: {}",
                 plan.checkpoint.checkpoint_id,
@@ -11057,6 +13521,8 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::Flush => {
             db.flush()?;
+            db.mv_catalog().flush()?;
+            db.custom_tables().flush_all()?;
             Ok(QueryResult {
                 columns: vec!["status".into()],
                 rows: vec![vec![JsonValue::String("FLUSHED".into())]],
@@ -11748,7 +14214,7 @@ pub(crate) fn execute_statement_inner(
                 }
                 GLOBAL_TENANT_SCOPE.to_string()
             } else {
-                resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
+                resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
             };
             let cond = match condition_type.trim().to_ascii_uppercase().as_str() {
@@ -11875,7 +14341,7 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::ShowContinuousAlerts { tenant } => {
             let is_admin = resolve_role_is_admin(db, active_role)?;
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
+            let eff_tenant = resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?;
             let rules = db.list_continuous_alerts(eff_tenant.as_deref());
             let rows: Vec<Vec<JsonValue>> = rules
                 .iter()
@@ -11923,7 +14389,7 @@ pub(crate) fn execute_statement_inner(
             let eff_tenant = if tenant.as_deref() == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE) {
                 crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE.to_string()
             } else {
-                resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
+                resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
             };
             let removed = db.drop_continuous_alert(&name, &eff_tenant, is_superuser)?;
@@ -11947,7 +14413,7 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::ShowAlertHistory { limit, tenant } => {
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
+            let eff_tenant = resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?;
             let events = db.alert_history(eff_tenant.as_deref(), limit);
             let rows: Vec<Vec<JsonValue>> = events
                 .iter()
@@ -12261,6 +14727,192 @@ impl Drop for NumericInKeys {
     }
 }
 
+const TUPLE_COL_NUM: u8 = 1 << 0;
+const TUPLE_COL_STR: u8 = 1 << 1;
+const TUPLE_COL_BOOL: u8 = 1 << 2;
+const TUPLE_COL_OTHER: u8 = 1 << 3;
+
+#[inline]
+fn tuple_val_type_bit(v: &JsonValue) -> u8 {
+    match v {
+        JsonValue::Int(_) | JsonValue::Float(_) => TUPLE_COL_NUM,
+        JsonValue::String(_) => TUPLE_COL_STR,
+        JsonValue::Bool(_) => TUPLE_COL_BOOL,
+        JsonValue::Array(_) | JsonValue::Object(_) => TUPLE_COL_OTHER,
+        JsonValue::Null => 0,
+    }
+}
+
+#[inline]
+fn tuple_trace_id_positions(lhs: &Expr, ctx: &EvalContext) -> Vec<bool> {
+    if !ctx.normalize_otel_trace_id {
+        return Vec::new();
+    }
+    match lhs {
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => {
+            let pos: Vec<bool> = args.iter().map(expr_is_trace_id_col).collect();
+            if pos.iter().any(|&b| b) {
+                pos
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[inline]
+fn to_tuple_group_key(v: &JsonValue, normalize_trace_id: bool) -> TypedGroupKey {
+    if normalize_trace_id
+        && let JsonValue::String(s) = v
+        && let Ok(tid) = TraceId::from_hex(s)
+    {
+        return TypedGroupKey::Str(tid.to_hex());
+    }
+    to_group_key(v)
+}
+
+/// Precomputed multi-column (`arity >= 2`) subquery rows for exact SQL 3VL tuple
+/// `IN` / `NOT IN` evaluation. Preserves per-position `NULL`s and element types so
+/// row comparisons never flatten tuples to canonical strings.
+#[derive(Clone)]
+struct TupleSubquerySet {
+    non_null_set: HashSet<Vec<TypedGroupKey>>,
+    non_null_rows: Vec<Vec<JsonValue>>,
+    null_rows: Vec<Vec<JsonValue>>,
+    /// Per-column bitmask of non-NULL value classes present in `non_null_rows` so
+    /// same-type lookups (e.g. String-vs-String, Int-vs-Int) stay O(1) with zero fallback scan.
+    non_null_col_types: Vec<u8>,
+    /// Per-column flag indicating which positions in `non_null_set` were normalized with OTel
+    /// `TraceId::from_hex` -> canonical lowercase hex so `(trace_id, span_id)` stays O(1).
+    trace_id_positions: Vec<bool>,
+    is_empty: bool,
+}
+
+impl TupleSubquerySet {
+    fn from_rows_with_arity(
+        rows: Vec<Vec<JsonValue>>,
+        expected_arity: Option<usize>,
+        trace_id_positions: Vec<bool>,
+    ) -> Self {
+        if rows.is_empty() {
+            return Self {
+                non_null_set: HashSet::new(),
+                non_null_rows: Vec::new(),
+                null_rows: Vec::new(),
+                non_null_col_types: Vec::new(),
+                trace_id_positions,
+                is_empty: true,
+            };
+        }
+        let mut non_null_set: HashSet<Vec<TypedGroupKey>> = HashSet::new();
+        let mut non_null_rows: Vec<Vec<JsonValue>> = Vec::new();
+        let mut null_seen: HashSet<Vec<TypedGroupKey>> = HashSet::new();
+        let mut null_rows: Vec<Vec<JsonValue>> = Vec::new();
+        let mut non_null_col_types: Vec<u8> = Vec::new();
+        for raw_row in rows {
+            // ClickHouse allows `(g, k) IN (SELECT (g, k) FROM u)` / `SELECT tuple(g, k) FROM u`,
+            // which yields 1-column rows whose sole cell is a `JsonValue::Array` of length `N`
+            // (or `JsonValue::Null` representing an all-NULL `N`-tuple).
+            let r = if let Some(n) = expected_arity
+                && n > 1
+                && raw_row.len() == 1
+            {
+                match raw_row.into_iter().next().unwrap() {
+                    JsonValue::Array(elems) if elems.len() == n => elems,
+                    JsonValue::Null => vec![JsonValue::Null; n],
+                    other => vec![other],
+                }
+            } else {
+                raw_row
+            };
+            let keys: Vec<TypedGroupKey> = r
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    to_tuple_group_key(v, trace_id_positions.get(i).copied().unwrap_or(false))
+                })
+                .collect();
+            if r.iter().any(|v| matches!(v, JsonValue::Null)) {
+                if null_seen.insert(keys) {
+                    null_rows.push(r);
+                }
+            } else if non_null_set.insert(keys) {
+                if non_null_col_types.len() < r.len() {
+                    non_null_col_types.resize(r.len(), 0);
+                }
+                for (i, v) in r.iter().enumerate() {
+                    non_null_col_types[i] |= tuple_val_type_bit(v);
+                }
+                non_null_rows.push(r);
+            }
+        }
+        Self {
+            non_null_set,
+            non_null_rows,
+            null_rows,
+            non_null_col_types,
+            trace_id_positions,
+            is_empty: false,
+        }
+    }
+
+    /// Returns `true` only when a miss in `non_null_set` could still match a row in
+    /// `non_null_rows` via SQL cross-type coercion, unnormalized `trace_id` mismatch, timestamp
+    /// normalization, or nested container comparison. Pure same-type lookups (including
+    /// String-vs-String, Int-vs-Int, and OTel-normalized `trace_id`) return `false` and stay O(1).
+    fn needs_coercible_non_null_scan(
+        &self,
+        la: &[JsonValue],
+        lhs_expr: &Expr,
+        ctx: &EvalContext,
+    ) -> bool {
+        if self.non_null_rows.is_empty() || la.len() != self.non_null_col_types.len() {
+            return false;
+        }
+        let lhs_tid_pos = tuple_trace_id_positions(lhs_expr, ctx);
+        if self.trace_id_positions != lhs_tid_pos {
+            return true;
+        }
+        let lhs_args = match lhs_expr {
+            Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => {
+                Some(args.as_slice())
+            }
+            _ => None,
+        };
+        let fallback_null = Expr::Literal(Literal::Null);
+        for (i, (l_el, &rhs_mask)) in la.iter().zip(self.non_null_col_types.iter()).enumerate() {
+            if (rhs_mask & TUPLE_COL_OTHER) != 0 {
+                return true;
+            }
+            let l_e = lhs_args.and_then(|a| a.get(i)).unwrap_or(&fallback_null);
+            let pos_needs = match l_el {
+                JsonValue::Int(_) | JsonValue::Float(_) => (rhs_mask & TUPLE_COL_STR) != 0,
+                JsonValue::String(_) => {
+                    let tid_normalized_in_hash =
+                        self.trace_id_positions.get(i).copied().unwrap_or(false);
+                    (rhs_mask & TUPLE_COL_NUM) != 0
+                        || ((rhs_mask & TUPLE_COL_BOOL) != 0 && extract_attr_key(l_e).is_some())
+                        || ((rhs_mask & TUPLE_COL_STR) != 0
+                            && ((!tid_normalized_in_hash
+                                && ctx.normalize_otel_trace_id
+                                && expr_is_trace_id_col(l_e))
+                                || expr_is_timestamp_col(l_e)))
+                }
+                JsonValue::Bool(_) => {
+                    (rhs_mask & TUPLE_COL_STR) != 0 && extract_attr_key(l_e).is_some()
+                }
+                JsonValue::Array(_) | JsonValue::Object(_) => true,
+                JsonValue::Null => false,
+            };
+            if pos_needs {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Default, Clone)]
 struct EvalContextExtras {
     numeric_in_keys: HashMap<String, Arc<NumericInKeys>>,
@@ -12272,6 +14924,8 @@ struct EvalContextExtras {
     active_actor: Option<String>,
     pg_dialect: bool,
     clickhouse_dialect: bool,
+    /// Query deadline and cancel flag for cooperative regex evaluation.
+    regex_abort: Option<RegexAbortHook>,
     /// `(canonical_rrf_args_key, (trace_id, span_id) -> fused_rrf_score)`
     hybrid_rrf_scores: Option<HybridScoreCache>,
     /// One complete vector of scores per hybrid expression, indexed by filtered row.
@@ -12300,6 +14954,9 @@ struct EvalContextExtras {
     /// Declared types for Map/Array columns so subscripts resolve ClickHouse type defaults
     /// even for empty or nested collections (`TRA-231`).
     subscript_column_types: Option<Arc<HashMap<String, CustomColType>>>,
+    /// Exact sort-type metadata for columns produced by set operations, subqueries, or wrapper
+    /// expressions so ORDER BY preserves numeric ordering without altering `toTypeName`.
+    wide_sort_column_types: Option<Arc<HashMap<String, SortExprType>>>,
     /// A `FROM` or `JOIN` source of the statement is a built-in table such as `spans`
     /// ([`select_has_builtin_subscript_source`]). An unqualified span attribute map name then
     /// keeps the span attribute map type, as a subscript on it with a literal key stays a span
@@ -12381,6 +15038,7 @@ pub(crate) struct EvalContext {
     vector_traces: HashMap<String, HashSet<TraceId>>,
     trajectory_traces: HashMap<String, HashSet<TraceId>>,
     in_subqueries: HashMap<String, HashSet<TypedGroupKey>>,
+    tuple_in_subqueries: HashMap<String, Arc<TupleSubquerySet>>,
     exists_flags: HashMap<String, bool>,
     scalar_subqueries: HashMap<String, std::result::Result<JsonValue, String>>,
     has_correlated_subqueries: bool,
@@ -12389,14 +15047,21 @@ pub(crate) struct EvalContext {
     dictionaries: Option<Arc<DictionaryStore>>,
     caller_tenant: Option<String>,
     is_admin: bool,
+    is_superuser: bool,
+    dict_access: Option<Arc<DictReadScope>>,
     permission_error: Arc<std::sync::OnceLock<String>>,
     /// First evaluation error (correlated subquery error, unsupported regex escape, invalid
     /// `DATE_TRUNC` unit, etc.) recorded during expression evaluation so outer queries always fail
     /// closed instead of silently returning empty sets or NULL (`TRA-8`, `TRA-10`, `TRA-12`).
     eval_error: Arc<std::sync::Mutex<Option<DbError>>>,
+    eval_failed: Arc<AtomicBool>,
     db: Option<TrajectDb>,
     active_role: Option<String>,
     extras: Option<Box<EvalContextExtras>>,
+    /// Caller-captured `LEVEL_JOIN_EXACT_INT_AGG` legacy state so parallel scan/worker threads
+    /// evaluating row expressions match the caller's apply level even outside thread-locals.
+    /// `None` falls back to `join_exact_int_agg_legacy()` on the current thread.
+    join_exact_int_agg_legacy: Option<bool>,
 }
 
 impl Default for EvalContext {
@@ -12408,6 +15073,7 @@ impl Default for EvalContext {
             vector_traces: HashMap::new(),
             trajectory_traces: HashMap::new(),
             in_subqueries: HashMap::new(),
+            tuple_in_subqueries: HashMap::new(),
             exists_flags: HashMap::new(),
             scalar_subqueries: HashMap::new(),
             has_correlated_subqueries: false,
@@ -12416,11 +15082,15 @@ impl Default for EvalContext {
             dictionaries: None,
             caller_tenant: None,
             is_admin: true,
+            is_superuser: true,
+            dict_access: None,
             permission_error: Arc::new(std::sync::OnceLock::new()),
             eval_error: Arc::new(std::sync::Mutex::new(None)),
+            eval_failed: Arc::new(AtomicBool::new(false)),
             db: None,
             active_role: None,
             extras: None,
+            join_exact_int_agg_legacy: None,
         }
     }
 }
@@ -12465,10 +15135,35 @@ impl EvalContext {
         }
     }
 
+    fn bind_wide_sort_types_map(
+        &mut self,
+        sort_types: &HashMap<String, SortExprType>,
+        qualifier: Option<&str>,
+    ) {
+        if sort_types.is_empty() {
+            return;
+        }
+        let qual_low = qualifier.map(str::to_ascii_lowercase);
+        let extras = self.extras.get_or_insert_with(Default::default);
+        let types = Arc::make_mut(
+            extras
+                .wide_sort_column_types
+                .get_or_insert_with(Default::default),
+        );
+        for (name, ty) in sort_types {
+            let low = name.to_ascii_lowercase();
+            if let Some(ref q) = qual_low {
+                types.insert(format!("{q}.{low}"), ty.clone());
+            }
+            types.entry(low).or_insert_with(|| ty.clone());
+        }
+    }
+
     fn record_eval_error(&self, err: DbError) {
         if let DbError::PermissionDenied(ref msg) = err {
             let _ = self.permission_error.set(msg.clone());
         }
+        self.eval_failed.store(true, AtomicOrdering::Release);
         if let Ok(mut guard) = self.eval_error.lock()
             && guard.is_none()
         {
@@ -12476,10 +15171,99 @@ impl EvalContext {
         }
     }
 
+    #[inline]
+    fn has_eval_error(&self) -> bool {
+        self.eval_failed.load(AtomicOrdering::Relaxed)
+    }
+
+    #[inline]
+    fn exec_ctx(&self) -> Option<&QueryExecutionContext> {
+        self.extras.as_deref().and_then(|e| e.qctx.as_ref())
+    }
+
+    #[inline]
+    fn check_limits(&self) -> bool {
+        if self.has_eval_error() {
+            return false;
+        }
+        if is_in_replicated_apply() || crate::cluster::apply_level::skip_eval_budget_active() {
+            return true;
+        }
+        if let Some(qc) = self.exec_ctx() {
+            if let Err(err) = qc.check() {
+                self.record_eval_error(err);
+                return false;
+            }
+            return true;
+        }
+        let tl_err = ACTIVE_QUERY_EXEC_CTX
+            .with(|cell| cell.borrow().as_ref().and_then(|qc| qc.check().err()));
+        if let Some(err) = tl_err {
+            self.record_eval_error(err);
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn reserve_eval_memory(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return self.check_limits();
+        }
+        if self.has_eval_error() {
+            return false;
+        }
+        if crate::cluster::apply_level::skip_eval_budget_active() {
+            return self.check_limits();
+        }
+        if let Some(qc) = self.exec_ctx() {
+            if let Err(err) = qc.reserve_memory(bytes) {
+                self.record_eval_error(err);
+                return false;
+            }
+            EVAL_THREAD_CHARGED_BYTES.with(|c| c.set(c.get().saturating_add(bytes)));
+            return true;
+        }
+        let tl_res = ACTIVE_QUERY_EXEC_CTX.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|qc| qc.reserve_memory(bytes))
+        });
+        match tl_res {
+            Some(Ok(())) => {
+                EVAL_THREAD_CHARGED_BYTES.with(|c| c.set(c.get().saturating_add(bytes)));
+                true
+            }
+            Some(Err(err)) => {
+                self.record_eval_error(err);
+                false
+            }
+            None => true,
+        }
+    }
+
+    #[inline]
+    fn release_eval_memory(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        EVAL_THREAD_CHARGED_BYTES.with(|c| c.set(c.get().saturating_sub(bytes)));
+        if let Some(qc) = self.exec_ctx() {
+            qc.release_memory(bytes);
+            return;
+        }
+        ACTIVE_QUERY_EXEC_CTX.with(|cell| {
+            if let Some(qc) = cell.borrow().as_ref() {
+                qc.release_memory(bytes);
+            }
+        });
+    }
+
     fn take_eval_error(&self) -> Option<DbError> {
         if let Ok(mut guard) = self.eval_error.lock()
             && let Some(err) = guard.take()
         {
+            self.eval_failed.store(false, AtomicOrdering::Release);
             return Some(err);
         }
         if let Some(msg) = self
@@ -12497,8 +15281,10 @@ impl EvalContext {
     fn clear_dml_subquery_cache(&mut self) {
         if let Some(extras) = self.extras.as_mut() {
             extras.numeric_in_keys.clear();
+            extras.qctx = None;
         }
         self.in_subqueries.clear();
+        self.tuple_in_subqueries.clear();
         self.exists_flags.clear();
         self.scalar_subqueries.clear();
         self.has_correlated_subqueries = false;
@@ -12535,7 +15321,7 @@ pub(crate) fn eval_standalone_where_expr_checked(
             row.entry(low).or_insert_with(|| v.clone());
         }
     }
-    let hit = json_truthy(&eval_expr(expr, &row, &ctx));
+    let hit = eval_bool(expr, &row, &ctx);
     if let Some(err) = ctx.take_eval_error() {
         return Err(err);
     }
@@ -12606,6 +15392,763 @@ struct CallerIdentity {
     is_admin: bool,
     is_superuser: bool,
     tenant_scope: Option<String>,
+}
+
+#[inline]
+fn dict_ddl_denied(caller: &CallerIdentity, name: &str) -> DbError {
+    DbError::PermissionDenied(format!(
+        "permission denied for role '{}' on dictionary '{name}'",
+        caller.role_name.as_deref().unwrap_or("")
+    ))
+}
+
+fn is_dict_lookup_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "DICTHAS"
+            | "DICTGET"
+            | "DICTGETSTRING"
+            | "DICTGETINT64"
+            | "DICTGETINT32"
+            | "DICTGETUINT64"
+            | "DICTGETUINT32"
+            | "DICTGETUINT8"
+            | "DICTGETFLOAT64"
+            | "DICTGETFLOAT32"
+            | "DICTGETUUID"
+            | "DICTGETDATETIME"
+            | "DICTGETORDEFAULT"
+            | "DICTGETSTRINGORDEFAULT"
+            | "DICTGETINT64ORDEFAULT"
+            | "DICTGETUINT64ORDEFAULT"
+            | "DICTGETFLOAT64ORDEFAULT"
+            | "DICTGETORNULL"
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DictPrecheckMode {
+    SelectUpfront,
+    ReplicatedWrite { require_no_row_policies: bool },
+}
+
+const MAX_DICT_PRECHECK_DEPTH: usize = 8;
+const PREPARED_PARAM_STR_SENTINEL: &str = "__trajectdb_prepared_param__";
+
+struct DictPrecheckCtx<'a> {
+    scope: &'a DictReadScope,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+    depth: usize,
+    pending_prepared: Option<&'a HashMap<String, Option<String>>>,
+}
+
+impl<'a> DictPrecheckCtx<'a> {
+    fn nested(&self, dialect: crate::query::lexer::SqlDialect) -> Result<Self> {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_DICT_PRECHECK_DEPTH {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied for role '{}': dictionary pre-check recursion depth exceeded",
+                self.scope.role_name
+            )));
+        }
+        Ok(Self {
+            scope: self.scope,
+            mode: self.mode,
+            dialect,
+            depth: next_depth,
+            pending_prepared: self.pending_prepared,
+        })
+    }
+}
+
+fn max_prepared_placeholder_index(template: &str) -> usize {
+    let bytes = template.as_bytes();
+    let mut max_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = template[start..end].parse::<usize>()
+                && idx <= 1024
+            {
+                max_idx = max_idx.max(idx);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    max_idx
+}
+
+fn authorize_expr_dict_reads_with_ctx(
+    db: &TrajectDb,
+    expr: &Expr,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    match expr {
+        Expr::Function { name, args } => {
+            if is_dict_lookup_function(name) {
+                match ctx.mode {
+                    DictPrecheckMode::SelectUpfront => {
+                        if let Some(Expr::Literal(Literal::Str(dict_name))) = args.first()
+                            && dict_name != PREPARED_PARAM_STR_SENTINEL
+                        {
+                            db.dictionaries()
+                                .authorize_dictionary_read(dict_name, ctx.scope)?;
+                        }
+                    }
+                    DictPrecheckMode::ReplicatedWrite {
+                        require_no_row_policies,
+                    } => {
+                        let Some(Expr::Literal(Literal::Str(dict_name))) = args.first() else {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}': non-literal dictionary name is not permitted in replicated DML",
+                                ctx.scope.role_name
+                            )));
+                        };
+                        if dict_name == PREPARED_PARAM_STR_SENTINEL {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}': parameterized dictionary name is not permitted in replicated DML",
+                                ctx.scope.role_name
+                            )));
+                        }
+                        db.dictionaries()
+                            .authorize_dictionary_read_for_replicated_write(
+                                dict_name,
+                                ctx.scope,
+                                require_no_row_policies,
+                            )?;
+                    }
+                }
+            }
+            for arg in args {
+                authorize_expr_dict_reads_with_ctx(db, arg, ctx)?;
+            }
+        }
+        Expr::Lambda { body, .. }
+        | Expr::CountDistinct(body)
+        | Expr::UnaryNeg(body)
+        | Expr::Cast { expr: body, .. }
+        | Expr::Not(body)
+        | Expr::InList { expr: body, .. }
+        | Expr::NotInList { expr: body, .. }
+        | Expr::IsNull { expr: body, .. } => {
+            authorize_expr_dict_reads_with_ctx(db, body, ctx)?;
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for arg in args {
+                authorize_expr_dict_reads_with_ctx(db, arg, ctx)?;
+            }
+            for pe in partition_by_exprs {
+                authorize_expr_dict_reads_with_ctx(db, pe, ctx)?;
+            }
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+                }
+            }
+        }
+        Expr::InSubquery { expr: inner, subquery }
+        | Expr::NotInSubquery { expr: inner, subquery } => {
+            authorize_expr_dict_reads_with_ctx(db, inner, ctx)?;
+            authorize_select_dict_reads_with_ctx(db, subquery, ctx)?;
+        }
+        Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+            authorize_select_dict_reads_with_ctx(db, subquery, ctx)?;
+        }
+        Expr::Binary { left, right, .. } => {
+            authorize_expr_dict_reads_with_ctx(db, left, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, right, ctx)?;
+        }
+        Expr::Between { expr: e, low, high, .. } => {
+            authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, low, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, high, ctx)?;
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                authorize_expr_dict_reads_with_ctx(db, op, ctx)?;
+            }
+            for (cond, val) in branches {
+                authorize_expr_dict_reads_with_ctx(db, cond, ctx)?;
+                authorize_expr_dict_reads_with_ctx(db, val, ctx)?;
+            }
+            if let Some(el) = else_expr {
+                authorize_expr_dict_reads_with_ctx(db, el, ctx)?;
+            }
+        }
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => {}
+    }
+    Ok(())
+}
+
+fn authorize_select_dict_reads(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    scope: &DictReadScope,
+) -> Result<()> {
+    if !crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    ) {
+        return Ok(());
+    }
+    let ctx = DictPrecheckCtx {
+        scope,
+        mode: DictPrecheckMode::SelectUpfront,
+        dialect: crate::query::lexer::SqlDialect::Standard,
+        depth: 0,
+        pending_prepared: None,
+    };
+    authorize_select_dict_reads_with_ctx(db, stmt, &ctx)
+}
+
+fn pre_check_live_view_dict_reads(
+    db: &TrajectDb,
+    view_name: &str,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    let bare = match view_name.split_once('.') {
+        Some((database, object)) if database.eq_ignore_ascii_case("default") => object,
+        _ => view_name,
+    };
+    let raw_sql = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard
+            .eval_lsm
+            .get_materialized_view(bare)?
+            .or_else(|| {
+                guard
+                    .eval_lsm
+                    .get_materialized_view(&bare.to_ascii_lowercase())
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|mv| mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX).map(str::to_string))
+    };
+    let Some(raw_sql) = raw_sql else {
+        return Ok(());
+    };
+    let (parsed, is_ch) = parse_view_sql_with_dialect(&raw_sql)?;
+    let view_dialect = if is_ch {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    let child = ctx.nested(view_dialect)?;
+    pre_check_statement_dict_reads_inner(db, &parsed, &child)
+}
+
+fn authorize_select_dict_reads_with_ctx(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    let mut cte_names: HashSet<String> = HashSet::new();
+    for cte in &stmt.ctes {
+        cte_names.insert(cte.name.to_ascii_lowercase());
+        authorize_select_dict_reads_with_ctx(db, &cte.query, ctx)?;
+    }
+    match &stmt.from {
+        TableRef::Subquery(sub) => {
+            authorize_select_dict_reads_with_ctx(db, sub, ctx)?;
+        }
+        TableRef::MaterializedView(name)
+            if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. })
+                && !cte_names.contains(&name.to_ascii_lowercase()) =>
+        {
+            pre_check_live_view_dict_reads(db, name, ctx)?;
+        }
+        _ => {}
+    }
+    for jc in &stmt.joins {
+        match &jc.table {
+            TableRef::Subquery(sub) => {
+                authorize_select_dict_reads_with_ctx(db, sub, ctx)?;
+            }
+            TableRef::MaterializedView(name)
+                if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. })
+                    && !cte_names.contains(&name.to_ascii_lowercase()) =>
+            {
+                pre_check_live_view_dict_reads(db, name, ctx)?;
+            }
+            _ => {}
+        }
+        if let Some(ref on_e) = jc.on {
+            authorize_expr_dict_reads_with_ctx(db, on_e, ctx)?;
+        }
+    }
+    for aj in &stmt.array_joins {
+        authorize_expr_dict_reads_with_ctx(db, &aj.expr, ctx)?;
+    }
+    if let Some(ref w) = stmt.where_clause {
+        authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
+    }
+    if let Some(ref h) = stmt.having {
+        authorize_expr_dict_reads_with_ctx(db, h, ctx)?;
+    }
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+        }
+    }
+    for ge in &stmt.group_by_exprs {
+        authorize_expr_dict_reads_with_ctx(db, ge, ctx)?;
+    }
+    for ob in &stmt.order_by {
+        if let Some(ref e) = ob.expr {
+            authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+        }
+    }
+    if let Some((_, ref lb_exprs)) = stmt.limit_by {
+        for le in lb_exprs {
+            authorize_expr_dict_reads_with_ctx(db, le, ctx)?;
+        }
+    }
+    for (_, branch) in &stmt.set_ops {
+        authorize_select_dict_reads_with_ctx(db, branch, ctx)?;
+    }
+    Ok(())
+}
+
+/// Pre-authorize every dictionary lookup inside a SQL statement on the Multi-Raft leader before
+/// proposing to the Raft log, ensuring view bodies parsed in the ClickHouse dialect are re-parsed
+/// with the same dialect when inspecting nested expressions.
+pub(crate) fn pre_check_statement_dict_reads_with_dialect(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    require_no_row_policies: bool,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<()> {
+    pre_check_statement_dict_reads_with_mode(
+        db,
+        stmt,
+        active_role,
+        DictPrecheckMode::ReplicatedWrite {
+            require_no_row_policies,
+        },
+        dialect,
+        None,
+    )
+}
+
+/// Pre-authorize a sequential batch of SQL statements (such as a migration script), tracking
+/// `PREPARE` and `DEALLOCATE` statements declared earlier in the same batch so subsequent
+/// `EXECUTE` statements resolve against the exact template they will run.
+pub(crate) fn pre_check_statements_dict_reads_batch(
+    db: &TrajectDb,
+    stmts: &[Statement],
+    active_role: Option<&str>,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<()> {
+    let mut pending_prepared: HashMap<String, Option<String>> = HashMap::new();
+    for stmt in stmts {
+        pre_check_statement_dict_reads_with_mode(
+            db,
+            stmt,
+            active_role,
+            mode,
+            dialect,
+            Some(&pending_prepared),
+        )?;
+        match stmt {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+            }
+            Statement::DeallocatePrepared { name } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), None);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn pre_check_statement_dict_reads_with_mode(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+    pending_prepared: Option<&HashMap<String, Option<String>>>,
+) -> Result<()> {
+    if let Statement::RefreshMaterializedView { name } = stmt {
+        return pre_check_refresh_mv_dict_reads(db, name, mode, 0);
+    }
+    let caller = resolve_caller_identity(db, active_role)?;
+    if caller.is_superuser {
+        return Ok(());
+    }
+    let Some(scope) = db.dict_read_scope(active_role, caller.tenant_scope)? else {
+        return Ok(());
+    };
+    let ctx = DictPrecheckCtx {
+        scope: &scope,
+        mode,
+        dialect,
+        depth: 0,
+        pending_prepared,
+    };
+    pre_check_statement_dict_reads_inner(db, stmt, &ctx)
+}
+
+fn pre_check_refresh_mv_dict_reads(
+    db: &TrajectDb,
+    name: &str,
+    mode: DictPrecheckMode,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_DICT_PRECHECK_DEPTH {
+        return Err(DbError::PermissionDenied(
+            "permission denied: dictionary pre-check recursion depth exceeded".into(),
+        ));
+    }
+    let bare = match name.split_once('.') {
+        Some((database, object)) if database.eq_ignore_ascii_case("default") => object,
+        _ => name,
+    };
+    let existing = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard
+            .eval_lsm
+            .get_materialized_view(bare)?
+            .or_else(|| {
+                guard
+                    .eval_lsm
+                    .get_materialized_view(&bare.to_ascii_lowercase())
+                    .ok()
+                    .flatten()
+            })
+    };
+    let Some(mv) = existing else {
+        return Ok(());
+    };
+    let Some(owner_role) = mv.owner_role.as_deref() else {
+        // Admin/superuser-owned views run with superuser DEFINER semantics on refresh.
+        return Ok(());
+    };
+    let owner_caller = resolve_caller_identity(db, Some(owner_role))?;
+    if owner_caller.is_superuser {
+        return Ok(());
+    }
+    let Some(owner_scope) = db.dict_read_scope(Some(owner_role), owner_caller.tenant_scope)? else {
+        return Ok(());
+    };
+    let body = mv
+        .query_sql
+        .strip_prefix(LIVE_VIEW_PREFIX)
+        .unwrap_or(&mv.query_sql);
+    let (parsed, is_ch) = parse_view_sql_with_dialect(body)?;
+    let mv_dialect = if is_ch {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    let child_ctx = DictPrecheckCtx {
+        scope: &owner_scope,
+        mode,
+        dialect: mv_dialect,
+        depth: depth + 1,
+        pending_prepared: None,
+    };
+    pre_check_statement_dict_reads_inner(db, &parsed, &child_ctx)
+}
+
+fn pre_check_statement_dict_reads_inner(
+    db: &TrajectDb,
+    stmt: &Statement,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(s) => authorize_select_dict_reads_with_ctx(db, s, ctx),
+        Statement::SetOp {
+            left,
+            right,
+            order_by,
+            ..
+        } => {
+            pre_check_statement_dict_reads_inner(db, left, ctx)?;
+            pre_check_statement_dict_reads_inner(db, right, ctx)?;
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::InsertInto { values, .. } => {
+            for row in values {
+                for expr in row {
+                    authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::UpdateTable {
+            assignments,
+            where_clause,
+            ..
+        } => {
+            for (_, expr) in assignments {
+                authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+            }
+            if let Some(w) = where_clause {
+                authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
+            }
+            Ok(())
+        }
+        Statement::DeleteFrom { where_clause, .. }
+        | Statement::PromoteDataset { where_clause, .. } => {
+            if let Some(w) = where_clause {
+                authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
+            }
+            Ok(())
+        }
+        Statement::AlterTable { actions, .. } => {
+            for action in actions {
+                match action {
+                    AlterTableAction::Update {
+                        assignments,
+                        where_clause,
+                    } => {
+                        for (_, expr) in assignments {
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                        }
+                        authorize_expr_dict_reads_with_ctx(db, where_clause, ctx)?;
+                    }
+                    AlterTableAction::DeleteWhere { where_clause } => {
+                        authorize_expr_dict_reads_with_ctx(db, where_clause, ctx)?;
+                    }
+                    AlterTableAction::AddColumn { column, .. } => {
+                        for expr in column
+                            .default_expr
+                            .iter()
+                            .chain(column.materialized_expr.iter())
+                            .chain(column.alias_expr.iter())
+                        {
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                        }
+                    }
+                    AlterTableAction::ModifyColumn {
+                        default_expr,
+                        materialized_expr,
+                        alias_expr,
+                        ..
+                    } => {
+                        for expr in default_expr
+                            .iter()
+                            .chain(materialized_expr.iter())
+                            .chain(alias_expr.iter())
+                        {
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateCustomTable { columns, .. } | Statement::CreateDictionary { columns, .. } => {
+            for col in columns {
+                for expr in col
+                    .default_expr
+                    .iter()
+                    .chain(col.materialized_expr.iter())
+                    .chain(col.alias_expr.iter())
+                {
+                    authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateClickHouseMv { select, .. } => {
+            authorize_select_dict_reads_with_ctx(db, select, ctx)
+        }
+        Statement::CreateView { query_sql, .. }
+        | Statement::CreateMaterializedView { query_sql, .. } => {
+            let (clean, has_ch_prefix) = strip_view_dialect_prefix(query_sql);
+            let view_dialect = if has_ch_prefix {
+                crate::query::lexer::SqlDialect::ClickHouse
+            } else {
+                ctx.dialect
+            };
+            let inner = crate::query::parser::parse_query_with_dialect(clean, view_dialect)?;
+            let child = ctx.nested(view_dialect)?;
+            pre_check_statement_dict_reads_inner(db, &inner, &child)
+        }
+        Statement::RefreshMaterializedView { name } => {
+            pre_check_refresh_mv_dict_reads(db, name, ctx.mode, ctx.depth + 1)
+        }
+        Statement::PrepareStmt { sql_template, .. } => {
+            let max_idx = max_prepared_placeholder_index(sql_template);
+            let parsed = if max_idx == 0 {
+                crate::query::parser::parse_query_with_dialect(
+                    sql_template,
+                    crate::query::lexer::SqlDialect::Standard,
+                )?
+            } else {
+                let num_params = vec!["0".to_string(); max_idx];
+                let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
+                match crate::query::parser::parse_query_with_dialect(
+                    &probe_num,
+                    crate::query::lexer::SqlDialect::Standard,
+                ) {
+                    Ok(parsed_stmt) => parsed_stmt,
+                    Err(first_err) => {
+                        let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
+                        let probe_str =
+                            crate::security::bind_prepared_params(sql_template, &str_params)?;
+                        crate::query::parser::parse_query_with_dialect(
+                            &probe_str,
+                            crate::query::lexer::SqlDialect::Standard,
+                        )
+                        .map_err(|_| first_err)?
+                    }
+                }
+            };
+            let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
+            pre_check_statement_dict_reads_inner(db, &parsed, &child)
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let key_name = name.to_ascii_lowercase();
+            let template = match ctx.pending_prepared.and_then(|m| m.get(&key_name)) {
+                Some(Some(t)) => t.clone(),
+                Some(None) => {
+                    return Err(DbError::NotFound(format!(
+                        "prepared statement '{name}' not found"
+                    )));
+                }
+                None => db
+                    .get_prepared_statement(Some(&ctx.scope.role_name), name)?
+                    .ok_or_else(|| {
+                        DbError::NotFound(format!("prepared statement '{name}' not found"))
+                    })?,
+            };
+            let bound_sql = crate::security::bind_prepared_params(&template, params)?;
+            let bound_stmt = crate::query::parser::parse_query_with_dialect(
+                &bound_sql,
+                crate::query::lexer::SqlDialect::Standard,
+            )?;
+            let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
+            pre_check_statement_dict_reads_inner(db, &bound_stmt, &child)
+        }
+        Statement::CopyTo { table, .. }
+            if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. }) =>
+        {
+            pre_check_live_view_dict_reads(db, table, ctx)
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => {
+            let child = ctx.nested(ctx.dialect)?;
+            pre_check_statement_dict_reads_inner(db, inner, &child)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn eval_dict_has_lookup(
+    store: &DictionaryStore,
+    dict_name: &str,
+    dict_key: &DictKey,
+    ctx: &EvalContext,
+) -> bool {
+    let enforce_lvl2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
+    let res = if !enforce_lvl2 {
+        store.dict_has_scoped(
+            dict_name,
+            dict_key,
+            ctx.caller_tenant.as_deref(),
+            ctx.is_admin,
+        )
+    } else if let Some(ref scope) = ctx.dict_access {
+        store.dict_has_authorized(dict_name, dict_key, scope)
+    } else if !ctx.is_superuser {
+        Err(DbError::PermissionDenied(format!(
+            "permission denied on dictionary '{dict_name}'"
+        )))
+    } else {
+        store.dict_has_scoped(dict_name, dict_key, None, true)
+    };
+    match res {
+        Ok(v) => v,
+        Err(DbError::PermissionDenied(msg)) => {
+            if enforce_lvl2 {
+                ctx.record_eval_error(DbError::PermissionDenied(msg));
+            } else {
+                let _ = ctx.permission_error.set(msg);
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn eval_dict_get_lookup(
+    store: &DictionaryStore,
+    dict_name: &str,
+    attr_name: &str,
+    dict_key: &DictKey,
+    ctx: &EvalContext,
+) -> Result<Option<DictValue>> {
+    let enforce_lvl2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
+    let res = if !enforce_lvl2 {
+        store.dict_get_scoped(
+            dict_name,
+            attr_name,
+            dict_key,
+            ctx.caller_tenant.as_deref(),
+            ctx.is_admin,
+        )
+    } else if let Some(ref scope) = ctx.dict_access {
+        store.dict_get_authorized(dict_name, attr_name, dict_key, scope)
+    } else if !ctx.is_superuser {
+        Err(DbError::PermissionDenied(format!(
+            "permission denied on dictionary '{dict_name}'"
+        )))
+    } else {
+        store.dict_get_scoped(dict_name, attr_name, dict_key, None, true)
+    };
+    if let Err(DbError::PermissionDenied(ref msg)) = res {
+        if enforce_lvl2 {
+            ctx.record_eval_error(DbError::PermissionDenied(msg.clone()));
+        } else {
+            let _ = ctx.permission_error.set(msg.clone());
+        }
+    }
+    res
 }
 
 fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<CallerIdentity> {
@@ -12788,6 +16331,121 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
     }
 
     Ok(req_clean.map(|t| vec![t]))
+}
+
+/// Fail-closed RBAC + RLS tenant scope resolver for continuous alerts, matching the span write
+/// policy table set (`*`, `spans`, `observations`, `tracer_observation_span`) used when stamping
+/// `__trajectdb_rls_scope` on ingested spans.
+pub(crate) fn resolve_alert_tenant_scope_candidates(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    let req_clean: Option<String> = match requested_tenant {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() || t.len() > 256 {
+                return Err(DbError::InvalidArgument(
+                    "tenant filter must be non-empty and <= 256 bytes".into(),
+                ));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+
+    let Some(role_name) = active_role else {
+        return Ok(req_clean.map(|t| vec![t]));
+    };
+
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let Some(role) = guard.get_role_effective(role_name)? else {
+        return Err(DbError::PermissionDenied(format!(
+            "permission denied: unknown role '{role_name}'"
+        )));
+    };
+    if role.is_superuser {
+        return Ok(req_clean.map(|t| vec![t]));
+    }
+
+    if !role.allows_table("spans") {
+        return Err(DbError::PermissionDenied(format!(
+            "role '{}' lacks SELECT privilege on table 'spans'",
+            role.role_name
+        )));
+    }
+
+    let all_policies = guard.all_policies_effective()?;
+    let oidc_col = db
+        .oidc_verifier()
+        .config_snapshot()
+        .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut policy_pairs: Vec<(&str, &str)> = Vec::new();
+    for p in &all_policies {
+        let table_matches = matches!(
+            p.table_name.as_str(),
+            "*" | "spans" | "observations" | "tracer_observation_span"
+        );
+        if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
+            let col = p.filter_column.trim();
+            let val = p.filter_value.trim();
+            if !val.is_empty() {
+                policy_pairs.push((col, val));
+            }
+        }
+    }
+    let has_role_alert_policies = !policy_pairs.is_empty();
+    let scoped_tenants: Vec<(usize, String)> =
+        crate::model::span::resolve_rls_scope_tenant_candidates(policy_pairs, oidc_col.as_deref())
+            .into_iter()
+            .map(|(prio, val)| (prio, val.to_string()))
+            .collect();
+
+    if !scoped_tenants.is_empty() {
+        if let Some(ref req) = req_clean {
+            if !scoped_tenants.iter().any(|(_, allowed)| allowed == req) {
+                return Err(DbError::PermissionDenied(format!(
+                    "role '{}' cannot query tenant '{}' outside its RLS tenant scope",
+                    role.role_name, req
+                )));
+            }
+            return Ok(Some(vec![req.clone()]));
+        }
+        return Ok(Some(
+            scoped_tenants.into_iter().map(|(_, t)| t).collect(),
+        ));
+    }
+
+    // Fail closed whenever the caller is bound by non-empty span RLS policies that cannot resolve
+    // to a tenant scope (including non-superuser `can_admin` roles), matching
+    // `span_alert_tenant_id` skipping alert evaluation for stamped spans whose scope resolves to
+    // no tenant.
+    if has_role_alert_policies || (!role.can_admin && !all_policies.is_empty()) {
+        return Err(DbError::PermissionDenied(format!(
+            "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
+            role.role_name
+        )));
+    }
+
+    Ok(req_clean.map(|t| vec![t]))
+}
+
+/// Fail-closed single-tenant resolver for continuous alert management and history queries,
+/// aligned with the span write policy table set and `span_alert_tenant_id`.
+pub(crate) fn resolve_alert_tenant_scope(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<Option<String>> {
+    Ok(
+        resolve_alert_tenant_scope_candidates(db, requested_tenant, active_role)?
+            .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) }),
+    )
 }
 
 /// Fail-closed RBAC + RLS tenant scope resolver for all Factorized Merkle-DAG queries
@@ -13224,7 +16882,7 @@ fn execute_custom_table_update(
         |row| {
             let snap = row.clone();
             for (col, expr) in assignments {
-                let val = eval_expr(expr, &snap, ctx);
+                let val = eval_expr_temp(expr, &snap, ctx);
                 if let Some(err) = ctx.take_eval_error() {
                     return Err(err);
                 }
@@ -14662,10 +18320,34 @@ fn extract_ct_text_pred(
             let JsonValue::String(tok) = extract_ct_literal_json(&args[1])? else {
                 return None;
             };
+            let case_sensitive =
+                !crate::cluster::apply_level::hastoken_legacy_for_current_thread();
+            let pred = if case_sensitive {
+                CtTextPred::TermExact(tok)
+            } else {
+                CtTextPred::Term(tok.to_lowercase())
+            };
             Some((
                 CtColPred::Text {
                     col,
-                    pred: CtTextPred::Term(tok.to_lowercase()),
+                    pred,
+                    negated,
+                },
+                is_declared,
+            ))
+        }
+        "HASTOKENCASEINSENSITIVE"
+            if args.len() == 2
+                && !crate::cluster::apply_level::hastoken_legacy_for_current_thread() =>
+        {
+            let (col, is_declared) = resolve_custom_str_pred_col(&args[0], from_alias, schema)?;
+            let JsonValue::String(tok) = extract_ct_literal_json(&args[1])? else {
+                return None;
+            };
+            Some((
+                CtColPred::Text {
+                    col,
+                    pred: CtTextPred::TermAsciiCi(tok),
                     negated,
                 },
                 is_declared,
@@ -16279,8 +19961,23 @@ fn expr_contains_window(expr: &Expr) -> bool {
     match expr {
         Expr::Window { .. } => true,
         Expr::Binary { left, right, .. } => expr_contains_window(left) || expr_contains_window(right),
-        Expr::Not(e) | Expr::UnaryNeg(e) | Expr::Cast { expr: e, .. } | Expr::CountDistinct(e) => {
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::CountDistinct(e) => expr_contains_window(e),
+        Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. }
+            if !legacy_order_by_window_apply() =>
+        {
             expr_contains_window(e)
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } if !legacy_order_by_window_apply() => {
+            expr_contains_window(e) || expr_contains_window(low) || expr_contains_window(high)
         }
         Expr::Function { args, .. } => args.iter().any(expr_contains_window),
         Expr::Case {
@@ -16298,11 +19995,20 @@ fn expr_contains_window(expr: &Expr) -> bool {
     }
 }
 
+#[inline]
+fn legacy_order_by_window_apply() -> bool {
+    crate::cluster::apply_level::legacy_order_by_window_active()
+}
+
 fn stmt_has_window(stmt: &SelectStmt) -> bool {
     stmt.projections.iter().any(|p| match p {
         SelectItem::Expr { expr, .. } => expr_contains_window(expr),
         _ => false,
-    })
+    }) || (!legacy_order_by_window_apply()
+        && stmt
+            .order_by
+            .iter()
+            .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_window)))
 }
 
 fn collect_window_exprs(expr: &Expr, out: &mut Vec<Expr>) {
@@ -16314,6 +20020,23 @@ fn collect_window_exprs(expr: &Expr, out: &mut Vec<Expr>) {
         }
         Expr::Not(e) | Expr::UnaryNeg(e) | Expr::Cast { expr: e, .. } => {
             collect_window_exprs(e, out);
+        }
+        Expr::CountDistinct(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. }
+            if !legacy_order_by_window_apply() =>
+        {
+            collect_window_exprs(e, out);
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } if !legacy_order_by_window_apply() => {
+            collect_window_exprs(e, out);
+            collect_window_exprs(low, out);
+            collect_window_exprs(high, out);
         }
         Expr::Function { args, .. } => {
             for a in args {
@@ -17357,6 +21080,7 @@ fn inspect_expr_for_fast_path(
                     | "PHRASE_SEARCH"
                     | "FUZZY_SEARCH"
                     | "HASTOKEN"
+                    | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
                     | "HASANYTOKENS"
                     | "MATCHPHRASE"
@@ -17447,7 +21171,11 @@ fn inspect_expr_for_fast_path(
                     | "ARG_MAX_MERGE"
                     | "ARGMINMERGE"
                     | "ARG_MIN_MERGE"
-            ) || (name == "INTERVAL" && !args.iter().all(expr_is_pure_vec_const))
+            ) || (name == "DICTGETORNULL"
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                ))
+                || (name == "INTERVAL" && !args.iter().all(expr_is_pure_vec_const))
                 || (name == "TOSTARTOFINTERVAL"
                     && (args.len() < 2 || !expr_is_pure_vec_const(&args[1])))
             {
@@ -17515,7 +21243,15 @@ fn inspect_expr_for_fast_path(
 const MAX_SELECT_DEPTH: usize = 32;
 
 #[allow(clippy::type_complexity)]
-type CteMap = HashMap<String, (Vec<String>, Vec<RowMap>, HashMap<String, CustomColType>)>;
+type CteMap = HashMap<
+    String,
+    (
+        Vec<String>,
+        Vec<RowMap>,
+        HashMap<String, CustomColType>,
+        HashMap<String, SortExprType>,
+    ),
+>;
 
 fn remap_col_types_with_aliases(
     col_types: &HashMap<String, CustomColType>,
@@ -17528,6 +21264,23 @@ fn remap_col_types_with_aliases(
     let mut remapped = HashMap::with_capacity(aliases.len());
     for (orig, alias) in orig_cols.iter().zip(aliases.iter()) {
         if let Some(ty) = col_types.get(&orig.to_ascii_lowercase()) {
+            remapped.insert(alias.to_ascii_lowercase(), ty.clone());
+        }
+    }
+    remapped
+}
+
+fn remap_sort_types_with_aliases(
+    sort_types: &HashMap<String, SortExprType>,
+    orig_cols: &[String],
+    aliases: &[String],
+) -> HashMap<String, SortExprType> {
+    if aliases.is_empty() || sort_types.is_empty() {
+        return sort_types.clone();
+    }
+    let mut remapped = HashMap::with_capacity(aliases.len());
+    for (orig, alias) in orig_cols.iter().zip(aliases.iter()) {
+        if let Some(ty) = sort_types.get(&orig.to_ascii_lowercase()) {
             remapped.insert(alias.to_ascii_lowercase(), ty.clone());
         }
     }
@@ -17577,7 +21330,7 @@ fn infer_select_subscript_types(
                 let low = name.to_ascii_lowercase();
                 if let Some(lt) = local_cte_types.get(&low) {
                     tbl_types = lt.clone();
-                } else if let Some((cols, _, ct)) = ctes.get(&low) {
+                } else if let Some((cols, _, ct, _)) = ctes.get(&low) {
                     orig_cols = cols.clone();
                     tbl_types = ct.clone();
                 } else if let Some(actual) = resolve_custom_table_name(db, name)
@@ -17698,12 +21451,14 @@ fn infer_select_subscript_types(
                         }
                         continue;
                     }
+                    let out_name = alias
+                        .clone()
+                        .unwrap_or_else(|| default_expr_name(expr))
+                        .to_ascii_lowercase();
                     if let Some(ty) = resolve_subscript_expr_type(expr, &tmp_ctx) {
-                        let out_name = alias
-                            .clone()
-                            .unwrap_or_else(|| default_expr_name(expr))
-                            .to_ascii_lowercase();
                         out.insert(out_name, ty);
+                    } else if !join_exact_int_agg_legacy() {
+                        out.remove(&out_name);
                     }
                 }
             }
@@ -18354,6 +22109,58 @@ fn extract_core_span_pre_where(
     combine_predicates(BinOp::And, kept)
 }
 
+/// Extract a guaranteed top-level `span_id = '<16-lowercase-hex>'` (or `id = ...`) conjunct from
+/// an alias-stripped `pre_where_core` expression. Sound when no raw non-canonical IDs exist and
+/// neither `span_id` nor `id` is an unsafe extension column, because `Span::lww_key()` includes
+/// `span_id`, so rows with a different `span_id` can never collide on LWW dedup.
+fn extract_positive_span_id_eq(
+    where_clause: Option<&Expr>,
+    no_prefilter_ext_cols: &HashSet<String>,
+) -> Option<SpanId> {
+    if no_prefilter_ext_cols.contains("span_id") || no_prefilter_ext_cols.contains("id") {
+        return None;
+    }
+    fn is_span_id_col(e: &Expr) -> bool {
+        matches!(e, Expr::Column(c) if {
+            let low = c.to_ascii_lowercase();
+            low == "span_id" || low == "id"
+        })
+    }
+    fn parse_canon_span_id(e: &Expr) -> Option<SpanId> {
+        let Expr::Literal(Literal::Str(s)) = e else {
+            return None;
+        };
+        if s.len() != 16 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        SpanId::from_hex(s).ok()
+    }
+    fn walk(e: &Expr) -> Option<SpanId> {
+        match e {
+            Expr::Binary {
+                left,
+                op: BinOp::And,
+                right,
+            } => walk(left).or_else(|| walk(right)),
+            Expr::Binary {
+                left,
+                op: BinOp::Eq,
+                right,
+            } => {
+                if is_span_id_col(left) {
+                    parse_canon_span_id(right)
+                } else if is_span_id_col(right) {
+                    parse_canon_span_id(left)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+    walk(where_clause?)
+}
+
 fn execute_select(
     db: &TrajectDb,
     stmt: SelectStmt,
@@ -18485,7 +22292,7 @@ fn resolve_table_ref_known_cols(
 ) -> Option<Vec<String>> {
     let check_name = |cand: &str| -> Option<Vec<String>> {
         let low = cand.to_ascii_lowercase();
-        if let Some((cols, _, _)) = ctes.get(&low) {
+        if let Some((cols, _, _, _)) = ctes.get(&low) {
             return Some(cols.clone());
         }
         if let Some(actual) = resolve_custom_table_name(db, cand)
@@ -18500,10 +22307,10 @@ fn resolve_table_ref_known_cols(
             {
                 return Some(mv.columns.clone());
             }
-            if let Ok(Some(ut)) = guard.eval_lsm.get_user_table(&low)
-                && !ut.columns.is_empty()
+            if let Ok(Some(ut_cols)) = guard.eval_lsm.get_user_table_columns(&low)
+                && !ut_cols.is_empty()
             {
-                return Some(ut.columns.iter().map(|c| c.name.clone()).collect());
+                return Some(ut_cols.into_iter().map(|c| c.name).collect());
             }
         }
         None
@@ -19159,11 +22966,11 @@ fn resolve_outer_dml_cols(db: &TrajectDb, table: &str) -> Option<HashSet<String>
         );
     }
     if let Ok(guard) = db.inner.read()
-        && let Ok(Some(ut)) = guard.eval_lsm.get_user_table(&low)
-        && !ut.columns.is_empty()
+        && let Ok(Some(ut_cols)) = guard.eval_lsm.get_user_table_columns(&low)
+        && !ut_cols.is_empty()
     {
         return Some(
-            ut.columns
+            ut_cols
                 .iter()
                 .map(|c| c.name.to_ascii_lowercase())
                 .collect(),
@@ -19318,7 +23125,7 @@ fn subquery_is_correlated_dml_scoped(
         if let Some(cols) = infer_cte_output_cols_dml(db, &cte.query, &local_ctes) {
             local_ctes.insert(
                 cte.name.to_ascii_lowercase(),
-                (cols, Vec::new(), HashMap::new()),
+                (cols, Vec::new(), HashMap::new(), HashMap::new()),
             );
         }
     }
@@ -19947,11 +23754,25 @@ fn precompute_dml_subqueries(
     }
     ctx.has_correlated_subqueries = false;
     precompute_subqueries(db, expr, &empty_ctes, ctx, start, active_role, session_id, qctx, 0)?;
+    if !in_replicated_apply_context() {
+        if crate::query::regex::is_tripped() {
+            return Err(regex_abort_error(qctx));
+        }
+        qctx.check()?;
+    }
     if ctx.has_correlated_subqueries {
         return Err(DbError::InvalidArgument(
             "correlated subqueries are not supported in DELETE/UPDATE/ALTER TABLE DML predicates or assignments"
                 .into(),
         ));
+    }
+    if !ctx.tuple_in_subqueries.is_empty()
+        && !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+    {
+        ctx.extras
+            .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
+            .qctx = Some(qctx.clone());
     }
     Ok(())
 }
@@ -20142,6 +23963,13 @@ fn precompute_subqueries(
     depth: usize,
 ) -> Result<()> {
     qctx.check()?;
+    let _ct_budget_guard = if crate::storage::custom_tables::current_ct_query_budget().is_none() {
+        Some(crate::storage::custom_tables::enter_ct_query_budget(Some(
+            qctx.to_ct_query_budget(),
+        )))
+    } else {
+        None
+    };
     if depth > MAX_SELECT_DEPTH {
         return Err(DbError::InvalidArgument(format!(
             "query exceeded maximum nesting depth ({MAX_SELECT_DEPTH})"
@@ -20165,7 +23993,9 @@ fn precompute_subqueries(
                 return Ok(());
             }
             let key = format!("{subquery:?}");
-            if let std::collections::hash_map::Entry::Vacant(e) = ctx.in_subqueries.entry(key.clone()) {
+            let already_cached = ctx.in_subqueries.contains_key(&key)
+                || ctx.tuple_in_subqueries.contains_key(&key);
+            if !already_cached {
                 let res = execute_select_with_ctes_depth(
                     db,
                     subquery.clone(),
@@ -20176,42 +24006,59 @@ fn precompute_subqueries(
                     qctx,
                     depth + 1,
                 )?;
-                let mut set = HashSet::new();
-                for r in res.rows {
-                    if r.len() == 1 {
-                        set.insert(to_group_key(&r[0]));
-                    } else if r.len() > 1 {
-                        set.insert(to_group_key(&JsonValue::Array(r)));
+                let is_multi_col = !legacy_tuple_in_apply()
+                    && (res.columns.len() > 1
+                        || res.rows.iter().any(|r| r.len() > 1)
+                        || is_tuple_expr(lhs));
+                if is_multi_col {
+                    let tid_pos = tuple_trace_id_positions(lhs, ctx);
+                    ctx.tuple_in_subqueries.insert(
+                        key.clone(),
+                        Arc::new(TupleSubquerySet::from_rows_with_arity(
+                            res.rows,
+                            tuple_expr_arity(lhs),
+                            tid_pos,
+                        )),
+                    );
+                } else {
+                    let mut set = HashSet::new();
+                    for r in res.rows {
+                        if r.len() == 1 {
+                            set.insert(to_group_key(&r[0]));
+                        } else if r.len() > 1 {
+                            set.insert(to_group_key(&JsonValue::Array(r)));
+                        }
                     }
+                    ctx.in_subqueries.insert(key.clone(), set);
                 }
-                e.insert(set);
             }
-            let set = &ctx.in_subqueries[&key];
-            let force_numeric_index = ctx
-                .extras
-                .as_ref()
-                .is_some_and(|extras| extras.force_numeric_in_index);
-            // DML reads the index for every left-hand side (`in_subquery_matches`), so a
-            // declared column needs it too: an Int64 500 matches the text '500.0' and a
-            // String '500' matches the number 500. Statements applied from a replicated
-            // or Multi-Raft log keep the earlier dynamic-operand-only index, so an entry
-            // an older version committed matches the same rows on every replica and on
-            // replay. A Multi-Raft entry stamped at the apply level that adopts the
-            // declared-operand index builds it like a direct statement.
-            let declared_operand_index = force_numeric_index
-                && !crate::cluster::apply_level::replicated_apply_below(
-                    crate::cluster::apply_level::LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX,
-                );
-            if (declared_operand_index
-                || ((set.len() > MAX_SUBST_IN_LIST || force_numeric_index)
-                    && dynamic_operand(lhs, &ctx.comparison_sources)))
-                && let std::collections::hash_map::Entry::Vacant(slot) = ctx
+            if let Some(set) = ctx.in_subqueries.get(&key) {
+                let force_numeric_index = ctx
                     .extras
-                    .get_or_insert_with(Default::default)
-                    .numeric_in_keys
-                    .entry(key)
-            {
-                slot.insert(Arc::new(NumericInKeys::build(set, qctx)?));
+                    .as_ref()
+                    .is_some_and(|extras| extras.force_numeric_in_index);
+                // DML reads the index for every left-hand side (`in_subquery_matches`), so a
+                // declared column needs it too: an Int64 500 matches the text '500.0' and a
+                // String '500' matches the number 500. Statements applied from a replicated
+                // or Multi-Raft log keep the earlier dynamic-operand-only index, so an entry
+                // an older version committed matches the same rows on every replica and on
+                // replay. A Multi-Raft entry stamped at the apply level that adopts the
+                // declared-operand index builds it like a direct statement.
+                let declared_operand_index = force_numeric_index
+                    && !crate::cluster::apply_level::replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX,
+                    );
+                if (declared_operand_index
+                    || ((set.len() > MAX_SUBST_IN_LIST || force_numeric_index)
+                        && dynamic_operand(lhs, &ctx.comparison_sources)))
+                    && let std::collections::hash_map::Entry::Vacant(slot) = ctx
+                        .extras
+                        .get_or_insert_with(Default::default)
+                        .numeric_in_keys
+                        .entry(key)
+                {
+                    slot.insert(Arc::new(NumericInKeys::build(set, qctx)?));
+                }
             }
         }
         Expr::Exists(subquery) => {
@@ -21221,7 +25068,10 @@ fn substitute_expr_columns(
             // Inside aggregate functions (e.g. `HAVING SUM(x) > 30` with `SELECT SUM(x) AS x`),
             // arguments always bind to input columns from `FROM`, NEVER shadowed outer SELECT aliases!
             let up = name.to_ascii_uppercase();
-            let arg_skip = if is_known_agg_function(&up) || is_mv_state_function(&up) {
+            let arg_skip = if is_known_agg_function(&up)
+                || is_mv_state_function(&up)
+                || is_internal_dremel_agg_function(&up)
+            {
                 None
             } else {
                 skip_aliases
@@ -21417,22 +25267,129 @@ fn expr_references_any_bare_col_in(expr: &Expr, names: &HashSet<String>) -> bool
     }
 }
 
+/// Returns `true` when `expr` invokes a row-multiplying / set-returning function
+/// (`arrayJoin`, `unnest`, `explode`, `generate_series`, etc.) whose cardinality differs from the
+/// input table's base row count.
+fn expr_contains_row_multiplying_func(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, args } => {
+            matches!(
+                name.to_ascii_uppercase().as_str(),
+                "ARRAYJOIN"
+                    | "ARRAY_JOIN"
+                    | "UNNEST"
+                    | "EXPLODE"
+                    | "EXPLODE_OUTER"
+                    | "GENERATE_SERIES"
+                    | "GENERATESERIES"
+            ) || args.iter().any(expr_contains_row_multiplying_func)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_row_multiplying_func(left) || expr_contains_row_multiplying_func(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => expr_contains_row_multiplying_func(e),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_contains_row_multiplying_func(e)
+                || expr_contains_row_multiplying_func(low)
+                || expr_contains_row_multiplying_func(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expr_contains_row_multiplying_func)
+                || branches.iter().any(|(c, v)| {
+                    expr_contains_row_multiplying_func(c) || expr_contains_row_multiplying_func(v)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_contains_row_multiplying_func)
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_contains_row_multiplying_func)
+                || partition_by_exprs
+                    .iter()
+                    .any(expr_contains_row_multiplying_func)
+                || order_by.iter().any(|ob| {
+                    ob.expr
+                        .as_ref()
+                        .is_some_and(expr_contains_row_multiplying_func)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `stmt` contains any row-multiplying `ARRAY JOIN` clause or scalar
+/// set-returning function (`arrayJoin(...)`, `unnest(...)`, etc.) in its projections/clauses.
+fn select_has_row_multiplying_func(stmt: &SelectStmt) -> bool {
+    if !stmt.array_joins.is_empty() {
+        return true;
+    }
+    if crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE,
+    ) {
+        return false;
+    }
+    stmt.projections.iter().any(|p| {
+        matches!(p, SelectItem::Expr { expr, .. } if expr_contains_row_multiplying_func(expr))
+    })
+        || stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(expr_contains_row_multiplying_func)
+        || stmt
+            .group_by_exprs
+            .iter()
+            .any(expr_contains_row_multiplying_func)
+        || stmt
+            .having
+            .as_ref()
+            .is_some_and(expr_contains_row_multiplying_func)
+        || stmt.order_by.iter().any(|ob| {
+            ob.expr
+                .as_ref()
+                .is_some_and(expr_contains_row_multiplying_func)
+        })
+}
+
 /// Pass A — Derived-Table Merging (`Q07`, `Q08`, `Q09`, `Q22`):
 /// Flattens `SELECT ... FROM (SELECT ... FROM t1, t2 WHERE ...) AS sub ...` into a single
 /// flat `SelectStmt` whenever `inner` is a pure projection/filter/join (no GROUP BY, aggregates,
 /// DISTINCT, LIMIT/OFFSET, HAVING, window functions, set ops, CTEs, or derived column aliases).
 fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
+    let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
     if !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
         || !stmt.from_column_aliases.is_empty()
         || stmt.final_modifier
         || stmt.sample.is_some()
         || stmt.time_travel.is_some()
+        || stmt.branch.is_some()
         || !stmt.ctes.is_empty()
-        || stmt
-            .projections
-            .iter()
-            .any(|p| matches!(p, SelectItem::Wildcard))
+        || stmt.projections.iter().any(|p| match p {
+            SelectItem::Wildcard => true,
+            SelectItem::Expr { expr, .. } => !legacy_apply && is_wildcard_expr(expr),
+        })
     {
         return false;
     }
@@ -21451,6 +25408,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         || inner.with_rollup
         || inner.sample.is_some()
         || !inner.array_joins.is_empty()
+        || select_has_row_multiplying_func(inner)
         || !inner.from_column_aliases.is_empty()
         || stmt_has_window(inner)
         || (!inner.order_by.is_empty() && stmt.order_by.is_empty())
@@ -21483,7 +25441,13 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         let SelectItem::Expr { expr, alias } = p else {
             return false;
         };
-        if expr_contains_agg(expr) || expr_contains_subquery_or_volatile(expr) {
+        if (!legacy_apply && is_wildcard_expr(expr))
+            || expr_contains_agg(expr)
+            || expr_contains_subquery_or_volatile(expr)
+            || (!crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE,
+            ) && expr_contains_row_multiplying_func(expr))
+        {
             return false;
         }
         let cname = alias.clone().unwrap_or_else(|| default_expr_name(expr));
@@ -21666,6 +25630,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     stmt.from_alias = inner.from_alias;
     stmt.final_modifier = inner.final_modifier;
     stmt.time_travel = inner.time_travel;
+    if stmt.branch.is_none() { stmt.branch = inner.branch; }
     stmt.joins = inner.joins;
     true
 }
@@ -22299,6 +26264,7 @@ fn collect_remaining_subquery_keys_expr(
 fn substitute_precomputed_subqueries(stmt: &mut SelectStmt, ctx: &mut EvalContext) {
     if ctx.scalar_subqueries.is_empty()
         && ctx.in_subqueries.is_empty()
+        && ctx.tuple_in_subqueries.is_empty()
         && ctx.exists_flags.is_empty()
     {
         return;
@@ -22440,6 +26406,7 @@ fn substitute_precomputed_subqueries(stmt: &mut SelectStmt, ctx: &mut EvalContex
     }
     ctx.scalar_subqueries.retain(|k, _| rem_scalar.contains(k));
     ctx.in_subqueries.retain(|k, _| rem_in.contains(k));
+    ctx.tuple_in_subqueries.retain(|k, _| rem_in.contains(k));
     ctx.exists_flags.retain(|k, _| rem_exists.contains(k));
 }
 
@@ -26336,6 +30303,7 @@ fn try_execute_having_total_sum_fusion(
         || stmt.from_column_aliases != sub_norm.from_column_aliases
         || stmt.final_modifier != sub_norm.final_modifier
         || stmt.time_travel != sub_norm.time_travel
+        || stmt.branch != sub_norm.branch
         || stmt.sample != sub_norm.sample
         || stmt.joins.len() != sub_norm.joins.len()
         || stmt.where_clause != sub_norm.where_clause
@@ -28106,6 +32074,13 @@ fn execute_select_with_ctes_depth(
     depth: usize,
 ) -> Result<Box<QueryResult>> {
     qctx.check()?;
+    let _ct_budget_guard = if crate::storage::custom_tables::current_ct_query_budget().is_none() {
+        Some(crate::storage::custom_tables::enter_ct_query_budget(Some(
+            qctx.to_ct_query_budget(),
+        )))
+    } else {
+        None
+    };
     if depth > MAX_SELECT_DEPTH {
         return Err(DbError::InvalidArgument(format!(
             "query exceeded maximum nesting depth ({MAX_SELECT_DEPTH})"
@@ -28135,6 +32110,11 @@ fn execute_select_with_ctes_depth(
         for cte in local_cte_defs {
             qctx.check()?;
             let cte_col_types = infer_select_subscript_types(db, &cte.query, &merged_ctes, 0);
+            let mut cte_sort_types = if join_exact_int_agg_legacy() {
+                HashMap::new()
+            } else {
+                infer_select_sort_types(db, &cte.query, &merged_ctes, 0).1
+            };
             let res = execute_select_with_ctes_depth(
                 db,
                 Box::new(cte.query),
@@ -28145,6 +32125,9 @@ fn execute_select_with_ctes_depth(
                 qctx,
                 effective_depth + 1,
             )?;
+            if !cte_sort_types.is_empty() {
+                refine_sort_types_with_rows(&mut cte_sort_types, &res.columns, &res.rows);
+            }
             let rows: Vec<RowMap> = res
                 .rows
                 .into_iter()
@@ -28158,7 +32141,7 @@ fn execute_select_with_ctes_depth(
                 .collect();
             merged_ctes.insert(
                 cte.name.to_ascii_lowercase(),
-                (res.columns, rows, cte_col_types),
+                (res.columns, rows, cte_col_types, cte_sort_types),
             );
         }
         // Also merge derived tables once local CTEs have been materialized into `merged_ctes`.
@@ -28203,6 +32186,11 @@ fn execute_select_with_ctes_depth(
             let from_col_aliases = std::mem::take(&mut stmt.from_column_aliases);
             if let TableRef::Subquery(sub) = prev_from {
                 let raw_sub_types = infer_select_subscript_types(db, &sub, &merged_ctes, 0);
+                let mut raw_sub_sort_types = if join_exact_int_agg_legacy() {
+                    HashMap::new()
+                } else {
+                    infer_select_sort_types(db, &sub, &merged_ctes, 0).1
+                };
                 let mut sub_res = execute_select_with_ctes_depth(
                     db,
                     sub,
@@ -28213,8 +32201,20 @@ fn execute_select_with_ctes_depth(
                     qctx,
                     depth + 1,
                 )?;
+                if !raw_sub_sort_types.is_empty() {
+                    refine_sort_types_with_rows(
+                        &mut raw_sub_sort_types,
+                        &sub_res.columns,
+                        &sub_res.rows,
+                    );
+                }
                 let sub_col_types = remap_col_types_with_aliases(
                     &raw_sub_types,
+                    &sub_res.columns,
+                    &from_col_aliases,
+                );
+                let sub_sort_types = remap_sort_types_with_aliases(
+                    &raw_sub_sort_types,
                     &sub_res.columns,
                     &from_col_aliases,
                 );
@@ -28234,7 +32234,10 @@ fn execute_select_with_ctes_depth(
                         m
                     })
                     .collect();
-                merged_ctes.insert(synth_name, (sub_res.columns, rows, sub_col_types));
+                merged_ctes.insert(
+                    synth_name,
+                    (sub_res.columns, rows, sub_col_types, sub_sort_types),
+                );
             }
         }
         let mut acc = *execute_select_leaf_boxed(
@@ -28344,9 +32347,10 @@ fn numeric_operand(expr: &Expr, numeric_col: &dyn Fn(&str) -> bool) -> bool {
         } => true,
         Expr::Cast { target_type, .. } => numeric_type_name(target_type),
         Expr::Function { .. } => matches!(
-            infer_expr_ch_type(expr, &|c| {
+            infer_expr_ch_type_legacy(expr, &|c| {
                 (!is_timestamp_col_name(c) && numeric_col(c)).then(|| "Int64".into())
-            }).as_deref(),
+            })
+            .as_deref(),
             Some("Int64" | "UInt64" | "Float64")
         ),
         _ => false,
@@ -28530,28 +32534,30 @@ fn execute_select_leaf_inner(
     }
 
     let caller_id = resolve_caller_identity(db, active_role)?;
-    let extras = if qctx.active_database.is_some()
-        || qctx.active_actor.is_some()
-        || qctx.pg_dialect
-        || qctx.clickhouse_dialect
-    {
-        Some(Box::new(EvalContextExtras {
-            active_database: qctx.active_database.clone(),
-            active_actor: qctx.active_actor.clone(),
-            pg_dialect: qctx.pg_dialect,
-            clickhouse_dialect: qctx.clickhouse_dialect,
-            ..EvalContextExtras::default()
-        }))
-    } else {
-        None
-    };
+    let dict_access = db.dict_read_scope(active_role, caller_id.tenant_scope.clone())?;
+    if let Some(ref scope) = dict_access {
+        authorize_select_dict_reads(db, &stmt, scope)?;
+    }
+    let regex_abort = regex_abort_hook_from_qctx(qctx);
+    let extras = Some(Box::new(EvalContextExtras {
+        regex_abort,
+        active_database: qctx.active_database.clone(),
+        active_actor: qctx.active_actor.clone(),
+        pg_dialect: qctx.pg_dialect,
+        clickhouse_dialect: qctx.clickhouse_dialect,
+        qctx: Some(qctx.clone()),
+        ..EvalContextExtras::default()
+    }));
     let mut ctx = EvalContext {
         dictionaries: Some(Arc::clone(db.dictionaries())),
         caller_tenant: caller_id.tenant_scope.clone(),
         is_admin: caller_id.is_admin,
+        is_superuser: caller_id.is_superuser,
+        dict_access,
         db: Some(db.clone()),
         active_role: active_role.map(str::to_string),
         extras,
+        join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
         ..EvalContext::default()
     };
     // Read the sources as `bind_select_map_subscripts` did above, before `FROM` is resolved
@@ -28795,6 +32801,17 @@ fn execute_select_leaf_inner(
     // `VecPred` through `extras.qctx`. That was set only for correlated or scalar subqueries,
     // so a plain `WHERE MATCHES` copied the whole hit set uncharged (`TRA-337`).
     if !all_hints.fulltext_queries.is_empty() || !all_hints.vector_queries.is_empty() {
+        let ex = ctx
+            .extras
+            .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+        if ex.qctx.is_none() {
+            ex.qctx = Some(qctx.clone());
+        }
+    }
+    if !ctx.tuple_in_subqueries.is_empty()
+        && !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+    {
         let ex = ctx
             .extras
             .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
@@ -29125,6 +33142,17 @@ fn execute_select_leaf_inner(
     // Extension columns that core-column prefilters (`VecPred`, `.tidx` FST plan) must not
     // answer for; their predicates stay in the per-row check on `span_to_row_with_exts`.
     let no_prefilter_ext_cols = prefilter_unsafe_span_ext_cols(&span_extensions);
+    let non_main_branch: Option<String> = stmt
+        .branch
+        .as_deref()
+        .or(qctx.branch.as_deref())
+        .filter(|&b| b != crate::storage::branching::MAIN_BRANCH)
+        .map(str::to_string);
+    if let Some(ref br_name) = non_main_branch {
+        let br_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let _ = db.branches.get_branch(br_name, &br_tenant)?;
+    }
     let is_stateless_s3 = db.is_stateless_s3();
     let has_special_proj = stmt.projections.iter().any(|p| match p {
         SelectItem::Expr { expr, .. } => match expr {
@@ -29134,7 +33162,35 @@ fn execute_select_leaf_inner(
         },
         _ => false,
     });
+    // Keep replicated-apply `TRAJECTORY` reads (both policy-free and RLS-scoped) identical to
+    // earlier releases below `LEVEL_TRAJECTORY_PREFILTER_ORDER` so every replica observes the same
+    // pruning, fast-path, visibility, and memory-charge behaviour during a mixed-version window.
+    let legacy_traj_eval = trajectory_prefilter_legacy();
+    let traj_rls_policies: &[RlsPolicy] = if legacy_traj_eval {
+        &[]
+    } else {
+        &span_rls_policies
+    };
+    let traj_rls_fast_ok = legacy_traj_eval
+        || all_hints.trajectory_patterns.is_empty()
+        || span_rls_policies.is_empty()
+        || (!guard.columnar.segments.iter().any(|seg| {
+            seg.attrs_may_require_hydration()
+                && span_rls_policies
+                    .iter()
+                    .any(|p| seg_attr_unindexed(seg, &p.filter_column.to_ascii_lowercase()))
+        }) && !span_rls_policies.iter().any(|p| {
+            let col_raw = p.filter_column.trim();
+            let col_low = col_raw.to_ascii_lowercase();
+            col_raw != col_low
+                || col_low == "conversation_id"
+                || guard.memtable_has_cdc_attr_key(&col_low)
+                || span_extensions
+                    .iter()
+                    .any(|ext| ext.name.eq_ignore_ascii_case(&col_low))
+        }));
     let use_span_fast_path = raw_fast
+        && non_main_branch.is_none()
         && !has_rrf
         && qctx.exclude_migrated_ring.is_none()
         && !is_stateless_s3
@@ -29144,10 +33200,12 @@ fn execute_select_leaf_inner(
         && stmt.from_alias.is_none()
         && stmt.joins.is_empty()
         && stmt.array_joins.is_empty()
+        && !select_has_row_multiplying_func(&stmt)
         && stmt.sample.is_none()
         && !stmt.with_rollup
         && !stmt_has_window(&stmt)
         && rls_fast_compatible
+        && traj_rls_fast_ok
         && ctx.exists_flags.is_empty();
     let mut stmt = stmt;
     if use_span_fast_path && !rls_policies.is_empty() {
@@ -29418,6 +33476,7 @@ fn execute_select_leaf_inner(
         } else {
             0
         };
+        let span_seg_prune = all_hints.trajectory_patterns.is_empty() || legacy_traj_eval;
         let mut matching_segs: Vec<Arc<ColumnarSegment>> = if stmt_uses_bm25 {
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
@@ -29427,7 +33486,7 @@ fn execute_select_leaf_inner(
             let mut kept = Vec::with_capacity(g.columnar.segments.len());
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
-                if segment_may_match(&seg.zonemap, &plan.hints, true) {
+                if segment_may_match(&seg.zonemap, &plan.hints, span_seg_prune) {
                     kept.push(seg.clone());
                 }
             }
@@ -29448,11 +33507,15 @@ fn execute_select_leaf_inner(
         // carry LWW attributes, then load `lww_read_dedup_needed` with Acquire ordering so any
         // concurrent `commit_span_batch` that already pushed an LWW span into the memtable is
         // guaranteed to be observed as `lww_read_dedup_needed == true` (closes TOCTOU race).
-        let (memtable_snap, snap_has_lww) = g.span_memtable.snapshot_all_with_lww_flag();
-        let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
         let eff_lww_read_dedup = g
             .lww_read_dedup_needed
             .load(std::sync::atomic::Ordering::Acquire);
+        let (mut memtable_snap, snap_has_lww) = if qctx.skip_memtable && !eff_lww_read_dedup {
+            (Vec::new(), false)
+        } else {
+            g.span_memtable.snapshot_all_with_lww_flag()
+        };
+        let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
         let eff_lww_bloom_hit =
             eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww);
         // This list replaces `matching_segs` when LWW is active, so it keeps every segment for
@@ -29499,8 +33562,38 @@ fn execute_select_leaf_inner(
                 },
             );
 
+        if is_lww_now {
+            if let Some(ref flag) = qctx.lww_scan_used {
+                flag.store(true, AtomicOrdering::Release);
+            }
+        } else if !stmt_uses_bm25
+            && all_hints.fulltext_queries.is_empty()
+            && all_hints.vector_queries.is_empty()
+            && all_hints.trajectory_patterns.is_empty()
+            && non_main_branch.is_none()
+        {
+            if qctx.skip_memtable {
+                memtable_snap.clear();
+            }
+            if let Some(min_lsn_ex) = qctx.min_lsn_exclusive {
+                matching_segs
+                    .retain(|seg| !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex));
+            }
+            if let Some(max_lsn_inc) = qctx.max_lsn_inclusive {
+                matching_segs
+                    .retain(|seg| seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc);
+            }
+            if qctx.min_lsn_exclusive.is_some() || qctx.max_lsn_inclusive.is_some() {
+                plan.segments_scanned = matching_segs.len();
+                plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+            }
+        }
+
         // 0. AUTOMATIC TRANSPARENT MATERIALIZED VIEW QUERY REWRITE (< 0.5 ms rollups, ~2 ns bypass when no MVs!):
-        if !is_lww_now
+        if qctx.min_lsn_exclusive.is_none()
+            && qctx.max_lsn_inclusive.is_none()
+            && !qctx.skip_memtable
+            && !is_lww_now
             && all_hints.trajectory_patterns.is_empty()
             && all_hints.fulltext_queries.is_empty()
             && all_hints.vector_queries.is_empty()
@@ -29522,34 +33615,48 @@ fn execute_select_leaf_inner(
         // Fast-path skip: pure aggregations like `SELECT count(), uniq(trace_id) FROM spans`
         // produce identical results whether raw IDs are present or not -> skip `confirm_raw_id_active`
         // (avoids touching `SA02` `shredded_attrs` completely on `Q1`!).
+        let mut fast_traj_fallback = false;
         if !all_hints.trajectory_patterns.is_empty() && !is_lww_now {
-            evaluate_trajectory_patterns_columnar(
+            if evaluate_trajectory_patterns_columnar(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
+                traj_rls_policies,
+                &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 &mut ctx,
                 qctx,
-            )?;
+                !legacy_traj_eval,
+            )? {
+                if !stmt_uses_bm25 && !span_seg_prune {
+                    matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
+                    plan.segments_scanned = matching_segs.len();
+                    plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+                }
+            } else if !legacy_traj_eval {
+                fast_traj_fallback = true;
+            }
         }
         // Hoist `.tidx` FST candidate pruning above ALL vectorized agg & scan paths (when `!is_lww_now`)
         // so `raw_id_agg_direct`, `stmt_raw_id_vec_agg_eligible`, `raw_id_scan_eligible`, and non-raw-ID
         // paths all share ONE zero-duplicate FST pass!
-        let fst_plan = if !is_lww_now && !stmt_uses_bm25 {
+        let fst_plan = if !is_lww_now && !fast_traj_fallback && !stmt_uses_bm25 {
             extract_fst_where_plan(stmt.where_clause.as_ref())
         } else {
             FstPushdownPlan::default()
         };
-        let (fst_cand_map, fst_verified_cache) = if !is_lww_now && !stmt_uses_bm25 {
-            prune_segments_with_fst_verified(&mut matching_segs, &fst_plan, &mut plan, qctx)?
-        } else {
-            (HashMap::new(), FstVerifiedCache::default())
-        };
+        let (fst_cand_map, fst_verified_cache) =
+            if !is_lww_now && !fast_traj_fallback && !stmt_uses_bm25 {
+                prune_segments_with_fst_verified(&mut matching_segs, &fst_plan, &mut plan, qctx)?
+            } else {
+                (HashMap::new(), FstVerifiedCache::default())
+            };
 
         // Only rank here when every other predicate (including injected RLS)
         // is exact on the projected columns. Otherwise use the live row snapshot.
         if !is_lww_now
+            && !fast_traj_fallback
             && !needs_raw_id
             && let Some(rank) = &mut ranking
             && rank.try_columnar(
@@ -29564,6 +33671,7 @@ fn execute_select_leaf_inner(
         }
         let raw_id_agg_direct = ranking.is_none()
             && !is_lww_now
+            && !fast_traj_fallback
             && needs_raw_id
             && !stmt.distinct
             && stmt.limit_by.is_none()
@@ -29597,6 +33705,7 @@ fn execute_select_leaf_inner(
         }
         let is_raw_id_now = ranking.is_none()
             && !is_lww_now
+            && !fast_traj_fallback
             && needs_raw_id
             && confirm_raw_id_active(
                 &matching_segs,
@@ -29659,6 +33768,12 @@ fn execute_select_leaf_inner(
                     let _ = crate::engine::hydrate_attr_value(cell, &merkle_handle_fast)?;
                 }
             }
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            ) && let Some(msg) = ctx.permission_error.get()
+            {
+                return Err(DbError::PermissionDenied(msg.clone()));
+            }
             return Ok(scan_res);
         }
         let needs_payload_fallback = stream_array_agg
@@ -29684,7 +33799,31 @@ fn execute_select_leaf_inner(
                 .group_by_exprs
                 .iter()
                 .any(expr_needs_payload_hydration);
-        if is_lww_now || is_raw_id_now || ranking.is_some() {
+        let lww_fast_agg_allowed = !(crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
+        if is_lww_now
+            && lww_fast_agg_allowed
+            && ranking.is_none()
+            && !stmt_uses_bm25
+            && all_hints.trajectory_patterns.is_empty()
+            && all_hints.fulltext_queries.is_empty()
+            && all_hints.vector_queries.is_empty()
+            && let Some(agg_res) = lww_count::try_lww_fast_agg(
+                &stmt,
+                &lww_candidate_segs,
+                &memtable_snap,
+                &span_extensions,
+                &no_prefilter_ext_cols,
+                raw_id_bloom_hit,
+                &ctx,
+                &plan,
+                start,
+                qctx,
+            )?
+        {
+            return Ok(agg_res);
+        }
+        if is_lww_now || fast_traj_fallback || is_raw_id_now || ranking.is_some() {
             // Read-time LWW active OR lossless non-canonical raw IDs (`__trajectdb_raw_*`) present:
             // route into full span path so LWW dedup + exact display_span_id()/display_trace_id()
             // and collision-proof exact WHERE matching are guaranteed!
@@ -29767,6 +33906,12 @@ fn execute_select_leaf_inner(
                 for cell in row.iter_mut() {
                     let _ = crate::engine::hydrate_attr_value(cell, &merkle_handle_fast)?;
                 }
+            }
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            ) && let Some(msg) = ctx.permission_error.get()
+            {
+                return Err(DbError::PermissionDenied(msg.clone()));
             }
             return Ok(scan_res);
         }
@@ -29913,6 +34058,9 @@ fn execute_select_leaf_inner(
     let policy_needs_payload = rls_policies.iter().any(|p| {
         expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
     });
+    let span_policy_needs_payload = span_rls_policies.iter().any(|p| {
+        expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
+    });
 
     // Standard full-row / multi-granularity path:
     // Snapshot segments + memtable (+ scores if needed) and DROP `guard` BEFORE scanning `.tseg` files!
@@ -29963,12 +34111,18 @@ fn execute_select_leaf_inner(
             Vec::new()
         };
 
-        let fst_plan = if is_span_table && stmt.joins.is_empty() && !stmt_uses_bm25 {
+        let fst_plan = if is_span_table
+            && stmt.joins.is_empty()
+            && !stmt_uses_bm25
+            && (all_hints.trajectory_patterns.is_empty() || legacy_traj_eval)
+        {
             extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
         } else {
             FstPushdownPlan::default()
         };
-        let (time_min_ns, time_max_ns) = if stmt_uses_bm25 {
+        let (time_min_ns, time_max_ns) = if stmt_uses_bm25
+            || (!all_hints.trajectory_patterns.is_empty() && !legacy_traj_eval)
+        {
             (None, None)
         } else {
             extract_time_bounds_ns(stmt.where_clause.as_ref(), &plan.hints)
@@ -30064,6 +34218,7 @@ fn execute_select_leaf_inner(
             // Only collapse the SQL pipeline when every operation before
             // LIMIT can be evaluated independently for a single live span.
             if is_span_table
+                && non_main_branch.is_none()
                 && memtable_snap.is_empty()
                 && stmt.limit.is_some()
                 && stmt.limit_by.is_none()
@@ -30229,11 +34384,16 @@ fn execute_select_leaf_inner(
             } else {
                 let g = guard_opt.take().unwrap();
                 merkle_handle_opt = Some(g.merkle.read_handle());
-                let (memtable_snap, snap_has_lww) = g.span_memtable.snapshot_all_with_lww_flag();
-                let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
                 let eff_lww_read_dedup = g
                     .lww_read_dedup_needed
                     .load(std::sync::atomic::Ordering::Acquire);
+                let (mut memtable_snap, snap_has_lww) =
+                    if qctx.skip_memtable && !eff_lww_read_dedup {
+                        (Vec::new(), false)
+                    } else {
+                        g.span_memtable.snapshot_all_with_lww_flag()
+                    };
+                let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
                 let eff_lww_bloom_hit =
                     eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww);
 
@@ -30241,10 +34401,11 @@ fn execute_select_leaf_inner(
                 // Rolls up directly from ProjectedColumns + targeted ShreddedAttrBlock (ZERO Span::decode_bin!),
                 // supporting `TRAJECTORY '...'` pushdown & lossless raw UUID `trace_id`, and skipping
                 // `eval_lsm.all_scores()` completely whenever the query doesn't reference eval scores!
-                let entity_fast_eligible = matches!(
-                    stmt.from,
-                    TableRef::Traces | TableRef::Users | TableRef::Conversations
-                ) && qctx.exclude_migrated_ring.is_none()
+                let entity_fast_eligible = non_main_branch.is_none()
+                    && matches!(
+                        stmt.from,
+                        TableRef::Traces | TableRef::Users | TableRef::Conversations
+                    ) && qctx.exclude_migrated_ring.is_none()
                     && stmt.joins.is_empty()
                     && stmt.sample.is_none()
                     && !stmt_has_window(&stmt)
@@ -30268,11 +34429,25 @@ fn execute_select_leaf_inner(
                 ) && !span_rls_policies.is_empty()
                     && needs_scores_for_entity;
 
+                let span_seg_prune = is_span_table
+                    && (all_hints.trajectory_patterns.is_empty() || legacy_traj_eval);
                 let mut matching_segs: Vec<Arc<ColumnarSegment>> = {
                     let mut kept = Vec::with_capacity(g.columnar.segments.len());
                     for seg in &g.columnar.segments {
                         seg.verify_legacy_crc()?;
-                        let keep = if stmt_uses_bm25 {
+                        if let Some(min_lsn_ex) = qctx.min_lsn_exclusive
+                            && !eff_lww_bloom_hit
+                            && !stmt_uses_bm25
+                            && all_hints.fulltext_queries.is_empty()
+                            && all_hints.vector_queries.is_empty()
+                            && all_hints.trajectory_patterns.is_empty()
+                            && non_main_branch.is_none()
+                            && seg.zonemap.max_lsn > 0
+                            && seg.zonemap.max_lsn <= min_lsn_ex
+                        {
+                            continue;
+                        }
+                        let keep = if stmt_uses_bm25 || non_main_branch.is_some() {
                             true
                         } else if preserve_mixed_tenant_segs {
                             plan.hints
@@ -30280,7 +34455,7 @@ fn execute_select_leaf_inner(
                                 .as_ref()
                                 .is_none_or(|tid| seg.zonemap.may_match_trace(tid))
                         } else {
-                            segment_may_match(&seg.zonemap, &plan.hints, is_span_table)
+                            segment_may_match(&seg.zonemap, &plan.hints, span_seg_prune)
                         };
                         if keep {
                             kept.push(seg.clone());
@@ -30347,11 +34522,38 @@ fn execute_select_leaf_inner(
 
                 let lww_active =
                     eff_lww_bloom_hit && confirm_lww_active(&lww_candidate_segs, &memtable_snap);
+                if lww_active {
+                    if let Some(ref flag) = qctx.lww_scan_used {
+                        flag.store(true, AtomicOrdering::Release);
+                    }
+                    matching_segs = lww_candidate_segs;
+                } else if !stmt_uses_bm25
+                    && all_hints.fulltext_queries.is_empty()
+                    && all_hints.vector_queries.is_empty()
+                    && all_hints.trajectory_patterns.is_empty()
+                    && non_main_branch.is_none()
+                {
+                    if qctx.skip_memtable {
+                        memtable_snap.clear();
+                    }
+                    if let Some(min_lsn_ex) = qctx.min_lsn_exclusive {
+                        matching_segs.retain(|seg| {
+                            !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex)
+                        });
+                    }
+                    if let Some(max_lsn_inc) = qctx.max_lsn_inclusive {
+                        matching_segs.retain(|seg| {
+                            seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
+                        });
+                    }
+                    if qctx.min_lsn_exclusive.is_some() || qctx.max_lsn_inclusive.is_some() {
+                        plan.segments_scanned = matching_segs.len();
+                        plan.segments_pruned =
+                            plan.segments_total.saturating_sub(matching_segs.len());
+                    }
+                }
                 let raw_id_active =
                     raw_id_bloom_hit && confirm_raw_id_active(&matching_segs, &memtable_snap);
-                if lww_active {
-                    matching_segs = lww_candidate_segs;
-                }
                 (
                     matching_segs,
                     memtable_snap,
@@ -30362,42 +34564,63 @@ fn execute_select_leaf_inner(
             };
         let merkle_handle = merkle_handle_opt.as_ref().unwrap();
 
-        // Row-ID-aligned `.tidx` FST inverted index pushdown for `FROM spans` (`SEARCH_TEXT`,
-        // `ANY_ATTR_CONTAINS`, `CONTAINS`, `ILIKE`, `positionCaseInsensitive(...) > 0`, `OR` chains, `~*`)!
-        // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
-        // Bypassed when read-time LWW is active so tombstones/newer versions cannot be pruned out.
-        let fst_plan = if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
-            extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+        let (mut fst_cand_map, mut fst_part_map) = if legacy_traj_eval {
+            let fst_plan =
+                if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
+                    extract_fst_where_plan_excluding(
+                        stmt.where_clause.as_ref(),
+                        &no_prefilter_ext_cols,
+                    )
+                } else {
+                    FstPushdownPlan::default()
+                };
+            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?
         } else {
-            FstPushdownPlan::default()
+            (HashMap::new(), HashMap::new())
         };
-        let (fst_cand_map, fst_part_map) =
-            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
 
-        // Wave-2: ALWAYS run parallel `LightTrajSpan` columnar trajectory matcher FIRST (BEFORE entity
-        // rollup or span decoding!), short-circuit immediately on empty intersection, and push matching
-        // `trace_id IN (<tids>)` straight into `matching_segs` Bloom pruning + `try_vectorized_entity_rollup`!
+        // Wave-2: ALWAYS run parallel `LightTrajSpan` columnar trajectory matcher FIRST (BEFORE FST
+        // pruning, entity rollup, or span decoding!), short-circuit immediately on empty intersection,
+        // and push matching `trace_id IN (<tids>)` straight into `matching_segs` Bloom pruning +
+        // `try_vectorized_entity_rollup`!
         if !all_hints.trajectory_patterns.is_empty()
             && !lww_active
+            && (legacy_traj_eval || non_main_branch.is_none())
             && all_hints
                 .trajectory_patterns
                 .iter()
                 .any(|p| !ctx.trajectory_traces.contains_key(p))
         {
-            evaluate_trajectory_patterns_columnar(
+            let _ = evaluate_trajectory_patterns_columnar(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
+                traj_rls_policies,
+                &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 &mut ctx,
                 qctx,
+                !legacy_traj_eval,
             )?;
         }
         let traj_ready = all_hints
             .trajectory_patterns
             .iter()
             .all(|p| ctx.trajectory_traces.contains_key(p));
+        let traj_filter_ready = traj_ready || legacy_traj_eval;
+
+        if !legacy_traj_eval
+            && traj_ready
+            && !all_hints.trajectory_patterns.is_empty()
+            && is_span_table
+            && !stmt_uses_bm25
+            && !lww_active
+        {
+            matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
+            plan.segments_scanned = matching_segs.len();
+            plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+        }
 
         let conj_traj_tids: Option<HashSet<TraceId>> = if traj_ready
             && !all_hints.trajectory_patterns.is_empty()
@@ -30426,7 +34649,28 @@ fn execute_select_leaf_inner(
             plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
         }
 
+        // Row-ID-aligned `.tidx` FST inverted index pushdown for `FROM spans` (`SEARCH_TEXT`,
+        // `ANY_ATTR_CONTAINS`, `CONTAINS`, `ILIKE`, `positionCaseInsensitive(...) > 0`, `OR` chains, `~*`)!
+        // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
+        // Bypassed when read-time LWW is active or trajectory matching is still deferred so sibling
+        // spans in the same trace cannot be pruned out before trajectory evaluation.
+        if !legacy_traj_eval {
+            let fst_plan = if is_span_table
+                && stmt.joins.is_empty()
+                && !lww_active
+                && !stmt_uses_bm25
+                && traj_ready
+            {
+                extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+            } else {
+                FstPushdownPlan::default()
+            };
+            (fst_cand_map, fst_part_map) =
+                prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
+        }
+
         if entity_fast_eligible
+            && traj_filter_ready
             && let Some(ent_res) = try_vectorized_entity_rollup(
                 &stmt,
                 &matching_segs,
@@ -30454,7 +34698,8 @@ fn execute_select_leaf_inner(
             });
         // These scans filter rows before ARRAY JOIN expansion, FROM column renaming or outer
         // correlation are applied, so they only serve a plain span source.
-        let can_stream_spans = matches!(stmt.from, TableRef::Spans)
+        let can_stream_spans = non_main_branch.is_none()
+            && matches!(stmt.from, TableRef::Spans)
             && stmt.array_joins.is_empty()
             && stmt.from_column_aliases.is_empty()
             && !ctx.has_correlated_subqueries;
@@ -31791,10 +36036,12 @@ fn execute_select_leaf_inner(
             }
             matched_rows.sort_by_key(|(ts, _)| *ts);
             streamed_span_rows = Some(matched_rows.into_iter().map(|(_, r)| r).collect());
-        } else if matches!(stmt.from, TableRef::Spans)
+        } else if non_main_branch.is_none()
+            && matches!(stmt.from, TableRef::Spans)
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
+            && traj_filter_ready
             && stmt.joins.len() == 1
             && matches!(stmt.joins[0].table, TableRef::Spans)
             && matches!(stmt.joins[0].kind, JoinKind::Inner)
@@ -31817,10 +36064,12 @@ fn execute_select_leaf_inner(
             )?
         {
             return Ok(res);
-        } else if matches!(stmt.from, TableRef::Spans)
+        } else if non_main_branch.is_none()
+            && matches!(stmt.from, TableRef::Spans)
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
+            && traj_filter_ready
             && !stmt.joins.is_empty()
             && rls_policies.is_empty()
             && stmt.from_alias.is_some()
@@ -31845,7 +36094,7 @@ fn execute_select_leaf_inner(
             // `trace_id IN`, `start_time`, `attributes.<k>`, etc.) BEFORE `Span::decode_bin` whenever
             // `!lww_active && is_span_table && !stmt_uses_bm25` so 0..50 matching spans NEVER decode all 221k spans!
             let mut fb_filter_attrs: Vec<String> = Vec::new();
-            let fb_where_owned: Option<Expr> = if is_span_table && !lww_active && !stmt_uses_bm25 {
+            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 && traj_filter_ready {
                 if stmt.joins.is_empty() {
                     stmt.where_clause.clone()
                 } else if stmt
@@ -31858,15 +36107,34 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 }
+                } else {
+                    None
+                };
+            let fb_vec_pred = if fb_where_owned.is_some() {
+                extract_pushable_vec_pred_excluding(
+                    fb_where_owned.as_ref(),
+                    &mut fb_filter_attrs,
+                    Some(&ctx),
+                    &no_prefilter_ext_cols,
+                )
+            } else if is_span_table
+                && !lww_active
+                && !stmt_uses_bm25
+                && !traj_filter_ready
+                && !legacy_traj_eval
+                && stmt.joins.is_empty()
+                && no_prefilter_ext_cols.is_empty()
+            {
+                build_trajectory_prefilter(
+                    stmt.where_clause.as_ref(),
+                    &plan.hints,
+                    &mut fb_filter_attrs,
+                    &ctx,
+                )
+                .filter(|p| !vec_pred_references_col(p, "conversation_id"))
             } else {
                 None
             };
-            let fb_vec_pred = extract_pushable_vec_pred_excluding(
-                fb_where_owned.as_ref(),
-                &mut fb_filter_attrs,
-                Some(&ctx),
-                &no_prefilter_ext_cols,
-            );
             let mut fb_filter_mask = crate::storage::columnar_seg::ColMask::default();
             if let Some(ref vp) = fb_vec_pred {
                 collect_vec_pred_col_mask(vp, &mut fb_filter_mask);
@@ -31886,11 +36154,13 @@ fn execute_select_leaf_inner(
             let lww_filter_before_dedup = lww_active
                 && !(crate::engine::in_replicated_apply()
                     || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
-            let pre_where_core: Option<Expr> = if (!lww_active || lww_filter_before_dedup)
+            let pre_where_core: Option<Expr> = if non_main_branch.is_none()
+                && (!lww_active || lww_filter_before_dedup)
                 && is_span_table
                 && stmt.joins.is_empty()
                 && stmt.array_joins.is_empty()
                 && !stmt_uses_bm25
+                && traj_filter_ready
             {
                 extract_core_span_pre_where(
                     stmt.where_clause.as_ref(),
@@ -31901,6 +36171,15 @@ fn execute_select_leaf_inner(
                 None
             };
             let lww_filtered = lww_active && pre_where_core.is_some();
+            // When the WHERE clause constrains `span_id` (or `id`) to an exact canonical 16-hex
+            // literal and no raw non-canonical IDs exist, scan only rows with that `span_id`:
+            // `Span::lww_key()` includes `span_id`, so no row with a different `span_id` can ever
+            // shadow or be shadowed by a matching row.
+            let lww_span_id_eq = if lww_filtered && !raw_id_bloom_hit {
+                extract_positive_span_id_eq(pre_where_core.as_ref(), &no_prefilter_ext_cols)
+            } else {
+                None
+            };
             let passes_pre_where = |sp: &Span| {
                 pre_where_core.as_ref().is_none_or(|w| {
                     eval_bool(w, &span_to_row_with_exts(sp, &span_extensions), &ctx)
@@ -31930,6 +36209,55 @@ fn execute_select_leaf_inner(
                         }
                         qctx.reserve_memory(512 + sp.output_text.len())?;
                         insert_span_lww(&mut dedup, seg_order, sp);
+                    }
+                } else if let Some(target_sid) = lww_span_id_eq
+                    && !seg.is_cold_remote()
+                {
+                    let mut sid_mask = crate::storage::columnar_seg::ColMask::default();
+                    sid_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+                    let proj = seg.read_projected_columns(sid_mask)?;
+                    if let Some(sids) = proj.span_ids.as_deref() {
+                        let has_del = seg.deleted_row_count() > 0;
+                        let n = (seg.zonemap.row_count as usize).min(sids.len());
+                        let mut matched_rows: Vec<u32> = Vec::new();
+                        for (ri, &sid) in sids.iter().enumerate().take(n) {
+                            if sid == target_sid && !(has_del && seg.is_row_deleted(ri)) {
+                                matched_rows.push(ri as u32);
+                            }
+                        }
+                        for chunk in matched_rows.chunks(256) {
+                            qctx.check()?;
+                            for sp in seg.read_spans_at_rows(chunk)? {
+                                qctx.check()?;
+                                let keep = passes_pre_where(&sp);
+                                qctx.reserve_memory(insert_span_lww_filtered(
+                                    &mut filtered_dedup,
+                                    seg_order,
+                                    std::borrow::Cow::Owned(sp),
+                                    keep,
+                                ))?;
+                            }
+                        }
+                    } else {
+                        seg.for_each_row_group_filtered(
+                            |_| true,
+                            |batch| {
+                                qctx.check()?;
+                                for sp in batch {
+                                    if sp.span_id != target_sid {
+                                        continue;
+                                    }
+                                    let keep = passes_pre_where(&sp);
+                                    qctx.reserve_memory(insert_span_lww_filtered(
+                                        &mut filtered_dedup,
+                                        seg_order,
+                                        std::borrow::Cow::Owned(sp),
+                                        keep,
+                                    ))?;
+                                }
+                                Ok(true)
+                            },
+                        )?;
                     }
                 } else if is_span_table
                     && !stmt_uses_bm25
@@ -31967,7 +36295,11 @@ fn execute_select_leaf_inner(
                         |rg| {
                             lww_active
                                 || stmt_uses_bm25
-                                || row_group_may_match(rg, &plan.hints, is_span_table)
+                                || row_group_may_match(
+                                    rg,
+                                    &plan.hints,
+                                    is_span_table && traj_filter_ready,
+                                )
                         },
                         |batch| {
                             qctx.check()?;
@@ -31997,6 +36329,11 @@ fn execute_select_leaf_inner(
                 if !stmt_uses_bm25
                     && let Some(tid) = &plan.hints.trace_id
                     && sp.trace_id != *tid
+                {
+                    continue;
+                }
+                if let Some(target_sid) = lww_span_id_eq
+                    && sp.span_id != target_sid
                 {
                     continue;
                 }
@@ -32034,6 +36371,22 @@ fn execute_select_leaf_inner(
         }
     }
 
+    if let Some(ref br_name) = non_main_branch {
+        let br_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let view = db.branches.resolve_branch_view(
+            br_name,
+            &br_tenant,
+            &loaded_spans,
+            preloaded_scores.as_deref().unwrap_or(&[]),
+        )?;
+        loaded_spans = view.spans;
+        loaded_spans.sort_by_key(|a| (a.start_ns, a.step_index));
+        if preloaded_scores.is_some() {
+            preloaded_scores = Some(view.evals);
+        }
+    }
+
     // Rebalance ownership filter (`TRA-18`): when the coordinator sent an exclusion header, drop
     // spans and preloaded scores whose canonical `trace_id` now routes to the new shard, so this
     // source shard does not return rows for traces the new shard also holds.
@@ -32058,14 +36411,28 @@ fn execute_select_leaf_inner(
         );
     if derived_span_rollup_rls {
         let mut invisible_traces: HashSet<TraceId> = HashSet::new();
-        loaded_spans.retain(|sp| {
-            let row = span_to_row(sp);
-            let ok = row_satisfies_rls(&row, &span_rls_policies);
-            if !ok {
+        let mut kept: Vec<Span> = Vec::with_capacity(loaded_spans.len());
+        for mut sp in loaded_spans {
+            if !legacy_traj_eval {
+                let defer_policy = span_policy_needs_payload
+                    || deferred_policy_value(&sp, &span_rls_policies, &span_extensions);
+                if defer_policy
+                    && let Some(ref mh) = merkle_handle_opt
+                {
+                    let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, mh)?;
+                    if hbytes > 0 {
+                        qctx.reserve_memory(hbytes)?;
+                    }
+                }
+            }
+            let row = span_to_row(&sp);
+            if row_satisfies_rls(&row, &span_rls_policies) {
+                kept.push(sp);
+            } else {
                 invisible_traces.insert(sp.trace_id);
             }
-            ok
-        });
+        }
+        loaded_spans = kept;
         if let Some(ref mut sc_list) = preloaded_scores {
             let allowed_traces: HashSet<TraceId> =
                 loaded_spans.iter().map(|s| s.trace_id).collect();
@@ -32091,7 +36458,57 @@ fn execute_select_leaf_inner(
             .cloned()
             .collect();
         if !missing.is_empty() {
-            evaluate_trajectory_patterns_over_spans(&missing, &loaded_spans, &mut ctx)?;
+            if !legacy_traj_eval {
+                let mut traj_prefilter_attrs: Vec<String> = Vec::new();
+                let traj_prefilter = build_trajectory_prefilter(
+                    stmt.where_clause.as_ref(),
+                    &plan.hints,
+                    &mut traj_prefilter_attrs,
+                    &ctx,
+                );
+                let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
+                let needs_attr_hydrate = |sp: &Span| -> bool {
+                    traj_prefilter_attrs.iter().any(|k| {
+                        sp.attributes
+                            .get(k)
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|v| {
+                                v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                    || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                            })
+                    })
+                };
+                if let Some(ref mh) = merkle_handle_opt {
+                    for sp in &mut loaded_spans {
+                        let hydrate_for_rls = check_span_rls
+                            && (span_policy_needs_payload
+                                || deferred_policy_value(sp, &span_rls_policies, &span_extensions));
+                        if hydrate_for_rls || needs_attr_hydrate(sp) {
+                            let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
+                            if hbytes > 0 {
+                                qctx.reserve_memory(hbytes)?;
+                            }
+                        }
+                    }
+                }
+                let visible_spans: Vec<&Span> = loaded_spans
+                    .iter()
+                    .filter(|sp| {
+                        let rls_ok = !check_span_rls || {
+                            let row = span_to_row_with_exts(sp, &span_extensions);
+                            row_satisfies_rls(&row, &span_rls_policies)
+                        };
+                        rls_ok
+                            && traj_prefilter
+                                .as_ref()
+                                .is_none_or(|p| eval_vec_pred_span(p, sp))
+                    })
+                    .collect();
+                evaluate_trajectory_patterns_over_spans(&missing, &visible_spans, &mut ctx)?;
+            } else {
+                let all_refs: Vec<&Span> = loaded_spans.iter().collect();
+                evaluate_trajectory_patterns_over_spans(&missing, &all_refs, &mut ctx)?;
+            }
         }
     }
 
@@ -32475,10 +36892,12 @@ fn execute_select_leaf_inner(
                     );
                 // Zero-RowMap fast aggregation path over `EvalLsmStore::aggregate_scores_filtered`!
                 if !score_stat_empty
+                    && non_main_branch.is_none()
                     && qctx.exclude_migrated_ring.is_none()
                     && all_where_pushed
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
+                    && !select_has_row_multiplying_func(&stmt)
                     && rls_policies.is_empty()
                     && span_rls_policies.is_empty()
                     && !stmt.distinct
@@ -32508,8 +36927,10 @@ fn execute_select_leaf_inner(
                     });
                 let mut eff_filter = score_filter;
                 if all_where_pushed
+                    && non_main_branch.is_none()
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
+                    && !select_has_row_multiplying_func(&stmt)
                     && rls_policies.is_empty()
                     && span_rls_policies.is_empty()
                     && !has_agg_proj
@@ -32531,6 +36952,12 @@ fn execute_select_leaf_inner(
                 } else {
                     guard.eval_lsm.query_scores_filtered(&eff_filter)?
                 };
+                if let Some(ref br_name) = non_main_branch {
+                    let br_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                        .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                    let view = db.branches.resolve_branch_view(br_name, &br_tenant, &[], &scores)?;
+                    scores = view.evals;
+                }
                 if let Some(ref ex) = qctx.exclude_migrated_ring {
                     scores.retain(|s| !ex.should_exclude_trace_id(&s.trace_id));
                 }
@@ -33451,11 +37878,12 @@ fn execute_select_leaf_inner(
             let low = view_name.to_ascii_lowercase();
             if low == "__dual__" {
                 (Vec::new(), vec![BTreeMap::new()])
-            } else if let Some((cols, rows, col_types)) = ctes.get(&low) {
-                ctx.bind_subscript_types_map(
-                    col_types,
-                    stmt.from_alias.as_deref().or(Some(view_name.as_str())),
-                );
+            } else if let Some((cols, rows, col_types, sort_types)) = ctes.get(&low) {
+                let qual = stmt.from_alias.as_deref().or(Some(view_name.as_str()));
+                ctx.bind_subscript_types_map(col_types, qual);
+                if !join_exact_int_agg_legacy() {
+                    ctx.bind_wide_sort_types_map(sort_types, qual);
+                }
                 (cols.clone(), rows.clone())
             } else if let Some(mv_def) = db
                 .mv_catalog()
@@ -33757,6 +38185,7 @@ fn execute_select_leaf_inner(
                 if !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
+                    && !select_has_row_multiplying_func(&stmt)
                     && stmt.sample.is_none()
                     && !stmt.distinct
                     && !stmt.with_rollup
@@ -33765,6 +38194,7 @@ fn execute_select_leaf_inner(
                     && !stmt.projections.is_empty()
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                 {
@@ -33805,6 +38235,7 @@ fn execute_select_leaf_inner(
                             apply_final,
                             fast_preds_slice,
                             &stmt,
+                            &ctx,
                             qctx,
                             start,
                         )? {
@@ -33815,6 +38246,7 @@ fn execute_select_leaf_inner(
                 if !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
+                    && !select_has_row_multiplying_func(&stmt)
                     && all_where_pushed
                     && stmt.having.is_none()
                     && stmt.sample.is_none()
@@ -33825,6 +38257,7 @@ fn execute_select_leaf_inner(
                     && !stmt.projections.is_empty()
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && let Some(sub_res) = try_execute_ctseg_substr_group_agg(
@@ -33861,6 +38294,7 @@ fn execute_select_leaf_inner(
                     && stmt.projections.len() == 1
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && let SelectItem::Expr {
@@ -34109,12 +38543,16 @@ fn execute_select_leaf_inner(
                                         }
                                     }
                                 }
+                                let (_, seg_pruned, seg_scanned) = db
+                                    .custom_tables()
+                                    .explain_segment_counts(&actual_name, &ct_preds, apply_final)
+                                    .unwrap_or((1, 0, 1));
                                 return Ok(QueryResult {
                                     columns: vec![out_col_name],
                                     rows: out_rows,
                                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                                    segments_scanned: 1,
-                                    segments_pruned: 0,
+                                    segments_scanned: seg_scanned,
+                                    segments_pruned: seg_pruned,
                                     text_output: None,
                                     extra_json: None,
                                 });
@@ -34128,6 +38566,7 @@ fn execute_select_leaf_inner(
                 if !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
+                    && !select_has_row_multiplying_func(&stmt)
                     && all_where_pushed
                     && stmt.group_by.is_empty()
                     && stmt.group_by_exprs.is_empty()
@@ -34159,6 +38598,7 @@ fn execute_select_leaf_inner(
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
                     && stmt.time_travel.is_none()
+                    && stmt.branch.is_none()
                     && stmt.joins[0].time_travel.is_none()
                     && stmt.array_joins.is_empty()
                     && stmt.group_by.is_empty()
@@ -34173,6 +38613,7 @@ fn execute_select_leaf_inner(
                     && stmt.set_ops.is_empty()
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && stmt.projections.len() == 1
@@ -34227,6 +38668,7 @@ fn execute_select_leaf_inner(
                     })
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && !stmt.projections.is_empty()
@@ -34265,6 +38707,7 @@ fn execute_select_leaf_inner(
                     && stmt.limit_by.is_none()
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && !stmt.projections.is_empty()
@@ -34702,6 +39145,7 @@ fn execute_select_leaf_inner(
                     && !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
+                    && !select_has_row_multiplying_func(&stmt)
                     && stmt.order_by.is_empty()
                     && stmt.group_by.is_empty()
                     && stmt.group_by_exprs.is_empty()
@@ -34721,6 +39165,7 @@ fn execute_select_leaf_inner(
                     && !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
+                    && !select_has_row_multiplying_func(&stmt)
                     && !stmt.order_by.is_empty()
                     && stmt.order_by.len() <= 4
                     && stmt.group_by.is_empty()
@@ -34798,6 +39243,14 @@ fn execute_select_leaf_inner(
                 };
                 if all_where_pushed && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
                     streamed_where_applied = true;
+                }
+                if let Ok((total, pruned, scanned)) = db
+                    .custom_tables()
+                    .explain_segment_counts(&actual_name, &ct_preds, apply_final)
+                {
+                    plan.segments_total = total;
+                    plan.segments_pruned = pruned;
+                    plan.segments_scanned = scanned;
                 }
                 if schema.allow_extra_columns {
                     let declared: HashSet<String> = cols.iter().cloned().collect();
@@ -35184,6 +39637,11 @@ fn execute_select_leaf_inner(
         (v_res.columns.clone(), rows)
     } else if let TableRef::Subquery(ref sub) = stmt.from {
         let raw_sub_types = infer_select_subscript_types(db, sub, ctes, 0);
+        let mut raw_sub_sort_types = if join_exact_int_agg_legacy() {
+            HashMap::new()
+        } else {
+            infer_select_sort_types(db, sub, ctes, 0).1
+        };
         let mut sub_res = execute_select_with_ctes_depth(
             db,
             sub.clone(),
@@ -35194,12 +39652,25 @@ fn execute_select_leaf_inner(
             qctx,
             depth + 1,
         )?;
+        if !raw_sub_sort_types.is_empty() {
+            refine_sort_types_with_rows(
+                &mut raw_sub_sort_types,
+                &sub_res.columns,
+                &sub_res.rows,
+            );
+        }
         let sub_types = remap_col_types_with_aliases(
             &raw_sub_types,
             &sub_res.columns,
             &stmt.from_column_aliases,
         );
+        let sub_sort_types = remap_sort_types_with_aliases(
+            &raw_sub_sort_types,
+            &sub_res.columns,
+            &stmt.from_column_aliases,
+        );
         ctx.bind_subscript_types_map(&sub_types, stmt.from_alias.as_deref());
+        ctx.bind_wide_sort_types_map(&sub_sort_types, stmt.from_alias.as_deref());
         apply_column_aliases_to_result(
             &mut sub_res,
             &stmt.from_column_aliases,
@@ -36133,6 +40604,7 @@ fn execute_select_leaf_inner(
             from_alias: None,
             from_column_aliases: jc.column_aliases.clone(),
             time_travel: jc.time_travel.clone(),
+            branch: None,
             joins: Vec::new(),
             array_joins: Vec::new(),
             sample: None,
@@ -36159,6 +40631,14 @@ fn execute_select_leaf_inner(
         } else {
             HashMap::new()
         };
+        let mut right_sort_types = if !join_exact_int_agg_legacy()
+            && jc.column_aliases.is_empty()
+            && matches!(jc.table, TableRef::Subquery(_) | TableRef::MaterializedView(_))
+        {
+            infer_select_sort_types(db, &sub_sel, ctes, 0).1
+        } else {
+            HashMap::new()
+        };
         let r_res = execute_select_with_ctes_depth(
             db,
             Box::new(sub_sel),
@@ -36169,7 +40649,10 @@ fn execute_select_leaf_inner(
             qctx,
             depth + 1,
         )?;
-        if !right_subscript_types.is_empty() {
+        if !right_sort_types.is_empty() {
+            refine_sort_types_with_rows(&mut right_sort_types, &r_res.columns, &r_res.rows);
+        }
+        if !right_subscript_types.is_empty() || !right_sort_types.is_empty() {
             let r_qualifier: Option<String> = jc.alias.clone().or_else(|| {
                 jc.table_raw_name
                     .as_deref()
@@ -36182,6 +40665,7 @@ fn execute_select_leaf_inner(
                     })
             });
             ctx.bind_subscript_types_map(&right_subscript_types, r_qualifier.as_deref());
+            ctx.bind_wide_sort_types_map(&right_sort_types, r_qualifier.as_deref());
         }
         let r_cols = r_res.columns;
         let r_rows: Vec<RowMap> = r_res
@@ -36221,7 +40705,12 @@ fn execute_select_leaf_inner(
         let mut expanded = Vec::with_capacity(source_rows.len());
         for row in source_rows {
             qctx.check()?;
+            let mark = eval_thread_charged();
             let arr_val = eval_expr(&aj.expr, &row, &ctx);
+            let _release_arr = EvalMemReleaseGuard::new(&ctx, eval_thread_charged().saturating_sub(mark));
+            if let Some(err) = ctx.take_eval_error() {
+                return Err(err);
+            }
             let elems = json_to_array_elements(&arr_val);
             if elems.is_empty() {
                 if aj.left {
@@ -36400,10 +40889,15 @@ fn expand_scalar_array_joins(
         if let Some(qc) = qctx {
             qc.check()?;
         }
+        let mark = eval_thread_charged();
         let arrays: Vec<Vec<JsonValue>> = slots
             .iter()
             .map(|(_, inner)| json_to_array_elements(&eval_expr(inner, &row, ctx)))
             .collect();
+        let _release_arr = EvalMemReleaseGuard::new(ctx, eval_thread_charged().saturating_sub(mark));
+        if let Some(err) = ctx.take_eval_error() {
+            return Err(err);
+        }
         let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
         for i in 0..len {
             let mut r = row.clone();
@@ -36718,8 +41212,13 @@ impl<'a> QueryScratch<'a> {
     }
 
     pub(crate) fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if is_in_replicated_apply() {
+            return Ok(());
+        }
         self.ctx.reserve_memory(bytes)?;
-        self.bytes = self.bytes.saturating_add(bytes);
+        if self.ctx.max_memory_bytes > 0 && bytes > 0 {
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
         Ok(())
     }
 }
@@ -36946,14 +41445,32 @@ fn finish_select(
             };
             match try_filter_rows_with_expr_vm(&eff_w, source_rows) {
                 Ok(vm_filtered) => vm_filtered,
-                Err(fallback_rows) => fallback_rows
-                    .into_iter()
-                    .filter(|row| eval_bool(&eff_w, row, ctx))
-                    .collect(),
+                Err(fallback_rows) => {
+                    // `agg_row_check` checks cancel/deadline every `EVAL_CHECK_STRIDE` (256)
+                    // rows outside replicated apply (same as the earlier `idx & 255` probe)
+                    // and also surfaces pending eval errors and thread-local limits.
+                    let mut kept = Vec::new();
+                    for (idx, row) in fallback_rows.into_iter().enumerate() {
+                        agg_row_check(idx, ctx, qctx)?;
+                        if eval_bool(&eff_w, &row, ctx) {
+                            kept.push(row);
+                        } else if let Some(err) = ctx.take_eval_error() {
+                            return Err(err);
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                    if let Some(err) = ctx.take_eval_error() {
+                        return Err(err);
+                    }
+                    kept
+                }
             }
         }
         None => source_rows,
     };
+    if let Some(err) = ctx.take_eval_error() {
+        return Err(err);
+    }
 
     filtered = expand_scalar_array_joins(&mut stmt, filtered, ctx, qctx)?;
     let ranked = rank_fusion::prepare(&stmt, &mut filtered, ctx, qctx)?;
@@ -36968,10 +41485,29 @@ fn finish_select(
         });
 
     let has_window = stmt_has_window(&stmt);
+    if stmt.distinct && has_window && !legacy_order_by_window_apply() {
+        for ob in &stmt.order_by {
+            if let Some(ref oe) = ob.expr
+                && expr_contains_window(oe)
+            {
+                let in_select = stmt.projections.iter().any(|p| match p {
+                    SelectItem::Expr { expr, .. } => expr == oe,
+                    _ => false,
+                });
+                if !in_select {
+                    return Err(DbError::InvalidArgument(
+                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
     if has_window && !has_agg {
-        compute_window_columns(&stmt, &mut filtered, ctx, qctx)?;
+        compute_window_columns(&stmt, &mut filtered, ctx, qctx, false)?;
     }
 
+    let mut proj_scratch = qctx.map(QueryScratch::new);
     let (columns, mut result_rows): (Vec<String>, Vec<ProjectedRow>) =
         if has_agg {
             let (cols, mut agg_rows) = execute_aggregation(&stmt, &filtered, ctx, qctx)?;
@@ -36980,7 +41516,7 @@ fn finish_select(
                     .iter_mut()
                     .map(|(_, _, sa)| std::mem::take(sa))
                     .collect();
-                compute_window_columns(&stmt, &mut sort_envs, ctx, qctx)?;
+                compute_window_columns(&stmt, &mut sort_envs, ctx, qctx, true)?;
                 // Map projection items back to exact positional column slots.
                 let mut win_proj_slots: Vec<(usize, &Expr, String, bool)> = Vec::new();
                 let mut col_cursor = 0usize;
@@ -36999,6 +41535,14 @@ fn finish_select(
                         }
                     }
                 }
+                let win_ord_exprs: Vec<&Expr> = if legacy_order_by_window_apply() {
+                    Vec::new()
+                } else {
+                    stmt.order_by
+                        .iter()
+                        .filter_map(|ob| ob.expr.as_ref().filter(|oe| expr_contains_window(oe)))
+                        .collect()
+                };
                 for ((vals, pa, sa), mut env) in agg_rows.iter_mut().zip(sort_envs) {
                     for &(slot, wexpr, ref cname, is_explicit) in &win_proj_slots {
                         let rewritten = replace_agg_subexprs_with_cached(wexpr, &env);
@@ -37013,6 +41557,11 @@ fn finish_select(
                             pa.entry(cname.clone()).or_insert_with(|| v.clone());
                             env.entry(cname.clone()).or_insert(v);
                         }
+                    }
+                    for &oe in &win_ord_exprs {
+                        let rewritten = replace_agg_subexprs_with_cached(oe, &env);
+                        let v = eval_expr(&rewritten, &env, ctx);
+                        env.insert(format!("__win_ord_{oe:?}"), v);
                     }
                     *sa = env;
                 }
@@ -37058,8 +41607,11 @@ fn finish_select(
                             p2.insert(cname.clone(), arr[i].clone());
                             s2.insert(cname.clone(), arr[i].clone());
                         }
-                        if let Some(qc) = qctx {
-                            qc.reserve_memory(128)?;
+                        if let Some(ref mut sc) = proj_scratch {
+                            let row_bytes = 128usize.saturating_add(
+                                v2.iter().map(json_value_mem_bytes).sum::<usize>(),
+                            );
+                            sc.reserve(row_bytes)?;
                         }
                         expanded.push((v2, p2, s2));
                     }
@@ -37067,7 +41619,14 @@ fn finish_select(
                 (cols, expanded)
             }
         } else {
-            execute_projection_with_source(&stmt, &default_cols, filtered, ctx, qctx)?
+            execute_projection_with_source_budgeted(
+                &stmt,
+                &default_cols,
+                filtered,
+                ctx,
+                qctx,
+                proj_scratch.as_mut(),
+            )?
         };
 
     if stmt.distinct {
@@ -38013,6 +42572,318 @@ fn in_subquery_matches(
 }
 
 #[inline]
+fn is_tuple_expr(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("TUPLE"))
+}
+
+#[inline]
+fn tuple_expr_arity(expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") && args.len() > 1 => {
+            Some(args.len())
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn legacy_tuple_in_apply() -> bool {
+    crate::cluster::apply_level::legacy_tuple_in_active()
+}
+
+/// Exact SQL 3-valued equality (`Some(true)` = equal, `Some(false)` = unequal, `None` = UNKNOWN).
+/// When `tuple_mode` is true or either operand is a `TUPLE(...)` constructor, compares tuples
+/// element-by-element per SQL standard 3VL: any non-NULL pair that differs yields `Some(false)`,
+/// all pairs non-NULL and equal yields `Some(true)`, otherwise `None` (UNKNOWN).
+fn sql_eq_3vl(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    lhs_expr: &Expr,
+    rhs_expr: &Expr,
+    tuple_mode: bool,
+    ctx: &EvalContext,
+) -> Option<bool> {
+    if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+        return None;
+    }
+    let treat_as_tuple = tuple_mode || is_tuple_expr(lhs_expr) || is_tuple_expr(rhs_expr);
+    if treat_as_tuple
+        && let (JsonValue::Array(la), JsonValue::Array(ra)) = (lv, rv)
+    {
+        return tuple_elems_eq_3vl(la, ra, lhs_expr, rhs_expr, ctx);
+    }
+    if ctx.normalize_otel_trace_id
+        && matches!((lv, rv), (JsonValue::String(_), JsonValue::String(_)))
+        && (expr_is_trace_id_col(lhs_expr) || expr_is_trace_id_col(rhs_expr))
+    {
+        return Some(trace_id_json_eq(lv, rv));
+    }
+    let literal = match (lv, rv) {
+        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(lhs_expr).is_some() => {
+            Some((s, b))
+        }
+        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(rhs_expr).is_some() => {
+            Some((s, b))
+        }
+        _ => None,
+    };
+    if let Some((s, b)) = literal {
+        let text = if *b { "true" } else { "false" };
+        return Some(s.eq_ignore_ascii_case(text));
+    }
+    let is_ts = (matches!(lv, JsonValue::String(_)) || matches!(rv, JsonValue::String(_)))
+        && (expr_is_timestamp_col(lhs_expr) || expr_is_timestamp_col(rhs_expr));
+    let ord = compare_sql(lv, rv, is_ts, Some((lhs_expr, rhs_expr)), ctx)?;
+    Some(ord == Ordering::Equal)
+}
+
+fn tuple_elems_eq_3vl(
+    la: &[JsonValue],
+    ra: &[JsonValue],
+    lhs_expr: &Expr,
+    rhs_expr: &Expr,
+    ctx: &EvalContext,
+) -> Option<bool> {
+    if la.len() != ra.len() {
+        return Some(false);
+    }
+    let lhs_args = match lhs_expr {
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => {
+            Some(args.as_slice())
+        }
+        _ => None,
+    };
+    let rhs_args = match rhs_expr {
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => {
+            Some(args.as_slice())
+        }
+        _ => None,
+    };
+    let fallback_null = Expr::Literal(Literal::Null);
+    let mut has_unknown = false;
+    for (i, (l_el, r_el)) in la.iter().zip(ra.iter()).enumerate() {
+        if matches!(l_el, JsonValue::Null) || matches!(r_el, JsonValue::Null) {
+            has_unknown = true;
+            continue;
+        }
+        let l_e = lhs_args.and_then(|a| a.get(i)).unwrap_or(&fallback_null);
+        let r_e = rhs_args.and_then(|a| a.get(i)).unwrap_or(&fallback_null);
+        match sql_eq_3vl(l_el, r_el, l_e, r_e, false, ctx) {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => has_unknown = true,
+        }
+    }
+    if has_unknown { None } else { Some(true) }
+}
+
+#[cfg(test)]
+type TupleScanMidCancel = (usize, Arc<AtomicBool>, Arc<AtomicUsize>);
+
+#[cfg(test)]
+thread_local! {
+    /// Deterministic test hook: `(trigger_iter, cancel_flag, iters_seen)`.
+    /// Flips `cancel_flag` after `trigger_iter` inner fallback iterations inside
+    /// `eval_tuple_in_subquery` so tests prove mid-scan cancellation without timing flakes.
+    static TUPLE_SCAN_MID_CANCEL: std::cell::RefCell<Option<TupleScanMidCancel>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn note_tuple_scan_iter_for_test() {
+    #[cfg(test)]
+    TUPLE_SCAN_MID_CANCEL.with(|cell| {
+        if let Some((trigger, ref cancel, ref seen)) = *cell.borrow() {
+            let n = seen.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            if n >= trigger {
+                cancel.store(true, AtomicOrdering::Relaxed);
+            }
+        }
+    });
+}
+
+fn eval_tuple_in_subquery(
+    lhs_expr: &Expr,
+    lhs_val: &JsonValue,
+    tset: &TupleSubquerySet,
+    negated: bool,
+    ctx: &EvalContext,
+) -> JsonValue {
+    if tset.is_empty {
+        return JsonValue::Bool(negated);
+    }
+    let JsonValue::Array(la) = lhs_val else {
+        if matches!(lhs_val, JsonValue::Null) {
+            return JsonValue::Null;
+        }
+        return JsonValue::Bool(negated);
+    };
+    // SELECT leaves now always carry `extras.qctx`, so the level-1 worker flags alone no longer
+    // keep replicated apply away from local cancel/deadline checks. `skip_eval_budget_active`
+    // also covers level-2 replicated apply on this thread and on its scoped pool workers.
+    let in_replicated = crate::cluster::apply_level::capture_apply_context().is_active()
+        || crate::cluster::apply_level::skip_eval_budget_active();
+    let qctx = if in_replicated {
+        None
+    } else {
+        ctx.extras.as_deref().and_then(|e| e.qctx.as_ref())
+    };
+    let check_qctx = |idx: usize| -> bool {
+        if (idx & 255) == 0
+            && let Some(qc) = qctx
+            && let Err(err) = qc.check()
+        {
+            ctx.record_eval_error(err);
+            return false;
+        }
+        true
+    };
+    let lhs_has_null = la.iter().any(|v| matches!(v, JsonValue::Null));
+    let lhs_has_nested_array = la.iter().any(|v| matches!(v, JsonValue::Array(_)));
+    let fallback_null = Expr::Literal(Literal::Null);
+    if !lhs_has_null {
+        let lhs_tid_pos = tuple_trace_id_positions(lhs_expr, ctx);
+        if !lhs_has_nested_array && tset.trace_id_positions == lhs_tid_pos {
+            let lkey: Vec<TypedGroupKey> = la
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    to_tuple_group_key(v, lhs_tid_pos.get(i).copied().unwrap_or(false))
+                })
+                .collect();
+            if tset.non_null_set.contains(&lkey) {
+                return JsonValue::Bool(!negated);
+            }
+        }
+        let mut has_unknown = false;
+        if lhs_has_nested_array || tset.needs_coercible_non_null_scan(la, lhs_expr, ctx) {
+            for (idx, r) in tset.non_null_rows.iter().enumerate() {
+                note_tuple_scan_iter_for_test();
+                if !check_qctx(idx) {
+                    return JsonValue::Null;
+                }
+                match tuple_elems_eq_3vl(la, r, lhs_expr, &fallback_null, ctx) {
+                    Some(true) => return JsonValue::Bool(!negated),
+                    Some(false) => {}
+                    None => has_unknown = true,
+                }
+            }
+        }
+        if has_unknown {
+            return JsonValue::Null;
+        }
+        for (idx, r) in tset.null_rows.iter().enumerate() {
+            note_tuple_scan_iter_for_test();
+            if !check_qctx(idx) {
+                return JsonValue::Null;
+            }
+            if tuple_elems_eq_3vl(la, r, lhs_expr, &fallback_null, ctx).is_none() {
+                return JsonValue::Null;
+            }
+        }
+        return JsonValue::Bool(negated);
+    }
+    // `lhs` contains at least one NULL: no candidate row can match as TRUE, so any
+    // candidate row yielding UNKNOWN immediately determines the 3VL result is NULL.
+    for (idx, r) in tset.non_null_rows.iter().enumerate() {
+        note_tuple_scan_iter_for_test();
+        if !check_qctx(idx) {
+            return JsonValue::Null;
+        }
+        if tuple_elems_eq_3vl(la, r, lhs_expr, &fallback_null, ctx).is_none() {
+            return JsonValue::Null;
+        }
+    }
+    for (idx, r) in tset.null_rows.iter().enumerate() {
+        note_tuple_scan_iter_for_test();
+        if !check_qctx(idx) {
+            return JsonValue::Null;
+        }
+        if tuple_elems_eq_3vl(la, r, lhs_expr, &fallback_null, ctx).is_none() {
+            return JsonValue::Null;
+        }
+    }
+    JsonValue::Bool(negated)
+}
+
+fn eval_in_subquery_lazy<F>(
+    lhs: &Expr,
+    eval_lhs: F,
+    subquery: &SelectStmt,
+    negated: bool,
+    row: &RowMap,
+    ctx: &EvalContext,
+) -> Result<JsonValue>
+where
+    F: FnOnce() -> Result<JsonValue>,
+{
+    let key = format!("{subquery:?}");
+    if let Some(tset) = ctx.tuple_in_subqueries.get(&key) {
+        if tset.is_empty {
+            return Ok(JsonValue::Bool(negated));
+        }
+        let lhs_val = eval_lhs()?;
+        return Ok(eval_tuple_in_subquery(lhs, &lhs_val, tset, negated, ctx));
+    }
+    let dyn_set;
+    let set = if let Some(s) = ctx.in_subqueries.get(&key) {
+        s
+    } else if ctx.has_correlated_subqueries {
+        let rows = match eval_correlated_subquery_rows(subquery, row, ctx, None) {
+            Ok(r) => r,
+            Err(err) => {
+                ctx.record_eval_error(err);
+                return Ok(JsonValue::Null);
+            }
+        };
+        if rows.is_empty() {
+            return Ok(JsonValue::Bool(negated));
+        }
+        if !legacy_tuple_in_apply()
+            && (rows.iter().any(|r| r.len() > 1) || is_tuple_expr(lhs))
+        {
+            let lhs_val = eval_lhs()?;
+            let expected_arity = tuple_expr_arity(lhs).or(match &lhs_val {
+                JsonValue::Array(a) if a.len() > 1 => Some(a.len()),
+                _ => None,
+            });
+            let tid_pos = tuple_trace_id_positions(lhs, ctx);
+            let tset = TupleSubquerySet::from_rows_with_arity(rows, expected_arity, tid_pos);
+            return Ok(eval_tuple_in_subquery(lhs, &lhs_val, &tset, negated, ctx));
+        }
+        let mut s = HashSet::new();
+        for r in rows {
+            if r.len() == 1 {
+                s.insert(to_group_key(&r[0]));
+            } else if r.len() > 1 {
+                s.insert(to_group_key(&JsonValue::Array(r)));
+            }
+        }
+        dyn_set = s;
+        &dyn_set
+    } else {
+        ctx.record_eval_error(DbError::InvalidArgument(
+            "subquery was not precomputed and cannot be evaluated in this context".into(),
+        ));
+        return Ok(JsonValue::Null);
+    };
+    if set.is_empty() {
+        return Ok(JsonValue::Bool(negated));
+    }
+    let lhs_val = eval_lhs()?;
+    if matches!(lhs_val, JsonValue::Null) {
+        return Ok(JsonValue::Null);
+    }
+    if in_subquery_matches(ctx, &key, set, lhs, &lhs_val) {
+        Ok(JsonValue::Bool(!negated))
+    } else if set.contains(&TypedGroupKey::Null) {
+        Ok(JsonValue::Null)
+    } else {
+        Ok(JsonValue::Bool(negated))
+    }
+}
+
+#[inline]
 fn extras_force_numeric(ctx: &EvalContext) -> bool {
     ctx.extras
         .as_ref()
@@ -38175,6 +43046,40 @@ fn resolve_subscript_expr_type(expr: &Expr, ctx: &EvalContext) -> Option<CustomC
                 .cloned()
         }
         Expr::Cast { target_type, .. } => CustomColType::parse_ch_type(target_type).ok(),
+        Expr::Function { name, args }
+            if !join_exact_int_agg_legacy()
+                && matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "SUM"
+                        | "SUM_DISTINCT"
+                        | "SUM_DISTINCT_IF"
+                        | "SUMORNULL"
+                        | "SUMIF"
+                        | "SUM_IF"
+                        | "SUMORNULLIF"
+                        | "SUMIFORNULL"
+                        | "MIN"
+                        | "MINORNULL"
+                        | "MINIF"
+                        | "MIN_IF"
+                        | "MINORNULLIF"
+                        | "MINIFORNULL"
+                        | "MAX"
+                        | "MAXORNULL"
+                        | "MAXIF"
+                        | "MAX_IF"
+                        | "MAXORNULLIF"
+                        | "MAXIFORNULL"
+                ) =>
+        {
+            let base = resolve_subscript_expr_type(args.first()?, ctx)?;
+            match unwrap_custom_col_type(&base) {
+                CustomColType::UInt64 => Some(CustomColType::UInt64),
+                CustomColType::UInt128 => Some(CustomColType::UInt128),
+                CustomColType::Int128 => Some(CustomColType::Int128),
+                _ => None,
+            }
+        }
         Expr::Function { name, args } if name == "ARRAYELEMENT" && args.len() == 2 => {
             let parent = resolve_subscript_expr_type(&args[0], ctx)?;
             match unwrap_custom_col_type(&parent) {
@@ -38258,6 +43163,9 @@ fn eval_subscript(
 }
 
 fn eval_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
+    if ctx.has_eval_error() {
+        return JsonValue::Null;
+    }
     let Some(_depth_guard) = EvalDepthGuard::enter() else {
         return JsonValue::Null;
     };
@@ -38316,13 +43224,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         },
         Expr::Column(c) => {
             if let Some(v) = row.get(c) {
-                return v.clone();
+                return clone_row_value_checked(v, ctx);
             }
             if let Some(v) = resolve_dot_path_in_row(row, c) {
                 return v;
             }
             if let Some((_, v)) = row.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)) {
-                return v.clone();
+                return clone_row_value_checked(v, ctx);
             }
             // ClickHouse / FutureAGI column alias fallbacks when exact column key is absent
             let (pfx, bare) = match c.rsplit_once('.') {
@@ -38334,10 +43242,10 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if let Some(p) = pfx {
                     let qual = format!("{p}.{target}");
                     if let Some(v) = row.get(&qual) {
-                        return v.clone();
+                        return clone_row_value_checked(v, ctx);
                     }
                 } else if let Some(v) = row.get(target) {
-                    return v.clone();
+                    return clone_row_value_checked(v, ctx);
                 }
             }
             JsonValue::Null
@@ -38452,16 +43360,37 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         return JsonValue::Null;
                     }
                 };
+                let guard = regex_abort_scope(ctx);
                 let hit = re.is_match(&format_cell(&lv));
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
                 JsonValue::Bool(if negated { !hit } else { hit })
             }
             BinOp::Concat => {
+                let mark = eval_thread_charged();
                 let lv = eval_expr(left, row, ctx);
                 let rv = eval_expr(right, row, ctx);
-                if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error()
+                    || matches!(lv, JsonValue::Null)
+                    || matches!(rv, JsonValue::Null)
+                {
                     return JsonValue::Null;
                 }
-                JsonValue::String(format!("{}{}", format_cell(&lv), format_cell(&rv)))
+                let ls = format_cell(&lv);
+                let rs = format_cell(&rv);
+                let out_len = ls.len().saturating_add(rs.len());
+                if out_len > 0 && !ctx.reserve_eval_memory(out_len) {
+                    return JsonValue::Null;
+                }
+                let mut out = String::with_capacity(out_len);
+                out.push_str(&ls);
+                out.push_str(&rs);
+                JsonValue::String(out)
             }
             BinOp::Add | BinOp::Sub => {
                 if let Some(res) = try_eval_date_interval_binary(left, *op, right, row, ctx) {
@@ -38482,6 +43411,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let rv = eval_expr(right, row, ctx);
                 if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                     return JsonValue::Null;
+                }
+                if matches!(op, BinOp::Eq | BinOp::Neq)
+                    && !legacy_tuple_in_apply()
+                    && (is_tuple_expr(left) || is_tuple_expr(right))
+                {
+                    return match sql_eq_3vl(&lv, &rv, left, right, true, ctx) {
+                        Some(eq) => {
+                            JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq })
+                        }
+                        None => JsonValue::Null,
+                    };
                 }
                 if ctx.normalize_otel_trace_id
                     && matches!(op, BinOp::Eq | BinOp::Neq)
@@ -38584,93 +43524,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
         }
         Expr::Window { .. } => row.get(&window_key(expr)).cloned().unwrap_or(JsonValue::Null),
-        Expr::InSubquery { expr: lhs, subquery } => {
-            let key = format!("{subquery:?}");
-            let dyn_set;
-            let set = if let Some(s) = ctx.in_subqueries.get(&key) {
-                s
-            } else if ctx.has_correlated_subqueries {
-                let rows = match eval_correlated_subquery_rows(subquery, row, ctx, None) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        ctx.record_eval_error(err);
-                        return JsonValue::Null;
-                    }
-                };
-                let mut s = HashSet::new();
-                for r in rows {
-                    if r.len() == 1 {
-                        s.insert(to_group_key(&r[0]));
-                    } else if r.len() > 1 {
-                        s.insert(to_group_key(&JsonValue::Array(r)));
-                    }
-                }
-                dyn_set = s;
-                &dyn_set
-            } else {
-                ctx.record_eval_error(DbError::InvalidArgument(
-                    "subquery was not precomputed and cannot be evaluated in this context".into(),
-                ));
-                return JsonValue::Null;
-            };
-            if set.is_empty() {
-                return JsonValue::Bool(false);
-            }
-            let v = eval_expr(lhs, row, ctx);
-            if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
-            }
-            if in_subquery_matches(ctx, &key, set, lhs, &v) {
-                JsonValue::Bool(true)
-            } else if set.contains(&TypedGroupKey::Null) {
-                JsonValue::Null
-            } else {
-                JsonValue::Bool(false)
-            }
-        }
-        Expr::NotInSubquery { expr: lhs, subquery } => {
-            let key = format!("{subquery:?}");
-            let dyn_set;
-            let set = if let Some(s) = ctx.in_subqueries.get(&key) {
-                s
-            } else if ctx.has_correlated_subqueries {
-                let rows = match eval_correlated_subquery_rows(subquery, row, ctx, None) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        ctx.record_eval_error(err);
-                        return JsonValue::Null;
-                    }
-                };
-                let mut s = HashSet::new();
-                for r in rows {
-                    if r.len() == 1 {
-                        s.insert(to_group_key(&r[0]));
-                    } else if r.len() > 1 {
-                        s.insert(to_group_key(&JsonValue::Array(r)));
-                    }
-                }
-                dyn_set = s;
-                &dyn_set
-            } else {
-                ctx.record_eval_error(DbError::InvalidArgument(
-                    "subquery was not precomputed and cannot be evaluated in this context".into(),
-                ));
-                return JsonValue::Null;
-            };
-            if set.is_empty() {
-                return JsonValue::Bool(true);
-            }
-            let v = eval_expr(lhs, row, ctx);
-            if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
-            }
-            if in_subquery_matches(ctx, &key, set, lhs, &v) {
-                JsonValue::Bool(false)
-            } else if set.contains(&TypedGroupKey::Null) {
-                JsonValue::Null
-            } else {
-                JsonValue::Bool(true)
-            }
+        Expr::InSubquery { expr: lhs, subquery } | Expr::NotInSubquery { expr: lhs, subquery } => {
+            let negated = matches!(expr, Expr::NotInSubquery { .. });
+            eval_in_subquery_lazy(
+                lhs,
+                || Ok(eval_expr(lhs, row, ctx)),
+                subquery,
+                negated,
+                row,
+                ctx,
+            )
+            .unwrap_or(JsonValue::Null)
         }
         Expr::Exists(subquery) => {
             let key = format!("{subquery:?}");
@@ -38735,36 +43599,68 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
             "LOWER" | "LOWERUTF8" => args
                 .first()
-                .map(|a| match eval_expr(a, row, ctx) {
-                    JsonValue::Null => JsonValue::Null,
-                    v => JsonValue::String(format_cell(&v).to_lowercase()),
+                .map(|a| {
+                    let mark = eval_thread_charged();
+                    let val = eval_expr(a, row, ctx);
+                    let _release = EvalMemReleaseGuard::new(
+                        ctx,
+                        eval_thread_charged().saturating_sub(mark),
+                    );
+                    match val {
+                        JsonValue::Null => JsonValue::Null,
+                        v => JsonValue::String(format_cell(&v).to_lowercase()),
+                    }
                 })
                 .unwrap_or(JsonValue::Null),
             "UPPER" | "UPPERUTF8" => args
                 .first()
-                .map(|a| match eval_expr(a, row, ctx) {
-                    JsonValue::Null => JsonValue::Null,
-                    v => JsonValue::String(format_cell(&v).to_uppercase()),
+                .map(|a| {
+                    let mark = eval_thread_charged();
+                    let val = eval_expr(a, row, ctx);
+                    let _release = EvalMemReleaseGuard::new(
+                        ctx,
+                        eval_thread_charged().saturating_sub(mark),
+                    );
+                    match val {
+                        JsonValue::Null => JsonValue::Null,
+                        v => JsonValue::String(format_cell(&v).to_uppercase()),
+                    }
                 })
                 .unwrap_or(JsonValue::Null),
             "LENGTH" | "STRLEN" | "OCTET_LENGTH" | "BYTE_LENGTH" | "BYTELENGTH" => args
                 .first()
-                .map(|a| match eval_expr(a, row, ctx) {
-                    JsonValue::Null => JsonValue::Null,
-                    JsonValue::Array(arr) => JsonValue::Int(arr.len() as i64),
-                    JsonValue::Object(map) => JsonValue::Int(map.len() as i64),
-                    JsonValue::String(s) => JsonValue::Int(s.len() as i64),
-                    v => JsonValue::Int(format_cell(&v).len() as i64),
+                .map(|a| {
+                    let mark = eval_thread_charged();
+                    let val = eval_expr(a, row, ctx);
+                    let _release = EvalMemReleaseGuard::new(
+                        ctx,
+                        eval_thread_charged().saturating_sub(mark),
+                    );
+                    match val {
+                        JsonValue::Null => JsonValue::Null,
+                        JsonValue::Array(arr) => JsonValue::Int(arr.len() as i64),
+                        JsonValue::Object(map) => JsonValue::Int(map.len() as i64),
+                        JsonValue::String(s) => JsonValue::Int(s.len() as i64),
+                        v => JsonValue::Int(format_cell(&v).len() as i64),
+                    }
                 })
                 .unwrap_or(JsonValue::Null),
             "CHAR_LENGTH" | "CHARACTER_LENGTH" | "LENGTHUTF8" | "CHARLENGTH" | "LEN"
             | "ARRAYLENGTH" | "ARRAY_LENGTH" => args
                 .first()
-                .map(|a| match eval_expr(a, row, ctx) {
-                    JsonValue::Null => JsonValue::Null,
-                    JsonValue::Array(arr) => JsonValue::Int(arr.len() as i64),
-                    JsonValue::Object(map) => JsonValue::Int(map.len() as i64),
-                    v => JsonValue::Int(format_cell(&v).chars().count() as i64),
+                .map(|a| {
+                    let mark = eval_thread_charged();
+                    let val = eval_expr(a, row, ctx);
+                    let _release = EvalMemReleaseGuard::new(
+                        ctx,
+                        eval_thread_charged().saturating_sub(mark),
+                    );
+                    match val {
+                        JsonValue::Null => JsonValue::Null,
+                        JsonValue::Array(arr) => JsonValue::Int(arr.len() as i64),
+                        JsonValue::Object(map) => JsonValue::Int(map.len() as i64),
+                        v => JsonValue::Int(format_cell(&v).chars().count() as i64),
+                    }
                 })
                 .unwrap_or(JsonValue::Null),
             "HEX" => args
@@ -39056,7 +43952,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         _ => None,
                     };
                     // A replicated entry applies with the names earlier versions returned.
-                    if crate::engine::in_replicated_apply() {
+                    if crate::storage::custom_tables::ct_int_expr_legacy() {
                         return legacy;
                     }
                     // Span columns report the type Native TCP and HTTP declare for them
@@ -39090,7 +43986,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         };
                         return JsonValue::String(ty.to_string());
                     }
-                    if let Some(inferred) = infer_expr_ch_type(arg, &col_type_lookup) {
+                    let inferred = if crate::storage::custom_tables::ct_int_expr_legacy() {
+                        infer_expr_ch_type_legacy(arg, &col_type_lookup)
+                    } else {
+                        infer_expr_ch_type_for_name(arg, &col_type_lookup)
+                    };
+                    if let Some(inferred) = inferred {
                         return JsonValue::String(inferred);
                     }
                 }
@@ -39131,19 +44032,27 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 3 {
                     return JsonValue::Null;
                 }
+                let mark = eval_thread_charged();
                 let sv = eval_expr(&args[0], row, ctx);
                 let pv = eval_expr(&args[1], row, ctx);
                 let rv = eval_expr(&args[2], row, ctx);
+                let flags = args
+                    .get(3)
+                    .map(|a| format_cell(&eval_expr(a, row, ctx)))
+                    .unwrap_or_default();
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
                 if matches!(sv, JsonValue::Null)
                     || matches!(pv, JsonValue::Null)
                     || matches!(rv, JsonValue::Null)
                 {
                     return JsonValue::Null;
                 }
-                let flags = args
-                    .get(3)
-                    .map(|a| format_cell(&eval_expr(a, row, ctx)))
-                    .unwrap_or_default();
                 let replace_all = name != "REGEXP_REPLACE" || flags.contains('g');
                 let ci = flags.contains('i');
                 let s = format_cell(&sv);
@@ -39153,7 +44062,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::String(eval_regexp_replace(&s, &pat, &repl, replace_all, ci))
+                let guard = regex_abort_scope(ctx);
+                let res = eval_regexp_replace_checked(&s, &pat, &repl, replace_all, ci, ctx);
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                match res {
+                    Some(replaced) => JsonValue::String(replaced),
+                    None => JsonValue::Null,
+                }
             }
             "IS_DISTINCT_FROM" => {
                 if args.len() < 2 {
@@ -39381,7 +44298,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 JsonValue::Bool(!is_n)
             }
             "INDEXHINT" => JsonValue::Bool(true),
-            "ARRAY" => JsonValue::Array(args.iter().map(|a| eval_expr(a, row, ctx)).collect()),
+            "ARRAY" => eval_bounded_array_ctor(args, row, ctx),
             "MAPCONTAINS" => {
                 if args.len() < 2 {
                     return JsonValue::Bool(false);
@@ -39932,19 +44849,38 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             | "CURRENT_USER" => eval_server_meta_func(name, ctx),
             "TRIM" => args
                 .first()
-                .map(|a| match eval_expr(a, row, ctx) {
-                    JsonValue::Null => JsonValue::Null,
-                    v => JsonValue::String(format_cell(&v).trim().to_string()),
+                .map(|a| {
+                    let mark = eval_thread_charged();
+                    let val = eval_expr(a, row, ctx);
+                    let _release = EvalMemReleaseGuard::new(
+                        ctx,
+                        eval_thread_charged().saturating_sub(mark),
+                    );
+                    match val {
+                        JsonValue::Null => JsonValue::Null,
+                        v => JsonValue::String(format_cell(&v).trim().to_string()),
+                    }
                 })
                 .unwrap_or(JsonValue::Null),
             "REPLACE" => {
                 if args.len() < 3 {
                     return JsonValue::Null;
                 }
+                let mark = eval_thread_charged();
                 let s = format_cell(&eval_expr(&args[0], row, ctx));
                 let from = format_cell(&eval_expr(&args[1], row, ctx));
                 let to = format_cell(&eval_expr(&args[2], row, ctx));
-                JsonValue::String(s.replace(&from, &to))
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
+                match eval_string_replace_bounded(&s, &from, &to, true, ctx) {
+                    Some(res) => JsonValue::String(res),
+                    None => JsonValue::Null,
+                }
             }
             "SPLIT_PART" => {
                 if args.len() < 3 {
@@ -40026,18 +44962,26 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 JsonValue::Bool(format_cell(&av).ends_with(&format_cell(&bv)))
             }
             "REGEXP_LIKE" | "MATCH" => {
-                if args.len() < 2 {
+                if args.len() < 2 || !ctx.check_limits() {
                     return JsonValue::Bool(false);
                 }
+                let mark = eval_thread_charged();
                 let av = eval_expr(&args[0], row, ctx);
                 let bv = eval_expr(&args[1], row, ctx);
-                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
-                    return JsonValue::Null;
-                }
                 let ci = args
                     .get(2)
                     .map(|a| format_cell(&eval_expr(a, row, ctx)).contains('i'))
                     .unwrap_or(false);
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
+                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
+                    return JsonValue::Null;
+                }
                 let pat = format_cell(&bv);
                 let re = match compile_cached_linear_regex(&pat, ci) {
                     Some(re) => re,
@@ -40048,7 +44992,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         return JsonValue::Null;
                     }
                 };
-                JsonValue::Bool(re.is_match(&format_cell(&av)))
+                let guard = regex_abort_scope(ctx);
+                let hit = re.is_match(&format_cell(&av));
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                JsonValue::Bool(hit)
             }
             "HASTOKEN" => {
                 if args.len() < 2 {
@@ -40060,11 +45009,41 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 }
                 let text = format_cell(&av);
-                let tok = format_cell(&bv).to_lowercase();
-                JsonValue::Bool(crate::storage::custom_tables::ascii_alnum_has_token_bytes(
-                    text.as_bytes(),
-                    tok.as_bytes(),
-                ))
+                let case_sensitive =
+                    !crate::cluster::apply_level::hastoken_legacy_for_current_thread();
+                if case_sensitive {
+                    let tok = format_cell(&bv);
+                    JsonValue::Bool(crate::storage::custom_tables::has_token_exact_bytes(
+                        text.as_bytes(),
+                        tok.as_bytes(),
+                    ))
+                } else {
+                    let tok = format_cell(&bv).to_lowercase();
+                    JsonValue::Bool(crate::storage::custom_tables::ascii_alnum_has_token_bytes(
+                        text.as_bytes(),
+                        tok.as_bytes(),
+                    ))
+                }
+            }
+            "HASTOKENCASEINSENSITIVE"
+                if !crate::cluster::apply_level::hastoken_legacy_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let av = eval_expr(&args[0], row, ctx);
+                let bv = eval_expr(&args[1], row, ctx);
+                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
+                    return JsonValue::Null;
+                }
+                let text = format_cell(&av);
+                let tok = format_cell(&bv);
+                JsonValue::Bool(
+                    crate::storage::custom_tables::has_token_case_insensitive_bytes(
+                        text.as_bytes(),
+                        tok.as_bytes(),
+                    ),
+                )
             }
             "HASALLTOKENS" => {
                 if args.len() < 2 {
@@ -40165,36 +45144,89 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let Some(arg0) = args.first() else {
                     return JsonValue::Array(Vec::new());
                 };
+                let mark = eval_thread_charged();
                 let av = eval_expr(arg0, row, ctx);
-                if matches!(av, JsonValue::Null) {
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() || matches!(av, JsonValue::Null) {
                     return JsonValue::Null;
                 }
                 let text = format_cell(&av);
-                let toks: Vec<JsonValue> =
-                    crate::storage::custom_tables::ascii_alnum_tokenize_bytes(text.as_bytes())
-                        .into_iter()
-                        .map(|b| {
-                            // SAFETY: every byte in `b` is ASCII alphanumeric.
-                            let s = unsafe { std::str::from_utf8_unchecked(b) };
-                            JsonValue::String(s.to_string())
-                        })
-                        .collect();
+                let bytes = text.as_bytes();
+                let n = bytes.len();
+                let mut toks = Vec::new();
+                let mut out_guard = EvalMemReleaseGuard::new(ctx, 0);
+                let mut pending_bytes = 0usize;
+                let mut i = 0usize;
+                let mut check_cursor = 0usize;
+                while i < n {
+                    while i < n && !bytes[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                    let start = i;
+                    while i < n && bytes[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                    if i.saturating_sub(check_cursor) >= 4096 {
+                        check_cursor = i;
+                        if !ctx.check_limits() {
+                            return JsonValue::Array(Vec::new());
+                        }
+                    }
+                    if i > start {
+                        let tok_bytes = &bytes[start..i];
+                        let add_bytes = JSON_VALUE_SLOT_BYTES
+                            .saturating_add(tok_bytes.len())
+                            .saturating_add(24);
+                        let next_pending = pending_bytes.saturating_add(add_bytes);
+                        if next_pending >= 4096 || (toks.len() & (EVAL_CHECK_STRIDE - 1)) == 0 {
+                            if !ctx.reserve_eval_memory(next_pending) {
+                                return JsonValue::Array(Vec::new());
+                            }
+                            out_guard.add(next_pending);
+                            pending_bytes = 0;
+                        } else {
+                            pending_bytes = next_pending;
+                        }
+                        // SAFETY: every byte in `tok_bytes` is ASCII alphanumeric.
+                        let s = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
+                        toks.push(JsonValue::String(s.to_string()));
+                    }
+                }
+                if pending_bytes > 0 {
+                    if !ctx.reserve_eval_memory(pending_bytes) {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    out_guard.add(pending_bytes);
+                }
+                out_guard.disarm();
                 JsonValue::Array(toks)
             }
             "DAMERAULEVENSHTEINDISTANCE" => {
                 if args.len() < 2 {
                     return JsonValue::Int(0);
                 }
+                let mark = eval_thread_charged();
                 let av = eval_expr(&args[0], row, ctx);
                 let bv = eval_expr(&args[1], row, ctx);
-                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
+                let _release_args = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error()
+                    || matches!(av, JsonValue::Null)
+                    || matches!(bv, JsonValue::Null)
+                {
                     return JsonValue::Null;
                 }
                 let a = format_cell(&av);
                 let b = format_cell(&bv);
-                JsonValue::Int(
-                    crate::storage::custom_tables::damerau_levenshtein_unrestricted(&a, &b) as i64,
-                )
+                match eval_damerau_levenshtein_bounded(&a, &b, ctx) {
+                    Some(dist) => JsonValue::Int(dist as i64),
+                    None => JsonValue::Null,
+                }
             }
             "MERKLE_LCA" => {
                 if args.len() < 2 {
@@ -40352,25 +45384,81 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             "CONCAT" => {
                 let mut s = String::new();
                 for a in args {
+                    let mark = eval_thread_charged();
                     let v = eval_expr(a, row, ctx);
+                    let _release = EvalMemReleaseGuard::new(
+                        ctx,
+                        eval_thread_charged().saturating_sub(mark),
+                    );
+                    if ctx.has_eval_error() {
+                        return JsonValue::String(String::new());
+                    }
                     if !matches!(v, JsonValue::Null) {
-                        s.push_str(&format_cell(&v));
+                        let part = format_cell(&v);
+                        if !part.is_empty() && !ctx.reserve_eval_memory(part.len()) {
+                            return JsonValue::String(String::new());
+                        }
+                        s.push_str(&part);
                     }
                 }
                 JsonValue::String(s)
             }
-            "GREATEST" => args
-                .iter()
-                .map(|a| eval_expr(a, row, ctx))
-                .filter(|v| !matches!(v, JsonValue::Null))
-                .max_by(compare_json_total)
-                .unwrap_or(JsonValue::Null),
-            "LEAST" => args
-                .iter()
-                .map(|a| eval_expr(a, row, ctx))
-                .filter(|v| !matches!(v, JsonValue::Null))
-                .min_by(compare_json_total)
-                .unwrap_or(JsonValue::Null),
+            "GREATEST" => {
+                let st = if ctx_join_exact_int_agg_legacy(ctx) {
+                    None
+                } else {
+                    infer_sort_expr_type(expr, ctx)
+                };
+                if is_wide_sort_type(st.as_ref()) {
+                    let vals: Vec<JsonValue> = args
+                        .iter()
+                        .map(|a| eval_expr(a, row, ctx))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .collect();
+                    let wide_unsigned =
+                        resolve_wide_flag_from_sort_type(st.as_ref(), vals.iter());
+                    vals.into_iter()
+                        .max_by(|a, b| match wide_unsigned {
+                            Some(u) => compare_wide_int_json(a, b, u),
+                            None => compare_json_total(a, b),
+                        })
+                        .unwrap_or(JsonValue::Null)
+                } else {
+                    args.iter()
+                        .map(|a| eval_expr(a, row, ctx))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .max_by(compare_json_total)
+                        .unwrap_or(JsonValue::Null)
+                }
+            }
+            "LEAST" => {
+                let st = if ctx_join_exact_int_agg_legacy(ctx) {
+                    None
+                } else {
+                    infer_sort_expr_type(expr, ctx)
+                };
+                if is_wide_sort_type(st.as_ref()) {
+                    let vals: Vec<JsonValue> = args
+                        .iter()
+                        .map(|a| eval_expr(a, row, ctx))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .collect();
+                    let wide_unsigned =
+                        resolve_wide_flag_from_sort_type(st.as_ref(), vals.iter());
+                    vals.into_iter()
+                        .min_by(|a, b| match wide_unsigned {
+                            Some(u) => compare_wide_int_json(a, b, u),
+                            None => compare_json_total(a, b),
+                        })
+                        .unwrap_or(JsonValue::Null)
+                } else {
+                    args.iter()
+                        .map(|a| eval_expr(a, row, ctx))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .min_by(compare_json_total)
+                        .unwrap_or(JsonValue::Null)
+                }
+            }
             "CEIL" | "CEILING" => args
                 .first()
                 .and_then(|a| eval_expr(a, row, ctx).as_f64())
@@ -40815,50 +45903,54 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Array(Vec::new());
                 }
+                let mark = eval_thread_charged();
                 let sep = format_cell(&eval_expr(&args[0], row, ctx));
                 let s_val = eval_expr(&args[1], row, ctx);
-                if matches!(s_val, JsonValue::Null) {
+                let max_parts = args
+                    .get(2)
+                    .and_then(|a| eval_expr(a, row, ctx).as_i64())
+                    .filter(|&n| n > 0)
+                    .map(|n| n as usize);
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() || matches!(s_val, JsonValue::Null) {
                     return JsonValue::Array(Vec::new());
                 }
                 let s = format_cell(&s_val);
                 if s.is_empty() {
                     return JsonValue::Array(Vec::new());
                 }
-                let max_parts = args
-                    .get(2)
-                    .and_then(|a| eval_expr(a, row, ctx).as_i64())
-                    .filter(|&n| n > 0)
-                    .map(|n| n as usize);
-                let parts: Vec<JsonValue> = if name == "SPLITBYCHAR" {
+                if name == "SPLITBYCHAR" {
                     if let Some(ch) = sep.chars().next() {
                         match max_parts {
-                            Some(n) => s
-                                .splitn(n, ch)
-                                .map(|p| JsonValue::String(p.to_string()))
-                                .collect(),
-                            None => s
-                                .split(ch)
-                                .map(|p| JsonValue::String(p.to_string()))
-                                .collect(),
+                            Some(n) => collect_split_parts_bounded(s.splitn(n, ch), ctx),
+                            None => collect_split_parts_bounded(s.split(ch), ctx),
                         }
                     } else {
-                        vec![JsonValue::String(s)]
+                        let need = JSON_VALUE_SLOT_BYTES
+                            .saturating_add(s.len())
+                            .saturating_add(24);
+                        if !ctx.reserve_eval_memory(need) {
+                            return JsonValue::Array(Vec::new());
+                        }
+                        JsonValue::Array(vec![JsonValue::String(s)])
                     }
                 } else if sep.is_empty() {
-                    vec![JsonValue::String(s)]
+                    let need = JSON_VALUE_SLOT_BYTES
+                        .saturating_add(s.len())
+                        .saturating_add(24);
+                    if !ctx.reserve_eval_memory(need) {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    JsonValue::Array(vec![JsonValue::String(s)])
                 } else {
                     match max_parts {
-                        Some(n) => s
-                            .splitn(n, &sep)
-                            .map(|p| JsonValue::String(p.to_string()))
-                            .collect(),
-                        None => s
-                            .split(&sep)
-                            .map(|p| JsonValue::String(p.to_string()))
-                            .collect(),
+                        Some(n) => collect_split_parts_bounded(s.splitn(n, &sep), ctx),
+                        None => collect_split_parts_bounded(s.split(&sep), ctx),
                     }
-                };
-                JsonValue::Array(parts)
+                }
             }
             "ARRAYMAP" => eval_array_higher_order("ARRAYMAP", args, row, ctx),
             "ARRAYEXISTS" => eval_array_higher_order("ARRAYEXISTS", args, row, ctx),
@@ -40884,7 +45976,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     .and_then(|a| json_to_array_elements(&eval_expr(a, row, ctx)).into_iter().next())
                     .unwrap_or(JsonValue::Null)
             }
-            "TUPLE" => JsonValue::Array(args.iter().map(|a| eval_expr(a, row, ctx)).collect()),
+            "TUPLE" => eval_bounded_array_ctor(args, row, ctx),
             "NOTEMPTY" | "ISNOTEMPTY" => {
                 let Some(a) = args.first() else {
                     return JsonValue::Bool(false);
@@ -40905,19 +45997,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let has = match store.dict_has_scoped(
-                    &dict_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
-                    Ok(v) => v,
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        false
-                    }
-                    Err(_) => false,
-                };
+                let has = eval_dict_has_lookup(store, &dict_name, &dict_key, ctx);
                 JsonValue::Int(if has { 1 } else { 0 })
             }
             "DICTGET"
@@ -40940,13 +46020,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let raw = match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                let raw = match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx)
+                {
                     Ok(Some(dv)) => dv.to_json(),
                     Ok(None) => store
                         .get_dictionary(&dict_name)
@@ -40959,10 +46034,6 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                                 .map(|a| a.default_value.to_json())
                         })
                         .unwrap_or(JsonValue::Null),
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
                     Err(_) => JsonValue::Null,
                 };
                 coerce_dict_get_result(name.as_str(), raw)
@@ -40985,19 +46056,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let raw = match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                let raw = match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx)
+                {
                     Ok(Some(dv)) => dv.to_json(),
                     Ok(None) => eval_expr(def_arg, row, ctx),
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
+                    Err(DbError::PermissionDenied(_)) => JsonValue::Null,
                     Err(_) => eval_expr(def_arg, row, ctx),
                 };
                 coerce_dict_get_result(name.as_str(), raw)
@@ -41012,20 +46075,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx) {
                     Ok(Some(dv)) => dv.to_json(),
-                    Ok(None) => JsonValue::Null,
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
-                    Err(_) => JsonValue::Null,
+                    Ok(None) | Err(_) => JsonValue::Null,
                 }
             }
             "__IN_EXPR_LIST__" | "__NOT_IN_EXPR_LIST__" => {
@@ -41037,16 +46089,25 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(lv, JsonValue::Null) {
                     return JsonValue::Null;
                 }
-                let mut has_null = false;
+                let tuple_mode = !legacy_tuple_in_apply() && is_tuple_expr(&args[0]);
+                let mut has_unknown = false;
                 for item in &args[1..] {
                     let rv = eval_expr(item, row, ctx);
-                    if matches!(rv, JsonValue::Null) {
-                        has_null = true;
-                    } else if val_eq_sql(&lv, &rv, &args[0], item, ctx) {
-                        return JsonValue::Bool(!negated);
+                    if legacy_tuple_in_apply() {
+                        if matches!(rv, JsonValue::Null) {
+                            has_unknown = true;
+                        } else if val_eq_sql(&lv, &rv, &args[0], item, ctx) {
+                            return JsonValue::Bool(!negated);
+                        }
+                    } else {
+                        match sql_eq_3vl(&lv, &rv, &args[0], item, tuple_mode, ctx) {
+                            Some(true) => return JsonValue::Bool(!negated),
+                            Some(false) => {}
+                            None => has_unknown = true,
+                        }
                     }
                 }
-                if has_null {
+                if has_unknown {
                     JsonValue::Null
                 } else {
                     JsonValue::Bool(negated)
@@ -41080,11 +46141,45 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             "TUPLECONCAT" => {
                 let mut out = Vec::new();
+                let mut checked = 0usize;
+                let mut pending_bytes = 0usize;
                 for a in args {
-                    match eval_expr(a, row, ctx) {
-                        JsonValue::Array(items) => out.extend(items),
-                        other => out.push(other),
+                    if !ctx.check_limits() {
+                        return JsonValue::Array(Vec::new());
                     }
+                    let mark = eval_thread_charged();
+                    let v = eval_expr(a, row, ctx);
+                    let _release = EvalMemReleaseGuard::new(
+                        ctx,
+                        eval_thread_charged().saturating_sub(mark),
+                    );
+                    if ctx.has_eval_error() {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    match v {
+                        JsonValue::Array(items) => {
+                            for item in items {
+                                pending_bytes =
+                                    pending_bytes.saturating_add(json_value_mem_bytes(&item));
+                                checked += 1;
+                                if checked & (EVAL_CHECK_STRIDE - 1) == 0 {
+                                    if !ctx.reserve_eval_memory(pending_bytes) {
+                                        return JsonValue::Array(Vec::new());
+                                    }
+                                    pending_bytes = 0;
+                                }
+                                out.push(item);
+                            }
+                        }
+                        other => {
+                            pending_bytes =
+                                pending_bytes.saturating_add(json_value_mem_bytes(&other));
+                            out.push(other);
+                        }
+                    }
+                }
+                if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
+                    return JsonValue::Array(Vec::new());
                 }
                 JsonValue::Array(out)
             }
@@ -41092,14 +46187,47 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Null;
                 }
+                let mark = eval_thread_charged();
                 let base = eval_expr(&args[0], row, ctx);
                 let idx_v = eval_expr(&args[1], row, ctx);
-                eval_subscript(&args[0], base, idx_v, ctx)
+                let out = eval_subscript(&args[0], base, idx_v, ctx);
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                out
             }
             "ARRAYCONCAT" => {
                 let mut out = Vec::new();
+                let mut checked = 0usize;
+                let mut pending_bytes = 0usize;
                 for a in args {
-                    out.extend(json_to_array_elements(&eval_expr(a, row, ctx)));
+                    if !ctx.check_limits() {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    let mark = eval_thread_charged();
+                    let items = json_to_array_elements(&eval_expr(a, row, ctx));
+                    let _release = EvalMemReleaseGuard::new(
+                        ctx,
+                        eval_thread_charged().saturating_sub(mark),
+                    );
+                    if ctx.has_eval_error() {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    for item in items {
+                        pending_bytes = pending_bytes.saturating_add(json_value_mem_bytes(&item));
+                        checked += 1;
+                        if checked & (EVAL_CHECK_STRIDE - 1) == 0 {
+                            if !ctx.reserve_eval_memory(pending_bytes) {
+                                return JsonValue::Array(Vec::new());
+                            }
+                            pending_bytes = 0;
+                        }
+                        out.push(item);
+                    }
+                }
+                if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
+                    return JsonValue::Array(Vec::new());
                 }
                 JsonValue::Array(out)
             }
@@ -41107,12 +46235,33 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let Some(a) = args.first() else {
                     return JsonValue::Array(Vec::new());
                 };
+                let mark = eval_thread_charged();
+                let items = json_to_array_elements(&eval_expr(a, row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Array(Vec::new());
+                }
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
                 let mut out = Vec::new();
-                for el in json_to_array_elements(&eval_expr(a, row, ctx)) {
+                let mut pending_bytes = 0usize;
+                for (idx, el) in items.into_iter().enumerate() {
+                    if idx & (EVAL_CHECK_STRIDE - 1) == 0 {
+                        if !ctx.reserve_eval_memory(pending_bytes) {
+                            return JsonValue::Array(Vec::new());
+                        }
+                        pending_bytes = 0;
+                    }
                     if seen.insert(to_group_key(&el)) {
+                        pending_bytes =
+                            pending_bytes.saturating_add(json_value_mem_bytes(&el).saturating_add(32));
                         out.push(el);
                     }
+                }
+                if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
+                    return JsonValue::Array(Vec::new());
                 }
                 JsonValue::Array(out)
             }
@@ -41120,14 +46269,34 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let Some(a) = args.first() else {
                     return JsonValue::Array(Vec::new());
                 };
+                let mark = eval_thread_charged();
+                let items = json_to_array_elements(&eval_expr(a, row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Array(Vec::new());
+                }
                 let mut out: Vec<JsonValue> = Vec::new();
-                for el in json_to_array_elements(&eval_expr(a, row, ctx)) {
+                let mut pending_bytes = 0usize;
+                for (idx, el) in items.into_iter().enumerate() {
+                    if idx & (EVAL_CHECK_STRIDE - 1) == 0 {
+                        if !ctx.reserve_eval_memory(pending_bytes) {
+                            return JsonValue::Array(Vec::new());
+                        }
+                        pending_bytes = 0;
+                    }
                     if out
                         .last()
                         .is_none_or(|prev| compare_json_total(prev, &el) != Ordering::Equal)
                     {
+                        pending_bytes = pending_bytes.saturating_add(json_value_mem_bytes(&el));
                         out.push(el);
                     }
+                }
+                if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
+                    return JsonValue::Array(Vec::new());
                 }
                 JsonValue::Array(out)
             }
@@ -41137,12 +46306,50 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let Some(a) = args.first() else {
                     return JsonValue::Array(Vec::new());
                 };
+                let mark = eval_thread_charged();
+                let outer = json_to_array_elements(&eval_expr(a, row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Array(Vec::new());
+                }
                 let mut out = Vec::new();
-                for el in json_to_array_elements(&eval_expr(a, row, ctx)) {
+                let mut checked = 0usize;
+                let mut pending_bytes = 0usize;
+                for el in outer {
                     match el {
-                        JsonValue::Array(inner) => out.extend(inner),
-                        other => out.push(other),
+                        JsonValue::Array(inner) => {
+                            for item in inner {
+                                pending_bytes =
+                                    pending_bytes.saturating_add(json_value_mem_bytes(&item));
+                                checked += 1;
+                                if checked & (EVAL_CHECK_STRIDE - 1) == 0 {
+                                    if !ctx.reserve_eval_memory(pending_bytes) {
+                                        return JsonValue::Array(Vec::new());
+                                    }
+                                    pending_bytes = 0;
+                                }
+                                out.push(item);
+                            }
+                        }
+                        other => {
+                            pending_bytes =
+                                pending_bytes.saturating_add(json_value_mem_bytes(&other));
+                            checked += 1;
+                            if checked & (EVAL_CHECK_STRIDE - 1) == 0 {
+                                if !ctx.reserve_eval_memory(pending_bytes) {
+                                    return JsonValue::Array(Vec::new());
+                                }
+                                pending_bytes = 0;
+                            }
+                            out.push(other);
+                        }
                     }
+                }
+                if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
+                    return JsonValue::Array(Vec::new());
                 }
                 JsonValue::Array(out)
             }
@@ -41150,7 +46357,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Array(Vec::new());
                 }
+                let mark = eval_thread_charged();
                 let items = json_to_array_elements(&eval_expr(&args[0], row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() || !ctx.check_limits() {
+                    return JsonValue::Array(Vec::new());
+                }
                 let len = items.len() as i64;
                 let offset = eval_expr(&args[1], row, ctx).as_i64().unwrap_or(1);
                 let start = if offset > 0 {
@@ -41160,18 +46375,23 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 } else {
                     0
                 };
-                let slice = match args.get(2).and_then(|a| eval_expr(a, row, ctx).as_i64()) {
-                    Some(cnt) if cnt >= 0 => items
-                        .into_iter()
-                        .skip(start)
-                        .take(cnt as usize)
-                        .collect(),
-                    Some(neg) => {
-                        let end = (len + neg).max(start as i64) as usize;
-                        items[start..end.min(items.len())].to_vec()
-                    }
-                    None => items.into_iter().skip(start).collect(),
-                };
+                let slice: Vec<JsonValue> =
+                    match args.get(2).and_then(|a| eval_expr(a, row, ctx).as_i64()) {
+                        Some(cnt) if cnt >= 0 => items
+                            .into_iter()
+                            .skip(start)
+                            .take(cnt as usize)
+                            .collect(),
+                        Some(neg) => {
+                            let end = (len + neg).max(start as i64) as usize;
+                            items[start..end.min(items.len())].to_vec()
+                        }
+                        None => items.into_iter().skip(start).collect(),
+                    };
+                let slice_bytes: usize = slice.iter().map(json_value_mem_bytes).sum();
+                if !ctx.reserve_eval_memory(slice_bytes) {
+                    return JsonValue::Array(Vec::new());
+                }
                 JsonValue::Array(slice)
             }
             "ARRAYPUSHBACK" => {
@@ -41179,7 +46399,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Array(Vec::new());
                 }
                 let mut items = json_to_array_elements(&eval_expr(&args[0], row, ctx));
-                items.push(eval_expr(&args[1], row, ctx));
+                let elem = eval_expr(&args[1], row, ctx);
+                if ctx.has_eval_error() || !ctx.reserve_eval_memory(json_value_mem_bytes(&elem)) {
+                    return JsonValue::Array(Vec::new());
+                }
+                items.push(elem);
                 JsonValue::Array(items)
             }
             "ARRAYPUSHFRONT" => {
@@ -41187,35 +46411,96 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Array(Vec::new());
                 }
                 let mut items = json_to_array_elements(&eval_expr(&args[0], row, ctx));
-                items.insert(0, eval_expr(&args[1], row, ctx));
+                let elem = eval_expr(&args[1], row, ctx);
+                if ctx.has_eval_error() || !ctx.reserve_eval_memory(json_value_mem_bytes(&elem)) {
+                    return JsonValue::Array(Vec::new());
+                }
+                items.insert(0, elem);
                 JsonValue::Array(items)
             }
             "ARRAYZIP" => {
                 if args.is_empty() {
                     return JsonValue::Array(Vec::new());
                 }
+                let mark = eval_thread_charged();
                 let arrs: Vec<Vec<JsonValue>> = args
                     .iter()
                     .map(|a| json_to_array_elements(&eval_expr(a, row, ctx)))
                     .collect();
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() || !ctx.check_limits() {
+                    return JsonValue::Null;
+                }
+                let expected_len = arrs[0].len();
+                if !crate::storage::custom_tables::ct_int_expr_legacy()
+                    && let Some((idx, bad)) = arrs
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, a)| a.len() != expected_len)
+                {
+                    ctx.record_eval_error(DbError::InvalidArgument(format!(
+                        "SIZES_OF_ARRAYS_DONT_MATCH: The argument {} of function arrayZip has different array size ({} != {})",
+                        idx + 1,
+                        bad.len(),
+                        expected_len,
+                    )));
+                    return JsonValue::Array(Vec::new());
+                }
                 let min_len = arrs.iter().map(|a| a.len()).min().unwrap_or(0);
+                let outer_bytes = min_len.saturating_mul(JSON_VALUE_SLOT_BYTES);
+                if !ctx.reserve_eval_memory(outer_bytes) {
+                    return JsonValue::Array(Vec::new());
+                }
                 let mut out = Vec::with_capacity(min_len);
+                let mut pending_bytes = 0usize;
                 for i in 0..min_len {
-                    out.push(JsonValue::Array(
-                        arrs.iter().map(|a| a[i].clone()).collect(),
-                    ));
+                    if i & (EVAL_CHECK_STRIDE - 1) == 0 {
+                        if !ctx.reserve_eval_memory(pending_bytes) {
+                            return JsonValue::Array(Vec::new());
+                        }
+                        pending_bytes = 0;
+                    }
+                    let tup: Vec<JsonValue> = arrs.iter().map(|a| a[i].clone()).collect();
+                    let tup_bytes: usize = tup.iter().map(json_value_mem_bytes).sum();
+                    pending_bytes = pending_bytes.saturating_add(tup_bytes);
+                    out.push(JsonValue::Array(tup));
+                }
+                if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
+                    return JsonValue::Array(Vec::new());
                 }
                 JsonValue::Array(out)
             }
             "ARRAYENUMERATE" => {
+                let mark = eval_thread_charged();
                 let n = args
                     .first()
                     .map(|a| json_to_array_elements(&eval_expr(a, row, ctx)).len())
                     .unwrap_or(0);
-                JsonValue::Array((1..=n).map(|i| JsonValue::Int(i as i64)).collect())
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Array(Vec::new());
+                }
+                let total_bytes = n.saturating_mul(JSON_VALUE_SLOT_BYTES);
+                if !ctx.reserve_eval_memory(total_bytes) {
+                    return JsonValue::Array(Vec::new());
+                }
+                let mut out = Vec::with_capacity(n);
+                for i in 1..=n {
+                    if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    out.push(JsonValue::Int(i as i64));
+                }
+                JsonValue::Array(out)
             }
             "RANGE" => {
-                const MAX_RANGE_LEN: usize = 100_000;
                 let (start, end, step) = match args.len() {
                     1 => (
                         0i64,
@@ -41234,9 +46519,35 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     ),
                     _ => (0, 0, 1),
                 };
+                if ctx.has_eval_error() || !ctx.check_limits() || start >= end {
+                    return JsonValue::Array(Vec::new());
+                }
+                let span = (end as i128) - (start as i128);
+                let step128 = step as i128;
+                let count128 = (span + step128 - 1) / step128;
+                let mut count = usize::try_from(count128).unwrap_or(usize::MAX);
+                if crate::cluster::apply_level::legacy_range_truncate_active() {
+                    const LEGACY_MAX_RANGE_LEN: usize = 100_000;
+                    count = count.min(LEGACY_MAX_RANGE_LEN);
+                }
+                let total_bytes = count.saturating_mul(JSON_VALUE_SLOT_BYTES);
+                if !ctx.reserve_eval_memory(total_bytes) {
+                    return JsonValue::Array(Vec::new());
+                }
                 let mut out = Vec::new();
+                if count == usize::MAX || out.try_reserve_exact(count).is_err() {
+                    ctx.release_eval_memory(total_bytes);
+                    ctx.record_eval_error(DbError::ResourceExhausted(format!(
+                        "range() requested {count128} elements ({total_bytes} bytes), exceeding available memory"
+                    )));
+                    return JsonValue::Array(Vec::new());
+                }
                 let mut cur = start;
-                while cur < end && out.len() < MAX_RANGE_LEN {
+                for idx in 0..count {
+                    if idx & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                        ctx.release_eval_memory(total_bytes);
+                        return JsonValue::Array(Vec::new());
+                    }
                     out.push(JsonValue::Int(cur));
                     cur = cur.saturating_add(step);
                 }
@@ -41246,36 +46557,89 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Int(0);
                 }
+                let mark = eval_thread_charged();
                 let items = json_to_array_elements(&eval_expr(&args[0], row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
                 let target = eval_expr(&args[1], row, ctx);
-                let pos = items
-                    .iter()
-                    .position(|el| compare_json_total(el, &target) == Ordering::Equal)
-                    .map(|i| (i + 1) as i64)
-                    .unwrap_or(0);
-                JsonValue::Int(pos)
+                if ctx.has_eval_error() {
+                    return JsonValue::Int(0);
+                }
+                for (i, el) in items.iter().enumerate() {
+                    if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                        return JsonValue::Int(0);
+                    }
+                    if compare_json_total(el, &target) == Ordering::Equal {
+                        return JsonValue::Int((i + 1) as i64);
+                    }
+                }
+                JsonValue::Int(0)
             }
             "COUNTEQUAL" => {
                 if args.len() < 2 {
                     return JsonValue::Int(0);
                 }
+                let mark = eval_thread_charged();
                 let items = json_to_array_elements(&eval_expr(&args[0], row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
                 let target = eval_expr(&args[1], row, ctx);
-                let cnt = items
-                    .iter()
-                    .filter(|el| compare_json_total(el, &target) == Ordering::Equal)
-                    .count();
-                JsonValue::Int(cnt as i64)
+                if ctx.has_eval_error() {
+                    return JsonValue::Int(0);
+                }
+                let mut cnt = 0i64;
+                for (i, el) in items.iter().enumerate() {
+                    if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                        return JsonValue::Int(0);
+                    }
+                    if compare_json_total(el, &target) == Ordering::Equal {
+                        cnt += 1;
+                    }
+                }
+                JsonValue::Int(cnt)
             }
             "MAP" => {
+                let pairs = args.len() / 2;
+                let map_overhead = pairs.saturating_mul(48);
+                if map_overhead > 0 && !ctx.reserve_eval_memory(map_overhead) {
+                    return JsonValue::Object(BTreeMap::new());
+                }
                 let mut map = BTreeMap::new();
+                let mut guard = EvalMemReleaseGuard::new(ctx, map_overhead);
                 let mut i = 0;
                 while i + 1 < args.len() {
+                    if (i >> 1) & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                        return JsonValue::Object(BTreeMap::new());
+                    }
+                    let k_mark = eval_thread_charged();
                     let k = format_cell(&eval_expr(&args[i], row, ctx));
+                    let k_charged = eval_thread_charged().saturating_sub(k_mark);
+                    if ctx.has_eval_error() {
+                        return JsonValue::Object(BTreeMap::new());
+                    }
+                    let v_mark = eval_thread_charged();
                     let v = eval_expr(&args[i + 1], row, ctx);
+                    let v_charged = eval_thread_charged().saturating_sub(v_mark);
+                    if ctx.has_eval_error() {
+                        return JsonValue::Object(BTreeMap::new());
+                    }
+                    let entry_mem = k.len().saturating_add(json_value_mem_bytes(&v));
+                    let already = k_charged.saturating_add(v_charged);
+                    if entry_mem > already {
+                        let delta = entry_mem - already;
+                        if !ctx.reserve_eval_memory(delta) {
+                            return JsonValue::Object(BTreeMap::new());
+                        }
+                        guard.add(delta);
+                    }
                     map.insert(k, v);
                     i += 2;
                 }
+                guard.disarm();
                 JsonValue::Object(map)
             }
             "MULTISEARCHANY"
@@ -41570,71 +46934,122 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 3 {
                     return JsonValue::Null;
                 }
+                let mark = eval_thread_charged();
                 let s = format_cell(&eval_expr(&args[0], row, ctx));
                 let pat = format_cell(&eval_expr(&args[1], row, ctx));
                 let rep = format_cell(&eval_expr(&args[2], row, ctx));
-                JsonValue::String(s.replacen(&pat, &rep, 1))
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
+                match eval_string_replace_bounded(&s, &pat, &rep, false, ctx) {
+                    Some(res) => JsonValue::String(res),
+                    None => JsonValue::Null,
+                }
             }
             "REPLACEALL" => {
                 if args.len() < 3 {
                     return JsonValue::Null;
                 }
+                let mark = eval_thread_charged();
                 let s = format_cell(&eval_expr(&args[0], row, ctx));
                 let pat = format_cell(&eval_expr(&args[1], row, ctx));
                 let rep = format_cell(&eval_expr(&args[2], row, ctx));
-                JsonValue::String(s.replace(&pat, &rep))
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
+                match eval_string_replace_bounded(&s, &pat, &rep, true, ctx) {
+                    Some(res) => JsonValue::String(res),
+                    None => JsonValue::Null,
+                }
             }
             "EXTRACT" => {
-                if args.len() < 2 {
+                if args.len() < 2 || !ctx.check_limits() {
                     return JsonValue::String(String::new());
                 }
+                let mark = eval_thread_charged();
                 let hay = format_cell(&eval_expr(&args[0], row, ctx));
                 let pat = format_cell(&eval_expr(&args[1], row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
                 if !pat.is_empty()
                     && let Err(err) = crate::query::regex::LinearRegex::compile(&pat, false)
                 {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::String(
-                    extract_regex_matches(&hay, &pat, 1)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default(),
-                )
+                let guard = regex_abort_scope(ctx);
+                let found = extract_regex_matches(&hay, &pat, 1);
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                JsonValue::String(found.into_iter().next().unwrap_or_default())
             }
             "EXTRACTALL" => {
-                if args.len() < 2 {
+                if args.len() < 2 || !ctx.check_limits() {
                     return JsonValue::Array(Vec::new());
                 }
+                let mark = eval_thread_charged();
                 let hay = format_cell(&eval_expr(&args[0], row, ctx));
                 let pat = format_cell(&eval_expr(&args[1], row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
                 if !pat.is_empty()
                     && let Err(err) = crate::query::regex::LinearRegex::compile(&pat, false)
                 {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::Array(
-                    extract_regex_matches(&hay, &pat, 1024)
-                        .into_iter()
-                        .map(JsonValue::String)
-                        .collect(),
-                )
+                let guard = regex_abort_scope(ctx);
+                let found = extract_regex_matches(&hay, &pat, 1024);
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                JsonValue::Array(found.into_iter().map(JsonValue::String).collect())
             }
             "COUNTMATCHES" => {
-                if args.len() < 2 {
+                if args.len() < 2 || !ctx.check_limits() {
                     return JsonValue::Int(0);
                 }
+                let mark = eval_thread_charged();
                 let hay = format_cell(&eval_expr(&args[0], row, ctx));
                 let pat = format_cell(&eval_expr(&args[1], row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
                 if !pat.is_empty()
                     && let Err(err) = crate::query::regex::LinearRegex::compile(&pat, false)
                 {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::Int(extract_regex_matches(&hay, &pat, 10_000).len() as i64)
+                let guard = regex_abort_scope(ctx);
+                let found = extract_regex_matches(&hay, &pat, 10_000);
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                JsonValue::Int(found.len() as i64)
             }
             "NOTLIKE" | "NOTILIKE" => {
                 if args.len() < 2 {
@@ -41819,7 +47234,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let (path_slice, target_ty) = if !is_raw && args.len() >= 2 {
                     let ty = format_cell(&eval_expr(args.last().unwrap(), row, ctx))
                         .trim()
-                        .to_ascii_uppercase();
+                        .to_string();
                     (&args[1..args.len() - 1], Some(ty))
                 } else {
                     (&args[1..], None)
@@ -41836,21 +47251,26 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 } else {
                     resolve_json_doc_and_path(&doc, &path_args)
                 };
+                let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
                 match target {
-                    Some(JsonValue::Object(map)) => JsonValue::Array(
-                        map.into_iter()
-                            .map(|(k, v)| {
-                                let out_v = if is_raw {
-                                    JsonValue::String(v.to_canonical_string())
-                                } else if let Some(ref ty) = target_ty {
-                                    coerce_json_value_to_ch_type(v, ty)
+                    Some(JsonValue::Object(map)) => {
+                        let mut pairs = Vec::with_capacity(map.len());
+                        for (k, v) in map {
+                            let out_v = if is_raw {
+                                JsonValue::String(v.to_canonical_string())
+                            } else if let Some(ref ty) = target_ty {
+                                if legacy_apply {
+                                    coerce_json_value_to_ch_type(v, &ty.to_ascii_uppercase())
                                 } else {
-                                    v
-                                };
-                                JsonValue::Array(vec![JsonValue::String(k), out_v])
-                            })
-                            .collect(),
-                    ),
+                                    coerce_json_kv_value_to_ch_type(v, ty, 0)
+                                }
+                            } else {
+                                v
+                            };
+                            pairs.push(JsonValue::Array(vec![JsonValue::String(k), out_v]));
+                        }
+                        JsonValue::Array(pairs)
+                    }
                     _ => JsonValue::Array(Vec::new()),
                 }
             }
@@ -41930,16 +47350,56 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let Some(a) = args.first() else {
                     return JsonValue::String(String::new());
                 };
+                let mark = eval_thread_charged();
                 let sep = args
                     .get(1)
                     .map(|s| format_cell(&eval_expr(s, row, ctx)))
                     .unwrap_or_default();
-                let parts: Vec<String> = json_to_array_elements(&eval_expr(a, row, ctx))
-                    .into_iter()
-                    .filter(|v| !matches!(v, JsonValue::Null))
-                    .map(|v| format_cell(&v))
-                    .collect();
-                JsonValue::String(parts.join(&sep))
+                let items = json_to_array_elements(&eval_expr(a, row, ctx));
+                let _release = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(mark),
+                );
+                if ctx.has_eval_error() {
+                    return JsonValue::String(String::new());
+                }
+                let mut out = String::new();
+                let mut first = true;
+                let mut pending_bytes = 0usize;
+                let mut out_guard = EvalMemReleaseGuard::new(ctx, 0);
+                for (i, v) in items.into_iter().enumerate() {
+                    if matches!(v, JsonValue::Null) {
+                        if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                            return JsonValue::String(String::new());
+                        }
+                        continue;
+                    }
+                    let part = format_cell(&v);
+                    let add_bytes = (if !first { sep.len() } else { 0 }).saturating_add(part.len());
+                    let next_pending = pending_bytes.saturating_add(add_bytes);
+                    if next_pending >= 4096 || (i & (EVAL_CHECK_STRIDE - 1)) == 0 {
+                        if !ctx.reserve_eval_memory(next_pending) {
+                            return JsonValue::String(String::new());
+                        }
+                        out_guard.add(next_pending);
+                        pending_bytes = 0;
+                    } else {
+                        pending_bytes = next_pending;
+                    }
+                    if !first {
+                        out.push_str(&sep);
+                    }
+                    first = false;
+                    out.push_str(&part);
+                }
+                if pending_bytes > 0 {
+                    if !ctx.reserve_eval_memory(pending_bytes) {
+                        return JsonValue::String(String::new());
+                    }
+                    out_guard.add(pending_bytes);
+                }
+                out_guard.disarm();
+                JsonValue::String(out)
             }
             "TOINT32ORZERO" => args
                 .first()
@@ -42901,6 +48361,177 @@ fn coerce_json_value_to_ch_type(val: JsonValue, type_str: &str) -> JsonValue {
         "FLOAT32" | "FLOAT64" | "FLOAT" | "DOUBLE" => parse_json_to_f64(&val)
             .map(JsonValue::Float)
             .unwrap_or(JsonValue::Null),
+        "DOUBLE PRECISION"
+            if !crate::cluster::apply_level::legacy_double_precision_json_coerce_active() =>
+        {
+            parse_json_to_f64(&val)
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null)
+        }
+        "BOOL" | "BOOLEAN" => JsonValue::Bool(json_truthy(&val)),
+        _ => val,
+    }
+}
+
+/// Coerce a JSON object value for `JSONExtractKeysAndValues` so emitted values strictly match the
+/// announced ClickHouse value type: `Nullable(T)` emits `NULL` when conversion fails or the JSON
+/// field is `null`, whereas non-nullable `T` emits ClickHouse's default value (`0`, `0.0`, `""`,
+/// `false`, `[]`, `{}`, or a default-filled tuple). Named `Tuple(...)` fields are looked up by
+/// name; unnamed (or mixed) `Tuple(...)` types fill elements positionally from the object's values
+/// (`JsonValue::Object` is a `BTreeMap`, so iteration order is sorted by key).
+fn coerce_json_kv_value_to_ch_type(
+    val: JsonValue,
+    type_str: &str,
+    depth: usize,
+) -> JsonValue {
+    if depth >= MAX_CH_TYPE_DEPTH {
+        return val;
+    }
+    let (inner_raw, is_nullable) = unwrap_ch_type_wrappers(type_str);
+    let inner_norm: String = inner_raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+
+    if let Some(elem_ty) = strip_ch_type_wrapper(inner_raw, "Array") {
+        return match val {
+            JsonValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(coerce_json_kv_value_to_ch_type(item, elem_ty, depth + 1));
+                }
+                JsonValue::Array(out)
+            }
+            JsonValue::Null if is_nullable => JsonValue::Null,
+            _ => JsonValue::Array(Vec::new()),
+        };
+    }
+    if let Some(map_inner) = strip_ch_type_wrapper(inner_raw, "Map") {
+        let parts = split_ch_type_top_level_commas(map_inner);
+        let val_ty = parts.get(1).copied().unwrap_or("String");
+        return match val {
+            JsonValue::Object(map) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    out.insert(k, coerce_json_kv_value_to_ch_type(v, val_ty, depth + 1));
+                }
+                JsonValue::Object(out)
+            }
+            JsonValue::Null if is_nullable => JsonValue::Null,
+            _ => JsonValue::Object(BTreeMap::new()),
+        };
+    }
+    if let Some(tuple_inner) = strip_ch_type_wrapper(inner_raw, "Tuple") {
+        let parts = split_ch_type_top_level_commas(tuple_inner);
+        if !parts.is_empty() && parts.len() <= 64 {
+            let mut elems = Vec::with_capacity(parts.len());
+            match val {
+                JsonValue::Array(items) => {
+                    for (idx, part) in parts.into_iter().enumerate() {
+                        let (_, elem_ty) = split_ch_named_tuple_element(part);
+                        let elem_v = items.get(idx).cloned().unwrap_or(JsonValue::Null);
+                        elems.push(coerce_json_kv_value_to_ch_type(elem_v, elem_ty, depth + 1));
+                    }
+                }
+                JsonValue::Object(map) => {
+                    let parsed_parts: Vec<(Option<String>, &str)> = parts
+                        .into_iter()
+                        .map(split_ch_named_tuple_element)
+                        .collect();
+                    if parsed_parts.iter().all(|(name, _)| name.is_some()) {
+                        for (field_name, elem_ty) in parsed_parts {
+                            let elem_v = field_name
+                                .as_deref()
+                                .and_then(|name| map.get(name))
+                                .cloned()
+                                .unwrap_or(JsonValue::Null);
+                            elems.push(coerce_json_kv_value_to_ch_type(elem_v, elem_ty, depth + 1));
+                        }
+                    } else {
+                        let mut vals = map.into_values();
+                        for (_, elem_ty) in parsed_parts {
+                            let elem_v = vals.next().unwrap_or(JsonValue::Null);
+                            elems.push(coerce_json_kv_value_to_ch_type(elem_v, elem_ty, depth + 1));
+                        }
+                    }
+                }
+                _ => {
+                    for part in parts {
+                        let (_, elem_ty) = split_ch_named_tuple_element(part);
+                        elems.push(coerce_json_kv_value_to_ch_type(
+                            JsonValue::Null,
+                            elem_ty,
+                            depth + 1,
+                        ));
+                    }
+                }
+            }
+            return JsonValue::Array(elems);
+        }
+    }
+
+    let is_str_wrapper = strip_ch_type_wrapper(inner_raw, "FixedString").is_some()
+        || strip_ch_type_wrapper(inner_raw, "VARCHAR").is_some()
+        || strip_ch_type_wrapper(inner_raw, "CHAR").is_some()
+        || strip_ch_type_wrapper(inner_raw, "CHARACTER VARYING").is_some()
+        || strip_ch_type_wrapper(inner_raw, "NVARCHAR").is_some()
+        || strip_ch_type_wrapper(inner_raw, "NCHAR").is_some()
+        || strip_ch_type_wrapper(inner_raw, "BINARY").is_some()
+        || strip_ch_type_wrapper(inner_raw, "VARBINARY").is_some();
+
+    if matches!(val, JsonValue::Null) {
+        if is_nullable {
+            return JsonValue::Null;
+        }
+        return match inner_norm.as_str() {
+            "STRING" | "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING"
+            | "NCHAR" | "NVARCHAR" | "CLOB" | "BYTEA" | "BLOB" | "BINARY" | "VARBINARY"
+            | "UUID" => JsonValue::String(String::new()),
+            "INT8" | "TINYINT" | "INT1" | "INT16" | "SMALLINT" | "INT2" | "INT32" | "INT4"
+            | "INT64" | "INT" | "INTEGER" | "BIGINT" | "UINT8" | "UINT16" | "UINT32" | "UINT64"
+            | "DATE" | "DATE32" => JsonValue::Int(0),
+            "FLOAT32" | "FLOAT4" | "REAL" | "FLOAT64" | "FLOAT8" | "FLOAT" | "DOUBLE"
+            | "DOUBLE PRECISION" | "NUMERIC" | "DECIMAL" => JsonValue::Float(0.0),
+            "BOOL" | "BOOLEAN" => JsonValue::Bool(false),
+            _ if is_str_wrapper => JsonValue::String(String::new()),
+            _ if inner_norm.starts_with("DATETIME") => JsonValue::Int(0),
+            _ => JsonValue::Null,
+        };
+    }
+    let coerce_checked_int = |min_v: i64, max_v: i64| -> JsonValue {
+        match parse_json_to_i64(&val).filter(|&i| (min_v..=max_v).contains(&i)) {
+            Some(i) => JsonValue::Int(i),
+            None if is_nullable => JsonValue::Null,
+            None => JsonValue::Int(0),
+        }
+    };
+    match inner_norm.as_str() {
+        "STRING" | "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "NCHAR"
+        | "NVARCHAR" | "CLOB" | "BYTEA" | "BLOB" | "BINARY" | "VARBINARY" | "UUID" => match val {
+            JsonValue::String(s) => JsonValue::String(s),
+            other => JsonValue::String(format_cell(&other)),
+        },
+        _ if is_str_wrapper => match val {
+            JsonValue::String(s) => JsonValue::String(s),
+            other => JsonValue::String(format_cell(&other)),
+        },
+        "INT8" | "TINYINT" | "INT1" => coerce_checked_int(i64::from(i8::MIN), i64::from(i8::MAX)),
+        "INT16" | "SMALLINT" | "INT2" => {
+            coerce_checked_int(i64::from(i16::MIN), i64::from(i16::MAX))
+        }
+        "INT32" | "INT4" => coerce_checked_int(i64::from(i32::MIN), i64::from(i32::MAX)),
+        "INT64" | "INT" | "INTEGER" | "BIGINT" => coerce_checked_int(i64::MIN, i64::MAX),
+        "UINT8" => coerce_checked_int(0, i64::from(u8::MAX)),
+        "UINT16" => coerce_checked_int(0, i64::from(u16::MAX)),
+        "UINT32" => coerce_checked_int(0, i64::from(u32::MAX)),
+        "UINT64" => coerce_checked_int(0, i64::MAX),
+        "FLOAT32" | "FLOAT4" | "REAL" | "FLOAT64" | "FLOAT8" | "FLOAT" | "DOUBLE"
+        | "DOUBLE PRECISION" | "NUMERIC" | "DECIMAL" => match parse_json_to_f64(&val) {
+            Some(f) => JsonValue::Float(f),
+            None if is_nullable => JsonValue::Null,
+            None => JsonValue::Float(0.0),
+        },
         "BOOL" | "BOOLEAN" => JsonValue::Bool(json_truthy(&val)),
         _ => val,
     }
@@ -42913,7 +48544,12 @@ fn eval_map_filter(args: &[Expr], row: &RowMap, ctx: &EvalContext) -> JsonValue 
     let Expr::Lambda { params, body } = &args[0] else {
         return eval_expr(&args[1], row, ctx);
     };
+    let mark = eval_thread_charged();
     let map_val = eval_expr(&args[1], row, ctx);
+    let _release = EvalMemReleaseGuard::new(ctx, eval_thread_charged().saturating_sub(mark));
+    if ctx.has_eval_error() || !ctx.check_limits() {
+        return JsonValue::Object(BTreeMap::new());
+    }
     let parsed_owned = match &map_val {
         JsonValue::String(s) if s.trim().starts_with('{') => crate::codec::json::parse(s).ok(),
         _ => None,
@@ -42923,7 +48559,14 @@ fn eval_map_filter(args: &[Expr], row: &RowMap, ctx: &EvalContext) -> JsonValue 
         return JsonValue::Object(BTreeMap::new());
     };
     let mut out = BTreeMap::new();
-    for (k, v) in map {
+    let mut pending_bytes = 0usize;
+    for (idx, (k, v)) in map.iter().enumerate() {
+        if idx & (EVAL_CHECK_STRIDE - 1) == 0 {
+            if !ctx.reserve_eval_memory(pending_bytes) {
+                return JsonValue::Object(BTreeMap::new());
+            }
+            pending_bytes = 0;
+        }
         let mut bound = row.clone();
         if let Some(kp) = params.first() {
             bound.insert(kp.clone(), JsonValue::String(k.clone()));
@@ -42931,9 +48574,22 @@ fn eval_map_filter(args: &[Expr], row: &RowMap, ctx: &EvalContext) -> JsonValue 
         if let Some(vp) = params.get(1) {
             bound.insert(vp.clone(), v.clone());
         }
-        if json_truthy(&eval_expr(body, &bound, ctx)) {
+        let iter_mark = eval_thread_charged();
+        let pred = eval_expr(body, &bound, ctx);
+        ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+        if ctx.has_eval_error() {
+            return JsonValue::Object(BTreeMap::new());
+        }
+        if json_truthy(&pred) {
+            pending_bytes = pending_bytes
+                .saturating_add(k.len())
+                .saturating_add(48)
+                .saturating_add(json_value_mem_bytes(v));
             out.insert(k.clone(), v.clone());
         }
+    }
+    if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
+        return JsonValue::Object(BTreeMap::new());
     }
     JsonValue::Object(out)
 }
@@ -42944,16 +48600,17 @@ fn eval_array_higher_order(
     row: &RowMap,
     ctx: &EvalContext,
 ) -> JsonValue {
-    if args.is_empty() {
-        return match func {
-            "ARRAYEXISTS" | "ARRAYALL" => JsonValue::Bool(false),
-            "ARRAYCOUNT" | "ARRAYFIRSTINDEX" | "ARRAYLASTINDEX" => JsonValue::Int(0),
-            "ARRAYSUM" => JsonValue::Float(0.0),
-            "ARRAYFIRST" | "ARRAYLAST" | "ARRAYMIN" | "ARRAYMAX" | "ARRAYAVG" | "ARRAYFOLD" => {
-                JsonValue::Null
-            }
-            _ => JsonValue::Array(Vec::new()),
-        };
+    let empty_default = || match func {
+        "ARRAYEXISTS" | "ARRAYALL" => JsonValue::Bool(false),
+        "ARRAYCOUNT" | "ARRAYFIRSTINDEX" | "ARRAYLASTINDEX" => JsonValue::Int(0),
+        "ARRAYSUM" => JsonValue::Float(0.0),
+        "ARRAYFIRST" | "ARRAYLAST" | "ARRAYMIN" | "ARRAYMAX" | "ARRAYAVG" | "ARRAYFOLD" => {
+            JsonValue::Null
+        }
+        _ => JsonValue::Array(Vec::new()),
+    };
+    if args.is_empty() || !ctx.check_limits() {
+        return empty_default();
     }
     if func == "ARRAYEXISTS"
         && args.len() == 2
@@ -42969,23 +48626,74 @@ fn eval_array_higher_order(
         let Expr::Lambda { params, body } = &args[0] else {
             return JsonValue::Null;
         };
+        let init_mark = eval_thread_charged();
         let init_val = eval_expr(args.last().unwrap(), row, ctx);
+        let mut acc_charged = eval_thread_charged().saturating_sub(init_mark);
+        if ctx.has_eval_error() {
+            ctx.release_eval_memory(acc_charged);
+            return JsonValue::Null;
+        }
         let arr_exprs = &args[1..args.len() - 1];
+        let args_mark = eval_thread_charged();
         let arrays: Vec<Vec<JsonValue>> = arr_exprs
             .iter()
             .map(|a| json_to_array_elements(&eval_expr(a, row, ctx)))
             .collect();
+        let _release_args = EvalMemReleaseGuard::new(
+            ctx,
+            eval_thread_charged().saturating_sub(args_mark),
+        );
+        if ctx.has_eval_error() {
+            ctx.release_eval_memory(acc_charged);
+            return JsonValue::Null;
+        }
         let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
         let mut acc = init_val;
         for i in 0..len {
+            if (i & (EVAL_CHECK_STRIDE - 1) == 0 || acc_charged >= 4096) && !ctx.check_limits() {
+                ctx.release_eval_memory(acc_charged);
+                return JsonValue::Null;
+            }
             let mut bound = row.clone();
+            let prev_acc = std::mem::replace(&mut acc, JsonValue::Null);
             if let Some(acc_param) = params.first() {
-                bound.insert(acc_param.clone(), acc.clone());
+                bound.insert(acc_param.clone(), prev_acc);
             }
+            let iter_args_mark = eval_thread_charged();
             for (p, arr) in params.iter().skip(1).zip(&arrays) {
-                bound.insert(p.clone(), arr[i].clone());
+                let elem = clone_row_value_checked(&arr[i], ctx);
+                if ctx.has_eval_error() {
+                    ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_args_mark));
+                    ctx.release_eval_memory(acc_charged);
+                    return JsonValue::Null;
+                }
+                bound.insert(p.clone(), elem);
             }
-            acc = eval_expr(body, &bound, ctx);
+            let _release_iter_args = EvalMemReleaseGuard::new(
+                ctx,
+                eval_thread_charged().saturating_sub(iter_args_mark),
+            );
+            let iter_mark = eval_thread_charged();
+            let next_acc = eval_expr(body, &bound, ctx);
+            let mut next_charged = eval_thread_charged().saturating_sub(iter_mark);
+            ctx.release_eval_memory(acc_charged);
+            if ctx.has_eval_error() {
+                ctx.release_eval_memory(next_charged);
+                return JsonValue::Null;
+            }
+            let acc_mem = json_value_mem_bytes(&next_acc).saturating_sub(JSON_VALUE_SLOT_BYTES);
+            if acc_mem > next_charged {
+                if !ctx.reserve_eval_memory(acc_mem - next_charged) {
+                    ctx.release_eval_memory(next_charged);
+                    return JsonValue::Null;
+                }
+                next_charged = acc_mem;
+            } else if next_charged > acc_mem {
+                ctx.release_eval_memory(next_charged - acc_mem);
+                next_charged = acc_mem;
+            }
+            acc_charged = next_charged;
+            acc = next_acc;
         }
         return acc;
     }
@@ -42994,18 +48702,20 @@ fn eval_array_higher_order(
         _ => (None, args),
     };
     if arr_args.is_empty() {
-        return match func {
-            "ARRAYEXISTS" | "ARRAYALL" => JsonValue::Bool(false),
-            "ARRAYCOUNT" | "ARRAYFIRSTINDEX" | "ARRAYLASTINDEX" => JsonValue::Int(0),
-            "ARRAYSUM" => JsonValue::Float(0.0),
-            "ARRAYFIRST" | "ARRAYLAST" | "ARRAYMIN" | "ARRAYMAX" | "ARRAYAVG" => JsonValue::Null,
-            _ => JsonValue::Array(Vec::new()),
-        };
+        return empty_default();
     }
+    let args_mark = eval_thread_charged();
     let arrays: Vec<Vec<JsonValue>> = arr_args
         .iter()
         .map(|a| json_to_array_elements(&eval_expr(a, row, ctx)))
         .collect();
+    let _release_args = EvalMemReleaseGuard::new(
+        ctx,
+        eval_thread_charged().saturating_sub(args_mark),
+    );
+    if ctx.has_eval_error() {
+        return empty_default();
+    }
     let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     let eval_at = |i: usize| -> JsonValue {
         if let Some((params, body)) = lambda_opt {
@@ -43020,15 +48730,43 @@ fn eval_array_higher_order(
     };
     match func {
         "ARRAYMAP" => {
+            let out_slots_bytes = len.saturating_mul(JSON_VALUE_SLOT_BYTES);
+            if !ctx.reserve_eval_memory(out_slots_bytes) {
+                return JsonValue::Array(Vec::new());
+            }
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
-                out.push(eval_at(i));
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Array(Vec::new());
+                }
+                let iter_mark = eval_thread_charged();
+                let val = eval_at(i);
+                if ctx.has_eval_error() {
+                    return JsonValue::Array(Vec::new());
+                }
+                let iter_charged = eval_thread_charged().saturating_sub(iter_mark);
+                let val_extra = json_value_mem_bytes(&val).saturating_sub(JSON_VALUE_SLOT_BYTES);
+                if val_extra > iter_charged
+                    && !ctx.reserve_eval_memory(val_extra.saturating_sub(iter_charged))
+                {
+                    return JsonValue::Array(Vec::new());
+                }
+                out.push(val);
             }
             JsonValue::Array(out)
         }
         "ARRAYEXISTS" => {
             for i in 0..len {
-                if json_truthy(&eval_at(i)) {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Bool(false);
+                }
+                let iter_mark = eval_thread_charged();
+                let v = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Bool(false);
+                }
+                if json_truthy(&v) {
                     return JsonValue::Bool(true);
                 }
             }
@@ -43036,7 +48774,16 @@ fn eval_array_higher_order(
         }
         "ARRAYALL" => {
             for i in 0..len {
-                if !json_truthy(&eval_at(i)) {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Bool(false);
+                }
+                let iter_mark = eval_thread_charged();
+                let v = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Bool(false);
+                }
+                if !json_truthy(&v) {
                     return JsonValue::Bool(false);
                 }
             }
@@ -43044,16 +48791,42 @@ fn eval_array_higher_order(
         }
         "ARRAYFILTER" => {
             let mut out = Vec::new();
+            let mut pending_bytes = 0usize;
             for (i, item) in arrays[0].iter().enumerate().take(len) {
-                if json_truthy(&eval_at(i)) {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 {
+                    if !ctx.reserve_eval_memory(pending_bytes) {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    pending_bytes = 0;
+                }
+                let iter_mark = eval_thread_charged();
+                let pred = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Array(Vec::new());
+                }
+                if json_truthy(&pred) {
+                    pending_bytes = pending_bytes.saturating_add(json_value_mem_bytes(item));
                     out.push(item.clone());
                 }
+            }
+            if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
+                return JsonValue::Array(Vec::new());
             }
             JsonValue::Array(out)
         }
         "ARRAYFIRST" => {
             for (i, item) in arrays[0].iter().enumerate().take(len) {
-                if json_truthy(&eval_at(i)) {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Null;
+                }
+                let iter_mark = eval_thread_charged();
+                let pred = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
+                if json_truthy(&pred) {
                     return item.clone();
                 }
             }
@@ -43061,23 +48834,50 @@ fn eval_array_higher_order(
         }
         "ARRAYFIRSTINDEX" => {
             for i in 0..len {
-                if json_truthy(&eval_at(i)) {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Int(0);
+                }
+                let iter_mark = eval_thread_charged();
+                let pred = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Int(0);
+                }
+                if json_truthy(&pred) {
                     return JsonValue::Int((i + 1) as i64);
                 }
             }
             JsonValue::Int(0)
         }
         "ARRAYLAST" => {
-            for i in (0..len).rev() {
-                if json_truthy(&eval_at(i)) {
+            for (step, i) in (0..len).rev().enumerate() {
+                if step & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Null;
+                }
+                let iter_mark = eval_thread_charged();
+                let pred = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
+                if json_truthy(&pred) {
                     return arrays[0][i].clone();
                 }
             }
             JsonValue::Null
         }
         "ARRAYLASTINDEX" => {
-            for i in (0..len).rev() {
-                if json_truthy(&eval_at(i)) {
+            for (step, i) in (0..len).rev().enumerate() {
+                if step & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Int(0);
+                }
+                let iter_mark = eval_thread_charged();
+                let pred = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Int(0);
+                }
+                if json_truthy(&pred) {
                     return JsonValue::Int((i + 1) as i64);
                 }
             }
@@ -43086,7 +48886,16 @@ fn eval_array_higher_order(
         "ARRAYCOUNT" => {
             let mut cnt = 0i64;
             for i in 0..len {
-                if json_truthy(&eval_at(i)) {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Int(0);
+                }
+                let iter_mark = eval_thread_charged();
+                let pred = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Int(0);
+                }
+                if json_truthy(&pred) {
                     cnt += 1;
                 }
             }
@@ -43097,7 +48906,16 @@ fn eval_array_higher_order(
             let mut all_int = true;
             let mut sum_i = 0i64;
             for i in 0..len {
-                match eval_at(i) {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Float(0.0);
+                }
+                let iter_mark = eval_thread_charged();
+                let v = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Float(0.0);
+                }
+                match v {
                     JsonValue::Int(v) => {
                         sum_i = sum_i.saturating_add(v);
                         sum_f += v as f64;
@@ -43129,7 +48947,15 @@ fn eval_array_higher_order(
         "ARRAYMIN" => {
             let mut best: Option<JsonValue> = None;
             for i in 0..len {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Null;
+                }
+                let iter_mark = eval_thread_charged();
                 let v = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
                 if matches!(v, JsonValue::Null) {
                     continue;
                 }
@@ -43145,7 +48971,15 @@ fn eval_array_higher_order(
         "ARRAYMAX" => {
             let mut best: Option<JsonValue> = None;
             for i in 0..len {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Null;
+                }
+                let iter_mark = eval_thread_charged();
                 let v = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
                 if matches!(v, JsonValue::Null) {
                     continue;
                 }
@@ -43162,7 +48996,16 @@ fn eval_array_higher_order(
             let mut sum = 0.0f64;
             let mut cnt = 0usize;
             for i in 0..len {
-                if let Some(f) = eval_at(i).as_f64() {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return JsonValue::Null;
+                }
+                let iter_mark = eval_thread_charged();
+                let v = eval_at(i);
+                ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    return JsonValue::Null;
+                }
+                if let Some(f) = v.as_f64() {
                     sum += f;
                     cnt += 1;
                 }
@@ -43175,27 +49018,77 @@ fn eval_array_higher_order(
         }
         "ARRAYSORT" | "ARRAYREVERSESORT" => {
             let rev = func == "ARRAYREVERSESORT";
-            let mut pairs: Vec<(JsonValue, JsonValue)> = (0..len)
-                .map(|i| (eval_at(i), arrays[0][i].clone()))
-                .collect();
+            let pair_slot_bytes = len.saturating_mul(2 * JSON_VALUE_SLOT_BYTES);
+            if !ctx.reserve_eval_memory(pair_slot_bytes) {
+                return JsonValue::Array(Vec::new());
+            }
+            let mut pairs: Vec<(JsonValue, JsonValue)> = Vec::with_capacity(len);
+            let mut key_extra_charged = 0usize;
+            for (i, elem) in arrays[0].iter().enumerate().take(len) {
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    ctx.release_eval_memory(pair_slot_bytes.saturating_add(key_extra_charged));
+                    return JsonValue::Array(Vec::new());
+                }
+                let iter_mark = eval_thread_charged();
+                let key = eval_at(i);
+                key_extra_charged = key_extra_charged
+                    .saturating_add(eval_thread_charged().saturating_sub(iter_mark));
+                if ctx.has_eval_error() {
+                    ctx.release_eval_memory(pair_slot_bytes.saturating_add(key_extra_charged));
+                    return JsonValue::Array(Vec::new());
+                }
+                pairs.push((key, elem.clone()));
+            }
+            if !ctx.check_limits() {
+                ctx.release_eval_memory(pair_slot_bytes.saturating_add(key_extra_charged));
+                return JsonValue::Array(Vec::new());
+            }
             pairs.sort_by(|(ka, _), (kb, _)| {
                 let ord = compare_json_total(ka, kb);
                 if rev { ord.reverse() } else { ord }
             });
+            // Release sort-key memory once keys are dropped, keeping output array slots charged.
+            ctx.release_eval_memory(
+                len.saturating_mul(JSON_VALUE_SLOT_BYTES)
+                    .saturating_add(key_extra_charged),
+            );
             JsonValue::Array(pairs.into_iter().map(|(_, item)| item).collect())
         }
         "ARRAYSPLIT" => {
             let mut groups: Vec<JsonValue> = Vec::new();
             let mut current: Vec<JsonValue> = Vec::new();
+            let mut pending_bytes = 0usize;
             for (i, item) in arrays[0].iter().enumerate().take(len) {
-                let split_here = i > 0 && json_truthy(&eval_at(i));
+                if i & (EVAL_CHECK_STRIDE - 1) == 0 {
+                    if !ctx.reserve_eval_memory(pending_bytes) {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    pending_bytes = 0;
+                }
+                let split_here = if i > 0 {
+                    let iter_mark = eval_thread_charged();
+                    let pred = eval_at(i);
+                    ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
+                    if ctx.has_eval_error() {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    json_truthy(&pred)
+                } else {
+                    false
+                };
                 if split_here && !current.is_empty() {
+                    pending_bytes = pending_bytes.saturating_add(JSON_VALUE_SLOT_BYTES);
                     groups.push(JsonValue::Array(std::mem::take(&mut current)));
                 }
+                pending_bytes = pending_bytes.saturating_add(json_value_mem_bytes(item));
                 current.push(item.clone());
             }
             if !current.is_empty() {
+                pending_bytes = pending_bytes.saturating_add(JSON_VALUE_SLOT_BYTES);
                 groups.push(JsonValue::Array(current));
+            }
+            if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
+                return JsonValue::Array(Vec::new());
             }
             JsonValue::Array(groups)
         }
@@ -43244,6 +49137,11 @@ fn coerce_dict_get_result(func_name: &str, raw: JsonValue) -> JsonValue {
 }
 
 fn is_known_scalar_function(name: &str) -> bool {
+    if name == "HASTOKENCASEINSENSITIVE"
+        && crate::cluster::apply_level::hastoken_legacy_for_current_thread()
+    {
+        return false;
+    }
     matches!(
         name,
         "LOWER"
@@ -43524,6 +49422,7 @@ fn is_known_scalar_function(name: &str) -> bool {
             | "PHRASE_SEARCH"
             | "FUZZY_SEARCH"
             | "HASTOKEN"
+            | "HASTOKENCASEINSENSITIVE"
             | "HASALLTOKENS"
             | "HASANYTOKENS"
             | "MATCHPHRASE"
@@ -43601,7 +49500,7 @@ fn is_known_scalar_function(name: &str) -> bool {
     )
 }
 
-fn is_known_agg_function(name: &str) -> bool {
+pub(crate) fn is_known_agg_function(name: &str) -> bool {
     matches!(
         name,
         "COUNT"
@@ -43786,7 +49685,7 @@ fn is_known_agg_function(name: &str) -> bool {
     )
 }
 
-fn is_mv_state_function(name: &str) -> bool {
+pub(crate) fn is_mv_state_function(name: &str) -> bool {
     matches!(
         name,
         "COUNTSTATE"
@@ -43830,6 +49729,37 @@ fn is_mv_state_function(name: &str) -> bool {
             | "ARGMINIFSTATE"
             | "ARGMINSTATEIF"
     )
+}
+
+pub(crate) fn is_internal_dremel_agg_function(name: &str) -> bool {
+    matches!(name, "__MV_STATE_MERGE__")
+}
+
+thread_local! {
+    static ALLOW_INTERNAL_DREMEL_AGGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn internal_dremel_aggs_allowed() -> bool {
+    ALLOW_INTERNAL_DREMEL_AGGS.with(std::cell::Cell::get)
+}
+
+/// Temporarily allow internal coordinator-to-shard Dremel leaf aggregates (such as
+/// `__MV_STATE_MERGE__`) on the current thread while executing an internal shard TDBR RPC.
+/// Direct client queries always run with this flag `false` and fail closed with HTTP 400.
+pub(crate) fn with_internal_dremel_aggs_allowed<T>(allow: bool, f: impl FnOnce() -> T) -> T {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            ALLOW_INTERNAL_DREMEL_AGGS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ALLOW_INTERNAL_DREMEL_AGGS.with(|c| {
+        let old = c.get();
+        c.set(allow);
+        old
+    });
+    let _guard = ResetGuard(prev);
+    f()
 }
 
 fn is_known_window_function(name: &str) -> bool {
@@ -44049,7 +49979,10 @@ fn validate_ttl_where_functions_rec(expr: &Expr) -> Result<()> {
                     "TTL DELETE WHERE does not support dictionary function '{name}'"
                 )));
             }
-            if is_known_agg_function(&up) || is_mv_state_function(&up) {
+            if is_known_agg_function(&up)
+                || is_mv_state_function(&up)
+                || is_internal_dremel_agg_function(&up)
+            {
                 return Err(DbError::InvalidArgument(format!(
                     "TTL DELETE WHERE does not support aggregate function '{name}'"
                 )));
@@ -44145,6 +50078,7 @@ fn validate_expr_functions_depth(
         Expr::Function { name, args } => {
             let known = is_known_scalar_function(name)
                 || is_known_agg_function(name)
+                || (internal_dremel_aggs_allowed() && is_internal_dremel_agg_function(name))
                 || (allow_mv_state && is_mv_state_function(name));
             if !known {
                 return Err(DbError::QueryExec(format!("unknown SQL function {name}")));
@@ -44460,7 +50394,10 @@ fn validate_no_agg_or_window_in_where(expr: &Expr, depth: usize) -> Result<()> {
         ))),
         Expr::Function { name, args } => {
             let up = name.to_ascii_uppercase();
-            if is_known_agg_function(&up) || is_mv_state_function(&up) {
+            if is_known_agg_function(&up)
+                || is_mv_state_function(&up)
+                || is_internal_dremel_agg_function(&up)
+            {
                 return Err(DbError::InvalidArgument(format!(
                     "aggregate function {name} is not allowed in WHERE clause (use HAVING instead)"
                 )));
@@ -45183,7 +51120,13 @@ fn json_truthy(v: &JsonValue) -> bool {
 }
 
 fn eval_bool(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> bool {
-    json_truthy(&eval_expr(expr, row, ctx))
+    let mark = eval_thread_charged();
+    let hit = json_truthy(&eval_expr(expr, row, ctx));
+    let charged = eval_thread_charged().saturating_sub(mark);
+    if charged > 0 {
+        ctx.release_eval_memory(charged);
+    }
+    hit
 }
 
 fn match_row_against_index(
@@ -45258,69 +51201,463 @@ fn compare_json_ordered(
     }
 }
 
-/// Exact integer `i128` summation accumulator, promoting to `f64` only on float inputs.
+/// Uses exact wide-integer ordering only when `wide_unsigned` is `Some(unsigned)` (gated off
+/// below `LEVEL_JOIN_EXACT_INT_AGG`). Otherwise preserves the default `compare_json_total` order.
+#[inline]
+fn compare_json_ordered_maybe_wide(
+    a: &JsonValue,
+    b: &JsonValue,
+    desc: bool,
+    nulls_first: Option<bool>,
+    wide_unsigned: Option<bool>,
+) -> Ordering {
+    match wide_unsigned {
+        Some(unsigned) => crate::query::spill::compare_json_ordered_wide(
+            a,
+            b,
+            desc,
+            nulls_first,
+            Some(unsigned),
+        ),
+        None => compare_json_ordered(a, b, desc, nulls_first),
+    }
+}
+
+std::thread_local! {
+    /// Worker-side copy of the caller's [`join_exact_int_agg_legacy`] state, set by the scoped
+    /// worker pool (`crate::query::morsel`) for each task it runs on behalf of a caller.
+    static WORKER_JOIN_EXACT_INT_AGG_LEGACY: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `true` while applying a replicated log entry below [`LEVEL_JOIN_EXACT_INT_AGG`], either on the
+/// apply thread itself or on a scoped worker-pool thread running on its behalf, so committed DML
+/// statements keep the earlier `Float64` JOIN aggregate, `ORDER BY`, `GREATEST`/`LEAST`, and
+/// subquery typing behavior across rolling upgrades.
+#[inline]
+pub(crate) fn join_exact_int_agg_legacy() -> bool {
+    if let Some(legacy) = WORKER_JOIN_EXACT_INT_AGG_LEGACY.with(std::cell::Cell::get) {
+        return legacy;
+    }
+    crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_JOIN_EXACT_INT_AGG,
+    )
+}
+
+/// Run `f` with this thread's worker-inherited [`join_exact_int_agg_legacy`] state set to
+/// `legacy`, restoring the previous value afterwards (including on unwind).
+pub(crate) fn with_join_exact_int_agg_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            WORKER_JOIN_EXACT_INT_AGG_LEGACY.with(|c| c.set(prev));
+        }
+    }
+    let _restore = Restore(WORKER_JOIN_EXACT_INT_AGG_LEGACY.with(|c| c.replace(Some(legacy))));
+    f()
+}
+
+/// Resolve the active `LEVEL_JOIN_EXACT_INT_AGG` legacy flag for `ctx`, preferring the caller's
+/// captured flag when present and otherwise falling back to [`join_exact_int_agg_legacy`].
+#[inline]
+fn ctx_join_exact_int_agg_legacy(ctx: &EvalContext) -> bool {
+    ctx.join_exact_int_agg_legacy
+        .unwrap_or_else(join_exact_int_agg_legacy)
+}
+
+#[inline]
+fn expr_declared_int_col_type(expr: &Expr, ctx: &EvalContext) -> Option<CustomColType> {
+    if let Expr::Column(c) = expr {
+        let low = c.to_ascii_lowercase();
+        let bare = low.rsplit('.').next().unwrap_or(&low);
+        if let Some(wide_types) = ctx
+            .extras
+            .as_deref()
+            .and_then(|e| e.wide_sort_column_types.as_deref())
+            && let Some(SortExprType::WideInt(ty)) =
+                wide_types.get(&low).or_else(|| wide_types.get(bare))
+        {
+            return Some(ty.clone());
+        }
+        let types = ctx
+            .extras
+            .as_deref()
+            .and_then(|e| e.subscript_column_types.as_deref())?;
+        let ty = types.get(&low).or_else(|| types.get(bare))?;
+        let base = unwrap_custom_col_type(ty);
+        return match base {
+            CustomColType::Int8
+            | CustomColType::Int16
+            | CustomColType::Int32
+            | CustomColType::Int64
+            | CustomColType::Int128
+            | CustomColType::UInt8
+            | CustomColType::UInt16
+            | CustomColType::UInt32
+            | CustomColType::UInt64
+            | CustomColType::UInt128 => Some(base.clone()),
+            _ => None,
+        };
+    }
+    match infer_sort_expr_type(expr, ctx) {
+        Some(SortExprType::WideInt(ty)) => Some(ty),
+        _ => None,
+    }
+}
+
+/// Returns whether an empty `SUM_IF(expr, cond)` over a table with optional declared custom-table
+/// column types should finalize to `JsonValue::Int(0)` rather than `JsonValue::Float(0.0)`,
+/// matching single-node `eval_agg_expr` / `expr_declared_int_col_type` semantics exactly.
+pub(crate) fn expr_is_declared_int_for_sum_if(
+    expr: &Expr,
+    custom_col_types: Option<&HashMap<String, CustomColType>>,
+) -> bool {
+    if join_exact_int_agg_legacy() {
+        return false;
+    }
+    let mut ctx = EvalContext::default();
+    if let Some(types) = custom_col_types
+        && !types.is_empty()
+    {
+        let extras = EvalContextExtras {
+            subscript_column_types: Some(Arc::new(types.clone())),
+            ..EvalContextExtras::default()
+        };
+        ctx.extras = Some(Box::new(extras));
+    }
+    expr_declared_int_col_type(expr, &ctx).is_some()
+}
+
+#[inline]
+fn is_wide_int_col_type(ty: Option<&CustomColType>) -> bool {
+    matches!(
+        ty,
+        Some(CustomColType::UInt64 | CustomColType::Int128 | CustomColType::UInt128)
+    )
+}
+
+#[inline]
+fn exact_i128_div_to_f64(sum: i128, count: u64) -> f64 {
+    let mag = exact_u128_div_to_f64(sum.unsigned_abs(), count);
+    if sum < 0 { -mag } else { mag }
+}
+
+/// Correctly rounded (IEEE-754 round-to-nearest-even) conversion of `sum / count` to `f64`,
+/// without pre-rounding the integer quotient.
+#[inline]
+fn exact_u128_div_to_f64(sum: u128, count: u64) -> f64 {
+    if sum == 0 {
+        return 0.0;
+    }
+    let cnt = u128::from(count);
+    let mut q = sum / cnt;
+    let mut r = sum % cnt;
+    let mut sig: u64;
+    let mut exp: i32;
+    let mut round_up = false;
+    if q >= (1u128 << 53) {
+        let bits = 128 - q.leading_zeros();
+        let shift = bits - 53;
+        sig = (q >> shift) as u64;
+        let lost_mask = (1u128 << shift) - 1;
+        let lost = q & lost_mask;
+        let half = 1u128 << (shift - 1);
+        let sticky = r != 0 || (lost & (half - 1)) != 0;
+        if (lost & half) != 0 && (sticky || (sig & 1) == 1) {
+            round_up = true;
+        }
+        exp = shift as i32;
+    } else {
+        let mut e = 0i32;
+        if q == 0 {
+            loop {
+                r <<= 1;
+                e -= 1;
+                if r >= cnt {
+                    r -= cnt;
+                    q = 1;
+                    break;
+                }
+            }
+        }
+        let q_bits = 128 - q.leading_zeros();
+        let extra = 53 - q_bits;
+        sig = q as u64;
+        for _ in 0..extra {
+            r <<= 1;
+            sig <<= 1;
+            if r >= cnt {
+                r -= cnt;
+                sig |= 1;
+            }
+        }
+        exp = e - extra as i32;
+        let cmp = r.cmp(&(cnt - r));
+        if cmp == Ordering::Greater || (cmp == Ordering::Equal && (sig & 1) == 1) {
+            round_up = true;
+        }
+    }
+    if round_up {
+        sig += 1;
+        if sig == (1u64 << 53) {
+            sig >>= 1;
+            exp += 1;
+        }
+    }
+    let biased_exp = (exp + 52 + 1023) as u64;
+    f64::from_bits((biased_exp << 52) | (sig & ((1u64 << 52) - 1)))
+}
+
+#[inline]
+fn compare_wide_int_json(a: &JsonValue, b: &JsonValue, unsigned: bool) -> Ordering {
+    crate::query::spill::compare_wide_int_json(a, b, unsigned)
+}
+
+/// Exact integer `i128`/`u128` summation and average accumulator, promoting to `f64` only on
+/// float inputs or 128-bit overflow.
 #[derive(Default)]
 struct ExactSumAcc {
     int_sum: i128,
+    uint_sum: u128,
+    use_uint: bool,
     float_sum: f64,
     has_float: bool,
+    has_wide_int: bool,
     any: bool,
+    count: u64,
 }
 
 impl ExactSumAcc {
     #[inline]
-    fn add(&mut self, v: &JsonValue) {
-        match v {
-            JsonValue::Int(i) => {
-                self.any = true;
-                if self.has_float {
-                    self.float_sum += *i as f64;
+    fn add_i128(&mut self, v: i128) {
+        self.any = true;
+        self.count += 1;
+        if self.has_float {
+            self.float_sum += v as f64;
+            return;
+        }
+        if self.use_uint {
+            if v >= 0 {
+                if let Some(s) = self.uint_sum.checked_add(v as u128) {
+                    self.uint_sum = s;
                 } else {
-                    self.int_sum += *i as i128;
-                }
-            }
-            JsonValue::Float(f) => {
-                self.any = true;
-                if !self.has_float {
-                    self.float_sum = self.int_sum as f64;
+                    self.float_sum = (self.uint_sum as f64) + (v as f64);
                     self.has_float = true;
                 }
-                self.float_sum += *f;
-            }
-            JsonValue::Bool(b) => {
-                self.any = true;
-                let iv = i128::from(*b);
-                if self.has_float {
-                    self.float_sum += iv as f64;
+            } else {
+                let mag = v.unsigned_abs();
+                if self.uint_sum >= mag {
+                    self.uint_sum -= mag;
+                    if let Ok(iv) = i128::try_from(self.uint_sum) {
+                        self.int_sum = iv;
+                        self.use_uint = false;
+                    }
                 } else {
-                    self.int_sum += iv;
+                    let diff = mag - self.uint_sum;
+                    self.int_sum = if diff == (i128::MAX as u128) + 1 {
+                        i128::MIN
+                    } else {
+                        -(diff as i128)
+                    };
+                    self.use_uint = false;
+                }
+            }
+            return;
+        }
+        if let Some(s) = self.int_sum.checked_add(v) {
+            self.int_sum = s;
+        } else if self.int_sum >= 0 && v >= 0 {
+            if let Some(u) = (self.int_sum as u128).checked_add(v as u128) {
+                self.uint_sum = u;
+                self.use_uint = true;
+            } else {
+                self.float_sum = (self.int_sum as f64) + (v as f64);
+                self.has_float = true;
+            }
+        } else {
+            self.float_sum = (self.int_sum as f64) + (v as f64);
+            self.has_float = true;
+        }
+    }
+
+    #[inline]
+    fn add_u128(&mut self, v: u128) {
+        if let Ok(iv) = i128::try_from(v) {
+            self.add_i128(iv);
+            return;
+        }
+        self.any = true;
+        self.count += 1;
+        if self.has_float {
+            self.float_sum += v as f64;
+            return;
+        }
+        if !self.use_uint {
+            if self.int_sum >= 0 {
+                self.uint_sum = self.int_sum as u128;
+                self.use_uint = true;
+            } else {
+                let mag = self.int_sum.unsigned_abs();
+                let diff = v - mag;
+                if let Ok(iv) = i128::try_from(diff) {
+                    self.int_sum = iv;
+                } else {
+                    self.uint_sum = diff;
+                    self.use_uint = true;
+                }
+                return;
+            }
+        }
+        if let Some(s) = self.uint_sum.checked_add(v) {
+            self.uint_sum = s;
+        } else {
+            self.float_sum = (self.uint_sum as f64) + (v as f64);
+            self.has_float = true;
+        }
+    }
+
+    #[inline]
+    fn add_float(&mut self, f: f64) {
+        self.any = true;
+        self.count += 1;
+        if !self.has_float {
+            self.float_sum = if self.use_uint {
+                self.uint_sum as f64
+            } else {
+                self.int_sum as f64
+            };
+            self.has_float = true;
+        }
+        self.float_sum += f;
+    }
+
+    #[inline]
+    fn add(&mut self, v: &JsonValue) {
+        self.add_typed(v, None);
+    }
+
+    #[inline]
+    fn add_typed(&mut self, v: &JsonValue, declared_ty: Option<&CustomColType>) {
+        match v {
+            JsonValue::Int(i) => self.add_i128(i128::from(*i)),
+            JsonValue::Float(f) => self.add_float(*f),
+            JsonValue::Bool(b) => self.add_i128(i128::from(*b)),
+            JsonValue::String(s) if is_wide_int_col_type(declared_ty) => {
+                let t = s.trim();
+                if matches!(
+                    declared_ty,
+                    Some(CustomColType::UInt64 | CustomColType::UInt128)
+                ) {
+                    if let Ok(u) = t.parse::<u128>() {
+                        if u > i64::MAX as u128 {
+                            self.has_wide_int = true;
+                        }
+                        self.add_u128(u);
+                        return;
+                    }
+                } else if let Ok(iv) = t.parse::<i128>() {
+                    if i64::try_from(iv).is_err() {
+                        self.has_wide_int = true;
+                    }
+                    self.add_i128(iv);
+                    return;
+                }
+                if let Some(f) = v.as_f64() {
+                    self.add_float(f);
                 }
             }
             _ => {
                 if let Some(f) = v.as_f64() {
-                    self.any = true;
-                    if !self.has_float {
-                        self.float_sum = self.int_sum as f64;
-                        self.has_float = true;
-                    }
-                    self.float_sum += f;
+                    self.add_float(f);
                 }
             }
         }
     }
 
     #[inline]
+    fn to_spill(&self) -> crate::query::spill::SpillExactSum {
+        crate::query::spill::SpillExactSum {
+            int_sum: self.int_sum,
+            uint_sum: self.uint_sum,
+            use_uint: self.use_uint,
+            float_sum: self.float_sum,
+            has_float: self.has_float,
+            has_wide_int: self.has_wide_int,
+            any: self.any,
+            count: self.count,
+        }
+    }
+
+    #[inline]
+    fn from_spill(s: crate::query::spill::SpillExactSum) -> Self {
+        Self {
+            int_sum: s.int_sum,
+            uint_sum: s.uint_sum,
+            use_uint: s.use_uint,
+            float_sum: s.float_sum,
+            has_float: s.has_float,
+            has_wide_int: s.has_wide_int,
+            any: s.any,
+            count: s.count,
+        }
+    }
+
+    #[inline]
     fn finish(&self) -> JsonValue {
+        self.finish_typed(None)
+    }
+
+    #[inline]
+    fn finish_typed(&self, declared_ty: Option<&CustomColType>) -> JsonValue {
         if !self.any {
-            JsonValue::Null
-        } else if !self.has_float {
-            if self.int_sum >= i64::MIN as i128 && self.int_sum <= i64::MAX as i128 {
-                JsonValue::Int(self.int_sum as i64)
+            return JsonValue::Null;
+        }
+        if self.has_float {
+            return JsonValue::Float(self.float_sum);
+        }
+        if self.use_uint {
+            if self.uint_sum <= i64::MAX as u128 {
+                JsonValue::Int(self.uint_sum as i64)
+            } else if (matches!(declared_ty, Some(CustomColType::UInt64))
+                && self.uint_sum <= u64::MAX as u128)
+                || matches!(
+                    declared_ty,
+                    Some(CustomColType::Int128 | CustomColType::UInt128)
+                )
+                || self.has_wide_int
+            {
+                JsonValue::String(self.uint_sum.to_string())
             } else {
-                JsonValue::Float(self.int_sum as f64)
+                JsonValue::Float(self.uint_sum as f64)
             }
+        } else if let Ok(i) = i64::try_from(self.int_sum) {
+            JsonValue::Int(i)
+        } else if (matches!(declared_ty, Some(CustomColType::UInt64))
+            && self.int_sum >= 0
+            && self.int_sum <= u64::MAX as i128)
+            || matches!(
+                declared_ty,
+                Some(CustomColType::Int128 | CustomColType::UInt128)
+            )
+            || self.has_wide_int
+        {
+            JsonValue::String(self.int_sum.to_string())
         } else {
-            JsonValue::Float(self.float_sum)
+            JsonValue::Float(self.int_sum as f64)
+        }
+    }
+
+    #[inline]
+    fn finish_avg(&self) -> JsonValue {
+        if self.count == 0 {
+            JsonValue::Null
+        } else if self.has_float {
+            JsonValue::Float(self.float_sum / self.count as f64)
+        } else if self.use_uint {
+            JsonValue::Float(exact_u128_div_to_f64(self.uint_sum, self.count))
+        } else {
+            JsonValue::Float(exact_i128_div_to_f64(self.int_sum, self.count))
         }
     }
 }
@@ -45590,7 +51927,15 @@ fn merged_type_name(arg: Option<&Expr>, value: &JsonValue) -> String {
     if let Some(Expr::Literal(Literal::Int(i))) = arg {
         return clickhouse_int_type_name(*i).into();
     }
-    if let Some(ty) = arg.and_then(|a| infer_expr_ch_type(a, &|_| None)) {
+    let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
+    let inferred = arg.and_then(|a| {
+        if legacy_apply {
+            infer_expr_ch_type_legacy(a, &|_| None)
+        } else {
+            infer_expr_ch_type_for_name(a, &|_| None)
+        }
+    });
+    if let Some(ty) = inferred {
         return ty;
     }
     match value {
@@ -45628,20 +51973,188 @@ fn extract_clickbench_url_domain(s: &str) -> Option<&str> {
     std::str::from_utf8(dom).ok()
 }
 
-fn eval_regexp_replace(
+fn eval_damerau_levenshtein_bounded(a: &str, b: &str, ctx: &EvalContext) -> Option<usize> {
+    if !ctx.check_limits() {
+        return None;
+    }
+    if a == b {
+        return Some(0);
+    }
+    let workspace_bytes = if a.is_ascii() && b.is_ascii() {
+        let la = a.len();
+        let lb = b.len();
+        let total = la.saturating_add(2).saturating_mul(lb.saturating_add(2));
+        if total <= 512 {
+            0
+        } else {
+            total.saturating_mul(std::mem::size_of::<usize>())
+        }
+    } else {
+        let la = a.chars().count();
+        let lb = b.chars().count();
+        let total = la.saturating_add(2).saturating_mul(lb.saturating_add(2));
+        la.saturating_add(lb)
+            .saturating_mul(std::mem::size_of::<char>())
+            .saturating_add(total.saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(la.saturating_mul(32))
+    };
+    if workspace_bytes > 0 && !ctx.reserve_eval_memory(workspace_bytes) {
+        return None;
+    }
+    let _release_ws = EvalMemReleaseGuard::new(ctx, workspace_bytes);
+    crate::storage::custom_tables::damerau_levenshtein_unrestricted_checked(a, b, || {
+        ctx.check_limits()
+    })
+}
+
+#[inline]
+fn clone_row_value_checked(v: &JsonValue, ctx: &EvalContext) -> JsonValue {
+    match v {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => v.clone(),
+        JsonValue::String(s) if s.len() < 256 => v.clone(),
+        _ => {
+            let bytes = json_value_mem_bytes(v);
+            if !ctx.reserve_eval_memory(bytes) {
+                return JsonValue::Null;
+            }
+            v.clone()
+        }
+    }
+}
+
+fn collect_split_parts_bounded<'a>(
+    iter: impl Iterator<Item = &'a str>,
+    ctx: &EvalContext,
+) -> JsonValue {
+    let mut parts = Vec::new();
+    let mut out_guard = EvalMemReleaseGuard::new(ctx, 0);
+    let mut pending_bytes = 0usize;
+    for (idx, p) in iter.enumerate() {
+        let add_bytes = JSON_VALUE_SLOT_BYTES
+            .saturating_add(p.len())
+            .saturating_add(24);
+        let next_pending = pending_bytes.saturating_add(add_bytes);
+        if next_pending >= 4096 || (idx & (EVAL_CHECK_STRIDE - 1)) == 0 {
+            if !ctx.reserve_eval_memory(next_pending) {
+                return JsonValue::Array(Vec::new());
+            }
+            out_guard.add(next_pending);
+            pending_bytes = 0;
+        } else {
+            pending_bytes = next_pending;
+        }
+        parts.push(JsonValue::String(p.to_string()));
+    }
+    if pending_bytes > 0 {
+        if !ctx.reserve_eval_memory(pending_bytes) {
+            return JsonValue::Array(Vec::new());
+        }
+        out_guard.add(pending_bytes);
+    }
+    out_guard.disarm();
+    JsonValue::Array(parts)
+}
+
+fn eval_bounded_array_ctor(args: &[Expr], row: &RowMap, ctx: &EvalContext) -> JsonValue {
+    let vec_bytes = args.len().saturating_mul(JSON_VALUE_SLOT_BYTES);
+    if vec_bytes > 0 && !ctx.reserve_eval_memory(vec_bytes) {
+        return JsonValue::Array(Vec::new());
+    }
+    let mut out = Vec::with_capacity(args.len());
+    let mut guard = EvalMemReleaseGuard::new(ctx, vec_bytes);
+    for (i, a) in args.iter().enumerate() {
+        if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+            return JsonValue::Array(Vec::new());
+        }
+        let elem_mark = eval_thread_charged();
+        let elem = eval_expr(a, row, ctx);
+        if ctx.has_eval_error() {
+            return JsonValue::Array(Vec::new());
+        }
+        let elem_charged = eval_thread_charged().saturating_sub(elem_mark);
+        let elem_heap = json_value_mem_bytes(&elem).saturating_sub(JSON_VALUE_SLOT_BYTES);
+        if elem_heap > elem_charged {
+            let delta = elem_heap - elem_charged;
+            if !ctx.reserve_eval_memory(delta) {
+                return JsonValue::Array(Vec::new());
+            }
+            guard.add(delta);
+        }
+        out.push(elem);
+    }
+    guard.disarm();
+    JsonValue::Array(out)
+}
+
+fn eval_string_replace_bounded(
+    s: &str,
+    from: &str,
+    to: &str,
+    replace_all: bool,
+    ctx: &EvalContext,
+) -> Option<String> {
+    if !ctx.check_limits() {
+        return None;
+    }
+    let est_len = if from.is_empty() {
+        if replace_all {
+            let slots = s.chars().count().saturating_add(1);
+            s.len().saturating_add(slots.saturating_mul(to.len()))
+        } else {
+            s.len().saturating_add(to.len())
+        }
+    } else if replace_all {
+        if to.len() > from.len() {
+            let mut hits = 0usize;
+            for (idx, _) in s.match_indices(from).enumerate() {
+                if idx & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                    return None;
+                }
+                hits = hits.saturating_add(1);
+            }
+            s.len()
+                .saturating_add(hits.saturating_mul(to.len() - from.len()))
+        } else {
+            s.len()
+        }
+    } else if to.len() > from.len() && s.contains(from) {
+        s.len().saturating_add(to.len() - from.len())
+    } else {
+        s.len()
+    };
+    if est_len > 0 && !ctx.reserve_eval_memory(est_len) {
+        return None;
+    }
+    if replace_all {
+        Some(s.replace(from, to))
+    } else {
+        Some(s.replacen(from, to, 1))
+    }
+}
+
+fn eval_regexp_replace_checked(
     text: &str,
     pattern: &str,
     replacement: &str,
     replace_all: bool,
     ci: bool,
-) -> String {
+    ctx: &EvalContext,
+) -> Option<String> {
+    if !ctx.check_limits() {
+        return None;
+    }
     if crate::query::regex::is_url_domain_extract_pattern(pattern, replacement, ci) {
-        return extract_clickbench_url_domain(text)
-            .unwrap_or(text)
-            .to_string();
+        let dom = extract_clickbench_url_domain(text).unwrap_or(text);
+        if !dom.is_empty() && !ctx.reserve_eval_memory(dom.len()) {
+            return None;
+        }
+        return Some(dom.to_string());
     }
     if pattern.is_empty() {
-        return text.to_string();
+        if !text.is_empty() && !ctx.reserve_eval_memory(text.len()) {
+            return None;
+        }
+        return Some(text.to_string());
     }
 
     type RegexpReplCacheMap =
@@ -45671,13 +52184,36 @@ fn eval_regexp_replace(
     };
 
     let Some(re) = compiled else {
-        return text.to_string();
+        if !text.is_empty() && !ctx.reserve_eval_memory(text.len()) {
+            return None;
+        }
+        return Some(text.to_string());
     };
-    let mut out = Vec::with_capacity(text.len());
-    if re.replace_into(text, replacement, replace_all, &mut out) {
-        String::from_utf8(out).unwrap_or_else(|_| text.to_string())
-    } else {
-        text.to_string()
+    let mut out = Vec::new();
+    let mut reserved = 0usize;
+    match re.replace_into_checked(text, replacement, replace_all, &mut out, |add_bytes| {
+        if !ctx.reserve_eval_memory(add_bytes) {
+            return false;
+        }
+        reserved = reserved.saturating_add(add_bytes);
+        true
+    }) {
+        Some(true) => Some(String::from_utf8(out).unwrap_or_else(|_| text.to_string())),
+        Some(false) => {
+            if reserved > 0 {
+                ctx.release_eval_memory(reserved);
+            }
+            if !text.is_empty() && !ctx.reserve_eval_memory(text.len()) {
+                return None;
+            }
+            Some(text.to_string())
+        }
+        None => {
+            if reserved > 0 {
+                ctx.release_eval_memory(reserved);
+            }
+            None
+        }
     }
 }
 
@@ -46150,7 +52686,27 @@ fn bm25_target_key(e: &Expr) -> String {
     unwrap_bm25_col_key(e).unwrap_or_else(|| format!("__expr:{e:?}"))
 }
 
-fn stmt_has_bm25_call(stmt: &SelectStmt) -> bool {
+pub(crate) fn stmt_uses_special_scan_predicates(stmt: &SelectStmt) -> bool {
+    if stmt_has_bm25_call(stmt)
+        || stmt_has_hybrid_order(stmt)
+        || !rank_fusion::calls(stmt).is_empty()
+    {
+        return true;
+    }
+    if let Some(ref w) = stmt.where_clause {
+        let mut hints = PushdownHints::default();
+        collect_all_index_predicates(w, &mut hints);
+        if !hints.fulltext_queries.is_empty()
+            || !hints.vector_queries.is_empty()
+            || !hints.trajectory_patterns.is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn stmt_has_bm25_call(stmt: &SelectStmt) -> bool {
     let mut calls = Vec::new();
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, .. } = p {
@@ -46991,12 +53547,13 @@ fn sql_like(text: &str, pattern: &str) -> bool {
     sql_like_cs(&text.to_lowercase(), &pattern.to_lowercase())
 }
 
-fn expr_contains_agg(expr: &Expr) -> bool {
+pub(crate) fn expr_contains_agg(expr: &Expr) -> bool {
     match expr {
         Expr::CountDistinct(_) => true,
         Expr::Function { name, args } => {
             is_known_agg_function(name)
                 || is_mv_state_function(name)
+                || is_internal_dremel_agg_function(name)
                 || args.iter().any(expr_contains_agg)
         }
         Expr::Binary { left, right, .. } => expr_contains_agg(left) || expr_contains_agg(right),
@@ -47197,6 +53754,25 @@ fn execute_projection_with_source(
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
 ) -> Result<(Vec<String>, Vec<ProjectedRow>)> {
+    let mut local_scratch = qctx.map(QueryScratch::new);
+    execute_projection_with_source_budgeted(
+        stmt,
+        default_cols,
+        rows,
+        ctx,
+        qctx,
+        local_scratch.as_mut(),
+    )
+}
+
+fn execute_projection_with_source_budgeted(
+    stmt: &SelectStmt,
+    default_cols: &[String],
+    rows: Vec<RowMap>,
+    ctx: &EvalContext,
+    qctx: Option<&QueryExecutionContext>,
+    mut retained_scratch: Option<&mut QueryScratch<'_>>,
+) -> Result<(Vec<String>, Vec<ProjectedRow>)> {
     enum ProjPlan<'a> {
         Wildcard(Vec<String>),
         Pairs(Vec<(String, String)>),
@@ -47269,6 +53845,10 @@ fn execute_projection_with_source(
     let ncols = columns.len();
 
     let mut out_rows = Vec::with_capacity(rows.len());
+    let mut pending_retained_bytes = 0usize;
+    let track_retained = retained_scratch.is_some()
+        && qctx.is_some_and(|qc| qc.max_memory_bytes > 0)
+        && !is_in_replicated_apply();
     for (row_idx, mut eval_row) in rows.into_iter().enumerate() {
         if row_idx.is_multiple_of(1024)
             && let Some(qc) = qctx
@@ -47291,6 +53871,16 @@ fn execute_projection_with_source(
                             })
                             .cloned()
                             .unwrap_or(JsonValue::Null);
+                        if track_retained {
+                            pending_retained_bytes =
+                                pending_retained_bytes.saturating_add(json_value_mem_bytes(&val));
+                            if pending_retained_bytes >= 4096
+                                && let Some(ref mut sc) = retained_scratch
+                            {
+                                sc.reserve(pending_retained_bytes)?;
+                                pending_retained_bytes = 0;
+                            }
+                        }
                         vals.push(val.clone());
                         out.entry(c.clone()).or_insert(val);
                     }
@@ -47302,12 +53892,42 @@ fn execute_projection_with_source(
                             .or_else(|| eval_row.get(out_name))
                             .cloned()
                             .unwrap_or(JsonValue::Null);
+                        if track_retained {
+                            pending_retained_bytes =
+                                pending_retained_bytes.saturating_add(json_value_mem_bytes(&val));
+                            if pending_retained_bytes >= 4096
+                                && let Some(ref mut sc) = retained_scratch
+                            {
+                                sc.reserve(pending_retained_bytes)?;
+                                pending_retained_bytes = 0;
+                            }
+                        }
                         vals.push(val.clone());
                         out.entry(out_name.clone()).or_insert(val);
                     }
                 }
                 ProjPlan::Expr(expr, name, is_explicit_alias) => {
+                    let mark = eval_thread_charged();
                     let val = eval_expr(expr, &eval_row, ctx);
+                    let charged = eval_thread_charged().saturating_sub(mark);
+                    if charged > 0 {
+                        ctx.release_eval_memory(charged);
+                    }
+                    if ctx.has_eval_error()
+                        && let Some(err) = ctx.take_eval_error()
+                    {
+                        return Err(err);
+                    }
+                    if track_retained {
+                        pending_retained_bytes =
+                            pending_retained_bytes.saturating_add(json_value_mem_bytes(&val));
+                        if pending_retained_bytes >= 4096
+                            && let Some(ref mut sc) = retained_scratch
+                        {
+                            sc.reserve(pending_retained_bytes)?;
+                            pending_retained_bytes = 0;
+                        }
+                    }
                     // Allow ClickHouse-style reuse of explicit SELECT aliases in subsequent projections,
                     // WITHOUT letting unaliased qualified cols (`r.id`) or swapped aliases (`b AS a, a AS b`)
                     // overwrite an existing source column!
@@ -47332,6 +53952,11 @@ fn execute_projection_with_source(
             out_rows.push((vals, out, BTreeMap::new()));
         }
     }
+    if pending_retained_bytes > 0
+        && let Some(ref mut sc) = retained_scratch
+    {
+        sc.reserve(pending_retained_bytes)?;
+    }
     Ok((columns, out_rows))
 }
 
@@ -47341,6 +53966,1210 @@ fn execute_projection_with_source(
 /// charged to its memory budget, cancellation, the deadline and the budget are checked every
 /// 1,024 rows while the keys are evaluated, and the charge is released after the sort. A
 /// comparator cannot return an error, so the sort itself does not check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SortExprType {
+    /// Definitely `NULL` (neutral element when merged with another branch).
+    Null,
+    /// Expression can produce wide integer decimal strings (`UInt64`, `UInt128`, `Int128`).
+    WideInt(CustomColType),
+    /// Expression produces `JsonValue::Int` (never wide decimal strings).
+    NarrowInt { signed: bool },
+    /// Expression produces `JsonValue::Float` (never wide decimal strings).
+    Float,
+    /// Expression mixes wide integer decimal strings with `Float` (exact numeric compare).
+    WideFloat,
+    /// At least one branch is `WideInt`/`WideFloat` and another branch is statically unknown
+    /// (with no statically `NonNumeric` branch). Refined against materialized values before sorting.
+    WideWithUnknown,
+    /// Explicitly non-numeric (`String`, `Bool`, `Date`, `Array`, `Map`, `toString`, `CAST AS String`).
+    NonNumeric,
+}
+
+fn sort_expr_type_from_col_type(ty: &CustomColType) -> Option<SortExprType> {
+    match unwrap_custom_col_type(ty) {
+        CustomColType::Int8
+        | CustomColType::Int16
+        | CustomColType::Int32
+        | CustomColType::Int64 => Some(SortExprType::NarrowInt { signed: true }),
+        CustomColType::UInt8 | CustomColType::UInt16 | CustomColType::UInt32 => {
+            Some(SortExprType::NarrowInt { signed: false })
+        }
+        t @ (CustomColType::UInt64 | CustomColType::UInt128 | CustomColType::Int128) => {
+            Some(SortExprType::WideInt(t.clone()))
+        }
+        CustomColType::Float32 | CustomColType::Float64 => Some(SortExprType::Float),
+        CustomColType::Decimal { .. } | CustomColType::Dynamic | CustomColType::Variant(_) => None,
+        _ => Some(SortExprType::NonNumeric),
+    }
+}
+
+#[inline]
+fn is_wide_sort_type(ty: Option<&SortExprType>) -> bool {
+    matches!(
+        ty,
+        Some(
+            SortExprType::WideInt(_)
+                | SortExprType::WideFloat
+                | SortExprType::WideWithUnknown
+        )
+    )
+}
+
+#[inline]
+fn is_wide_int_decimal_str(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if let Ok(iv) = t.parse::<i128>() {
+        i64::try_from(iv).is_err()
+    } else {
+        t.parse::<u128>().is_ok()
+    }
+}
+
+fn infer_runtime_values_sort_type<'a>(
+    vals: impl Iterator<Item = &'a JsonValue>,
+    allow_wide_str: bool,
+) -> SortExprType {
+    let mut saw_int_signed = false;
+    let mut saw_int_unsigned = false;
+    let mut saw_float = false;
+    let mut saw_wide_str = false;
+    let mut saw_wide_signed = false;
+    for v in vals {
+        match v {
+            JsonValue::Null => {}
+            JsonValue::Int(i) => {
+                if *i < 0 {
+                    saw_int_signed = true;
+                } else {
+                    saw_int_unsigned = true;
+                }
+            }
+            JsonValue::Float(_) => saw_float = true,
+            JsonValue::String(s) if allow_wide_str && is_wide_int_decimal_str(s) => {
+                saw_wide_str = true;
+                if s.trim().starts_with('-') {
+                    saw_wide_signed = true;
+                }
+            }
+            _ => return SortExprType::NonNumeric,
+        }
+    }
+    if saw_wide_str {
+        if saw_float {
+            SortExprType::WideFloat
+        } else if saw_wide_signed || saw_int_signed {
+            SortExprType::WideInt(CustomColType::Int128)
+        } else {
+            SortExprType::WideInt(CustomColType::UInt128)
+        }
+    } else if saw_float {
+        SortExprType::Float
+    } else if saw_int_signed {
+        SortExprType::NarrowInt { signed: true }
+    } else if saw_int_unsigned {
+        SortExprType::NarrowInt { signed: false }
+    } else {
+        SortExprType::Null
+    }
+}
+
+fn refine_sort_types_with_rows(
+    sort_types: &mut HashMap<String, SortExprType>,
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+) {
+    for (i, col) in columns.iter().enumerate() {
+        let low = col.to_ascii_lowercase();
+        if matches!(sort_types.get(&low), Some(SortExprType::WideWithUnknown)) {
+            let refined =
+                infer_runtime_values_sort_type(rows.iter().filter_map(|r| r.get(i)), true);
+            let resolved = match refined {
+                SortExprType::NonNumeric => SortExprType::NonNumeric,
+                SortExprType::Float | SortExprType::WideFloat => SortExprType::WideFloat,
+                SortExprType::WideInt(ty) => SortExprType::WideInt(ty),
+                _ => SortExprType::WideInt(CustomColType::Int128),
+            };
+            sort_types.insert(low, resolved);
+        }
+    }
+}
+
+fn resolve_wide_flag_from_sort_type<'a>(
+    ty: Option<&SortExprType>,
+    runtime_vals: impl Iterator<Item = &'a JsonValue>,
+) -> Option<bool> {
+    match ty {
+        Some(SortExprType::WideInt(CustomColType::UInt64 | CustomColType::UInt128)) => Some(true),
+        Some(SortExprType::WideInt(CustomColType::Int128) | SortExprType::WideFloat) => Some(false),
+        Some(SortExprType::WideWithUnknown) => {
+            if matches!(
+                infer_runtime_values_sort_type(runtime_vals, true),
+                SortExprType::NonNumeric
+            ) {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn merge_sort_expr_types(
+    a: Option<&SortExprType>,
+    b: Option<&SortExprType>,
+) -> Option<SortExprType> {
+    use SortExprType::{Float, NarrowInt, NonNumeric, Null, WideFloat, WideInt, WideWithUnknown};
+    match (a, b) {
+        (Some(Null), other) | (other, Some(Null)) => other.cloned(),
+        (Some(NonNumeric), _) | (_, Some(NonNumeric)) => Some(NonNumeric),
+        (Some(WideWithUnknown), _) | (_, Some(WideWithUnknown)) => Some(WideWithUnknown),
+        (Some(WideInt(_) | WideFloat), None) | (None, Some(WideInt(_) | WideFloat)) => {
+            Some(WideWithUnknown)
+        }
+        (None, _) | (_, None) => None,
+        (Some(WideFloat), Some(_)) | (Some(_), Some(WideFloat)) => Some(WideFloat),
+        (Some(Float), Some(WideInt(_))) | (Some(WideInt(_)), Some(Float)) => Some(WideFloat),
+        (Some(Float), Some(Float | NarrowInt { .. }))
+        | (Some(NarrowInt { .. }), Some(Float)) => Some(Float),
+        (Some(WideInt(ta)), Some(WideInt(tb))) => {
+            if matches!(ta, CustomColType::Int128) || matches!(tb, CustomColType::Int128) {
+                Some(WideInt(CustomColType::Int128))
+            } else if matches!(ta, CustomColType::UInt128)
+                || matches!(tb, CustomColType::UInt128)
+            {
+                Some(WideInt(CustomColType::UInt128))
+            } else {
+                Some(WideInt(CustomColType::UInt64))
+            }
+        }
+        (Some(WideInt(tw)), Some(NarrowInt { signed }))
+        | (Some(NarrowInt { signed }), Some(WideInt(tw))) => {
+            if *signed || matches!(tw, CustomColType::Int128) {
+                Some(WideInt(CustomColType::Int128))
+            } else {
+                Some(WideInt(tw.clone()))
+            }
+        }
+        (Some(NarrowInt { signed: sa }), Some(NarrowInt { signed: sb })) => {
+            Some(NarrowInt { signed: *sa || *sb })
+        }
+    }
+}
+
+fn lookup_ctx_sort_expr_type(col: &str, ctx: &EvalContext) -> Option<SortExprType> {
+    let low = col.to_ascii_lowercase();
+    let bare = low.rsplit('.').next().unwrap_or(&low);
+    if let Some(wide_types) = ctx
+        .extras
+        .as_deref()
+        .and_then(|e| e.wide_sort_column_types.as_deref())
+        && let Some(ty) = wide_types.get(&low).or_else(|| wide_types.get(bare))
+    {
+        return Some(ty.clone());
+    }
+    ctx.extras
+        .as_deref()
+        .and_then(|e| e.subscript_column_types.as_deref())
+        .and_then(|types| types.get(&low).or_else(|| types.get(bare)))
+        .and_then(sort_expr_type_from_col_type)
+}
+
+fn infer_sort_expr_type(expr: &Expr, ctx: &EvalContext) -> Option<SortExprType> {
+    infer_sort_expr_type_with_aliases(expr, ctx, &[], None, 0)
+}
+
+fn infer_sort_expr_type_with_aliases(
+    expr: &Expr,
+    ctx: &EvalContext,
+    projections: &[SelectItem],
+    source_has_exact: Option<&dyn Fn(&str) -> bool>,
+    depth: usize,
+) -> Option<SortExprType> {
+    if depth > 16 {
+        return None;
+    }
+    match expr {
+        Expr::Literal(lit) => match lit {
+            Literal::Null => Some(SortExprType::Null),
+            Literal::Int(i) => Some(SortExprType::NarrowInt { signed: *i < 0 }),
+            Literal::Float(_) => Some(SortExprType::Float),
+            Literal::Str(_) | Literal::Bool(_) => Some(SortExprType::NonNumeric),
+        },
+        Expr::Column(col) => {
+            if !projections.is_empty() {
+                for (idx, item) in projections.iter().enumerate() {
+                    if let SelectItem::Expr {
+                        expr: pe,
+                        alias: Some(a),
+                    } = item
+                        && a == col
+                    {
+                        return infer_sort_expr_type_with_aliases(
+                            pe,
+                            ctx,
+                            &projections[..idx],
+                            source_has_exact,
+                            depth + 1,
+                        );
+                    }
+                }
+                for (idx, item) in projections.iter().enumerate() {
+                    if let SelectItem::Expr {
+                        expr: pe,
+                        alias: None,
+                    } = item
+                        && (default_expr_name(pe) == *col || mv_expr_col_name(pe) == *col)
+                    {
+                        return infer_sort_expr_type_with_aliases(
+                            pe,
+                            ctx,
+                            &projections[..idx],
+                            source_has_exact,
+                            depth + 1,
+                        );
+                    }
+                }
+                if let Some(has_exact) = source_has_exact
+                    && has_exact(col)
+                {
+                    return lookup_ctx_sort_expr_type(col, ctx);
+                }
+                for (idx, item) in projections.iter().enumerate() {
+                    if let SelectItem::Expr {
+                        expr: pe,
+                        alias: Some(a),
+                    } = item
+                        && a.eq_ignore_ascii_case(col)
+                    {
+                        return infer_sort_expr_type_with_aliases(
+                            pe,
+                            ctx,
+                            &projections[..idx],
+                            source_has_exact,
+                            depth + 1,
+                        );
+                    }
+                }
+                for (idx, item) in projections.iter().enumerate() {
+                    if let SelectItem::Expr {
+                        expr: pe,
+                        alias: None,
+                    } = item
+                        && (default_expr_name(pe).eq_ignore_ascii_case(col)
+                            || mv_expr_col_name(pe).eq_ignore_ascii_case(col))
+                    {
+                        return infer_sort_expr_type_with_aliases(
+                            pe,
+                            ctx,
+                            &projections[..idx],
+                            source_has_exact,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            lookup_ctx_sort_expr_type(col, ctx)
+        }
+        Expr::Cast { target_type, .. } => CustomColType::parse_ch_type(target_type)
+            .ok()
+            .and_then(|t| sort_expr_type_from_col_type(&t)),
+        Expr::CountDistinct(_) => Some(SortExprType::NarrowInt { signed: false }),
+        Expr::UnaryNeg(inner) => match infer_sort_expr_type_with_aliases(
+            inner,
+            ctx,
+            projections,
+            source_has_exact,
+            depth + 1,
+        ) {
+            Some(SortExprType::Float | SortExprType::WideFloat) => Some(SortExprType::Float),
+            Some(SortExprType::NarrowInt { .. } | SortExprType::WideInt(_)) => {
+                Some(SortExprType::NarrowInt { signed: true })
+            }
+            _ => None,
+        },
+        Expr::Binary { op, left, right } => match op {
+            BinOp::Concat
+            | BinOp::Eq
+            | BinOp::Neq
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::Like
+            | BinOp::ILike
+            | BinOp::NotLike
+            | BinOp::NotILike
+            | BinOp::Regex
+            | BinOp::IRegex
+            | BinOp::NotRegex
+            | BinOp::NotIRegex => Some(SortExprType::NonNumeric),
+            BinOp::Div => Some(SortExprType::Float),
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
+                let lt = infer_sort_expr_type_with_aliases(
+                    left,
+                    ctx,
+                    projections,
+                    source_has_exact,
+                    depth + 1,
+                );
+                let rt = infer_sort_expr_type_with_aliases(
+                    right,
+                    ctx,
+                    projections,
+                    source_has_exact,
+                    depth + 1,
+                );
+                match (lt, rt) {
+                    (Some(SortExprType::NonNumeric), _) | (_, Some(SortExprType::NonNumeric)) => {
+                        None
+                    }
+                    (
+                        Some(SortExprType::NarrowInt { .. }),
+                        Some(SortExprType::NarrowInt { .. }),
+                    ) => Some(SortExprType::NarrowInt { signed: true }),
+                    _ => Some(SortExprType::Float),
+                }
+            }
+        },
+        Expr::Not(_)
+        | Expr::IsNull { .. }
+        | Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::NotInList { .. }
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => Some(SortExprType::NonNumeric),
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            let mut acc: Option<SortExprType> = Some(SortExprType::Null);
+            for (_, then_expr) in branches {
+                let t = infer_sort_expr_type_with_aliases(
+                    then_expr,
+                    ctx,
+                    projections,
+                    source_has_exact,
+                    depth + 1,
+                );
+                acc = merge_sort_expr_types(acc.as_ref(), t.as_ref());
+            }
+            if let Some(ee) = else_expr {
+                let t = infer_sort_expr_type_with_aliases(
+                    ee,
+                    ctx,
+                    projections,
+                    source_has_exact,
+                    depth + 1,
+                );
+                acc = merge_sort_expr_types(acc.as_ref(), t.as_ref());
+            }
+            acc
+        }
+        Expr::Window { func, args, .. } => match func.to_ascii_uppercase().as_str() {
+            "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" | "MIN" | "MAX" | "ANY" | "ANY_VALUE"
+            | "ARGMIN" | "ARG_MIN" | "ARGMAX" | "ARG_MAX" => args.first().and_then(|a| {
+                infer_sort_expr_type_with_aliases(a, ctx, projections, source_has_exact, depth + 1)
+            }),
+            "LAG" | "LEAD" => {
+                let base = args.first().and_then(|a| {
+                    infer_sort_expr_type_with_aliases(
+                        a,
+                        ctx,
+                        projections,
+                        source_has_exact,
+                        depth + 1,
+                    )
+                });
+                if let Some(def) = args.get(2) {
+                    let dt = infer_sort_expr_type_with_aliases(
+                        def,
+                        ctx,
+                        projections,
+                        source_has_exact,
+                        depth + 1,
+                    );
+                    merge_sort_expr_types(base.as_ref(), dt.as_ref())
+                } else {
+                    base
+                }
+            }
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => {
+                Some(SortExprType::NarrowInt { signed: false })
+            }
+            "SUM" | "AVG" | "PERCENT_RANK" | "CUME_DIST" => Some(SortExprType::Float),
+            _ => None,
+        },
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            match up.as_str() {
+                "COALESCE" | "IFNULL" | "NVL" | "LEAST" | "GREATEST" | "IFNOTFINITE" => {
+                    let mut acc: Option<SortExprType> = Some(SortExprType::Null);
+                    for a in args {
+                        let t = infer_sort_expr_type_with_aliases(
+                            a,
+                            ctx,
+                            projections,
+                            source_has_exact,
+                            depth + 1,
+                        );
+                        acc = merge_sort_expr_types(acc.as_ref(), t.as_ref());
+                    }
+                    acc
+                }
+                "NULLIF" | "TONULLABLE" | "ASSUMENOTNULL" | "IDENTITY" => {
+                    args.first().and_then(|a| {
+                        infer_sort_expr_type_with_aliases(
+                            a,
+                            ctx,
+                            projections,
+                            source_has_exact,
+                            depth + 1,
+                        )
+                    })
+                }
+                "IF" if args.len() >= 3 => {
+                    let t1 = infer_sort_expr_type_with_aliases(
+                        &args[1],
+                        ctx,
+                        projections,
+                        source_has_exact,
+                        depth + 1,
+                    );
+                    let t2 = infer_sort_expr_type_with_aliases(
+                        &args[2],
+                        ctx,
+                        projections,
+                        source_has_exact,
+                        depth + 1,
+                    );
+                    merge_sort_expr_types(t1.as_ref(), t2.as_ref())
+                }
+                "MULTIIF" | "MULTI_IF" if args.len() >= 3 && args.len() % 2 == 1 => {
+                    let mut acc: Option<SortExprType> = Some(SortExprType::Null);
+                    let mut idx = 1usize;
+                    while idx < args.len() {
+                        let t = infer_sort_expr_type_with_aliases(
+                            &args[idx],
+                            ctx,
+                            projections,
+                            source_has_exact,
+                            depth + 1,
+                        );
+                        acc = merge_sort_expr_types(acc.as_ref(), t.as_ref());
+                        idx += 2;
+                    }
+                    let def = infer_sort_expr_type_with_aliases(
+                        args.last().unwrap(),
+                        ctx,
+                        projections,
+                        source_has_exact,
+                        depth + 1,
+                    );
+                    merge_sort_expr_types(acc.as_ref(), def.as_ref())
+                }
+                "SUM" | "SUM_DISTINCT" | "SUM_DISTINCT_IF" | "SUMORNULL" | "SUMIF" | "SUM_IF"
+                | "SUMORNULLIF" | "SUMIFORNULL" => {
+                    match args.first().and_then(|a| {
+                        infer_sort_expr_type_with_aliases(
+                            a,
+                            ctx,
+                            projections,
+                            source_has_exact,
+                            depth + 1,
+                        )
+                    }) {
+                        Some(SortExprType::WideInt(ty)) => Some(SortExprType::WideInt(ty)),
+                        Some(SortExprType::WideWithUnknown) => Some(SortExprType::WideWithUnknown),
+                        Some(SortExprType::NarrowInt { signed }) => {
+                            Some(SortExprType::NarrowInt { signed })
+                        }
+                        Some(SortExprType::Null) => Some(SortExprType::Null),
+                        _ => Some(SortExprType::Float),
+                    }
+                }
+                "MIN" | "MINORNULL" | "MINIF" | "MIN_IF" | "MINORNULLIF" | "MINIFORNULL"
+                | "MAX" | "MAXORNULL" | "MAXIF" | "MAX_IF" | "MAXORNULLIF" | "MAXIFORNULL"
+                | "ANY" | "ANYLAST" | "ANY_LAST" | "ANYHEAVY" | "ANYIF" | "ANY_IF"
+                | "ANYLASTIF" | "ANY_LAST_IF" | "ANY_VALUE" | "ARGMIN" | "ARG_MIN" | "ARGMAX"
+                | "ARG_MAX" | "ARGMINIF" | "ARG_MIN_IF" | "ARGMAXIF" | "ARG_MAX_IF" => {
+                    args.first().and_then(|a| {
+                        infer_sort_expr_type_with_aliases(
+                            a,
+                            ctx,
+                            projections,
+                            source_has_exact,
+                            depth + 1,
+                        )
+                    })
+                }
+                "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" => args
+                    .get(1)
+                    .map(percentile_disc_ordered_expr)
+                    .and_then(|a| {
+                        infer_sort_expr_type_with_aliases(
+                            a,
+                            ctx,
+                            projections,
+                            source_has_exact,
+                            depth + 1,
+                        )
+                    }),
+                "COUNT" | "COUNT_IF" | "COUNTIF" | "COUNTDISTINCT" | "COUNTMERGE"
+                | "COUNTARRAY" | "PASS_TOTAL" | "PASS_COUNT" | "UNIQ" | "UNIQEXACT"
+                | "UNIQ_EXACT" | "UNIQCOMBINED" | "UNIQCOMBINED64" | "UNIQHLL12" | "UNIQIF"
+                | "UNIQ_IF" | "UNIQCOMBINEDIF" | "UNIQCOMBINED64IF" | "UNIQHLL12IF"
+                | "UNIQEXACTIF" | "UNIQ_EXACT_IF" | "UNIQARRAY" | "UNIQMERGE"
+                | "UNIQEXACTMERGE" | "LENGTH" | "LEN" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
+                | "OCTET_LENGTH" | "BYTE_LENGTH" | "UTF8LENGTH" | "LENGTHUTF8" | "ARRAYLENGTH"
+                | "ARRAY_LENGTH" | "DAMERAULEVENSHTEINDISTANCE" | "POSITION"
+                | "POSITIONCASEINSENSITIVE" | "POSITIONUTF8" | "STRPOS" | "INSTR" | "INDEXOF"
+                | "INDEXOFASSUMESORTED" | "COUNTEQUAL" | "JSONLENGTH" | "TOUINT8" | "TOUINT16"
+                | "TOUINT32" | "TOUINT32ORZERO" | "TOUINT64" | "TOUINT64ORZERO"
+                | "TOUINT64ORNULL" | "TOHOUR" | "TOMINUTE" | "TOSECOND" | "TOQUARTER"
+                | "TOYEAR" | "TOMONTH" | "TODAYOFMONTH" | "TODAYOFWEEK" | "TODAYOFYEAR"
+                | "TOWEEK" | "TOYYYYMM" | "TOYYYYMMDD" | "DICTHAS" | "DICTGETUINT8"
+                | "DICTGETUINT32" | "DICTGETUINT64" | "DICTGETUINT64ORDEFAULT"
+                | "WIDTH_BUCKET" | "JSONEXTRACTUINT" => {
+                    Some(SortExprType::NarrowInt { signed: false })
+                }
+                "TOINT8" | "TOINT16" | "TOINT32" | "TOINT32ORZERO" | "TOINT32ORNULL"
+                | "TOINT64" | "TOINT64ORZERO" | "TOINT64ORNULL" | "DICTGETINT32"
+                | "DICTGETINT64" | "DICTGETINT64ORDEFAULT" | "TOUNIXTIMESTAMP"
+                | "TOUNIXTIMESTAMP64MICRO" | "TOUNIXTIMESTAMP64MILLI"
+                | "TOUNIXTIMESTAMP64NANO" | "DATEDIFF" | "DATE_DIFF" | "SIGN" | "INTDIV"
+                | "INTDIVORZERO" | "MODULO" | "NOW" | "REVISION" | "UPTIME" | "JSONEXTRACTINT"
+                | "SIMPLEJSONEXTRACTINT" => Some(SortExprType::NarrowInt { signed: true }),
+                "TOINT128" | "TOINT128ORZERO" | "TOINT128ORNULL" => {
+                    Some(SortExprType::WideInt(CustomColType::Int128))
+                }
+                "TOUINT128" | "TOUINT128ORZERO" | "TOUINT128ORNULL" => {
+                    Some(SortExprType::WideInt(CustomColType::UInt128))
+                }
+                "AVG" | "AVG_IF" | "AVGIF" | "AVGORNULL" | "AVGORNULLIF" | "AVGIFORNULL"
+                | "AVG_DISTINCT" | "AVG_DISTINCT_IF" | "AVGARRAY" | "AVGMERGE" | "SUMKAHAN"
+                | "SUMKAHANIF" | "SUMMERGE" | "SUMARRAY" | "P25" | "P50" | "P75" | "P90"
+                | "P95" | "P99" | "MEDIAN" | "QUANTILE" | "QUANTILEEXACT"
+                | "QUANTILETDIGEST" | "QUANTILEIF" | "QUANTILEEXACTIF"
+                | "QUANTILETDIGESTIF" | "QUANTILEEXACTWEIGHTED" | "QUANTILEEXACTWEIGHTEDIF"
+                | "QUANTILEMERGE" | "QUANTILETDIGESTMERGE" | "QUANTILEEXACTMERGE" | "STDDEV"
+                | "STDDEVPOP" | "STDDEV_POP" | "STDDEVSAMP" | "STDDEV_SAMP" | "VAR"
+                | "VARPOP" | "VAR_POP" | "VARSAMP" | "VAR_SAMP" | "VARIANCE" | "CORR"
+                | "COVARPOP" | "COVAR_POP" | "COVARSAMP" | "COVAR_SAMP" | "ROUND" | "ABS"
+                | "CEIL" | "CEILING" | "FLOOR" | "TRUNC" | "TRUNCATE" | "SQRT" | "CBRT"
+                | "LN" | "LOG" | "LOG2" | "LOG10" | "EXP" | "EXP2" | "EXP10" | "POWER" | "POW"
+                | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATAN2" | "TOFLOAT32"
+                | "TOFLOAT64" | "TOFLOAT64ORZERO" | "TOFLOAT64ORNULL" | "DICTGETFLOAT32"
+                | "DICTGETFLOAT64" | "DICTGETFLOAT64ORDEFAULT" | "COSINEDISTANCE"
+                | "COSINE_DISTANCE" | "L2_DISTANCE" | "L2DISTANCE" | "EUCLIDEAN_DISTANCE"
+                | "DOT_PRODUCT" | "DOTPRODUCT" | "INNER_PRODUCT" | "RRF"
+                | "RECIPROCAL_RANK_FUSION" | "PASS_AT_K" | "PASS_POW_K" | "BM25_SCORE"
+                | "BM25" | "ST_DISTANCE" | "ST_IOU_3D" | "JSONEXTRACTFLOAT"
+                | "SIMPLEJSONEXTRACTFLOAT" | "PLUS" | "MINUS" | "MULTIPLY" | "DIVIDE" => {
+                    Some(SortExprType::Float)
+                }
+                "TOSTRING" | "TOJSONSTRING" | "FORMAT" | "CONCAT" | "CONCAT_WS" | "LOWER"
+                | "LOWERUTF8" | "UPPER" | "UPPERUTF8" | "TRIM" | "LTRIM" | "RTRIM"
+                | "REPLACE" | "REPLACEALL" | "REPLACEONE" | "REPLACEREGEXPALL"
+                | "REPLACEREGEXPONE" | "SUBSTR" | "SUBSTRING" | "LEFT" | "RIGHT" | "REVERSE"
+                | "REPEAT" | "LPAD" | "RPAD" | "SPLIT_PART" | "STRING_AGG"
+                | "STRING_AGG_DISTINCT" | "GROUP_CONCAT" | "HEX" | "UNHEX" | "BASE64ENCODE"
+                | "BASE64DECODE" | "TOUUID" | "TOUUIDORNULL" | "TOUUIDORZERO"
+                | "DICTGETSTRING" | "DICTGETSTRINGORDEFAULT" | "DICTGETUUID" | "VERSION"
+                | "CURRENT_DATABASE" | "CURRENTDATABASE" | "CURRENT_SCHEMA" | "TIMEZONE"
+                | "SERVERTIMEZONE" | "SERVER_TIMEZONE" | "DISPLAYNAME" | "DISPLAY_NAME"
+                | "CURRENTUSER" | "CURRENT_USER" | "JSONEXTRACTSTRING"
+                | "SIMPLEJSONEXTRACTSTRING" | "JSONTYPE" | "TOTYPENAME" | "TODATE"
+                | "TODATE32" | "TODAY" | "YESTERDAY" | "ARRAY" | "TOKENS" | "MAP" | "TUPLE"
+                | "ISNULL" | "ISNOTNULL" | "NOTEMPTY" | "ISNOTEMPTY" | "MAPCONTAINS" | "HAS"
+                | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL" | "CONTAINS"
+                | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" | "MATCH"
+                | "REGEXP_LIKE" | "LIKE" | "ILIKE" | "NOTLIKE" | "NOTILIKE" | "EQUALS"
+                | "NOTEQUALS" | "JSONHAS" | "SIMPLEJSONHAS" | "JSONEXTRACTBOOL"
+                | "SIMPLEJSONEXTRACTBOOL" | "ISNAN" | "ISFINITE" | "ISINFINITE" => {
+                    Some(SortExprType::NonNumeric)
+                }
+                "ARRAYELEMENT" if args.len() == 2 => resolve_subscript_expr_type(expr, ctx)
+                    .and_then(|t| sort_expr_type_from_col_type(&t)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_select_wildcard_item(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Wildcard => true,
+        SelectItem::Expr {
+            expr: Expr::Column(c),
+            alias: None,
+        } => c == "*" || c.ends_with(".*"),
+        SelectItem::Expr {
+            expr: Expr::Function { name, .. },
+            alias: None,
+        } => name == "__WILDCARD_EXCEPT__",
+        _ => false,
+    }
+}
+
+fn infer_select_sort_types(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    ctes: &CteMap,
+    depth: usize,
+) -> (Vec<Option<SortExprType>>, HashMap<String, SortExprType>) {
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn bind_table_sort_types(
+        db: &TrajectDb,
+        table: &TableRef,
+        alias: Option<&str>,
+        col_aliases: &[String],
+        ctes: &CteMap,
+        local_cte_types: &HashMap<
+            String,
+            (HashMap<String, CustomColType>, HashMap<String, SortExprType>),
+        >,
+        depth: usize,
+        out_col: &mut HashMap<String, CustomColType>,
+        out_sort: &mut HashMap<String, SortExprType>,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        let mut tbl_col: HashMap<String, CustomColType> = HashMap::new();
+        let mut tbl_sort: HashMap<String, SortExprType> = HashMap::new();
+        let mut orig_cols: Vec<String> = Vec::new();
+        match table {
+            TableRef::Subquery(sub) => {
+                tbl_col = infer_select_subscript_types(db, sub, ctes, depth + 1);
+                tbl_sort = infer_inner(db, sub, ctes, local_cte_types, depth + 1).1;
+            }
+            TableRef::Spans => {
+                tbl_col.insert(
+                    "attributes".into(),
+                    CustomColType::Map(
+                        Box::new(CustomColType::String),
+                        Box::new(CustomColType::Nullable(Box::new(CustomColType::String))),
+                    ),
+                );
+                tbl_col.insert(
+                    "tags".into(),
+                    CustomColType::Array(Box::new(CustomColType::String)),
+                );
+                tbl_sort.insert("attributes".into(), SortExprType::NonNumeric);
+                tbl_sort.insert("tags".into(), SortExprType::NonNumeric);
+            }
+            TableRef::MaterializedView(name) => {
+                let low = name.to_ascii_lowercase();
+                if let Some((lc, ls)) = local_cte_types.get(&low) {
+                    tbl_col = lc.clone();
+                    tbl_sort = ls.clone();
+                } else if let Some((cols, _, ct, st)) = ctes.get(&low) {
+                    orig_cols = cols.clone();
+                    tbl_col = ct.clone();
+                    tbl_sort = st.clone();
+                } else if let Some(actual) = resolve_custom_table_name(db, name)
+                    && let Ok(schema) = db.custom_tables().describe_table(&actual)
+                {
+                    for col in &schema.columns {
+                        let clow = col.name.to_ascii_lowercase();
+                        orig_cols.push(col.name.clone());
+                        tbl_col.insert(clow.clone(), col.col_type.clone());
+                        if let Some(st) = sort_expr_type_from_col_type(&col.col_type) {
+                            tbl_sort.insert(clow, st);
+                        }
+                    }
+                } else if let Ok(guard) = db.inner.read()
+                    && let Ok(Some(mv)) = guard.eval_lsm.get_materialized_view(&low)
+                    && let Some(raw_sql) = mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX)
+                {
+                    let raw_sql = raw_sql.to_string();
+                    let vcols = mv.columns.clone();
+                    drop(guard);
+                    if let Ok((Statement::Select(vsel), _)) = parse_view_sql_with_dialect(&raw_sql)
+                    {
+                        let inner_col = infer_select_subscript_types(db, &vsel, ctes, depth + 1);
+                        let inner_sort = infer_inner(db, &vsel, ctes, local_cte_types, depth + 1).1;
+                        if !vcols.is_empty() {
+                            let proj_names: Vec<String> = vsel
+                                .projections
+                                .iter()
+                                .filter_map(|p| match p {
+                                    SelectItem::Expr { expr, alias } => Some(
+                                        alias
+                                            .clone()
+                                            .unwrap_or_else(|| default_expr_name(expr)),
+                                    ),
+                                    SelectItem::Wildcard => None,
+                                })
+                                .collect();
+                            if proj_names.len() == vcols.len() {
+                                tbl_col = remap_col_types_with_aliases(
+                                    &inner_col,
+                                    &proj_names,
+                                    &vcols,
+                                );
+                                tbl_sort = remap_sort_types_with_aliases(
+                                    &inner_sort,
+                                    &proj_names,
+                                    &vcols,
+                                );
+                            } else {
+                                tbl_col = inner_col;
+                                tbl_sort = inner_sort;
+                            }
+                        } else {
+                            tbl_col = inner_col;
+                            tbl_sort = inner_sort;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !col_aliases.is_empty() && orig_cols.len() == col_aliases.len() {
+            tbl_col = remap_col_types_with_aliases(&tbl_col, &orig_cols, col_aliases);
+            tbl_sort = remap_sort_types_with_aliases(&tbl_sort, &orig_cols, col_aliases);
+        }
+        let qual = alias.map(str::to_ascii_lowercase);
+        for (k, v) in tbl_col {
+            if let Some(ref q) = qual {
+                out_col.insert(format!("{q}.{k}"), v.clone());
+            }
+            out_col.entry(k).or_insert(v);
+        }
+        for (k, v) in tbl_sort {
+            if let Some(ref q) = qual {
+                out_sort.insert(format!("{q}.{k}"), v.clone());
+            }
+            out_sort.entry(k).or_insert(v);
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn infer_single(
+        db: &TrajectDb,
+        stmt: &SelectStmt,
+        ctes: &CteMap,
+        parent_local_ctes: &HashMap<
+            String,
+            (HashMap<String, CustomColType>, HashMap<String, SortExprType>),
+        >,
+        depth: usize,
+    ) -> (
+        Vec<Option<SortExprType>>,
+        Vec<String>,
+        HashMap<String, SortExprType>,
+        HashMap<String, (HashMap<String, CustomColType>, HashMap<String, SortExprType>)>,
+    ) {
+        if depth > 16 {
+            return (Vec::new(), Vec::new(), HashMap::new(), HashMap::new());
+        }
+        let mut local_cte_types = parent_local_ctes.clone();
+        for cte in &stmt.ctes {
+            let ct = infer_select_subscript_types(db, &cte.query, ctes, depth + 1);
+            let st = infer_inner(db, &cte.query, ctes, &local_cte_types, depth + 1).1;
+            local_cte_types.insert(cte.name.to_ascii_lowercase(), (ct, st));
+        }
+        let mut source_col_types: HashMap<String, CustomColType> = HashMap::new();
+        let mut source_sort_types: HashMap<String, SortExprType> = HashMap::new();
+        bind_table_sort_types(
+            db,
+            &stmt.from,
+            stmt.from_alias.as_deref().or(stmt.from_raw_name.as_deref()),
+            &stmt.from_column_aliases,
+            ctes,
+            &local_cte_types,
+            depth,
+            &mut source_col_types,
+            &mut source_sort_types,
+        );
+        for jc in &stmt.joins {
+            bind_table_sort_types(
+                db,
+                &jc.table,
+                jc.alias.as_deref().or(jc.table_raw_name.as_deref()),
+                &[],
+                ctes,
+                &local_cte_types,
+                depth,
+                &mut source_col_types,
+                &mut source_sort_types,
+            );
+        }
+        let mut tmp_ctx = EvalContext::default();
+        tmp_ctx.bind_subscript_types_map(&source_col_types, None);
+        tmp_ctx.bind_wide_sort_types_map(&source_sort_types, None);
+        mark_builtin_subscript_source(&mut tmp_ctx, stmt);
+
+        let mut out_map: HashMap<String, SortExprType> = HashMap::new();
+        let mut pos: Vec<Option<SortExprType>> = Vec::with_capacity(stmt.projections.len());
+        let mut proj_names: Vec<String> = Vec::with_capacity(stmt.projections.len());
+        let mut has_wildcard = false;
+        for (idx, p) in stmt.projections.iter().enumerate() {
+            if is_select_wildcard_item(p) {
+                has_wildcard = true;
+                match p {
+                    SelectItem::Expr {
+                        expr: Expr::Column(c),
+                        alias: None,
+                    } if c.ends_with(".*") => {
+                        if let Some(prefix) = c.strip_suffix(".*") {
+                            let pfx = format!("{}.", prefix.to_ascii_lowercase());
+                            for (k, v) in &source_sort_types {
+                                if let Some(rest) = k.strip_prefix(&pfx) {
+                                    out_map.entry(rest.to_string()).or_insert_with(|| v.clone());
+                                }
+                            }
+                            for (k, v) in &source_col_types {
+                                if let Some(rest) = k.strip_prefix(&pfx)
+                                    && let Some(st) = sort_expr_type_from_col_type(v)
+                                {
+                                    out_map.entry(rest.to_string()).or_insert(st);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for (k, v) in &source_sort_types {
+                            if !k.contains('.') {
+                                out_map.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                        for (k, v) in &source_col_types {
+                            if !k.contains('.')
+                                && let Some(st) = sort_expr_type_from_col_type(v)
+                            {
+                                out_map.entry(k.clone()).or_insert(st);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let SelectItem::Expr { expr, alias } = p {
+                let out_name = alias
+                    .clone()
+                    .unwrap_or_else(|| default_expr_name(expr))
+                    .to_ascii_lowercase();
+                let ty = infer_sort_expr_type_with_aliases(
+                    expr,
+                    &tmp_ctx,
+                    &stmt.projections[..idx],
+                    None,
+                    0,
+                );
+                if let Some(ref t) = ty {
+                    out_map.insert(out_name.clone(), t.clone());
+                } else {
+                    out_map.remove(&out_name);
+                }
+                pos.push(ty);
+                proj_names.push(out_name);
+            }
+        }
+        if has_wildcard {
+            pos.clear();
+            proj_names.clear();
+        }
+        (pos, proj_names, out_map, local_cte_types)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn infer_inner(
+        db: &TrajectDb,
+        stmt: &SelectStmt,
+        ctes: &CteMap,
+        parent_local_ctes: &HashMap<
+            String,
+            (HashMap<String, CustomColType>, HashMap<String, SortExprType>),
+        >,
+        depth: usize,
+    ) -> (Vec<Option<SortExprType>>, HashMap<String, SortExprType>) {
+        let (mut pos, proj_names, mut out_map, local_cte_types) =
+            infer_single(db, stmt, ctes, parent_local_ctes, depth);
+        if !stmt.set_ops.is_empty() {
+            for (_, right_sel) in &stmt.set_ops {
+                let (r_pos, r_map) =
+                    infer_inner(db, right_sel, ctes, &local_cte_types, depth + 1);
+                if !pos.is_empty() && !r_pos.is_empty() {
+                    let n = pos.len().max(r_pos.len());
+                    let mut next_pos = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let m = merge_sort_expr_types(
+                            pos.get(i).and_then(Option::as_ref),
+                            r_pos.get(i).and_then(Option::as_ref),
+                        );
+                        if let Some(cname) = proj_names.get(i) {
+                            if let Some(ref mt) = m {
+                                out_map.insert(cname.clone(), mt.clone());
+                            } else {
+                                out_map.remove(cname);
+                            }
+                        }
+                        next_pos.push(m);
+                    }
+                    pos = next_pos;
+                } else {
+                    pos.clear();
+                    let mut merged_map = HashMap::new();
+                    for k in out_map.keys().chain(r_map.keys()) {
+                        if merged_map.contains_key(k) {
+                            continue;
+                        }
+                        if let Some(m) = merge_sort_expr_types(out_map.get(k), r_map.get(k)) {
+                            merged_map.insert(k.clone(), m);
+                        }
+                    }
+                    out_map = merged_map;
+                }
+            }
+        }
+        (pos, out_map)
+    }
+
+    infer_inner(db, stmt, ctes, &HashMap::new(), depth)
+}
+
+fn infer_setop_branch_types(
+    db: &TrajectDb,
+    stmt: &Statement,
+    depth: usize,
+) -> (Vec<Option<SortExprType>>, HashMap<String, SortExprType>) {
+    if depth > 16 {
+        return (Vec::new(), HashMap::new());
+    }
+    match stmt {
+        Statement::SetOp { left, right, .. } => {
+            let (lp, lm) = infer_setop_branch_types(db, left, depth + 1);
+            let (rp, rm) = infer_setop_branch_types(db, right, depth + 1);
+            let pos = if !lp.is_empty() && !rp.is_empty() {
+                let n = lp.len().max(rp.len());
+                (0..n)
+                    .map(|i| {
+                        merge_sort_expr_types(
+                            lp.get(i).and_then(Option::as_ref),
+                            rp.get(i).and_then(Option::as_ref),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut map = HashMap::new();
+            for k in lm.keys().chain(rm.keys()) {
+                if map.contains_key(k) {
+                    continue;
+                }
+                if let Some(m) = merge_sort_expr_types(lm.get(k), rm.get(k)) {
+                    map.insert(k.clone(), m);
+                }
+            }
+            (pos, map)
+        }
+        Statement::Select(sel) => {
+            let empty_ctes = CteMap::new();
+            infer_select_sort_types(db, sel, &empty_ctes, depth)
+        }
+        _ => (Vec::new(), HashMap::new()),
+    }
+}
+
+fn expr_wide_int_sort_unsigned(expr: &Expr, ctx: &EvalContext) -> Option<bool> {
+    match infer_sort_expr_type(expr, ctx) {
+        Some(SortExprType::WideInt(CustomColType::UInt64 | CustomColType::UInt128)) => Some(true),
+        Some(SortExprType::WideInt(CustomColType::Int128) | SortExprType::WideFloat) => Some(false),
+        _ => None,
+    }
+}
+
+fn order_by_sort_expr_type(
+    ob: &OrderByItem,
+    columns: &[String],
+    projections: &[SelectItem],
+    ctx: &EvalContext,
+    source_has_exact: Option<&dyn Fn(&str) -> bool>,
+) -> Option<SortExprType> {
+    if let Some(Expr::Literal(Literal::Int(pos))) = &ob.expr
+        && *pos >= 1
+    {
+        let target_idx = (*pos - 1) as usize;
+        let wildcard_count = projections
+            .iter()
+            .filter(|p| is_select_wildcard_item(p))
+            .count();
+        let explicit_count = projections.len().saturating_sub(wildcard_count);
+        if wildcard_count > 1 || (wildcard_count == 1 && columns.len() < explicit_count) {
+            return None;
+        }
+        let mut col_cursor = 0usize;
+        for (idx, item) in projections.iter().enumerate() {
+            if is_select_wildcard_item(item) {
+                let span = columns.len().saturating_sub(explicit_count);
+                if target_idx < col_cursor + span {
+                    let cname = columns.get(target_idx)?;
+                    let lookup = match item {
+                        SelectItem::Expr {
+                            expr: Expr::Column(c),
+                            alias: None,
+                        } if !cname.contains('.') => c
+                            .strip_suffix(".*")
+                            .map(|prefix| format!("{prefix}.{cname}"))
+                            .unwrap_or_else(|| cname.clone()),
+                        _ => cname.clone(),
+                    };
+                    return lookup_ctx_sort_expr_type(&lookup, ctx);
+                }
+                col_cursor += span;
+            } else if let SelectItem::Expr { expr, alias } = item {
+                if col_cursor == target_idx {
+                    if wildcard_count == 1
+                        && let Some(cname) = columns.get(target_idx)
+                    {
+                        let expected = alias
+                            .clone()
+                            .unwrap_or_else(|| default_expr_name(expr));
+                        let expected_bare = expected.rsplit('.').next().unwrap_or(&expected);
+                        let cname_bare = cname.rsplit('.').next().unwrap_or(cname);
+                        if !expected.eq_ignore_ascii_case(cname)
+                            && !expected_bare.eq_ignore_ascii_case(cname_bare)
+                            && !mv_expr_col_name(expr).eq_ignore_ascii_case(cname)
+                        {
+                            return None;
+                        }
+                    }
+                    return infer_sort_expr_type_with_aliases(
+                        expr,
+                        ctx,
+                        &projections[..idx],
+                        source_has_exact,
+                        0,
+                    );
+                }
+                col_cursor += 1;
+            }
+        }
+        return None;
+    }
+    // Match `eval_order_key` precedence:
+    // 1. Projected exact (alias then unaliased)
+    // 2. Source exact
+    // 3. Projected case-insensitive (alias then unaliased)
+    for (idx, item) in projections.iter().enumerate() {
+        if let SelectItem::Expr {
+            expr: pe,
+            alias: Some(a),
+        } = item
+            && a == &ob.column
+        {
+            return infer_sort_expr_type_with_aliases(
+                pe,
+                ctx,
+                &projections[..idx],
+                source_has_exact,
+                0,
+            );
+        }
+    }
+    for (idx, item) in projections.iter().enumerate() {
+        if let SelectItem::Expr {
+            expr: pe,
+            alias: None,
+        } = item
+            && (default_expr_name(pe) == ob.column || mv_expr_col_name(pe) == ob.column)
+        {
+            return infer_sort_expr_type_with_aliases(
+                pe,
+                ctx,
+                &projections[..idx],
+                source_has_exact,
+                0,
+            );
+        }
+    }
+    if let Some(has_exact) = source_has_exact
+        && has_exact(&ob.column)
+    {
+        return match &ob.expr {
+            None | Some(Expr::Column(_)) => lookup_ctx_sort_expr_type(&ob.column, ctx),
+            Some(expr) => infer_sort_expr_type_with_aliases(
+                expr,
+                ctx,
+                projections,
+                source_has_exact,
+                0,
+            ),
+        };
+    }
+    for (idx, item) in projections.iter().enumerate() {
+        if let SelectItem::Expr {
+            expr: pe,
+            alias: Some(a),
+        } = item
+            && a.eq_ignore_ascii_case(&ob.column)
+        {
+            return infer_sort_expr_type_with_aliases(
+                pe,
+                ctx,
+                &projections[..idx],
+                source_has_exact,
+                0,
+            );
+        }
+    }
+    for (idx, item) in projections.iter().enumerate() {
+        if let SelectItem::Expr {
+            expr: pe,
+            alias: None,
+        } = item
+            && (default_expr_name(pe).eq_ignore_ascii_case(&ob.column)
+                || mv_expr_col_name(pe).eq_ignore_ascii_case(&ob.column))
+        {
+            return infer_sort_expr_type_with_aliases(
+                pe,
+                ctx,
+                &projections[..idx],
+                source_has_exact,
+                0,
+            );
+        }
+    }
+    if source_has_exact.is_none()
+        && let Some(ty) = lookup_ctx_sort_expr_type(&ob.column, ctx)
+    {
+        return Some(ty);
+    }
+    if let Some(expr) = &ob.expr {
+        for (idx, item) in projections.iter().enumerate() {
+            if let SelectItem::Expr { expr: pe, .. } = item
+                && pe == expr
+            {
+                return infer_sort_expr_type_with_aliases(
+                    pe,
+                    ctx,
+                    &projections[..idx],
+                    source_has_exact,
+                    0,
+                );
+            }
+        }
+        return infer_sort_expr_type_with_aliases(expr, ctx, projections, source_has_exact, 0);
+    }
+    None
+}
+
 fn sort_projected_rows(
     rows: Vec<ProjectedRow>,
     order_by: &[OrderByItem],
@@ -47355,6 +55184,15 @@ fn sort_projected_rows(
     if rows.len() < 2 {
         return Ok(rows);
     }
+    let ob_sort_types: Vec<Option<SortExprType>> = if join_exact_int_agg_legacy() {
+        vec![None; order_by.len()]
+    } else {
+        let src_has_exact = |col: &str| rows.iter().any(|(_, _, src)| src.contains_key(col));
+        order_by
+            .iter()
+            .map(|ob| order_by_sort_expr_type(ob, columns, projections, ctx, Some(&src_has_exact)))
+            .collect()
+    };
     // Key bytes evaluated since the last charge, and the bytes charged so far.
     let (mut pending, mut charged) = (0usize, 0usize);
     // Charge `pending` (which also checks the context). On an error, release what was charged.
@@ -47391,9 +55229,26 @@ fn sort_projected_rows(
         keyed.push((keys, row));
     }
     charge(&mut pending, &mut charged)?;
+    let wide_int_flags: Vec<Option<bool>> = ob_sort_types
+        .iter()
+        .enumerate()
+        .map(|(k_idx, ty)| {
+            resolve_wide_flag_from_sort_type(
+                ty.as_ref(),
+                keyed.iter().map(|(keys, _)| &keys[k_idx]),
+            )
+        })
+        .collect();
     keyed.sort_by(|(ka, _), (kb, _)| {
-        for ((va, vb), ob) in ka.iter().zip(kb).zip(order_by) {
-            let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
+        for (((va, vb), ob), &wide_unsigned) in ka.iter().zip(kb).zip(order_by).zip(&wide_int_flags)
+        {
+            let ord = compare_json_ordered_maybe_wide(
+                va,
+                vb,
+                ob.desc,
+                ob.nulls_first,
+                wide_unsigned,
+            );
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -47559,15 +55414,46 @@ fn execute_aggregation(
     }
 
     let mut groups: BTreeMap<Vec<TypedGroupKey>, Vec<&RowMap>> = BTreeMap::new();
+    let mut group_scratch = qctx.map(QueryScratch::new);
     if resolved_gb.is_empty() {
         groups.insert(Vec::new(), rows.iter().collect());
     } else {
-        for r in rows {
+        let mut pending_group_bytes = 0usize;
+        for (ri, r) in rows.iter().enumerate() {
+            agg_row_check(ri, ctx, qctx)?;
+            let mark = eval_thread_charged();
             let key: Vec<TypedGroupKey> = resolved_gb
                 .iter()
                 .map(|ge| to_group_key(&eval_expr(ge, r, ctx)))
                 .collect();
-            groups.entry(key).or_default().push(r);
+            let charged = eval_thread_charged().saturating_sub(mark);
+            if charged > 0 {
+                ctx.release_eval_memory(charged);
+            }
+            agg_finish_eval_error(ctx)?;
+            if let Some(bucket) = groups.get_mut(&key) {
+                bucket.push(r);
+                pending_group_bytes = pending_group_bytes.saturating_add(8);
+            } else {
+                let kb: usize = key
+                    .iter()
+                    .map(typed_group_key_bytes)
+                    .sum::<usize>()
+                    .saturating_add(64);
+                pending_group_bytes = pending_group_bytes.saturating_add(kb);
+                groups.insert(key, vec![r]);
+            }
+            if pending_group_bytes >= 4096
+                && let Some(ref mut sc) = group_scratch
+            {
+                sc.reserve(pending_group_bytes)?;
+                pending_group_bytes = 0;
+            }
+        }
+        if pending_group_bytes > 0
+            && let Some(ref mut sc) = group_scratch
+        {
+            sc.reserve(pending_group_bytes)?;
         }
     }
 
@@ -47578,6 +55464,15 @@ fn execute_aggregation(
                 && expr_contains_window(expr)
             {
                 collect_agg_subexprs_in_window(expr, &mut win_agg_subexprs);
+            }
+        }
+        if !legacy_order_by_window_apply() {
+            for ob in &stmt.order_by {
+                if let Some(ref oe) = ob.expr
+                    && expr_contains_window(oe)
+                {
+                    collect_agg_subexprs_in_window(oe, &mut win_agg_subexprs);
+                }
             }
         }
     }
@@ -47791,7 +55686,10 @@ fn execute_aggregation(
             }
         }
         for ob in &stmt.order_by {
-            if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_)))) {
+            if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_))))
+                || (!legacy_order_by_window_apply()
+                    && ob.expr.as_ref().is_some_and(expr_contains_window))
+            {
                 continue;
             }
             if !sort_env.contains_key(&ob.column) {
@@ -47838,7 +55736,8 @@ fn execute_aggregation(
 
     let ncols = columns.len();
     let mut out_rows: Vec<(Vec<JsonValue>, RowMap, RowMap)> = Vec::new();
-    for (_key, group_rows) in groups {
+    for (gi, (_key, group_rows)) in groups.into_iter().enumerate() {
+        agg_row_check(gi, ctx, qctx)?;
         let mut vals = Vec::with_capacity(ncols);
         let mut out = BTreeMap::new();
         for p in &stmt.projections {
@@ -47894,18 +55793,21 @@ fn execute_aggregation(
                 prefix_order.push(Vec::new());
                 prefix_groups.insert(Vec::new(), all_refs);
             } else {
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
+                    agg_row_check(ri, ctx, qctx)?;
                     let pkey: Vec<TypedGroupKey> = resolved_gb[..k]
                         .iter()
-                        .map(|ge| to_group_key(&eval_expr(ge, r, ctx)))
+                        .map(|ge| to_group_key(&eval_expr_temp(ge, r, ctx)))
                         .collect();
+                    agg_finish_eval_error(ctx)?;
                     if !prefix_groups.contains_key(&pkey) {
                         prefix_order.push(pkey.clone());
                     }
                     prefix_groups.entry(pkey).or_default().push(r);
                 }
             }
-            for pkey in prefix_order {
+            for (pi, pkey) in prefix_order.into_iter().enumerate() {
+                agg_row_check(pi, ctx, qctx)?;
                 let Some(sub_rows) = prefix_groups.remove(&pkey) else {
                     continue;
                 };
@@ -48212,6 +56114,7 @@ fn rewrite_general_spill_expr(
                     // in-memory `eval_agg_expr` instead of silently returning NULL!
                     if is_known_agg_function(&up)
                         || is_mv_state_function(&up)
+                        || is_internal_dremel_agg_function(&up)
                         || matches!(up.as_str(), "MEAN" | "ANY_VALUE" | "ARRAYJOIN")
                     {
                         return None;
@@ -48530,9 +56433,8 @@ fn try_execute_spilled_aggregation(
         .with_flush_counter(qctx.exec_stats.agg_spill_flush_counter());
 
     for (ri, r) in rows.iter().enumerate() {
-        if (ri & 1023) == 0 {
-            qctx.check()?;
-        }
+        agg_row_check(ri, ctx, Some(qctx))?;
+        let row_mark = eval_thread_charged();
         let gkey: Vec<crate::query::spill::SpillGroupKey> = resolved_gb
             .iter()
             .map(|ge| typed_group_key_to_spill(&to_group_key(&eval_expr(ge, r, ctx))))
@@ -48546,30 +56448,66 @@ fn try_execute_spilled_aggregation(
                     SpillAcc::Count(u64::from(!matches!(v, JsonValue::Null)))
                 }
                 GeneralSpillLeaf::CountIf(c) => SpillAcc::Count(u64::from(eval_bool(c, r, ctx))),
-                GeneralSpillLeaf::Sum(e) => match eval_expr(e, r, ctx).as_f64() {
-                    Some(v) => SpillAcc::Sum(v, true),
-                    None => SpillAcc::Sum(0.0, false),
-                },
-                GeneralSpillLeaf::SumIf(e, c, _) => {
-                    if eval_bool(c, r, ctx)
-                        && let Some(v) = eval_expr(e, r, ctx).as_f64()
-                    {
-                        SpillAcc::Sum(v, true)
+                GeneralSpillLeaf::Sum(e) => {
+                    if join_exact_int_agg_legacy() {
+                        match eval_expr(e, r, ctx).as_f64() {
+                            Some(v) => SpillAcc::Sum(v, true),
+                            None => SpillAcc::Sum(0.0, false),
+                        }
                     } else {
-                        SpillAcc::Sum(0.0, false)
+                        let mut acc = ExactSumAcc::default();
+                        let v = eval_expr(e, r, ctx);
+                        acc.add_typed(&v, expr_declared_int_col_type(e, ctx).as_ref());
+                        SpillAcc::ExactSum(acc.to_spill())
                     }
                 }
-                GeneralSpillLeaf::Avg(e) => match eval_expr(e, r, ctx).as_f64() {
-                    Some(v) => SpillAcc::Avg(v, 1),
-                    None => SpillAcc::Avg(0.0, 0),
-                },
-                GeneralSpillLeaf::AvgIf(e, c) => {
-                    if eval_bool(c, r, ctx)
-                        && let Some(v) = eval_expr(e, r, ctx).as_f64()
-                    {
-                        SpillAcc::Avg(v, 1)
+                GeneralSpillLeaf::SumIf(e, c, _) => {
+                    if join_exact_int_agg_legacy() {
+                        if eval_bool(c, r, ctx)
+                            && let Some(v) = eval_expr(e, r, ctx).as_f64()
+                        {
+                            SpillAcc::Sum(v, true)
+                        } else {
+                            SpillAcc::Sum(0.0, false)
+                        }
                     } else {
-                        SpillAcc::Avg(0.0, 0)
+                        let mut acc = ExactSumAcc::default();
+                        if eval_bool(c, r, ctx) {
+                            let v = eval_expr(e, r, ctx);
+                            acc.add_typed(&v, expr_declared_int_col_type(e, ctx).as_ref());
+                        }
+                        SpillAcc::ExactSum(acc.to_spill())
+                    }
+                }
+                GeneralSpillLeaf::Avg(e) => {
+                    if join_exact_int_agg_legacy() {
+                        match eval_expr(e, r, ctx).as_f64() {
+                            Some(v) => SpillAcc::Avg(v, 1),
+                            None => SpillAcc::Avg(0.0, 0),
+                        }
+                    } else {
+                        let mut acc = ExactSumAcc::default();
+                        let v = eval_expr(e, r, ctx);
+                        acc.add_typed(&v, expr_declared_int_col_type(e, ctx).as_ref());
+                        SpillAcc::ExactSum(acc.to_spill())
+                    }
+                }
+                GeneralSpillLeaf::AvgIf(e, c) => {
+                    if join_exact_int_agg_legacy() {
+                        if eval_bool(c, r, ctx)
+                            && let Some(v) = eval_expr(e, r, ctx).as_f64()
+                        {
+                            SpillAcc::Avg(v, 1)
+                        } else {
+                            SpillAcc::Avg(0.0, 0)
+                        }
+                    } else {
+                        let mut acc = ExactSumAcc::default();
+                        if eval_bool(c, r, ctx) {
+                            let v = eval_expr(e, r, ctx);
+                            acc.add_typed(&v, expr_declared_int_col_type(e, ctx).as_ref());
+                        }
+                        SpillAcc::ExactSum(acc.to_spill())
                     }
                 }
                 GeneralSpillLeaf::Min(e) => {
@@ -48579,7 +56517,13 @@ fn try_execute_spilled_aggregation(
                     } else {
                         Some(v)
                     };
-                    SpillAcc::MinJson(opt)
+                    if !join_exact_int_agg_legacy()
+                        && let Some(unsigned) = expr_wide_int_sort_unsigned(e, ctx)
+                    {
+                        SpillAcc::MinWideInt { val: opt, unsigned }
+                    } else {
+                        SpillAcc::MinJson(opt)
+                    }
                 }
                 GeneralSpillLeaf::Max(e) => {
                     let v = eval_expr(e, r, ctx);
@@ -48588,7 +56532,13 @@ fn try_execute_spilled_aggregation(
                     } else {
                         Some(v)
                     };
-                    SpillAcc::MaxJson(opt)
+                    if !join_exact_int_agg_legacy()
+                        && let Some(unsigned) = expr_wide_int_sort_unsigned(e, ctx)
+                    {
+                        SpillAcc::MaxWideInt { val: opt, unsigned }
+                    } else {
+                        SpillAcc::MaxJson(opt)
+                    }
                 }
                 GeneralSpillLeaf::CountDistinct(e) | GeneralSpillLeaf::HllSketch(e) => {
                     let mut h = HllSketch::new();
@@ -48636,6 +56586,11 @@ fn try_execute_spilled_aggregation(
             };
             row_accs.push(acc);
         }
+        let row_charged = eval_thread_charged().saturating_sub(row_mark);
+        if row_charged > 0 {
+            ctx.release_eval_memory(row_charged);
+        }
+        agg_finish_eval_error(ctx)?;
         agg.merge_group(gkey, row_accs)?;
     }
 
@@ -48667,6 +56622,25 @@ fn try_execute_spilled_aggregation(
                         JsonValue::Null
                     }
                 }
+                (SpillAcc::ExactSum(s), GeneralSpillLeaf::Sum(e)) => {
+                    ExactSumAcc::from_spill(s).finish_typed(expr_declared_int_col_type(e, ctx).as_ref())
+                }
+                (SpillAcc::ExactSum(s), GeneralSpillLeaf::SumIf(e, _, null_if_empty)) => {
+                    let decl = expr_declared_int_col_type(e, ctx);
+                    let acc = ExactSumAcc::from_spill(s);
+                    if !acc.any && !*null_if_empty {
+                        if decl.is_some() {
+                            JsonValue::Int(0)
+                        } else {
+                            JsonValue::Float(0.0)
+                        }
+                    } else {
+                        acc.finish_typed(decl.as_ref())
+                    }
+                }
+                (SpillAcc::ExactSum(s), GeneralSpillLeaf::Avg(_) | GeneralSpillLeaf::AvgIf(_, _)) => {
+                    ExactSumAcc::from_spill(s).finish_avg()
+                }
                 (SpillAcc::Avg(s, c), _) => {
                     if c == 0 {
                         JsonValue::Null
@@ -48688,9 +56662,10 @@ fn try_execute_spilled_aggregation(
                         JsonValue::Null
                     }
                 }
-                (SpillAcc::MinJson(v), _) | (SpillAcc::MaxJson(v), _) => {
-                    v.unwrap_or(JsonValue::Null)
-                }
+                (SpillAcc::MinJson(v), _)
+                | (SpillAcc::MaxJson(v), _)
+                | (SpillAcc::MinWideInt { val: v, .. }, _)
+                | (SpillAcc::MaxWideInt { val: v, .. }, _) => v.unwrap_or(JsonValue::Null),
                 (SpillAcc::Hll(h), GeneralSpillLeaf::CountDistinct(_)) => {
                     JsonValue::Int(h.estimate() as i64)
                 }
@@ -48738,19 +56713,22 @@ fn try_execute_spilled_aggregation(
             synth.insert(format!("__agg_{ai}"), val);
         }
 
-        if let Some(ref hav) = having_rewrite
-            && !eval_bool(hav, &synth, ctx)
-        {
-            return Ok(());
+        if let Some(ref hav) = having_rewrite {
+            let keep = eval_bool(hav, &synth, ctx);
+            agg_finish_eval_error(ctx)?;
+            if !keep {
+                return Ok(());
+            }
         }
 
         let mut vals = Vec::with_capacity(proj_rewrites.len());
         let mut out = BTreeMap::new();
         for (cname, rw) in &proj_rewrites {
-            let v = eval_expr(rw, &synth, ctx);
+            let v = eval_expr_temp(rw, &synth, ctx);
             vals.push(v.clone());
             out.entry(cname.clone()).or_insert(v);
         }
+        agg_finish_eval_error(ctx)?;
         let mut sort_env = out.clone();
         for (gi, g) in stmt.group_by.iter().enumerate() {
             if let Some(gv) = skey.get(gi) {
@@ -48762,8 +56740,9 @@ fn try_execute_spilled_aggregation(
         for (cname, rw) in &extra_order_rewrites {
             sort_env
                 .entry(cname.clone())
-                .or_insert_with(|| eval_expr(rw, &synth, ctx));
+                .or_insert_with(|| eval_expr_temp(rw, &synth, ctx));
         }
+        agg_finish_eval_error(ctx)?;
         out_rows.push((vals, out, sort_env));
         Ok(())
     })?;
@@ -48824,6 +56803,70 @@ pub(crate) fn weighted_exact_quantile(pairs: &mut [(f64, f64)], q_frac: f64) -> 
     pairs.last().map(|(v, _)| *v)
 }
 
+/// Cooperative per-row deadline/cancel + eval-error check for aggregate and fallback filter loops.
+/// Propagates any recorded inner eval error immediately (single relaxed atomic load on the happy
+/// path) and checks `qctx` every `EVAL_CHECK_STRIDE` (256) rows outside replicated apply.
+#[inline]
+fn agg_row_check(
+    row_idx: usize,
+    ctx: &EvalContext,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<()> {
+    if ctx.has_eval_error()
+        && let Some(err) = ctx.take_eval_error()
+    {
+        return Err(err);
+    }
+    if (row_idx & (EVAL_CHECK_STRIDE - 1)) == 0 && !is_in_replicated_apply() {
+        if let Some(qc) = qctx {
+            qc.check()?;
+        } else if !ctx.check_limits()
+            && let Some(err) = ctx.take_eval_error()
+        {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Propagate any pending eval error immediately after finishing a per-row loop.
+#[inline]
+fn agg_finish_eval_error(ctx: &EvalContext) -> Result<()> {
+    if ctx.has_eval_error()
+        && let Some(err) = ctx.take_eval_error()
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Charge retained aggregate state/output bytes against the query memory budget (bypassed during
+/// replicated apply so committed entries never fail replay).
+#[inline]
+fn agg_reserve_retained(qctx: Option<&QueryExecutionContext>, bytes: usize) -> Result<()> {
+    if bytes == 0 || is_in_replicated_apply() {
+        return Ok(());
+    }
+    if let Some(qc) = qctx {
+        qc.reserve_memory(bytes)?;
+    }
+    Ok(())
+}
+
+/// Evaluate `expr` for one aggregate input row and release any temporary eval-thread memory
+/// charged during its evaluation so per-row intermediates (`range()`, `arrayMap()`, `concat()`)
+/// never leak across large groups.
+#[inline]
+fn eval_expr_temp(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
+    let mark = eval_thread_charged();
+    let val = eval_expr(expr, row, ctx);
+    let charged = eval_thread_charged().saturating_sub(mark);
+    if charged > 0 {
+        ctx.release_eval_memory(charged);
+    }
+    val
+}
+
 /// Exact row-path distinct count shared by `COUNT(DISTINCT expr)` and `uniqExact(expr)`: typed
 /// keys (the same keys the vectorized path keeps), each new key reserved against the query
 /// memory budget so a large cardinality fails visibly instead of growing unaccounted.
@@ -48834,8 +56877,9 @@ fn exact_distinct_count(
     qctx: Option<&QueryExecutionContext>,
 ) -> Result<JsonValue> {
     let mut exact: HashSet<TypedGroupKey> = HashSet::new();
-    for r in group {
-        let v = eval_expr(arg, r, ctx);
+    for (i, r) in group.iter().enumerate() {
+        agg_row_check(i, ctx, qctx)?;
+        let v = eval_expr_temp(arg, r, ctx);
         if matches!(v, JsonValue::Null) {
             continue;
         }
@@ -48847,6 +56891,7 @@ fn exact_distinct_count(
             exact.insert(k);
         }
     }
+    agg_finish_eval_error(ctx)?;
     Ok(JsonValue::Int(exact.len() as i64))
 }
 
@@ -48979,7 +57024,16 @@ fn eval_agg_expr(
                         let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
                         let neg = matches!(op, BinOp::NotRegex | BinOp::NotIRegex);
                         let re = crate::query::regex::LinearRegex::compile(&format_cell(&rv), ci)?;
+                        let guard = regex_abort_scope(ctx);
                         let hit = re.is_match(&format_cell(&lv));
+                        if regex_abort_tripped(ctx, &guard) {
+                            return Err(ctx.take_eval_error().unwrap_or_else(|| {
+                                DbError::Timeout(
+                                    "query exceeded max_query_ms deadline during regex evaluation"
+                                        .into(),
+                                )
+                            }));
+                        }
                         JsonValue::Bool(if neg { !hit } else { hit })
                     }
                 }
@@ -48996,6 +57050,17 @@ fn eval_agg_expr(
                 _ => {
                     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                         return Ok(JsonValue::Null);
+                    }
+                    if matches!(op, BinOp::Eq | BinOp::Neq)
+                        && !legacy_tuple_in_apply()
+                        && (is_tuple_expr(left) || is_tuple_expr(right))
+                    {
+                        return Ok(match sql_eq_3vl(&lv, &rv, left, right, true, ctx) {
+                            Some(eq) => {
+                                JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq })
+                            }
+                            None => JsonValue::Null,
+                        });
                     }
                     if ctx.normalize_otel_trace_id
                         && matches!(op, BinOp::Eq | BinOp::Neq)
@@ -49104,6 +57169,20 @@ fn eval_agg_expr(
             let v = eval_agg_expr(lhs, group, projected, ctx, qctx)?;
             Ok(eval_literal_list(lhs, &v, list, negated, ctx))
         }
+        Expr::InSubquery { expr: lhs, subquery } | Expr::NotInSubquery { expr: lhs, subquery }
+            if !legacy_tuple_in_apply() =>
+        {
+            let negated = matches!(expr, Expr::NotInSubquery { .. });
+            let rep = group.first().copied().unwrap_or(projected);
+            eval_in_subquery_lazy(
+                lhs,
+                || eval_agg_expr(lhs, group, projected, ctx, qctx),
+                subquery,
+                negated,
+                rep,
+                ctx,
+            )
+        }
         Expr::Column(c) => {
             if let Some(v) = projected.get(c) {
                 return Ok(v.clone());
@@ -49127,13 +57206,40 @@ fn eval_agg_expr(
                 let index = eval_agg_expr(&args[1], group, projected, ctx, qctx)?;
                 Ok(eval_subscript(&args[0], base, index, ctx))
             }
+            "__IN_EXPR_LIST__" | "__NOT_IN_EXPR_LIST__" if !legacy_tuple_in_apply() => {
+                let negated = name.eq_ignore_ascii_case("__NOT_IN_EXPR_LIST__");
+                if args.len() < 2 {
+                    return Ok(JsonValue::Bool(negated));
+                }
+                let lv = eval_agg_expr(&args[0], group, projected, ctx, qctx)?;
+                if matches!(lv, JsonValue::Null) {
+                    return Ok(JsonValue::Null);
+                }
+                let tuple_mode = is_tuple_expr(&args[0]);
+                let mut has_unknown = false;
+                for item in &args[1..] {
+                    let rv = eval_agg_expr(item, group, projected, ctx, qctx)?;
+                    match sql_eq_3vl(&lv, &rv, &args[0], item, tuple_mode, ctx) {
+                        Some(true) => return Ok(JsonValue::Bool(!negated)),
+                        Some(false) => {}
+                        None => has_unknown = true,
+                    }
+                }
+                Ok(if has_unknown {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Bool(negated)
+                })
+            }
             "UNIQ" | "UNIQCOMBINED" | "UNIQCOMBINED64" | "UNIQHLL12" => {
                 let mut hll = crate::cluster::hll::HllSketch::new();
                 if let Some(a) = args.first() {
-                    for r in group {
-                        let v = eval_expr(a, r, ctx);
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
                         hll_insert_canonical_json(&mut hll, &v);
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 Ok(JsonValue::Int(hll.estimate() as i64))
             }
@@ -49142,13 +57248,15 @@ fn eval_agg_expr(
                     return Ok(JsonValue::Int(0));
                 }
                 let mut hll = crate::cluster::hll::HllSketch::new();
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if !eval_bool(&args[1], r, ctx) {
                         continue;
                     }
-                    let v = eval_expr(&args[0], r, ctx);
+                    let v = eval_expr_temp(&args[0], r, ctx);
                     hll_insert_canonical_json(&mut hll, &v);
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(JsonValue::Int(hll.estimate() as i64))
             }
             "UNIQEXACT" | "UNIQ_EXACT" => match args.first() {
@@ -49160,11 +57268,12 @@ fn eval_agg_expr(
                     return Ok(JsonValue::Int(0));
                 }
                 let mut exact: HashSet<TypedGroupKey> = HashSet::new();
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if !eval_bool(&args[1], r, ctx) {
                         continue;
                     }
-                    let v = eval_expr(&args[0], r, ctx);
+                    let v = eval_expr_temp(&args[0], r, ctx);
                     if matches!(v, JsonValue::Null) {
                         continue;
                     }
@@ -49176,6 +57285,7 @@ fn eval_agg_expr(
                         exact.insert(k);
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(JsonValue::Int(exact.len() as i64))
             }
             "EXACT_DISTINCT_SET" => {
@@ -49189,17 +57299,13 @@ fn eval_agg_expr(
                 let mut seen: HashSet<String> = HashSet::new();
                 let mut exact_vals: Vec<JsonValue> = Vec::new();
                 for (i, r) in group.iter().enumerate() {
-                    if (i & 1023) == 0
-                        && let Some(qc) = qctx
-                    {
-                        qc.check()?;
-                    }
+                    agg_row_check(i, ctx, qctx)?;
                     if let Some(cond) = cond_arg
                         && !eval_bool(cond, r, ctx)
                     {
                         continue;
                     }
-                    let v = eval_expr(val_arg, r, ctx);
+                    let v = eval_expr_temp(val_arg, r, ctx);
                     if matches!(v, JsonValue::Null) {
                         continue;
                     }
@@ -49211,26 +57317,31 @@ fn eval_agg_expr(
                         exact_vals.push(JsonValue::String(canon));
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(JsonValue::Array(exact_vals))
             }
             "HLL_SKETCH" => {
                 let mut hll = crate::cluster::hll::HllSketch::new();
                 if let Some(a) = args.first() {
-                    for r in group {
-                        let v = eval_expr(a, r, ctx);
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
                         hll_insert_canonical_json(&mut hll, &v);
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 Ok(JsonValue::String(hll.to_wire_b64()))
             }
             "DDSKETCH" => {
                 let mut sk = crate::cluster::ddsketch::DdSketch::new(0.01);
                 if let Some(a) = args.first() {
-                    for r in group {
-                        if let Some(v) = eval_expr(a, r, ctx).as_f64() {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if let Some(v) = eval_expr_temp(a, r, ctx).as_f64() {
                             sk.add(v);
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 Ok(JsonValue::String(sk.to_wire_b64()))
             }
@@ -49240,8 +57351,9 @@ fn eval_agg_expr(
                 let mut mean = 0.0f64;
                 let mut m2 = 0.0f64;
                 if let Some(a) = args.first() {
-                    for r in group {
-                        if let Some(x) = eval_expr(a, r, ctx).as_f64() {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if let Some(x) = eval_expr_temp(a, r, ctx).as_f64() {
                             cnt += 1;
                             let delta = x - mean;
                             mean += delta / (cnt as f64);
@@ -49249,6 +57361,7 @@ fn eval_agg_expr(
                             m2 += delta * delta2;
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 let is_sample =
                     matches!(name.as_str(), "STDDEVSAMP" | "STDDEV_SAMP" | "VARSAMP" | "VAR_SAMP");
@@ -49275,10 +57388,11 @@ fn eval_agg_expr(
                 let mut m2_x = 0.0f64;
                 let mut m2_y = 0.0f64;
                 let mut c_xy = 0.0f64;
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if let (Some(x), Some(y)) = (
-                        eval_expr(&args[0], r, ctx).as_f64(),
-                        eval_expr(&args[1], r, ctx).as_f64(),
+                        eval_expr_temp(&args[0], r, ctx).as_f64(),
+                        eval_expr_temp(&args[1], r, ctx).as_f64(),
                     ) {
                         if !x.is_finite() || !y.is_finite() {
                             continue;
@@ -49296,6 +57410,7 @@ fn eval_agg_expr(
                         c_xy += dx * dy2;
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 match name.as_str() {
                     "COVARPOP" | "COVAR_POP" => Ok(if n == 0 {
                         JsonValue::Null
@@ -49326,84 +57441,146 @@ fn eval_agg_expr(
                 if args.is_empty() || matches!(args.first(), Some(Expr::Column(c)) if c == "*") {
                     Ok(JsonValue::Int(group.len() as i64))
                 } else {
-                    let cnt = group
-                        .iter()
-                        .filter(|r| !matches!(eval_expr(&args[0], r, ctx), JsonValue::Null))
-                        .count();
+                    let mut cnt = 0usize;
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if !matches!(eval_expr_temp(&args[0], r, ctx), JsonValue::Null) {
+                            cnt += 1;
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
                     Ok(JsonValue::Int(cnt as i64))
                 }
             }
             "SUM" | "SUMORNULL" => {
+                let legacy = join_exact_int_agg_legacy();
+                let decl_ty = if legacy {
+                    None
+                } else {
+                    args.first().and_then(|a| expr_declared_int_col_type(a, ctx))
+                };
                 let mut acc = ExactSumAcc::default();
                 if let Some(a) = args.first() {
-                    for r in group {
-                        let v = eval_expr(a, r, ctx);
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
                         if !matches!(v, JsonValue::Null) {
-                            acc.add(&v);
+                            acc.add_typed(&v, decl_ty.as_ref());
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
-                Ok(acc.finish())
+                Ok(acc.finish_typed(decl_ty.as_ref()))
             }
             "SUM_DISTINCT" | "SUM_DISTINCT_IF" => {
                 let is_if = name == "SUM_DISTINCT_IF";
                 if is_if && args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
+                let legacy = join_exact_int_agg_legacy();
+                let decl_ty = if legacy {
+                    None
+                } else {
+                    args.first().and_then(|a| expr_declared_int_col_type(a, ctx))
+                };
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
+                let mut agg_scratch = qctx.map(QueryScratch::new);
                 let mut acc = ExactSumAcc::default();
                 if let Some(a) = args.first() {
-                    for r in group {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
                         if is_if && !eval_bool(&args[1], r, ctx) {
                             continue;
                         }
-                        let v = eval_expr(a, r, ctx);
+                        let v = eval_expr_temp(a, r, ctx);
                         if matches!(v, JsonValue::Null) {
                             continue;
                         }
-                        if seen.insert(to_group_key(&v)) {
-                            acc.add(&v);
+                        let k = to_group_key(&v);
+                        if !seen.contains(&k) {
+                            if let Some(ref mut sc) = agg_scratch {
+                                sc.reserve(typed_group_key_bytes(&k))?;
+                            }
+                            seen.insert(k);
+                            acc.add_typed(&v, decl_ty.as_ref());
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
-                Ok(acc.finish())
+                Ok(acc.finish_typed(decl_ty.as_ref()))
             }
             "AVG_DISTINCT" | "AVG_DISTINCT_IF" => {
                 let is_if = name == "AVG_DISTINCT_IF";
                 if is_if && args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
+                let legacy = join_exact_int_agg_legacy();
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
-                let mut sum = 0.0f64;
-                let mut cnt = 0u64;
-                if let Some(a) = args.first() {
-                    for r in group {
-                        if is_if && !eval_bool(&args[1], r, ctx) {
-                            continue;
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                if legacy {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u64;
+                    if let Some(a) = args.first() {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            if is_if && !eval_bool(&args[1], r, ctx) {
+                                continue;
+                            }
+                            let v = eval_expr_temp(a, r, ctx);
+                            if matches!(v, JsonValue::Null) {
+                                continue;
+                            }
+                            if let Some(f) = v.as_f64() {
+                                let k = to_group_key(&v);
+                                if !seen.contains(&k) {
+                                    if let Some(ref mut sc) = agg_scratch {
+                                        sc.reserve(typed_group_key_bytes(&k))?;
+                                    }
+                                    seen.insert(k);
+                                    sum += f;
+                                    cnt += 1;
+                                }
+                            }
                         }
-                        let v = eval_expr(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
-                            continue;
-                        }
-                        if let Some(f) = v.as_f64()
-                            && seen.insert(to_group_key(&v))
-                        {
-                            sum += f;
-                            cnt += 1;
-                        }
+                        agg_finish_eval_error(ctx)?;
                     }
-                }
-                Ok(if cnt == 0 {
-                    JsonValue::Null
+                    Ok(if cnt == 0 {
+                        JsonValue::Null
+                    } else {
+                        JsonValue::Float(sum / cnt as f64)
+                    })
                 } else {
-                    JsonValue::Float(sum / cnt as f64)
-                })
+                    let decl_ty = args.first().and_then(|a| expr_declared_int_col_type(a, ctx));
+                    let mut acc = ExactSumAcc::default();
+                    if let Some(a) = args.first() {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            if is_if && !eval_bool(&args[1], r, ctx) {
+                                continue;
+                            }
+                            let v = eval_expr_temp(a, r, ctx);
+                            if matches!(v, JsonValue::Null) {
+                                continue;
+                            }
+                            let k = to_group_key(&v);
+                            if !seen.contains(&k) {
+                                if let Some(ref mut sc) = agg_scratch {
+                                    sc.reserve(typed_group_key_bytes(&k))?;
+                                }
+                                seen.insert(k);
+                                acc.add_typed(&v, decl_ty.as_ref());
+                            }
+                        }
+                        agg_finish_eval_error(ctx)?;
+                    }
+                    Ok(acc.finish_avg())
+                }
             }
             "STRING_AGG_DISTINCT" => {
                 let sep = args
                     .get(1)
                     .map(|a| {
-                        format_cell(&eval_expr(
+                        format_cell(&eval_expr_temp(
                             a,
                             group.first().copied().unwrap_or(&BTreeMap::new()),
                             ctx,
@@ -49411,21 +57588,41 @@ fn eval_agg_expr(
                     })
                     .unwrap_or_else(|| ",".into());
                 let mut seen: HashSet<String> = HashSet::new();
+                let mut seen_scratch = qctx.map(QueryScratch::new);
                 let mut parts: Vec<String> = Vec::new();
                 if let Some(a) = args.first() {
-                    for r in group {
-                        let v = eval_expr(a, r, ctx);
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
                         if !matches!(v, JsonValue::Null) {
                             let s = format_cell(&v);
-                            if seen.insert(s.clone()) {
+                            if !seen.contains(&s) {
+                                if let Some(ref mut sc) = seen_scratch {
+                                    sc.reserve(s.len().saturating_add(48))?;
+                                }
+                                agg_reserve_retained(
+                                    qctx,
+                                    s.len().saturating_add(sep.len()).saturating_add(24),
+                                )?;
+                                seen.insert(s.clone());
                                 parts.push(s);
                             }
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 if parts.is_empty() {
                     Ok(JsonValue::Null)
                 } else {
+                    let joined_len = parts
+                        .iter()
+                        .map(String::len)
+                        .sum::<usize>()
+                        .saturating_add(parts.len().saturating_sub(1).saturating_mul(sep.len()));
+                    let mut join_scratch = qctx.map(QueryScratch::new);
+                    if let Some(ref mut sc) = join_scratch {
+                        sc.reserve(joined_len)?;
+                    }
                     Ok(JsonValue::String(parts.join(&sep)))
                 }
             }
@@ -49435,8 +57632,9 @@ fn eval_agg_expr(
                 let mut c = 0.0f64;
                 let mut any = false;
                 if let Some(a) = args.first() {
-                    for r in group {
-                        if let Some(x) = eval_expr(a, r, ctx).as_f64()
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if let Some(x) = eval_expr_temp(a, r, ctx).as_f64()
                             && x.is_finite()
                         {
                             let t = sum + x;
@@ -49449,6 +57647,7 @@ fn eval_agg_expr(
                             any = true;
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 Ok(if any {
                     JsonValue::Float(sum + c)
@@ -49463,9 +57662,10 @@ fn eval_agg_expr(
                 let mut sum = 0.0f64;
                 let mut c = 0.0f64;
                 let mut any = false;
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if eval_bool(&args[1], r, ctx)
-                        && let Some(x) = eval_expr(&args[0], r, ctx).as_f64()
+                        && let Some(x) = eval_expr_temp(&args[0], r, ctx).as_f64()
                         && x.is_finite()
                     {
                         let t = sum + x;
@@ -49478,6 +57678,7 @@ fn eval_agg_expr(
                         any = true;
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(if any {
                     JsonValue::Float(sum + c)
                 } else {
@@ -49485,107 +57686,219 @@ fn eval_agg_expr(
                 })
             }
             "AVG" | "AVGORNULL" => {
-                let mut sum = 0.0f64;
-                let mut cnt = 0u64;
+                if join_exact_int_agg_legacy() {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u64;
+                    if let Some(a) = args.first() {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            if let Some(v) = eval_expr_temp(a, r, ctx).as_f64() {
+                                sum += v;
+                                cnt += 1;
+                            }
+                        }
+                        agg_finish_eval_error(ctx)?;
+                    }
+                    Ok(if cnt == 0 {
+                        JsonValue::Null
+                    } else {
+                        JsonValue::Float(sum / cnt as f64)
+                    })
+                } else {
+                    let decl_ty = args.first().and_then(|a| expr_declared_int_col_type(a, ctx));
+                    let mut acc = ExactSumAcc::default();
+                    if let Some(a) = args.first() {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            let v = eval_expr_temp(a, r, ctx);
+                            if !matches!(v, JsonValue::Null) {
+                                acc.add_typed(&v, decl_ty.as_ref());
+                            }
+                        }
+                        agg_finish_eval_error(ctx)?;
+                    }
+                    Ok(acc.finish_avg())
+                }
+            }
+            "MIN" | "MINORNULL" => {
+                let wide_unsigned = if join_exact_int_agg_legacy() {
+                    None
+                } else {
+                    args.first().and_then(|a| expr_wide_int_sort_unsigned(a, ctx))
+                };
+                let mut best: Option<JsonValue> = None;
                 if let Some(a) = args.first() {
-                    for r in group {
-                        if let Some(v) = eval_expr(a, r, ctx).as_f64() {
-                            sum += v;
-                            cnt += 1;
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
+                        if matches!(v, JsonValue::Null) {
+                            continue;
+                        }
+                        let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
+                            Some(u) => compare_wide_int_json(x, y, u),
+                            None => compare_json_total(x, y),
+                        };
+                        if best.as_ref().is_none_or(|b| ord(&v, b) == Ordering::Less) {
+                            best = Some(v);
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
-                Ok(if cnt == 0 {
-                    JsonValue::Null
-                } else {
-                    JsonValue::Float(sum / cnt as f64)
-                })
+                Ok(best.unwrap_or(JsonValue::Null))
             }
-            "MIN" | "MINORNULL" => Ok(args
-                .first()
-                .and_then(|a| {
-                    group
-                        .iter()
-                        .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
-                        .min_by(compare_json_total)
-                })
-                .unwrap_or(JsonValue::Null)),
-            "MAX" | "MAXORNULL" => Ok(args
-                .first()
-                .and_then(|a| {
-                    group
-                        .iter()
-                        .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
-                        .max_by(compare_json_total)
-                })
-                .unwrap_or(JsonValue::Null)),
+            "MAX" | "MAXORNULL" => {
+                let wide_unsigned = if join_exact_int_agg_legacy() {
+                    None
+                } else {
+                    args.first().and_then(|a| expr_wide_int_sort_unsigned(a, ctx))
+                };
+                let mut best: Option<JsonValue> = None;
+                if let Some(a) = args.first() {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
+                        if matches!(v, JsonValue::Null) {
+                            continue;
+                        }
+                        let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
+                            Some(u) => compare_wide_int_json(x, y, u),
+                            None => compare_json_total(x, y),
+                        };
+                        if best.as_ref().is_none_or(|b| ord(&v, b) == Ordering::Greater) {
+                            best = Some(v);
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
+                Ok(best.unwrap_or(JsonValue::Null))
+            }
             "MINIF" | "MIN_IF" | "MINORNULLIF" | "MINIFORNULL" => {
                 if args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
-                Ok(group
-                    .iter()
-                    .filter(|r| eval_bool(&args[1], r, ctx))
-                    .map(|r| eval_expr(&args[0], r, ctx))
-                    .filter(|v| !matches!(v, JsonValue::Null))
-                    .min_by(compare_json_total)
-                    .unwrap_or(JsonValue::Null))
+                let wide_unsigned = if join_exact_int_agg_legacy() {
+                    None
+                } else {
+                    expr_wide_int_sort_unsigned(&args[0], ctx)
+                };
+                let mut best: Option<JsonValue> = None;
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
+                    if !eval_bool(&args[1], r, ctx) {
+                        continue;
+                    }
+                    let v = eval_expr_temp(&args[0], r, ctx);
+                    if matches!(v, JsonValue::Null) {
+                        continue;
+                    }
+                    let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
+                        Some(u) => compare_wide_int_json(x, y, u),
+                        None => compare_json_total(x, y),
+                    };
+                    if best.as_ref().is_none_or(|b| ord(&v, b) == Ordering::Less) {
+                        best = Some(v);
+                    }
+                }
+                agg_finish_eval_error(ctx)?;
+                Ok(best.unwrap_or(JsonValue::Null))
             }
             "MAXIF" | "MAX_IF" | "MAXORNULLIF" | "MAXIFORNULL" => {
                 if args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
-                Ok(group
-                    .iter()
-                    .filter(|r| eval_bool(&args[1], r, ctx))
-                    .map(|r| eval_expr(&args[0], r, ctx))
-                    .filter(|v| !matches!(v, JsonValue::Null))
-                    .max_by(compare_json_total)
-                    .unwrap_or(JsonValue::Null))
+                let wide_unsigned = if join_exact_int_agg_legacy() {
+                    None
+                } else {
+                    expr_wide_int_sort_unsigned(&args[0], ctx)
+                };
+                let mut best: Option<JsonValue> = None;
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
+                    if !eval_bool(&args[1], r, ctx) {
+                        continue;
+                    }
+                    let v = eval_expr_temp(&args[0], r, ctx);
+                    if matches!(v, JsonValue::Null) {
+                        continue;
+                    }
+                    let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
+                        Some(u) => compare_wide_int_json(x, y, u),
+                        None => compare_json_total(x, y),
+                    };
+                    if best.as_ref().is_none_or(|b| ord(&v, b) == Ordering::Greater) {
+                        best = Some(v);
+                    }
+                }
+                agg_finish_eval_error(ctx)?;
+                Ok(best.unwrap_or(JsonValue::Null))
             }
-            "ANY" | "ANYHEAVY" => Ok(args
-                .first()
-                .and_then(|a| {
-                    group
-                        .iter()
-                        .map(|r| eval_expr(a, r, ctx))
-                        .find(|v| !matches!(v, JsonValue::Null))
-                })
-                .unwrap_or(JsonValue::Null)),
-            "ANYLAST" | "ANY_LAST" => Ok(args
-                .first()
-                .and_then(|a| {
-                    group
-                        .iter()
-                        .rev()
-                        .map(|r| eval_expr(a, r, ctx))
-                        .find(|v| !matches!(v, JsonValue::Null))
-                })
-                .unwrap_or(JsonValue::Null)),
+            "ANY" | "ANYHEAVY" => {
+                let mut found: Option<JsonValue> = None;
+                if let Some(a) = args.first() {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
+                        if !matches!(v, JsonValue::Null) {
+                            found = Some(v);
+                            break;
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
+                Ok(found.unwrap_or(JsonValue::Null))
+            }
+            "ANYLAST" | "ANY_LAST" => {
+                let mut found: Option<JsonValue> = None;
+                if let Some(a) = args.first() {
+                    for (i, r) in group.iter().rev().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
+                        if !matches!(v, JsonValue::Null) {
+                            found = Some(v);
+                            break;
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
+                Ok(found.unwrap_or(JsonValue::Null))
+            }
             "ANYIF" | "ANY_IF" => {
                 if args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
-                Ok(group
-                    .iter()
-                    .filter(|r| eval_bool(&args[1], r, ctx))
-                    .map(|r| eval_expr(&args[0], r, ctx))
-                    .find(|v| !matches!(v, JsonValue::Null))
-                    .unwrap_or(JsonValue::Null))
+                let mut found: Option<JsonValue> = None;
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
+                    if !eval_bool(&args[1], r, ctx) {
+                        continue;
+                    }
+                    let v = eval_expr_temp(&args[0], r, ctx);
+                    if !matches!(v, JsonValue::Null) {
+                        found = Some(v);
+                        break;
+                    }
+                }
+                agg_finish_eval_error(ctx)?;
+                Ok(found.unwrap_or(JsonValue::Null))
             }
             "ANYLASTIF" | "ANY_LAST_IF" => {
                 if args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
-                Ok(group
-                    .iter()
-                    .rev()
-                    .filter(|r| eval_bool(&args[1], r, ctx))
-                    .map(|r| eval_expr(&args[0], r, ctx))
-                    .find(|v| !matches!(v, JsonValue::Null))
-                    .unwrap_or(JsonValue::Null))
+                let mut found: Option<JsonValue> = None;
+                for (i, r) in group.iter().rev().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
+                    if !eval_bool(&args[1], r, ctx) {
+                        continue;
+                    }
+                    let v = eval_expr_temp(&args[0], r, ctx);
+                    if !matches!(v, JsonValue::Null) {
+                        found = Some(v);
+                        break;
+                    }
+                }
+                agg_finish_eval_error(ctx)?;
+                Ok(found.unwrap_or(JsonValue::Null))
             }
             "P25" | "P50" | "P75" | "P90" | "P95" | "P99" | "MEDIAN" => {
                 let p = match name.as_str() {
@@ -49596,10 +57909,30 @@ fn eval_agg_expr(
                     "P95" => 95.0,
                     _ => 99.0,
                 };
-                let vals: Vec<f64> = args
-                    .first()
-                    .map(|a| group.iter().filter_map(|r| eval_expr(a, r, ctx).as_f64()).collect())
-                    .unwrap_or_default();
+                let mut vals: Vec<f64> = Vec::new();
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                let mut pending = 0usize;
+                if let Some(a) = args.first() {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if let Some(v) = eval_expr_temp(a, r, ctx).as_f64() {
+                            pending = pending.saturating_add(8);
+                            if pending >= 2048
+                                && let Some(ref mut sc) = agg_scratch
+                            {
+                                sc.reserve(pending)?;
+                                pending = 0;
+                            }
+                            vals.push(v);
+                        }
+                    }
+                    if pending > 0
+                        && let Some(ref mut sc) = agg_scratch
+                    {
+                        sc.reserve(pending)?;
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
                 Ok(if vals.is_empty() {
                     JsonValue::Null
                 } else {
@@ -49610,15 +57943,35 @@ fn eval_agg_expr(
                 let q = args
                     .first()
                     .and_then(|a| {
-                        eval_expr(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx)
+                        eval_expr_temp(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx)
                             .as_f64()
                     })
                     .unwrap_or(0.5);
                 let pct = if q <= 1.0 { q * 100.0 } else { q };
-                let vals: Vec<f64> = args
-                    .get(1)
-                    .map(|a| group.iter().filter_map(|r| eval_expr(a, r, ctx).as_f64()).collect())
-                    .unwrap_or_default();
+                let mut vals: Vec<f64> = Vec::new();
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                let mut pending = 0usize;
+                if let Some(a) = args.get(1) {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if let Some(v) = eval_expr_temp(a, r, ctx).as_f64() {
+                            pending = pending.saturating_add(8);
+                            if pending >= 2048
+                                && let Some(ref mut sc) = agg_scratch
+                            {
+                                sc.reserve(pending)?;
+                                pending = 0;
+                            }
+                            vals.push(v);
+                        }
+                    }
+                    if pending > 0
+                        && let Some(ref mut sc) = agg_scratch
+                    {
+                        sc.reserve(pending)?;
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
                 Ok(if vals.is_empty() {
                     JsonValue::Null
                 } else if name == "QUANTILEEXACT" {
@@ -49633,9 +57986,12 @@ fn eval_agg_expr(
             "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" => {
                 let is_desc = name == "PERCENTILE_DISC_DESC";
                 let q_val = match args.first() {
-                    Some(a) => eval_expr(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx),
+                    Some(a) => {
+                        eval_expr_temp(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx)
+                    }
                     None => JsonValue::Null,
                 };
+                agg_finish_eval_error(ctx)?;
                 if matches!(q_val, JsonValue::Null) {
                     return Ok(JsonValue::Null);
                 }
@@ -49649,19 +58005,33 @@ fn eval_agg_expr(
                         "PERCENTILE_DISC fraction {q} out of range [0.0, 1.0]"
                     )));
                 }
-                let mut vals: Vec<JsonValue> = args
-                    .get(1)
-                    .map(|a| {
-                        group
-                            .iter()
-                            .map(|r| eval_expr(a, r, ctx))
-                            .filter(|v| {
-                                !matches!(v, JsonValue::Null)
-                                    && !matches!(v, JsonValue::Float(f) if !f.is_finite())
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut vals: Vec<JsonValue> = Vec::new();
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                let mut pending = 0usize;
+                if let Some(a) = args.get(1) {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
+                        if !matches!(v, JsonValue::Null)
+                            && !matches!(v, JsonValue::Float(f) if !f.is_finite())
+                        {
+                            pending = pending.saturating_add(json_value_mem_bytes(&v));
+                            if pending >= 4096
+                                && let Some(ref mut sc) = agg_scratch
+                            {
+                                sc.reserve(pending)?;
+                                pending = 0;
+                            }
+                            vals.push(v);
+                        }
+                    }
+                    if pending > 0
+                        && let Some(ref mut sc) = agg_scratch
+                    {
+                        sc.reserve(pending)?;
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
                 if vals.is_empty() {
                     return Ok(JsonValue::Null);
                 }
@@ -49676,7 +58046,7 @@ fn eval_agg_expr(
                 if args.len() < 3 {
                     return Ok(JsonValue::Null);
                 }
-                let q = eval_expr(
+                let q = eval_expr_temp(
                     &args[0],
                     group.first().copied().unwrap_or(&BTreeMap::new()),
                     ctx,
@@ -49684,11 +58054,31 @@ fn eval_agg_expr(
                 .as_f64()
                 .unwrap_or(0.5);
                 let pct = if q <= 1.0 { q * 100.0 } else { q };
-                let vals: Vec<f64> = group
-                    .iter()
-                    .filter(|r| eval_bool(&args[2], r, ctx))
-                    .filter_map(|r| eval_expr(&args[1], r, ctx).as_f64())
-                    .collect();
+                let mut vals: Vec<f64> = Vec::new();
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                let mut pending = 0usize;
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
+                    if !eval_bool(&args[2], r, ctx) {
+                        continue;
+                    }
+                    if let Some(v) = eval_expr_temp(&args[1], r, ctx).as_f64() {
+                        pending = pending.saturating_add(8);
+                        if pending >= 2048
+                            && let Some(ref mut sc) = agg_scratch
+                        {
+                            sc.reserve(pending)?;
+                            pending = 0;
+                        }
+                        vals.push(v);
+                    }
+                }
+                if pending > 0
+                    && let Some(ref mut sc) = agg_scratch
+                {
+                    sc.reserve(pending)?;
+                }
+                agg_finish_eval_error(ctx)?;
                 Ok(if vals.is_empty() {
                     JsonValue::Null
                 } else if name == "QUANTILEEXACTIF" {
@@ -49708,14 +58098,32 @@ fn eval_agg_expr(
                 let levels: Vec<f64> = args[..args.len() - 1]
                     .iter()
                     .filter_map(|a| {
-                        eval_expr(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx)
+                        eval_expr_temp(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx)
                             .as_f64()
                     })
                     .collect();
-                let vals: Vec<f64> = group
-                    .iter()
-                    .filter_map(|r| eval_expr(val_expr, r, ctx).as_f64())
-                    .collect();
+                let mut vals: Vec<f64> = Vec::new();
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                let mut pending = 0usize;
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
+                    if let Some(v) = eval_expr_temp(val_expr, r, ctx).as_f64() {
+                        pending = pending.saturating_add(8);
+                        if pending >= 2048
+                            && let Some(ref mut sc) = agg_scratch
+                        {
+                            sc.reserve(pending)?;
+                            pending = 0;
+                        }
+                        vals.push(v);
+                    }
+                }
+                if pending > 0
+                    && let Some(ref mut sc) = agg_scratch
+                {
+                    sc.reserve(pending)?;
+                }
+                agg_finish_eval_error(ctx)?;
                 let use_ch_exact = name == "QUANTILESEXACT";
                 Ok(JsonValue::Array(
                     levels
@@ -49745,15 +58153,35 @@ fn eval_agg_expr(
                 let levels: Vec<f64> = args[..args.len() - 2]
                     .iter()
                     .filter_map(|a| {
-                        eval_expr(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx)
+                        eval_expr_temp(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx)
                             .as_f64()
                     })
                     .collect();
-                let vals: Vec<f64> = group
-                    .iter()
-                    .filter(|r| eval_bool(cond_expr, r, ctx))
-                    .filter_map(|r| eval_expr(val_expr, r, ctx).as_f64())
-                    .collect();
+                let mut vals: Vec<f64> = Vec::new();
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                let mut pending = 0usize;
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
+                    if !eval_bool(cond_expr, r, ctx) {
+                        continue;
+                    }
+                    if let Some(v) = eval_expr_temp(val_expr, r, ctx).as_f64() {
+                        pending = pending.saturating_add(8);
+                        if pending >= 2048
+                            && let Some(ref mut sc) = agg_scratch
+                        {
+                            sc.reserve(pending)?;
+                            pending = 0;
+                        }
+                        vals.push(v);
+                    }
+                }
+                if pending > 0
+                    && let Some(ref mut sc) = agg_scratch
+                {
+                    sc.reserve(pending)?;
+                }
+                agg_finish_eval_error(ctx)?;
                 let use_ch_exact = name == "QUANTILESEXACTIF";
                 Ok(JsonValue::Array(
                     levels
@@ -49779,7 +58207,7 @@ fn eval_agg_expr(
                 if args.len() < if is_if { 4 } else { 3 } {
                     return Ok(JsonValue::Null);
                 }
-                let q_raw = eval_expr(
+                let q_raw = eval_expr_temp(
                     &args[0],
                     group.first().copied().unwrap_or(&BTreeMap::new()),
                     ctx,
@@ -49788,20 +58216,36 @@ fn eval_agg_expr(
                 .unwrap_or(0.5);
                 let q_frac = if q_raw > 1.0 { q_raw / 100.0 } else { q_raw }.clamp(0.0, 1.0);
                 let mut pairs: Vec<(f64, f64)> = Vec::new();
-                for r in group {
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                let mut pending = 0usize;
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if is_if && !eval_bool(&args[3], r, ctx) {
                         continue;
                     }
                     if let (Some(v), Some(w)) = (
-                        eval_expr(&args[1], r, ctx).as_f64(),
-                        eval_expr(&args[2], r, ctx).as_f64(),
+                        eval_expr_temp(&args[1], r, ctx).as_f64(),
+                        eval_expr_temp(&args[2], r, ctx).as_f64(),
                     ) && v.is_finite()
                         && w.is_finite()
                         && w > 0.0
                     {
+                        pending = pending.saturating_add(16);
+                        if pending >= 4096
+                            && let Some(ref mut sc) = agg_scratch
+                        {
+                            sc.reserve(pending)?;
+                            pending = 0;
+                        }
                         pairs.push((v, w));
                     }
                 }
+                if pending > 0
+                    && let Some(ref mut sc) = agg_scratch
+                {
+                    sc.reserve(pending)?;
+                }
+                agg_finish_eval_error(ctx)?;
                 Ok(weighted_exact_quantile(&mut pairs, q_frac)
                     .map(JsonValue::Float)
                     .unwrap_or(JsonValue::Null))
@@ -49819,28 +58263,44 @@ fn eval_agg_expr(
                 let levels: Vec<f64> = lvl_slice
                     .iter()
                     .filter_map(|a| {
-                        eval_expr(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx)
+                        eval_expr_temp(a, group.first().copied().unwrap_or(&BTreeMap::new()), ctx)
                             .as_f64()
                     })
                     .map(|q| if q > 1.0 { q / 100.0 } else { q }.clamp(0.0, 1.0))
                     .collect();
                 let mut pairs: Vec<(f64, f64)> = Vec::new();
-                for r in group {
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                let mut pending = 0usize;
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if let Some(c) = cond_opt
                         && !eval_bool(c, r, ctx)
                     {
                         continue;
                     }
                     if let (Some(v), Some(w)) = (
-                        eval_expr(v_expr, r, ctx).as_f64(),
-                        eval_expr(w_expr, r, ctx).as_f64(),
+                        eval_expr_temp(v_expr, r, ctx).as_f64(),
+                        eval_expr_temp(w_expr, r, ctx).as_f64(),
                     ) && v.is_finite()
                         && w.is_finite()
                         && w > 0.0
                     {
+                        pending = pending.saturating_add(16);
+                        if pending >= 4096
+                            && let Some(ref mut sc) = agg_scratch
+                        {
+                            sc.reserve(pending)?;
+                            pending = 0;
+                        }
                         pairs.push((v, w));
                     }
                 }
+                if pending > 0
+                    && let Some(ref mut sc) = agg_scratch
+                {
+                    sc.reserve(pending)?;
+                }
+                agg_finish_eval_error(ctx)?;
                 Ok(JsonValue::Array(
                     levels
                         .into_iter()
@@ -49859,26 +58319,30 @@ fn eval_agg_expr(
                 }
                 let cond_opt = args.get(2);
                 let mut by_bits: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if let Some(c) = cond_opt
                         && !eval_bool(c, r, ctx)
                     {
                         continue;
                     }
                     if let (Some(v), Some(w)) = (
-                        eval_expr(&args[0], r, ctx).as_f64(),
-                        eval_expr(&args[1], r, ctx).as_f64(),
+                        eval_expr_temp(&args[0], r, ctx).as_f64(),
+                        eval_expr_temp(&args[1], r, ctx).as_f64(),
                     ) && v.is_finite()
                         && w.is_finite()
                         && w > 0.0
                     {
                         let key = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
-                        by_bits
-                            .entry(key)
-                            .and_modify(|e| e.1 += w)
-                            .or_insert((v, w));
+                        if let Some(e) = by_bits.get_mut(&key) {
+                            e.1 += w;
+                        } else {
+                            agg_reserve_retained(qctx, 64)?;
+                            by_bits.insert(key, (v, w));
+                        }
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(JsonValue::Array(
                     by_bits
                         .into_values()
@@ -49896,15 +58360,16 @@ fn eval_agg_expr(
                 let want_max = name.contains("MAX");
                 let mut best_key: Option<JsonValue> = None;
                 let mut best_val = JsonValue::Null;
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if is_if && !eval_bool(&args[2], r, ctx) {
                         continue;
                     }
-                    let k = eval_expr(&args[1], r, ctx);
+                    let k = eval_expr_temp(&args[1], r, ctx);
                     if matches!(k, JsonValue::Null) {
                         continue;
                     }
-                    let cand_val = eval_expr(&args[0], r, ctx);
+                    let cand_val = eval_expr_temp(&args[0], r, ctx);
                     let take = match &best_key {
                         None => true,
                         Some(bk) => {
@@ -49941,6 +58406,7 @@ fn eval_agg_expr(
                         best_val = cand_val;
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(best_val)
             }
             "GROUP_ARRAY" | "GROUPARRAY" | "ARRAY_AGG" => {
@@ -49948,18 +58414,22 @@ fn eval_agg_expr(
                     Expr::Literal(Literal::Int(i)) if *i >= 0 => Some(*i as usize),
                     _ => None,
                 });
-                let mut vals: Vec<JsonValue> = args
-                    .first()
-                    .map(|a| {
-                        group
-                            .iter()
-                            .map(|r| eval_expr(a, r, ctx))
-                            .filter(|v| !matches!(v, JsonValue::Null))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if let Some(n) = lim {
-                    vals.truncate(n);
+                let mut vals: Vec<JsonValue> = Vec::new();
+                if let Some(a) = args.first() {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if let Some(n) = lim
+                            && vals.len() >= n
+                        {
+                            break;
+                        }
+                        let v = eval_expr_temp(a, r, ctx);
+                        if !matches!(v, JsonValue::Null) {
+                            agg_reserve_retained(qctx, json_value_mem_bytes(&v))?;
+                            vals.push(v);
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
                 }
                 Ok(JsonValue::Array(vals))
             }
@@ -49971,15 +58441,24 @@ fn eval_agg_expr(
                     Expr::Literal(Literal::Int(i)) if *i >= 0 => Some(*i as usize),
                     _ => None,
                 });
-                let mut vals: Vec<JsonValue> = group
-                    .iter()
-                    .filter(|r| eval_bool(&args[1], r, ctx))
-                    .map(|r| eval_expr(&args[0], r, ctx))
-                    .filter(|v| !matches!(v, JsonValue::Null))
-                    .collect();
-                if let Some(n) = lim {
-                    vals.truncate(n);
+                let mut vals: Vec<JsonValue> = Vec::new();
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
+                    if let Some(n) = lim
+                        && vals.len() >= n
+                    {
+                        break;
+                    }
+                    if !eval_bool(&args[1], r, ctx) {
+                        continue;
+                    }
+                    let v = eval_expr_temp(&args[0], r, ctx);
+                    if !matches!(v, JsonValue::Null) {
+                        agg_reserve_retained(qctx, json_value_mem_bytes(&v))?;
+                        vals.push(v);
+                    }
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(JsonValue::Array(vals))
             }
             "GROUPUNIQARRAY" | "GROUP_UNIQ_ARRAY" => {
@@ -49990,24 +58469,28 @@ fn eval_agg_expr(
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
                 let mut vals: Vec<JsonValue> = Vec::new();
                 if let Some(a) = args.first() {
-                    for r in group {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
                         if let Some(n) = lim
                             && vals.len() >= n
                         {
                             break;
                         }
-                        let v = eval_expr(a, r, ctx);
+                        let v = eval_expr_temp(a, r, ctx);
                         if matches!(v, JsonValue::Null) {
                             continue;
                         }
                         let k = to_group_key(&v);
-                        if seen.insert(k.clone()) {
-                            if let Some(qc) = qctx {
-                                qc.reserve_memory(typed_group_key_bytes(&k))?;
-                            }
+                        if !seen.contains(&k) {
+                            agg_reserve_retained(
+                                qctx,
+                                typed_group_key_bytes(&k).saturating_add(json_value_mem_bytes(&v)),
+                            )?;
+                            seen.insert(k);
                             vals.push(v);
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 Ok(JsonValue::Array(vals))
             }
@@ -50021,7 +58504,8 @@ fn eval_agg_expr(
                 });
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
                 let mut vals: Vec<JsonValue> = Vec::new();
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if let Some(n) = lim
                         && vals.len() >= n
                     {
@@ -50030,18 +58514,21 @@ fn eval_agg_expr(
                     if !eval_bool(&args[1], r, ctx) {
                         continue;
                     }
-                    let v = eval_expr(&args[0], r, ctx);
+                    let v = eval_expr_temp(&args[0], r, ctx);
                     if matches!(v, JsonValue::Null) {
                         continue;
                     }
                     let k = to_group_key(&v);
-                    if seen.insert(k.clone()) {
-                        if let Some(qc) = qctx {
-                            qc.reserve_memory(typed_group_key_bytes(&k))?;
-                        }
+                    if !seen.contains(&k) {
+                        agg_reserve_retained(
+                            qctx,
+                            typed_group_key_bytes(&k).saturating_add(json_value_mem_bytes(&v)),
+                        )?;
+                        seen.insert(k);
                         vals.push(v);
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(JsonValue::Array(vals))
             }
             "GROUPARRAYSORTED" | "GROUP_ARRAY_SORTED" | "GROUPARRAYSORTEDIF"
@@ -50056,15 +58543,18 @@ fn eval_agg_expr(
                     _ => None,
                 });
                 let mut vals: Vec<JsonValue> = Vec::new();
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if is_if && !eval_bool(&args[1], r, ctx) {
                         continue;
                     }
-                    let v = eval_expr(&args[0], r, ctx);
+                    let v = eval_expr_temp(&args[0], r, ctx);
                     if !matches!(v, JsonValue::Null) {
+                        agg_reserve_retained(qctx, json_value_mem_bytes(&v))?;
                         vals.push(v);
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 vals.sort_by(compare_json_total);
                 if let Some(n) = lim {
                     vals.truncate(n);
@@ -50081,26 +58571,35 @@ fn eval_agg_expr(
                 }
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
                 let mut vals: Vec<JsonValue> = Vec::new();
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if is_if && !eval_bool(&args[1], r, ctx) {
                         continue;
                     }
-                    if let JsonValue::Array(arr) = eval_expr(&args[0], r, ctx) {
+                    if let JsonValue::Array(arr) = eval_expr_temp(&args[0], r, ctx) {
                         for item in arr {
                             if matches!(item, JsonValue::Null) {
                                 continue;
                             }
                             if is_uniq {
                                 let k = to_group_key(&item);
-                                if seen.insert(k) {
+                                if !seen.contains(&k) {
+                                    agg_reserve_retained(
+                                        qctx,
+                                        typed_group_key_bytes(&k)
+                                            .saturating_add(json_value_mem_bytes(&item)),
+                                    )?;
+                                    seen.insert(k);
                                     vals.push(item);
                                 }
                             } else {
+                                agg_reserve_retained(qctx, json_value_mem_bytes(&item))?;
                                 vals.push(item);
                             }
                         }
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(JsonValue::Array(vals))
             }
             "SUMARRAY" | "COUNTARRAY" | "MINARRAY" | "MAXARRAY" | "AVGARRAY" | "UNIQARRAY" => {
@@ -50110,19 +58609,22 @@ fn eval_agg_expr(
                 match name.as_str() {
                     "COUNTARRAY" => {
                         let mut cnt = 0i64;
-                        for r in group {
-                            if let JsonValue::Array(arr) = eval_expr(arg, r, ctx) {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 cnt += arr.iter().filter(|v| !matches!(v, JsonValue::Null)).count()
                                     as i64;
                             }
                         }
+                        agg_finish_eval_error(ctx)?;
                         Ok(JsonValue::Int(cnt))
                     }
                     "SUMARRAY" | "AVGARRAY" => {
                         let mut sum = 0.0f64;
                         let mut cnt = 0u64;
-                        for r in group {
-                            if let JsonValue::Array(arr) = eval_expr(arg, r, ctx) {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
                                     if let Some(f) = item.as_f64() {
                                         sum += f;
@@ -50131,6 +58633,7 @@ fn eval_agg_expr(
                                 }
                             }
                         }
+                        agg_finish_eval_error(ctx)?;
                         if cnt == 0 {
                             Ok(JsonValue::Null)
                         } else if name == "AVGARRAY" {
@@ -50141,8 +58644,9 @@ fn eval_agg_expr(
                     }
                     "MINARRAY" => {
                         let mut best: Option<JsonValue> = None;
-                        for r in group {
-                            if let JsonValue::Array(arr) = eval_expr(arg, r, ctx) {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
                                     if matches!(item, JsonValue::Null) {
                                         continue;
@@ -50155,12 +58659,14 @@ fn eval_agg_expr(
                                 }
                             }
                         }
+                        agg_finish_eval_error(ctx)?;
                         Ok(best.unwrap_or(JsonValue::Null))
                     }
                     "MAXARRAY" => {
                         let mut best: Option<JsonValue> = None;
-                        for r in group {
-                            if let JsonValue::Array(arr) = eval_expr(arg, r, ctx) {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
                                     if matches!(item, JsonValue::Null) {
                                         continue;
@@ -50173,17 +58679,20 @@ fn eval_agg_expr(
                                 }
                             }
                         }
+                        agg_finish_eval_error(ctx)?;
                         Ok(best.unwrap_or(JsonValue::Null))
                     }
                     _ => {
                         let mut hll = crate::cluster::hll::HllSketch::new();
-                        for r in group {
-                            if let JsonValue::Array(arr) = eval_expr(arg, r, ctx) {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
                                     hll_insert_canonical_json(&mut hll, &item);
                                 }
                             }
                         }
+                        agg_finish_eval_error(ctx)?;
                         Ok(JsonValue::Int(hll.estimate() as i64))
                     }
                 }
@@ -50198,15 +58707,27 @@ fn eval_agg_expr(
                     _ => None,
                 });
                 let mut rows_arr: Vec<Vec<JsonValue>> = Vec::new();
+                let mut agg_scratch = qctx.map(QueryScratch::new);
                 let mut max_len = 0usize;
-                for r in group {
-                    if let JsonValue::Array(arr) = eval_expr(arg, r, ctx) {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
+                    if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
+                        if let Some(ref mut sc) = agg_scratch {
+                            let arr_bytes = arr
+                                .iter()
+                                .map(json_value_mem_bytes)
+                                .sum::<usize>()
+                                .saturating_add(24);
+                            sc.reserve(arr_bytes)?;
+                        }
                         max_len = max_len.max(arr.len());
                         rows_arr.push(arr);
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 let mut out = Vec::with_capacity(max_len);
                 for pos in 0..max_len {
+                    agg_row_check(pos, ctx, qctx)?;
                     let cell = match name.as_str() {
                         "MINFOREACH" => rows_arr
                             .iter()
@@ -50262,6 +58783,7 @@ fn eval_agg_expr(
                             JsonValue::Array(col_vals)
                         }
                     };
+                    agg_reserve_retained(qctx, json_value_mem_bytes(&cell))?;
                     out.push(cell);
                 }
                 Ok(JsonValue::Array(out))
@@ -50270,31 +58792,51 @@ fn eval_agg_expr(
                 let sep = args
                     .get(1)
                     .map(|a| {
-                        format_cell(&eval_expr(
+                        format_cell(&eval_expr_temp(
                             a,
                             group.first().copied().unwrap_or(&BTreeMap::new()),
                             ctx,
                         ))
                     })
                     .unwrap_or_else(|| ",".into());
-                let parts: Vec<String> = args
-                    .first()
-                    .map(|a| {
-                        group
-                            .iter()
-                            .map(|r| eval_expr(a, r, ctx))
-                            .filter(|v| !matches!(v, JsonValue::Null))
-                            .map(|v| format_cell(&v))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(a) = args.first() {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
+                        if !matches!(v, JsonValue::Null) {
+                            let s = format_cell(&v);
+                            agg_reserve_retained(
+                                qctx,
+                                s.len().saturating_add(sep.len()).saturating_add(24),
+                            )?;
+                            parts.push(s);
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
+                let joined_len = parts
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+                    .saturating_add(parts.len().saturating_sub(1).saturating_mul(sep.len()));
+                let mut join_scratch = qctx.map(QueryScratch::new);
+                if let Some(ref mut sc) = join_scratch {
+                    sc.reserve(joined_len)?;
+                }
                 Ok(JsonValue::String(parts.join(&sep)))
             }
             "COUNT_IF" | "COUNTIF" => {
-                let cnt = args
-                    .first()
-                    .map(|cond| group.iter().filter(|r| eval_bool(cond, r, ctx)).count())
-                    .unwrap_or(0);
+                let mut cnt = 0usize;
+                if let Some(cond) = args.first() {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if eval_bool(cond, r, ctx) {
+                            cnt += 1;
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
                 Ok(JsonValue::Int(cnt as i64))
             }
             "SUM_IF" | "SUMIF" | "SUMORNULLIF" | "SUMIFORNULL" => {
@@ -50302,18 +58844,30 @@ fn eval_agg_expr(
                     return Ok(JsonValue::Null);
                 }
                 let or_null = matches!(name.as_str(), "SUMORNULLIF" | "SUMIFORNULL");
+                let legacy = join_exact_int_agg_legacy();
+                let decl_ty = if legacy {
+                    None
+                } else {
+                    expr_declared_int_col_type(&args[0], ctx)
+                };
                 let mut acc = ExactSumAcc::default();
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if eval_bool(&args[1], r, ctx) {
-                        let v = eval_expr(&args[0], r, ctx);
+                        let v = eval_expr_temp(&args[0], r, ctx);
                         if !matches!(v, JsonValue::Null) {
-                            acc.add(&v);
+                            acc.add_typed(&v, decl_ty.as_ref());
                         }
                     }
                 }
-                let res = acc.finish();
+                agg_finish_eval_error(ctx)?;
+                let res = acc.finish_typed(decl_ty.as_ref());
                 Ok(if !or_null && matches!(res, JsonValue::Null) {
-                    JsonValue::Float(0.0)
+                    if decl_ty.is_some() {
+                        JsonValue::Int(0)
+                    } else {
+                        JsonValue::Float(0.0)
+                    }
                 } else {
                     res
                 })
@@ -50322,16 +58876,39 @@ fn eval_agg_expr(
                 if args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
-                let vals: Vec<f64> = group
-                    .iter()
-                    .filter(|r| eval_bool(&args[1], r, ctx))
-                    .filter_map(|r| eval_expr(&args[0], r, ctx).as_f64())
-                    .collect();
-                Ok(if vals.is_empty() {
-                    JsonValue::Null
+                if join_exact_int_agg_legacy() {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u64;
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if eval_bool(&args[1], r, ctx)
+                            && let Some(v) = eval_expr_temp(&args[0], r, ctx).as_f64()
+                        {
+                            sum += v;
+                            cnt += 1;
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                    Ok(if cnt == 0 {
+                        JsonValue::Null
+                    } else {
+                        JsonValue::Float(sum / cnt as f64)
+                    })
                 } else {
-                    JsonValue::Float(vals.iter().sum::<f64>() / vals.len() as f64)
-                })
+                    let decl_ty = expr_declared_int_col_type(&args[0], ctx);
+                    let mut acc = ExactSumAcc::default();
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if eval_bool(&args[1], r, ctx) {
+                            let v = eval_expr_temp(&args[0], r, ctx);
+                            if !matches!(v, JsonValue::Null) {
+                                acc.add_typed(&v, decl_ty.as_ref());
+                            }
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                    Ok(acc.finish_avg())
+                }
             }
             "TOP_K" | "TOPK" => {
                 let k = args
@@ -50342,13 +58919,24 @@ fn eval_agg_expr(
                     })
                     .unwrap_or(5);
                 let mut counts: HashMap<String, usize> = HashMap::new();
+                let mut agg_scratch = qctx.map(QueryScratch::new);
                 if let Some(a) = args.first() {
-                    for r in group {
-                        let v = eval_expr(a, r, ctx);
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        let v = eval_expr_temp(a, r, ctx);
                         if !matches!(v, JsonValue::Null) {
-                            *counts.entry(format_cell(&v)).or_insert(0) += 1;
+                            let s = format_cell(&v);
+                            if let Some(c) = counts.get_mut(&s) {
+                                *c += 1;
+                            } else {
+                                if let Some(ref mut sc) = agg_scratch {
+                                    sc.reserve(s.len().saturating_add(48))?;
+                                }
+                                counts.insert(s, 1);
+                            }
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 let mut sorted: Vec<(String, usize)> = counts.into_iter().collect();
                 sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -50372,15 +58960,26 @@ fn eval_agg_expr(
                     })
                     .unwrap_or(5);
                 let mut counts: HashMap<String, usize> = HashMap::new();
-                for r in group {
+                let mut agg_scratch = qctx.map(QueryScratch::new);
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if !eval_bool(&args[1], r, ctx) {
                         continue;
                     }
-                    let v = eval_expr(&args[0], r, ctx);
+                    let v = eval_expr_temp(&args[0], r, ctx);
                     if !matches!(v, JsonValue::Null) {
-                        *counts.entry(format_cell(&v)).or_insert(0) += 1;
+                        let s = format_cell(&v);
+                        if let Some(c) = counts.get_mut(&s) {
+                            *c += 1;
+                        } else {
+                            if let Some(ref mut sc) = agg_scratch {
+                                sc.reserve(s.len().saturating_add(48))?;
+                            }
+                            counts.insert(s, 1);
+                        }
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 let mut sorted: Vec<(String, usize)> = counts.into_iter().collect();
                 sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 Ok(JsonValue::Array(
@@ -50396,13 +58995,14 @@ fn eval_agg_expr(
                 let mut counts: BTreeMap<String, i64> = BTreeMap::new();
                 if let Some(val_arg) = args.first() {
                     let cond_arg = args.get(1);
-                    for r in group {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
                         if let Some(cond) = cond_arg
                             && !eval_bool(cond, r, ctx)
                         {
                             continue;
                         }
-                        let v = eval_expr(val_arg, r, ctx);
+                        let v = eval_expr_temp(val_arg, r, ctx);
                         if matches!(v, JsonValue::Null) {
                             continue;
                         }
@@ -50410,9 +59010,11 @@ fn eval_agg_expr(
                         if let Some(c) = counts.get_mut(&k) {
                             *c += 1;
                         } else if counts.len() < MAX_TOPK_KEYS {
+                            agg_reserve_retained(qctx, k.len().saturating_add(64))?;
                             counts.insert(k, 1);
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 let obj = counts
                     .into_iter()
@@ -50431,8 +59033,9 @@ fn eval_agg_expr(
                 let mut n = 0usize;
                 let mut c = 0usize;
                 if let Some(a) = args.first() {
-                    for r in group {
-                        match eval_expr(a, r, ctx) {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        match eval_expr_temp(a, r, ctx) {
                             JsonValue::Bool(b) => {
                                 n += 1;
                                 if b {
@@ -50454,6 +59057,7 @@ fn eval_agg_expr(
                             _ => {}
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 if name == "PASS_TOTAL" {
                     return Ok(JsonValue::Int(n as i64));
@@ -50479,15 +59083,16 @@ fn eval_agg_expr(
                 }
                 let mut best_key: Option<JsonValue> = None;
                 let mut best_val = JsonValue::Null;
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if is_if && !eval_bool(&args[2], r, ctx) {
                         continue;
                     }
-                    let k = eval_expr(&args[1], r, ctx);
+                    let k = eval_expr_temp(&args[1], r, ctx);
                     if matches!(k, JsonValue::Null) {
                         continue;
                     }
-                    let cand_val = eval_expr(&args[0], r, ctx);
+                    let cand_val = eval_expr_temp(&args[0], r, ctx);
                     let take = match &best_key {
                         None => true,
                         Some(bk) => {
@@ -50504,6 +59109,7 @@ fn eval_agg_expr(
                         best_val = cand_val;
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 let mut m = BTreeMap::new();
                 m.insert(
                     "__ch_state__".into(),
@@ -50516,32 +59122,47 @@ fn eval_agg_expr(
             "COUNTSTATE" | "COUNTIFSTATE" | "COUNTSTATEIF" => {
                 let is_if = name.contains("IF");
                 let cnt = if is_if {
-                    args.first()
-                        .map(|cond| group.iter().filter(|r| eval_bool(cond, r, ctx)).count())
-                        .unwrap_or(0)
+                    let mut c = 0usize;
+                    if let Some(cond) = args.first() {
+                        for (i, r) in group.iter().enumerate() {
+                            agg_row_check(i, ctx, qctx)?;
+                            if eval_bool(cond, r, ctx) {
+                                c += 1;
+                            }
+                        }
+                        agg_finish_eval_error(ctx)?;
+                    }
+                    c
                 } else if args.is_empty()
                     || matches!(args.first(), Some(Expr::Column(c)) if c == "*")
                 {
                     group.len()
                 } else {
-                    group
-                        .iter()
-                        .filter(|r| !matches!(eval_expr(&args[0], r, ctx), JsonValue::Null))
-                        .count()
+                    let mut c = 0usize;
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if !matches!(eval_expr_temp(&args[0], r, ctx), JsonValue::Null) {
+                            c += 1;
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                    c
                 };
                 Ok(JsonValue::Int(cnt as i64))
             }
             "SUMSTATE" | "SUMIFSTATE" | "SUMSTATEIF" => {
                 let is_if = name.contains("IF");
                 let mut s = 0.0f64;
-                for r in group {
+                for (i, r) in group.iter().enumerate() {
+                    agg_row_check(i, ctx, qctx)?;
                     if is_if && args.len() >= 2 && !eval_bool(&args[1], r, ctx) {
                         continue;
                     }
-                    if let Some(v) = args.first().and_then(|a| eval_expr(a, r, ctx).as_f64()) {
+                    if let Some(v) = args.first().and_then(|a| eval_expr_temp(a, r, ctx).as_f64()) {
                         s += v;
                     }
                 }
+                agg_finish_eval_error(ctx)?;
                 Ok(JsonValue::Float(s))
             }
             "UNIQSTATE" | "UNIQIFSTATE" | "UNIQSTATEIF" | "UNIQEXACTSTATE"
@@ -50550,19 +59171,26 @@ fn eval_agg_expr(
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
                 let mut vals: Vec<JsonValue> = Vec::new();
                 if let Some(a) = args.first() {
-                    for r in group {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
                         if is_if && args.len() >= 2 && !eval_bool(&args[1], r, ctx) {
                             continue;
                         }
-                        let v = eval_expr(a, r, ctx);
+                        let v = eval_expr_temp(a, r, ctx);
                         if matches!(v, JsonValue::Null) {
                             continue;
                         }
                         let k = to_group_key(&v);
-                        if seen.insert(k) {
+                        if !seen.contains(&k) {
+                            agg_reserve_retained(
+                                qctx,
+                                typed_group_key_bytes(&k).saturating_add(json_value_mem_bytes(&v)),
+                            )?;
+                            seen.insert(k);
                             vals.push(v);
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 let mut m = BTreeMap::new();
                 m.insert("__ch_state__".into(), JsonValue::String("uniqSet".into()));
@@ -50574,15 +59202,17 @@ fn eval_agg_expr(
                 let mut sum = 0.0f64;
                 let mut cnt = 0i64;
                 if let Some(a) = args.first() {
-                    for r in group {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
                         if is_if && args.len() >= 2 && !eval_bool(&args[1], r, ctx) {
                             continue;
                         }
-                        if let Some(v) = eval_expr(a, r, ctx).as_f64() {
+                        if let Some(v) = eval_expr_temp(a, r, ctx).as_f64() {
                             sum += v;
                             cnt += 1;
                         }
                     }
+                    agg_finish_eval_error(ctx)?;
                 }
                 let mut m = BTreeMap::new();
                 m.insert("__ch_state__".into(), JsonValue::String("avg".into()));
@@ -50594,17 +59224,32 @@ fn eval_agg_expr(
             | "MAXSTATEIF" => {
                 let is_if = name.contains("IF");
                 let want_max = name.starts_with("MAX");
-                let iter = group
-                    .iter()
-                    .filter(|r| !is_if || args.len() < 2 || eval_bool(&args[1], r, ctx))
-                    .filter_map(|r| args.first().map(|a| eval_expr(a, r, ctx)))
-                    .filter(|v| !matches!(v, JsonValue::Null));
-                let res = if want_max {
-                    iter.max_by(compare_json_total)
-                } else {
-                    iter.min_by(compare_json_total)
-                };
-                Ok(res.unwrap_or(JsonValue::Null))
+                let mut best: Option<JsonValue> = None;
+                if let Some(a) = args.first() {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if is_if && args.len() >= 2 && !eval_bool(&args[1], r, ctx) {
+                            continue;
+                        }
+                        let v = eval_expr_temp(a, r, ctx);
+                        if matches!(v, JsonValue::Null) {
+                            continue;
+                        }
+                        let take = best.as_ref().is_none_or(|b| {
+                            let ord = compare_json_total(&v, b);
+                            if want_max {
+                                ord == Ordering::Greater
+                            } else {
+                                ord == Ordering::Less
+                            }
+                        });
+                        if take {
+                            best = Some(v);
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
+                Ok(best.unwrap_or(JsonValue::Null))
             }
             "QUANTILESTATE" | "QUANTILESSTATE" | "QUANTILEEXACTSTATE"
             | "QUANTILETDIGESTSTATE" | "QUANTILESTDIGESTSTATE" | "QUANTILEIFSTATE"
@@ -50618,21 +59263,276 @@ fn eval_agg_expr(
                     args.len().saturating_sub(1)
                 };
                 let cond_opt = if is_if { args.last() } else { None };
-                let vals: Vec<JsonValue> = args
-                    .get(val_idx)
-                    .map(|val_e| {
-                        group
-                            .iter()
-                            .filter(|r| cond_opt.is_none_or(|c| eval_bool(c, r, ctx)))
-                            .filter_map(|r| eval_expr(val_e, r, ctx).as_f64())
-                            .map(JsonValue::Float)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut vals: Vec<JsonValue> = Vec::new();
+                let mut pending = 0usize;
+                if let Some(val_e) = args.get(val_idx) {
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if cond_opt.is_some_and(|c| !eval_bool(c, r, ctx)) {
+                            continue;
+                        }
+                        if let Some(f) = eval_expr_temp(val_e, r, ctx).as_f64() {
+                            pending = pending.saturating_add(JSON_VALUE_SLOT_BYTES);
+                            if pending >= 4096 {
+                                agg_reserve_retained(qctx, pending)?;
+                                pending = 0;
+                            }
+                            vals.push(JsonValue::Float(f));
+                        }
+                    }
+                    if pending > 0 {
+                        agg_reserve_retained(qctx, pending)?;
+                    }
+                    agg_finish_eval_error(ctx)?;
+                }
                 let mut m = BTreeMap::new();
                 m.insert("__ch_state__".into(), JsonValue::String("quantileVals".into()));
                 m.insert("vals".into(), JsonValue::Array(vals));
                 Ok(JsonValue::Object(m))
+            }
+            "__MV_STATE_MERGE__" => {
+                // Internal distributed Dremel leaf for `*Merge` / `*IfMerge` / `*MergeIf`
+                // combinators: merges per-shard MV `AggregateState`s (or inline `__ch_state__`
+                // objects / plain scalar fallbacks) into a single wire-serializable partial state
+                // for cross-shard reduction on the coordinator.
+                // Signature: `__MV_STATE_MERGE__(merge_fn_lit, col_expr [, cond_expr])`.
+                if args.len() < 2 {
+                    return Ok(JsonValue::Null);
+                }
+                let merge_fn = match &args[0] {
+                    Expr::Literal(Literal::Str(s)) => s.to_ascii_uppercase(),
+                    _ => return Ok(JsonValue::Null),
+                };
+                let col_arg = &args[1];
+                let filtered_group: Vec<&RowMap> = if let Some(cond) = args.get(2) {
+                    group
+                        .iter()
+                        .copied()
+                        .filter(|r| eval_bool(cond, r, ctx))
+                        .collect()
+                } else {
+                    group.to_vec()
+                };
+                let group = filtered_group.as_slice();
+                if group.is_empty() {
+                    return Ok(JsonValue::Null);
+                }
+                let state_col_name = match col_arg {
+                    Expr::Column(c) => Some(c.rsplit('.').next().unwrap_or(c).to_string()),
+                    _ => None,
+                };
+                // 1. Incremental MV target table partial states (`__mv_state__<col>`).
+                if let Some(ref cname) = state_col_name {
+                    let state_key = format!("__mv_state__{cname}");
+                    let mut states: Vec<AggregateState> = Vec::new();
+                    for r in group {
+                        if let Some(sv) = r.get(&state_key)
+                            && let Ok(st) = AggregateState::from_json(sv)
+                        {
+                            states.push(st);
+                        }
+                    }
+                    if !states.is_empty() {
+                        let merged = merge_states(&states)?;
+                        let mut m = BTreeMap::new();
+                        m.insert("__tdb_mv_state__".into(), merged.to_json());
+                        return Ok(JsonValue::Object(m));
+                    }
+                }
+                // 2. Inline subquery `__ch_state__` objects.
+                let cell_vals: Vec<JsonValue> =
+                    group.iter().map(|r| eval_expr(col_arg, r, ctx)).collect();
+                if cell_vals.iter().any(|v| {
+                    matches!(v, JsonValue::Object(m) if m.contains_key("__ch_state__"))
+                }) {
+                    match merge_fn.as_str() {
+                        "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE"
+                        | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
+                            let want_max = merge_fn.contains("MAX");
+                            let mut best_key: Option<JsonValue> = None;
+                            let mut best_val = JsonValue::Null;
+                            for v in cell_vals {
+                                if let JsonValue::Object(m) = v {
+                                    let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
+                                    if matches!(k, JsonValue::Null) {
+                                        continue;
+                                    }
+                                    let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
+                                    let take = match &best_key {
+                                        None => true,
+                                        Some(bk) => {
+                                            let ord = compare_json_total(&k, bk);
+                                            if want_max {
+                                                ord == Ordering::Greater
+                                            } else {
+                                                ord == Ordering::Less
+                                            }
+                                        }
+                                    };
+                                    if take {
+                                        best_key = Some(k);
+                                        best_val = val;
+                                    }
+                                }
+                            }
+                            let mut out = BTreeMap::new();
+                            out.insert(
+                                "__ch_state__".into(),
+                                JsonValue::String(
+                                    if want_max { "argMax" } else { "argMin" }.into(),
+                                ),
+                            );
+                            out.insert("val".into(), best_val);
+                            out.insert("key".into(), best_key.unwrap_or(JsonValue::Null));
+                            return Ok(JsonValue::Object(out));
+                        }
+                        "UNIQMERGE" | "UNIQIFMERGE" | "UNIQEXACTMERGE"
+                        | "UNIQEXACTIFMERGE" => {
+                            let mut seen: HashSet<TypedGroupKey> = HashSet::new();
+                            let mut vals: Vec<JsonValue> = Vec::new();
+                            for v in cell_vals {
+                                if let JsonValue::Object(m) = v
+                                    && let Some(JsonValue::Array(items)) = m.get("items")
+                                {
+                                    for it in items {
+                                        if seen.insert(to_group_key(it)) {
+                                            vals.push(it.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            let mut out = BTreeMap::new();
+                            out.insert(
+                                "__ch_state__".into(),
+                                JsonValue::String("uniqSet".into()),
+                            );
+                            out.insert("items".into(), JsonValue::Array(vals));
+                            return Ok(JsonValue::Object(out));
+                        }
+                        "AVGMERGE" | "AVGIFMERGE" => {
+                            let mut sum = 0.0f64;
+                            let mut cnt = 0i64;
+                            for v in cell_vals {
+                                if let JsonValue::Object(m) = v {
+                                    sum += m.get("sum").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                    cnt += m.get("cnt").and_then(|x| x.as_i64()).unwrap_or(0);
+                                }
+                            }
+                            let mut out = BTreeMap::new();
+                            out.insert("__ch_state__".into(), JsonValue::String("avg".into()));
+                            out.insert("sum".into(), JsonValue::Float(sum));
+                            out.insert("cnt".into(), JsonValue::Int(cnt));
+                            return Ok(JsonValue::Object(out));
+                        }
+                        "QUANTILEMERGE" | "QUANTILESMERGE" | "QUANTILETDIGESTMERGE"
+                        | "QUANTILESTDIGESTMERGE" | "QUANTILEEXACTMERGE"
+                        | "QUANTILESEXACTMERGE" | "QUANTILEIFMERGE"
+                        | "QUANTILEEXACTIFMERGE" => {
+                            let mut all_vals: Vec<JsonValue> = Vec::new();
+                            for v in cell_vals {
+                                if let JsonValue::Object(m) = v
+                                    && let Some(JsonValue::Array(vals)) = m.get("vals")
+                                {
+                                    for x in vals {
+                                        if let Some(f) = x.as_f64() {
+                                            all_vals.push(JsonValue::Float(f));
+                                        }
+                                    }
+                                }
+                            }
+                            let mut out = BTreeMap::new();
+                            out.insert(
+                                "__ch_state__".into(),
+                                JsonValue::String("quantileVals".into()),
+                            );
+                            out.insert("vals".into(), JsonValue::Array(all_vals));
+                            return Ok(JsonValue::Object(out));
+                        }
+                        _ => {}
+                    }
+                }
+                // 3. Fallback when querying finalized scalar columns via `*Merge`.
+                match merge_fn.as_str() {
+                    "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" | "UNIQMERGE"
+                    | "UNIQIFMERGE" | "UNIQEXACTMERGE" | "UNIQEXACTIFMERGE" => {
+                        let total: i64 = cell_vals.iter().filter_map(|v| v.as_i64()).sum();
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_scalar_merge__".into(),
+                            JsonValue::String("int_sum".into()),
+                        );
+                        m.insert("v".into(), JsonValue::Int(total));
+                        Ok(JsonValue::Object(m))
+                    }
+                    "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => {
+                        let mut st = crate::storage::materialized_views::SumState::default();
+                        for v in &cell_vals {
+                            if let Some(f) = v.as_f64() {
+                                st.add(f);
+                            }
+                        }
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_mv_state__".into(),
+                            AggregateState::Sum(st).to_json(),
+                        );
+                        Ok(JsonValue::Object(m))
+                    }
+                    "AVGMERGE" | "AVGIFMERGE" => {
+                        let mut st = crate::storage::materialized_views::AvgState::default();
+                        for v in &cell_vals {
+                            if let Some(f) = v.as_f64() {
+                                st.add(f);
+                            }
+                        }
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_mv_state__".into(),
+                            AggregateState::Avg(st).to_json(),
+                        );
+                        Ok(JsonValue::Object(m))
+                    }
+                    "MINMERGE" | "MINIFMERGE" | "ARGMINMERGE" | "ARG_MIN_MERGE"
+                    | "ARGMINIFMERGE" => {
+                        let best = cell_vals
+                            .into_iter()
+                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .min_by(compare_json_total)
+                            .unwrap_or(JsonValue::Null);
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_scalar_merge__".into(),
+                            JsonValue::String("min".into()),
+                        );
+                        m.insert("v".into(), best);
+                        Ok(JsonValue::Object(m))
+                    }
+                    "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE"
+                    | "ARGMAXIFMERGE" => {
+                        let best = cell_vals
+                            .into_iter()
+                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .max_by(compare_json_total)
+                            .unwrap_or(JsonValue::Null);
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_scalar_merge__".into(),
+                            JsonValue::String("max".into()),
+                        );
+                        m.insert("v".into(), best);
+                        Ok(JsonValue::Object(m))
+                    }
+                    _ => {
+                        let first = cell_vals.into_iter().next().unwrap_or(JsonValue::Null);
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_scalar_merge__".into(),
+                            JsonValue::String("first".into()),
+                        );
+                        m.insert("v".into(), first);
+                        Ok(JsonValue::Object(m))
+                    }
+                }
             }
             "COUNTMERGE"
             | "COUNTIFMERGE"
@@ -50667,11 +59567,15 @@ fn eval_agg_expr(
                 let is_merge_if = name.ends_with("MERGEIF");
                 let filtered_group: Vec<&RowMap> = if is_merge_if && args.len() >= 2 {
                     let cond = args.last().unwrap();
-                    group
-                        .iter()
-                        .copied()
-                        .filter(|r| eval_bool(cond, r, ctx))
-                        .collect()
+                    let mut out = Vec::new();
+                    for (i, &r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        if eval_bool(cond, r, ctx) {
+                            out.push(r);
+                        }
+                    }
+                    agg_finish_eval_error(ctx)?;
+                    out
                 } else {
                     group.to_vec()
                 };
@@ -50765,8 +59669,12 @@ fn eval_agg_expr(
                 // 2. Inline subquery `*State` object merge (e.g. `argMaxIfState` -> `argMaxIfMerge`,
                 //    `uniqExactIfState` -> `uniqExactIfMerge`, `avgState` -> `avgMerge`, `quantilesTDigestState` -> `quantilesTDigestMerge`)!
                 if let Some(a) = col_arg {
-                    let cell_vals: Vec<JsonValue> =
-                        group.iter().map(|r| eval_expr(a, r, ctx)).collect();
+                    let mut cell_vals: Vec<JsonValue> = Vec::with_capacity(group.len());
+                    for (i, r) in group.iter().enumerate() {
+                        agg_row_check(i, ctx, qctx)?;
+                        cell_vals.push(eval_expr_temp(a, r, ctx));
+                    }
+                    agg_finish_eval_error(ctx)?;
                     if cell_vals.iter().any(|v| {
                         matches!(v, JsonValue::Object(m) if m.contains_key("__ch_state__"))
                     }) {
@@ -51005,6 +59913,32 @@ fn eval_agg_expr(
                     }
                 }
                 // Post-aggregate scalar function wrapping aggregates or group columns (e.g. `IF(COUNT(*) > 1, ...)`, `COALESCE(SUM(x), 0)`, `ROUND(AVG(x), 2)`)
+                let up_name = name.to_ascii_uppercase();
+                if !ctx_join_exact_int_agg_legacy(ctx)
+                    && matches!(up_name.as_str(), "GREATEST" | "LEAST")
+                {
+                    let st = infer_sort_expr_type(expr, ctx);
+                    if is_wide_sort_type(st.as_ref()) {
+                        let mut vals = Vec::with_capacity(args.len());
+                        for a in args {
+                            let av = eval_agg_expr(a, group, projected, ctx, qctx)?;
+                            if !matches!(av, JsonValue::Null) {
+                                vals.push(av);
+                            }
+                        }
+                        let u_opt = resolve_wide_flag_from_sort_type(st.as_ref(), vals.iter());
+                        let cmp = |a: &JsonValue, b: &JsonValue| match u_opt {
+                            Some(u) => compare_wide_int_json(a, b, u),
+                            None => compare_json_total(a, b),
+                        };
+                        let res = if up_name == "GREATEST" {
+                            vals.into_iter().max_by(cmp)
+                        } else {
+                            vals.into_iter().min_by(cmp)
+                        };
+                        return Ok(res.unwrap_or(JsonValue::Null));
+                    }
+                }
                 let mut lit_args = Vec::with_capacity(args.len());
                 for a in args {
                     if matches!(a, Expr::Lambda { .. }) {
@@ -51062,6 +59996,11 @@ fn eval_order_key(
         }
     }
     if let Some(ref e) = ob.expr {
+        if expr_contains_window(e)
+            && let Some(v) = source.get(&format!("__win_ord_{e:?}"))
+        {
+            return v.clone();
+        }
         let mut col_cursor = 0usize;
         for p in projections {
             match p {
@@ -51082,11 +60021,22 @@ fn eval_order_key(
                 }
             }
         }
+        let mark = eval_thread_charged();
         let v_src = eval_expr(e, source, ctx);
+        let charged = eval_thread_charged().saturating_sub(mark);
+        if charged > 0 {
+            ctx.release_eval_memory(charged);
+        }
         if !matches!(v_src, JsonValue::Null) {
             return v_src;
         }
-        return eval_expr(e, projected, ctx);
+        let mark2 = eval_thread_charged();
+        let v_proj = eval_expr(e, projected, ctx);
+        let charged2 = eval_thread_charged().saturating_sub(mark2);
+        if charged2 > 0 {
+            ctx.release_eval_memory(charged2);
+        }
+        return v_proj;
     }
     for (k, v) in source {
         if k.eq_ignore_ascii_case(&ob.column) {
@@ -53551,7 +62501,7 @@ fn try_eval_scores_fast_agg(
                     }
                     _ => {
                         // Scalar wrapper around aggregate (e.g. `ROUND(avg(value_num), 2)`, `COALESCE(...)`)
-                        if is_known_agg_function(name) {
+                        if is_known_agg_function(name) || is_internal_dremel_agg_function(name) {
                             return None;
                         }
                         let mut new_args = Vec::with_capacity(args.len());
@@ -54012,6 +62962,7 @@ fn try_custom_table_fast_agg(
     apply_final: bool,
     ct_preds: &[CtColPred],
     stmt: &SelectStmt,
+    eval_ctx: &EvalContext,
     qctx: &QueryExecutionContext,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
@@ -54510,7 +63461,9 @@ fn try_custom_table_fast_agg(
                 target_type: target_type.clone(),
             }),
             Expr::Function { name, args }
-                if !is_known_agg_function(name) && !is_mv_state_function(name) =>
+                if !is_known_agg_function(name)
+                    && !is_mv_state_function(name)
+                    && !is_internal_dremel_agg_function(name) =>
             {
                 let mut nargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -54761,7 +63714,9 @@ fn try_custom_table_fast_agg(
                 list: list.clone(),
             }),
             Expr::Function { name, args }
-                if !is_known_agg_function(name) && !is_mv_state_function(name) =>
+                if !is_known_agg_function(name)
+                    && !is_mv_state_function(name)
+                    && !is_internal_dremel_agg_function(name) =>
             {
                 let mut nargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -55177,8 +64132,31 @@ fn try_custom_table_fast_agg(
             }
         }
     }) else {
+        crate::storage::custom_tables::ct_query_check()?;
         return Ok(None);
     };
+    crate::storage::custom_tables::ct_query_check()?;
+    let mut fast_agg_scratch = QueryScratch::new(qctx);
+    if qctx.max_memory_bytes > 0 && !is_in_replicated_apply() {
+        let mut batch_bytes = 0usize;
+        for (gi, (gkeys, vals)) in groups.iter().enumerate() {
+            let mut gb = 64usize;
+            for k in gkeys {
+                gb = gb.saturating_add(json_value_mem_bytes(k));
+            }
+            for v in vals {
+                gb = gb.saturating_add(json_value_mem_bytes(v));
+            }
+            batch_bytes = batch_bytes.saturating_add(gb);
+            if (gi & 255) == 0 {
+                fast_agg_scratch.reserve(batch_bytes)?;
+                batch_bytes = 0;
+            }
+        }
+        if batch_bytes > 0 {
+            fast_agg_scratch.reserve(batch_bytes)?;
+        }
+    }
 
     let fast_raw_ns_cols: Option<Arc<HashSet<String>>> = {
         let mut s = HashSet::new();
@@ -55206,10 +64184,28 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let hav_ctx = EvalContext {
-            normalize_otel_trace_id: false,
-            extras: hav_extras,
-            ..EvalContext::default()
+        let hav_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        ) {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                dictionaries: eval_ctx.dictionaries.clone(),
+                caller_tenant: eval_ctx.caller_tenant.clone(),
+                is_admin: eval_ctx.is_admin,
+                is_superuser: eval_ctx.is_superuser,
+                dict_access: eval_ctx.dict_access.clone(),
+                active_role: eval_ctx.active_role.clone(),
+                extras: hav_extras,
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: hav_extras,
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+                ..EvalContext::default()
+            }
         };
         let mut synth = BTreeMap::new();
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
@@ -55286,10 +64282,28 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let proj_ctx = EvalContext {
-            normalize_otel_trace_id: false,
-            extras: proj_extras,
-            ..EvalContext::default()
+        let proj_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        ) {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                dictionaries: eval_ctx.dictionaries.clone(),
+                caller_tenant: eval_ctx.caller_tenant.clone(),
+                is_admin: eval_ctx.is_admin,
+                is_superuser: eval_ctx.is_superuser,
+                dict_access: eval_ctx.dict_access.clone(),
+                active_role: eval_ctx.active_role.clone(),
+                extras: proj_extras,
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: proj_extras,
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+                ..EvalContext::default()
+            }
         };
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
         let a_names: Vec<String> = (0..fast_aggs.len()).map(|i| format!("__fa_{i}")).collect();
@@ -55370,12 +64384,16 @@ fn try_custom_table_fast_agg(
         rows.truncate(lim);
     }
 
+    let (_, seg_pruned, seg_scanned) = db
+        .custom_tables()
+        .explain_segment_counts(table, ct_preds, apply_final)
+        .unwrap_or((1, 0, 1));
     Ok(Some(QueryResult {
         columns: out_names,
         rows,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-        segments_scanned: 1,
-        segments_pruned: 0,
+        segments_scanned: seg_scanned,
+        segments_pruned: seg_pruned,
         text_output: None,
         extra_json: None,
     }))
@@ -55734,12 +64752,16 @@ fn try_execute_ctseg_substr_group_agg(
         rows.truncate(lim);
     }
 
+    let (_, seg_pruned, seg_scanned) = db
+        .custom_tables()
+        .explain_segment_counts(table, ct_preds, apply_final)
+        .unwrap_or((1, 0, 1));
     Ok(Some(QueryResult {
         columns: out_names,
         rows,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-        segments_scanned: 1,
-        segments_pruned: 0,
+        segments_scanned: seg_scanned,
+        segments_pruned: seg_pruned,
         text_output: None,
         extra_json: None,
     }))
@@ -55934,8 +64956,13 @@ fn try_eval_array_exists_tokens_fast(
 
     let n = bytes.len();
     let mut i = 0usize;
+    let mut tok_idx = 0usize;
     let mut scratch = Vec::new();
     while i < n {
+        if (tok_idx & (EVAL_CHECK_STRIDE - 1)) == 0 && !ctx.check_limits() {
+            return Some(false);
+        }
+        tok_idx += 1;
         while i < n && !bytes[i].is_ascii_alphanumeric() {
             i += 1;
         }
@@ -55963,18 +64990,22 @@ fn try_eval_array_exists_tokens_fast(
             FastTokPred::StartsWith(s) => tok_str.starts_with(s.as_str()),
             FastTokPred::EndsWith(s) => tok_str.ends_with(s.as_str()),
             FastTokPred::Contains(s) => tok_str.contains(s.as_str()),
-            FastTokPred::Regex(re) => re.is_match(tok_str),
+            FastTokPred::Regex(re) => {
+                let guard = regex_abort_scope(ctx);
+                let hit = re.is_match(tok_str);
+                if regex_abort_tripped(ctx, &guard) {
+                    return Some(false);
+                }
+                hit
+            }
             FastTokPred::Fuzzy(target, max_d) => {
-                if target.is_ascii() {
-                    tok_str.len().abs_diff(target.len()) <= *max_d
-                        && crate::storage::custom_tables::damerau_levenshtein_unrestricted_ascii(
-                            tok_str.as_bytes(),
-                            target.as_bytes(),
-                        ) <= *max_d
+                if target.is_ascii() && tok_str.len().abs_diff(target.len()) > *max_d {
+                    false
                 } else {
-                    crate::storage::custom_tables::damerau_levenshtein_unrestricted(
-                        tok_str, target,
-                    ) <= *max_d
+                    match eval_damerau_levenshtein_bounded(tok_str, target, ctx) {
+                        Some(d) => d <= *max_d,
+                        None => return Some(false),
+                    }
                 }
             }
         };
@@ -56177,6 +65208,7 @@ fn try_custom_table_bm25_topk(
         vector_traces: ctx.vector_traces.clone(),
         trajectory_traces: ctx.trajectory_traces.clone(),
         in_subqueries: ctx.in_subqueries.clone(),
+        tuple_in_subqueries: ctx.tuple_in_subqueries.clone(),
         exists_flags: ctx.exists_flags.clone(),
         scalar_subqueries: ctx.scalar_subqueries.clone(),
         has_correlated_subqueries: ctx.has_correlated_subqueries,
@@ -56185,11 +65217,15 @@ fn try_custom_table_bm25_topk(
         dictionaries: ctx.dictionaries.clone(),
         caller_tenant: ctx.caller_tenant.clone(),
         is_admin: ctx.is_admin,
+        is_superuser: ctx.is_superuser,
+        dict_access: ctx.dict_access.clone(),
         permission_error: Arc::clone(&ctx.permission_error),
         eval_error: Arc::clone(&ctx.eval_error),
+        eval_failed: Arc::clone(&ctx.eval_failed),
         db: ctx.db.clone(),
         active_role: ctx.active_role.clone(),
         extras: Some(Box::new(local_extras)),
+        join_exact_int_agg_legacy: ctx.join_exact_int_agg_legacy,
     };
 
     let default_cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -56668,16 +65704,52 @@ enum VjNumExpr {
     },
 }
 
+enum VjIntExpr {
+    Const(i64),
+    Null,
+    Col(VjColRef),
+    Neg(Box<VjIntExpr>),
+    Add(Box<VjIntExpr>, Box<VjIntExpr>),
+    Sub(Box<VjIntExpr>, Box<VjIntExpr>),
+    Mul(Box<VjIntExpr>, Box<VjIntExpr>),
+    Case {
+        branches: Vec<(VjBoolExpr, VjIntExpr)>,
+        else_expr: Option<Box<VjIntExpr>>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VjSumWideMode {
+    None,
+    UInt64,
+    Int128,
+    UInt128,
+}
+
 enum VjAggSpec {
     CountStar,
     CountCol(VjColRef),
     CountDistinctInt(VjColRef),
     SumExpr(VjNumExpr),
+    SumIntCol {
+        col: VjColRef,
+        wide_mode: VjSumWideMode,
+    },
+    SumIntExpr {
+        expr: VjIntExpr,
+        wide_mode: VjSumWideMode,
+        zero_if_empty: bool,
+        empty_int_zero: bool,
+    },
     AvgExpr(VjNumExpr),
+    AvgIntCol(VjColRef),
+    AvgIntExpr(VjIntExpr),
     MinCol(VjColRef),
     MaxCol(VjColRef),
     MinExpr(VjNumExpr),
     MaxExpr(VjNumExpr),
+    MinIntExpr(VjIntExpr),
+    MaxIntExpr(VjIntExpr),
 }
 
 impl VjAggSpec {
@@ -56686,12 +65758,18 @@ impl VjAggSpec {
             VjAggSpec::CountStar => false,
             VjAggSpec::CountCol(c)
             | VjAggSpec::CountDistinctInt(c)
+            | VjAggSpec::SumIntCol { col: c, .. }
+            | VjAggSpec::AvgIntCol(c)
             | VjAggSpec::MinCol(c)
             | VjAggSpec::MaxCol(c) => c.rel == target_rel,
             VjAggSpec::SumExpr(e)
             | VjAggSpec::AvgExpr(e)
             | VjAggSpec::MinExpr(e)
             | VjAggSpec::MaxExpr(e) => e.uses_rel(target_rel),
+            VjAggSpec::SumIntExpr { expr: e, .. }
+            | VjAggSpec::AvgIntExpr(e)
+            | VjAggSpec::MinIntExpr(e)
+            | VjAggSpec::MaxIntExpr(e) => e.uses_rel(target_rel),
         }
     }
 }
@@ -56952,11 +66030,23 @@ impl VjBoolExpr {
                 _ => None,
             },
             VjBoolExpr::InList {
+                ints,
+                floats,
                 strs,
+                bools,
                 has_null,
                 negated,
                 ..
             } => {
+                if !legacy_tuple_in_apply()
+                    && ints.is_none()
+                    && floats.is_none()
+                    && strs.is_none()
+                    && bools.is_none()
+                    && !*has_null
+                {
+                    return Some(*negated);
+                }
                 let s = s_opt?;
                 let matched = strs.as_ref().is_some_and(|list| list.iter().any(|x| x == s));
                 if matched {
@@ -57115,6 +66205,15 @@ impl VjBoolExpr {
                 has_null,
                 negated,
             } => {
+                if !legacy_tuple_in_apply()
+                    && ints.is_none()
+                    && floats.is_none()
+                    && strs.is_none()
+                    && bools.is_none()
+                    && !*has_null
+                {
+                    return Some(*negated);
+                }
                 let c = &tables[col.rel].cols[col.col];
                 let r = rows[col.rel];
                 if c.is_null(r) {
@@ -57419,6 +66518,15 @@ impl VjBoolExpr {
                 has_null,
                 negated,
             } => {
+                if !legacy_tuple_in_apply()
+                    && ints.is_none()
+                    && floats.is_none()
+                    && strs.is_none()
+                    && bools.is_none()
+                    && !*has_null
+                {
+                    return Some(*negated);
+                }
                 let matched = if col.rel == probe_rel {
                     let c = &tile.cols[col.col];
                     let r = rows[probe_rel];
@@ -58285,12 +67393,203 @@ impl VjIntDistinctAcc {
     }
 }
 
+impl VjIntExpr {
+    fn optimize_dict_luts_dims(
+        &mut self,
+        dims: &[Option<&crate::storage::custom_tables::CtTypedColumnarTable>],
+    ) {
+        match self {
+            VjIntExpr::Neg(a) => a.optimize_dict_luts_dims(dims),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                a.optimize_dict_luts_dims(dims);
+                b.optimize_dict_luts_dims(dims);
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    cond.optimize_dict_luts_dims(dims);
+                    val.optimize_dict_luts_dims(dims);
+                }
+                if let Some(el) = else_expr {
+                    el.optimize_dict_luts_dims(dims);
+                }
+            }
+            VjIntExpr::Const(_) | VjIntExpr::Null | VjIntExpr::Col(_) => {}
+        }
+    }
+
+    fn optimize_dict_luts(&mut self, tables: &[crate::storage::custom_tables::CtTypedColumnarTable]) {
+        match self {
+            VjIntExpr::Neg(a) => a.optimize_dict_luts(tables),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                a.optimize_dict_luts(tables);
+                b.optimize_dict_luts(tables);
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    cond.optimize_dict_luts(tables);
+                    val.optimize_dict_luts(tables);
+                }
+                if let Some(el) = else_expr {
+                    el.optimize_dict_luts(tables);
+                }
+            }
+            VjIntExpr::Const(_) | VjIntExpr::Null | VjIntExpr::Col(_) => {}
+        }
+    }
+
+    fn only_uses_rel(&self, target_rel: usize) -> bool {
+        match self {
+            VjIntExpr::Const(_) | VjIntExpr::Null => true,
+            VjIntExpr::Col(c) => c.rel == target_rel,
+            VjIntExpr::Neg(a) => a.only_uses_rel(target_rel),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                a.only_uses_rel(target_rel) && b.only_uses_rel(target_rel)
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                branches
+                    .iter()
+                    .all(|(c, v)| c.only_uses_rel(target_rel) && v.only_uses_rel(target_rel))
+                    && else_expr
+                        .as_ref()
+                        .is_none_or(|e| e.only_uses_rel(target_rel))
+            }
+        }
+    }
+
+    fn uses_rel(&self, target_rel: usize) -> bool {
+        match self {
+            VjIntExpr::Const(_) | VjIntExpr::Null => false,
+            VjIntExpr::Col(c) => c.rel == target_rel,
+            VjIntExpr::Neg(a) => a.uses_rel(target_rel),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                a.uses_rel(target_rel) || b.uses_rel(target_rel)
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                branches
+                    .iter()
+                    .any(|(c, v)| c.uses_rel(target_rel) || v.uses_rel(target_rel))
+                    || else_expr.as_ref().is_some_and(|e| e.uses_rel(target_rel))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eval_streaming(
+        &self,
+        probe_rel: usize,
+        tile: &crate::storage::custom_tables::CtJoinTileBatch<'_>,
+        dims: &[Option<&crate::storage::custom_tables::CtTypedColumnarTable>],
+        rows: &[usize],
+    ) -> Option<i64> {
+        match self {
+            VjIntExpr::Const(v) => Some(*v),
+            VjIntExpr::Null => None,
+            VjIntExpr::Col(c) => {
+                if c.rel == probe_rel {
+                    tile.cols[c.col].i64_at(rows[probe_rel])
+                } else {
+                    dims[c.rel].as_ref()?.cols[c.col].int_at(rows[c.rel])
+                }
+            }
+            VjIntExpr::Neg(a) => a
+                .eval_streaming(probe_rel, tile, dims, rows)
+                .map(i64::wrapping_neg),
+            VjIntExpr::Add(a, b) => Some(
+                a.eval_streaming(probe_rel, tile, dims, rows)?
+                    .wrapping_add(b.eval_streaming(probe_rel, tile, dims, rows)?),
+            ),
+            VjIntExpr::Sub(a, b) => Some(
+                a.eval_streaming(probe_rel, tile, dims, rows)?
+                    .wrapping_sub(b.eval_streaming(probe_rel, tile, dims, rows)?),
+            ),
+            VjIntExpr::Mul(a, b) => Some(
+                a.eval_streaming(probe_rel, tile, dims, rows)?
+                    .wrapping_mul(b.eval_streaming(probe_rel, tile, dims, rows)?),
+            ),
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    if cond.is_true_streaming(probe_rel, tile, dims, rows) {
+                        return val.eval_streaming(probe_rel, tile, dims, rows);
+                    }
+                }
+                else_expr
+                    .as_ref()
+                    .and_then(|e| e.eval_streaming(probe_rel, tile, dims, rows))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eval(
+        &self,
+        tables: &[crate::storage::custom_tables::CtTypedColumnarTable],
+        rows: &[usize],
+    ) -> Option<i64> {
+        match self {
+            VjIntExpr::Const(v) => Some(*v),
+            VjIntExpr::Null => None,
+            VjIntExpr::Col(c) => tables[c.rel].cols[c.col].int_at(rows[c.rel]),
+            VjIntExpr::Neg(a) => a.eval(tables, rows).map(i64::wrapping_neg),
+            VjIntExpr::Add(a, b) => {
+                Some(a.eval(tables, rows)?.wrapping_add(b.eval(tables, rows)?))
+            }
+            VjIntExpr::Sub(a, b) => {
+                Some(a.eval(tables, rows)?.wrapping_sub(b.eval(tables, rows)?))
+            }
+            VjIntExpr::Mul(a, b) => {
+                Some(a.eval(tables, rows)?.wrapping_mul(b.eval(tables, rows)?))
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    if cond.is_true(tables, rows) {
+                        return val.eval(tables, rows);
+                    }
+                }
+                else_expr.as_ref().and_then(|e| e.eval(tables, rows))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum VjAcc {
     Count(u64),
     CountDistinctInt(VjIntDistinctAcc),
     Sum { sum: f64, any: bool },
+    SumInt {
+        sum: i128,
+        float_sum: f64,
+        overflowed: bool,
+        any: bool,
+        wide_mode: VjSumWideMode,
+        zero_if_empty: bool,
+        empty_int_zero: bool,
+    },
     Avg { sum: f64, count: u64 },
+    AvgInt {
+        sum: i128,
+        float_sum: f64,
+        overflowed: bool,
+        count: u64,
+    },
     MinInt(Option<i64>),
     MaxInt(Option<i64>),
     MinFloat(Option<f64>),
@@ -58314,9 +67613,40 @@ impl VjAcc {
                 sum: 0.0,
                 any: false,
             },
+            VjAggSpec::SumIntCol { wide_mode, .. } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                wide_mode: *wide_mode,
+                zero_if_empty: false,
+                empty_int_zero: false,
+            },
+            VjAggSpec::SumIntExpr {
+                wide_mode,
+                zero_if_empty,
+                empty_int_zero,
+                ..
+            } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                wide_mode: *wide_mode,
+                zero_if_empty: *zero_if_empty,
+                empty_int_zero: *empty_int_zero,
+            },
             VjAggSpec::AvgExpr(_) => VjAcc::Avg { sum: 0.0, count: 0 },
+            VjAggSpec::AvgIntCol(_) | VjAggSpec::AvgIntExpr(_) => VjAcc::AvgInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                count: 0,
+            },
             VjAggSpec::MinExpr(_) => VjAcc::MinFloat(None),
             VjAggSpec::MaxExpr(_) => VjAcc::MaxFloat(None),
+            VjAggSpec::MinIntExpr(_) => VjAcc::MinInt(None),
+            VjAggSpec::MaxIntExpr(_) => VjAcc::MaxInt(None),
             VjAggSpec::MinCol(c) => match &tables[c.rel].cols[c.col] {
                 CtTypedCol::Int64 { .. } => VjAcc::MinInt(None),
                 CtTypedCol::Float64 { .. } => VjAcc::MinFloat(None),
@@ -58346,9 +67676,40 @@ impl VjAcc {
                 sum: 0.0,
                 any: false,
             },
+            VjAggSpec::SumIntCol { wide_mode, .. } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                wide_mode: *wide_mode,
+                zero_if_empty: false,
+                empty_int_zero: false,
+            },
+            VjAggSpec::SumIntExpr {
+                wide_mode,
+                zero_if_empty,
+                empty_int_zero,
+                ..
+            } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                wide_mode: *wide_mode,
+                zero_if_empty: *zero_if_empty,
+                empty_int_zero: *empty_int_zero,
+            },
             VjAggSpec::AvgExpr(_) => VjAcc::Avg { sum: 0.0, count: 0 },
+            VjAggSpec::AvgIntCol(_) | VjAggSpec::AvgIntExpr(_) => VjAcc::AvgInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                count: 0,
+            },
             VjAggSpec::MinExpr(_) => VjAcc::MinFloat(None),
             VjAggSpec::MaxExpr(_) => VjAcc::MaxFloat(None),
+            VjAggSpec::MinIntExpr(_) => VjAcc::MinInt(None),
+            VjAggSpec::MaxIntExpr(_) => VjAcc::MaxInt(None),
             VjAggSpec::MinCol(c) => {
                 if c.rel == probe_rel {
                     match probe_col_kinds[c.col] {
@@ -58432,6 +67793,55 @@ impl VjAcc {
                     *any = true;
                 }
             }
+            (
+                VjAcc::SumInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    any,
+                    ..
+                },
+                VjAggSpec::SumIntCol { col, .. },
+            ) => {
+                let v_opt = if col.rel == probe_rel {
+                    tile.cols[col.col].i64_at(rows[probe_rel])
+                } else {
+                    dims[col.rel].as_ref().unwrap().cols[col.col].int_at(rows[col.rel])
+                };
+                if let Some(v) = v_opt {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *any = true;
+                }
+            }
+            (
+                VjAcc::SumInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    any,
+                    ..
+                },
+                VjAggSpec::SumIntExpr { expr, .. },
+            ) => {
+                if let Some(v) = expr.eval_streaming(probe_rel, tile, dims, rows) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *any = true;
+                }
+            }
             (VjAcc::Avg { sum, count }, VjAggSpec::AvgExpr(expr)) => {
                 let v_opt = match fast_num {
                     Some(fe) => fe.eval_streaming(probe_rel, tile, dims, rows),
@@ -58439,6 +67849,53 @@ impl VjAcc {
                 };
                 if let Some(v) = v_opt {
                     *sum += v;
+                    *count += 1;
+                }
+            }
+            (
+                VjAcc::AvgInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    count,
+                },
+                VjAggSpec::AvgIntCol(col),
+            ) => {
+                let v_opt = if col.rel == probe_rel {
+                    tile.cols[col.col].i64_at(rows[probe_rel])
+                } else {
+                    dims[col.rel].as_ref().unwrap().cols[col.col].int_at(rows[col.rel])
+                };
+                if let Some(v) = v_opt {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *count += 1;
+                }
+            }
+            (
+                VjAcc::AvgInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    count,
+                },
+                VjAggSpec::AvgIntExpr(expr),
+            ) => {
+                if let Some(v) = expr.eval_streaming(probe_rel, tile, dims, rows) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
                     *count += 1;
                 }
             }
@@ -58461,6 +67918,20 @@ impl VjAcc {
                     dims[col.rel].as_ref().unwrap().cols[col.col].int_at(rows[col.rel])
                 };
                 if let Some(v) = v_opt
+                    && cur.is_none_or(|c| v > c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (VjAcc::MinInt(cur), VjAggSpec::MinIntExpr(expr)) => {
+                if let Some(v) = expr.eval_streaming(probe_rel, tile, dims, rows)
+                    && cur.is_none_or(|c| v < c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (VjAcc::MaxInt(cur), VjAggSpec::MaxIntExpr(expr)) => {
+                if let Some(v) = expr.eval_streaming(probe_rel, tile, dims, rows)
                     && cur.is_none_or(|c| v > c)
                 {
                     *cur = Some(v);
@@ -58580,7 +68051,38 @@ impl VjAcc {
                 sum: 0.0,
                 any: false,
             },
+            VjAggSpec::SumIntCol { wide_mode, .. } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                wide_mode: *wide_mode,
+                zero_if_empty: false,
+                empty_int_zero: false,
+            },
+            VjAggSpec::SumIntExpr {
+                wide_mode,
+                zero_if_empty,
+                empty_int_zero,
+                ..
+            } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                wide_mode: *wide_mode,
+                zero_if_empty: *zero_if_empty,
+                empty_int_zero: *empty_int_zero,
+            },
             VjAggSpec::AvgExpr(_) => VjAcc::Avg { sum: 0.0, count: 0 },
+            VjAggSpec::AvgIntCol(_) | VjAggSpec::AvgIntExpr(_) => VjAcc::AvgInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                count: 0,
+            },
+            VjAggSpec::MinIntExpr(_) => VjAcc::MinInt(None),
+            VjAggSpec::MaxIntExpr(_) => VjAcc::MaxInt(None),
             _ => VjAcc::MinFloat(None),
         }
     }
@@ -58610,9 +68112,95 @@ impl VjAcc {
                     *any = true;
                 }
             }
+            (
+                VjAcc::SumInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    any,
+                    ..
+                },
+                VjAggSpec::SumIntCol { col, .. },
+            ) => {
+                if let Some(v) = tables[col.rel].cols[col.col].int_at(rows[col.rel]) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *any = true;
+                }
+            }
+            (
+                VjAcc::SumInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    any,
+                    ..
+                },
+                VjAggSpec::SumIntExpr { expr, .. },
+            ) => {
+                if let Some(v) = expr.eval(tables, rows) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *any = true;
+                }
+            }
             (VjAcc::Avg { sum, count }, VjAggSpec::AvgExpr(expr)) => {
                 if let Some(v) = expr.eval(tables, rows) {
                     *sum += v;
+                    *count += 1;
+                }
+            }
+            (
+                VjAcc::AvgInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    count,
+                },
+                VjAggSpec::AvgIntCol(col),
+            ) => {
+                if let Some(v) = tables[col.rel].cols[col.col].int_at(rows[col.rel]) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *count += 1;
+                }
+            }
+            (
+                VjAcc::AvgInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    count,
+                },
+                VjAggSpec::AvgIntExpr(expr),
+            ) => {
+                if let Some(v) = expr.eval(tables, rows) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
                     *count += 1;
                 }
             }
@@ -58625,6 +68213,20 @@ impl VjAcc {
             }
             (VjAcc::MaxInt(cur), VjAggSpec::MaxCol(col)) => {
                 if let Some(v) = tables[col.rel].cols[col.col].int_at(rows[col.rel])
+                    && cur.is_none_or(|c| v > c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (VjAcc::MinInt(cur), VjAggSpec::MinIntExpr(expr)) => {
+                if let Some(v) = expr.eval(tables, rows)
+                    && cur.is_none_or(|c| v < c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (VjAcc::MaxInt(cur), VjAggSpec::MaxIntExpr(expr)) => {
+                if let Some(v) = expr.eval(tables, rows)
                     && cur.is_none_or(|c| v > c)
                 {
                     *cur = Some(v);
@@ -58704,9 +68306,69 @@ impl VjAcc {
                     *aa = true;
                 }
             }
+            (
+                VjAcc::SumInt {
+                    sum: sa,
+                    float_sum: fa,
+                    overflowed: oa,
+                    any: aa,
+                    ..
+                },
+                VjAcc::SumInt {
+                    sum: sb,
+                    float_sum: fb,
+                    overflowed: ob,
+                    any: ab,
+                    ..
+                },
+            ) => {
+                if ab {
+                    if *oa || ob {
+                        let a_val = if *oa { *fa } else { *sa as f64 };
+                        let b_val = if ob { fb } else { sb as f64 };
+                        *fa = a_val + b_val;
+                        *oa = true;
+                    } else if let Some(s) = sa.checked_add(sb) {
+                        *sa = s;
+                    } else {
+                        *fa = (*sa as f64) + (sb as f64);
+                        *oa = true;
+                    }
+                    *aa = true;
+                }
+            }
             (VjAcc::Avg { sum: sa, count: ca }, VjAcc::Avg { sum: sb, count: cb }) => {
                 *sa += sb;
                 *ca += cb;
+            }
+            (
+                VjAcc::AvgInt {
+                    sum: sa,
+                    float_sum: fa,
+                    overflowed: oa,
+                    count: ca,
+                },
+                VjAcc::AvgInt {
+                    sum: sb,
+                    float_sum: fb,
+                    overflowed: ob,
+                    count: cb,
+                },
+            ) => {
+                if cb > 0 {
+                    if *oa || ob {
+                        let a_val = if *oa { *fa } else { *sa as f64 };
+                        let b_val = if ob { fb } else { sb as f64 };
+                        *fa = a_val + b_val;
+                        *oa = true;
+                    } else if let Some(s) = sa.checked_add(sb) {
+                        *sa = s;
+                    } else {
+                        *fa = (*sa as f64) + (sb as f64);
+                        *oa = true;
+                    }
+                    *ca += cb;
+                }
             }
             (VjAcc::MinInt(a), VjAcc::MinInt(Some(b))) => {
                 if a.is_none_or(|cur| b < cur) {
@@ -58763,11 +68425,58 @@ impl VjAcc {
                     JsonValue::Null
                 }
             }
+            VjAcc::SumInt {
+                sum,
+                float_sum,
+                overflowed,
+                any,
+                wide_mode,
+                zero_if_empty,
+                empty_int_zero,
+            } => {
+                if !*any {
+                    if *zero_if_empty {
+                        if *empty_int_zero {
+                            JsonValue::Int(0)
+                        } else {
+                            JsonValue::Float(0.0)
+                        }
+                    } else {
+                        JsonValue::Null
+                    }
+                } else if *overflowed {
+                    JsonValue::Float(*float_sum)
+                } else if let Ok(v) = i64::try_from(*sum) {
+                    JsonValue::Int(v)
+                } else if matches!(wide_mode, VjSumWideMode::Int128 | VjSumWideMode::UInt128)
+                    || (matches!(wide_mode, VjSumWideMode::UInt64)
+                        && *sum >= 0
+                        && *sum <= u64::MAX as i128)
+                {
+                    JsonValue::String(sum.to_string())
+                } else {
+                    JsonValue::Float(*sum as f64)
+                }
+            }
             VjAcc::Avg { sum, count } => {
                 if *count > 0 {
                     JsonValue::Float(*sum / (*count as f64))
                 } else {
                     JsonValue::Null
+                }
+            }
+            VjAcc::AvgInt {
+                sum,
+                float_sum,
+                overflowed,
+                count,
+            } => {
+                if *count == 0 {
+                    JsonValue::Null
+                } else if *overflowed {
+                    JsonValue::Float(*float_sum / (*count as f64))
+                } else {
+                    JsonValue::Float(exact_i128_div_to_f64(*sum, *count))
                 }
             }
             VjAcc::MinInt(v) | VjAcc::MaxInt(v) => v.map_or(JsonValue::Null, JsonValue::Int),
@@ -60813,17 +70522,45 @@ fn vj_num_uses_col(n: &VjNumExpr, rel: usize, col: usize) -> bool {
     }
 }
 
+fn vj_int_uses_col(e: &VjIntExpr, rel: usize, col: usize) -> bool {
+    match e {
+        VjIntExpr::Const(_) | VjIntExpr::Null => false,
+        VjIntExpr::Col(c) => c.rel == rel && c.col == col,
+        VjIntExpr::Neg(a) => vj_int_uses_col(a, rel, col),
+        VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+            vj_int_uses_col(a, rel, col) || vj_int_uses_col(b, rel, col)
+        }
+        VjIntExpr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| vj_bool_uses_col(c, rel, col) || vj_int_uses_col(v, rel, col))
+                || else_expr
+                    .as_ref()
+                    .is_some_and(|e| vj_int_uses_col(e, rel, col))
+        }
+    }
+}
+
 fn vj_agg_uses_col(a: &VjAggSpec, rel: usize, col: usize) -> bool {
     match a {
         VjAggSpec::CountStar => false,
         VjAggSpec::CountCol(c)
         | VjAggSpec::CountDistinctInt(c)
+        | VjAggSpec::SumIntCol { col: c, .. }
+        | VjAggSpec::AvgIntCol(c)
         | VjAggSpec::MinCol(c)
         | VjAggSpec::MaxCol(c) => c.rel == rel && c.col == col,
         VjAggSpec::SumExpr(e)
         | VjAggSpec::AvgExpr(e)
         | VjAggSpec::MinExpr(e)
         | VjAggSpec::MaxExpr(e) => vj_num_uses_col(e, rel, col),
+        VjAggSpec::SumIntExpr { expr: e, .. }
+        | VjAggSpec::AvgIntExpr(e)
+        | VjAggSpec::MinIntExpr(e)
+        | VjAggSpec::MaxIntExpr(e) => vj_int_uses_col(e, rel, col),
     }
 }
 
@@ -63812,12 +73549,18 @@ fn try_stream_probe_ctseg_join_rows(
                 VjAggSpec::CountStar => true,
                 VjAggSpec::CountCol(c)
                 | VjAggSpec::CountDistinctInt(c)
+                | VjAggSpec::SumIntCol { col: c, .. }
+                | VjAggSpec::AvgIntCol(c)
                 | VjAggSpec::MinCol(c)
                 | VjAggSpec::MaxCol(c) => c.rel == probe_rel,
                 VjAggSpec::SumExpr(e)
                 | VjAggSpec::AvgExpr(e)
                 | VjAggSpec::MinExpr(e)
                 | VjAggSpec::MaxExpr(e) => e.only_uses_rel(probe_rel),
+                VjAggSpec::SumIntExpr { expr: e, .. }
+                | VjAggSpec::AvgIntExpr(e)
+                | VjAggSpec::MinIntExpr(e)
+                | VjAggSpec::MaxIntExpr(e) => e.only_uses_rel(probe_rel),
             });
             if all_aggs_probe_only && num_slots <= DENSE_S1_SLOTS {
                 type SlotAccBuf = (Vec<Option<Vec<VjAcc>>>, Vec<usize>);
@@ -65516,6 +75259,7 @@ fn try_execute_ctseg_distinct_join_count(
     if !matches!(jc.kind, JoinKind::Inner)
         || jc.any_strictness
         || stmt.time_travel.is_some()
+        || stmt.branch.is_some()
         || jc.time_travel.is_some()
     {
         return Ok(None);
@@ -66761,6 +76505,71 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
     }
 
+    let exact_int_agg = !join_exact_int_agg_legacy();
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_vj_int(
+        expr: &Expr,
+        ctx_extras: Option<&EvalContextExtras>,
+        resolve_qual_col: ResolveQualFn<'_>,
+        add_col_ref: &mut dyn FnMut(usize, &str) -> VjColRef,
+    ) -> Option<VjIntExpr> {
+        match expr {
+            Expr::Literal(Literal::Int(i)) => Some(VjIntExpr::Const(*i)),
+            Expr::Literal(Literal::Null) => Some(VjIntExpr::Null),
+            Expr::Column(c) => {
+                let (ri, cn, kind) = resolve_qual_col(c)?;
+                if kind != 1 {
+                    return None;
+                }
+                Some(VjIntExpr::Col(add_col_ref(ri, &cn)))
+            }
+            Expr::UnaryNeg(inner) => {
+                let ie = compile_vj_int(inner, ctx_extras, resolve_qual_col, add_col_ref)?;
+                Some(VjIntExpr::Neg(Box::new(ie)))
+            }
+            Expr::Binary { left, op, right } => {
+                if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                    return None;
+                }
+                let l = compile_vj_int(left, ctx_extras, resolve_qual_col, add_col_ref)?;
+                let r = compile_vj_int(right, ctx_extras, resolve_qual_col, add_col_ref)?;
+                match op {
+                    BinOp::Add => Some(VjIntExpr::Add(Box::new(l), Box::new(r))),
+                    BinOp::Sub => Some(VjIntExpr::Sub(Box::new(l), Box::new(r))),
+                    BinOp::Mul => Some(VjIntExpr::Mul(Box::new(l), Box::new(r))),
+                    _ => None,
+                }
+            }
+            Expr::Case {
+                operand: None,
+                branches,
+                else_expr,
+            } => {
+                let mut compiled_b = Vec::with_capacity(branches.len());
+                for (cond, val) in branches {
+                    let cb = compile_vj_bool(cond, ctx_extras, resolve_qual_col, add_col_ref)?;
+                    let cv = compile_vj_int(val, ctx_extras, resolve_qual_col, add_col_ref)?;
+                    compiled_b.push((cb, cv));
+                }
+                let compiled_else = match else_expr {
+                    Some(e) => Some(Box::new(compile_vj_int(
+                        e,
+                        ctx_extras,
+                        resolve_qual_col,
+                        add_col_ref,
+                    )?)),
+                    None => None,
+                };
+                Some(VjIntExpr::Case {
+                    branches: compiled_b,
+                    else_expr: compiled_else,
+                })
+            }
+            _ => None,
+        }
+    }
+
     // 5. Compile SELECT projections & optional HAVING into `VjPostAggExpr` + `VjAggSpec`
     // (deduplicating identical aggregates between SELECT and HAVING, e.g. TPC-H Q11!).
     let mut agg_specs: Vec<VjAggSpec> = Vec::new();
@@ -66780,6 +76589,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         select_alias_to_post: &HashMap<String, VjPostAggExpr>,
         ctx_extras: Option<&EvalContextExtras>,
         resolve_qual_col: ResolveQualFn<'_>,
+        exact_int_agg: bool,
         add_col_ref: &mut dyn FnMut(usize, &str) -> VjColRef,
     ) -> Option<VjPostAggExpr> {
         match expr {
@@ -66829,6 +76639,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 select_alias_to_post,
                 ctx_extras,
                 resolve_qual_col,
+                exact_int_agg,
                 add_col_ref,
             )?))),
             Expr::Binary { left, op, right }
@@ -66846,6 +76657,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     select_alias_to_post,
                     ctx_extras,
                     resolve_qual_col,
+                    exact_int_agg,
                     add_col_ref,
                 )?;
                 let r = compile_post_agg(
@@ -66857,6 +76669,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     select_alias_to_post,
                     ctx_extras,
                     resolve_qual_col,
+                    exact_int_agg,
                     add_col_ref,
                 )?;
                 Some(VjPostAggExpr::Binary(Box::new(l), *op, Box::new(r)))
@@ -66887,7 +76700,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                     *saw_agg = true;
                     return Some(VjPostAggExpr::Agg(pos));
                 }
-                let spec = match name.to_ascii_uppercase().as_str() {
+                let up_name = name.to_ascii_uppercase();
+                let spec = match up_name.as_str() {
                     "COUNT" => {
                         if args.is_empty()
                             || matches!(args.first(), Some(Expr::Column(c)) if c == "*")
@@ -66902,22 +76716,127 @@ fn try_execute_vectorized_ctseg_join_agg(
                             return None;
                         }
                     }
-                    "SUM" if args.len() == 1 => VjAggSpec::SumExpr(compile_vj_num(
-                        &args[0],
-                        ctx_extras,
-                        resolve_qual_col,
-                        add_col_ref,
-                    )?),
-                    "AVG" if args.len() == 1 => VjAggSpec::AvgExpr(compile_vj_num(
-                        &args[0],
-                        ctx_extras,
-                        resolve_qual_col,
-                        add_col_ref,
-                    )?),
-                    "MIN" if args.len() == 1 => {
+                    "SUM" | "SUMORNULL" if args.len() == 1 && (exact_int_agg || up_name == "SUM") => {
+                        if exact_int_agg {
+                            if let Expr::Column(c) = &args[0]
+                                && let Some((ri, cn, kind)) = resolve_qual_col(c)
+                                && kind == 1
+                            {
+                                VjAggSpec::SumIntCol {
+                                    col: add_col_ref(ri, &cn),
+                                    wide_mode: VjSumWideMode::None,
+                                }
+                            } else if let Some(ie) = compile_vj_int(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                add_col_ref,
+                            ) {
+                                VjAggSpec::SumIntExpr {
+                                    expr: ie,
+                                    wide_mode: VjSumWideMode::None,
+                                    zero_if_empty: false,
+                                    empty_int_zero: false,
+                                }
+                            } else {
+                                VjAggSpec::SumExpr(compile_vj_num(
+                                    &args[0],
+                                    ctx_extras,
+                                    resolve_qual_col,
+                                    add_col_ref,
+                                )?)
+                            }
+                        } else {
+                            VjAggSpec::SumExpr(compile_vj_num(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                add_col_ref,
+                            )?)
+                        }
+                    }
+                    "SUM_IF" | "SUMIF" | "SUMORNULLIF" | "SUMIFORNULL"
+                        if exact_int_agg && args.len() == 2 =>
+                    {
+                        let or_null = matches!(up_name.as_str(), "SUMORNULLIF" | "SUMIFORNULL");
+                        let ie = compile_vj_int(
+                            &args[0],
+                            ctx_extras,
+                            resolve_qual_col,
+                            add_col_ref,
+                        )?;
+                        let cond =
+                            compile_vj_bool(&args[1], ctx_extras, resolve_qual_col, add_col_ref)?;
+                        VjAggSpec::SumIntExpr {
+                            expr: VjIntExpr::Case {
+                                branches: vec![(cond, ie)],
+                                else_expr: None,
+                            },
+                            wide_mode: VjSumWideMode::None,
+                            zero_if_empty: !or_null,
+                            empty_int_zero: false,
+                        }
+                    }
+                    "AVG" | "AVGORNULL" if args.len() == 1 && (exact_int_agg || up_name == "AVG") => {
+                        if exact_int_agg {
+                            if let Expr::Column(c) = &args[0]
+                                && let Some((ri, cn, kind)) = resolve_qual_col(c)
+                                && kind == 1
+                            {
+                                VjAggSpec::AvgIntCol(add_col_ref(ri, &cn))
+                            } else if let Some(ie) = compile_vj_int(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                add_col_ref,
+                            ) {
+                                VjAggSpec::AvgIntExpr(ie)
+                            } else {
+                                VjAggSpec::AvgExpr(compile_vj_num(
+                                    &args[0],
+                                    ctx_extras,
+                                    resolve_qual_col,
+                                    add_col_ref,
+                                )?)
+                            }
+                        } else {
+                            VjAggSpec::AvgExpr(compile_vj_num(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                add_col_ref,
+                            )?)
+                        }
+                    }
+                    "AVG_IF" | "AVGIF" | "AVGORNULLIF" | "AVGIFORNULL"
+                        if exact_int_agg && args.len() == 2 =>
+                    {
+                        let ie = compile_vj_int(
+                            &args[0],
+                            ctx_extras,
+                            resolve_qual_col,
+                            add_col_ref,
+                        )?;
+                        let cond =
+                            compile_vj_bool(&args[1], ctx_extras, resolve_qual_col, add_col_ref)?;
+                        VjAggSpec::AvgIntExpr(VjIntExpr::Case {
+                            branches: vec![(cond, ie)],
+                            else_expr: None,
+                        })
+                    }
+                    "MIN" | "MINORNULL" if args.len() == 1 && (exact_int_agg || up_name == "MIN") => {
                         if let Expr::Column(c) = &args[0] {
                             let (ri, cn, _) = resolve_qual_col(c)?;
                             VjAggSpec::MinCol(add_col_ref(ri, &cn))
+                        } else if exact_int_agg
+                            && let Some(ie) = compile_vj_int(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                add_col_ref,
+                            )
+                        {
+                            VjAggSpec::MinIntExpr(ie)
                         } else {
                             VjAggSpec::MinExpr(compile_vj_num(
                                 &args[0],
@@ -66927,10 +76846,35 @@ fn try_execute_vectorized_ctseg_join_agg(
                             )?)
                         }
                     }
-                    "MAX" if args.len() == 1 => {
+                    "MINIF" | "MIN_IF" | "MINORNULLIF" | "MINIFORNULL"
+                        if exact_int_agg && args.len() == 2 =>
+                    {
+                        let ie = compile_vj_int(
+                            &args[0],
+                            ctx_extras,
+                            resolve_qual_col,
+                            add_col_ref,
+                        )?;
+                        let cond =
+                            compile_vj_bool(&args[1], ctx_extras, resolve_qual_col, add_col_ref)?;
+                        VjAggSpec::MinIntExpr(VjIntExpr::Case {
+                            branches: vec![(cond, ie)],
+                            else_expr: None,
+                        })
+                    }
+                    "MAX" | "MAXORNULL" if args.len() == 1 && (exact_int_agg || up_name == "MAX") => {
                         if let Expr::Column(c) = &args[0] {
                             let (ri, cn, _) = resolve_qual_col(c)?;
                             VjAggSpec::MaxCol(add_col_ref(ri, &cn))
+                        } else if exact_int_agg
+                            && let Some(ie) = compile_vj_int(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                add_col_ref,
+                            )
+                        {
+                            VjAggSpec::MaxIntExpr(ie)
                         } else {
                             VjAggSpec::MaxExpr(compile_vj_num(
                                 &args[0],
@@ -66939,6 +76883,22 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 add_col_ref,
                             )?)
                         }
+                    }
+                    "MAXIF" | "MAX_IF" | "MAXORNULLIF" | "MAXIFORNULL"
+                        if exact_int_agg && args.len() == 2 =>
+                    {
+                        let ie = compile_vj_int(
+                            &args[0],
+                            ctx_extras,
+                            resolve_qual_col,
+                            add_col_ref,
+                        )?;
+                        let cond =
+                            compile_vj_bool(&args[1], ctx_extras, resolve_qual_col, add_col_ref)?;
+                        VjAggSpec::MaxIntExpr(VjIntExpr::Case {
+                            branches: vec![(cond, ie)],
+                            else_expr: None,
+                        })
                     }
                     _ => return None,
                 };
@@ -66962,6 +76922,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         select_alias_to_post: &HashMap<String, VjPostAggExpr>,
         ctx: &EvalContext,
         resolve_qual_col: ResolveQualFn<'_>,
+        exact_int_agg: bool,
         add_col_ref: &mut dyn FnMut(usize, &str) -> VjColRef,
     ) -> Option<VjHavingPred> {
         let ctx_extras = ctx.extras.as_deref();
@@ -66977,6 +76938,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 select_alias_to_post,
                 ctx,
                 resolve_qual_col,
+                exact_int_agg,
                 add_col_ref,
             )?))),
             Expr::Binary { left, op, right } => match op {
@@ -66992,6 +76954,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                             select_alias_to_post,
                             ctx,
                             resolve_qual_col,
+                            exact_int_agg,
                             add_col_ref,
                         )? {
                             VjHavingPred::And(v) => items.extend(v),
@@ -67012,6 +76975,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                             select_alias_to_post,
                             ctx,
                             resolve_qual_col,
+                            exact_int_agg,
                             add_col_ref,
                         )? {
                             VjHavingPred::Or(v) => items.extend(v),
@@ -67031,6 +76995,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         select_alias_to_post,
                         ctx_extras,
                         resolve_qual_col,
+                        exact_int_agg,
                         add_col_ref,
                     )?;
                     let r = compile_post_agg(
@@ -67042,6 +77007,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         select_alias_to_post,
                         ctx_extras,
                         resolve_qual_col,
+                        exact_int_agg,
                         add_col_ref,
                     )?;
                     Some(VjHavingPred::Cmp {
@@ -67101,6 +77067,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 &select_alias_to_post,
                 ctx_extras,
                 &resolve_qual_col,
+                exact_int_agg,
                 &mut add_col_ref,
             ) else {
                 return Ok(None);
@@ -67122,6 +77089,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             &select_alias_to_post,
             ctx,
             &resolve_qual_col,
+            exact_int_agg,
             &mut add_col_ref,
         ) else {
             return Ok(None);
@@ -67130,6 +77098,62 @@ fn try_execute_vectorized_ctseg_join_agg(
     } else {
         None
     };
+    if exact_int_agg
+        && agg_specs.iter().any(|sp| {
+            matches!(
+                sp,
+                VjAggSpec::SumIntCol { .. } | VjAggSpec::SumIntExpr { .. }
+            )
+        })
+    {
+        let mut vj_col_types: HashMap<String, CustomColType> = HashMap::new();
+        for (al_low, &ri) in &alias_to_rel {
+            for c in &rels[ri].schema.columns {
+                let clow = c.name.to_ascii_lowercase();
+                vj_col_types.insert(format!("{al_low}.{clow}"), c.col_type.clone());
+            }
+        }
+        let mut vj_type_ctx = EvalContext::default();
+        if !vj_col_types.is_empty() {
+            vj_type_ctx.extras = Some(Box::new(EvalContextExtras {
+                subscript_column_types: Some(Arc::new(vj_col_types)),
+                ..EvalContextExtras::default()
+            }));
+        }
+        let wide_mode_for = |decl: Option<&CustomColType>| match decl {
+            Some(CustomColType::UInt64) => VjSumWideMode::UInt64,
+            Some(CustomColType::Int128) => VjSumWideMode::Int128,
+            Some(CustomColType::UInt128) => VjSumWideMode::UInt128,
+            _ => VjSumWideMode::None,
+        };
+        for (sp, key_expr) in agg_specs.iter_mut().zip(&agg_expr_keys) {
+            let Expr::Function { args, .. } = key_expr else {
+                continue;
+            };
+            let Some(val_arg) = args.first() else {
+                continue;
+            };
+            match sp {
+                VjAggSpec::SumIntCol { wide_mode, .. } => {
+                    let decl = expr_declared_int_col_type(val_arg, &vj_type_ctx);
+                    *wide_mode = wide_mode_for(decl.as_ref());
+                }
+                VjAggSpec::SumIntExpr {
+                    wide_mode,
+                    zero_if_empty,
+                    empty_int_zero,
+                    ..
+                } => {
+                    let decl = expr_declared_int_col_type(val_arg, &vj_type_ctx);
+                    if *zero_if_empty {
+                        *empty_int_zero = decl.is_some();
+                    }
+                    *wide_mode = wide_mode_for(decl.as_ref());
+                }
+                _ => {}
+            }
+        }
+    }
     if !saw_agg && group_exprs.is_empty() && plain_proj_cols.is_empty() {
         return Ok(None);
     }
@@ -67554,12 +77578,38 @@ fn try_execute_vectorized_ctseg_join_agg(
     for p in &mut residual_preds {
         mark_vj_bool_temporal(p, &col_is_temp);
     }
+    fn mark_vj_int_temporal(n: &mut VjIntExpr, col_is_temp: &dyn Fn(VjColRef) -> bool) {
+        match n {
+            VjIntExpr::Neg(a) => mark_vj_int_temporal(a, col_is_temp),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                mark_vj_int_temporal(a, col_is_temp);
+                mark_vj_int_temporal(b, col_is_temp);
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    mark_vj_bool_temporal(cond, col_is_temp);
+                    mark_vj_int_temporal(val, col_is_temp);
+                }
+                if let Some(el) = else_expr {
+                    mark_vj_int_temporal(el, col_is_temp);
+                }
+            }
+            VjIntExpr::Const(_) | VjIntExpr::Null | VjIntExpr::Col(_) => {}
+        }
+    }
     for spec in &mut agg_specs {
         match spec {
             VjAggSpec::SumExpr(e)
             | VjAggSpec::AvgExpr(e)
             | VjAggSpec::MinExpr(e)
             | VjAggSpec::MaxExpr(e) => mark_vj_num_temporal(e, &col_is_temp),
+            VjAggSpec::SumIntExpr { expr: e, .. }
+            | VjAggSpec::AvgIntExpr(e)
+            | VjAggSpec::MinIntExpr(e)
+            | VjAggSpec::MaxIntExpr(e) => mark_vj_int_temporal(e, &col_is_temp),
             _ => {}
         }
     }
@@ -68111,20 +78161,47 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if parallel_leaves.len() >= 2 {
-            // Spawned loaders resolve the custom-table worker cap like this thread does.
+            // Spawned loaders resolve the custom-table worker cap and apply-level context like
+            // this thread does, and also propagate named-key encrypted column read tracking so
+            // cache-bypass headers are never lost on parallel star-join dimension loads.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
-            let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>)> =
+            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+            let join_legacy = join_exact_int_agg_legacy();
+            let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
+            let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>, bool)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = parallel_leaves
                         .into_iter()
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
                             s.spawn(move || {
-                                let loaded = crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                    cap_pin,
-                                    || load_fn(u, &u_preds),
-                                );
-                                (u, loaded)
+                                let (loaded, saw_enc) =
+                                    crate::cluster::apply_level::with_apply_context(
+                                        apply_ctx,
+                                        || {
+                                            with_join_exact_int_agg_legacy(join_legacy, || {
+                                                if track_enc {
+                                                    crate::storage::custom_tables::track_named_encrypted_col_reads(
+                                                        || {
+                                                            crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                                cap_pin,
+                                                                || load_fn(u, &u_preds),
+                                                            )
+                                                        },
+                                                    )
+                                                } else {
+                                                    (
+                                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                            cap_pin,
+                                                            || load_fn(u, &u_preds),
+                                                        ),
+                                                        false,
+                                                    )
+                                                }
+                                            })
+                                        },
+                                    );
+                                (u, loaded, saw_enc)
                             })
                         })
                         .collect();
@@ -68133,11 +78210,19 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|h| h.join().expect("parallel leaf dim loader panicked"))
                         .collect()
                 });
-            for (u, res) in loaded_res {
+            let mut any_saw_enc = false;
+            for (u, res, saw_enc) in loaded_res {
+                any_saw_enc |= saw_enc;
                 let Some(tbl) = res? else {
+                    if any_saw_enc {
+                        crate::storage::custom_tables::mark_named_encrypted_col_read();
+                    }
                     return Ok(None);
                 };
                 tables_opt[u] = Some(tbl);
+            }
+            if any_saw_enc {
+                crate::storage::custom_tables::mark_named_encrypted_col_read();
             }
         }
     }
@@ -68399,6 +78484,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                 | VjAggSpec::AvgExpr(e)
                 | VjAggSpec::MinExpr(e)
                 | VjAggSpec::MaxExpr(e) => e.optimize_dict_luts_dims(&dims_refs_opt),
+                VjAggSpec::SumIntExpr { expr: e, .. }
+                | VjAggSpec::AvgIntExpr(e)
+                | VjAggSpec::MinIntExpr(e)
+                | VjAggSpec::MaxIntExpr(e) => e.optimize_dict_luts_dims(&dims_refs_opt),
                 _ => {}
             }
         }
@@ -68426,12 +78515,42 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
     }
 
+    // Hoist wide-int sort flags out of `finish_rows` so the closure does not borrow `agg_specs`.
+    let order_col_wide: Vec<Option<bool>> = order_col_indices
+        .iter()
+        .map(|&(idx, _, _)| {
+            if join_exact_int_agg_legacy() {
+                return None;
+            }
+            match out_exprs.get(idx) {
+                Some(VjPostAggExpr::Agg(ai)) => match agg_specs.get(*ai) {
+                    Some(VjAggSpec::SumIntCol { wide_mode, .. })
+                    | Some(VjAggSpec::SumIntExpr { wide_mode, .. }) => match wide_mode {
+                        VjSumWideMode::UInt64 | VjSumWideMode::UInt128 => Some(true),
+                        VjSumWideMode::Int128 => Some(false),
+                        VjSumWideMode::None => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
+        .collect();
+
     // Helper: sort, offset, limit, and return final `QueryResult` from `(group_keys, agg_vals)`.
     let finish_rows = |mut rows: Vec<Vec<JsonValue>>| -> QueryResult {
         if !order_col_indices.is_empty() {
             let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
-                for &(idx, desc, nf) in &order_col_indices {
-                    let cmp = compare_json_ordered(&a[idx], &b[idx], desc, nf);
+                for (&(idx, desc, nf), &wide_unsigned) in
+                    order_col_indices.iter().zip(&order_col_wide)
+                {
+                    let cmp = compare_json_ordered_maybe_wide(
+                        &a[idx],
+                        &b[idx],
+                        desc,
+                        nf,
+                        wide_unsigned,
+                    );
                     if cmp != Ordering::Equal {
                         return cmp;
                     }
@@ -68755,6 +78874,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                 | VjAggSpec::AvgExpr(e)
                 | VjAggSpec::MinExpr(e)
                 | VjAggSpec::MaxExpr(e) => e.optimize_dict_luts_dims(&dims_refs_opt),
+                VjAggSpec::SumIntExpr { expr: e, .. }
+                | VjAggSpec::AvgIntExpr(e)
+                | VjAggSpec::MinIntExpr(e)
+                | VjAggSpec::MaxIntExpr(e) => e.optimize_dict_luts_dims(&dims_refs_opt),
                 _ => {}
             }
         }
@@ -69093,6 +79216,10 @@ fn try_execute_vectorized_ctseg_join_agg(
             | VjAggSpec::AvgExpr(e)
             | VjAggSpec::MinExpr(e)
             | VjAggSpec::MaxExpr(e) => e.optimize_dict_luts(&tables),
+            VjAggSpec::SumIntExpr { expr: e, .. }
+            | VjAggSpec::AvgIntExpr(e)
+            | VjAggSpec::MinIntExpr(e)
+            | VjAggSpec::MaxIntExpr(e) => e.optimize_dict_luts(&tables),
             _ => {}
         }
     }
@@ -69398,12 +79525,18 @@ fn try_execute_vectorized_ctseg_join_agg(
                 VjAggSpec::CountStar => true,
                 VjAggSpec::CountCol(c)
                 | VjAggSpec::CountDistinctInt(c)
+                | VjAggSpec::SumIntCol { col: c, .. }
+                | VjAggSpec::AvgIntCol(c)
                 | VjAggSpec::MinCol(c)
                 | VjAggSpec::MaxCol(c) => c.rel == probe_rel,
                 VjAggSpec::SumExpr(e)
                 | VjAggSpec::AvgExpr(e)
                 | VjAggSpec::MinExpr(e)
                 | VjAggSpec::MaxExpr(e) => e.only_uses_rel(probe_rel),
+                VjAggSpec::SumIntExpr { expr: e, .. }
+                | VjAggSpec::AvgIntExpr(e)
+                | VjAggSpec::MinIntExpr(e)
+                | VjAggSpec::MaxIntExpr(e) => e.only_uses_rel(probe_rel),
             });
             if all_aggs_probe_only && num_slots <= 65_536 {
                 let chunk_sz = probe_rows.div_ceil(workers);
@@ -70154,6 +80287,15 @@ fn eval_single_rel_bool_pred(
                 has_null,
                 negated,
             } => {
+                if !legacy_tuple_in_apply()
+                    && ints.is_none()
+                    && floats.is_none()
+                    && strs.is_none()
+                    && bools.is_none()
+                    && !*has_null
+                {
+                    return Some(*negated);
+                }
                 let c = &tbl.cols[col.col];
                 if c.is_null(row) {
                     return None;
@@ -70293,6 +80435,7 @@ fn compute_ctseg_left_join_key_counts(
         || inner.joins.len() != 1
         || inner.having.is_some()
         || !inner.array_joins.is_empty()
+        || select_has_row_multiplying_func(inner)
         || inner.sample.is_some()
         || inner.distinct
         || inner.with_rollup
@@ -72545,20 +82688,112 @@ fn build_trajectory_prefilter(
     Some(iter.fold(first, |acc, p| VecPred::And(Box::new(acc), Box::new(p))))
 }
 
+/// Compile active span RLS policies into a strict (non-relaxable) `VecPred` for columnar
+/// trajectory matching. Returns `Some(None)` when no span RLS policies are active, `Some(Some(p))`
+/// when every policy can be enforced identically to `row_satisfies_rls` on projected columns, and
+/// `None` when trajectory evaluation must defer to the row-level RLS-filtered span path.
+fn compile_trajectory_rls_pred(
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
+    matching_segs: &[Arc<ColumnarSegment>],
+    memtable_snap: &[Arc<Span>],
+    rls_attrs: &mut Vec<String>,
+) -> Option<Option<VecPred>> {
+    if span_rls_policies.is_empty() {
+        return Some(None);
+    }
+    if memtable_snap
+        .iter()
+        .any(|sp| deferred_policy_value(sp, span_rls_policies, span_extensions))
+    {
+        return None;
+    }
+    let mut rls_pred: Option<VecPred> = None;
+    for pol in span_rls_policies {
+        let col_raw = pol.filter_column.trim();
+        let col_low = col_raw.to_ascii_lowercase();
+        if col_raw != col_low
+            || col_low == "conversation_id"
+            || pol.filter_value.eq_ignore_ascii_case("NULL")
+            || span_extensions
+                .iter()
+                .any(|ext| ext.name.eq_ignore_ascii_case(&col_low))
+            || (is_promoted_span_attr(&col_low)
+                && parse_comparison_number(&pol.filter_value).is_some())
+        {
+            return None;
+        }
+        let p_expr = Expr::Binary {
+            left: Box::new(Expr::Column(col_low)),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Str(pol.filter_value.clone()))),
+        };
+        let vp = compile_vec_pred(&p_expr, rls_attrs, None)?;
+        rls_pred = Some(match rls_pred {
+            Some(prev) => VecPred::And(Box::new(prev), Box::new(vp)),
+            None => vp,
+        });
+    }
+    if let Some(ref rp) = rls_pred
+        && matching_segs
+            .iter()
+            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(rp, seg))
+    {
+        return None;
+    }
+    Some(rls_pred)
+}
+
+fn vec_pred_references_col(pred: &VecPred, target: &str) -> bool {
+    match pred {
+        VecPred::And(l, r) | VecPred::Or(l, r) => {
+            vec_pred_references_col(l, target) || vec_pred_references_col(r, target)
+        }
+        VecPred::Not(inner) => vec_pred_references_col(inner, target),
+        VecPred::CoreStrCmp { col, .. }
+        | VecPred::CoreStrIn { col, .. }
+        | VecPred::CoreStrLike { col, .. }
+        | VecPred::CoreStrRegex { col, .. }
+        | VecPred::CoreNumCmp { col, .. }
+        | VecPred::CoreU64Cmp { col, .. } => col == target,
+        _ => false,
+    }
+}
+
 /// Evaluate all `TRAJECTORY '...'` patterns directly from minimal `.tseg` projected columns
 /// (`trace_id`, `start_ns`, `step_index`, `kind`, `status`, plus dict-precomputed `name_filter` bits)
-/// after SIMD `project_id`/`start_time` prefiltering — 24 bytes/span instead of full `Span` decode!
+/// over strictly RLS-visible spans after SIMD prefiltering.
+/// When `strict_prefilter` is `true`, refuses segment-level prefilter relaxation (e.g. bloom
+/// exceptions or CDC-offloaded prefilter attributes) by returning `Ok(false)` so the caller falls
+/// back to exact deferred evaluation.
+/// Returns `Ok(true)` when all patterns were evaluated and stored in `ctx.trajectory_traces`, or
+/// `Ok(false)` when evaluation must fall back to the row-level RLS-filtered span path.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_trajectory_patterns_columnar(
     patterns: &[String],
     matching_segs: &[Arc<ColumnarSegment>],
     memtable_snap: &[Arc<Span>],
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
     where_clause: Option<&Expr>,
     hints: &PushdownHints,
     ctx: &mut EvalContext,
     qctx: &QueryExecutionContext,
-) -> Result<()> {
+    strict_prefilter: bool,
+) -> Result<bool> {
     use crate::codec::columnar::DecodedStringCol;
     use crate::storage::columnar_seg::ColMask;
+
+    let mut rls_attrs: Vec<String> = Vec::new();
+    let Some(rls_pred) = compile_trajectory_rls_pred(
+        span_rls_policies,
+        span_extensions,
+        matching_segs,
+        memtable_snap,
+        &mut rls_attrs,
+    ) else {
+        return Ok(false);
+    };
 
     let mut parsed_pats: Vec<(String, TrajectoryPattern)> = Vec::with_capacity(patterns.len());
     let mut unique_filters: Vec<String> = Vec::new();
@@ -72575,7 +82810,7 @@ fn evaluate_trajectory_patterns_columnar(
                 } else {
                     let pos = unique_filters.len();
                     if pos >= 64 {
-                        return Ok(());
+                        return Ok(false);
                     }
                     unique_filters.push(nfl);
                     pos
@@ -72592,6 +82827,32 @@ fn evaluate_trajectory_patterns_columnar(
     let need_names = !unique_filters.is_empty();
     let mut filter_attrs: Vec<String> = Vec::new();
     let prefilter = build_trajectory_prefilter(where_clause, hints, &mut filter_attrs, ctx);
+    if strict_prefilter
+        && let Some(ref p) = prefilter
+    {
+        if matching_segs
+            .iter()
+            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(p, seg))
+            || (!matching_segs.is_empty() && vec_pred_references_col(p, "conversation_id"))
+        {
+            return Ok(false);
+        }
+        if !filter_attrs.is_empty()
+            && memtable_snap.iter().any(|sp| {
+                filter_attrs.iter().any(|k| {
+                    sp.attributes
+                        .get(k)
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|v| {
+                            v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                        })
+                })
+            })
+        {
+            return Ok(false);
+        }
+    }
 
     let mut col_mask = ColMask::default();
     col_mask.add(ColMask::TRACE_ID);
@@ -72604,6 +82865,9 @@ fn evaluate_trajectory_patterns_columnar(
         col_mask.add(ColMask::MODEL);
         col_mask.add(ColMask::NAME);
         col_mask.add(ColMask::AGENT);
+    }
+    if let Some(ref rp) = rls_pred {
+        collect_vec_pred_col_mask(rp, &mut col_mask);
     }
     if let Some(ref p) = prefilter {
         collect_vec_pred_col_mask(p, &mut col_mask);
@@ -72679,26 +82943,34 @@ fn evaluate_trajectory_patterns_columnar(
             return Ok(());
         }
         let proj = seg.read_projected_columns(col_mask)?;
-        let seg_prefilter = prefilter
-            .as_ref()
-            .and_then(|p| relax_vec_pred_for_seg(p, seg));
-        let shredded = if seg_prefilter.is_none() || filter_attrs.is_empty() {
-            HashMap::new()
-        } else if !seg.attrs_may_require_hydration() {
-            seg.read_shredded_attributes_cached(&filter_attrs)?
+        let seg_prefilter = if strict_prefilter {
+            prefilter.clone()
         } else {
-            let safe_attrs: Vec<String> = filter_attrs
-                .iter()
-                .filter(|k| !seg_attr_unindexed(seg, k))
-                .cloned()
-                .collect();
-            if safe_attrs.is_empty() {
-                HashMap::new()
-            } else {
-                seg.read_shredded_attributes_cached(&safe_attrs)?
-            }
+            prefilter
+                .as_ref()
+                .and_then(|p| relax_vec_pred_for_seg(p, seg))
         };
-        let mask_opt: Option<Vec<u64>> = match seg_prefilter.as_ref() {
+        let seg_pred = match (&rls_pred, seg_prefilter) {
+            (Some(rp), Some(pp)) => Some(VecPred::And(Box::new(rp.clone()), Box::new(pp))),
+            (Some(rp), None) => Some(rp.clone()),
+            (None, Some(pp)) => Some(pp),
+            (None, None) => None,
+        };
+        let mut load_attrs: Vec<String> = rls_attrs.clone();
+        if seg_pred.is_some() && !filter_attrs.is_empty() {
+            let needs_hydration = seg.attrs_may_require_hydration();
+            for k in &filter_attrs {
+                if !load_attrs.contains(k) && (!needs_hydration || !seg_attr_unindexed(seg, k)) {
+                    load_attrs.push(k.clone());
+                }
+            }
+        }
+        let shredded = if load_attrs.is_empty() {
+            HashMap::new()
+        } else {
+            seg.read_shredded_attributes_cached(&load_attrs)?
+        };
+        let mask_opt: Option<Vec<u64>> = match seg_pred.as_ref() {
             Some(p) => {
                 let mut m = eval_vec_pred_bitmask(p, seg, &proj, &shredded, n);
                 if seg.deleted_row_count() > 0 {
@@ -72825,6 +83097,11 @@ fn evaluate_trajectory_patterns_columnar(
     }
 
     for sp in memtable_snap {
+        if let Some(ref rp) = rls_pred
+            && !eval_vec_pred_span(rp, sp)
+        {
+            continue;
+        }
         if let Some(ref p) = prefilter
             && !eval_vec_pred_span(p, sp)
         {
@@ -72880,13 +83157,14 @@ fn evaluate_trajectory_patterns_columnar(
         }
         ctx.trajectory_traces.insert(pat_str, tr_set);
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Zero-Span-clone trajectory pattern evaluator for fallback paths (e.g. LWW-active queries).
+/// Zero-Span-clone trajectory pattern evaluator for fallback paths (e.g. LWW-active queries or
+/// RLS policies requiring row-level evaluation).
 fn evaluate_trajectory_patterns_over_spans(
     patterns: &[String],
-    spans: &[Span],
+    spans: &[&Span],
     ctx: &mut EvalContext,
 ) -> Result<()> {
     let mut parsed_pats: Vec<(String, TrajectoryPattern)> = Vec::with_capacity(patterns.len());
@@ -72906,7 +83184,7 @@ fn evaluate_trajectory_patterns_over_spans(
                     if pos >= 64 {
                         // Extreme >64-filter edge case: evaluate via reference slices
                         let mut by_trace_ref: HashMap<TraceId, Vec<Span>> = HashMap::new();
-                        for sp in spans {
+                        for &sp in spans {
                             by_trace_ref
                                 .entry(sp.trace_id)
                                 .or_default()
@@ -72938,7 +83216,7 @@ fn evaluate_trajectory_patterns_over_spans(
 
     let need_names = !unique_filters.is_empty();
     let mut by_trace: HashMap<TraceId, Vec<LightTrajSpan>> = HashMap::new();
-    for sp in spans {
+    for &sp in spans {
         let mut name_match_mask = 0u64;
         if need_names {
             let tl = sp.tool_name.to_ascii_lowercase();
@@ -75546,6 +85824,8 @@ enum VecAggAcc {
     Max(f64),
     MinInt(Option<i64>),
     MaxInt(Option<i64>),
+    MinJson(Option<Box<JsonValue>>),
+    MaxJson(Option<Box<JsonValue>>),
     Hll(Box<crate::cluster::hll::HllSketch>),
     ExactSet(Box<HashSet<TypedGroupKey>>),
     Quantile(Box<HybridQuantile>),
@@ -75566,6 +85846,8 @@ impl VecAggAcc {
             Self::Max(_) => "Max",
             Self::MinInt(_) => "MinInt",
             Self::MaxInt(_) => "MaxInt",
+            Self::MinJson(_) => "MinJson",
+            Self::MaxJson(_) => "MaxJson",
             Self::Hll(_) => "Hll",
             Self::ExactSet(_) => "ExactSet",
             Self::Quantile(_) => "Quantile",
@@ -75574,6 +85856,235 @@ impl VecAggAcc {
             Self::AnyVal(_) => "AnyVal",
             Self::AnyPayload(_) => "AnyPayload",
         }
+    }
+}
+
+#[inline]
+fn json_value_heap_bytes(v: &JsonValue) -> usize {
+    match v {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 0,
+        JsonValue::String(s) => s.len(),
+        JsonValue::Array(arr) => arr
+            .len()
+            .saturating_mul(std::mem::size_of::<JsonValue>())
+            .saturating_add(arr.iter().map(json_value_heap_bytes).sum::<usize>()),
+        JsonValue::Object(map) => map
+            .iter()
+            .map(|(k, val)| {
+                k.len()
+                    .saturating_add(std::mem::size_of::<JsonValue>())
+                    .saturating_add(json_value_heap_bytes(val))
+            })
+            .sum(),
+    }
+}
+
+#[inline]
+fn accs_json_extremum_bytes(accs: &[VecAggAcc]) -> usize {
+    accs.iter()
+        .map(|a| match a {
+            VecAggAcc::MinJson(v) | VecAggAcc::MaxJson(v) => {
+                v.as_deref().map_or(0, json_value_heap_bytes)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+#[inline]
+fn adjust_json_extremum_mem(
+    old_bytes: usize,
+    new_bytes: usize,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    match new_bytes.cmp(&old_bytes) {
+        Ordering::Greater => qctx.reserve_memory(new_bytes - old_bytes)?,
+        Ordering::Less => qctx.release_memory(old_bytes - new_bytes),
+        Ordering::Equal => {}
+    }
+    Ok(())
+}
+
+#[inline]
+fn update_json_extremum(
+    slot: &mut Option<Box<JsonValue>>,
+    mut cand: JsonValue,
+    is_max: bool,
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    if matches!(cand, JsonValue::Null) {
+        return Ok(());
+    }
+    if matches!(
+        &cand,
+        JsonValue::String(s)
+            if s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+    ) {
+        let _ = crate::engine::hydrate_attr_value(&mut cand, merkle)?;
+        if matches!(cand, JsonValue::Null) {
+            return Ok(());
+        }
+    }
+    if let Some(cur) = slot.as_deref_mut() {
+        let ord = crate::query::spill::cmp_json_total(&cand, cur);
+        let replace = if is_max {
+            ord != Ordering::Less
+        } else {
+            ord == Ordering::Less
+        };
+        if replace {
+            let old_bytes = json_value_heap_bytes(cur);
+            let new_bytes = json_value_heap_bytes(&cand);
+            adjust_json_extremum_mem(old_bytes, new_bytes, qctx)?;
+            *cur = cand;
+        }
+    } else {
+        let new_bytes = json_value_heap_bytes(&cand);
+        adjust_json_extremum_mem(0, new_bytes, qctx)?;
+        *slot = Some(Box::new(cand));
+    }
+    Ok(())
+}
+
+#[inline]
+fn update_i64_extremum(
+    slot: &mut Option<Box<JsonValue>>,
+    cand: i64,
+    is_max: bool,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    if let Some(cur) = slot.as_deref_mut() {
+        if let JsonValue::Int(cur_i) = cur {
+            if if is_max { cand > *cur_i } else { cand < *cur_i } {
+                *cur_i = cand;
+            }
+        } else {
+            let ord = crate::query::spill::cmp_json_total(&JsonValue::Int(cand), cur);
+            let replace = if is_max {
+                ord != Ordering::Less
+            } else {
+                ord == Ordering::Less
+            };
+            if replace {
+                let old_bytes = json_value_heap_bytes(cur);
+                adjust_json_extremum_mem(old_bytes, 0, qctx)?;
+                *cur = JsonValue::Int(cand);
+            }
+        }
+    } else {
+        *slot = Some(Box::new(JsonValue::Int(cand)));
+    }
+    Ok(())
+}
+
+#[inline]
+fn update_f64_extremum(
+    slot: &mut Option<Box<JsonValue>>,
+    cand: f64,
+    is_max: bool,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    if let Some(cur) = slot.as_deref_mut() {
+        if let JsonValue::Float(cur_f) = cur {
+            let cur_val = *cur_f;
+            let ord = match (cand.is_nan(), cur_val.is_nan()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => cand.partial_cmp(&cur_val).unwrap_or(Ordering::Equal),
+            };
+            let replace = if is_max {
+                ord != Ordering::Less
+            } else {
+                ord == Ordering::Less
+            };
+            if replace {
+                *cur_f = cand;
+            }
+        } else {
+            let ord = crate::query::spill::cmp_json_total(&JsonValue::Float(cand), cur);
+            let replace = if is_max {
+                ord != Ordering::Less
+            } else {
+                ord == Ordering::Less
+            };
+            if replace {
+                let old_bytes = json_value_heap_bytes(cur);
+                adjust_json_extremum_mem(old_bytes, 0, qctx)?;
+                *cur = JsonValue::Float(cand);
+            }
+        }
+    } else {
+        *slot = Some(Box::new(JsonValue::Float(cand)));
+    }
+    Ok(())
+}
+
+#[inline]
+fn merge_json_extremum(dst: &mut Option<Box<JsonValue>>, src: Box<JsonValue>, is_max: bool) {
+    if matches!(*src, JsonValue::Null) {
+        return;
+    }
+    if let Some(cur) = dst.as_deref() {
+        let ord = crate::query::spill::cmp_json_total(&src, cur);
+        let replace = if is_max {
+            ord != Ordering::Less
+        } else {
+            ord == Ordering::Less
+        };
+        if replace {
+            *dst = Some(src);
+        }
+    } else {
+        *dst = Some(src);
+    }
+}
+
+#[inline(always)]
+fn lookup_attr_cursor(
+    row_ids: &[u32],
+    cursor: &std::cell::Cell<usize>,
+    i: usize,
+) -> Option<usize> {
+    let target = i as u32;
+    let mut c = cursor.get();
+    let len = row_ids.len();
+    if c < len {
+        if row_ids[c] > target {
+            if c > 0 && row_ids[c - 1] >= target {
+                match row_ids.binary_search(&target) {
+                    Ok(pos) => {
+                        cursor.set(pos);
+                        Some(pos)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            while c < len && row_ids[c] < target {
+                c += 1;
+            }
+            cursor.set(c);
+            if c < len && row_ids[c] == target {
+                Some(c)
+            } else {
+                None
+            }
+        }
+    } else if len > 0 && target <= row_ids[len - 1] {
+        match row_ids.binary_search(&target) {
+            Ok(pos) => {
+                cursor.set(pos);
+                Some(pos)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -75623,6 +86134,12 @@ fn merge_vec_agg_accs<L>(
                     *dm = Some(sm);
                 }
             }
+            (Acc::MinJson(dm), Acc::MinJson(Some(sm))) => {
+                merge_json_extremum(dm, sm, false);
+            }
+            (Acc::MaxJson(dm), Acc::MaxJson(Some(sm))) => {
+                merge_json_extremum(dm, sm, true);
+            }
             (Acc::Hll(dh), Acc::Hll(sh)) => dh.merge(&sh),
             (Acc::ExactSet(ds), Acc::ExactSet(ss)) => {
                 ds.extend(*ss);
@@ -75643,6 +86160,8 @@ fn merge_vec_agg_accs<L>(
             }
             (Acc::MinInt(_), Acc::MinInt(None))
             | (Acc::MaxInt(_), Acc::MaxInt(None))
+            | (Acc::MinJson(_), Acc::MinJson(None))
+            | (Acc::MaxJson(_), Acc::MaxJson(None))
             | (Acc::SharedQuantile(_), Acc::SharedQuantile(_))
             | (Acc::AnyVal(_), Acc::AnyVal(None))
             | (Acc::AnyVal(_), Acc::AnyVal(Some(_)))
@@ -76420,16 +86939,29 @@ fn try_vectorized_span_aggregation(
                 }
                 "MIN" => {
                     let ns = parse_num_src(args.first()?, needed_attrs, col_mask)?;
-                    // Attributes may hold exact Int64 (> 2^53), strings, or mixed types;
-                    // route them to the type-preserving row path so MIN matches input type.
-                    if matches!(ns, NumSrc::Attr(_) | NumSrc::AttrSq(_)) {
+                    // Commit f4b4ab0930617a25e61a51be71f32d0b10d50c93 (integrated onto dev in
+                    // 4da7aedb6bcafb678702bbc0153f22d13ef30656) previously returned None for
+                    // NumSrc::Attr(_) to preserve exact Int64/string/mixed types on the row path.
+                    // Because expr_needs_payload_hydration returns true for attributes.*, returning
+                    // None tripped needs_payload_fallback -> full-span row decoding reserving
+                    // `512 + output_text.len()` B/span (524,289 * 512 = 268,435,968 > 256 MiB).
+                    // Relative time-window queries (`now() - INTERVAL` / `toStartOfInterval` /
+                    // `toStartOfTenMinutes` / `toStartOfMonth` / `toMonday`) hit the same
+                    // downstream per-span/row reservation cliff via different upstream triggers
+                    // (heavy-list marking, unfolded relative bounds, and unsupported time-bucket
+                    // group keys), which were fixed separately in
+                    // c0e4091b200dac303bf552c85f017f761ab28fbc and
+                    // fc846823103bb0a26ef39b08f30b58f9758844da.
+                    // Keeping plain attributes on vectorized MinJson/MaxJson accumulators preserves
+                    // exact types while bounding memory by group count instead of span count.
+                    if matches!(ns, NumSrc::AttrSq(_)) {
                         return None;
                     }
                     Some(LeafAggSpec::Min(ns))
                 }
                 "MAX" => {
                     let ns = parse_num_src(args.first()?, needed_attrs, col_mask)?;
-                    if matches!(ns, NumSrc::Attr(_) | NumSrc::AttrSq(_)) {
+                    if matches!(ns, NumSrc::AttrSq(_)) {
                         return None;
                     }
                     Some(LeafAggSpec::Max(ns))
@@ -76575,7 +87107,7 @@ fn try_vectorized_span_aggregation(
             }
             // Any known aggregate not compiled as a vectorized leaf must fall back to the
             // full general aggregate evaluator (`eval_agg_expr`) — never treat as scalar!
-            if is_known_agg_function(name) {
+            if is_known_agg_function(name) || is_internal_dremel_agg_function(name) {
                 return None;
             }
             // Scalar post-aggregate function (COALESCE, ROUND, ABS, IF, NULLIF, etc.)
@@ -77007,6 +87539,8 @@ fn try_vectorized_span_aggregation(
                     LeafAggSpec::Max(NumSrc::Core(c)) if is_vec_core_int_col(c) => {
                         Acc::MaxInt(None)
                     }
+                    LeafAggSpec::Min(NumSrc::Attr(_)) => Acc::MinJson(None),
+                    LeafAggSpec::Max(NumSrc::Attr(_)) => Acc::MaxJson(None),
                     LeafAggSpec::Min(_) => Acc::Min(f64::INFINITY),
                     LeafAggSpec::Max(_) => Acc::Max(f64::NEG_INFINITY),
                     LeafAggSpec::Quantile(_, _, false, _) | LeafAggSpec::Quantiles(_, _, false, _) => {
@@ -77047,8 +87581,24 @@ fn try_vectorized_span_aggregation(
             LeafAggSpec::AnyLastVal(_) | LeafAggSpec::AnyPayload { is_last: true, .. }
         )
     };
+    let has_json_extremum = leaves.iter().any(|lf| {
+        matches!(
+            lf,
+            LeafAggSpec::Min(NumSrc::Attr(_)) | LeafAggSpec::Max(NumSrc::Attr(_))
+        )
+    });
     let merge_accs = |dst: &mut [Acc], src: Vec<Acc>| -> Result<()> {
-        merge_vec_agg_accs(dst, src, &leaves, leaf_keeps_last, acc_merge_strict)
+        let before_json_bytes = if has_json_extremum {
+            accs_json_extremum_bytes(dst).saturating_add(accs_json_extremum_bytes(&src))
+        } else {
+            0
+        };
+        merge_vec_agg_accs(dst, src, &leaves, leaf_keeps_last, acc_merge_strict)?;
+        if before_json_bytes > 0 {
+            let after_json_bytes = accs_json_extremum_bytes(dst);
+            qctx.release_memory(before_json_bytes.saturating_sub(after_json_bytes));
+        }
+        Ok(())
     };
 
     // O(1) METADATA-ONLY FAST PATH (ClickHouse/Snowflake/DuckDB):
@@ -77508,6 +88058,16 @@ fn try_vectorized_span_aggregation(
                         *m = Some(v);
                     }
                 }
+                (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
+                    if let Some(v) = shredded.get(k).and_then(|c| c.get_row(i as u32)) {
+                        update_json_extremum(slot, v, false, merkle_handle, qctx)?;
+                    }
+                }
+                (Acc::MaxJson(slot), LeafAggSpec::Max(NumSrc::Attr(k))) => {
+                    if let Some(v) = shredded.get(k).and_then(|c| c.get_row(i as u32)) {
+                        update_json_extremum(slot, v, true, merkle_handle, qctx)?;
+                    }
+                }
                 (
                     Acc::Quantile(q),
                     LeafAggSpec::PercentileDisc(NumSrc::Core(c), _, _),
@@ -77701,6 +88261,8 @@ fn try_vectorized_span_aggregation(
                 Acc::Max(m) => SpillAcc::Max(m),
                 Acc::MinInt(m) => SpillAcc::MinJson(m.map(JsonValue::Int)),
                 Acc::MaxInt(m) => SpillAcc::MaxJson(m.map(JsonValue::Int)),
+                Acc::MinJson(m) => SpillAcc::MinJson(m.map(|b| *b)),
+                Acc::MaxJson(m) => SpillAcc::MaxJson(m.map(|b| *b)),
                 Acc::Hll(h) => SpillAcc::Hll(*h),
                 Acc::Quantile(q) => match *q {
                     HybridQuantile::ExactUnbounded(vals) => SpillAcc::ExactSamples(vals),
@@ -77734,6 +88296,7 @@ fn try_vectorized_span_aggregation(
                 match sa {
                     SpillAcc::Count(c) => Acc::Count(c),
                     SpillAcc::Sum(s, any) => Acc::Sum(s, any),
+                    SpillAcc::ExactSum(s) => Acc::Sum(s.to_f64(), s.any),
                     SpillAcc::Avg(s, c) => Acc::Avg(s, c),
                     SpillAcc::Min(m) => Acc::Min(m),
                     SpillAcc::Max(m) => Acc::Max(m),
@@ -77749,31 +88312,31 @@ fn try_vectorized_span_aggregation(
                         Acc::Welford(Box::new(WelfordAcc { count, mean, m2 }))
                     }
                     SpillAcc::AnyVal(v, _) => Acc::AnyVal(v.map(Box::new)),
-                    SpillAcc::MinJson(v) => {
-                        if matches!(
-                            leaves[li],
-                            LeafAggSpec::Min(NumSrc::Core(ref c)) if is_vec_core_int_col(c)
-                        ) {
+                    SpillAcc::MinJson(v) => match &leaves[li] {
+                        LeafAggSpec::Min(NumSrc::Core(c)) if is_vec_core_int_col(c) => {
                             Acc::MinInt(v.and_then(|j| match j {
                                 JsonValue::Int(n) => Some(n),
                                 _ => None,
                             }))
-                        } else {
-                            Acc::Min(v.and_then(|j| j.as_f64()).unwrap_or(f64::INFINITY))
                         }
-                    }
-                    SpillAcc::MaxJson(v) => {
-                        if matches!(
-                            leaves[li],
-                            LeafAggSpec::Max(NumSrc::Core(ref c)) if is_vec_core_int_col(c)
-                        ) {
+                        LeafAggSpec::Min(NumSrc::Attr(_)) => Acc::MinJson(v.map(Box::new)),
+                        _ => Acc::Min(v.and_then(|j| j.as_f64()).unwrap_or(f64::INFINITY)),
+                    },
+                    SpillAcc::MaxJson(v) => match &leaves[li] {
+                        LeafAggSpec::Max(NumSrc::Core(c)) if is_vec_core_int_col(c) => {
                             Acc::MaxInt(v.and_then(|j| match j {
                                 JsonValue::Int(n) => Some(n),
                                 _ => None,
                             }))
-                        } else {
-                            Acc::Max(v.and_then(|j| j.as_f64()).unwrap_or(f64::NEG_INFINITY))
                         }
+                        LeafAggSpec::Max(NumSrc::Attr(_)) => Acc::MaxJson(v.map(Box::new)),
+                        _ => Acc::Max(v.and_then(|j| j.as_f64()).unwrap_or(f64::NEG_INFINITY)),
+                    },
+                    SpillAcc::MinWideInt { val, .. } => {
+                        Acc::Min(val.and_then(|j| j.as_f64()).unwrap_or(f64::INFINITY))
+                    }
+                    SpillAcc::MaxWideInt { val, .. } => {
+                        Acc::Max(val.and_then(|j| j.as_f64()).unwrap_or(f64::NEG_INFINITY))
                     }
                 }
             })
@@ -78914,6 +89477,44 @@ fn try_vectorized_span_aggregation(
                     _ => None,
                 }
             }
+
+            #[inline(always)]
+            fn update_attr_extremum(
+                &self,
+                i: usize,
+                slot: &mut Option<Box<JsonValue>>,
+                is_max: bool,
+                merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+                qctx: &QueryExecutionContext,
+            ) -> Result<()> {
+                match self {
+                    Self::AttrFloats {
+                        row_ids,
+                        vals,
+                        cursor,
+                    } => {
+                        if let Some(pos) = lookup_attr_cursor(row_ids, cursor, i) {
+                            update_f64_extremum(slot, vals[pos], is_max, qctx)?;
+                        }
+                    }
+                    Self::AttrInts {
+                        row_ids,
+                        vals,
+                        cursor,
+                    } => {
+                        if let Some(pos) = lookup_attr_cursor(row_ids, cursor, i) {
+                            update_i64_extremum(slot, vals[pos], is_max, qctx)?;
+                        }
+                    }
+                    Self::AttrOther(col) => {
+                        if let Some(v) = col.and_then(|c| c.get_row(i as u32)) {
+                            update_json_extremum(slot, v, is_max, merkle, qctx)?;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
         }
 
         enum SegLeafBinding<'a> {
@@ -79122,6 +89723,12 @@ fn try_vectorized_span_aggregation(
                         {
                             *m = Some(v);
                         }
+                    }
+                    (Acc::MinJson(slot), LeafAggSpec::Min(_), SegLeafBinding::Num(nb, false)) => {
+                        nb.update_attr_extremum(i, slot, false, merkle_handle, qctx)?;
+                    }
+                    (Acc::MaxJson(slot), LeafAggSpec::Max(_), SegLeafBinding::Num(nb, false)) => {
+                        nb.update_attr_extremum(i, slot, true, merkle_handle, qctx)?;
                     }
                     (
                         Acc::Quantile(q),
@@ -79840,6 +90447,7 @@ fn try_vectorized_span_aggregation(
                 && dict.len() <= 262_144
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || dict.len().saturating_mul(per_group_acc_bytes) >= t
                         || dict
                             .iter()
@@ -80393,6 +91001,7 @@ fn try_vectorized_span_aggregation(
                 && dict.len() <= 262_144
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || dict.len().saturating_mul(per_group_acc_bytes) >= t
                         || dict
                             .iter()
@@ -80878,6 +91487,7 @@ fn try_vectorized_span_aggregation(
             if let Some(DecodedStringCol::Fsst(fcol)) = proj.str_col(gc)
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || (selected_cnt as usize).saturating_mul(per_group_acc_bytes) >= t
                 })
             {
@@ -80954,6 +91564,7 @@ fn try_vectorized_span_aggregation(
             if let Some(DecodedStringCol::Direct(vals)) = proj.str_col(gc)
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || (selected_cnt as usize).saturating_mul(per_group_acc_bytes) >= t
                 })
             {
@@ -83963,27 +94574,34 @@ fn try_vectorized_span_aggregation(
                     | LeafAggSpec::PercentileDisc(_, _, _)
             )
         });
+        let has_extra_mem = has_unbounded_quantile || has_json_extremum;
         let accs_extra_len_bytes = |accs: &[Acc]| -> usize {
             accs.iter()
                 .map(|a| match a {
                     Acc::Quantile(q) => q.extra_len_bytes(),
+                    Acc::MinJson(v) | Acc::MaxJson(v) => {
+                        v.as_deref().map_or(0, json_value_heap_bytes)
+                    }
                     _ => 0,
                 })
                 .sum()
         };
-        let mut local_extra_len_bytes: usize = if has_unbounded_quantile && spill_cfg.is_some() {
+        let mut local_extra_len_bytes: usize = if has_extra_mem && spill_cfg.is_some() {
             local.values().map(|accs| accs_extra_len_bytes(accs)).sum()
         } else {
             0
         };
         let map_extra_cap_bytes = |m: &HashMap<Vec<TypedGroupKey>, Vec<Acc>>| -> usize {
-            if !has_unbounded_quantile {
+            if !has_extra_mem {
                 return 0;
             }
             m.values()
                 .flat_map(|accs| accs.iter())
                 .map(|a| match a {
                     Acc::Quantile(q) => q.extra_cap_bytes(),
+                    Acc::MinJson(v) | Acc::MaxJson(v) => {
+                        v.as_deref().map_or(0, json_value_heap_bytes)
+                    }
                     _ => 0,
                 })
                 .sum()
@@ -83993,7 +94611,7 @@ fn try_vectorized_span_aggregation(
             build_proj_group_key(&proj, &shredded, i, &mut key_buf)?;
             let mut need_spill_check = false;
             if local.contains_key(&key_buf) {
-                if has_unbounded_quantile && spill_cfg.is_some() {
+                if has_extra_mem && spill_cfg.is_some() {
                     handle_row_idx = handle_row_idx.wrapping_add(1);
                     if (handle_row_idx & 255) == 0 {
                         need_spill_check = true;
@@ -84045,15 +94663,21 @@ fn try_vectorized_span_aggregation(
                 local_key_bytes = local_key_bytes.saturating_add(kb);
                 local.entry(key_buf.clone()).or_insert_with(&make_accs)
             };
-            let before_extra = if has_unbounded_quantile && spill_cfg.is_some() {
+            let before_extra = if has_extra_mem && spill_cfg.is_some() {
                 accs_extra_len_bytes(accs)
             } else {
                 0
             };
             let res = update_row_accs(accs, &proj, &shredded, &cond_masks, i);
-            if has_unbounded_quantile && spill_cfg.is_some() {
-                local_extra_len_bytes = local_extra_len_bytes
-                    .saturating_add(accs_extra_len_bytes(accs).saturating_sub(before_extra));
+            if has_extra_mem && spill_cfg.is_some() {
+                let after_extra = accs_extra_len_bytes(accs);
+                if after_extra >= before_extra {
+                    local_extra_len_bytes =
+                        local_extra_len_bytes.saturating_add(after_extra - before_extra);
+                } else {
+                    local_extra_len_bytes =
+                        local_extra_len_bytes.saturating_sub(before_extra - after_extra);
+                }
             }
             res
         };
@@ -84099,26 +94723,29 @@ fn try_vectorized_span_aggregation(
                 | LeafAggSpec::PercentileDisc(_, _, _)
         )
     });
+    let has_extra_mem_outer = has_unbounded_quantile_outer || has_json_extremum;
     let extra_len_bytes_of = |m: &HashMap<Vec<TypedGroupKey>, Vec<Acc>>| -> usize {
-        if !has_unbounded_quantile_outer {
+        if !has_extra_mem_outer {
             return 0;
         }
         m.values()
             .flat_map(|accs| accs.iter())
             .map(|a| match a {
                 Acc::Quantile(q) => q.extra_len_bytes(),
+                Acc::MinJson(v) | Acc::MaxJson(v) => v.as_deref().map_or(0, json_value_heap_bytes),
                 _ => 0,
             })
             .sum()
     };
     let extra_cap_bytes_of = |m: &HashMap<Vec<TypedGroupKey>, Vec<Acc>>| -> usize {
-        if !has_unbounded_quantile_outer {
+        if !has_extra_mem_outer {
             return 0;
         }
         m.values()
             .flat_map(|accs| accs.iter())
             .map(|a| match a {
                 Acc::Quantile(q) => q.extra_cap_bytes(),
+                Acc::MinJson(v) | Acc::MaxJson(v) => v.as_deref().map_or(0, json_value_heap_bytes),
                 _ => 0,
             })
             .sum()
@@ -84419,7 +95046,7 @@ fn try_vectorized_span_aggregation(
     } else {
         0
     };
-    let mut groups_extra_len_bytes: usize = if has_unbounded_quantile_outer && spill_cfg.is_some() {
+    let mut groups_extra_len_bytes: usize = if has_extra_mem_outer && spill_cfg.is_some() {
         extra_len_bytes_of(&groups)
     } else {
         0
@@ -84428,6 +95055,7 @@ fn try_vectorized_span_aggregation(
         accs.iter()
             .map(|a| match a {
                 Acc::Quantile(q) => q.extra_len_bytes(),
+                Acc::MinJson(v) | Acc::MaxJson(v) => v.as_deref().map_or(0, json_value_heap_bytes),
                 _ => 0,
             })
             .sum()
@@ -84504,7 +95132,7 @@ fn try_vectorized_span_aggregation(
             .collect::<Result<Vec<TypedGroupKey>>>()?;
         let mut mem_need_spill = false;
         if groups.contains_key(&gkey) {
-            if has_unbounded_quantile_outer && spill_cfg.is_some() && (mem_idx & 255) == 0 {
+            if has_extra_mem_outer && spill_cfg.is_some() && (mem_idx & 255) == 0 {
                 mem_need_spill = true;
             }
         } else {
@@ -84550,7 +95178,7 @@ fn try_vectorized_span_aggregation(
             groups_key_bytes = groups_key_bytes.saturating_add(kb);
             groups.entry(gkey).or_insert_with(make_accs)
         };
-        let mem_before_extra = if has_unbounded_quantile_outer && spill_cfg.is_some() {
+        let mem_before_extra = if has_extra_mem_outer && spill_cfg.is_some() {
             mem_accs_extra_len_bytes(accs)
         } else {
             0
@@ -84729,6 +95357,16 @@ fn try_vectorized_span_aggregation(
                         *m = Some(v);
                     }
                 }
+                (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
+                    if let Some(v) = get_span_attr(sp, k) {
+                        update_json_extremum(slot, v, false, merkle_handle, qctx)?;
+                    }
+                }
+                (Acc::MaxJson(slot), LeafAggSpec::Max(NumSrc::Attr(k))) => {
+                    if let Some(v) = get_span_attr(sp, k) {
+                        update_json_extremum(slot, v, true, merkle_handle, qctx)?;
+                    }
+                }
                 (
                     Acc::Quantile(q),
                     LeafAggSpec::PercentileDisc(NumSrc::Core(c), _, _),
@@ -84788,9 +95426,15 @@ fn try_vectorized_span_aggregation(
                 _ => {}
             }
         }
-        if has_unbounded_quantile_outer && spill_cfg.is_some() {
-            groups_extra_len_bytes = groups_extra_len_bytes
-                .saturating_add(mem_accs_extra_len_bytes(accs).saturating_sub(mem_before_extra));
+        if has_extra_mem_outer && spill_cfg.is_some() {
+            let mem_after_extra = mem_accs_extra_len_bytes(accs);
+            if mem_after_extra >= mem_before_extra {
+                groups_extra_len_bytes =
+                    groups_extra_len_bytes.saturating_add(mem_after_extra - mem_before_extra);
+            } else {
+                groups_extra_len_bytes =
+                    groups_extra_len_bytes.saturating_sub(mem_before_extra - mem_after_extra);
+            }
         }
         Ok(())
     };
@@ -84855,13 +95499,17 @@ fn try_vectorized_span_aggregation(
     if let Some(mut agg) = ext_agg {
         if !groups.is_empty() {
             let est = groups.len().saturating_mul(per_group_acc_bytes);
+            let extra_cap = extra_cap_bytes_of(&groups);
             let mut drained_key_bytes = 0usize;
             for (gk, a) in groups.drain() {
                 drained_key_bytes = drained_key_bytes.saturating_add(group_key_bytes(&gk));
                 let sk = gk.iter().map(typed_group_key_to_spill).collect();
                 agg.merge_group(sk, acc_vec_to_spill(a))?;
             }
-            qctx.release_memory(est.saturating_add(drained_key_bytes));
+            qctx.release_memory(
+                est.saturating_add(drained_key_bytes)
+                    .saturating_add(extra_cap),
+            );
         }
         let columns: Vec<String> = proj_rewrites.iter().map(|(c, _)| c.clone()).collect();
         let mut sorter_opt = if !order_rewrites.is_empty()
@@ -84939,6 +95587,9 @@ fn try_vectorized_span_aggregation(
                     (Acc::MinInt(m), _) | (Acc::MaxInt(m), _) => {
                         m.map(JsonValue::Int).unwrap_or(JsonValue::Null)
                     }
+                    (Acc::MinJson(v), _) | (Acc::MaxJson(v), _) => {
+                        v.as_deref().cloned().unwrap_or(JsonValue::Null)
+                    }
                     (Acc::Hll(h), LeafAggSpec::ApproxUniq(_)) => {
                         JsonValue::Int(h.estimate() as i64)
                     }
@@ -84975,18 +95626,21 @@ fn try_vectorized_span_aggregation(
                 };
                 synth.insert(format!("__agg_{ai}"), v);
             }
-            if let Some(ref hav) = having_rewrite
-                && !eval_bool(hav, &synth, ctx)
-            {
-                return Ok(());
+            if let Some(ref hav) = having_rewrite {
+                let keep = eval_bool(hav, &synth, ctx);
+                agg_finish_eval_error(ctx)?;
+                if !keep {
+                    return Ok(());
+                }
             }
             let mut rm = BTreeMap::new();
             let mut row = Vec::with_capacity(proj_rewrites.len());
             for (cname, rw_expr) in &proj_rewrites {
-                let v = eval_expr(rw_expr, &synth, ctx);
+                let v = eval_expr_temp(rw_expr, &synth, ctx);
                 rm.insert(cname.clone(), v.clone());
                 row.push(v);
             }
+            agg_finish_eval_error(ctx)?;
             if let Some(ref mut sorter) = sorter_opt {
                 let skeys: Vec<JsonValue> = order_rewrites
                     .iter()
@@ -84994,9 +95648,10 @@ fn try_vectorized_span_aggregation(
                         OrderKeyRewrite::ProjectedCol(cname) => {
                             rm.get(cname).cloned().unwrap_or(JsonValue::Null)
                         }
-                        OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &synth, ctx),
+                        OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr_temp(rw_expr, &synth, ctx),
                     })
                     .collect();
+                agg_finish_eval_error(ctx)?;
                 sorter.push(skeys, row)?;
             } else {
                 if skipped < stmt.offset {
@@ -85221,6 +95876,9 @@ fn try_vectorized_span_aggregation(
                 (Acc::MinInt(m), _) | (Acc::MaxInt(m), _) => {
                     m.map(JsonValue::Int).unwrap_or(JsonValue::Null)
                 }
+                (Acc::MinJson(v), _) | (Acc::MaxJson(v), _) => {
+                    v.as_deref().cloned().unwrap_or(JsonValue::Null)
+                }
                 (Acc::Hll(h), LeafAggSpec::ApproxUniq(_)) => JsonValue::Int(h.estimate() as i64),
                 (Acc::Hll(h), LeafAggSpec::HllSketch(_)) => JsonValue::String(h.to_wire_b64()),
                 (Acc::ExactSet(set), LeafAggSpec::UniqExact(_) | LeafAggSpec::UniqExactIf(_, _)) => {
@@ -85392,6 +96050,9 @@ fn try_vectorized_span_aggregation(
                 }
                 (Acc::MinInt(m), _) | (Acc::MaxInt(m), _) => {
                     m.map(JsonValue::Int).unwrap_or(JsonValue::Null)
+                }
+                (Acc::MinJson(v), _) | (Acc::MaxJson(v), _) => {
+                    v.as_deref().cloned().unwrap_or(JsonValue::Null)
                 }
                 (Acc::Hll(h), LeafAggSpec::ApproxUniq(_)) => {
                     JsonValue::Int(h.estimate() as i64)
@@ -87046,6 +97707,7 @@ fn collect_entity_expr_info(
                     | "PHRASE_SEARCH"
                     | "FUZZY_SEARCH"
                     | "HASTOKEN"
+                    | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
                     | "HASANYTOKENS"
                     | "MATCHPHRASE"
@@ -88904,40 +99566,93 @@ fn split_where_conjuncts_by_hydration(where_clause: Option<&Expr>) -> (Vec<&Expr
     (cheap, payload)
 }
 
-/// Check whether an expression references Merkle-DAG hydrated payload columns (`output_text`,
-/// `input_messages`, `tool_args`, `tool_result`).
-fn expr_needs_payload_hydration(expr: &Expr) -> bool {
+#[inline]
+fn is_core_payload_col_name(seg: &str) -> bool {
+    matches!(
+        seg,
+        "output_text"
+            | "output"
+            | "input_text"
+            | "input"
+            | "input_messages"
+            | "tool_args"
+            | "tool_result"
+            | "messages"
+            | "attributes"
+            | "attributes_extra"
+            | "metadata"
+            | "resource_attrs"
+            | "embedding"
+    )
+}
+
+#[inline]
+fn is_internable_promoted_span_attr(seg: &str) -> bool {
+    is_promoted_span_attr(seg) && !crate::model::span::inline_identity_attr(seg)
+}
+
+/// Check whether a column reference may read Merkle-DAG / FastCDC hydrated payload data
+/// (`output_text`, `input_messages`, `tool_args`, `tool_result`, dotted attributes, or promoted
+/// virtual span attributes that are not kept inline).
+///
+/// When `legacy` is `true` (replicated apply below `LEVEL_REPLICATED_NODE_LOCAL_HALT`), this
+/// matches the pre-level-2 classifier exactly so mixed-version replicas evaluate replicated
+/// `SELECT` / DML over interned promoted attributes identically.
+fn col_needs_payload_hydration(c: &str, legacy: bool) -> bool {
+    if c.ends_with(".*") {
+        return true;
+    }
+    let low = c.to_ascii_lowercase();
+    let bare = low.rsplit('.').next().unwrap_or(&low);
+    if is_core_payload_col_name(bare) || low.starts_with("attributes.") {
+        return true;
+    }
+    if legacy {
+        return false;
+    }
+    if extract_dotted_attr_col(c)
+        .is_some_and(|k| !crate::model::span::inline_identity_attr(&k.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    // Recognize dotted JSON paths into promoted or payload columns (e.g. `guardrail_policy.name`,
+    // `s.guardrail_policy.name`, `output_text.field`), where the parser joins `a.b` into one
+    // `Expr::Column` whose trailing segment is a JSON key rather than the column name.
+    low.split('.')
+        .any(|seg| is_core_payload_col_name(seg) || is_internable_promoted_span_attr(seg))
+}
+
+/// Check whether an expression references Merkle-DAG or FastCDC hydrated payload columns
+/// (`output_text`, `input_messages`, `tool_args`, `tool_result`, dotted attributes, or promoted
+/// virtual span attributes), including inside `Expr::Lambda` and window subexpressions.
+///
+/// Below `LEVEL_REPLICATED_NODE_LOCAL_HALT` during replicated apply, the wider classification arms
+/// (promoted columns, dotted paths into promoted columns, `Lambda`, `CountDistinct`, `Window`)
+/// stay off so level-1 replicated `SELECT` / DML matches earlier builds.
+/// `Matches` and `SimilarTo` stay `false` so index/sketch-first ranking hydrates only winners.
+pub(crate) fn expr_needs_payload_hydration(expr: &Expr) -> bool {
+    let legacy = crate::cluster::apply_level::legacy_payload_hydration_classifier_active();
+    expr_needs_payload_hydration_inner(expr, legacy)
+}
+
+fn expr_needs_payload_hydration_inner(expr: &Expr, legacy: bool) -> bool {
     match expr {
-        Expr::Column(c) if c.ends_with(".*") => true,
+        Expr::Column(c) => col_needs_payload_hydration(c, legacy),
         Expr::Function { name, .. } if name == "__WILDCARD_EXCEPT__" => true,
-        Expr::Column(c) => {
-            let low = c.to_ascii_lowercase();
-            let bare = low.rsplit('.').next().unwrap_or(&low);
-            matches!(
-                bare,
-                "output_text"
-                    | "output"
-                    | "input_text"
-                    | "input"
-                    | "input_messages"
-                    | "tool_args"
-                    | "tool_result"
-                    | "messages"
-                    | "attributes"
-                    | "attributes_extra"
-                    | "metadata"
-                    | "resource_attrs"
-                    | "embedding"
-            ) || low.starts_with("attributes.")
-        }
         Expr::JsonExtract { .. } => true,
+        // Keep Matches / SimilarTo false so index/sketch-first TOP-k ranking only hydrates winners.
+        Expr::Matches(_) | Expr::SimilarTo { .. } => false,
         Expr::Binary { left, right, .. } => {
-            expr_needs_payload_hydration(left) || expr_needs_payload_hydration(right)
+            expr_needs_payload_hydration_inner(left, legacy)
+                || expr_needs_payload_hydration_inner(right, legacy)
         }
         Expr::Not(e)
         | Expr::UnaryNeg(e)
         | Expr::Cast { expr: e, .. }
-        | Expr::IsNull { expr: e, .. } => expr_needs_payload_hydration(e),
+        | Expr::IsNull { expr: e, .. } => expr_needs_payload_hydration_inner(e, legacy),
+        Expr::Lambda { body: e, .. } | Expr::CountDistinct(e) => {
+            !legacy && expr_needs_payload_hydration_inner(e, legacy)
+        }
         Expr::Function { name, args } => {
             if name == "INDEXHINT" {
                 return false;
@@ -88951,6 +99666,7 @@ fn expr_needs_payload_hydration(expr: &Expr) -> bool {
                     | "PHRASE_SEARCH"
                     | "FUZZY_SEARCH"
                     | "HASTOKEN"
+                    | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
                     | "HASANYTOKENS"
                     | "MATCHPHRASE"
@@ -88969,14 +99685,40 @@ fn expr_needs_payload_hydration(expr: &Expr) -> bool {
                     | "INNER_PRODUCT"
                     | "RRF"
                     | "RECIPROCAL_RANK_FUSION"
-            ) || args.iter().any(expr_needs_payload_hydration)
+            ) || args
+                .iter()
+                .any(|a| expr_needs_payload_hydration_inner(a, legacy))
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            !legacy
+                && (args
+                    .iter()
+                    .any(|a| expr_needs_payload_hydration_inner(a, legacy))
+                    || partition_by
+                        .iter()
+                        .any(|c| col_needs_payload_hydration(c, legacy))
+                    || partition_by_exprs
+                        .iter()
+                        .any(|e| expr_needs_payload_hydration_inner(e, legacy))
+                    || order_by.iter().any(|ob| {
+                        ob.expr
+                            .as_ref()
+                            .is_some_and(|e| expr_needs_payload_hydration_inner(e, legacy))
+                            || col_needs_payload_hydration(&ob.column, legacy)
+                    }))
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            expr_needs_payload_hydration(expr)
-                || expr_needs_payload_hydration(low)
-                || expr_needs_payload_hydration(high)
+            expr_needs_payload_hydration_inner(expr, legacy)
+                || expr_needs_payload_hydration_inner(low, legacy)
+                || expr_needs_payload_hydration_inner(high, legacy)
         }
         Expr::Case {
             operand,
@@ -88985,21 +99727,148 @@ fn expr_needs_payload_hydration(expr: &Expr) -> bool {
         } => {
             operand
                 .as_ref()
-                .is_some_and(|op| expr_needs_payload_hydration(op))
-                || branches
-                    .iter()
-                    .any(|(c, v)| expr_needs_payload_hydration(c) || expr_needs_payload_hydration(v))
+                .is_some_and(|op| expr_needs_payload_hydration_inner(op, legacy))
+                || branches.iter().any(|(c, v)| {
+                    expr_needs_payload_hydration_inner(c, legacy)
+                        || expr_needs_payload_hydration_inner(v, legacy)
+                })
                 || else_expr
                     .as_ref()
-                    .is_some_and(|e| expr_needs_payload_hydration(e))
+                    .is_some_and(|e| expr_needs_payload_hydration_inner(e, legacy))
+        }
+        Expr::InList { expr, .. }
+        | Expr::NotInList { expr, .. }
+        | Expr::InSubquery { expr, .. }
+        | Expr::NotInSubquery { expr, .. } => expr_needs_payload_hydration_inner(expr, legacy),
+        Expr::Literal(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+    }
+}
+
+/// Conservative check for whether evaluating `expr` against a `Span` row may
+/// observe Merkle-DAG hydrated payload fields (`input_messages`, `output_text`,
+/// `tool_args`, `tool_result`, or FastCDC-interned `attributes` values).
+/// Returns `false` only when every referenced column is a fixed inline metadata
+/// field on `Span` and no payload-scanning operator/function is used.
+pub(crate) fn span_where_needs_payload_hydration(expr: &Expr) -> bool {
+    if expr_needs_payload_hydration(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Literal(_) => false,
+        Expr::Column(c) => {
+            let low = c.to_ascii_lowercase();
+            // Only an exact bare metadata column or `spans.<metadata>` may skip
+            // hydration. Any other dotted path (e.g. `tool_args.user_id`,
+            // `output_text.status`, `attributes.meta.user_id`, or a dotted JSON
+            // attribute path) must hydrate first.
+            let col = match low.split_once('.') {
+                None => low.as_str(),
+                Some(("spans", rest)) if !rest.contains('.') => rest,
+                Some(_) => return true,
+            };
+            !matches!(
+                col,
+                "trace_id"
+                    | "span_id"
+                    | "id"
+                    | "parent_span_id"
+                    | "session_id"
+                    | "trace_session_id"
+                    | "conversation_id"
+                    | "user_id"
+                    | "end_user_id"
+                    | "agent_name"
+                    | "agent_version"
+                    | "generation_id"
+                    | "rollout_group_id"
+                    | "embodiment_id"
+                    | "name"
+                    | "operation_name"
+                    | "kind"
+                    | "observation_type"
+                    | "provider"
+                    | "model"
+                    | "start_ns"
+                    | "start_time"
+                    | "end_ns"
+                    | "end_time"
+                    | "duration_ns"
+                    | "duration_ms"
+                    | "latency_ms"
+                    | "status"
+                    | "status_message"
+                    | "finish_reason"
+                    | "input_tokens"
+                    | "prompt_tokens"
+                    | "output_tokens"
+                    | "completion_tokens"
+                    | "cache_read_tokens"
+                    | "cache_write_tokens"
+                    | "reasoning_tokens"
+                    | "total_tokens"
+                    | "cost_usd"
+                    | "cost"
+                    | "step_index"
+                    | "tool_name"
+                    | "mcp_method"
+                    | "mcp_resource_uri"
+                    | "context_depth"
+                    | "tags"
+                    | "events"
+                    | "experiment_id"
+                    | "dataset_item_id"
+                    | "embedding"
+            )
+        }
+        Expr::Binary { left, right, .. } => {
+            span_where_needs_payload_hydration(left) || span_where_needs_payload_hydration(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::Lambda { body: e, .. } => span_where_needs_payload_hydration(e),
+        Expr::Function { args, .. } => args.iter().any(span_where_needs_payload_hydration),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            span_where_needs_payload_hydration(expr)
+                || span_where_needs_payload_hydration(low)
+                || span_where_needs_payload_hydration(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|op| span_where_needs_payload_hydration(op))
+                || branches.iter().any(|(c, v)| {
+                    span_where_needs_payload_hydration(c) || span_where_needs_payload_hydration(v)
+                })
+                || else_expr
+                    .as_ref()
+                    .is_some_and(|e| span_where_needs_payload_hydration(e))
         }
         Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
-            expr_needs_payload_hydration(expr)
+            span_where_needs_payload_hydration(expr)
         }
-        Expr::InSubquery { expr, .. } | Expr::NotInSubquery { expr, .. } => {
-            expr_needs_payload_hydration(expr)
-        }
-        _ => false,
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Window { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => true,
     }
 }
 
@@ -89841,6 +100710,27 @@ fn try_fast_span_self_join_agg(
         if !group_specs.contains(&sk) {
             group_specs.push(sk);
         }
+    }
+
+    if !join_exact_int_agg_legacy()
+        && agg_ops.iter().any(|op| {
+            matches!(
+                op,
+                AggOp::Sum(_, nc)
+                    | AggOp::Avg(_, nc)
+                    | AggOp::Min(_, nc)
+                    | AggOp::Max(_, nc)
+                    if matches!(
+                        nc,
+                        NumCol::DurationNs
+                            | NumCol::InputTokens
+                            | NumCol::OutputTokens
+                            | NumCol::TotalTokens
+                    )
+            )
+        })
+    {
+        return Ok(None);
     }
 
     // 4. Determine minimal ColMasks for child and parent scans.
@@ -93394,8 +104284,8 @@ fn estimate_table_rows_locked(
             if let Ok(Some(cnt)) = db.custom_tables().count_rows_fast(candidate, false) {
                 return cnt.max(1);
             }
-            if let Ok(Some(tbl)) = inner.eval_lsm.get_user_table(candidate) {
-                return (tbl.rows.len() as u64).max(1);
+            if let Ok(Some(cnt)) = inner.eval_lsm.user_table_row_count(candidate) {
+                return (cnt as u64).max(1);
             }
             1_000
         }
@@ -94503,6 +105393,13 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
     if a.is_empty() || b.is_empty() {
         return JsonValue::Null;
     }
+    let qctx = ctx.extras.as_deref().and_then(|e| e.qctx.as_ref());
+    if let Some(qc) = qctx
+        && let Err(e) = qc.check()
+    {
+        ctx.record_eval_error(e);
+        return JsonValue::Null;
+    }
     // 1. Direct 64-hex Merkle node hashes (zero trace scan!) when both are 32-byte BLAKE3 hashes.
     if a.len() == 64
         && b.len() == 64
@@ -94531,11 +105428,19 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
                 1 => JsonValue::Int(0),
                 _ => JsonValue::Float(0.0),
             },
+            Err(
+                e @ (DbError::ResourceExhausted(_)
+                | DbError::Timeout(_)
+                | DbError::PermissionDenied(_)),
+            ) => {
+                ctx.record_eval_error(e);
+                JsonValue::Null
+            }
             Err(_) => JsonValue::Null,
         };
     }
     // 2. Trace IDs resolved strictly through caller's RBAC & tenant RLS!
-    match db.diff_trajectories_merkle_with_role(a, b, false, ctx.active_role.as_deref()) {
+    match db.diff_trajectories_merkle_with_ctx(a, b, false, ctx.active_role.as_deref(), qctx) {
         Ok(diff) => match mode {
             0 => diff
                 .lca_hash
@@ -94544,6 +105449,14 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
             1 => JsonValue::Int(diff.divergence_step_index as i64),
             _ => JsonValue::Float(diff.prefix_share_ratio),
         },
+        Err(
+            e @ (DbError::ResourceExhausted(_)
+            | DbError::Timeout(_)
+            | DbError::PermissionDenied(_)),
+        ) => {
+            ctx.record_eval_error(e);
+            JsonValue::Null
+        }
         Err(_) => JsonValue::Null,
     }
 }
@@ -94571,6 +105484,7 @@ fn compute_window_columns(
     rows: &mut [RowMap],
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
+    has_agg: bool,
 ) -> Result<()> {
     let check_ctx = || -> Result<()> {
         if let Some(qc) = qctx {
@@ -94580,10 +105494,28 @@ fn compute_window_columns(
     };
     check_ctx()?;
 
+    let dedup_windows = !legacy_order_by_window_apply();
     let mut win_exprs = Vec::new();
+    let mut seen_win_keys: HashSet<String> = HashSet::new();
+    let mut push_windows = |expr: &Expr| {
+        let mut found = Vec::new();
+        collect_window_exprs(expr, &mut found);
+        for w in found {
+            if !dedup_windows || seen_win_keys.insert(window_key(&w)) {
+                win_exprs.push(w);
+            }
+        }
+    };
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, .. } = p {
-            collect_window_exprs(expr, &mut win_exprs);
+            push_windows(expr);
+        }
+    }
+    if dedup_windows {
+        for ob in &stmt.order_by {
+            if let Some(ref oe) = ob.expr {
+                push_windows(oe);
+            }
         }
     }
     for wexpr in win_exprs {
@@ -94628,40 +105560,131 @@ fn compute_window_columns(
             if n == 0 {
                 continue;
             }
-            let (idxs, sorted_ord_keys): (Vec<usize>, Vec<Vec<JsonValue>>) =
-                if !order_by.is_empty() {
-                    let mut keyed: Vec<(usize, Vec<JsonValue>)> = Vec::with_capacity(n);
-                    for (ki, idx) in raw_idxs.into_iter().enumerate() {
-                        if (ki & 1023) == 0 {
-                            check_ctx()?;
-                        }
-                        let keys: Vec<JsonValue> = order_by
-                            .iter()
-                            .map(|ob| {
-                                if let Some(ref oe) = ob.expr {
-                                    eval_win_expr(oe, &rows[idx], ctx)
+            let win_sort_types: Vec<Option<SortExprType>> = if join_exact_int_agg_legacy() {
+                vec![None; order_by.len()]
+            } else {
+                let row_has_exact = |col: &str| rows.iter().any(|r| r.contains_key(col));
+                order_by
+                    .iter()
+                    .map(|ob| {
+                        if has_agg {
+                            if let Some(ref oe) = ob.expr {
+                                if expr_contains_agg(oe) {
+                                    infer_sort_expr_type_with_aliases(
+                                        oe,
+                                        ctx,
+                                        &stmt.projections,
+                                        Some(&row_has_exact),
+                                        0,
+                                    )
+                                } else if matches!(oe, Expr::Column(_)) {
+                                    order_by_sort_expr_type(
+                                        ob,
+                                        &[],
+                                        &stmt.projections,
+                                        ctx,
+                                        Some(&row_has_exact),
+                                    )
                                 } else {
-                                    lookup_group_col(&rows[idx], &ob.column)
+                                    infer_sort_expr_type_with_aliases(
+                                        oe,
+                                        ctx,
+                                        &stmt.projections,
+                                        Some(&row_has_exact),
+                                        0,
+                                    )
                                 }
-                            })
-                            .collect();
-                        keyed.push((idx, keys));
-                    }
-                    check_ctx()?;
-                    keyed.sort_by(|(_, ka), (_, kb)| {
-                        for ((va, vb), ob) in ka.iter().zip(kb.iter()).zip(order_by.iter()) {
-                            let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
-                            if ord != Ordering::Equal {
-                                return ord;
+                            } else {
+                                order_by_sort_expr_type(
+                                    ob,
+                                    &[],
+                                    &stmt.projections,
+                                    ctx,
+                                    Some(&row_has_exact),
+                                )
                             }
+                        } else {
+                            ob.expr
+                                .as_ref()
+                                .and_then(|oe| {
+                                    infer_sort_expr_type_with_aliases(
+                                        oe,
+                                        ctx,
+                                        &stmt.projections,
+                                        Some(&row_has_exact),
+                                        0,
+                                    )
+                                })
+                                .or_else(|| {
+                                    if ob.expr.is_none() {
+                                        lookup_ctx_sort_expr_type(&ob.column, ctx)
+                                    } else {
+                                        None
+                                    }
+                                })
                         }
-                        Ordering::Equal
-                    });
-                    check_ctx()?;
-                    keyed.into_iter().unzip()
-                } else {
-                    (raw_idxs, Vec::new())
-                };
+                    })
+                    .collect()
+            };
+            let (idxs, sorted_ord_keys, win_wide_flags): (
+                Vec<usize>,
+                Vec<Vec<JsonValue>>,
+                Vec<Option<bool>>,
+            ) = if !order_by.is_empty() {
+                let mut keyed: Vec<(usize, Vec<JsonValue>)> = Vec::with_capacity(n);
+                for (ki, idx) in raw_idxs.into_iter().enumerate() {
+                    if (ki & 1023) == 0 {
+                        check_ctx()?;
+                    }
+                    let keys: Vec<JsonValue> = order_by
+                        .iter()
+                        .map(|ob| {
+                            if let Some(ref oe) = ob.expr {
+                                eval_win_expr(oe, &rows[idx], ctx)
+                            } else {
+                                lookup_group_col(&rows[idx], &ob.column)
+                            }
+                        })
+                        .collect();
+                    keyed.push((idx, keys));
+                }
+                check_ctx()?;
+                let resolved_flags: Vec<Option<bool>> = win_sort_types
+                    .iter()
+                    .enumerate()
+                    .map(|(k_idx, ty)| {
+                        resolve_wide_flag_from_sort_type(
+                            ty.as_ref(),
+                            keyed.iter().map(|(_, keys)| &keys[k_idx]),
+                        )
+                    })
+                    .collect();
+                keyed.sort_by(|(_, ka), (_, kb)| {
+                    for (((va, vb), ob), &wide_unsigned) in ka
+                        .iter()
+                        .zip(kb.iter())
+                        .zip(order_by.iter())
+                        .zip(&resolved_flags)
+                    {
+                        let ord = compare_json_ordered_maybe_wide(
+                            va,
+                            vb,
+                            ob.desc,
+                            ob.nulls_first,
+                            wide_unsigned,
+                        );
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    Ordering::Equal
+                });
+                check_ctx()?;
+                let (idxs, sorted_ord_keys) = keyed.into_iter().unzip();
+                (idxs, sorted_ord_keys, resolved_flags)
+            } else {
+                (raw_idxs, Vec::new(), Vec::new())
+            };
 
             // Precompute exact peer groups (`peer_start[i]..=peer_end[i]`).
             let mut peer_start = vec![0usize; n];
@@ -94674,7 +105697,14 @@ fn compute_window_columns(
                     let same = sorted_ord_keys[p - 1]
                         .iter()
                         .zip(sorted_ord_keys[p].iter())
-                        .all(|(a, b)| compare_json_total(a, b) == Ordering::Equal);
+                        .zip(&win_wide_flags)
+                        .all(|((a, b), &wide_unsigned)| {
+                            let ord = match wide_unsigned {
+                                Some(u) => compare_wide_int_json(a, b, u),
+                                None => compare_json_total(a, b),
+                            };
+                            ord == Ordering::Equal
+                        });
                     peer_start[p] = if same { peer_start[p - 1] } else { p };
                 }
                 for p in (0..n.saturating_sub(1)).rev() {
@@ -95842,6 +106872,7 @@ pub fn extract_shuffle_table_rows_with_exclude(
         from_alias: None,
         from_column_aliases: Vec::new(),
         time_travel: None,
+            branch: None,
         joins: Vec::new(),
         array_joins: Vec::new(),
         sample: None,
@@ -96984,16 +108015,26 @@ fn build_show_create_ddl(
     let low = name.to_ascii_lowercase();
     match kind {
         ShowCreateKind::Dictionary => {
-            let def = db
+            let dict_opt = db
                 .dictionaries()
                 .get_dictionary(name)?
-                .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten())
-                .ok_or_else(|| DbError::NotFound(format!("dictionary '{name}' not found")))?;
-            def.check_owner_access(
-                caller.role_name.as_deref(),
-                caller.is_admin,
-                caller.tenant_scope.as_deref(),
-            )?;
+                .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten());
+            let Some(def) = dict_opt else {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(caller, name));
+                }
+                return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
+            };
+            if def
+                .check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )
+                .is_err()
+            {
+                return Err(dict_ddl_denied(caller, name));
+            }
             let mut cols_sql: Vec<String> = Vec::new();
             for pk in &def.primary_keys {
                 cols_sql.push(format!("    {pk} String"));
@@ -97106,11 +108147,18 @@ fn build_show_create_ddl(
             {
                 return build_show_create_ddl(db, ShowCreateKind::View, name, caller);
             }
-            if db
+            if let Some(def) = db
                 .dictionaries()
                 .get_dictionary(name)?
                 .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten())
-                .is_some()
+                && (caller.is_admin
+                    || def
+                        .check_owner_access(
+                            caller.role_name.as_deref(),
+                            false,
+                            caller.tenant_scope.as_deref(),
+                        )
+                        .is_ok())
             {
                 return build_show_create_ddl(db, ShowCreateKind::Dictionary, name, caller);
             }
@@ -99232,6 +110280,7 @@ fn ensure_tx_writable_if_mutating(
     db: &TrajectDb,
     session_id: &str,
     stmt: &Statement,
+    active_role: Option<&str>,
 ) -> Result<()> {
     if !db.in_transaction_in(session_id) {
         return Ok(());
@@ -99250,21 +110299,33 @@ fn ensure_tx_writable_if_mutating(
     let is_staged_relational_op = match stmt {
         Statement::CreateTable { name, .. } => !name.eq_ignore_ascii_case("traces"),
         Statement::InsertInto { table, .. } => {
-            let is_dict = db
+            let dict_opt = db
                 .dictionaries()
                 .get_dictionary(table)
                 .ok()
                 .flatten()
-                .is_some()
-                || db
-                    .dictionaries()
-                    .get_dictionary(&table.to_ascii_lowercase())
-                    .ok()
-                    .flatten()
-                    .is_some();
+                .or_else(|| {
+                    db.dictionaries()
+                        .get_dictionary(&table.to_ascii_lowercase())
+                        .ok()
+                        .flatten()
+                });
+            let is_accessible_dict = dict_opt.is_some_and(|dict_def| {
+                active_role.is_none()
+                    || resolve_caller_identity(db, active_role).is_ok_and(|caller| {
+                        caller.is_admin
+                            || dict_def
+                                .check_owner_access(
+                                    caller.role_name.as_deref(),
+                                    false,
+                                    caller.tenant_scope.as_deref(),
+                                )
+                                .is_ok()
+                    })
+            });
             !table.eq_ignore_ascii_case("spans")
                 && resolve_custom_table_name(db, table).is_none()
-                && !is_dict
+                && !is_accessible_dict
         }
         Statement::UpdateTable { table, .. } | Statement::DeleteFrom { table, .. } => {
             !table.eq_ignore_ascii_case("spans")
@@ -99422,6 +110483,36 @@ fn compute_explain_estimate(
     Ok((actual_name, parts, visible_rows, marks))
 }
 
+/// Real `(total, pruned, scanned)` segment counts of the custom table a `SELECT` reads, from the
+/// same zone-map / bloom decision the scan uses. `None` for `spans` and unknown tables.
+/// `EXPLAIN` and `EXPLAIN ANALYZE` both report these, so the two always agree.
+fn custom_table_explain_segment_counts(
+    db: &TrajectDb,
+    sel: &SelectStmt,
+) -> Option<(usize, usize, usize)> {
+    if matches!(sel.from, TableRef::Spans) {
+        return None;
+    }
+    let tname = sel
+        .from_raw_name
+        .clone()
+        .unwrap_or_else(|| table_ref_name_lower(&sel.from));
+    let actual = resolve_custom_table_name(db, &tname)?;
+    let schema = db.custom_tables().describe_table(&actual).ok()?;
+    let where_clause = sel.where_clause.clone().map(|w| {
+        let query_now_ns = crate::model::ids::now_unix_nanos() as i64;
+        let folded = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
+            fold_query_clock_consts(w, query_now_ns),
+        ));
+        factor_common_or_conjuncts(folded)
+    });
+    let (preds, _) =
+        extract_custom_ct_predicates(where_clause.as_ref(), sel.from_alias.as_deref(), &schema);
+    db.custom_tables()
+        .explain_segment_counts(&actual, &preds, sel.final_modifier)
+        .ok()
+}
+
 /// Out-of-line SQL `EXPLAIN` renderer using live corpus statistics, `TIV2` / `.tidx` availability,
 /// and `QueryPlanner::plan_with_stats` so `HybridSearchPlan::explain_summary()` is surfaced cleanly.
 /// For non-admin / RLS-scoped callers, injects RLS predicates and redacts global/segment stats so
@@ -99497,6 +110588,17 @@ fn render_explain_statement(
             );
             plan.uses_columnar_fast_path = fast;
             plan.uses_shredded_attr_subcolumns = !attr_keys.is_empty();
+            if caller.is_admin
+                && let Some((total, pruned, scanned)) =
+                    custom_table_explain_segment_counts(db, &effective_sel)
+            {
+                plan.segments_total = total;
+                plan.segments_pruned = pruned;
+                plan.segments_scanned = scanned;
+                if pruned > 0 {
+                    plan.uses_zonemap = true;
+                }
+            }
             let mut rendered = if caller.is_admin {
                 plan.render_explain()
             } else {
@@ -101012,6 +112114,8 @@ fn try_execute_cbo_hybrid_search(
     if db.stateless_s3().is_some()
         || stmt.from_alias.is_some()
         || stmt.time_travel.is_some()
+        || stmt.branch.is_some()
+        || qctx.branch.is_some()
         || !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
         || stmt.sample.is_some()
@@ -102607,6 +113711,390 @@ mod tests {
         assert_eq!(matches(), earlier, "a migration statement outside Raft");
     }
 
+    #[test]
+    fn hastoken_case_sensitivity_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_HASTOKEN_CASE_SENSITIVE};
+        let dir = test_temp_dir("apply_level_hastoken");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE ht_lvl (
+                id Int64,
+                Body String,
+                INDEX idx_body(Body) TYPE text(tokenizer = 'splitByNonAlpha')
+            ) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO ht_lvl VALUES (1, 'Error in segment'), (2, 'error in segment')")
+            .unwrap();
+        db.custom_tables().flush_table("ht_lvl").unwrap();
+        db.query("INSERT INTO ht_lvl VALUES (3, 'ERROR in memtable'), (4, 'error in memtable')")
+            .unwrap();
+
+        let eval_direct = || {
+            let scalar = db
+                .query("SELECT hasToken('Error foo', 'error')")
+                .unwrap()
+                .rows[0][0]
+                .clone();
+            let tbl_cnt = db
+                .query("SELECT count() FROM ht_lvl WHERE hasToken(Body, 'error')")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            let ci_ok = db
+                .query("SELECT hasTokenCaseInsensitive('Error foo', 'error')")
+                .is_ok();
+            (scalar, tbl_cnt, ci_ok)
+        };
+
+        assert_eq!(eval_direct(), (JsonValue::Bool(false), 2, true));
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            assert_eq!(
+                eval_direct(),
+                (JsonValue::Bool(true), 4, false),
+                "unstamped Multi-Raft entry keeps legacy case-insensitive hasToken and rejects hasTokenCaseInsensitive"
+            );
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                assert_eq!(
+                    eval_direct(),
+                    (JsonValue::Bool(true), 4, false),
+                    "entry below adopting level keeps legacy case-insensitive hasToken and rejects hasTokenCaseInsensitive"
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                assert_eq!(
+                    eval_direct(),
+                    (JsonValue::Bool(false), 2, true),
+                    "entry at adopting level evaluates hasToken case-sensitively and accepts hasTokenCaseInsensitive"
+                );
+            }
+        });
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                eval_direct(),
+                (JsonValue::Bool(true), 4, false),
+                "migration statement outside Raft keeps legacy case-insensitive hasToken and rejects hasTokenCaseInsensitive"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hastoken_type_name_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_HASTOKEN_CASE_SENSITIVE};
+        let dir = test_temp_dir("apply_level_hastoken_type");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let type_names = || {
+            let row = db
+                .query(
+                    "SELECT toTypeName(hasToken('a b','a')), toTypeName(NOT hasToken('a b','a'))",
+                )
+                .unwrap()
+                .rows
+                .into_iter()
+                .next()
+                .unwrap();
+            (row[0].clone(), row[1].clone())
+        };
+
+        // (1) Outside any replicated entry: UInt8 for hasToken, NOT hasToken, hasTokenCaseInsensitive.
+        let direct_all = db
+            .query(
+                "SELECT toTypeName(hasToken('a b','a')), \
+                 toTypeName(NOT hasToken('a b','a')), \
+                 toTypeName(hasTokenCaseInsensitive('A b','a'))",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            direct_all[0],
+            vec![
+                JsonValue::String("UInt8".into()),
+                JsonValue::String("UInt8".into()),
+                JsonValue::String("UInt8".into()),
+            ]
+        );
+
+        let bool_pair = (
+            JsonValue::String("Bool".into()),
+            JsonValue::String("Bool".into()),
+        );
+        let u8_pair = (
+            JsonValue::String("UInt8".into()),
+            JsonValue::String("UInt8".into()),
+        );
+
+        // (2) Unstamped Multi-Raft entry and entry below adopting level keep Bool.
+        // (3) Entry at adopting level returns UInt8.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            assert_eq!(
+                type_names(),
+                bool_pair,
+                "unstamped Multi-Raft entry keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
+            );
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                assert_eq!(
+                    type_names(),
+                    bool_pair,
+                    "entry below adopting level keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                assert_eq!(
+                    type_names(),
+                    u8_pair,
+                    "entry at adopting level returns UInt8 for toTypeName(hasToken(...)) and NOT hasToken(...)"
+                );
+                assert_eq!(
+                    db.query("SELECT toTypeName(hasTokenCaseInsensitive('A b','a'))")
+                        .unwrap()
+                        .rows[0][0],
+                    JsonValue::String("UInt8".into()),
+                );
+            }
+        });
+
+        // (4) Migration statement outside Raft keeps Bool.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                type_names(),
+                bool_pair,
+                "migration statement outside Raft keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hastoken_parallel_span_segments_follow_entry_apply_level() {
+        use std::sync::Barrier;
+
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_HASTOKEN_CASE_SENSITIVE};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+
+        let dir = test_temp_dir("apply_level_hastoken_parallel_spans");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Flush 8 separate span segments with 64 spans each (2 segments lowercase 'error' = 128
+        // spans, 6 segments mixed/upper case = 384 spans, 512 total). Using `name` (non-payload)
+        // with `SELECT DISTINCT` bypasses vectorized fast paths and payload fallback so the query
+        // goes directly through `parallel_decode_segments_fast_rows` on the scoped worker pool.
+        const SPANS_PER_SEG: usize = 64;
+        let outputs = [
+            "Error in seg0",
+            "ERROR in seg1",
+            "error in seg2",
+            "eRrOr in seg3",
+            "Error in seg4",
+            "ERROR in seg5",
+            "error in seg6",
+            "ErRoR in seg7",
+        ];
+        for (i, output) in outputs.iter().enumerate() {
+            let mut batch = Vec::with_capacity(SPANS_PER_SEG);
+            for j in 0..SPANS_PER_SEG {
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                let raw = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"{output} span_{i}_{j}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"model":"m","input":"in","output":"{output} payload_{j}"}}"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    1_000_000 + ((i * SPANS_PER_SEG + j) as u64) * 1_000,
+                    1_000_500 + ((i * SPANS_PER_SEG + j) as u64) * 1_000,
+                );
+                batch.push(Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap());
+            }
+            db.ingest_spans(batch).unwrap();
+            db.flush().unwrap();
+        }
+
+        let exact_cnt = (2 * SPANS_PER_SEG) as i64;
+        let folded_cnt = (8 * SPANS_PER_SEG) as i64;
+
+        let run_parallel_checks = || {
+            let cnt = db
+                .query("SELECT DISTINCT span_id FROM spans WHERE hasToken(name, 'error')")
+                .unwrap()
+                .rows
+                .len() as i64;
+            let type_rows = db
+                .query("SELECT DISTINCT toTypeName(hasToken(name, 'error')) FROM spans")
+                .unwrap()
+                .rows;
+            let ci_cnt = db
+                .query(
+                    "SELECT DISTINCT span_id FROM spans WHERE hasTokenCaseInsensitive(name, 'error')",
+                )
+                .ok()
+                .map(|r| r.rows.len() as i64);
+            (cnt, type_rows, ci_cnt)
+        };
+
+        let u8_type = vec![vec![JsonValue::String("UInt8".into())]];
+        let bool_type = vec![vec![JsonValue::String("Bool".into())]];
+
+        // Direct query outside any replicated entry: exact-case + UInt8 + CI available.
+        assert_eq!(
+            run_parallel_checks(),
+            (exact_cnt, u8_type.clone(), Some(folded_cnt))
+        );
+
+        // Replicated Multi-Raft entry: unstamped and level 1 keep case-folded + Bool on every
+        // pool worker; level 2 uses exact-case + UInt8 + CI available.
+        let caller_tid = std::thread::current().id();
+        let observe_helper_eval = || {
+            let barrier = Arc::new(Barrier::new(2));
+            let rows = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                let ht_match = db
+                    .query("SELECT hasToken('Error in seg', 'error')")
+                    .unwrap()
+                    .rows[0][0]
+                    .clone();
+                let ht_ty = db
+                    .query("SELECT toTypeName(hasToken('Error in seg', 'error'))")
+                    .unwrap()
+                    .rows[0][0]
+                    .clone();
+                let ci_ok = db
+                    .query("SELECT hasTokenCaseInsensitive('Error in seg', 'error')")
+                    .is_ok();
+                let regex_len = db
+                    .query("SELECT length(extractAll('aaa-b', '(a*)'))")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                (
+                    std::thread::current().id(),
+                    ht_match,
+                    ht_ty,
+                    ci_ok,
+                    regex_len,
+                )
+            });
+            let helper: Vec<_> = rows.into_iter().filter(|r| r.0 != caller_tid).collect();
+            assert_eq!(helper.len(), 1, "must execute on a pool helper thread");
+            (
+                helper[0].1.clone(),
+                helper[0].2.clone(),
+                helper[0].3,
+                helper[0].4,
+            )
+        };
+        // Outside apply or on a helper thread at dev, `extractAll('aaa-b', '(a*)')` skips the
+        // adjacent empty match and yields `['aaa', '', '']` (length 3).
+        const DEV_HELPER_REGEX_LEN: i64 = 3;
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            for _ in 0..4 {
+                assert_eq!(
+                    run_parallel_checks(),
+                    (folded_cnt, bool_type.clone(), None),
+                    "unstamped Multi-Raft entry must forward hasToken legacy to parallel span workers"
+                );
+            }
+            // Deterministically prove on a helper thread that hasToken keeps level-1 legacy while
+            // unrelated level-2 gates (regex adjacent-empty-match skip) retain dev helper behaviour.
+            assert_eq!(
+                observe_helper_eval(),
+                (
+                    JsonValue::Bool(true),
+                    JsonValue::String("Bool".into()),
+                    false,
+                    DEV_HELPER_REGEX_LEN,
+                ),
+                "helper thread inside unstamped entry must keep legacy hasToken without changing extractAll"
+            );
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                for _ in 0..4 {
+                    assert_eq!(
+                        run_parallel_checks(),
+                        (folded_cnt, bool_type.clone(), None),
+                        "level-1 entry must forward hasToken legacy to parallel span workers"
+                    );
+                }
+                assert_eq!(
+                    observe_helper_eval(),
+                    (
+                        JsonValue::Bool(true),
+                        JsonValue::String("Bool".into()),
+                        false,
+                        DEV_HELPER_REGEX_LEN,
+                    ),
+                    "helper thread inside level-1 entry must keep legacy hasToken without changing extractAll"
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                for _ in 0..4 {
+                    assert_eq!(
+                        run_parallel_checks(),
+                        (exact_cnt, u8_type.clone(), Some(folded_cnt)),
+                        "level-2 entry must evaluate case-sensitively and UInt8 on parallel span workers"
+                    );
+                }
+                assert_eq!(
+                    observe_helper_eval(),
+                    (
+                        JsonValue::Bool(false),
+                        JsonValue::String("UInt8".into()),
+                        true,
+                        DEV_HELPER_REGEX_LEN,
+                    ),
+                    "helper thread inside level-2 entry must evaluate exact-case hasToken + UInt8"
+                );
+            }
+        });
+
+        // Migration statement outside Raft: workers inherit hasToken legacy ONLY.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            for _ in 0..4 {
+                assert_eq!(
+                    run_parallel_checks(),
+                    (folded_cnt, bool_type.clone(), None),
+                    "migration statement outside Raft must forward hasToken legacy to parallel span workers"
+                );
+            }
+            assert_eq!(
+                observe_helper_eval(),
+                (
+                    JsonValue::Bool(true),
+                    JsonValue::String("Bool".into()),
+                    false,
+                    DEV_HELPER_REGEX_LEN,
+                ),
+                "helper thread inside ReplicatedApplyGuard must keep legacy hasToken without changing extractAll"
+            );
+        }
+
+        // Pool workers remain clean for subsequent non-apply queries.
+        assert_eq!(run_parallel_checks(), (exact_cnt, u8_type, Some(folded_cnt)));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Inside a Multi-Raft entry, the numeric index of an `IN (subquery)` set for a declared DML
     /// column follows the entry's apply level. A direct UPDATE matches the `Int64` 500 against
     /// the text '500.0'; an unstamped entry, or one stamped below the adopting level, keeps the
@@ -102662,6 +114150,2075 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Inside a Multi-Raft entry, integer aggregates over JOINs follow the entry's apply level:
+    /// an unstamped entry or one below `LEVEL_JOIN_EXACT_INT_AGG` keeps the earlier `Float64`
+    /// JOIN accumulation, while an entry at `LEVEL_JOIN_EXACT_INT_AGG` (and direct statements)
+    /// accumulates exact integers without precision loss above `2^53`.
+    #[test]
+    fn join_exact_int_agg_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JOIN_EXACT_INT_AGG};
+        let dir = test_temp_dir("apply_level_join_exact_int_agg");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let val: i64 = (1i64 << 53) + 1; // 9_007_199_254_740_993 (rounds to 2^53 in f64)
+        let exact_sum: i64 = val * 2; // 18_014_398_509_481_986
+        let legacy_sum: i64 = ((val as f64) + (val as f64)) as i64; // 18_014_398_509_481_984
+        assert_ne!(exact_sum, legacy_sum);
+
+        for sql in [
+            "CREATE TABLE l (k UInt64) ENGINE = MergeTree ORDER BY k",
+            "CREATE TABLE r (k UInt64, h UInt64) ENGINE = MergeTree ORDER BY k",
+            "CREATE TABLE out (tag String, s UInt64) ENGINE = MergeTree ORDER BY tag",
+            "INSERT INTO l VALUES (1), (2)",
+            &format!("INSERT INTO r VALUES (1, {val}), (2, {val})"),
+        ] {
+            db.query(sql).unwrap();
+        }
+        db.custom_tables().flush_table("l").unwrap();
+        db.custom_tables().flush_table("r").unwrap();
+
+        let run_sum = || -> i64 {
+            let res = db
+                .query("SELECT sum(r.h) FROM l INNER JOIN r ON l.k = r.k")
+                .unwrap();
+            let v = &res.rows[0][0];
+            v.as_i64().unwrap_or_else(|| v.as_f64().unwrap() as i64)
+        };
+
+        let unstamped = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, run_sum);
+        assert_eq!(unstamped, legacy_sum, "unstamped Raft entry keeps legacy f64");
+
+        let level1 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            let _level = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
+            run_sum()
+        });
+        assert_eq!(level1, legacy_sum, "apply level 1 keeps legacy f64");
+
+        let level2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _level = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG);
+            run_sum()
+        });
+        assert_eq!(level2, exact_sum, "apply level 2 uses exact integer sum");
+
+        let direct = run_sum();
+        assert_eq!(direct, exact_sum, "direct statement uses exact integer sum");
+
+        let migration = {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            run_sum()
+        };
+        assert_eq!(migration, legacy_sum, "migration outside Raft keeps legacy f64");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `infer_expr_ch_type` for 128-bit+ SUM-family and `minOrNullIf`/`maxOrNullIf` variants
+    /// follows `LEVEL_JOIN_EXACT_INT_AGG`: level-1 replicated apply preserves `dev`'s `Int64`/
+    /// `UInt64` and runtime-value fallback, while level-2 apply and direct statements report
+    /// `Int128`/`UInt128`.
+    #[test]
+    fn join_exact_int_agg_infer_expr_ch_type_and_totypename_follow_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JOIN_EXACT_INT_AGG};
+        let dir = test_temp_dir("apply_level_infer_ch_type_totypename");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        for sql in [
+            "CREATE TABLE src_ty (id Int64, x Int128, u UInt128) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE dst_ty (tag String, s_ty String, u_ty String, mn_ty String) ENGINE = MergeTree ORDER BY tag",
+            "INSERT INTO src_ty VALUES (1, 10, 20), (2, 30, 40)",
+            "INSERT INTO dst_ty VALUES ('l1_sub', '', '', ''), ('l1_dir', '', '', ''), ('l2_sub', '', '', '')",
+        ] {
+            db.query(sql).unwrap();
+        }
+
+        // 1. Direct `eval_expr` `TOTYPENAME` (with declared `subscript_column_types`, as inside a
+        // Multi-Raft entry) and `eval_clickhouse_merged_scalar("TOTYPENAME", ...)` follow level.
+        let mut sub_types = HashMap::new();
+        sub_types.insert("x".to_string(), CustomColType::Int128);
+        sub_types.insert("u".to_string(), CustomColType::UInt128);
+        let ctx = EvalContext {
+            extras: Some(Box::new(EvalContextExtras {
+                subscript_column_types: Some(Arc::new(sub_types)),
+                ..EvalContextExtras::default()
+            })),
+            ..EvalContext::default()
+        };
+        let empty_row = RowMap::new();
+        let sum_i128_expr = Expr::Function {
+            name: "SUM".into(),
+            args: vec![Expr::Column("x".into())],
+        };
+        let sum_u128_expr = Expr::Function {
+            name: "SUM".into(),
+            args: vec![Expr::Column("u".into())],
+        };
+        let min_ornull_if_expr = Expr::Function {
+            name: "MINORNULLIF".into(),
+            args: vec![Expr::Column("x".into()), Expr::Literal(Literal::Bool(true))],
+        };
+        let max_if_ornull_expr = Expr::Function {
+            name: "MAXIFORNULL".into(),
+            args: vec![Expr::Column("u".into()), Expr::Literal(Literal::Bool(true))],
+        };
+        let ttn = |inner: &Expr| Expr::Function {
+            name: "TOTYPENAME".into(),
+            args: vec![inner.clone()],
+        };
+        let cast_sum_i128 = Expr::Function {
+            name: "SUM".into(),
+            args: vec![Expr::Cast {
+                expr: Box::new(Expr::Column("x".into())),
+                target_type: "Int128".into(),
+            }],
+        };
+
+        // Level-1 replicated apply: matches dev (`Int64`/`UInt64`, and `MINORNULLIF` falls back
+        // to runtime value typing instead of returning `Int128`).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
+            assert_eq!(
+                eval_expr(&ttn(&sum_i128_expr), &empty_row, &ctx),
+                JsonValue::String("Int64".into())
+            );
+            assert_eq!(
+                eval_expr(&ttn(&sum_u128_expr), &empty_row, &ctx),
+                JsonValue::String("UInt64".into())
+            );
+            assert_eq!(
+                eval_expr(&ttn(&min_ornull_if_expr), &empty_row, &ctx),
+                JsonValue::String("Nullable(Nothing)".into())
+            );
+            assert_eq!(
+                eval_expr(&ttn(&max_if_ornull_expr), &empty_row, &ctx),
+                JsonValue::String("Nullable(Nothing)".into())
+            );
+            assert_eq!(
+                eval_clickhouse_merged_scalar("TOTYPENAME", std::slice::from_ref(&cast_sum_i128), &[JsonValue::Int(40)]),
+                Some(JsonValue::String("Int64".into()))
+            );
+
+            // Column type hints inferred for `SELECT sum(x), sum(u), minOrNullIf(x, id > 0)` at level 1.
+            let Statement::Select(sel_stmt) =
+                crate::query::parser::parse_query("SELECT sum(x), sum(u), minOrNullIf(x, id > 0) FROM src_ty").unwrap()
+            else {
+                panic!("expected SELECT");
+            };
+            let (hints, _) = extract_select_column_type_hints(&sel_stmt, Some(&db), None, &HashMap::new(), 0);
+            assert_eq!(hints.positional[0].1.as_deref(), Some("Int64"));
+            assert_eq!(hints.positional[1].1.as_deref(), Some("UInt64"));
+            assert_eq!(hints.positional[2].1.as_deref(), None);
+
+            // Replicated DML (`UPDATE ... SET ... = (SELECT ...)`) inside a level-1 entry writes
+            // dev's types (not `Int128`/`UInt128`).
+            db.query(
+                "UPDATE dst_ty SET \
+                 s_ty = (SELECT toTypeName(s) FROM (SELECT sum(x) AS s FROM src_ty)), \
+                 u_ty = (SELECT toTypeName(su) FROM (SELECT sum(u) AS su FROM src_ty)), \
+                 mn_ty = (SELECT toTypeName(mn) FROM (SELECT minOrNullIf(x, id > 0) AS mn FROM src_ty)) \
+                 WHERE tag = 'l1_sub'",
+            )
+            .unwrap();
+            db.query(
+                "UPDATE dst_ty SET \
+                 s_ty = (SELECT toTypeName(sum(x)) FROM src_ty), \
+                 u_ty = (SELECT toTypeName(sum(u)) FROM src_ty), \
+                 mn_ty = (SELECT toTypeName(minOrNullIf(x, id > 0)) FROM src_ty) \
+                 WHERE tag = 'l1_dir'",
+            )
+            .unwrap();
+        });
+
+        // Level-2 replicated apply: reports `Int128`/`UInt128` across all paths.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG);
+            assert_eq!(
+                eval_expr(&ttn(&sum_i128_expr), &empty_row, &ctx),
+                JsonValue::String("Int128".into())
+            );
+            assert_eq!(
+                eval_expr(&ttn(&sum_u128_expr), &empty_row, &ctx),
+                JsonValue::String("UInt128".into())
+            );
+            assert_eq!(
+                eval_expr(&ttn(&min_ornull_if_expr), &empty_row, &ctx),
+                JsonValue::String("Int128".into())
+            );
+            assert_eq!(
+                eval_expr(&ttn(&max_if_ornull_expr), &empty_row, &ctx),
+                JsonValue::String("UInt128".into())
+            );
+            assert_eq!(
+                eval_clickhouse_merged_scalar("TOTYPENAME", std::slice::from_ref(&cast_sum_i128), &[JsonValue::Int(40)]),
+                Some(JsonValue::String("Int128".into()))
+            );
+
+            let Statement::Select(sel_stmt) =
+                crate::query::parser::parse_query("SELECT sum(x), sum(u), minOrNullIf(x, id > 0) FROM src_ty").unwrap()
+            else {
+                panic!("expected SELECT");
+            };
+            let (hints, _) = extract_select_column_type_hints(&sel_stmt, Some(&db), None, &HashMap::new(), 0);
+            assert_eq!(hints.positional[0].1.as_deref(), Some("Int128"));
+            assert_eq!(hints.positional[1].1.as_deref(), Some("UInt128"));
+            assert_eq!(hints.positional[2].1.as_deref(), Some("Int128"));
+
+            db.query(
+                "UPDATE dst_ty SET \
+                 s_ty = (SELECT toTypeName(s) FROM (SELECT sum(x) AS s FROM src_ty)), \
+                 u_ty = (SELECT toTypeName(su) FROM (SELECT sum(u) AS su FROM src_ty)), \
+                 mn_ty = (SELECT toTypeName(mn) FROM (SELECT minOrNullIf(x, id > 0) AS mn FROM src_ty)) \
+                 WHERE tag = 'l2_sub'",
+            )
+            .unwrap();
+        });
+
+        // Direct query outside replicated apply keeps the level-2 types.
+        assert_eq!(
+            eval_expr(&ttn(&sum_i128_expr), &empty_row, &ctx),
+            JsonValue::String("Int128".into())
+        );
+        assert_eq!(
+            eval_expr(&ttn(&min_ornull_if_expr), &empty_row, &ctx),
+            JsonValue::String("Int128".into())
+        );
+
+        let rows = db
+            .query("SELECT tag, s_ty, u_ty, mn_ty FROM dst_ty ORDER BY tag")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 3);
+        let l1_dir = rows.iter().find(|r| r[0] == JsonValue::String("l1_dir".into())).unwrap();
+        let l1_sub = rows.iter().find(|r| r[0] == JsonValue::String("l1_sub".into())).unwrap();
+        let l2_sub = rows.iter().find(|r| r[0] == JsonValue::String("l2_sub".into())).unwrap();
+        assert_eq!(l1_dir[1], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_dir[2], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_dir[3], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_sub[1], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_sub[2], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_sub[3], JsonValue::String("UInt8".into()));
+        assert_eq!(l2_sub[1], JsonValue::String("Int128".into()));
+        assert_eq!(l2_sub[2], JsonValue::String("UInt128".into()));
+        assert_eq!(l2_sub[3], JsonValue::String("Int128".into()));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Flushed `UInt64 > i64::MAX` zone-map bail-outs in `load_typed_columns_filtered_impl` and
+    /// `scan_segment_tiles_for_join_impl` (including the `std::thread::scope` parallel leaf dim
+    /// loader) follow `LEVEL_JOIN_EXACT_INT_AGG`: level-1 keeps `dev`'s typed fast path (no
+    /// bail-out), while level-2 and direct queries bail out to the exact general path and return
+    /// the exact `UInt64` sum without `i64` wrap.
+    #[test]
+    fn join_exact_int_agg_flushed_uint64_above_i64_max_selector_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JOIN_EXACT_INT_AGG};
+        let dir = test_temp_dir("apply_level_flushed_u64_join_selector");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let big_u1: u64 = (i64::MAX as u64) + 5; // 9_223_372_036_854_775_812
+        let big_u2: u64 = (i64::MAX as u64) + 7; // 9_223_372_036_854_775_814
+        let exact_2row_sum: u128 = u128::from(big_u1) * 2; // 18_446_744_073_709_551_624
+
+        for sql in [
+            "CREATE TABLE fact_u64 (k1 Int64, k2 Int64, u UInt64) ENGINE = MergeTree ORDER BY k1",
+            "CREATE TABLE dim1_u64 (k1 Int64, u1 UInt64) ENGINE = MergeTree ORDER BY k1",
+            "CREATE TABLE dim2_u64 (k2 Int64, u2 UInt64) ENGINE = MergeTree ORDER BY k2",
+            "CREATE TABLE out_u64 (tag String, s String) ENGINE = MergeTree ORDER BY tag",
+            "INSERT INTO out_u64 VALUES ('l1', ''), ('l2', '')",
+        ] {
+            db.query(sql).unwrap();
+        }
+        // Populate `fact_u64` across two homogeneous flushed segments so neither segment falls
+        // back to `COL_ENC_JSON_LINES`: seg 0 holds `u > i64::MAX` (`ZoneMapRange::UInt { max > i64::MAX }`)
+        // and seg 1 adds 62 rows so `fact_u64` is the probe table in the 3-way star join,
+        // triggering `parallel_leaves.len() >= 2` `std::thread::scope` dim preload.
+        let mut fact_hi = Vec::with_capacity(2);
+        for i in 1..=2i64 {
+            let mut m = BTreeMap::new();
+            m.insert("k1".into(), JsonValue::Int(i));
+            m.insert("k2".into(), JsonValue::Int(i));
+            m.insert("u".into(), JsonValue::String(big_u1.to_string()));
+            fact_hi.push(m);
+        }
+        db.custom_tables().insert_rows("fact_u64", fact_hi).unwrap();
+        db.custom_tables().flush_table("fact_u64").unwrap();
+        let mut fact_lo = Vec::with_capacity(62);
+        for i in 3..=64i64 {
+            let mut m = BTreeMap::new();
+            m.insert("k1".into(), JsonValue::Int(i));
+            m.insert("k2".into(), JsonValue::Int(i));
+            m.insert("u".into(), JsonValue::Int(1));
+            fact_lo.push(m);
+        }
+        db.custom_tables().insert_rows("fact_u64", fact_lo).unwrap();
+        db.custom_tables().flush_table("fact_u64").unwrap();
+        // Flush `dim1_u64` across two segments (1 row each) so `compact_table` below actually
+        // merges multiple segments through `try_compact_mergetree_columnar_locked`.
+        for i in 1..=2i64 {
+            let mut m1 = BTreeMap::new();
+            m1.insert("k1".into(), JsonValue::Int(i));
+            m1.insert("u1".into(), JsonValue::String(big_u1.to_string()));
+            db.custom_tables().insert_rows("dim1_u64", vec![m1]).unwrap();
+            db.custom_tables().flush_table("dim1_u64").unwrap();
+            let mut m2 = BTreeMap::new();
+            m2.insert("k2".into(), JsonValue::Int(i));
+            m2.insert("u2".into(), JsonValue::String(big_u2.to_string()));
+            db.custom_tables().insert_rows("dim2_u64", vec![m2]).unwrap();
+            db.custom_tables().flush_table("dim2_u64").unwrap();
+        }
+
+        let join_2way_sql =
+            "SELECT sum(fact_u64.u) FROM fact_u64 INNER JOIN dim1_u64 ON fact_u64.k1 = dim1_u64.k1";
+        let join_3way_dim_sql = "SELECT sum(dim1_u64.u1) FROM fact_u64 \
+            INNER JOIN dim1_u64 ON fact_u64.k1 = dim1_u64.k1 \
+            INNER JOIN dim2_u64 ON fact_u64.k2 = dim2_u64.k2";
+
+        let dim1_cols = vec!["k1".to_string(), "u1".to_string()];
+
+        // 1. Level-1 replicated apply: zone-map selector must NOT bail out (matching dev), both
+        // directly on the apply thread and on scoped / pool workers, so the typed fast path keeps
+        // dev's exact behavior instead of switching to the exact general path.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 61, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
+            assert!(
+                db.custom_tables()
+                    .load_typed_columns_filtered("dim1_u64", false, &[], &dim1_cols)
+                    .unwrap()
+                    .is_some(),
+                "level-1 load_typed_columns_filtered must not bail on UInt64 > i64::MAX"
+            );
+            assert!(
+                db.custom_tables()
+                    .scan_segment_tiles_for_join("fact_u64", false, &[], &["k1", "u"], |_| Ok(()))
+                    .unwrap(),
+                "level-1 scan_segment_tiles_for_join must not bail on UInt64 > i64::MAX"
+            );
+            let pool_loaded = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                db.custom_tables()
+                    .load_typed_columns_filtered("dim1_u64", false, &[], &dim1_cols)
+                    .unwrap()
+                    .is_some()
+            });
+            assert!(
+                pool_loaded.iter().all(|&ok| ok),
+                "level-1 pool workers must inherit join_exact_int_agg_legacy"
+            );
+
+            // On `dev`, flushed `UInt64 > i64::MAX` segments stay on the typed fast path (which
+            // does not bail on `ZoneMapRange::UInt { max > i64::MAX }` and skips string-encoded
+            // wide-u64 cells in the vectorized numeric sum, yielding `Null`), whereas bailing out
+            // to the general path would produce a numeric sum.
+            let l1_2way = db.query(join_2way_sql).unwrap().rows[0][0].clone();
+            assert_eq!(
+                l1_2way,
+                JsonValue::Null,
+                "level-1 2-way join must keep dev's typed fast path (no zone-map bail-out)"
+            );
+
+            // 3-way parallel leaf dim-loader (`std::thread::scope`) must also keep level-1 fast path.
+            let l1_3way = db.query(join_3way_dim_sql).unwrap().rows[0][0].clone();
+            assert_eq!(
+                l1_3way,
+                JsonValue::Null,
+                "level-1 3-way parallel dim-loader join must keep dev's typed fast path"
+            );
+            db.query(&format!(
+                "UPDATE out_u64 SET s = coalesce(toString(({join_3way_dim_sql})), 'null_fast_path') WHERE tag = 'l1'"
+            ))
+            .unwrap();
+        });
+
+        // 2. Level-2 replicated apply: zone-map selector bails out to the exact path and returns
+        // the exact UInt64/UInt128 sum without i64 wrap.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 62, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG);
+            assert!(
+                db.custom_tables()
+                    .load_typed_columns_filtered("dim1_u64", false, &[], &dim1_cols)
+                    .unwrap()
+                    .is_none(),
+                "level-2 load_typed_columns_filtered must bail on UInt64 > i64::MAX"
+            );
+            assert!(
+                !db.custom_tables()
+                    .scan_segment_tiles_for_join("fact_u64", false, &[], &["k1", "u"], |_| Ok(()))
+                    .unwrap(),
+                "level-2 scan_segment_tiles_for_join must bail on UInt64 > i64::MAX"
+            );
+
+            let l2_2way = db.query(join_2way_sql).unwrap().rows[0][0].clone();
+            assert_eq!(
+                l2_2way,
+                JsonValue::String(exact_2row_sum.to_string()),
+                "level-2 2-way join must return exact UInt64 sum"
+            );
+            let l2_3way = db.query(join_3way_dim_sql).unwrap().rows[0][0].clone();
+            assert_eq!(
+                l2_3way,
+                JsonValue::String(exact_2row_sum.to_string()),
+                "level-2 3-way parallel dim-loader join must return exact UInt64 sum"
+            );
+            db.query(&format!(
+                "UPDATE out_u64 SET s = toString(({join_3way_dim_sql})) WHERE tag = 'l2'"
+            ))
+            .unwrap();
+        });
+
+        let out_rows = db
+            .query("SELECT tag, s FROM out_u64 ORDER BY tag")
+            .unwrap()
+            .rows;
+        assert_eq!(out_rows.len(), 2);
+        assert_eq!(
+            out_rows[0][1],
+            JsonValue::String("null_fast_path".into()),
+            "level-1 DML UPDATE must stay on dev's typed fast path: {:?}",
+            out_rows[0]
+        );
+        assert_eq!(
+            out_rows[1][1],
+            JsonValue::String(exact_2row_sum.to_string()),
+            "level-2 DML UPDATE must record exact UInt64 sum"
+        );
+
+        // 3. Direct query outside replicated apply matches level-2 exact sum.
+        assert_eq!(
+            db.query(join_2way_sql).unwrap().rows[0][0],
+            JsonValue::String(exact_2row_sum.to_string())
+        );
+        assert_eq!(
+            db.query(join_3way_dim_sql).unwrap().rows[0][0],
+            JsonValue::String(exact_2row_sum.to_string())
+        );
+
+        // 4. Node-local columnar compaction rewrites all-string `UInt64 > i64::MAX` blocks with
+        // `zone_map: None`. Level-2 (and direct) queries MUST still bail out to the exact path so
+        // compacted and uncompacted replicas produce identical results, while level-1 still keeps
+        // dev's fast path, and `UInt64 <= i64::MAX` tables still use the fast path at level 2.
+        db.query(
+            "CREATE TABLE fact_u64_hi (k1 Int64, u UInt64) ENGINE = MergeTree ORDER BY k1",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE small_u64 (k1 Int64, u UInt64) ENGINE = MergeTree ORDER BY k1",
+        )
+        .unwrap();
+        for i in 1..=2i64 {
+            let mut m = BTreeMap::new();
+            m.insert("k1".into(), JsonValue::Int(i));
+            m.insert("u".into(), JsonValue::String(big_u1.to_string()));
+            db.custom_tables().insert_rows("fact_u64_hi", vec![m]).unwrap();
+            db.custom_tables().flush_table("fact_u64_hi").unwrap();
+        }
+        db.query("INSERT INTO small_u64 VALUES (1, 10)").unwrap();
+        db.custom_tables().flush_table("small_u64").unwrap();
+        db.query("INSERT INTO small_u64 VALUES (2, 20)").unwrap();
+        db.custom_tables().flush_table("small_u64").unwrap();
+
+        assert_eq!(
+            db.custom_tables().segment_col_has_zone_map("dim1_u64", "u1"),
+            Some(true),
+            "flushed dim1_u64 starts with UInt zone map"
+        );
+        assert_eq!(
+            db.custom_tables().segment_col_has_zone_map("fact_u64_hi", "u"),
+            Some(true),
+            "flushed fact_u64_hi starts with UInt zone map"
+        );
+
+        db.custom_tables().compact_table("dim1_u64").unwrap();
+        db.custom_tables().compact_table("dim2_u64").unwrap();
+        db.custom_tables().compact_table("fact_u64_hi").unwrap();
+        db.custom_tables().compact_table("small_u64").unwrap();
+
+        assert_eq!(
+            db.custom_tables().segment_col_has_zone_map("dim1_u64", "u1"),
+            Some(false),
+            "columnar-compacted string-encoded UInt64 > i64::MAX drops zone_map to None"
+        );
+        assert_eq!(
+            db.custom_tables().segment_col_has_zone_map("fact_u64_hi", "u"),
+            Some(false),
+            "columnar-compacted fact_u64_hi drops zone_map to None"
+        );
+
+        let compacted_2way_sql =
+            "SELECT sum(fact_u64_hi.u) FROM fact_u64_hi INNER JOIN dim1_u64 ON fact_u64_hi.k1 = dim1_u64.k1";
+
+        // Level-2 after compaction: BOTH selectors still bail out and joins match uncompacted sum!
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 63, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG);
+            assert!(
+                db.custom_tables()
+                    .load_typed_columns_filtered("dim1_u64", false, &[], &dim1_cols)
+                    .unwrap()
+                    .is_none(),
+                "level-2 load_typed_columns_filtered must still bail after compaction drops zone_map"
+            );
+            assert!(
+                !db.custom_tables()
+                    .scan_segment_tiles_for_join("fact_u64_hi", false, &[], &["k1", "u"], |_| Ok(()))
+                    .unwrap(),
+                "level-2 scan_segment_tiles_for_join must still bail after compaction drops zone_map"
+            );
+            assert_eq!(
+                db.query(compacted_2way_sql).unwrap().rows[0][0],
+                JsonValue::String(exact_2row_sum.to_string()),
+                "level-2 compacted 2-way join must match uncompacted exact UInt64 sum"
+            );
+            assert_eq!(
+                db.query(join_3way_dim_sql).unwrap().rows[0][0],
+                JsonValue::String(exact_2row_sum.to_string()),
+                "level-2 compacted 3-way join must match uncompacted exact UInt64 sum"
+            );
+            // Normal `UInt64 <= i64::MAX` table retains its UInt zone map and fast path at level 2.
+            let small_cols = vec!["k1".to_string(), "u".to_string()];
+            assert!(
+                db.custom_tables()
+                    .load_typed_columns_filtered("small_u64", false, &[], &small_cols)
+                    .unwrap()
+                    .is_some(),
+                "level-2 UInt64 <= i64::MAX table must keep typed fast path"
+            );
+            assert!(
+                db.custom_tables()
+                    .scan_segment_tiles_for_join("small_u64", false, &[], &["k1", "u"], |_| Ok(()))
+                    .unwrap(),
+                "level-2 UInt64 <= i64::MAX table must keep join tile scan fast path"
+            );
+        });
+
+        // Level-1 after compaction: still matches dev's typed fast path (no bail-out).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 64, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
+            assert!(
+                db.custom_tables()
+                    .load_typed_columns_filtered("dim1_u64", false, &[], &dim1_cols)
+                    .unwrap()
+                    .is_some(),
+                "level-1 compacted load_typed_columns_filtered must keep dev fast path"
+            );
+            assert!(
+                db.custom_tables()
+                    .scan_segment_tiles_for_join("fact_u64_hi", false, &[], &["k1", "u"], |_| Ok(()))
+                    .unwrap(),
+                "level-1 compacted scan_segment_tiles_for_join must keep dev fast path"
+            );
+            assert_eq!(
+                db.query(compacted_2way_sql).unwrap().rows[0][0],
+                JsonValue::Null,
+                "level-1 compacted 2-way join must keep dev behavior"
+            );
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Level-2 (and direct) empty `sumIf` over float/untyped expressions and declared integer
+    /// columns must produce identical `JsonValue` types (`Float(0.0)` vs `Int(0)`, and `Null` for
+    /// `sumOrNullIf`) regardless of whether the GROUP BY spills to disk.
+    #[test]
+    fn join_exact_int_agg_spilled_sumif_empty_group_matches_in_memory() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JOIN_EXACT_INT_AGG};
+        let dir = test_temp_dir("apply_level_spilled_sumif_empty_parity");
+        let spill_dir = dir.join("spill");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_memory_bytes = 64 * 1024 * 1024;
+        cfg.query_spill_threshold_bytes = None;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE spill_sumif (g String, fval Float64, ival Int64, flag Int64) \
+             ENGINE = MergeTree ORDER BY g",
+        )
+        .unwrap();
+        let pad = "p".repeat(64);
+        let mut vals = Vec::with_capacity(200);
+        for i in 0..200i64 {
+            // Group `g000_...` has flag=0 so every `sumIf(..., flag = 1)` is empty for that group.
+            let flag = if i == 0 { 0 } else { 1 };
+            vals.push(format!("('g{i:03}_{pad}', {}.5, {}, {flag})", i + 1, i + 10));
+        }
+        db.query(&format!("INSERT INTO spill_sumif VALUES {}", vals.join(", ")))
+            .unwrap();
+
+        let sql = "SELECT g, \
+                   sumIf(fval, flag = 1) AS sf_col, \
+                   sumIf(fval + 0.5, flag = 1) AS sf_expr, \
+                   sumIf(ival, flag = 1) AS si_col, \
+                   sumOrNullIf(fval, flag = 1) AS sn_col \
+                   FROM (SELECT g, fval, ival, flag FROM spill_sumif) \
+                   GROUP BY g ORDER BY g LIMIT 1";
+        let stmt = crate::query::parser::parse_query(sql).unwrap();
+
+        let run_pair = || -> (Vec<JsonValue>, Vec<JsonValue>) {
+            let qctx_mem = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+            let res_mem =
+                execute_statement_with_ctx(&db, stmt.clone(), None, "mem", &qctx_mem).unwrap();
+            assert_eq!(
+                qctx_mem.exec_stats.agg_spill_flushes(),
+                0,
+                "in-memory run must not spill"
+            );
+
+            let qctx_spill = QueryExecutionContext::new(None, 64 * 1024 * 1024, None)
+                .with_spill(spill_dir.clone(), 4 * 1024);
+            let res_spill =
+                execute_statement_with_ctx(&db, stmt.clone(), None, "spill", &qctx_spill).unwrap();
+            assert!(
+                qctx_spill.exec_stats.agg_spill_flushes() > 0,
+                "forced-spill run must flush at least once to exercise try_execute_spilled_aggregation"
+            );
+            (res_mem.rows[0].clone(), res_spill.rows[0].clone())
+        };
+
+        // 1. Level-2 replicated apply: in-memory and spilled results must match identically.
+        let (l2_mem, l2_spill) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 71, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG);
+                run_pair()
+            });
+        assert_eq!(l2_mem, l2_spill, "level-2 spilled vs in-memory empty sumIf must match");
+        assert_eq!(l2_spill[1], JsonValue::Float(0.0), "empty Float64 sumIf must be Float(0.0)");
+        assert_eq!(l2_spill[2], JsonValue::Float(0.0), "empty float-expr sumIf must be Float(0.0)");
+        assert_eq!(l2_spill[3], JsonValue::Int(0), "empty Int64-col sumIf must be Int(0)");
+        assert_eq!(l2_spill[4], JsonValue::Null, "empty sumOrNullIf must be Null");
+
+        // 2. Direct query: matches level-2 identically with and without spilling.
+        let (dir_mem, dir_spill) = run_pair();
+        assert_eq!(dir_mem, dir_spill, "direct spilled vs in-memory empty sumIf must match");
+        assert_eq!(dir_spill, l2_spill);
+
+        // 3. Level-1 replicated apply: matches dev (`Float(0.0)` for all empty non-OrNull sumIf).
+        let (l1_mem, l1_spill) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 72, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
+                run_pair()
+            });
+        assert_eq!(l1_mem, l1_spill, "level-1 spilled vs in-memory empty sumIf must match");
+        assert_eq!(l1_spill[1], JsonValue::Float(0.0));
+        assert_eq!(l1_spill[2], JsonValue::Float(0.0));
+        assert_eq!(l1_spill[3], JsonValue::Float(0.0));
+        assert_eq!(l1_spill[4], JsonValue::Null);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tuple_in_3vl_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        let dir = test_temp_dir("apply_level_tuple_in_3vl");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for sql in [
+            "CREATE TABLE keep_pairs (g Nullable(Int64), k Nullable(Int64)) ENGINE=MergeTree ORDER BY tuple()",
+            "INSERT INTO keep_pairs VALUES (1, 10), (1, NULL)",
+        ] {
+            db.query(sql).unwrap();
+        }
+        let run_delete = |tbl: &str| {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, g Nullable(Int64), k Nullable(Int64)) ENGINE=MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE (g, k) NOT IN (SELECT g, k FROM keep_pairs)"
+            ))
+            .unwrap();
+        };
+        let remaining = |tbl: &str| -> Vec<i64> {
+            db.query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // Unstamped and below-level replicated entries preserve pre-change canonical-string matching
+        // (row 2 `(1, 20)` was deleted because `"[1,20]"` != `"[1,null]"`).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || run_delete("t_unstamped"));
+        assert_eq!(remaining("t_unstamped"), vec![1]);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            run_delete("t_below");
+        });
+        assert_eq!(remaining("t_below"), vec![1]);
+
+        // Replicated entry at LEVEL_TUPLE_IN_3VL and direct DELETE preserve UNKNOWN row 2 `(1, 20)`.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            run_delete("t_adopted");
+        });
+        assert_eq!(remaining("t_adopted"), vec![1, 2]);
+        run_delete("t_direct");
+        assert_eq!(remaining("t_direct"), vec![1, 2]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Parallel span scans and scoped pool workers inherit the caller's `LEVEL_JOIN_EXACT_INT_AGG`
+    /// apply level, so `GREATEST`/`LEAST` inside a multi-segment parallel `spans` `WHERE` clause
+    /// (and direct `morsel::run_scoped_map` / `EvalContext` evaluation on worker threads) matches
+    /// level-1 `compare_json_total` semantics during level-1 / unstamped / migration apply and
+    /// switches to exact wide-integer ordering at level 2 and on direct queries.
+    #[test]
+    fn join_exact_int_agg_greatest_least_pool_worker_follows_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JOIN_EXACT_INT_AGG};
+        let dir = test_temp_dir("apply_level_greatest_least_pool_worker");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Flush 6 distinct columnar segments so `parallel_decode_segments_fast_rows` dispatches
+        // the `WHERE` predicate onto `morsel::run_scoped_map` pool workers (`worker_count = 6`).
+        const SEGS: usize = 6;
+        const PER_SEG: usize = 25;
+        let total_spans = SEGS * PER_SEG;
+        for seg in 0..SEGS {
+            let mut batch = Vec::with_capacity(PER_SEG);
+            for i in 0..PER_SEG {
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                let ts = 1_700_000_000_000_000_000u64 + ((seg * PER_SEG + i) as u64) * 1_000;
+                let raw = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"0_seg{seg}_row{i}","kind":"INTERNAL","status":"OK","start_ns":{ts},"end_ns":{},"attributes":{{"big":"10000000000000000000","small":"9999999999999999999"}}}}"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    ts + 500,
+                );
+                batch.push(Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap());
+            }
+            db.ingest_spans(batch).unwrap();
+            db.flush().unwrap();
+        }
+        assert!(
+            db.inner.read().unwrap().columnar.segments.len() >= SEGS,
+            "expected at least {SEGS} flushed span segments for parallel worker scan"
+        );
+
+        // Non-constant `CAST(CASE WHEN start_ns = 0 THEN 0 ELSE NULL END AS UInt64)` cannot be
+        // constant-folded, triggers wide sort-type inference (`WideWithUnknown`), and evaluates to
+        // NULL on every span so the remaining decimal-string attributes compare:
+        // - Legacy (`compare_json_total`, lexicographic): GREATEST = `"999..."`, LEAST = `"100..."`.
+        // - Level 2 / direct (`compare_wide_int_json`, numeric): GREATEST = `"100..."`, LEAST = `"999..."`.
+        let greatest_legacy_sql = "SELECT span_id FROM spans WHERE \
+            GREATEST(CAST(CASE WHEN start_ns = 0 THEN 0 ELSE NULL END AS UInt64), \
+                     attributes->'big', attributes->'small') \
+            = '9999999999999999999'";
+        let least_legacy_sql = "SELECT span_id FROM spans WHERE \
+            LEAST(CAST(CASE WHEN start_ns = 0 THEN 0 ELSE NULL END AS UInt64), \
+                  attributes->'big', attributes->'small') \
+            = '10000000000000000000'";
+
+        let run_pair = || -> (usize, usize) {
+            let g = db.query(greatest_legacy_sql).unwrap().rows.len();
+            let l = db.query(least_legacy_sql).unwrap().rows.len();
+            (g, l)
+        };
+
+        // Direct pool-worker check with `EvalContext::default()` (proves `morsel::run_scoped_map`
+        // forwards `join_exact_int_agg_legacy` even without caller-cached `EvalContext` flags).
+        let greatest_expr = Expr::Function {
+            name: "GREATEST".into(),
+            args: vec![
+                Expr::Cast {
+                    expr: Box::new(Expr::Literal(Literal::Null)),
+                    target_type: "UInt64".into(),
+                },
+                Expr::Column("big".into()),
+                Expr::Column("small".into()),
+            ],
+        };
+        let mut wide_row = RowMap::new();
+        wide_row.insert("big".into(), JsonValue::String("10000000000000000000".into()));
+        wide_row.insert("small".into(), JsonValue::String("9999999999999999999".into()));
+        let default_ctx = EvalContext::default();
+        let eval_on_pool = || -> Vec<(bool, JsonValue)> {
+            crate::query::morsel::run_scoped_map(4, 32, |_| {
+                (
+                    join_exact_int_agg_legacy(),
+                    eval_expr(&greatest_expr, &wide_row, &default_ctx),
+                )
+            })
+        };
+
+        // 1. Unstamped Raft entry -> legacy on parallel span scan AND pool workers.
+        let (ug, ul) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+                let pool_vals = eval_on_pool();
+                assert!(
+                    pool_vals.iter().all(|(leg, v)| *leg && v == &JsonValue::String("9999999999999999999".into())),
+                    "unstamped pool workers must keep legacy GREATEST: {pool_vals:?}"
+                );
+                run_pair()
+            });
+        assert_eq!((ug, ul), (total_spans, total_spans), "unstamped Raft entry keeps legacy GREATEST/LEAST");
+
+        // 2. Apply level 1 -> legacy on parallel span scan, pool workers, AND `std::thread::scope`.
+        let (l1g, l1l) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+                let _level = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
+                let pool_vals = eval_on_pool();
+                assert!(
+                    pool_vals.iter().all(|(leg, v)| *leg && v == &JsonValue::String("9999999999999999999".into())),
+                    "level-1 pool workers must keep legacy GREATEST: {pool_vals:?}"
+                );
+                // Also verify explicit `EvalContext` capture holds across raw `std::thread::scope`.
+                let captured_ctx = EvalContext {
+                    join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+                    ..EvalContext::default()
+                };
+                let scoped_val = std::thread::scope(|s| {
+                    s.spawn(|| eval_expr(&greatest_expr, &wide_row, &captured_ctx))
+                        .join()
+                        .unwrap()
+                });
+                assert_eq!(
+                    scoped_val,
+                    JsonValue::String("9999999999999999999".into()),
+                    "captured EvalContext keeps level-1 legacy GREATEST across std::thread::scope"
+                );
+                run_pair()
+            });
+        assert_eq!((l1g, l1l), (total_spans, total_spans), "apply level 1 keeps legacy GREATEST/LEAST");
+
+        // 3. Migration outside Raft -> legacy on parallel span scan and pool workers.
+        let (mg, ml) = {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            let pool_vals = eval_on_pool();
+            assert!(
+                pool_vals.iter().all(|(leg, v)| *leg && v == &JsonValue::String("9999999999999999999".into())),
+                "migration pool workers must keep legacy GREATEST: {pool_vals:?}"
+            );
+            run_pair()
+        };
+        assert_eq!((mg, ml), (total_spans, total_spans), "migration keeps legacy GREATEST/LEAST");
+
+        // 4. Apply level 2 -> exact wide-integer comparison on parallel span scan and pool workers.
+        let (l2g, l2l) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 43, || {
+                let _level = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG);
+                let pool_vals = eval_on_pool();
+                assert!(
+                    pool_vals.iter().all(|(leg, v)| !*leg && v == &JsonValue::String("10000000000000000000".into())),
+                    "level-2 pool workers must use exact wide-integer GREATEST: {pool_vals:?}"
+                );
+                run_pair()
+            });
+        assert_eq!((l2g, l2l), (0, 0), "apply level 2 uses exact wide-integer GREATEST/LEAST");
+
+        // 5. Direct statement after level-1 runs -> exact wide-integer (proves zero worker TLS leak).
+        let direct_pool = eval_on_pool();
+        assert!(
+            direct_pool.iter().all(|(leg, v)| !*leg && v == &JsonValue::String("10000000000000000000".into())),
+            "direct pool workers must not leak prior level-1 state: {direct_pool:?}"
+        );
+        assert_eq!(run_pair(), (0, 0), "direct statement uses exact wide-integer GREATEST/LEAST");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tuple_subquery_set_string_keys_stay_o1_and_coercible_still_matches() {
+        let ctx = EvalContext::default();
+        let lhs_str_expr = Expr::Function {
+            name: "TUPLE".into(),
+            args: vec![Expr::Column("g".into()), Expr::Column("k".into())],
+        };
+        let str_rows: Vec<Vec<JsonValue>> = (0..128)
+            .map(|i| vec![JsonValue::String(format!("g{i}")), JsonValue::String(format!("k{i}"))])
+            .collect();
+        let str_set = TupleSubquerySet::from_rows_with_arity(str_rows, Some(2), Vec::new());
+        let miss_str = vec![JsonValue::String("miss_g".into()), JsonValue::String("miss_k".into())];
+        assert!(
+            !str_set.needs_coercible_non_null_scan(&miss_str, &lhs_str_expr, &ctx),
+            "String-vs-String tuple lookup must stay on the O(1) hash path"
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(miss_str),
+                &str_set,
+                true,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("g42".into()), JsonValue::String("k42".into())]),
+                &str_set,
+                true,
+                &ctx
+            ),
+            JsonValue::Bool(false)
+        );
+
+        // Spans `(trace_id, span_id)` with OTel normalization stays on the O(1) hash path AND
+        // matches dashed/uppercase trace IDs against canonical lowercase hex + preserves 3VL NULL!
+        let lhs_span_expr = Expr::Function {
+            name: "TUPLE".into(),
+            args: vec![Expr::Column("trace_id".into()), Expr::Column("span_id".into())],
+        };
+        let tid_pos = tuple_trace_id_positions(&lhs_span_expr, &ctx);
+        assert_eq!(tid_pos, vec![true, false]);
+        let tid_dashed_upper = "550E8400-E29B-41D4-A716-446655440000";
+        let tid_lower_hex = "550e8400e29b41d4a716446655440000";
+        let tid_other = "11111111111111111111111111111111";
+        let span_set = TupleSubquerySet::from_rows_with_arity(
+            vec![
+                vec![JsonValue::String(tid_dashed_upper.into()), JsonValue::String("sp1".into())],
+                vec![JsonValue::String(tid_dashed_upper.into()), JsonValue::Null],
+            ],
+            Some(2),
+            tid_pos,
+        );
+        let span_hit = vec![JsonValue::String(tid_lower_hex.into()), JsonValue::String("sp1".into())];
+        let span_unknown = vec![JsonValue::String(tid_lower_hex.into()), JsonValue::String("sp2".into())];
+        let span_miss = vec![JsonValue::String(tid_other.into()), JsonValue::String("sp9".into())];
+        assert!(
+            !span_set.needs_coercible_non_null_scan(&span_hit, &lhs_span_expr, &ctx),
+            "spans (trace_id, span_id) must stay on O(1) hash path"
+        );
+        assert!(
+            !span_set.needs_coercible_non_null_scan(&span_miss, &lhs_span_expr, &ctx),
+            "spans (trace_id, span_id) miss must not trigger O(n*m) non_null_rows scan"
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(&lhs_span_expr, &JsonValue::Array(span_hit), &span_set, true, &ctx),
+            JsonValue::Bool(false)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(&lhs_span_expr, &JsonValue::Array(span_unknown), &span_set, true, &ctx),
+            JsonValue::Null
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(&lhs_span_expr, &JsonValue::Array(span_miss), &span_set, true, &ctx),
+            JsonValue::Bool(true)
+        );
+
+        // Int-vs-Int also stays strictly O(1).
+        let int_set = TupleSubquerySet::from_rows_with_arity(
+            vec![vec![JsonValue::Int(1), JsonValue::Int(2)]],
+            Some(2),
+            Vec::new(),
+        );
+        assert!(
+            !int_set.needs_coercible_non_null_scan(
+                &[JsonValue::Int(9), JsonValue::Int(9)],
+                &lhs_str_expr,
+                &ctx
+            ),
+            "Int-vs-Int tuple lookup must stay on the O(1) hash path"
+        );
+
+        // Cross-type String '1' vs Int 1 triggers coercible scan and matches accurately.
+        let mixed_lhs = vec![JsonValue::String("1".into()), JsonValue::Int(2)];
+        assert!(
+            int_set.needs_coercible_non_null_scan(&mixed_lhs, &lhs_str_expr, &ctx),
+            "String-vs-Int tuple lookup must enable coercible scan"
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(mixed_lhs),
+                &int_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+    }
+
+    #[test]
+    fn tuple_in_qctx_wired_for_dml_and_honours_cancel_outside_replicated_apply() {
+        struct TupleCancelHookGuard;
+        impl Drop for TupleCancelHookGuard {
+            fn drop(&mut self) {
+                TUPLE_SCAN_MID_CANCEL.with(|c| *c.borrow_mut() = None);
+            }
+        }
+
+        let dir = test_temp_dir("tuple_in_qctx_mid_scan");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE qt (id Int64, g Nullable(Int64), k Nullable(Int64), tag String) \
+             ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("CREATE TABLE qu (g Nullable(Int64), k Nullable(Int64)) ENGINE=MergeTree ORDER BY tuple()")
+            .unwrap();
+        let t_vals: Vec<String> = (1..=100i64)
+            .map(|i| format!("({i}, {i}, {}, 'orig')", i * 10))
+            .collect();
+        let u_vals: Vec<String> = (1..=400i64)
+            .map(|i| format!("({}, NULL)", i + 10_000))
+            .collect();
+        db.query(&format!("INSERT INTO qt VALUES {}", t_vals.join(", "))).unwrap();
+        db.query(&format!("INSERT INTO qu VALUES {}", u_vals.join(", "))).unwrap();
+
+        let run_mid_scan_cancel = |sql: &str| -> (Result<QueryResult>, usize) {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let seen = Arc::new(AtomicUsize::new(0));
+            TUPLE_SCAN_MID_CANCEL.with(|c| {
+                *c.borrow_mut() = Some((20, Arc::clone(&cancel), Arc::clone(&seen)));
+            });
+            let _guard = TupleCancelHookGuard;
+            // `cancel` is `false` on entry so entry-level `qctx.check()` passes; the hook
+            // flips `cancel` to `true` after 20 inner fallback iterations inside
+            // `eval_tuple_in_subquery`, proving cancellation fires MID-SCAN.
+            let res = db.query_with_cancel(sql, None, "default", Some(cancel));
+            (res, seen.load(AtomicOrdering::Relaxed))
+        };
+
+        // 1. Uncorrelated SELECT exercises `execute_select_leaf_inner` `extras.qctx` wiring.
+        let (sel_res, sel_iters) = run_mid_scan_cancel(
+            "SELECT id FROM qt WHERE (g, k) NOT IN (SELECT g, k FROM qu)",
+        );
+        assert!(sel_res.is_err(), "mid-scan cancel must abort uncorrelated SELECT");
+        assert!(
+            (20..=300).contains(&sel_iters),
+            "SELECT must abort mid-scan after trigger (got {sel_iters} inner iters)"
+        );
+
+        // 2. DELETE exercises `precompute_dml_subqueries` `extras.qctx` wiring with 0 partial deletes.
+        let (del_res, del_iters) = run_mid_scan_cancel(
+            "DELETE FROM qt WHERE (g, k) NOT IN (SELECT g, k FROM qu)",
+        );
+        assert!(del_res.is_err(), "mid-scan cancel must abort DELETE");
+        assert!(
+            (20..=300).contains(&del_iters),
+            "DELETE must abort mid-scan after trigger (got {del_iters} inner iters)"
+        );
+        let cnt_after_del = db.query("SELECT count(*) FROM qt").unwrap().rows[0][0].as_i64();
+        assert_eq!(cnt_after_del, Some(100), "cancelled DELETE must mutate 0 rows");
+
+        // 3. UPDATE exercises `precompute_dml_subqueries` `extras.qctx` wiring with 0 partial updates.
+        let (upd_res, upd_iters) = run_mid_scan_cancel(
+            "UPDATE qt SET tag = 'upd' WHERE (g, k) NOT IN (SELECT g, k FROM qu)",
+        );
+        assert!(upd_res.is_err(), "mid-scan cancel must abort UPDATE");
+        assert!(
+            (20..=300).contains(&upd_iters),
+            "UPDATE must abort mid-scan after trigger (got {upd_iters} inner iters)"
+        );
+        let upd_cnt = db
+            .query("SELECT count(*) FROM qt WHERE tag = 'upd'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64();
+        assert_eq!(upd_cnt, Some(0), "cancelled UPDATE must mutate 0 rows");
+
+        // 4. Inside replicated apply, mid-scan cancel flag MUST be ignored so replicas never diverge.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_TUPLE_IN_3VL,
+            );
+            let (repl_res, repl_iters) = run_mid_scan_cancel(
+                "UPDATE qt SET tag = 'repl' WHERE id <= 2 AND (g, k) NOT IN (SELECT g, k FROM qu)",
+            );
+            assert!(repl_res.is_ok(), "replicated apply must ignore cancel flag: {repl_res:?}");
+            assert!(repl_iters >= 400, "replicated apply completed full scan ({repl_iters} iters)");
+
+            // 5. SELECT leaves always carry `extras.qctx`; at level 2 the tuple IN scan must ignore
+            // an already-set cancel flag on the applying thread and on scoped pool workers.
+            let cancel = Arc::new(AtomicBool::new(true));
+            let ectx = EvalContext {
+                extras: Some(Box::new(EvalContextExtras {
+                    qctx: Some(QueryExecutionContext::new(None, 0, Some(Arc::clone(&cancel)))),
+                    ..EvalContextExtras::default()
+                })),
+                ..EvalContext::default()
+            };
+            let null_rows: Vec<Vec<JsonValue>> = (1..=400i64)
+                .map(|i| vec![JsonValue::Int(i + 10_000), JsonValue::Null])
+                .collect();
+            let tset = TupleSubquerySet::from_rows_with_arity(null_rows, Some(2), Vec::new());
+            let lhs = Expr::Function {
+                name: "TUPLE".into(),
+                args: vec![Expr::Column("g".into()), Expr::Column("k".into())],
+            };
+            let lhs_val = JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(10)]);
+            let on_caller = eval_tuple_in_subquery(&lhs, &lhs_val, &tset, true, &ectx);
+            assert!(
+                matches!(on_caller, JsonValue::Bool(true)),
+                "level-2 apply must finish the tuple IN scan on the caller: {on_caller:?}"
+            );
+            assert!(ectx.take_eval_error().is_none(), "no cancel error on the caller");
+            let caller_tid = std::thread::current().id();
+            let barrier = std::sync::Barrier::new(2);
+            let on_workers = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                (
+                    std::thread::current().id(),
+                    eval_tuple_in_subquery(&lhs, &lhs_val, &tset, true, &ectx),
+                )
+            });
+            assert!(
+                on_workers.iter().any(|(t, _)| *t != caller_tid),
+                "expected at least one task on a pool worker thread"
+            );
+            assert!(
+                on_workers.iter().all(|(_, v)| matches!(v, JsonValue::Bool(true))),
+                "level-2 apply must finish the tuple IN scan on pool workers: {on_workers:?}"
+            );
+            assert!(ectx.take_eval_error().is_none(), "no cancel error on pool workers");
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_by_window_and_distinct_rejection_follow_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ORDER_BY_WINDOW_EVAL};
+        let dir = test_temp_dir("apply_level_orderby_window");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE w_src (id Int64, v Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        // Inserted in id order (1, 10), (2, 30), (3, 20):
+        // - Ignoring unprojected window ORDER BY picks first 2 rows by table order: {1, 2} -> leaves [3].
+        // - Evaluating `row_number() OVER (ORDER BY v DESC)` picks top-2 by v DESC: {2, 3} -> leaves [1].
+        db.query("INSERT INTO w_src VALUES (1, 10), (2, 30), (3, 20)")
+            .unwrap();
+
+        let run_window_delete = |tbl: &str| {
+            db.query(&format!("CREATE TABLE {tbl} (id Int64) ENGINE=MergeTree ORDER BY id"))
+                .unwrap();
+            db.query(&format!("INSERT INTO {tbl} VALUES (1), (2), (3)"))
+                .unwrap();
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE id IN \
+                 (SELECT id FROM w_src ORDER BY row_number() OVER (ORDER BY v DESC) LIMIT 2)"
+            ))
+            .unwrap();
+        };
+        let remaining = |tbl: &str| -> Vec<i64> {
+            db.query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // 1. Unprojected window in ORDER BY + LIMIT follows LEVEL_ORDER_BY_WINDOW_EVAL.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            run_window_delete("tw_unstamped");
+        });
+        assert_eq!(remaining("tw_unstamped"), vec![3]);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL - 1);
+            run_window_delete("tw_below");
+        });
+        assert_eq!(remaining("tw_below"), vec![3]);
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 53, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL);
+            run_window_delete("tw_adopted");
+        });
+        assert_eq!(remaining("tw_adopted"), vec![1]);
+        run_window_delete("tw_direct");
+        assert_eq!(remaining("tw_direct"), vec![1]);
+
+        // 2. Widened projection window detection (e.g. `BETWEEN` wrapping `row_number() OVER`)
+        // ALSO follows LEVEL_ORDER_BY_WINDOW_EVAL: below level 2 `row_number()` is not collected
+        // -> evaluates to NULL -> `if(NULL, id, -1)` yields -1 -> leaves [1, 2, 3]; at level 2
+        // and direct queries it evaluates `row_number()` -> deletes {2, 3} -> leaves [1].
+        let run_between_proj_delete = |tbl: &str| {
+            db.query(&format!("CREATE TABLE {tbl} (id Int64) ENGINE=MergeTree ORDER BY id"))
+                .unwrap();
+            db.query(&format!("INSERT INTO {tbl} VALUES (1), (2), (3)"))
+                .unwrap();
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE id IN \
+                 (SELECT if(row_number() OVER (ORDER BY v DESC) BETWEEN 1 AND 2, id, -1) FROM w_src)"
+            ))
+            .unwrap();
+        };
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 56, || {
+            run_between_proj_delete("tb_unstamped");
+        });
+        assert_eq!(remaining("tb_unstamped"), vec![1, 2, 3]);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 57, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL - 1);
+            run_between_proj_delete("tb_below");
+        });
+        assert_eq!(remaining("tb_below"), vec![1, 2, 3]);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 58, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL);
+            run_between_proj_delete("tb_adopted");
+        });
+        assert_eq!(remaining("tb_adopted"), vec![1]);
+        run_between_proj_delete("tb_direct");
+        assert_eq!(remaining("tb_direct"), vec![1]);
+
+        // 3. SELECT DISTINCT ... ORDER BY <unprojected window> rejection follows the apply level.
+        db.query("CREATE TABLE tw_dist (id Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO tw_dist VALUES (1), (2), (3)").unwrap();
+        let distinct_del = "DELETE FROM tw_dist WHERE id IN \
+            (SELECT DISTINCT id FROM w_src ORDER BY row_number() OVER (ORDER BY v DESC))";
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 54, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL - 1);
+            db.query(distinct_del)
+                .expect("below-level replicated apply must keep pre-change acceptance");
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 55, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL);
+            let err = db
+                .query(distinct_del)
+                .expect_err("adopted apply level must reject DISTINCT with unprojected window ORDER BY");
+            assert!(
+                err.to_string()
+                    .contains("for SELECT DISTINCT, ORDER BY expressions must appear in select list"),
+                "{err}"
+            );
+        });
+        let err = db
+            .query(distinct_del)
+            .expect_err("direct DML must reject DISTINCT with unprojected window ORDER BY");
+        assert!(
+            err.to_string()
+                .contains("for SELECT DISTINCT, ORDER BY expressions must appear in select list"),
+            "{err}"
+        );
+
+        // 4. Nested window deduplication follows LEVEL_ORDER_BY_WINDOW_EVAL:
+        //    collected as [S, R, S], level 1 runs S twice (second pass sees R -> 6);
+        //    level 2 / direct deduplicates so S runs once before R (NULL).
+        let nested_sql = "SELECT id, sum(row_number() OVER (ORDER BY v DESC)) OVER () AS s1, \
+            row_number() OVER (ORDER BY v DESC) AS rn, \
+            sum(row_number() OVER (ORDER BY v DESC)) OVER () AS s2 FROM w_src";
+        let run_nested = || -> Vec<Option<i64>> {
+            let mut rows = db.query(nested_sql).unwrap().rows;
+            rows.sort_by_key(|r| r.first().and_then(|v| v.as_i64()).unwrap_or(0));
+            rows.into_iter()
+                .map(|r| r.get(1).and_then(|v| v.as_i64()))
+                .collect()
+        };
+        let nested_l1 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 56, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL - 1);
+            run_nested()
+        });
+        let nested_l2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 57, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL);
+            run_nested()
+        });
+        assert_eq!(nested_l1, vec![Some(6), Some(6), Some(6)]);
+        assert_eq!(nested_l2, vec![None, None, None]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_subquery_empty_set_short_circuits_before_eval_lhs() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        let dir = test_temp_dir("empty_in_subquery_lazy_lhs");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE empty_y (y Int64) ENGINE=MergeTree ORDER BY y")
+            .unwrap();
+        db.query("CREATE TABLE non_empty_y (y Int64) ENGINE=MergeTree ORDER BY y")
+            .unwrap();
+        db.query("INSERT INTO non_empty_y VALUES (1)").unwrap();
+
+        let run_empty_not_in = |tbl: &str| {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, w Int64, ts Int64) ENGINE=MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, 0, 1000), (2, 0, 2000)"
+            ))
+            .unwrap();
+            // `time_bucket(w, ts)` with column `w = 0` errors at runtime if evaluated; empty
+            // subquery MUST short-circuit to `NOT IN () => TRUE` before evaluating LHS!
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE time_bucket(w, ts) NOT IN (SELECT y FROM empty_y)"
+            ))
+            .unwrap();
+            db.query(&format!("SELECT count(*) FROM {tbl}"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+        };
+
+        // Direct, below-level, and adopted replicated apply all preserve empty-set-before-LHS order.
+        assert_eq!(run_empty_not_in("el_direct"), Some(0));
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 61, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_eq!(run_empty_not_in("el_below"), Some(0));
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 62, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_eq!(run_empty_not_in("el_adopted"), Some(0));
+        });
+
+        // Positive control: against a non-empty subquery, `time_bucket(w, ts)` IS evaluated and errors.
+        db.query("CREATE TABLE el_non_empty (id Int64, w Int64, ts Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO el_non_empty VALUES (1, 0, 1000)")
+            .unwrap();
+        let err = db
+            .query("DELETE FROM el_non_empty WHERE time_bucket(w, ts) NOT IN (SELECT y FROM non_empty_y)")
+            .expect_err("non-empty subquery must evaluate time_bucket(w, ts) and fail on w=0");
+        assert!(
+            err.to_string()
+                .contains("time_bucket width must be a positive integer in milliseconds"),
+            "{err}"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Inside a Multi-Raft entry or migration guard, `TRAJECTORY` reads (both policy-free and
+    /// RLS-scoped) follow the entry's apply level (`LEVEL_TRAJECTORY_PREFILTER_ORDER`), including
+    /// when evaluated on scoped pool helper threads. Below level 2 they keep the earlier segment,
+    /// FST, >64-filter fast-path, and RLS-visibility semantics without changing unrelated level-2
+    /// gates on pool workers; directly or at level 2 they scope `TRAJECTORY` strictly to
+    /// RLS-visible spans, evaluate `TRAJECTORY` before span-level pruning, and fall back from the
+    /// fast path when a query has more than 64 distinct name filters.
+    #[test]
+    fn trajectory_prefilter_order_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TRAJECTORY_PREFILTER_ORDER};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+
+        let dir = test_temp_dir("apply_level_traj_prefilter");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE ROLE ta").unwrap();
+        db.query("CREATE ROLE tt").unwrap();
+        for role in ["ta", "tt"] {
+            db.query(&format!("GRANT SELECT ON spans TO {role}"))
+                .unwrap();
+            db.query(&format!("GRANT SELECT ON traces TO {role}"))
+                .unwrap();
+        }
+        db.query("CREATE POLICY ta_p ON spans FOR ta USING (project_id = 'A')")
+            .unwrap();
+        db.query("CREATE POLICY tt_p ON spans FOR tt USING (tenant_id = 'A')")
+            .unwrap();
+        db.query("GRANT SELECT ON traj_dml_targets TO tt").unwrap();
+        db.query("GRANT INSERT, DELETE ON * TO tt").unwrap();
+        db.query_as_role(
+            "CREATE TABLE traj_dml_targets (trace_id String) ENGINE=MergeTree ORDER BY trace_id",
+            Some("tt"),
+        )
+        .unwrap();
+
+        let tid = TraceId([0x91; 16]);
+        let base_ns = 1_700_000_000_000_000_000u64;
+        // Segment 1: middle TOOL span with empty model, no "plan" text, and hidden project/tenant 'B'.
+        let mut tool_span = Span {
+            trace_id: tid,
+            span_id: SpanId([2; 8]),
+            step_index: 1,
+            start_ns: base_ns + 10_000_000,
+            end_ns: base_ns + 11_000_000,
+            kind: SpanKind::Tool,
+            name: "payroll-export".into(),
+            tool_name: "payroll-export".into(),
+            status: SpanStatus::Error,
+            ..Default::default()
+        };
+        tool_span
+            .attributes
+            .insert("project_id".into(), JsonValue::String("B".into()));
+        tool_span
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.ingest_span(tool_span).unwrap();
+        db.flush().unwrap();
+
+        // Segment 2: outer LLM spans with model='gpt-4', name='plan'/'summarize', and project/tenant 'A'.
+        let mut llm1 = Span {
+            trace_id: tid,
+            span_id: SpanId([1; 8]),
+            step_index: 0,
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000,
+            kind: SpanKind::Llm,
+            name: "plan".into(),
+            model: "gpt-4".into(),
+            output_text: "plan-out".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        llm1.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        llm1.attributes
+            .insert("tenant_id".into(), JsonValue::String("A".into()));
+        let mut llm2 = Span {
+            trace_id: tid,
+            span_id: SpanId([3; 8]),
+            step_index: 2,
+            start_ns: base_ns + 20_000_000,
+            end_ns: base_ns + 21_000_000,
+            kind: SpanKind::Llm,
+            name: "summarize".into(),
+            model: "gpt-4".into(),
+            output_text: "sum-out".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        llm2.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        llm2.attributes
+            .insert("tenant_id".into(), JsonValue::String("A".into()));
+        db.ingest_spans(vec![llm1, llm2]).unwrap();
+        db.flush().unwrap();
+
+        // (1) Fast path (admin): model='gpt-4' prunes Segment 1 at level 1 -> 2 rows; direct/level 2 -> 0.
+        let sql_fast_seg =
+            "SELECT span_id FROM spans WHERE model = 'gpt-4' AND TRAJECTORY 'LLM -> LLM'";
+        // (2) Standard path (admin, output_text projection): FST SEARCH_TEXT('plan') prunes
+        // Segment 1 before trajectory matching at level 1 -> 0 rows; direct/level 2 -> 1 row.
+        let sql_std_fst = "SELECT span_id, output_text FROM spans WHERE SEARCH_TEXT('plan') AND TRAJECTORY 'LLM -> TOOL -> LLM'";
+        // (3) Fast path (admin) with 65 distinct step name filters (>64): at level 1 the spans
+        // fast path skips `fast_traj_fallback` and continues with an unpopulated
+        // `ctx.trajectory_traces` -> 0; directly and at level 2 `fast_traj_fallback` routes into
+        // the deferred matcher which evaluates `LLM(plan)` across the trace -> 3.
+        let mut or_terms = vec!["TRAJECTORY 'LLM(plan)'".to_string()];
+        for i in 1..=64 {
+            or_terms.push(format!("TRAJECTORY 'TOOL(filter_{i})'"));
+        }
+        let sql_many_filters = format!(
+            "SELECT count() FROM spans WHERE {}",
+            or_terms.join(" OR ")
+        );
+        // (4) RLS role `ta` (promoted project_id='A' on `traces`, where `dev` did not inject
+        // `project_id` into `stmt.where_clause`) and `tt` (non-promoted tenant_id='A' on `spans`):
+        // at level 1 replicated apply keeps earlier unfiltered matcher (sees hidden TOOL(payroll)
+        // -> 1 trace for `ta`, 2 spans for `tt`); directly and at level 2 hidden TOOL(payroll) is
+        // masked -> 0 rows for both.
+        let sql_rls_hidden_traces =
+            "SELECT trace_id FROM traces WHERE TRAJECTORY 'TOOL(payroll)'";
+        let sql_rls_hidden_spans =
+            "SELECT span_id FROM spans WHERE TRAJECTORY 'TOOL(payroll)'";
+
+        type TrajSuiteResult = (usize, usize, i64, usize, usize);
+        let eval_suite = || -> TrajSuiteResult {
+            let r1 = db.query(sql_fast_seg).unwrap().rows.len();
+            let r2 = db.query(sql_std_fst).unwrap().rows.len();
+            let r3 = db.query(&sql_many_filters).unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            let r4_ta = db
+                .query_as_role(sql_rls_hidden_traces, Some("ta"))
+                .unwrap()
+                .rows
+                .len();
+            let r5_tt = db
+                .query_as_role(sql_rls_hidden_spans, Some("tt"))
+                .unwrap()
+                .rows
+                .len();
+            (r1, r2, r3, r4_ta, r5_tt)
+        };
+        // Unrelated level-2 gate check (regex adjacent-empty-match skip): pool helper threads must
+        // keep their baseline `dev` behaviour (`["aaa", "", ""]`), proving only the dedicated
+        // PR-#74 trajectory worker flag is forwarded.
+        let direct_regex = vec!["aaa".to_string(), String::new(), String::new()];
+        let eval_on_real_helper = || -> TrajSuiteResult {
+            let helper_ran = std::sync::atomic::AtomicBool::new(false);
+            let helper_result: std::sync::Mutex<Option<TrajSuiteResult>> =
+                std::sync::Mutex::new(None);
+            let _ = crate::query::morsel::run_scoped_map(4, 4, |_| {
+                if crate::query::morsel::in_scoped_pool_worker() {
+                    let res = eval_suite();
+                    assert_eq!(
+                        extract_regex_matches("aaa-b", "(a*)", usize::MAX),
+                        direct_regex,
+                        "unrelated level-2 regex gate must stay unchanged on pool workers"
+                    );
+                    *helper_result.lock().unwrap() = Some(res);
+                    helper_ran.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !helper_ran.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            });
+            assert!(
+                helper_ran.load(std::sync::atomic::Ordering::Acquire),
+                "expected at least one real scoped pool helper thread to execute"
+            );
+            helper_result.into_inner().unwrap().unwrap()
+        };
+
+        let modern = (0usize, 1usize, 3i64, 0usize, 0usize);
+        let legacy = (2usize, 0usize, 0i64, 1usize, 2usize);
+
+        // Outside any entry: updated semantics on main thread and real pool helper thread.
+        assert_eq!(eval_suite(), modern, "direct read");
+        assert_eq!(eval_on_real_helper(), modern, "direct read on pool helper");
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || {
+            assert_eq!(eval_suite(), legacy, "unstamped entry keeps level-1 semantics");
+            assert_eq!(
+                eval_on_real_helper(),
+                legacy,
+                "unstamped entry on pool helper keeps level-1 semantics"
+            );
+            {
+                let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
+                assert_eq!(eval_suite(), legacy, "level 1 keeps earlier semantics");
+                assert_eq!(
+                    eval_on_real_helper(),
+                    legacy,
+                    "level 1 on pool helper keeps earlier semantics"
+                );
+            }
+            {
+                let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
+                assert_eq!(eval_suite(), modern, "level 2 adopts updated semantics");
+                assert_eq!(
+                    eval_on_real_helper(),
+                    modern,
+                    "level 2 on pool helper adopts updated semantics"
+                );
+            }
+        });
+
+        // Migration guard outside Raft also keeps level-1 semantics on main thread and pool helper.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(eval_suite(), legacy, "migration guard keeps level-1 semantics");
+            assert_eq!(
+                eval_on_real_helper(),
+                legacy,
+                "migration guard on pool helper keeps level-1 semantics"
+            );
+        }
+
+        // End-to-end replicated DML subquery as RLS role `tt`:
+        // Level 1 matches hidden TOOL(payroll) and deletes the target row (identical to dev);
+        // level 2 / direct masks hidden TOOL(payroll) and preserves the target row.
+        let tid_hex = tid.to_hex();
+        let seed_target = || {
+            db.query("DELETE FROM traj_dml_targets WHERE 1 = 1").unwrap();
+            db.query(&format!(
+                "INSERT INTO traj_dml_targets VALUES ('{tid_hex}')"
+            ))
+            .unwrap();
+        };
+        let remaining_targets = || -> usize {
+            db.query("SELECT trace_id FROM traj_dml_targets")
+                .unwrap()
+                .rows
+                .len()
+        };
+        let dml_sql = "DELETE FROM traj_dml_targets WHERE trace_id IN (SELECT trace_id FROM spans WHERE TRAJECTORY 'TOOL(payroll)')";
+
+        seed_target();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
+            db.query_as_role_replicated_apply(dml_sql, Some("tt")).unwrap();
+        });
+        assert_eq!(
+            remaining_targets(),
+            0,
+            "level-1 replicated DML subquery as tt keeps prior visibility semantics"
+        );
+
+        seed_target();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
+            db.query_as_role_replicated_apply(dml_sql, Some("tt")).unwrap();
+        });
+        assert_eq!(
+            remaining_targets(),
+            1,
+            "level-2 replicated DML subquery as tt scopes TRAJECTORY to visible spans"
+        );
+
+        seed_target();
+        db.query_as_role(dml_sql, Some("tt")).unwrap();
+        assert_eq!(
+            remaining_targets(),
+            1,
+            "direct DML subquery as tt scopes TRAJECTORY to visible spans"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vj_bool_expr_empty_in_list_handles_null_across_all_evaluators() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        use crate::storage::custom_tables::{CtJoinTileBatch, CtJoinTileCol, CtTypedCol, CtTypedColumnarTable};
+        let mk_empty = |negated: bool| VjBoolExpr::InList {
+            col: VjColRef { rel: 0, col: 0 },
+            ints: None,
+            floats: None,
+            strs: None,
+            bools: None,
+            has_null: false,
+            negated,
+        };
+        let empty_in = mk_empty(false);
+        let empty_not_in = mk_empty(true);
+
+        let tables = [CtTypedColumnarTable {
+            row_count: 1,
+            cols: vec![CtTypedCol::Int64 {
+                vals: vec![0],
+                nulls: Some(vec![1u8]),
+            }],
+        }];
+        let tile_cols = [CtJoinTileCol::Int64 {
+            vals: &[0],
+            nulls: Some(&[1u8]),
+        }];
+        let tile = CtJoinTileBatch {
+            row_count: 1,
+            cols: &tile_cols,
+        };
+
+        // Direct queries and adopted replicated apply (>= LEVEL_TUPLE_IN_3VL): exact 3VL on NULL.
+        let assert_strict_3vl = || {
+            assert_eq!(empty_in.eval_on_str_val(None), Some(false));
+            assert_eq!(empty_not_in.eval_on_str_val(None), Some(true));
+            assert_eq!(empty_in.eval_3vl(&tables, &[0]), Some(false));
+            assert_eq!(empty_not_in.eval_3vl(&tables, &[0]), Some(true));
+            assert_eq!(empty_in.eval_3vl_streaming(0, &tile, &[None], &[0]), Some(false));
+            assert_eq!(empty_not_in.eval_3vl_streaming(0, &tile, &[None], &[0]), Some(true));
+            assert!(!eval_single_rel_bool_pred(&empty_in, &tables[0], 0));
+            assert!(eval_single_rel_bool_pred(&empty_not_in, &tables[0], 0));
+        };
+        assert_strict_3vl();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 71, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_strict_3vl();
+        });
+
+        // Replicated apply below LEVEL_TUPLE_IN_3VL preserves pre-change `None` behavior on NULL.
+        let assert_legacy_null = || {
+            assert_eq!(empty_in.eval_on_str_val(None), None);
+            assert_eq!(empty_not_in.eval_on_str_val(None), None);
+            assert_eq!(empty_in.eval_3vl(&tables, &[0]), None);
+            assert_eq!(empty_not_in.eval_3vl(&tables, &[0]), None);
+            assert_eq!(empty_in.eval_3vl_streaming(0, &tile, &[None], &[0]), None);
+            assert_eq!(empty_not_in.eval_3vl_streaming(0, &tile, &[None], &[0]), None);
+            assert!(!eval_single_rel_bool_pred(&empty_in, &tables[0], 0));
+            assert!(!eval_single_rel_bool_pred(&empty_not_in, &tables[0], 0));
+        };
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 72, assert_legacy_null);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 73, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_legacy_null();
+        });
+    }
+
+    #[test]
+    fn parallel_ctseg_join_agg_empty_not_in_respects_apply_level_on_worker_threads() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        use crate::storage::custom_tables::{BulkColumnInput, with_ct_worker_cap_for_test};
+
+        // 1. Scoped worker pool threads must inherit the caller's apply-level and
+        //    replicated-apply context (matching direct thread evaluation). Use a 2-thread
+        //    barrier across 2 tasks so a separate pool worker thread MUST participate rather
+        //    than the caller running all tasks inline.
+        let caller_tid = std::thread::current().id();
+        let assert_worker_flags = |expected_legacy: bool, expected_replicated_ctx: bool| {
+            let barrier = std::sync::Barrier::new(2);
+            let res = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                (
+                    std::thread::current().id(),
+                    legacy_tuple_in_apply(),
+                    crate::cluster::apply_level::capture_apply_context().is_active(),
+                    crate::cluster::apply_level::replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_ORDER_BY_WINDOW_EVAL,
+                    ),
+                )
+            });
+            assert!(
+                res.iter().any(|&(tid, _, _, _)| tid != caller_tid),
+                "expected at least one task to execute on a pool worker thread"
+            );
+            for &(tid, got_legacy, got_repl, got_unrelated_gate) in &res {
+                assert_eq!(got_legacy, expected_legacy);
+                assert_eq!(got_repl, expected_replicated_ctx);
+                if tid != caller_tid {
+                    assert!(
+                        !got_unrelated_gate,
+                        "pool worker must NOT inherit CURRENT_APPLY_LEVEL or generic replicated-apply state"
+                    );
+                }
+            }
+        };
+        assert_worker_flags(false, false);
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_worker_flags(true, true);
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_worker_flags(false, false);
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {
+            assert_worker_flags(true, true);
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_worker_flags(true, true);
+        });
+
+        // 2. End-to-end parallel multi-segment ctseg join+agg path with an empty `NOT IN` over
+        //    NULL (`VjBoolExpr::InList` evaluated on worker threads inside `scan_segment_tiles_for_join`).
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_parallel_ctseg_inlist_lvl_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE pj_fact (id Int64, x Nullable(Int64)) ENGINE = MergeTree() ORDER BY id",
+        )
+        .unwrap();
+        db.query("CREATE TABLE pj_dim (id Int64, z Int64) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE pj_empty (y Int64) ENGINE = MergeTree() ORDER BY y")
+            .unwrap();
+
+        // 6 flushed segments of 16 rows (96 rows total), every `x` NULL, joining 16 unique dim rows.
+        // With `ct_worker_cap = 2`, `active_segs.len() (6) > max_workers (2)` forces Mode 1 parallel
+        // multi-segment streaming across `ScopedWorkerPool` worker threads.
+        let seg_rows = 16usize;
+        for _ in 0..6usize {
+            let ids: Vec<i64> = (0..seg_rows as i64).collect();
+            let xs: Vec<i64> = vec![0i64; seg_rows];
+            let x_nulls: Vec<u8> = vec![0xFFu8; seg_rows.div_ceil(8)];
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "pj_fact",
+                    seg_rows,
+                    vec![
+                        (
+                            "id".into(),
+                            BulkColumnInput::Int64 {
+                                values: ids,
+                                null_bm: None,
+                            },
+                        ),
+                        (
+                            "x".into(),
+                            BulkColumnInput::Int64 {
+                                values: xs,
+                                null_bm: Some(x_nulls),
+                            },
+                        ),
+                    ],
+                )
+                .unwrap();
+        }
+        db.custom_tables()
+            .ingest_columnar_segment_no_wal(
+                "pj_dim",
+                seg_rows,
+                vec![
+                    (
+                        "id".into(),
+                        BulkColumnInput::Int64 {
+                            values: (0..seg_rows as i64).collect(),
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "z".into(),
+                        BulkColumnInput::Int64 {
+                            values: vec![0i64; seg_rows],
+                            null_bm: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let sql = "SELECT count(*) FROM pj_fact f INNER JOIN pj_dim d ON f.id = d.id \
+                   WHERE f.x NOT IN (SELECT y FROM pj_empty) OR d.z = 999";
+
+        let run_parallel_count = || -> i64 {
+            let res = with_ct_worker_cap_for_test(2, || db.query(sql).unwrap());
+            let (mode, max_workers, seg_workers) =
+                db.custom_tables().last_join_scan_fanout("pj_fact").unwrap();
+            assert_eq!(mode, 1, "expected parallel Mode 1 multi-segment streaming join");
+            assert!(
+                max_workers >= 2 && seg_workers >= 2,
+                "expected >= 2 worker threads in parallel join scan, got ({mode}, {max_workers}, {seg_workers})"
+            );
+            res.rows[0][0].as_i64().unwrap()
+        };
+
+        // Direct query: strict 3VL (`NULL NOT IN ()` is TRUE -> all 96 rows match).
+        assert_eq!(run_parallel_count(), 96);
+
+        // Migration / unstamped replicated apply (`ReplicatedApplyGuard`): worker threads must
+        // keep pre-change level-1 behavior (`NULL NOT IN ()` -> UNKNOWN -> 0 rows).
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(run_parallel_count(), 0);
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_eq!(run_parallel_count(), 96);
+        }
+
+        // Multi-Raft entry below LEVEL_TUPLE_IN_3VL: worker threads keep level-1 behavior (0 rows).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 82, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_eq!(run_parallel_count(), 0);
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eval_agg_expr_in_subquery_and_expr_list_respect_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+
+        // 1. Direct `eval_agg_expr` parity for `Expr::NotInSubquery` on an empty global group
+        //    and on a non-empty group with an aggregate LHS (`HAVING` / projection).
+        let parsed = crate::query::parser::parse_query(
+            "SELECT max(g) NOT IN (SELECT y FROM sub_t) FROM t",
+        )
+        .unwrap();
+        let (not_in_expr, subq_key) = match parsed {
+            Statement::Select(sel) => match sel.projections.into_iter().next().unwrap() {
+                SelectItem::Expr { expr, .. } => {
+                    let key = match &expr {
+                        Expr::NotInSubquery { subquery, .. } => format!("{subquery:?}"),
+                        other => panic!("expected NotInSubquery, got {other:?}"),
+                    };
+                    (expr, key)
+                }
+                other => panic!("expected Expr projection, got {other:?}"),
+            },
+            other => panic!("expected Select, got {other:?}"),
+        };
+
+        let projected = RowMap::new();
+        let mut empty_ctx = EvalContext::default();
+        empty_ctx.in_subqueries.insert(subq_key.clone(), HashSet::new());
+
+        // Zero-row global group: direct & level 2 return Bool(true); level 1 / ReplicatedApplyGuard
+        // fall back to `group.first().map(...).unwrap_or(Null)` -> Null.
+        assert_eq!(
+            eval_agg_expr(&not_in_expr, &[], &projected, &empty_ctx, None).unwrap(),
+            JsonValue::Bool(true)
+        );
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                eval_agg_expr(&not_in_expr, &[], &projected, &empty_ctx, None).unwrap(),
+                JsonValue::Null
+            );
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_eq!(
+                eval_agg_expr(&not_in_expr, &[], &projected, &empty_ctx, None).unwrap(),
+                JsonValue::Bool(true)
+            );
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 83, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_eq!(
+                eval_agg_expr(&not_in_expr, &[], &projected, &empty_ctx, None).unwrap(),
+                JsonValue::Null
+            );
+        });
+
+        // Non-empty group with aggregate LHS `max(g) NOT IN {2}`:
+        // direct & level 2 evaluate `max(g) = 1` -> `1 NOT IN {2}` -> Bool(true);
+        // level 1 falls back to row-level `eval_expr` where `max(g)` is NULL -> Null.
+        let mut nonempty_ctx = EvalContext::default();
+        let mut sub_set = HashSet::new();
+        sub_set.insert(TypedGroupKey::Int(2));
+        nonempty_ctx.in_subqueries.insert(subq_key, sub_set);
+        let mut row = RowMap::new();
+        row.insert("g".into(), JsonValue::Int(1));
+        let group = [&row];
+        assert_eq!(
+            eval_agg_expr(&not_in_expr, &group, &projected, &nonempty_ctx, None).unwrap(),
+            JsonValue::Bool(true)
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 84, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_eq!(
+                eval_agg_expr(&not_in_expr, &group, &projected, &nonempty_ctx, None).unwrap(),
+                JsonValue::Null
+            );
+        });
+
+        // 2. End-to-end SQL `HAVING` and projection `__NOT_IN_EXPR_LIST__` and tuple `NOT IN (subquery)`.
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_eval_agg_in_lvl_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE agg_t (g Int64, k Nullable(Int64)) ENGINE = MergeTree() ORDER BY g")
+            .unwrap();
+        db.query("CREATE TABLE agg_u (g Int64, k Nullable(Int64)) ENGINE = MergeTree() ORDER BY g")
+            .unwrap();
+        db.query("INSERT INTO agg_t VALUES (1, 10), (1, 20), (2, NULL)")
+            .unwrap();
+        db.query("INSERT INTO agg_u VALUES (1, NULL)").unwrap();
+
+        let having_expr_list_sql =
+            "SELECT g FROM agg_t GROUP BY g HAVING (max(g), max(k)) NOT IN ((1, NULL), (9, 9)) ORDER BY g ASC";
+        let proj_expr_list_sql =
+            "SELECT g, (max(g), max(k)) NOT IN ((1, NULL), (9, 9)) FROM agg_t GROUP BY g ORDER BY g ASC";
+        let having_subq_sql =
+            "SELECT g FROM agg_t GROUP BY g HAVING (max(g), max(k)) NOT IN (SELECT g, k FROM agg_u) ORDER BY g ASC";
+
+        // Direct query & level 2: group 1 `(1, 20)` is UNKNOWN (dropped in HAVING, Null in projection);
+        // group 2 `(2, NULL)` differs on col 1 (`2 != 1`) -> Bool(true).
+        let assert_level2_sql = || {
+            assert_eq!(
+                db.query(having_expr_list_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(2)]]
+            );
+            assert_eq!(
+                db.query(proj_expr_list_sql).unwrap().rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Null],
+                    vec![JsonValue::Int(2), JsonValue::Bool(true)],
+                ]
+            );
+            assert_eq!(
+                db.query(having_subq_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(2)]]
+            );
+        };
+        assert_level2_sql();
+
+        // Level 1 & ReplicatedApplyGuard: falls back to pre-change `eval_agg_expr` `_ =>` behavior
+        // where both groups evaluate to Bool(true).
+        let assert_level1_sql = || {
+            assert_eq!(
+                db.query(having_expr_list_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+            );
+            assert_eq!(
+                db.query(proj_expr_list_sql).unwrap().rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Bool(true)],
+                    vec![JsonValue::Int(2), JsonValue::Bool(true)],
+                ]
+            );
+            assert_eq!(
+                db.query(having_subq_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+            );
+        };
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_level1_sql();
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_level2_sql();
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 85, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_level1_sql();
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_extract_double_precision_coercion_respects_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOUBLE_PRECISION_JSON_COERCE};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_json_extract_dp_lvl_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+
+        let sql_dp = r#"SELECT JSONExtract('{"x":"3.5","bad":"abc"}', 'x', 'DOUBLE PRECISION'),
+                               JSONExtract('{"x":"3.5","bad":"abc"}', 'bad', 'DOUBLE PRECISION'),
+                               JSONExtract('{"x":"3.5"}', 'x', 'Nullable(DOUBLE PRECISION)'),
+                               JSONExtractKeysAndValues('{"a":"1.5"}', 'DOUBLE PRECISION'),
+                               JSONExtract('{"x":"3.5"}', 'x', 'DOUBLE')"#;
+
+        let assert_level2 = || {
+            assert_eq!(
+                db.query(sql_dp).unwrap().rows,
+                vec![vec![
+                    JsonValue::Float(3.5),
+                    JsonValue::Null,
+                    JsonValue::Float(3.5),
+                    JsonValue::Array(vec![JsonValue::Array(vec![
+                        JsonValue::String("a".into()),
+                        JsonValue::Float(1.5),
+                    ])]),
+                    JsonValue::Float(3.5),
+                ]]
+            );
+        };
+        let assert_level1 = || {
+            assert_eq!(
+                db.query(sql_dp).unwrap().rows,
+                vec![vec![
+                    JsonValue::String("3.5".into()),
+                    JsonValue::String("abc".into()),
+                    JsonValue::String("3.5".into()),
+                    JsonValue::Array(vec![JsonValue::Array(vec![
+                        JsonValue::String("a".into()),
+                        JsonValue::String("1.5".into()),
+                    ])]),
+                    JsonValue::Float(3.5),
+                ]]
+            );
+        };
+
+        // Direct query: coerces 'DOUBLE PRECISION' to Float.
+        assert_level2();
+
+        // Migration / ReplicatedApplyGuard: passes 'DOUBLE PRECISION' through unchanged
+        // until LEVEL_DOUBLE_PRECISION_JSON_COERCE is adopted.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_level1();
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_DOUBLE_PRECISION_JSON_COERCE);
+            assert_level2();
+        }
+
+        // Unstamped and level-1 Multi-Raft entries keep pre-change passthrough behavior.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 86, || {
+            assert_level1();
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_DOUBLE_PRECISION_JSON_COERCE - 1);
+            assert_level1();
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     /// TRA-337: the `VecPred` copy of a `MATCHES` / `SIMILAR TO` hit set is charged to the query
     /// memory budget, except while a replicated log entry is applied.
@@ -106836,6 +120393,891 @@ mod tests {
         assert!(!replicated_write_reads_masked_media_track_stats(&db, &missing_refresh, None).unwrap());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_u128_i128_div_to_f64_is_ieee754_correctly_rounded() {
+        let two53 = 1u128 << 53;
+        // Mean of (2^53 + 1) and (2^53 + 2) is 2^53 + 1.5 -> rounds up to 2^53 + 2 (NOT 2^53).
+        assert_eq!(
+            exact_u128_div_to_f64(2 * two53 + 3, 2).to_bits(),
+            ((two53 + 2) as f64).to_bits()
+        );
+        // Ties-to-even: (2^53 + 1) / 2 = 2^52 + 0.5 -> 2^52 (even).
+        assert_eq!(
+            exact_u128_div_to_f64(two53 + 1, 2).to_bits(),
+            ((1u128 << 52) as f64).to_bits()
+        );
+        // Ties-to-even: (2^53 + 3) / 2 = 2^52 + 1.5 -> 2^52 + 2 (even).
+        assert_eq!(
+            exact_u128_div_to_f64(two53 + 3, 2).to_bits(),
+            (((1u128 << 52) + 2) as f64).to_bits()
+        );
+        // Fractional exact rounding: 1/3 matches IEEE-754 1.0_f64 / 3.0_f64.
+        assert_eq!(exact_u128_div_to_f64(1, 3).to_bits(), (1.0f64 / 3.0f64).to_bits());
+        assert_eq!(exact_i128_div_to_f64(-1, 3).to_bits(), (-1.0f64 / 3.0f64).to_bits());
+        // Signed negative mean of -(2^53 + 1) and -(2^53 + 2) -> -(2^53 + 2).
+        assert_eq!(
+            exact_i128_div_to_f64(-((2 * two53 + 3) as i128), 2).to_bits(),
+            (-((two53 + 2) as f64)).to_bits()
+        );
+        // Zero and i128::MIN never overflow.
+        assert_eq!(exact_u128_div_to_f64(0, 7), 0.0);
+        assert_eq!(
+            exact_i128_div_to_f64(i128::MIN, 2).to_bits(),
+            (-((1u128 << 126) as f64)).to_bits()
+        );
+    }
+
+    #[test]
+    fn cooperative_limits_propagate_to_scoped_workers_and_skip_replicated_apply() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let qctx = QueryExecutionContext::new(None, 64 * 1024 * 1024, Some(Arc::clone(&cancel)));
+        let eval_ctx = EvalContext::default();
+        let _guard = ActiveQueryExecCtxGuard::enter(&qctx);
+
+        assert!(check_active_query_limits().is_ok());
+        assert!(crate::storage::custom_tables::ct_query_check().is_ok());
+        assert!(agg_row_check(0, &eval_ctx, Some(&qctx)).is_ok());
+        assert!(eval_ctx.check_limits());
+
+        cancel.store(true, AtomicOrdering::Release);
+        assert!(matches!(
+            check_active_query_limits(),
+            Err(DbError::QueryCancelled(_))
+        ));
+        assert!(matches!(
+            crate::storage::custom_tables::ct_query_check(),
+            Err(DbError::QueryCancelled(_))
+        ));
+        assert!(matches!(
+            agg_row_check(0, &eval_ctx, Some(&qctx)),
+            Err(DbError::QueryCancelled(_))
+        ));
+
+        // Synchronize two concurrent tasks with a 2-thread barrier so at least one task is
+        // guaranteed to execute on a non-caller helper thread of `ScopedWorkerPool` (removing
+        // worker propagation fails this test deterministically).
+        let caller_tid = std::thread::current().id();
+        let barrier = std::sync::Barrier::new(2);
+        let worker_res = crate::query::morsel::run_scoped_map(2, 2, |_| {
+            barrier.wait();
+            (
+                std::thread::current().id() != caller_tid,
+                check_active_query_limits(),
+                crate::storage::custom_tables::ct_query_check(),
+            )
+        });
+        assert_eq!(worker_res.len(), 2);
+        assert!(
+            worker_res.iter().any(|(is_helper, _, _)| *is_helper),
+            "at least one task must execute on a non-caller pool worker thread"
+        );
+        for (_, exec_res, ct_res) in worker_res {
+            assert!(matches!(exec_res, Err(DbError::QueryCancelled(_))));
+            assert!(matches!(ct_res, Err(DbError::QueryCancelled(_))));
+        }
+
+        // Replicated apply must never abort on local cooperative limits or deadlines.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(check_active_query_limits().is_ok());
+            assert!(crate::storage::custom_tables::ct_query_check().is_ok());
+            assert!(agg_row_check(0, &eval_ctx, Some(&qctx)).is_ok());
+            assert!(eval_ctx.check_limits());
+            assert!(active_query_check_to_pin().is_none());
+            assert!(crate::storage::custom_tables::current_ct_query_budget().is_none());
+        }
+    }
+
+    #[test]
+    fn range_obeys_memory_budget_and_allows_over_500k_within_budget() {
+        let row = RowMap::new();
+        let expr = Expr::Function {
+            name: "RANGE".into(),
+            args: vec![Expr::Literal(Literal::Int(600_000))],
+        };
+
+        // 600,000 elements (~19.2 MiB) succeeds cleanly under a 64 MiB query memory budget
+        // (no artificial 500,000 element cap).
+        {
+            let qctx = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+            let _guard = ActiveQueryExecCtxGuard::enter(&qctx);
+            let ctx = EvalContext::default();
+            let mark = eval_thread_charged();
+            let val = eval_expr(&expr, &row, &ctx);
+            let charged = eval_thread_charged().saturating_sub(mark);
+            ctx.release_eval_memory(charged);
+            assert!(ctx.take_eval_error().is_none());
+            match val {
+                JsonValue::Array(items) => assert_eq!(items.len(), 600_000),
+                other => panic!("expected array, got {other:?}"),
+            }
+            assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        }
+
+        // The same 600,000 elements fail BEFORE allocation under an 8 MiB budget with 0 leaked bytes.
+        {
+            let qctx = QueryExecutionContext::new(None, 8 * 1024 * 1024, None);
+            let _guard = ActiveQueryExecCtxGuard::enter(&qctx);
+            let ctx = EvalContext::default();
+            let _ = eval_expr(&expr, &row, &ctx);
+            let err = ctx
+                .take_eval_error()
+                .expect("range(600_000) under 8 MiB budget must fail");
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_)),
+                "expected ResourceExhausted, got {err:?}"
+            );
+            assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+
+            // Replicated apply at level 1 preserves legacy 100,000-element truncation so mixed
+            // replicas write identical rows on replicated DML.
+            {
+                let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                let ctx_rep = EvalContext::default();
+                let val = eval_expr(&expr, &row, &ctx_rep);
+                assert!(ctx_rep.take_eval_error().is_none());
+                match val {
+                    JsonValue::Array(items) => assert_eq!(items.len(), 100_000),
+                    other => panic!("expected array, got {other:?}"),
+                }
+            }
+
+            // Replicated apply at level 1 also truncates range() on scoped morsel worker threads.
+            {
+                let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                let caller_tid = std::thread::current().id();
+                let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let results = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                    barrier.wait();
+                    let ctx_w = EvalContext::default();
+                    let len = match eval_expr(&expr, &row, &ctx_w) {
+                        JsonValue::Array(items) => items.len(),
+                        other => panic!("expected array on worker, got {other:?}"),
+                    };
+                    (std::thread::current().id(), len)
+                });
+                assert!(
+                    results.iter().any(|(tid, _)| *tid != caller_tid),
+                    "expected at least one task on a helper worker thread"
+                );
+                for (_, len) in results {
+                    assert_eq!(len, 100_000);
+                }
+            }
+
+            // Replicated apply at LEVEL_RANGE_UNTRUNCATED yields all 600,000 elements and bypasses
+            // node-local query memory budgets.
+            {
+                let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(
+                    crate::cluster::apply_level::LEVEL_RANGE_UNTRUNCATED,
+                );
+                let ctx_rep = EvalContext::default();
+                let val = eval_expr(&expr, &row, &ctx_rep);
+                assert!(ctx_rep.take_eval_error().is_none());
+                match val {
+                    JsonValue::Array(items) => assert_eq!(items.len(), 600_000),
+                    other => panic!("expected array, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn array_join_row_multiplying_planner_guard_follows_apply_level() {
+        let q = "SELECT arrayJoin([1, 2, 3]) AS x FROM spans";
+        let stmt = match crate::query::parser::parse_query(q).unwrap() {
+            Statement::Select(s) => s,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert!(
+                !select_has_row_multiplying_func(&stmt),
+                "level-1 replicated apply must match dev planner behavior"
+            );
+        }
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE,
+            );
+            assert!(select_has_row_multiplying_func(&stmt));
+        }
+        assert!(select_has_row_multiplying_func(&stmt));
+    }
+
+    #[test]
+    fn replacing_final_past_65k_rows_never_resurrects_tombstoned_key() {
+        let dir = test_temp_dir("final_70k_tombstone");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE t_lww_del (id Int64, ver Int64, is_deleted UInt8) \
+             ENGINE = ReplacingMergeTree(ver, is_deleted) ORDER BY id",
+        )
+        .unwrap();
+        // Segment 0: 70,000 unique rows including a tombstone for id=42 at ver=10.
+        let mut seg0 = Vec::with_capacity(70_000);
+        for i in 0..70_000i64 {
+            let mut r = BTreeMap::new();
+            r.insert("id".into(), JsonValue::Int(i));
+            r.insert("ver".into(), JsonValue::Int(if i == 42 { 10 } else { 1 }));
+            r.insert("is_deleted".into(), JsonValue::Int(if i == 42 { 1 } else { 0 }));
+            seg0.push(r);
+        }
+        db.custom_tables().insert_rows("t_lww_del", seg0).unwrap();
+        db.custom_tables().flush_table("t_lww_del").unwrap();
+
+        // Segment 1: stale older live row (ver=5) + same-version live redelivery (ver=10) for id=42.
+        let mut seg1 = Vec::new();
+        for ver in [5i64, 10i64] {
+            let mut r = BTreeMap::new();
+            r.insert("id".into(), JsonValue::Int(42));
+            r.insert("ver".into(), JsonValue::Int(ver));
+            r.insert("is_deleted".into(), JsonValue::Int(0));
+            seg1.push(r);
+        }
+        db.custom_tables().insert_rows("t_lww_del", seg1).unwrap();
+        db.custom_tables().flush_table("t_lww_del").unwrap();
+
+        // Use a non-ORDER-BY predicate (and no `WHERE id = 42` pre-decode filter) so all > 65,536
+        // rows reach the post-scan FINAL resolve instead of being filtered down per segment.
+        let res = db
+            .query("SELECT id, ver FROM t_lww_del FINAL WHERE ver >= 5")
+            .unwrap();
+        assert!(
+            res.rows.is_empty(),
+            "tombstoned key must never be resurrected past 65k rows: {:?}",
+            res.rows
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_pool_skips_eval_budget_and_level1_merges_array_join_derived() {
+        let q = "SELECT count(*) FROM (SELECT arrayJoin([1,2,3]) AS x FROM t_aj) AS t";
+        let dir = test_temp_dir("level1_aj_merge");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE t_aj (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t_aj VALUES (1)").unwrap();
+        let stmt = crate::query::parser::parse_query(q).unwrap();
+        let Statement::Select(mut sel) = stmt else {
+            panic!("expected SELECT");
+        };
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert!(
+                try_merge_derived_from_subquery(&mut sel),
+                "level-1 apply must keep legacy derived merge for arrayJoin"
+            );
+        }
+        // Pool workers invoked during replicated apply must skip eval memory budget checks even
+        // when a tight `QueryExecutionContext` is attached. Use a 2-thread barrier across 2 tasks
+        // so a distinct pool worker thread MUST execute the check (not just the caller thread).
+        let tight_qctx = QueryExecutionContext::new(None, 16, None);
+        let extras = EvalContextExtras {
+            qctx: Some(tight_qctx),
+            ..EvalContextExtras::default()
+        };
+        let ectx = EvalContext {
+            extras: Some(Box::new(extras)),
+            ..EvalContext::default()
+        };
+        let caller_tid = std::thread::current().id();
+        let barrier = std::sync::Barrier::new(2);
+        let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+        let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+        let results = crate::query::morsel::run_scoped_map(2, 2, |_| {
+            barrier.wait();
+            (
+                std::thread::current().id(),
+                ectx.reserve_eval_memory(1024 * 1024),
+            )
+        });
+        assert!(
+            results.iter().any(|&(tid, _)| tid != caller_tid),
+            "expected at least one task to execute on a pool worker thread"
+        );
+        for &(_, allowed) in &results {
+            assert!(
+                allowed,
+                "pool worker during replicated apply must skip eval memory budget"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summing_merge_tree_zero_sum_final_drops_cancelling_rows() {
+        let dir = test_temp_dir("summing_zero_sum_final");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE t_sum_zero (k String, v Int64) ENGINE = SummingMergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO t_sum_zero VALUES ('a', 10), ('a', -10), ('b', 7)")
+            .unwrap();
+        db.flush().unwrap();
+        let res = db
+            .query("SELECT k, v FROM t_sum_zero FINAL ORDER BY k ASC")
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            vec![vec![JsonValue::String("b".into()), JsonValue::Int(7)]],
+            "FINAL on SummingMergeTree must drop keys whose summed numeric values cancel to 0"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_text_table_update_releases_per_row_eval_memory() {
+        let dir = test_temp_dir("large_text_update_release");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE t_upd (id Int64, body String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let pad = "ABCDE_".repeat(120); // 720 bytes (> 256B clone_row_value_checked threshold)
+        let mut batch = Vec::with_capacity(4_000);
+        for i in 0..4_000i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".to_string(), JsonValue::Int(i));
+            row.insert("body".to_string(), JsonValue::String(format!("{pad}{i}")));
+            batch.push(row);
+        }
+        db.custom_tables().insert_rows("t_upd", batch).unwrap();
+        db.custom_tables().flush_table("t_upd").unwrap();
+
+        // 4,000 rows * ~725 B = ~2.9 MiB if per-row eval memory leaked; must succeed under 1 MiB!
+        let stmt = crate::query::parser::parse_query("UPDATE t_upd SET body = lower(body)").unwrap();
+        let tight = QueryExecutionContext::new(None, 1024 * 1024, None);
+        execute_statement_with_ctx(&db, stmt, None, "upd_mem", &tight)
+            .expect("UPDATE over large text rows must release per-row eval memory");
+        assert_eq!(
+            tight.used_bytes.load(AtomicOrdering::Relaxed),
+            0,
+            "UPDATE must leak 0 bytes in qctx.used_bytes"
+        );
+
+        let check = db
+            .query("SELECT body FROM t_upd WHERE id = 0")
+            .unwrap();
+        assert_eq!(check.rows.len(), 1);
+        assert!(
+            check.rows[0][0].as_str().unwrap().starts_with("abcde_"),
+            "expected lowercased body, got {:?}",
+            check.rows[0][0]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_table_final_and_groupby_budget_bypassed_in_replicated_apply() {
+        let dir = test_temp_dir("ct_final_gb_replicated_apply");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE r_rep (k Int64, ver Int64, val Int64) \
+             ENGINE = ReplacingMergeTree(ver) ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE m_rep (k Int64, val Int64) \
+             ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        let mut vals = Vec::with_capacity(2_000);
+        let mut mvals = Vec::with_capacity(2_000);
+        for i in 0..2_000i64 {
+            vals.push(format!("({}, {}, {})", i % 500, i / 500 + 1, i));
+            mvals.push(format!("({}, {})", i, i * 2));
+        }
+        db.query(&format!("INSERT INTO r_rep VALUES {}", vals.join(", ")))
+            .unwrap();
+        db.query(&format!("INSERT INTO m_rep VALUES {}", mvals.join(", ")))
+            .unwrap();
+        db.flush().unwrap();
+
+        for sql in [
+            "SELECT count(), sum(val) FROM r_rep FINAL",
+            "SELECT k, count() FROM m_rep GROUP BY k",
+        ] {
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            let tight = QueryExecutionContext::new(None, 4 * 1024, None);
+            let err = execute_statement_with_ctx(&db, stmt.clone(), None, "direct", &tight)
+                .expect_err("direct execution under 4 KiB budget must fail");
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_)),
+                "expected ResourceExhausted for `{sql}`, got {err:?}"
+            );
+            assert_eq!(
+                tight.used_bytes.load(AtomicOrdering::Relaxed),
+                0,
+                "failed budgeted query must leak 0 bytes for `{sql}`"
+            );
+
+            // Replicated apply bypasses local query memory budgets completely.
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let res = execute_statement_with_ctx(&db, stmt, None, "apply", &tight)
+                .expect("replicated apply must bypass query memory budget");
+            assert!(!res.rows.is_empty());
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn totypename_and_tuple_functions_keep_legacy_semantics_under_replicated_apply() {
+        let dir = test_temp_dir("totypename_replicated_apply");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE type_log (id Int64, t_arr String, t_empty String, t_tup String, \
+             t_concat String, t_zip String, t_jkv String, t_jkv_raw String) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+
+        let type_query = "SELECT toTypeName([1, 2]), toTypeName([]), toTypeName(tuple(1, 'x')), \
+            toTypeName(tupleConcat(tuple(1), tuple('x'))), toTypeName(arrayZip([1, 2], [3, 4])), \
+            toTypeName(JSONExtractKeysAndValues('{\"a\":1,\"b\":2}', 'Int64')), \
+            toTypeName(JSONExtractKeysAndValuesRaw('{\"a\":1}')), \
+            toTypeName([-1, 1700000000000000001]), toTypeName(1)";
+
+        // Outside replicated apply: full ClickHouse tuple/array type names apply.
+        let normal = db.query(type_query).unwrap();
+        assert_eq!(
+            normal.rows,
+            vec![vec![
+                JsonValue::String("Array(UInt8)".into()),
+                JsonValue::String("Array(Nothing)".into()),
+                JsonValue::String("Tuple(UInt8, String)".into()),
+                JsonValue::String("Tuple(UInt8, String)".into()),
+                JsonValue::String("Array(Tuple(UInt8, UInt8))".into()),
+                JsonValue::String("Array(Tuple(String, Int64))".into()),
+                JsonValue::String("Array(Tuple(String, String))".into()),
+                JsonValue::String("Array(Int64)".into()),
+                JsonValue::String("UInt8".into()),
+            ]]
+        );
+
+        // Under replicated apply (and on morsel workers inheriting its flag): existing log
+        // entries evaluate with the exact pre-change strings so mixed-version replicas never
+        // diverge on INSERT ... SELECT toTypeName(...).
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query(
+                "INSERT INTO type_log VALUES (1, toTypeName([1, 2]), toTypeName([]), \
+                 toTypeName(tuple(1, 'x')), toTypeName(tupleConcat(tuple(1), tuple('x'))), \
+                 toTypeName(arrayZip([1, 2], [3, 4])), \
+                 toTypeName(JSONExtractKeysAndValues('{\"a\":1,\"b\":2}', 'Int64')), \
+                 toTypeName(JSONExtractKeysAndValuesRaw('{\"a\":1}')))",
+            )
+            .unwrap();
+            let replay_row = db.query(type_query).unwrap();
+            assert_eq!(
+                replay_row.rows,
+                vec![vec![
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("UInt8".into()),
+                ]]
+            );
+            // Unequal-length arrayZip in an old log entry keeps legacy truncation during apply.
+            let legacy_zip = db.query("SELECT arrayZip([1, 2], [3])").unwrap();
+            assert_eq!(
+                legacy_zip.rows,
+                vec![vec![JsonValue::Array(vec![JsonValue::Array(vec![
+                    JsonValue::Int(1),
+                    JsonValue::Int(3),
+                ])])]]
+            );
+            // Coordinator merged_type_name also respects replicated apply.
+            let arr_expr = Expr::Function {
+                name: "ARRAY".into(),
+                args: vec![Expr::Literal(Literal::Int(1)), Expr::Literal(Literal::Int(2))],
+            };
+            assert_eq!(
+                merged_type_name(
+                    Some(&arr_expr),
+                    &JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(2)]),
+                ),
+                "Array(Dynamic)"
+            );
+        }
+
+        // Scoped worker threads running for an applying thread observe the same legacy rule.
+        let worker_res = crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+            db.query("SELECT toTypeName([1, 2]), toTypeName(tupleConcat(tuple(1), tuple('x')))")
+                .unwrap()
+        });
+        assert_eq!(
+            worker_res.rows,
+            vec![vec![
+                JsonValue::String("Array(Dynamic)".into()),
+                JsonValue::String("Array(Dynamic)".into()),
+            ]]
+        );
+
+        let stored = db
+            .query(
+                "SELECT t_arr, t_empty, t_tup, t_concat, t_zip, t_jkv, t_jkv_raw \
+                 FROM type_log WHERE id = 1",
+            )
+            .unwrap();
+        assert_eq!(
+            stored.rows,
+            vec![vec![JsonValue::String("Array(Dynamic)".into()); 7]]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn totypename_legacy_deep_sum_preserved_under_replicated_apply() {
+        let dir = test_temp_dir("totypename_legacy_deep_sum");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE deep_sum_t (x Int64) ENGINE = MergeTree ORDER BY x")
+            .unwrap();
+        db.query("INSERT INTO deep_sum_t VALUES (1)").unwrap();
+
+        let sum_17 = format!(
+            "x + {}",
+            (0..17).map(|_| "1").collect::<Vec<_>>().join(" + ")
+        );
+        let sql_17 = format!("SELECT toTypeName({sum_17}) FROM deep_sum_t");
+
+        let normal = db.query(&sql_17).unwrap();
+        assert_eq!(normal.rows, vec![vec![JsonValue::String("Int64".into())]]);
+
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let replay_17 = db.query(&sql_17).unwrap();
+            assert_eq!(
+                replay_17.rows,
+                vec![vec![JsonValue::String("Int64".into())]],
+                "17-term integer sum must keep legacy Int64 under replicated apply"
+            );
+        }
+
+        // Direct AST depth > MAX_EXPR_INFER_DEPTH (128) test (SQL parser rejects depth > 128).
+        let mut deep_expr = Expr::Column("x".to_string());
+        for _ in 0..130 {
+            deep_expr = Expr::Binary {
+                left: Box::new(deep_expr),
+                op: BinOp::Add,
+                right: Box::new(Expr::Literal(Literal::Int(1))),
+            };
+        }
+        let lookup = |name: &str| {
+            if name == "x" {
+                Some("Int64".to_string())
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            infer_expr_ch_type(&deep_expr, &lookup),
+            None,
+            "normal inference must enforce MAX_EXPR_INFER_DEPTH (128)"
+        );
+        assert_eq!(
+            infer_expr_ch_type_legacy(&deep_expr, &lookup).as_deref(),
+            Some("Int64"),
+            "legacy replicated-apply inference must preserve unbounded Int64 above depth 128"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quoted_tuple_ddl_field_names_gated_by_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES};
+
+        let quoted_spec = r#"Tuple(`a, b` Int64, "c d" String)"#;
+        let expected = CustomColType::Tuple(vec![CustomColType::Int64, CustomColType::String]);
+
+        // Direct statement accepts quoted Tuple field names.
+        assert_eq!(CustomColType::parse_ch_type(quoted_spec).unwrap(), expected);
+
+        // Below LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES during replicated apply: keeps legacy refusal.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(CustomColType::parse_ch_type(quoted_spec).is_err());
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES - 1);
+            assert!(CustomColType::parse_ch_type(quoted_spec).is_err());
+        }
+        // At LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES: accepted deterministically.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES);
+            assert_eq!(CustomColType::parse_ch_type(quoted_spec).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn dml_numeric_operand_keeps_legacy_coercion_across_replicated_apply() {
+        let dir = test_temp_dir("dml_numeric_operand_legacy");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE t_dml (id Int64, n Int64, label String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t_dml VALUES (1, 5, 'init'), (2, 0, 'zero')")
+            .unwrap();
+
+        let is_num = |c: &str| c.eq_ignore_ascii_case("n") || c.eq_ignore_ascii_case("id");
+        let multi_if_expr = Expr::Function {
+            name: "MULTIIF".into(),
+            args: vec![
+                Expr::Binary {
+                    left: Box::new(Expr::Column("n".into())),
+                    op: BinOp::Gt,
+                    right: Box::new(Expr::Literal(Literal::Int(0))),
+                },
+                Expr::Column("n".into()),
+                Expr::Literal(Literal::Int(0)),
+            ],
+        };
+        let if_null_expr = Expr::Function {
+            name: "IF".into(),
+            args: vec![
+                Expr::Binary {
+                    left: Box::new(Expr::Column("n".into())),
+                    op: BinOp::Gt,
+                    right: Box::new(Expr::Literal(Literal::Int(0))),
+                },
+                Expr::Column("n".into()),
+                Expr::Literal(Literal::Null),
+            ],
+        };
+
+        // Both outside and inside replicated apply, numeric_operand keeps dev's exact behavior
+        // (`multiIf` is false so `multiIf(...) = 'abc'` does not fail coercion; `if(n>0, n, NULL)`
+        // stays true so `= '5'` coerces '5' to numeric 5).
+        assert!(!numeric_operand(&multi_if_expr, &is_num));
+        assert!(numeric_operand(&if_null_expr, &is_num));
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!numeric_operand(&multi_if_expr, &is_num));
+            assert!(numeric_operand(&if_null_expr, &is_num));
+            db.query(
+                "UPDATE t_dml SET label = 'noop' WHERE id = 999 AND multiIf(n > 0, n, 0) = 'abc'",
+            )
+            .unwrap();
+            db.query("UPDATE t_dml SET label = 'five' WHERE if(n > 0, n, NULL) = '5'")
+                .unwrap();
+        }
+
+        let res = db
+            .query("SELECT id, label FROM t_dml ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::String("five".into())],
+                vec![JsonValue::Int(2), JsonValue::String("zero".into())],
+            ]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derived_subquery_wildcard_merge_keeps_legacy_under_replicated_apply() {
+        let dir = test_temp_dir("derived_subquery_wc_legacy");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE src_wc (id Int64, a Int64, b Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO src_wc VALUES (1, 10, 20)").unwrap();
+        db.query(
+            "CREATE TABLE dst_wc_legacy (id Int64, target_val Int64) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO dst_wc_legacy VALUES (1, 20)")
+            .unwrap();
+
+        let q_qual = "SELECT s.* FROM (SELECT a FROM src_wc) AS s";
+        let q_except = "SELECT * EXCEPT(b) FROM (SELECT a, b FROM src_wc) AS s";
+        let q_inner_except = "SELECT b FROM (SELECT * EXCEPT(b) FROM src_wc) AS s";
+        let dml_delete =
+            "ALTER TABLE dst_wc_legacy DELETE WHERE target_val IN (SELECT b FROM (SELECT * EXCEPT(b) FROM src_wc) AS s)";
+
+        // Direct queries keep the derived subquery intact for qualified and EXCEPT wildcards.
+        let direct_qual = db.query(q_qual).unwrap();
+        assert_eq!(direct_qual.columns, vec!["a"]);
+        assert_eq!(direct_qual.rows, vec![vec![JsonValue::Int(10)]]);
+
+        let direct_except = db.query(q_except).unwrap();
+        assert_eq!(direct_except.columns, vec!["a"]);
+        assert_eq!(direct_except.rows, vec![vec![JsonValue::Int(10)]]);
+
+        let direct_inner_except = db.query(q_inner_except).unwrap();
+        assert_eq!(direct_inner_except.columns, vec!["b"]);
+        assert_eq!(direct_inner_except.rows, vec![vec![JsonValue::Null]]);
+
+        // Direct DML with derived EXCEPT sees NULL for excluded `b`, so row 1 (a = 20) stays.
+        db.query(dml_delete).unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM dst_wc_legacy").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]]
+        );
+
+        // Under replicated apply and on scoped worker threads, keep the earlier merge behavior
+        // so replayed DML statements never diverge across mixed-version replicas.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let replay_qual = db.query(q_qual).unwrap();
+            assert_eq!(replay_qual.columns, vec!["id", "a", "b"]);
+            assert_eq!(
+                replay_qual.rows,
+                vec![vec![
+                    JsonValue::Int(1),
+                    JsonValue::Int(10),
+                    JsonValue::Int(20),
+                ]]
+            );
+            let replay_except = db.query(q_except).unwrap();
+            assert_eq!(replay_except.columns, vec!["id", "a"]);
+            assert_eq!(
+                replay_except.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(10)]]
+            );
+            let replay_inner_except = db.query(q_inner_except).unwrap();
+            assert_eq!(replay_inner_except.columns, vec!["b"]);
+            assert_eq!(replay_inner_except.rows, vec![vec![JsonValue::Int(20)]]);
+            // Under replicated apply, legacy merge leaks `b = 20`, matching and deleting row 1.
+            db.query(dml_delete).unwrap();
+        }
+
+        let worker_qual = crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+            db.query(q_qual).unwrap()
+        });
+        assert_eq!(worker_qual.columns, vec!["id", "a", "b"]);
+
+        let stored = db
+            .query("SELECT id FROM dst_wc_legacy ORDER BY id")
+            .unwrap();
+        assert!(stored.rows.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn totypename_container_inference_avoids_speculative_nullable() {
+        let lower_x = Expr::Function {
+            name: "LOWER".into(),
+            args: vec![Expr::Column("x".into())],
+        };
+        let arr_expr = Expr::Function {
+            name: "ARRAY".into(),
+            args: vec![lower_x.clone()],
+        };
+        let tup_expr = Expr::Function {
+            name: "TUPLE".into(),
+            args: vec![lower_x.clone()],
+        };
+        let map_expr = Expr::Function {
+            name: "ARRAYMAP".into(),
+            args: vec![
+                Expr::Lambda {
+                    params: vec!["y".into()],
+                    body: Box::new(lower_x.clone()),
+                },
+                Expr::Function {
+                    name: "ARRAY".into(),
+                    args: vec![Expr::Literal(Literal::Int(1))],
+                },
+            ],
+        };
+        let arr_with_null = Expr::Function {
+            name: "ARRAY".into(),
+            args: vec![lower_x, Expr::Literal(Literal::Null)],
+        };
+
+        // TypeName mode (and coordinator merged_type_name) must not wrap untyped arguments
+        // inside containers in Nullable(...), while explicit NULL elements stay Nullable(...).
+        assert_eq!(
+            infer_expr_ch_type_for_name(&arr_expr, &|_| None).as_deref(),
+            Some("Array(String)")
+        );
+        assert_eq!(
+            infer_expr_ch_type_for_name(&tup_expr, &|_| None).as_deref(),
+            Some("Tuple(String)")
+        );
+        assert_eq!(
+            infer_expr_ch_type_for_name(&map_expr, &|_| None).as_deref(),
+            Some("Array(String)")
+        );
+        assert_eq!(
+            infer_expr_ch_type_for_name(&arr_with_null, &|_| None).as_deref(),
+            Some("Array(Nullable(String))")
+        );
+        assert_eq!(
+            merged_type_name(Some(&arr_expr), &JsonValue::Array(vec![])),
+            "Array(String)"
+        );
+        assert_eq!(
+            merged_type_name(Some(&tup_expr), &JsonValue::Array(vec![])),
+            "Tuple(String)"
+        );
+        assert_eq!(
+            merged_type_name(Some(&map_expr), &JsonValue::Array(vec![])),
+            "Array(String)"
+        );
+
+        // Hints mode still stays conservative for untyped container elements.
+        assert_eq!(
+            infer_expr_ch_type(&arr_expr, &|_| None).as_deref(),
+            Some("Array(Nullable(String))")
+        );
+        assert_eq!(
+            infer_expr_ch_type(&tup_expr, &|_| None).as_deref(),
+            Some("Tuple(Nullable(String))")
+        );
+        assert_eq!(
+            infer_expr_ch_type(&map_expr, &|_| None).as_deref(),
+            Some("Array(Nullable(String))")
+        );
+
+        // Under replicated apply, coordinator merged_type_name keeps legacy Array(Dynamic).
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                merged_type_name(Some(&arr_expr), &JsonValue::Array(vec![])),
+                "Array(Dynamic)"
+            );
+            assert_eq!(
+                merged_type_name(Some(&tup_expr), &JsonValue::Array(vec![])),
+                "Array(Dynamic)"
+            );
+        }
     }
 }
 #[cfg(test)]

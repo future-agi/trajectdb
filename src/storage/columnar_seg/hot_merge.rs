@@ -15,12 +15,24 @@ pub(crate) struct HotMergePlan {
     reclaim: Vec<usize>,
     first_id: u64,
     mmap_cap: usize,
+    compression_profile: CompressionProfile,
 }
 
 pub(crate) struct HotMergeOutput {
     pub inputs: Vec<Arc<ColumnarSegment>>,
     pub segments: Vec<ColumnarSegment>,
     pub reclaimed_from: HashMap<u64, u64>,
+    pub superseded_refs: Vec<crate::model::ids::Hash256>,
+    row_sources: Vec<Vec<(u64, u32)>>,
+    pub dropped_tombstones: usize,
+}
+
+struct MergedRow {
+    ver: u64,
+    deleted: bool,
+    rank: usize,
+    source: (u64, u32),
+    span: Span,
 }
 
 impl Drop for HotMergeOutput {
@@ -39,42 +51,59 @@ impl ColumnarStore {
         allow_reconcile: bool,
         pinned: impl Fn(u64) -> bool,
     ) -> Result<HotMergePlan> {
+        self.plan_hot_merge_with_barriers(reclaim_deletes, allow_reconcile, pinned, &[])
+    }
+
+    pub(crate) fn plan_hot_merge_with_barriers(
+        &mut self,
+        reclaim_deletes: bool,
+        allow_reconcile: bool,
+        pinned: impl Fn(u64) -> bool,
+        watermark_barriers: &[u64],
+    ) -> Result<HotMergePlan> {
         const MAX_SPANS_PER_COMPACTION_BATCH: usize = 262_144;
         const MAX_DISK_BYTES_PER_COMPACTED_SEG: u64 = 96 * 1024 * 1024;
-        let small_hot_indices: Vec<usize> = self
-            .segments
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                !s.is_cold_remote()
-                    && !pinned(s.zonemap.segment_id)
-                    && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
-                    && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        // Partition small hot segments into bounded batches (each batch <= 256k spans AND <= 96 MiB disk!)
-        let mut batches: Vec<Vec<usize>> = Vec::new();
-        let mut curr_batch: Vec<usize> = Vec::new();
-        let mut curr_rows = 0usize;
-        let mut curr_bytes = 0u64;
-        for idx in small_hot_indices {
-            let rc = self.segments[idx].zonemap.row_count as usize;
-            let sz = self.segments[idx].file_size_bytes;
-            if !curr_batch.is_empty()
-                && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+        let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, s) in self.segments.iter().enumerate() {
+            if !s.is_cold_remote()
+                && !pinned(s.zonemap.segment_id)
+                && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
+                && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+                && let Some(bucket) = segment_watermark_bucket(
+                    s.zonemap.min_lsn,
+                    s.zonemap.max_lsn,
+                    watermark_barriers,
+                )
             {
-                batches.push(std::mem::take(&mut curr_batch));
-                curr_rows = 0;
-                curr_bytes = 0;
+                by_bucket.entry(bucket).or_default().push(idx);
             }
-            curr_batch.push(idx);
-            curr_rows += rc;
-            curr_bytes = curr_bytes.saturating_add(sz);
         }
-        if !curr_batch.is_empty() {
-            batches.push(curr_batch);
+        // Partition small hot segments within each watermark bucket into bounded batches
+        // (each batch <= 256k spans AND <= 96 MiB disk), never mixing across active watermarks.
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        for (_, small_hot_indices) in by_bucket {
+            let mut curr_batch: Vec<usize> = Vec::new();
+            let mut curr_rows = 0usize;
+            let mut curr_bytes = 0u64;
+            for idx in small_hot_indices {
+                let rc = self.segments[idx].zonemap.row_count as usize;
+                let sz = self.segments[idx].file_size_bytes;
+                if !curr_batch.is_empty()
+                    && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
+                        || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+                {
+                    batches.push(std::mem::take(&mut curr_batch));
+                    curr_rows = 0;
+                    curr_bytes = 0;
+                }
+                curr_batch.push(idx);
+                curr_rows += rc;
+                curr_bytes = curr_bytes.saturating_add(sz);
+            }
+            if !curr_batch.is_empty() {
+                batches.push(curr_batch);
+            }
         }
         // Only compact batches with >= 2 segments
         let active_batches: Vec<Vec<usize>> =
@@ -119,11 +148,36 @@ impl ColumnarStore {
             reclaim,
             first_id,
             mmap_cap: self.max_mmap_segments,
+            compression_profile: self.compression_profile,
         })
     }
 }
 
 impl HotMergePlan {
+    pub(crate) fn has_barrier_conflict(&self, watermark_barriers: &[u64]) -> bool {
+        if watermark_barriers.is_empty() {
+            return false;
+        }
+        self.batches.iter().any(|batch| {
+            let Some(&first_idx) = batch.first() else {
+                return false;
+            };
+            let first = segment_watermark_bucket(
+                self.segments[first_idx].zonemap.min_lsn,
+                self.segments[first_idx].zonemap.max_lsn,
+                watermark_barriers,
+            );
+            first.is_none()
+                || batch.iter().any(|&idx| {
+                    segment_watermark_bucket(
+                        self.segments[idx].zonemap.min_lsn,
+                        self.segments[idx].zonemap.max_lsn,
+                        watermark_barriers,
+                    ) != first
+                })
+        })
+    }
+
     pub fn build(&self) -> Result<HotMergeOutput> {
         let mut output = HotMergeOutput {
             inputs: self
@@ -135,10 +189,19 @@ impl HotMergePlan {
                 .collect(),
             segments: Vec::new(),
             reclaimed_from: HashMap::new(),
+            superseded_refs: Vec::new(),
+            row_sources: Vec::new(),
+            dropped_tombstones: 0,
         };
-        let write = |out: &mut HotMergeOutput, spans: &[Span], min_lsn, max_lsn| -> Result<u64> {
+        let write = |out: &mut HotMergeOutput,
+                     spans: &[Span],
+                     sources: Vec<(u64, u32)>,
+                     min_lsn,
+                     max_lsn|
+         -> Result<u64> {
+            debug_assert_eq!(spans.len(), sources.len());
             let id = self.first_id + out.segments.len() as u64;
-            let seg = ColumnarSegment::write_with_options_handle(
+            let (seg, order) = ColumnarSegment::write_with_options_handle_returning_order(
                 &self.dir,
                 id,
                 min_lsn,
@@ -147,8 +210,11 @@ impl HotMergePlan {
                 self.key_ring.clone(),
                 self.merkle.as_ref(),
                 out.segments.len() < self.mmap_cap,
+                self.compression_profile,
             )?;
+            let aligned_sources: Vec<(u64, u32)> = order.into_iter().map(|i| sources[i]).collect();
             out.segments.push(seg);
+            out.row_sources.push(aligned_sources);
             Ok(id)
         };
         for batch in &self.batches {
@@ -157,51 +223,72 @@ impl HotMergePlan {
             ordered_batch.sort_by_key(|&idx| self.segments[idx].zonemap.segment_id);
 
             let retain_tombstones = !self.report.fully_reconciled;
-            let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+            let mut merged: HashMap<SpanLwwKey, MergedRow> = HashMap::new();
             let mut min_lsn = u64::MAX;
             let mut max_lsn = 0u64;
             let mut next_rank = 0usize;
             for &idx in &ordered_batch {
                 let seg = &self.segments[idx];
+                let seg_id = seg.zonemap.segment_id;
                 min_lsn = min_lsn.min(seg.zonemap.min_lsn);
                 max_lsn = max_lsn.max(seg.zonemap.max_lsn);
-                for sp in seg.read_all_spans()? {
+                seg.visit_live_span_bytes(|row_idx, row_bytes| {
+                    let row_u32 = u32::try_from(row_idx).map_err(|_| {
+                        DbError::Corruption("row index exceeds u32 in columnar segment".into())
+                    })?;
+                    let sp = Span::decode_bin(row_bytes)?;
                     let key = sp.lww_key();
                     let ver = sp.lww_version();
                     let del = sp.is_lww_deleted();
                     let rank = next_rank;
                     next_rank += 1;
+                    let candidate = MergedRow {
+                        ver,
+                        deleted: del,
+                        rank,
+                        source: (seg_id, row_u32),
+                        span: sp,
+                    };
                     match merged.entry(key) {
                         std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert((ver, del, rank, sp));
+                            v.insert(candidate);
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            let (cur_ver, cur_del, cur_rank, _) = o.get();
-                            if lww_winner_replaces(*cur_ver, *cur_del, *cur_rank, ver, del, rank) {
-                                o.insert((ver, del, rank, sp));
+                            let cur = o.get();
+                            if lww_winner_replaces(cur.ver, cur.deleted, cur.rank, ver, del, rank) {
+                                let replaced = o.insert(candidate);
+                                output.superseded_refs.extend(
+                                    crate::storage::merkle_dag::span_merkle_refs(&replaced.span),
+                                );
+                            } else {
+                                output.superseded_refs.extend(
+                                    crate::storage::merkle_dag::span_merkle_refs(&candidate.span),
+                                );
                             }
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
             if merged.is_empty() {
                 continue;
             }
-            let mut spans: Vec<Span> = merged
-                .into_values()
-                .filter_map(|(_, del, _, sp)| {
-                    if del {
-                        if retain_tombstones {
-                            Some(sp.compact_tombstone_copy())
-                        } else {
-                            None
-                        }
+            let mut entries: Vec<(Span, (u64, u32))> = Vec::with_capacity(merged.len());
+            for row in merged.into_values() {
+                if row.deleted {
+                    output.superseded_refs.extend(
+                        crate::storage::merkle_dag::span_merkle_refs(&row.span),
+                    );
+                    if retain_tombstones {
+                        entries.push((row.span.compact_tombstone_copy(), row.source));
                     } else {
-                        Some(sp)
+                        output.dropped_tombstones += 1;
                     }
-                })
-                .collect();
-            if spans.is_empty() {
+                } else {
+                    entries.push((row.span, row.source));
+                }
+            }
+            if entries.is_empty() {
                 continue;
             }
             // Cluster compacted segments by (trace_primary_project, trace_id, start_ns, span_id)
@@ -216,8 +303,8 @@ impl HotMergePlan {
                     .unwrap_or("")
             }
             let mut trace_proj: HashMap<TraceId, String> =
-                HashMap::with_capacity(spans.len() / 4 + 1);
-            for s in &spans {
+                HashMap::with_capacity(entries.len() / 4 + 1);
+            for (s, _) in &entries {
                 let pk = compact_proj_key(s);
                 if !pk.is_empty() {
                     trace_proj
@@ -225,7 +312,7 @@ impl HotMergePlan {
                         .or_insert_with(|| pk.to_string());
                 }
             }
-            spans.sort_by(|a, b| {
+            entries.sort_by(|(a, _), (b, _)| {
                 let pa = trace_proj
                     .get(&a.trace_id)
                     .map(|s| s.as_str())
@@ -239,16 +326,43 @@ impl HotMergePlan {
                     .then_with(|| a.start_ns.cmp(&b.start_ns))
                     .then_with(|| a.span_id.cmp(&b.span_id))
             });
-            for chunk in spans.chunks(MAX_SPANS_PER_COMPACTED_SEG) {
-                write(&mut output, chunk, min_lsn, max_lsn)?;
+            let mut iter = entries.into_iter();
+            loop {
+                let cap = MAX_SPANS_PER_COMPACTED_SEG.min(iter.len());
+                let mut chunk_spans = Vec::with_capacity(cap);
+                let mut chunk_sources = Vec::with_capacity(cap);
+                for (sp, src) in iter.by_ref().take(MAX_SPANS_PER_COMPACTED_SEG) {
+                    chunk_spans.push(sp);
+                    chunk_sources.push(src);
+                }
+                if chunk_spans.is_empty() {
+                    break;
+                }
+                write(&mut output, &chunk_spans, chunk_sources, min_lsn, max_lsn)?;
             }
         }
         for &idx in &self.reclaim {
             let seg = &self.segments[idx];
-            let live = seg.read_all_spans()?;
+            let seg_id = seg.zonemap.segment_id;
+            let mut live = Vec::new();
+            let mut sources = Vec::new();
+            seg.visit_live_span_bytes(|row_idx, row_bytes| {
+                let row_u32 = u32::try_from(row_idx).map_err(|_| {
+                    DbError::Corruption("row index exceeds u32 in columnar segment".into())
+                })?;
+                live.push(Span::decode_bin(row_bytes)?);
+                sources.push((seg_id, row_u32));
+                Ok(())
+            })?;
             if !live.is_empty() {
-                let id = write(&mut output, &live, seg.zonemap.min_lsn, seg.zonemap.max_lsn)?;
-                output.reclaimed_from.insert(id, seg.zonemap.segment_id);
+                let id = write(
+                    &mut output,
+                    &live,
+                    sources,
+                    seg.zonemap.min_lsn,
+                    seg.zonemap.max_lsn,
+                )?;
+                output.reclaimed_from.insert(id, seg_id);
             }
         }
         Ok(output)
@@ -256,18 +370,119 @@ impl HotMergePlan {
 }
 
 impl HotMergeOutput {
-    pub fn inputs_current(&self, store: &ColumnarStore, pinned: impl Fn(u64) -> bool) -> bool {
-        let current: HashMap<_, _> = store
+    /// Validate inputs under the catalog write lock and carry forward any concurrent
+    /// LWW-superseded `.tdv` deletions onto staged output segments before commit.
+    ///
+    /// Returns `Ok(None)` when any input segment was retired, replaced, pinned, moved to
+    /// cold storage, or mutated by a non-LWW delete (SQL DELETE, GDPR erasure, etc.).
+    /// Returns `Ok(Some(had_delta_tdv))` when all inputs remain valid and any LWW delta
+    /// `.tdv` masks have been persisted onto the staged outputs (dropping any output
+    /// segment whose rows were all superseded).
+    pub fn prepare_commit(
+        &mut self,
+        store: &ColumnarStore,
+        pinned: impl Fn(u64) -> bool,
+    ) -> Result<Option<bool>> {
+        let current: HashMap<u64, &Arc<ColumnarSegment>> = store
             .segments
             .iter()
             .map(|s| (s.zonemap.segment_id, s))
             .collect();
-        self.inputs.iter().all(|old| {
+        let mut lww_mutated: HashMap<u64, &ColumnarSegment> = HashMap::new();
+        for old in &self.inputs {
             let id = old.zonemap.segment_id;
-            // Deletion-vector and cold-tier changes use Arc::make_mut. The
-            // plan's Arc forces a new allocation even if the ID stays equal.
-            !pinned(id) && current.get(&id).is_some_and(|s| Arc::ptr_eq(old, s))
-        })
+            if pinned(id) {
+                return Ok(None);
+            }
+            let Some(&cur) = current.get(&id) else {
+                return Ok(None);
+            };
+            if Arc::ptr_eq(old, cur) {
+                continue;
+            }
+            if cur.is_cold_remote()
+                || cur.remote_key != old.remote_key
+                || cur.path != old.path
+                || cur.zonemap.row_count != old.zonemap.row_count
+                || cur.non_lww_tdv_revision() != old.non_lww_tdv_revision()
+                || cur.deleted_row_count() < old.deleted_row_count()
+            {
+                return Ok(None);
+            }
+            if cur.deleted_row_count() > old.deleted_row_count() {
+                lww_mutated.insert(id, cur.as_ref());
+            }
+        }
+        if lww_mutated.is_empty() {
+            return Ok(Some(false));
+        }
+
+        let mut delta_per_out: Vec<Vec<u32>> = Vec::with_capacity(self.segments.len());
+        let mut any_delta = false;
+        for sources in &self.row_sources {
+            let mut rows = Vec::new();
+            for (out_row, &(src_seg_id, src_row)) in sources.iter().enumerate() {
+                if let Some(cur_seg) = lww_mutated.get(&src_seg_id)
+                    && cur_seg.is_row_deleted(src_row as usize)
+                {
+                    rows.push(out_row as u32);
+                }
+            }
+            if !rows.is_empty() {
+                any_delta = true;
+            }
+            delta_per_out.push(rows);
+        }
+        if !any_delta {
+            return Ok(Some(true));
+        }
+
+        let old_segments = std::mem::take(&mut self.segments);
+        let old_sources = std::mem::take(&mut self.row_sources);
+        let mut kept_segments = Vec::with_capacity(old_segments.len());
+        let mut kept_sources = Vec::with_capacity(old_sources.len());
+        let mut dropped_segments = Vec::new();
+        let mut apply_err: Option<DbError> = None;
+
+        for ((mut seg, sources), delta_rows) in old_segments
+            .into_iter()
+            .zip(old_sources)
+            .zip(delta_per_out)
+        {
+            if apply_err.is_some() {
+                seg.mark_unlink_on_drop();
+                dropped_segments.push(seg);
+                continue;
+            }
+            if delta_rows.is_empty() {
+                kept_segments.push(seg);
+                kept_sources.push(sources);
+            } else if delta_rows.len() as u64 >= seg.zonemap.row_count as u64 {
+                self.reclaimed_from.remove(&seg.zonemap.segment_id);
+                seg.mark_unlink_on_drop();
+                dropped_segments.push(seg);
+            } else {
+                match seg.stage_lww_superseded_rows(&delta_rows) {
+                    Ok(_) => {
+                        kept_segments.push(seg);
+                        kept_sources.push(sources);
+                    }
+                    Err(e) => {
+                        seg.mark_unlink_on_drop();
+                        dropped_segments.push(seg);
+                        apply_err = Some(e);
+                    }
+                }
+            }
+        }
+
+        self.segments = kept_segments;
+        self.row_sources = kept_sources;
+        drop(dropped_segments);
+        if let Some(e) = apply_err {
+            return Err(e);
+        }
+        Ok(Some(true))
     }
 
     pub fn commit(&mut self, store: &mut ColumnarStore) -> Result<()> {
@@ -281,6 +496,8 @@ impl HotMergeOutput {
             for path in paths {
                 let _ = fs::remove_file(&path);
                 let _ = fs::remove_file(tidx_path_for_segment(&path));
+                let _ = fs::remove_file(tdv_path_for_segment(&path));
+                let _ = fs::remove_file(staged_tdv_path_for_segment(&path));
             }
             return Err(e);
         }

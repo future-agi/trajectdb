@@ -97,7 +97,12 @@ OVERRIDES = {
               "exit-on-storage-fault": "On for Multi-Raft replicas, otherwise off. `TRAJECTDB_EXIT_ON_STORAGE_FAULT=0` turns it off",
               "workers": "16", "bind": "127.0.0.1:4318", "data": "./trajectdb_data",
               "node-id": "POD_NAME, HOSTNAME, then node-0. With --object-store-primary, the first start saves it to object_store_node_id under --data and reuses it",
-              "compression-profile": "balanced"},
+              "compression-profile": "balanced",
+              "iceberg-refresh-interval-secs": "Unset (scheduled refresh off)",
+              "iceberg-refresh-target": "Unset",
+              "iceberg-refresh-table": "spans",
+              "iceberg-refresh-query": "SELECT * FROM spans",
+              "iceberg-refresh-object-store": "false"},
     "reader": {"workers": "16", "bind": "127.0.0.1:4318", "data": "Temporary directory",
                "node-id": "POD_NAME, HOSTNAME, then reader-0"},
     "roles": {"node-id": "POD_NAME, HOSTNAME, then node-0. With --object-store-primary, an ID saved to object_store_node_id under --data is read, never written"},
@@ -837,7 +842,7 @@ Offline evidence verification requires a trusted public key. The `reader` comman
 | `TRAJECTDB_HEDGE_MIN_MS`, `TRAJECTDB_HEDGE_MAX_MS` | [`HedgeConfig::from_env`](https://github.com/future-agi/trajectdb/blob/main/src/storage/object_store.rs) defaults to 180 and 1,500 ms. The minimum is at least 1 ms and the maximum cannot fall below it. |
 | `TRAJECTDB_HEDGE_MAX_RATIO_PCT` | Default 15 percent concurrent hedge budget, capped at 100 percent. |
 | `TRAJECTDB_DISABLE_IO_URING` | Set to `1` to disable [Linux io_uring](https://github.com/future-agi/trajectdb/blob/main/src/storage/io_uring_io.rs). |
-| `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` | Set to `1` or `true` on every shard node to keep Multi-Raft leaders from activating [replicated-entry features](../operations/upgrades.md#replicated-entry-features), and to keep legacy plaintext or fresh empty Multi-Raft shard directories without `raft_tde.marker` or `raft_tde_migrating.marker` running with plaintext Raft state files (`raft_log.bin`, `raft_snapshot.bin`, snapshot stream chunks, `owned_traces.state`, and `owned_keys.state`) even when `--kms-key-file` is set, until the setting is removed and the node restarts. It does not undo an activation or an already started or completed Raft encryption migration. |
+| `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` | Set to `1` or `true` on every shard node to keep Multi-Raft leaders from activating [replicated-entry features](../operations/upgrades.md#replicated-entry-features) or adopting higher [Multi-Raft apply levels](../operations/upgrades.md#order), so shard groups stay at apply level 1 and keep writing entries that the previous release applies the same way, and to keep legacy plaintext or fresh empty Multi-Raft shard directories without `raft_tde.marker` or `raft_tde_migrating.marker` running with plaintext Raft state files (`raft_log.bin`, `raft_snapshot.bin`, snapshot stream chunks, `owned_traces.state`, and `owned_keys.state`) even when `--kms-key-file` is set, until the setting is removed and the node restarts. It does not undo an activation, an adoption, or an already started or completed Raft encryption migration. |
 
 ## Other environment inputs {#environment}
 
@@ -877,9 +882,11 @@ LIMITS = [
     ("engine", "MAX_INMEM_FULLTEXT_DOCS", "Hot full-text index", "documents", "An incomplete index can require a scan."),
     ("engine", "MAX_AUTO_SKETCH_HNSW_NODES", "Automatic sketch index", "nodes", "Automatic indexing stops. Explicit vectors have separate behavior."),
     ("storage/materialized_views", "SEEN_MEM_SPILL_THRESHOLD", "Materialized view seen spans", "entries", "Spill to sorted storage, not a fixed deduplication window."),
+    ("storage/iceberg", "ICEBERG_SEEN_CACHE_CAP", "Iceberg refresh seen fingerprints", "entries", "Fails incremental ticks cleanly before export once 65,536 unpruned entries are reached (~64 B RAM / 16 B disk per row); narrow the query or use a plain FROM spans incremental query so flushed entries prune below the WAL watermark."),
     ("engine", "max_query_ms", "Query deadline", "ms", "Cooperative cancellation at a deadline check."),
     ("engine", "max_query_memory_bytes", "Query memory budget", "MiB", "Accounted operators can fail. This is not an RSS cap."),
     ("cluster/coordinator", "max_fanin_bytes", "Coordinator fan-in", "MiB", "Reduce the gathered result or review --max-fanin-mb."),
+    ("cluster/coordinator", "coordinator_memory_limit_bytes", "Coordinator query memory budget", "MiB", "Distributed aggregate merge, shuffle, and spill operators charge working memory against --coordinator-memory-limit-mb. Array and string aggregates (groupArray, groupArray(N), groupUniqArray, groupArraySorted, string_agg) honour any explicit N up to this budget and fail with HTTP 429 instead of truncating when exceeded."),
     ("storage/wal", "DEFAULT_WAL_ARCHIVE_MAX_SEGMENTS", "WAL archive count", "segments", "The oldest history is pruned."),
     ("storage/wal", "DEFAULT_WAL_ARCHIVE_MAX_BYTES", "WAL archive size", "MiB", "Byte pressure also prunes history."),
     ("streaming/pg_cdc", "max_tx_buffer_bytes", "pg-mirror without spill", "MiB", "Buffered transaction exceeding the budget fails."),
@@ -921,7 +928,11 @@ Span `start_ns` and `end_ns` are unsigned 64-bit Unix nanoseconds, matching the 
 
 ## Exact quantiles {#exact-quantiles}
 
-On vectorized `spans` queries, `quantileExact`, `quantilesExact`, `p25` to `p99`, `median` and `PERCENTILE_DISC` keep every value of a group in memory, charged to the query memory budget. Each value is 8 bytes, and a buffer that grows by doubling is charged for its capacity. With the default 256 MiB budget, one ungrouped exact quantile holds at most 33,554,432 values, and only when nothing else in the query has reserved memory. Where the buffer grows by doubling, the step after 16,777,216 values needs the whole budget, so the practical limit there is 16,777,216 values. A larger input fails with a resource-exhausted error. See [aggregate function limits](../sql/functions-aggregate.md#limits).""")
+On vectorized `spans` queries, `quantileExact`, `quantilesExact`, `p25` to `p99`, `median` and `PERCENTILE_DISC` keep every value of a group in memory, charged to the query memory budget. Each value is 8 bytes, and a buffer that grows by doubling is charged for its capacity. With the default 256 MiB budget, one ungrouped exact quantile holds at most 33,554,432 values, and only when nothing else in the query has reserved memory. Where the buffer grows by doubling, the step after 16,777,216 values needs the whole budget, so the practical limit there is 16,777,216 values. A larger input fails with a resource-exhausted error. See [aggregate function limits](../sql/functions-aggregate.md#limits).
+
+## Custom-table query memory budget {#custom-table-query-memory}
+
+Custom-table `FINAL` and `GROUP BY` queries account working memory against `--max-query-memory-mb` (`TRAJECTDB_MAX_QUERY_MEMORY_MB`, default 256 MiB). Queries over roughly 1.0–1.15M input rows with 3 `Int64` columns (or fewer for wider rows), including `GROUP BY` without `FINAL` on tables holding delete rows, return HTTP `429` at the default 256 MiB budget where 1.12.0 answered. Custom-table `FINAL` and `GROUP BY` do not spill to disk under `TRAJECTDB_SPILL_MEMORY_MB` or `query_spill_threshold_bytes`; raise `--max-query-memory-mb` (or `TRAJECTDB_MAX_QUERY_MEMORY_MB`) when those queries must complete. The budget accounts estimated working memory and does not cap process RSS: measured peak RSS at refusal under the 256 MiB budget was roughly 1.1–1.3 GB (about 4–5× the accounted budget).""")
     return "\n".join(lines)
 
 

@@ -48,7 +48,6 @@ pub fn compress(input: &[u8]) -> Vec<u8> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 #[inline(never)]
 fn lz4_err(msg: &'static str) -> DbError {
     DbError::Codec(msg.into())
@@ -59,7 +58,7 @@ fn lz4_err(msg: &'static str) -> DbError {
 /// BEFORE allocating output memory.
 pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u8>> {
     if input.len() < 5 {
-        return Err(DbError::Codec("LZ4 frame too short".into()));
+        return Err(lz4_err("LZ4 frame too short"));
     }
     let mode = input[0];
     let orig_len = u32::from_le_bytes([input[1], input[2], input[3], input[4]]) as usize;
@@ -76,7 +75,7 @@ pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u
     match mode {
         0 => {
             if body.len() != orig_len {
-                return Err(DbError::Codec("LZ4 raw frame length mismatch".into()));
+                return Err(lz4_err("LZ4 raw frame length mismatch"));
             }
             Ok(body.to_vec())
         }
@@ -226,13 +225,13 @@ fn decompress_raw_block(src: &[u8], orig_len: usize) -> Result<Vec<u8>> {
         if lit_len == 15 {
             loop {
                 if ip >= src.len() {
-                    return Err(DbError::Codec("LZ4 truncated literal length".into()));
+                    return Err(lz4_err("LZ4 truncated literal length"));
                 }
                 let b = src[ip] as usize;
                 ip += 1;
                 lit_len = lit_len
                     .checked_add(b)
-                    .ok_or_else(|| DbError::Codec("LZ4 literal length overflow".into()))?;
+                    .ok_or_else(|| lz4_err("LZ4 literal length overflow"))?;
                 if b != 255 {
                     break;
                 }
@@ -240,10 +239,10 @@ fn decompress_raw_block(src: &[u8], orig_len: usize) -> Result<Vec<u8>> {
         }
 
         if ip.checked_add(lit_len).is_none_or(|e| e > src.len()) {
-            return Err(DbError::Codec("LZ4 truncated literals".into()));
+            return Err(lz4_err("LZ4 truncated literals"));
         }
         if out.len().checked_add(lit_len).is_none_or(|e| e > orig_len) {
-            return Err(DbError::Codec("LZ4 output exceeds declared length".into()));
+            return Err(lz4_err("LZ4 output exceeds declared length"));
         }
         out.extend_from_slice(&src[ip..ip + lit_len]);
         ip += lit_len;
@@ -253,7 +252,7 @@ fn decompress_raw_block(src: &[u8], orig_len: usize) -> Result<Vec<u8>> {
         }
 
         if ip.checked_add(2).is_none_or(|e| e > src.len()) {
-            return Err(DbError::Codec("LZ4 truncated match offset".into()));
+            return Err(lz4_err("LZ4 truncated match offset"));
         }
         let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
         ip += 2;
@@ -268,13 +267,13 @@ fn decompress_raw_block(src: &[u8], orig_len: usize) -> Result<Vec<u8>> {
         if (token & 0x0F) == 15 {
             loop {
                 if ip >= src.len() {
-                    return Err(DbError::Codec("LZ4 truncated match length".into()));
+                    return Err(lz4_err("LZ4 truncated match length"));
                 }
                 let b = src[ip] as usize;
                 ip += 1;
                 match_len = match_len
                     .checked_add(b)
-                    .ok_or_else(|| DbError::Codec("LZ4 match length overflow".into()))?;
+                    .ok_or_else(|| lz4_err("LZ4 match length overflow"))?;
                 if b != 255 {
                     break;
                 }
@@ -286,7 +285,7 @@ fn decompress_raw_block(src: &[u8], orig_len: usize) -> Result<Vec<u8>> {
             .checked_add(match_len)
             .is_none_or(|e| e > orig_len)
         {
-            return Err(DbError::Codec("LZ4 match exceeds declared length".into()));
+            return Err(lz4_err("LZ4 match exceeds declared length"));
         }
 
         // Fast SIMD-friendly copy paths (10x-30x faster than byte-by-byte push!)

@@ -518,6 +518,155 @@ class InstallerSecurityTests(unittest.TestCase):
                 self.assertEqual((s_share / "server.py").read_bytes(), real_server)
                 self.assertEqual((s_share / "index.html").read_bytes(), real_index)
 
+    def _make_stub_bin(self, name: str, script: str) -> pathlib.Path:
+        stub_dir = self.tmpdir / f"stub_{name}_{len(list(self.tmpdir.iterdir()))}"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        path = stub_dir / name
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
+        return stub_dir
+
+    def test_main_installer_help_is_offline_even_with_latest(self) -> None:
+        stub_dir = self._make_stub_bin("curl", "#!/bin/sh\necho 'curl should not run' >&2\nexit 99\n")
+        for shell in ("sh", "bash"):
+            env = os.environ.copy()
+            env["TRAJECTDB_VERSION"] = "latest"
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [shell, str(REPO_ROOT / "scripts" / "install.sh"), "--help"],
+                cwd=self.work_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"{shell}: {proc.stdout}\n{proc.stderr}")
+            self.assertIn("TrajectDB Universal Installer", proc.stdout)
+
+    def test_main_installer_latest_fails_loudly_on_curl_error(self) -> None:
+        stub_dir = self._make_stub_bin("curl", "#!/bin/sh\nexit 22\n")
+        for shell in ("sh", "bash"):
+            env = os.environ.copy()
+            env["TRAJECTDB_VERSION"] = "latest"
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [shell, str(REPO_ROOT / "scripts" / "install.sh")],
+                cwd=self.work_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            detail = f"{shell}: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+            self.assertNotEqual(proc.returncode, 0, msg=detail)
+            self.assertIn("ERROR: Failed to resolve latest release tag", proc.stderr, msg=detail)
+
+    def test_main_installer_latest_rejects_unexpected_redirect_host_or_tag(self) -> None:
+        cases = (
+            ("wrong_host", "https://evil.example/releases/tag/v1.13.0", "ERROR: Unexpected redirect URL"),
+            ("no_tag_prefix", f"https://{GH}/{PROJECT_OWNER}/trajectdb/releases/latest", "ERROR: Unexpected redirect URL"),
+            ("empty_tag", f"https://{GH}/{PROJECT_OWNER}/trajectdb/releases/tag/", "ERROR: Could not resolve latest release tag"),
+            ("slash_in_tag", f"https://{GH}/{PROJECT_OWNER}/trajectdb/releases/tag/v1.13.0/extra", "ERROR: Invalid TRAJECTDB_VERSION tag"),
+        )
+        for label, redirect_url, expected_err in cases:
+            stub_dir = self._make_stub_bin("curl", f"#!/bin/sh\nprintf '%s' '{redirect_url}'\n")
+            for shell in ("sh", "bash"):
+                install_dir = self.tmpdir / f"bad_latest_{label}_{shell}"
+                env = os.environ.copy()
+                env["TRAJECTDB_VERSION"] = "latest"
+                env["INSTALL_DIR"] = str(install_dir)
+                env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                proc = subprocess.run(
+                    [shell, str(REPO_ROOT / "scripts" / "install.sh")],
+                    cwd=self.work_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                detail = f"{label}/{shell}: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+                self.assertNotEqual(proc.returncode, 0, msg=detail)
+                self.assertIn(expected_err, proc.stderr, msg=detail)
+                self.assertFalse((install_dir / "trajectdb").exists(), msg=detail)
+
+    def test_main_installer_rejects_invalid_explicit_tag_chars(self) -> None:
+        for bad_tag in ("../evil", "v1.13.0;id", "v1.13.0/sub"):
+            for shell in ("sh", "bash"):
+                env = os.environ.copy()
+                env["TRAJECTDB_VERSION"] = bad_tag
+                proc = subprocess.run(
+                    [shell, str(REPO_ROOT / "scripts" / "install.sh")],
+                    cwd=self.work_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                detail = f"{bad_tag}/{shell}: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+                self.assertNotEqual(proc.returncode, 0, msg=detail)
+                self.assertIn("ERROR: Invalid TRAJECTDB_VERSION tag", proc.stderr, msg=detail)
+
+    def test_main_installer_latest_resolves_linux_arm64_alias_and_prints_path_hint(self) -> None:
+        ver = "v1.13.0"
+        archive_name = f"trajectdb-{ver}-linux-arm64.tar.gz"
+        archive_path = self.serve_dir / archive_name
+        dummy_bin = self.tmpdir / "trajectdb_arm64"
+        dummy_bin.write_text("#!/bin/sh\necho 'trajectdb 1.13.0'\n", encoding="utf-8")
+        with tarfile.open(archive_path, "w:gz") as tf:
+            tf.add(dummy_bin, arcname="trajectdb")
+        (self.serve_dir / "SHA256SUMS.txt").write_text(
+            f"{sha256_bytes(archive_path.read_bytes())}  {archive_name}\n",
+            encoding="utf-8",
+        )
+
+        real_curl = shutil.which("curl")
+        self.assertIsNotNone(real_curl)
+        redirect_url = f"https://{GH}/{PROJECT_OWNER}/trajectdb/releases/tag/{ver}"
+        stub_dir = self.tmpdir / "stub_latest_arm64"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        curl_stub = stub_dir / "curl"
+        curl_stub.write_text(
+            "#!/bin/sh\n"
+            'for a in "$@"; do\n'
+            '  case "$a" in\n'
+            '    */releases/latest)\n'
+            f"      printf '%s' '{redirect_url}'\n"
+            "      exit 0\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n"
+            f'exec "{real_curl}" "$@"\n',
+            encoding="utf-8",
+        )
+        curl_stub.chmod(0o755)
+        uname_stub = stub_dir / "uname"
+        uname_stub.write_text(
+            "#!/bin/sh\n"
+            'if [ "${1:-}" = "-s" ]; then echo Linux; exit 0; fi\n'
+            'if [ "${1:-}" = "-m" ]; then echo arm64; exit 0; fi\n'
+            "echo Linux\n",
+            encoding="utf-8",
+        )
+        uname_stub.chmod(0o755)
+
+        for shell in ("sh", "bash"):
+            install_dir = self.tmpdir / f"latest_arm64_{shell}"
+            env = os.environ.copy()
+            env.pop("TRAJECTDB_BUILD_LOCAL", None)
+            env["TRAJECTDB_VERSION"] = "latest"
+            env["TRAJECTDB_DOWNLOAD_BASE_URL"] = self.base_url
+            env["INSTALL_DIR"] = str(install_dir)
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [shell, str(REPO_ROOT / "scripts" / "install.sh")],
+                cwd=self.work_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            detail = f"{shell}: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+            self.assertEqual(proc.returncode, 0, msg=detail)
+            self.assertTrue((install_dir / "trajectdb").is_file(), msg=detail)
+            self.assertIn(f"TrajectDB {ver} installed to", proc.stdout, msg=detail)
+            self.assertIn(f"NOTE: {install_dir} is not on your PATH", proc.stdout, msg=detail)
+            self.assertIn("trajectdb quickstart", proc.stdout, msg=detail)
+
 
 class DocsGithubUrlLintTests(unittest.TestCase):
     """TRA-114: scripts/check_docs_github_urls.py must fail on any GitHub reference that points

@@ -1291,12 +1291,25 @@ fn test_rt2_p1_3_shuffle_shard_server_concurrency_auth_and_tcp_post_hardening() 
     );
 
     // 3. Oversized request header line (> 16 KiB) -> HTTP 431!
+    // Prior worker threads release their concurrency permit slightly after the client sees EOF;
+    // retry only the exact saturation 503 until a permit opens, then assert 431.
     let huge_req = format!(
         "POST /api/v1/internal/shuffle/stats HTTP/1.1\r\nHost: x\r\nX-Big: {}\r\n\r\n",
         "B".repeat(20 * 1024)
     );
-    let (st_431, _) = raw_http_request(srv.addr(), &huge_req);
-    assert_eq!(st_431, 431);
+    let huge_deadline = Instant::now() + Duration::from_secs(2);
+    let (st_431, body_431) = loop {
+        let (st, txt) = raw_http_request(srv.addr(), &huge_req);
+        if st == 503
+            && txt.contains("too many concurrent shuffle connections")
+            && Instant::now() < huge_deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        break (st, txt);
+    };
+    assert_eq!(st_431, 431, "oversized header must return 431, got: {body_431}");
 
     // 4. Concurrency cap (`max_conns = 2`): hold 2 idle connections open -> 3rd gets HTTP 503!
     // Wait until both held sockets are provably accepted (blocked waiting for `\r\n` rather than

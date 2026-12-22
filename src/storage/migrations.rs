@@ -609,11 +609,19 @@ fn compare_migration_versions(a: &str, b: &str) -> std::cmp::Ordering {
     key(a).cmp(&key(b))
 }
 
-/// Discover all `*.sql` migration files in `dir`, sorted numerically by leading
-/// integer version (e.g. `9_y` before `10_x`) and tie-breaking lexicographically
-/// by unique full-stem `version` (cleanly handling duplicate numeric prefixes
-/// such as `021_dashboard_attr_rollup.sql` and `021_session_and_user_projections.sql`),
-/// and hash each file's contents with BLAKE3 hex.
+fn is_down_migration_stem(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".down")
+}
+
+/// Discover forward `*.sql` migration files in `dir`, ignoring rollback
+/// `*.down.sql` files (case-insensitive) while preserving the full filename stem
+/// as `version` (e.g. `000001_events.up.sql` -> `000001_events.up`). Results are
+/// sorted numerically by leading integer version (e.g. `9_y` before `10_x`) and
+/// tie-broken lexicographically by unique full-stem `version` (cleanly handling
+/// duplicate numeric prefixes such as `021_dashboard_attr_rollup.sql` and
+/// `021_session_and_user_projections.sql`), with each file's contents hashed
+/// with BLAKE3 hex.
 pub fn discover_migrations(dir: &Path) -> Result<Vec<DiscoveredMigration>> {
     if !dir.exists() {
         return Err(DbError::NotFound(format!(
@@ -653,6 +661,9 @@ pub fn discover_migrations(dir: &Path) -> Result<Vec<DiscoveredMigration>> {
             })?
             .to_string();
         if stem.is_empty() || stem.starts_with('.') {
+            continue;
+        }
+        if is_down_migration_stem(&stem) {
             continue;
         }
         let sql = fs::read_to_string(&path)?;
@@ -897,6 +908,116 @@ mod progress_tests {
         // Deleting the file, as the error says, opens the store with no progress.
         fs::remove_file(dir.join(MIGRATION_PROGRESS_FILE)).unwrap();
         assert!(MigrationStore::open(&dir).unwrap().progress("v").unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_migrations_skips_down_sql_and_preserves_full_stem() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_discover_up_down_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("000001_init.sql"), "SELECT 1;").unwrap();
+        fs::write(dir.join("000002_note.sql"), "SELECT 2;").unwrap();
+        fs::write(dir.join("000003_u.sql"), "SELECT 3;").unwrap();
+        fs::write(dir.join("000004_score.up.sql"), "SELECT 4;").unwrap();
+        fs::write(dir.join("000004_score.down.sql"), "DROP TABLE IF EXISTS score;").unwrap();
+        fs::write(dir.join("000005_mixed.DOWN.SQL"), "DROP TABLE IF EXISTS mixed;").unwrap();
+        fs::write(dir.join("000006_case.Down.Sql"), "DROP TABLE IF EXISTS case_t;").unwrap();
+        fs::write(dir.join("000007_upper.UP.SQL"), "SELECT 7;").unwrap();
+        // Plain stems ending with `_down` or `_up` are normal forward migrations.
+        fs::write(dir.join("000008_down.sql"), "SELECT 8;").unwrap();
+        fs::write(dir.join("000009_up.sql"), "SELECT 9;").unwrap();
+        // Multi-byte UTF-8 stem before `.up.sql` / `.down.sql`.
+        fs::write(dir.join("000010_caf\u{00e9}.up.sql"), "SELECT 10;").unwrap();
+        fs::write(dir.join("000010_caf\u{00e9}.down.sql"), "DROP TABLE IF EXISTS cafe;").unwrap();
+        // Hidden dotfiles including `.down.sql` / `.up.sql` are skipped.
+        fs::write(dir.join(".down.sql"), "DROP TABLE IF EXISTS nope;").unwrap();
+        fs::write(dir.join(".up.sql"), "SELECT 0;").unwrap();
+
+        let discovered = discover_migrations(&dir).unwrap();
+        let pairs: Vec<(&str, &str)> = discovered
+            .iter()
+            .map(|m| (m.version.as_str(), m.name.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("000001_init", "init"),
+                ("000002_note", "note"),
+                ("000003_u", "u"),
+                ("000004_score.up", "score.up"),
+                ("000007_upper.UP", "upper.UP"),
+                ("000008_down", "down"),
+                ("000009_up", "up"),
+                ("000010_caf\u{00e9}.up", "caf\u{00e9}.up"),
+            ]
+        );
+        assert_eq!(discovered[3].checksum, blake3_hex(b"SELECT 4;"));
+        assert_eq!(discovered[3].version_prefix(), "000004");
+
+        // Coexisting `.sql` and `.up.sql` files retain distinct full-stem version keys.
+        fs::write(dir.join("000004_score.sql"), "SELECT 40;").unwrap();
+        let with_plain = discover_migrations(&dir).unwrap();
+        let versions: Vec<&str> = with_plain.iter().map(|m| m.version.as_str()).collect();
+        assert!(versions.contains(&"000004_score"), "{versions:?}");
+        assert!(versions.contains(&"000004_score.up"), "{versions:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_migrations_matches_existing_up_stem_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_plan_up_stem_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let up1_sql = "CREATE TABLE IF NOT EXISTS events (id Int64) ENGINE = MergeTree() ORDER BY id;\n";
+        fs::write(dir.join("000001_events.up.sql"), up1_sql).unwrap();
+
+        let existing = MigrationRecord {
+            version: "000001_events.up".into(),
+            name: "events.up".into(),
+            checksum: blake3_hex(up1_sql.as_bytes()),
+            applied_at_ns: 1,
+            execution_ms: 1,
+            statements_count: 1,
+            status: "applied".into(),
+        };
+
+        let plan = plan_migrations_from_records(&dir, vec![existing.clone()]).unwrap();
+        assert_eq!(plan.applied.len(), 1);
+        assert!(plan.pending.is_empty(), "expected no pending: {:?}", plan.pending);
+        assert!(plan.drifted.is_empty(), "expected no drift: {:?}", plan.drifted);
+        assert!(plan.missing.is_empty(), "expected no missing: {:?}", plan.missing);
+
+        // Adding a matching `.down.sql` plus a new `.up.sql`/`.down.sql` pair keeps existing
+        // history intact and schedules only the new forward file.
+        fs::write(dir.join("000001_events.down.sql"), "DROP TABLE IF EXISTS events;\n").unwrap();
+        fs::write(
+            dir.join("000002_extra.up.sql"),
+            "ALTER TABLE events ADD COLUMN IF NOT EXISTS note String DEFAULT '';\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("000002_extra.down.sql"),
+            "ALTER TABLE events DROP COLUMN IF EXISTS note;\n",
+        )
+        .unwrap();
+
+        let plan2 = plan_migrations_from_records(&dir, vec![existing]).unwrap();
+        assert_eq!(plan2.applied.len(), 1);
+        assert_eq!(plan2.pending.len(), 1);
+        assert_eq!(plan2.pending[0].version, "000002_extra.up");
+        assert!(plan2.drifted.is_empty());
+        assert!(plan2.missing.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

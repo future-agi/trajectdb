@@ -9038,6 +9038,9 @@ struct EnvelopeManagerState {
     active_kid: u32,
     envelopes: BTreeMap<u32, WrappedDekEnvelope>,
     keyring: Option<KeyRing>,
+    /// True when `keyring` was supplied externally (for example a static key ring) rather than
+    /// bootstrapped from this manager's envelope manifest.
+    external_keyring: bool,
 }
 
 /// Manages KMS envelope DEK wrapping, durable atomic envelope persistence, bounded zeroized
@@ -9120,6 +9123,7 @@ impl KmsEnvelopeManager {
                 active_kid,
                 envelopes,
                 keyring: None,
+                external_keyring: false,
             }),
         };
         if active_kid == 0 {
@@ -9152,13 +9156,38 @@ impl KmsEnvelopeManager {
             .active_kid)
     }
 
+    /// Attach a `KeyRing` synchronized with this manager's envelope manifest
+    /// (for example a KMS-bootstrapped ring re-attached via `set_kms_provider`).
     pub fn attach_keyring(&self, kr: KeyRing) -> Result<()> {
         let mut g = self
             .state
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         g.keyring = Some(kr);
+        g.external_keyring = false;
         Ok(())
+    }
+
+    /// Attach an externally supplied (for example static) `KeyRing`.
+    /// Envelope rotation refuses to mutate `envelopes.json` or an externally supplied `KeyRing`.
+    pub fn attach_external_keyring(&self, kr: KeyRing) -> Result<()> {
+        let mut g = self
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        g.keyring = Some(kr);
+        g.external_keyring = true;
+        Ok(())
+    }
+
+    /// Returns `true` when the attached `KeyRing` was supplied externally rather than
+    /// bootstrapped from this manager's wrapped envelope manifest.
+    pub fn has_external_keyring(&self) -> Result<bool> {
+        Ok(self
+            .state
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .external_keyring)
     }
 
     /// Unwrap all persisted DEK envelopes via the configured KMS provider and construct a live `KeyRing`,
@@ -9341,6 +9370,11 @@ impl KmsEnvelopeManager {
                 "KMS envelope manager is locked and zeroized".into(),
             ));
         }
+        if self.has_external_keyring()? {
+            return Err(DbError::InvalidArgument(
+                "KMS key rotation is not supported when a static or externally supplied key ring is attached; use two-stage static ring rotation instead".into(),
+            ));
+        }
         let (mut pt, wrapped) = self.provider.generate_data_key(&self.key_id)?;
         if pt.len() != 32 {
             let len = pt.len();
@@ -9365,6 +9399,12 @@ impl KmsEnvelopeManager {
             zeroize_bytes(&mut dek);
             return Err(DbError::PermissionDenied(
                 "KMS envelope manager was locked concurrently during rotation".into(),
+            ));
+        }
+        if g.external_keyring {
+            zeroize_bytes(&mut dek);
+            return Err(DbError::InvalidArgument(
+                "KMS key rotation is not supported when a static or externally supplied key ring is attached; use two-stage static ring rotation instead".into(),
             ));
         }
         let old_kid = g.active_kid;
@@ -10753,6 +10793,7 @@ impl AuditLogger {
 pub struct MediaAclStore {
     path: PathBuf,
     acls: RwLock<MediaAclState>,
+    generation: AtomicU64,
 }
 
 #[derive(Default)]
@@ -10880,7 +10921,15 @@ impl MediaAclStore {
         }
         let mut state = MediaAclState { owners: map, journal, ..MediaAclState::default() };
         state.replay()?;
-        Ok(Self { path, acls: RwLock::new(state) })
+        Ok(Self {
+            path,
+            acls: RwLock::new(state),
+            generation: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
     }
 
     pub(crate) fn with_snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -10907,7 +10956,11 @@ impl MediaAclStore {
         // scope. Keep its grant separate from the aggregate used for reads.
         let direct = (hash_norm.len() == 64 && hash_norm.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| format!("direct:{hash_norm}"));
-        g.grant(hash_norm, direct.unwrap_or_default(), scope_keys)
+        let res = g.grant(hash_norm, direct.unwrap_or_default(), scope_keys);
+        if res.is_ok() {
+            self.generation.fetch_add(1, AtomicOrdering::Release);
+        }
+        res
     }
 
     pub(crate) fn asset_key(asset: &crate::multimodal::MediaAsset) -> String {
@@ -10932,7 +10985,11 @@ impl MediaAclStore {
         // revocation, and serialization and fsync run without the DB lock.
         let mut g = self.acls.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         release_db();
-        g.grant(asset.blob_hash.to_hex(), Self::asset_key(asset), scopes)
+        let res = g.grant(asset.blob_hash.to_hex(), Self::asset_key(asset), scopes);
+        if res.is_ok() {
+            self.generation.fetch_add(1, AtomicOrdering::Release);
+        }
+        res
     }
 
     pub(crate) fn revoke_assets(
@@ -10999,6 +11056,30 @@ impl MediaAclStore {
             .read()
             .map(|g| g.owners.contains_key(&hash_norm))
             .unwrap_or(false)
+    }
+
+    /// Return all 32-byte BLAKE3 hashes currently protected by an active ACL entry.
+    pub(crate) fn all_registered_hashes(&self) -> Result<HashSet<crate::model::ids::Hash256>> {
+        let g = self
+            .acls
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out = HashSet::with_capacity(g.owners.len());
+        for key in g.owners.keys() {
+            let candidate = if let Some(rest) = key.strip_prefix("direct:") {
+                rest
+            } else if let Some(rest) = key.strip_prefix("asset:") {
+                rest.split(':').next().unwrap_or("")
+            } else {
+                key.as_str()
+            };
+            if candidate.len() == 64
+                && let Ok(h) = crate::model::ids::Hash256::from_hex(candidate)
+            {
+                out.insert(h);
+            }
+        }
+        Ok(out)
     }
 
     /// Fail-closed authorization check for a single `tenant_scope`.

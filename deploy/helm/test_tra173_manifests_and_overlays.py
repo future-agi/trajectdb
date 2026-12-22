@@ -117,6 +117,46 @@ class TestRawManifestsAndChartText(unittest.TestCase):
         release = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn("TRAJECTDB_VERSION=${{ github.ref_name }}", release)
 
+    def test_dockerfiles_precreate_coordinator_state_dir_for_nonroot_uid(self):
+        for rel in ("Dockerfile", "deploy/Dockerfile.prebuilt"):
+            with self.subTest(dockerfile=rel):
+                text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+                self.assertIn("/var/lib/trajectdb-coord", text)
+                self.assertIn("chown -R 10001:10001 /data /tmp/trajectdb /var/lib/trajectdb-coord", text)
+
+    def test_raw_k8s_manifests_headless_kms_and_networkpolicy(self):
+        shards = (RAW_DIR / "shards-statefulset.yaml").read_text(encoding="utf-8")
+        self.assertRegex(shards, r"(?m)^  publishNotReadyAddresses: true$")
+
+        compactor = (RAW_DIR / "compactor-deployment.yaml").read_text(encoding="utf-8")
+        gc_doc = [d for d in re.split(r"(?m)^---$", compactor) if "kind: CronJob" in d]
+        self.assertEqual(len(gc_doc), 1)
+        self.assertIn("imagePullPolicy: IfNotPresent", gc_doc[0])
+        self.assertIn("activeDeadlineSeconds: 3600", gc_doc[0])
+        self.assertIn("--kms-key-file", gc_doc[0])
+        self.assertIn("/etc/trajectdb/kms/kms-keys", gc_doc[0])
+        self.assertIn("secretName: trajectdb-kms", gc_doc[0])
+        self.assertIn("resources:", gc_doc[0])
+
+        coord = (RAW_DIR / "coordinator-deployment.yaml").read_text(encoding="utf-8")
+        self.assertIn("--kms-key-file", coord)
+        self.assertIn("/etc/trajectdb/kms/kms-keys", coord)
+        self.assertIn("secretName: trajectdb-kms", coord)
+
+        netpol = (RAW_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
+        self.assertIn("name: trajectdb-gc-netpol", netpol)
+        self.assertIn("port: 5432", netpol)
+        shards_np = [d for d in re.split(r"(?m)^---$", netpol) if "name: trajectdb-shards-netpol" in d]
+        self.assertEqual(len(shards_np), 1)
+        # Allow shard preStop self-flush ingress and egress on :4318.
+        self.assertRegex(shards_np[0], r"egress:\n\s+- to:\n\s+- podSelector:\n\s+matchLabels:\n\s+app: trajectdb-shard")
+
+    def test_sandbox_readme_uses_valid_kms_format_and_kind_flags(self):
+        readme = (REPO_ROOT / "deploy" / "k8s-sandbox" / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn('--from-literal=kms-keys="v1:', readme)
+        self.assertIn('--from-literal=kms-keys="${SANDBOX_KMS_KEY}"', readme)
+        self.assertIn("--set tls.enabled=false --set allowInsecureBind=true", readme)
+
 
 @unittest.skipUnless(shutil.which("helm"), "helm CLI not installed")
 class TestLocalDevOverlayInsecureBind(unittest.TestCase):
@@ -324,6 +364,52 @@ class TestChartServicesSecretsAndAlerts(unittest.TestCase):
         rules = self._doc(out, "PrometheusRule", "trajectdb-alerts")
         self.assertNotIn("TrajectDbRaftQuorumDegraded", rules)
         self.assertIn("TrajectDbComponentNotReady", rules)
+
+    def test_local_dev_overlay_disables_pdbs(self):
+        out = self._render("-f", str(LOCAL_DEV))
+        self.assertNotIn("kind: PodDisruptionBudget", out)
+
+    def test_gc_cronjob_sets_image_pull_policy_and_resources(self):
+        out = self._render()
+        gc = self._doc(out, "CronJob", "trajectdb-gc")
+        self.assertIn("imagePullPolicy: IfNotPresent", gc)
+        self.assertIn("activeDeadlineSeconds: 3600", gc)
+        self.assertRegex(gc, r"(?m)^\s+resources:\n\s+limits:\n\s+cpu: \"2\"")
+        shards_svc = self._doc(out, "Service", "trajectdb-shards")
+        self.assertRegex(shards_svc, r"(?m)^  publishNotReadyAddresses: true$")
+
+    def test_raft_insecure_bind_and_topology_port_7001(self):
+        tls_out = self._render()
+        tls_raft = self._doc(tls_out, "StatefulSet", "trajectdb-raft")
+        tls_coord = self._doc(tls_out, "Deployment", "trajectdb-coordinator")
+        self.assertNotIn("--allow-insecure-bind", tls_raft)
+        self.assertIn("https://trajectdb-raft-0.trajectdb-raft.default.svc.cluster.local:7001", tls_coord)
+
+        dev_out = self._render(
+            "--set", "tls.enabled=false",
+            "--set", "allowInsecureBind=true",
+            "--set", "raft.enabled=true",
+        )
+        dev_raft = self._doc(dev_out, "StatefulSet", "trajectdb-raft")
+        dev_coord = self._doc(dev_out, "Deployment", "trajectdb-coordinator")
+        self.assertRegex(dev_raft, r"(?m)^\s+- --allow-insecure-bind$")
+        self.assertIn("http://trajectdb-raft-0.trajectdb-raft.default.svc.cluster.local:7001", dev_coord)
+        self.assertNotIn(":8081", dev_coord.split("--raft-endpoints", 1)[1].splitlines()[1])
+
+    def test_sandbox_local_kind_override_renders_cleanly(self):
+        out = self._render(
+            "-f", str(REPO_ROOT / "deploy" / "k8s-sandbox" / "trajectdb-values-sandbox.yaml"),
+            "--set", "tls.enabled=false",
+            "--set", "allowInsecureBind=true",
+            "--set", "kms.enabled=false",
+            "--set", "objectStore.primary=false",
+            "--set", "readers.enabled=false",
+            "--set", "compactor.enabled=false",
+            "--set", "raft.enabled=false",
+            "--set", "serviceMonitor.enabled=false",
+        )
+        self.assertIn("kind: StatefulSet", out)
+        self.assertIn("- --allow-insecure-bind", out)
 
 
 if __name__ == "__main__":
