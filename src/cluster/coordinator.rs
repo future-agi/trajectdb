@@ -3687,18 +3687,24 @@ pub fn spawn_coordinator_with_config(
                         }
                         Some(_) => {}
                     }
-                    clear_raft_dual_write_metadata_for_migration(
+                    if !clear_raft_dual_write_metadata_for_migration(
                         &st_clean,
                         abort_sid,
                         &abort_mig_id,
                         deadline,
-                    );
+                    ) {
+                        eprintln!(
+                            "[trajectdb-coord] warning: restart cleanup could not confirm rebalance.dual_write clear for migration {abort_mig_id} on shard {abort_sid}; keeping target shard without wiping"
+                        );
+                        return;
+                    }
                 }
                 if let Ok(mut guard) = st_clean.active_migration.write()
                     && let Some(ref mut mig) = *guard
                     && mig.new_shard_id == abort_sid
                     && mig.phase == RebalancePhase::Preparing
-                    && (mig.migration_id == abort_mig_id || mig.source_shards.is_empty())
+                    && (mig.migration_id == abort_mig_id
+                        || (mig.migration_id.is_empty() && mig.source_shards.is_empty()))
                     && !mig.register_outcome_unknown
                 {
                     mig.dual_write_active = false;
@@ -38758,14 +38764,18 @@ fn clear_raft_dual_write_metadata(state: &CoordinatorState, new_shard_id: u32) {
 /// Clear `rebalance.dual_write` for a specific pre-cutover `migration_id`, retrying transient
 /// Raft leader-election failures until `deadline` while re-checking that the target shard was not
 /// registered or superseded by a newer migration in the meantime.
+///
+/// Returns `true` only when the clear proposal succeeded (or when no Raft control plane is
+/// configured). Returns `false` if the deadline expired or the catalog showed the target shard
+/// registered, an unknown `RegisterShard` outcome, or a superseding migration.
 fn clear_raft_dual_write_metadata_for_migration(
     state: &CoordinatorState,
     new_shard_id: u32,
     migration_id: &str,
     deadline: Instant,
-) {
+) -> bool {
     if !has_raft_control_plane(state) {
-        return;
+        return true;
     }
     let cmd = ClusterCatalogCommand::SetMetadata {
         key: "rebalance.dual_write".into(),
@@ -38773,10 +38783,10 @@ fn clear_raft_dual_write_metadata_for_migration(
     };
     loop {
         if propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(5)).is_ok() {
-            return;
+            return true;
         }
         if Instant::now() >= deadline {
-            return;
+            return false;
         }
         thread::sleep(Duration::from_millis(250));
         if let Some((sids, dual_write)) = fetch_raft_catalog_shards_and_dual_write(state)
@@ -38788,7 +38798,7 @@ fn clear_raft_dual_write_metadata_for_migration(
                     migration_id,
                 ))
         {
-            return;
+            return false;
         }
     }
 }
@@ -44133,6 +44143,134 @@ mod tests {
             "unnamed older clear must not abort a newly initiated local Preparing rebalance"
         );
         drop(coord);
+    }
+
+    /// Restart cleanup must return `false` and skip both `active_migration` mutation and target
+    /// shard wiping whenever clearing `rebalance.dual_write` cannot be confirmed or a superseding
+    /// sibling migration is already active in the Raft catalog.
+    #[test]
+    fn test_raft_restart_cleanup_preserves_superseding_migration_and_skips_wipe_on_clear_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "trajectdb_raft_restart_guard_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let wiped = |seen: &Arc<Mutex<Vec<String>>>| -> bool {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("DELETE FROM spans"))
+        };
+
+        // Case 1: Raft catalog already holds a superseding active migration (`rebal-sibling-2`)
+        // for shard 3 when this coordinator restarts with stale on-disk `rebal-stale-1`.
+        let (target_sup, seen_sup) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let target_sup_ep = format!("http://{target_sup}");
+        let sup_dw = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_sup_ep),
+            "rebal-sibling-2",
+            false,
+        ))
+        .to_canonical_string();
+        let raft_sup = spawn_raft_cp_stub(
+            (503, r#"{"error":"propose unavailable"}"#.into()),
+            format!(
+                r#"{{"epoch":2,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]}},"metadata":{{"rebalance.dual_write":{sup_dw}}}}}"#
+            ),
+        );
+        let dir_sup = base.join("superseded");
+        let mut t_ring_sup = ring.clone();
+        t_ring_sup.add_shard(3, vec![target_sup_ep.clone()]);
+        let mut stale_mig = ActiveMigration::new(3, vec![target_sup_ep], t_ring_sup);
+        stale_mig.migration_id = "rebal-stale-1".into();
+        stale_mig.phase = RebalancePhase::Backfilling;
+        stale_mig.dual_write_active = true;
+        persist_active_migration_atomic(&dir_sup, Some(&stale_mig)).unwrap();
+
+        let mut cfg_sup = CoordinatorConfig::new("127.0.0.1:0");
+        cfg_sup.state_dir = Some(dir_sup);
+        cfg_sup.raft_http_endpoints = vec![format!("http://{raft_sup}")];
+        cfg_sup.shard_connect_timeout_ms = 200;
+        let coord_sup = spawn_coordinator_with_config(ring.clone(), cfg_sup).unwrap();
+
+        // Direct check: `clear_raft_dual_write_metadata_for_migration` returns false when
+        // superseded by `rebal-sibling-2`.
+        assert!(
+            !clear_raft_dual_write_metadata_for_migration(
+                coord_sup.state(),
+                3,
+                "rebal-stale-1",
+                Instant::now() + Duration::from_secs(2),
+            ),
+            "superseded clear must return false"
+        );
+
+        // Case 2: Raft catalog omits shard 3 with no superseding migration, but propose fails
+        // with 503 past the retry deadline: cleanup must NOT wipe the target shard.
+        let (target_fail, seen_fail) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let target_fail_ep = format!("http://{target_fail}");
+        let same_dw = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_fail_ep),
+            "rebal-stale-fail",
+            false,
+        ))
+        .to_canonical_string();
+        let raft_fail = spawn_raft_cp_stub(
+            (503, r#"{"error":"raft leader unavailable"}"#.into()),
+            format!(
+                r#"{{"epoch":2,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]}},"metadata":{{"rebalance.dual_write":{same_dw}}}}}"#
+            ),
+        );
+        let dir_fail = base.join("clear_fail");
+        let mut t_ring_fail = ring.clone();
+        t_ring_fail.add_shard(3, vec![target_fail_ep.clone()]);
+        let mut fail_mig = ActiveMigration::new(3, vec![target_fail_ep], t_ring_fail);
+        fail_mig.migration_id = "rebal-stale-fail".into();
+        fail_mig.phase = RebalancePhase::Preparing;
+        fail_mig.dual_write_active = true;
+        persist_active_migration_atomic(&dir_fail, Some(&fail_mig)).unwrap();
+
+        let mut cfg_fail = CoordinatorConfig::new("127.0.0.1:0");
+        cfg_fail.state_dir = Some(dir_fail);
+        cfg_fail.raft_http_endpoints = vec![format!("http://{raft_fail}")];
+        cfg_fail.shard_connect_timeout_ms = 200;
+        let fail_spawned = Instant::now();
+        let coord_fail = spawn_coordinator_with_config(ring, cfg_fail).unwrap();
+
+        // Wait past RESTART_CATALOG_RETRY so both background cleanup threads have decided.
+        let wait_until = fail_spawned + RESTART_CATALOG_RETRY + Duration::from_millis(1_000);
+        if let Some(rem) = wait_until.checked_duration_since(Instant::now()) {
+            thread::sleep(rem);
+        }
+
+        // Case 1 assertions: superseding migration `rebal-sibling-2` is preserved and unwiped.
+        let sup_state = coord_sup
+            .state()
+            .active_migration
+            .read()
+            .unwrap()
+            .clone()
+            .expect("superseding sibling migration must remain installed");
+        assert_eq!(sup_state.migration_id, "rebal-sibling-2");
+        assert_eq!(sup_state.phase, RebalancePhase::Preparing);
+        assert!(sup_state.dual_write_active);
+        assert!(
+            !wiped(&seen_sup),
+            "restart cleanup must never wipe a target owned by a superseding sibling migration"
+        );
+
+        // Case 2 assertions: failed clear did not wipe the target shard.
+        assert!(
+            !wiped(&seen_fail),
+            "restart cleanup must not wipe the target shard when clearing rebalance.dual_write fails"
+        );
+
+        drop(coord_sup);
+        drop(coord_fail);
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// Coordinator `DELETE USER` broadcast returns HTTP 200 with populated `committed_shards` when

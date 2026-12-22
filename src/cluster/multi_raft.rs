@@ -14596,7 +14596,7 @@ impl MultiRaftTransport {
                 encode_checked_raft_term(ft, "expected_fencing_term", "propose")?,
             );
         }
-const MAX_PROPOSE_TIMEOUT_MS: u64 = 120_000;
+        const MAX_PROPOSE_TIMEOUT_MS: u64 = 120_000;
 
         let timeout_ms = timeout
             .as_millis()
