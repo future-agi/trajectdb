@@ -41294,6 +41294,192 @@ mod tests {
         Ok(())
     }
 
+    /// Regression test: static column-set hashing in `omitted_view_input_hash` captures non-cost
+    /// fields referenced inside nested cost-band expressions (`if(cost_usd > 5, if(cost_usd < 10,
+    /// name, 'z'), 'z') = 'op_a'`, `CASE WHEN cost_usd BETWEEN 5 AND 10 THEN ...`, and static /
+    /// dynamic `arrayElement(attributes, ...)`) so `auto_on` (7.5 in band `(5, 10)`) and
+    /// `auto_off` (0.0 outside band) produce identical `has_retraction` on equal-`_version`
+    /// rewrites of `name` while staying strict no-ops on rewrites of unreferenced fields.
+    #[test]
+    fn post_level2_cost_band_mv_static_column_hash_parity() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE;
+        use crate::storage::materialized_views::{
+            MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvFilter, MvGroupKey,
+            MvSourceTable,
+        };
+
+        // 1. Direct static collector assertions on cost-band & attribute expressions.
+        let band_def = MaterializedViewDef::new(
+            "mv_band_ast",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            Some(MvFilter::Equals {
+                field: "if(cost_usd > 5, if(cost_usd < 10, name, 'z'), 'z')".into(),
+                value: "op_a".into(),
+            }),
+            vec![
+                MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                MvAggregateSpec::new("sum_c", MvAggregateFunc::Sum, "cost_usd"),
+            ],
+        );
+        let band_refs = band_def.static_non_cost_input_refs();
+        assert!(band_refs.columns.contains("model") && band_refs.columns.contains("name"));
+        assert!(!band_refs.columns.contains("cost_usd") && !band_refs.columns.contains("cost"));
+        assert!(!band_refs.has_dynamic_attribute_read);
+
+        let case_def = MaterializedViewDef::new(
+            "mv_case_band_ast",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            Some(MvFilter::Equals {
+                field: "CASE WHEN cost_usd BETWEEN 5 AND 10 THEN user_id ELSE 'z' END".into(),
+                value: "u1".into(),
+            }),
+            vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+        );
+        let case_refs = case_def.static_non_cost_input_refs();
+        assert!(case_refs.columns.contains("model") && case_refs.columns.contains("user_id"));
+        assert!(!case_refs.columns.contains("cost_usd"));
+
+        let static_attr_def = MaterializedViewDef::new(
+            "mv_static_attr_ast",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            Some(MvFilter::Equals {
+                field: "if(cost_usd > 5, arrayElement(attributes, 'env'), 'z')".into(),
+                value: "prod".into(),
+            }),
+            vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+        );
+        let static_attr_refs = static_attr_def.static_non_cost_input_refs();
+        assert!(static_attr_refs.attributes.contains("env"));
+        assert!(!static_attr_refs.has_dynamic_attribute_read);
+
+        let dyn_attr_def = MaterializedViewDef::new(
+            "mv_dyn_attr_ast",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            Some(MvFilter::Equals {
+                field: "if(cost_usd > 5, arrayElement(attributes, user_id), 'z')".into(),
+                value: "prod".into(),
+            }),
+            vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+        );
+        let dyn_attr_refs = dyn_attr_def.static_non_cost_input_refs();
+        assert!(dyn_attr_refs.columns.contains("user_id"));
+        assert!(dyn_attr_refs.has_dynamic_attribute_read);
+
+        // 2. End-to-end Multi-Raft level-2 parity for exact nested cost-band SQL MV.
+        let dir = temp_dir("post_l2_cost_band_mv_parity");
+        type ReplicaHandle = (Arc<TrajectDb>, Arc<ShardRaftGroup>);
+        let open_pair = |case: &str| -> Result<(ReplicaHandle, ReplicaHandle)> {
+            let open_one = |side: &str, auto_cost: bool| -> Result<ReplicaHandle> {
+                let base = dir.join(format!("{case}_{side}"));
+                let mut cfg = DbConfig::new(base.join("db"));
+                cfg.auto_cost_estimation = auto_cost;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(cfg)?);
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    base.join("raft"),
+                    Arc::clone(&db),
+                );
+                rcfg.preserve_downgrade = true;
+                let grp = ShardRaftGroup::open(rcfg)?;
+                let adopt_l2 = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::AdoptApplyLevel {
+                        level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                    }
+                    .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                };
+                assert!(grp.apply_single_entry(&adopt_l2, false)?.apply_error.is_none());
+
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_cost_band ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt, sumState(cost_usd) AS sum_c \
+                     FROM spans WHERE if(cost_usd > 5, if(cost_usd < 10, name, 'z'), 'z') = 'op_a' \
+                     GROUP BY model",
+                )?;
+                Ok((db, grp))
+            };
+            Ok((open_one("auto_on", true)?, open_one("auto_off", false)?))
+        };
+
+        let make_sp = |tid: TraceId, sid: SpanId, name: &str, msg: &str| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.into(),
+                model: "gpt-4o".into(),
+                user_id: "u1".into(),
+                status_message: msg.into(),
+                input_tokens: 3_000_000, // 7.5 on auto_on (strictly inside (5, 10)), 0.0 on auto_off
+                output_tokens: 0,
+                cost_usd: 0.0,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(7));
+            sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+            sp
+        };
+
+        for (case, new_name, new_msg, expect_retract) in [
+            ("cost_band_rewrite_name", "op_b", "msg_1", true),
+            ("cost_band_rewrite_unreferenced_msg", "op_a", "msg_2", false),
+        ] {
+            let ((db_on, grp_on), (db_off, grp_off)) = open_pair(case)?;
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let e2 = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[make_sp(tid, sid, "op_a", "msg_1")])
+                    .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            };
+            let e3 = RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[make_sp(tid, sid, new_name, new_msg)])
+                    .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            };
+            for grp in [&grp_on, &grp_off] {
+                assert!(grp.apply_single_entry(&e2, false)?.apply_error.is_none());
+                assert!(grp.apply_single_entry(&e3, false)?.apply_error.is_none());
+            }
+
+            let on_ret = db_on.mv_catalog().mv_has_retraction("mv_cost_band");
+            let off_ret = db_off.mv_catalog().mv_has_retraction("mv_cost_band");
+            assert_eq!(
+                on_ret, off_ret,
+                "{case}: auto_on ({on_ret}) and auto_off ({off_ret}) must agree on mv_cost_band has_retraction"
+            );
+            assert_eq!(
+                on_ret, expect_retract,
+                "{case}: expected mv_cost_band has_retraction == {expect_retract}, got {on_ret}"
+            );
+
+            drop(grp_on);
+            drop(grp_off);
+            drop(db_on);
+            drop(db_off);
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     /// Coordinator SQL and Multi-Raft migrations are logged as `ApplyLocalHttpWrite` entries. A
     /// stamped one is refused at apply on a follower like a stamped `ExecuteDdl`: the replica
     /// records the HTTP 400 answer, records no apply error, does not halt and writes nothing. The

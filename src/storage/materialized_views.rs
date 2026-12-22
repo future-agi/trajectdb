@@ -867,6 +867,244 @@ fn mv_condition_reads_cost_usd(raw: &str, depth: usize) -> bool {
     mv_expr_reads_cost_usd_depth(s, depth + 1)
 }
 
+/// Statically collected, sorted, deduplicated non-cost column and attribute references read by
+/// a materialized view across its `WHERE`, `GROUP BY`, aggregate conditions, and aggregate
+/// argument expressions. Used by `LoadedMv::omitted_view_input_hash` so equal-`_version`
+/// rewrites of any statically referenced non-cost field (including fields inside `if()`/
+/// `multiIf()`/`CASE` cost bands) produce identical hash transitions across `auto_on` and
+/// `auto_off` replicas without probing sample cost values.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct MvStaticInputRefs {
+    pub(crate) columns: std::collections::BTreeSet<String>,
+    pub(crate) attributes: std::collections::BTreeSet<String>,
+    /// Set when an expression performs a dynamic attribute lookup (e.g.
+    /// `arrayElement(attributes, expr)` with a non-literal key) or exceeds recursion depth;
+    /// triggers a conservative fallback hashing all `span.attributes` entries.
+    pub(crate) has_dynamic_attribute_read: bool,
+}
+
+fn collect_mv_filter_input_refs(filter: &MvFilter, refs: &mut MvStaticInputRefs) {
+    match filter {
+        MvFilter::IsNotNull(f)
+        | MvFilter::IsNotEmpty(f)
+        | MvFilter::Equals { field: f, .. }
+        | MvFilter::NotEquals { field: f, .. }
+        | MvFilter::GreaterThan { field: f, .. }
+        | MvFilter::GreaterOrEqual { field: f, .. }
+        | MvFilter::LessThan { field: f, .. }
+        | MvFilter::LessOrEqual { field: f, .. } => collect_mv_expr_input_refs_depth(f, 0, refs),
+        MvFilter::And(items) | MvFilter::Or(items) => {
+            for item in items {
+                collect_mv_filter_input_refs(item, refs);
+            }
+        }
+        MvFilter::Not(inner) => collect_mv_filter_input_refs(inner, refs),
+    }
+}
+
+fn collect_mv_expr_input_refs_depth(raw: &str, depth: usize, refs: &mut MvStaticInputRefs) {
+    if depth > 32 {
+        refs.has_dynamic_attribute_read = true;
+        return;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty()
+        || is_single_quoted_literal(s)
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return;
+    }
+
+    if let Some(parts) = split_case_subexprs(s) {
+        for p in parts {
+            collect_mv_condition_input_refs(p, depth + 1, refs);
+        }
+        return;
+    }
+
+    if let Some((func_name, inner)) = split_func_call(s) {
+        if func_name.eq_ignore_ascii_case("cast")
+            && let Some((expr_part, _type_part)) = split_top_level_keyword_ci(inner, "AS")
+        {
+            collect_mv_expr_input_refs_depth(expr_part, depth + 1, refs);
+            return;
+        }
+        let args = split_expr_args(inner);
+        if func_name.eq_ignore_ascii_case("tostartofinterval") && args.len() == 2 {
+            collect_mv_expr_input_refs_depth(args[0], depth + 1, refs);
+            if parse_interval_granularity(args[1]).is_none() {
+                collect_mv_condition_input_refs(args[1], depth + 1, refs);
+            }
+            return;
+        }
+        if func_name.eq_ignore_ascii_case("arrayelement") && args.len() == 2 {
+            let col = strip_outer_parens(args[0].trim()).trim_matches('`');
+            let bare = col.rsplit('.').next().unwrap_or(col);
+            if !matches!(
+                bare.to_ascii_lowercase().as_str(),
+                "attributes"
+                    | "attrs_string"
+                    | "attrs_num"
+                    | "attrs_bool"
+                    | "metadata"
+                    | "resource_attrs"
+                    | "attr"
+            ) {
+                collect_mv_expr_input_refs_depth(args[0], depth + 1, refs);
+            }
+            let key_expr = strip_outer_parens(args[1].trim());
+            if is_single_quoted_literal(key_expr) {
+                let unescaped = key_expr[1..key_expr.len() - 1].replace("''", "'");
+                refs.attributes.insert(unescaped);
+            } else {
+                collect_mv_condition_input_refs(args[1], depth + 1, refs);
+                refs.has_dynamic_attribute_read = true;
+            }
+            return;
+        }
+        for a in args {
+            collect_mv_condition_input_refs(a, depth + 1, refs);
+        }
+        return;
+    }
+
+    if let Some((lhs, _op, rhs)) = split_top_level_arith(s) {
+        collect_mv_expr_input_refs_depth(lhs, depth + 1, refs);
+        collect_mv_expr_input_refs_depth(rhs, depth + 1, refs);
+        return;
+    }
+
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+        collect_mv_expr_input_refs_depth(rest, depth + 1, refs);
+        return;
+    }
+
+    let col = s.trim_matches('`').trim();
+    if !col.is_empty() && !is_cost_column_ident(col) {
+        refs.columns.insert(col.to_string());
+    }
+}
+
+fn collect_mv_condition_input_refs(raw: &str, depth: usize, refs: &mut MvStaticInputRefs) {
+    if depth > 32 {
+        refs.has_dynamic_attribute_read = true;
+        return;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return;
+    }
+    if let Some(parts) = split_case_subexprs(s) {
+        for p in parts {
+            collect_mv_condition_input_refs(p, depth + 1, refs);
+        }
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "OR") {
+        collect_mv_condition_input_refs(lhs, depth + 1, refs);
+        collect_mv_condition_input_refs(rhs, depth + 1, refs);
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "BETWEEN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        collect_mv_expr_input_refs_depth(lhs_clean, depth + 1, refs);
+        if let Some((low, high)) = split_top_level_keyword_ci(rhs, "AND") {
+            collect_mv_expr_input_refs_depth(low, depth + 1, refs);
+            collect_mv_condition_input_refs(high, depth + 1, refs);
+        } else {
+            collect_mv_condition_input_refs(rhs, depth + 1, refs);
+        }
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "AND") {
+        collect_mv_condition_input_refs(lhs, depth + 1, refs);
+        collect_mv_condition_input_refs(rhs, depth + 1, refs);
+        return;
+    }
+    if let Some(rest) = strip_leading_keyword_ci(s, "NOT") {
+        collect_mv_condition_input_refs(rest, depth + 1, refs);
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "IN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        collect_mv_expr_input_refs_depth(lhs_clean, depth + 1, refs);
+        let rhs_inner = strip_outer_parens(rhs);
+        for item in split_expr_args(rhs_inner) {
+            collect_mv_expr_input_refs_depth(item, depth + 1, refs);
+        }
+        return;
+    }
+    if let Some(lhs) = strip_trailing_keyword_ci(s, "NULL") {
+        if let Some(before_not) = strip_trailing_keyword_ci(lhs, "NOT")
+            && let Some(expr_lhs) = strip_trailing_keyword_ci(before_not, "IS")
+        {
+            collect_mv_expr_input_refs_depth(expr_lhs, depth + 1, refs);
+            return;
+        }
+        if let Some(expr_lhs) = strip_trailing_keyword_ci(lhs, "IS") {
+            collect_mv_expr_input_refs_depth(expr_lhs, depth + 1, refs);
+            return;
+        }
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            collect_mv_expr_input_refs_depth(lhs, depth + 1, refs);
+            collect_mv_expr_input_refs_depth(rhs, depth + 1, refs);
+            return;
+        }
+    }
+    collect_mv_expr_input_refs_depth(s, depth + 1, refs);
+}
+
+fn hash_json_value_typed(val: Option<&JsonValue>, buf: &mut Vec<u8>) {
+    match val {
+        None => buf.push(0),
+        Some(JsonValue::Null) => buf.push(1),
+        Some(JsonValue::Bool(b)) => {
+            buf.push(2);
+            buf.push(u8::from(*b));
+        }
+        Some(JsonValue::Int(i)) => {
+            buf.push(3);
+            buf.extend_from_slice(&i.to_le_bytes());
+        }
+        Some(JsonValue::Float(f)) => {
+            buf.push(4);
+            let bits = if *f == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        Some(JsonValue::String(s)) => {
+            buf.push(5);
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        Some(JsonValue::Array(arr)) => {
+            buf.push(6);
+            buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+            for item in arr {
+                hash_json_value_typed(Some(item), buf);
+            }
+        }
+        Some(JsonValue::Object(map)) => {
+            buf.push(7);
+            buf.extend_from_slice(&(map.len() as u32).to_le_bytes());
+            for (k, v) in map {
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                hash_json_value_typed(Some(v), buf);
+            }
+        }
+    }
+}
+
 fn json_scalar_equals(v: &JsonValue, target: &str) -> bool {
     match v {
         JsonValue::String(s) => s == target,
@@ -1208,11 +1446,63 @@ impl MaterializedViewDef {
             mv_expr_reads_cost_usd(&a.expr)
                 || a.condition.as_ref().is_some_and(MvFilter::reads_cost_usd)
                 || match &a.func {
+                    MvAggregateFunc::Count
+                    | MvAggregateFunc::Sum
+                    | MvAggregateFunc::Avg
+                    | MvAggregateFunc::Min
+                    | MvAggregateFunc::Max
+                    | MvAggregateFunc::Uniq
+                    | MvAggregateFunc::Quantile(_)
+                    | MvAggregateFunc::Quantiles(_) => false,
                     MvAggregateFunc::ArgMax { arg_expr }
                     | MvAggregateFunc::ArgMin { arg_expr } => mv_expr_reads_cost_usd(arg_expr),
-                    _ => false,
                 }
         })
+    }
+
+    /// Exhaustively collect every non-`cost_usd` column and attribute statically referenced by
+    /// this view's `WHERE`, `GROUP BY`, aggregate conditions, and aggregate argument expressions
+    /// (including every branch of `if(...)`, `multiIf(...)`, `CASE`, `coalesce(...)`, etc.).
+    pub(crate) fn static_non_cost_input_refs(&self) -> MvStaticInputRefs {
+        let mut refs = MvStaticInputRefs::default();
+        if let Some(ref wf) = self.where_filter {
+            collect_mv_filter_input_refs(wf, &mut refs);
+        }
+        for gk in &self.group_by_keys {
+            match gk {
+                MvGroupKey::Column(c)
+                | MvGroupKey::TimeBucket { column: c, .. }
+                | MvGroupKey::Expr { expr: c, .. } => {
+                    collect_mv_expr_input_refs_depth(c, 0, &mut refs);
+                }
+                MvGroupKey::Attribute { key, .. } => {
+                    refs.attributes.insert(key.clone());
+                }
+            }
+        }
+        for agg in &self.aggregates {
+            let trimmed = agg.expr.trim();
+            if !matches!(trimmed, "" | "*" | "1") {
+                collect_mv_expr_input_refs_depth(trimmed, 0, &mut refs);
+            }
+            if let Some(ref cond) = agg.condition {
+                collect_mv_filter_input_refs(cond, &mut refs);
+            }
+            match &agg.func {
+                MvAggregateFunc::Count
+                | MvAggregateFunc::Sum
+                | MvAggregateFunc::Avg
+                | MvAggregateFunc::Min
+                | MvAggregateFunc::Max
+                | MvAggregateFunc::Uniq
+                | MvAggregateFunc::Quantile(_)
+                | MvAggregateFunc::Quantiles(_) => {}
+                MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
+                    collect_mv_expr_input_refs_depth(arg_expr, 0, &mut refs);
+                }
+            }
+        }
+        refs
     }
 
     /// Enforce multi-tenant owner/admin access check (P0 #6).
@@ -3767,6 +4057,12 @@ struct LoadedMv {
     /// rewrite can refuse such an MV before copying any group (`TRA-288`).
     empty_project_live_groups: u64,
     upgrade_snapshot: bool,
+    /// Precomputed static check of whether `def.where_filter` references `cost_usd` (or `cost`).
+    where_reads_cost: bool,
+    /// Precomputed static check of whether any clause of `def` references `cost_usd` (or `cost`).
+    mv_reads_cost: bool,
+    /// Precomputed sorted, deduplicated non-cost columns/attributes referenced anywhere in `def`.
+    static_non_cost_refs: MvStaticInputRefs,
 }
 
 /// Whether `entry` is a live group (unconditional `COUNT` state not 0) whose `key` group value
@@ -3809,6 +4105,16 @@ impl LoadedMv {
                 matches!(gk, MvGroupKey::Column(c) if c.trim().eq_ignore_ascii_case("project_id"))
             })
             .map(|gk| gk.output_name().to_string());
+        let where_reads_cost = def
+            .where_filter
+            .as_ref()
+            .is_some_and(MvFilter::reads_cost_usd);
+        let mv_reads_cost = where_reads_cost || def.reads_cost_usd();
+        let static_non_cost_refs = if where_reads_cost {
+            def.static_non_cost_input_refs()
+        } else {
+            MvStaticInputRefs::default()
+        };
         Self {
             generation: NEXT_MV_GENERATION.fetch_add(1, AtomicOrdering::Relaxed),
             def,
@@ -3829,6 +4135,9 @@ impl LoadedMv {
             project_key,
             empty_project_live_groups: 0,
             upgrade_snapshot: false,
+            where_reads_cost,
+            mv_reads_cost,
+            static_non_cost_refs,
         }
     }
 
@@ -4022,18 +4331,15 @@ impl LoadedMv {
         let mut retracted_prior = false;
         let allow_equal_ver_replace =
             crate::cluster::apply_level::equal_version_span_replace_active();
-        let where_reads_cost = self
-            .def
-            .where_filter
-            .as_ref()
-            .is_some_and(MvFilter::reads_cost_usd);
-        let mv_reads_cost = where_reads_cost || self.def.reads_cost_usd();
-        let incoming_input_hash = if matches!(
-            span.cost_provenance,
-            crate::model::span::CostProvenance::AutoEstimated
-                | crate::model::span::CostProvenance::OmittedLevel2
-        ) {
-            Some(self.omitted_view_input_hash(span, accessor, where_reads_cost))
+        let where_reads_cost = self.where_reads_cost;
+        let mv_reads_cost = self.mv_reads_cost;
+        let incoming_input_hash = if lww_key_bytes.is_some()
+            && matches!(
+                span.cost_provenance,
+                crate::model::span::CostProvenance::AutoEstimated
+                    | crate::model::span::CostProvenance::OmittedLevel2
+            ) {
+            Some(self.omitted_view_input_hash(span, accessor))
         } else {
             None
         };
@@ -4301,57 +4607,43 @@ impl LoadedMv {
 
     /// Compute a deterministic 64-bit fingerprint for post-level-2 omitted-cost spans that is
     /// strictly independent of node-local `auto_cost_estimation`. Always covers pricing inputs
-    /// (`model` and all token counters); for `cost_usd`-filtered MVs (`where_reads_cost`), also
-    /// covers every non-cost input referenced by this MV's `WHERE`, `GROUP BY`, aggregate
-    /// expressions, and `*IfState` combinators (probed under fixed sentinel `cost_usd` values
-    /// `0.0` and `1e9`), so an equal-`_version` rewrite of any field read by the view retracts
-    /// identically on `auto_on` and `auto_off` while rewrites of unreferenced fields and restart
-    /// WAL replays stay strict no-ops.
-    fn omitted_view_input_hash(
-        &self,
-        span: &Span,
-        accessor: &dyn RowAccessor,
-        where_reads_cost: bool,
-    ) -> u64 {
+    /// (`model` and all token counters); for `cost_usd`-filtered MVs (`self.where_reads_cost`),
+    /// hashes the raw typed span values of every non-cost column and attribute statically
+    /// referenced anywhere in `WHERE`, `GROUP BY`, aggregate conditions, and aggregate argument
+    /// expressions (including every branch of `if(...)`, `multiIf(...)`, `CASE`, `coalesce(...)`,
+    /// etc., with a conservative all-attributes fallback for dynamic attribute lookups), so an
+    /// equal-`_version` rewrite of any referenced field retracts identically on `auto_on` and
+    /// `auto_off` while rewrites of unreferenced fields and restart WAL replays stay strict
+    /// no-ops.
+    fn omitted_view_input_hash(&self, span: &Span, accessor: &dyn RowAccessor) -> u64 {
         let base_hash = crate::model::span::span_pricing_inputs_hash(span);
-        if !where_reads_cost {
+        if !self.where_reads_cost {
             return base_hash;
         }
         let mut buf = Vec::with_capacity(96);
-        buf.extend_from_slice(b"mv_cf_v1");
+        buf.extend_from_slice(b"mv_cf_static_v1");
         buf.extend_from_slice(&base_hash.to_le_bytes());
-        for sentinel_cost in [0.0_f64, 1.0e9_f64] {
-            let const_acc = ConstCostRowAccessor {
-                inner: accessor,
-                cost_usd: sentinel_cost,
-            };
-            if let Some(ref wf) = self.def.where_filter {
-                hash_mv_filter_leaves(wf, &const_acc, &mut buf);
-            }
-            for gk in &self.def.group_by_keys {
-                let s = extract_group_key(gk, &const_acc).to_canonical_string();
-                buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                buf.extend_from_slice(s.as_bytes());
-            }
-            for spec in &self.def.aggregates {
-                if let Some(ref cond) = spec.condition {
-                    hash_mv_filter_leaves(cond, &const_acc, &mut buf);
-                    buf.push(u8::from(cond.eval(&const_acc)));
-                } else {
-                    buf.push(2);
-                }
-                match preview_aggregate_contrib(spec, &const_acc) {
-                    Some(v) => {
-                        let bits = if v == 0.0 {
-                            0.0_f64.to_bits()
-                        } else {
-                            v.to_bits()
-                        };
-                        buf.push(1);
-                        buf.extend_from_slice(&bits.to_le_bytes());
-                    }
-                    None => buf.push(0),
-                }
+        for col in &self.static_non_cost_refs.columns {
+            buf.push(b'C');
+            buf.extend_from_slice(&(col.len() as u32).to_le_bytes());
+            buf.extend_from_slice(col.as_bytes());
+            let val = accessor.get_value(col);
+            hash_json_value_typed(val.as_ref(), &mut buf);
+        }
+        for attr in &self.static_non_cost_refs.attributes {
+            buf.push(b'A');
+            buf.extend_from_slice(&(attr.len() as u32).to_le_bytes());
+            buf.extend_from_slice(attr.as_bytes());
+            let val = accessor.get_attribute(attr);
+            hash_json_value_typed(val.as_ref(), &mut buf);
+        }
+        if self.static_non_cost_refs.has_dynamic_attribute_read {
+            buf.push(b'D');
+            buf.extend_from_slice(&(span.attributes.len() as u32).to_le_bytes());
+            for (k, v) in &span.attributes {
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                hash_json_value_typed(Some(v), &mut buf);
             }
         }
         let out = crate::crypto::blake3::hash(&buf);
@@ -7892,59 +8184,6 @@ impl RowAccessor for CostReadProbeRowAccessor<'_> {
 
     fn get_attribute(&self, key: &str) -> Option<JsonValue> {
         self.inner.get_attribute(key)
-    }
-}
-
-/// Wrapper over a [`RowAccessor`] that substitutes a fixed deterministic `cost_usd` sentinel so
-/// `omitted_view_input_hash` probes every non-cost expression of a `cost_usd`-filtered MV
-/// identically across replicas regardless of node-local `auto_cost_estimation`.
-struct ConstCostRowAccessor<'a> {
-    inner: &'a dyn RowAccessor,
-    cost_usd: f64,
-}
-
-impl RowAccessor for ConstCostRowAccessor<'_> {
-    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
-        self.inner.matches_mv_scope(def)
-    }
-
-    fn get_value(&self, field: &str) -> Option<JsonValue> {
-        if matches!(field, "cost" | "cost_usd") {
-            return Some(JsonValue::Float(self.cost_usd));
-        }
-        self.inner.get_value(field)
-    }
-
-    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
-        self.inner.get_attribute(key)
-    }
-}
-
-fn hash_mv_filter_leaves(filter: &MvFilter, row: &dyn RowAccessor, buf: &mut Vec<u8>) {
-    match filter {
-        MvFilter::IsNotNull(f)
-        | MvFilter::IsNotEmpty(f)
-        | MvFilter::Equals { field: f, .. }
-        | MvFilter::NotEquals { field: f, .. }
-        | MvFilter::GreaterThan { field: f, .. }
-        | MvFilter::GreaterOrEqual { field: f, .. }
-        | MvFilter::LessThan { field: f, .. }
-        | MvFilter::LessOrEqual { field: f, .. } => {
-            if let Some(v) = eval_mv_expr(f, row) {
-                let s = v.to_canonical_string();
-                buf.push(1);
-                buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                buf.extend_from_slice(s.as_bytes());
-            } else {
-                buf.push(0);
-            }
-        }
-        MvFilter::And(items) | MvFilter::Or(items) => {
-            for item in items {
-                hash_mv_filter_leaves(item, row, buf);
-            }
-        }
-        MvFilter::Not(inner) => hash_mv_filter_leaves(inner, row, buf),
     }
 }
 
