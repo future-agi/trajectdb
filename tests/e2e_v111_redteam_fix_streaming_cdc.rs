@@ -54,8 +54,8 @@ use trajectdb::streaming::kafka_nats::{
     decode_record_batches, decode_stream_payload_to_spans, encode_record_batch_v2, KafkaClientConfig, KafkaProduceRecord,
     KafkaWireClient, KafkaWireReader, KafkaWireWriter, NatsClientConfig, NatsJetStreamClient,
     OffsetCheckpointStore, PayloadFormat, StreamSourceCatalog, StreamSourceDef, StreamSourceKind,
-    KAFKA_API_FETCH, KAFKA_API_LIST_OFFSETS, KAFKA_API_OFFSET_COMMIT, KAFKA_API_OFFSET_FETCH,
-    MAX_KAFKA_FRAME_BYTES, MAX_KAFKA_RECORDS_PER_BATCH,
+    KAFKA_API_FETCH, KAFKA_API_FIND_COORDINATOR, KAFKA_API_LIST_OFFSETS, KAFKA_API_OFFSET_COMMIT,
+    KAFKA_API_OFFSET_FETCH, MAX_KAFKA_FRAME_BYTES, MAX_KAFKA_RECORDS_PER_BATCH,
 };
 use trajectdb::streaming::{
     is_forbidden_ssrf_ip, load_sealed_envelope, save_sealed_envelope, SecretString,
@@ -1082,7 +1082,9 @@ fn test_rt3_p0_7_kafka_atomic_ingest_and_staged_checkpoint_rollback() {
     .unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
+    let local_addr = listener.local_addr().unwrap();
+    let addr = local_addr.to_string();
+    let local_port = i32::from(local_addr.port());
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let fc = Arc::clone(&fail_commit);
@@ -1113,6 +1115,13 @@ fn test_rt3_p0_7_kafka_atomic_ingest_and_staged_checkpoint_rollback() {
                     let mut resp = KafkaWireWriter::new();
                     resp.write_i32(corr_id);
                     match api_key {
+                        KAFKA_API_FIND_COORDINATOR => {
+                            let _group = r.read_string().unwrap();
+                            resp.write_i16(0);
+                            resp.write_i32(1);
+                            resp.write_string("127.0.0.1").unwrap();
+                            resp.write_i32(local_port);
+                        }
                         KAFKA_API_OFFSET_FETCH => {
                             resp.write_i32(1);
                             resp.write_string("topic1").unwrap();
@@ -1205,7 +1214,11 @@ fn test_rt3_p0_7_kafka_atomic_ingest_and_staged_checkpoint_rollback() {
         .poll_kafka_with_ingest("k1", 0, 65536, None, true, None, None, |_| Ok(()))
         .expect_err("failed broker OffsetCommit must return Err");
     assert!(matches!(err, DbError::Http(_)));
-    assert_eq!(commit_calls.load(Ordering::SeqCst), 1);
+    let failed_commit_calls = commit_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        failed_commit_calls, 5,
+        "expected broker OffsetCommit to be attempted exactly KAFKA_COORDINATOR_MAX_ATTEMPTS (5) times on retryable error 15"
+    );
     assert_eq!(
         cat.checkpoints().next_offset("k1", 0),
         None,
@@ -1223,7 +1236,11 @@ fn test_rt3_p0_7_kafka_atomic_ingest_and_staged_checkpoint_rollback() {
         let err = cat
             .poll_kafka_with_ingest("k1", 0, 65536, None, true, Some(&sym_path), None, |_| Ok(()))
             .expect_err("disk save to symlink must fail");
-        assert_eq!(commit_calls.load(Ordering::SeqCst), 1, "no commit before staging succeeds");
+        assert_eq!(
+            commit_calls.load(Ordering::SeqCst),
+            failed_commit_calls,
+            "no commit before staging succeeds"
+        );
         assert!(matches!(err, DbError::PermissionDenied(_)));
         assert_eq!(
             cat.checkpoints().next_offset("k1", 0),

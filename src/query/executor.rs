@@ -975,6 +975,41 @@ fn is_known_builtin_table(table: &str) -> bool {
     )
 }
 
+/// Return `true` when `name` matches a built-in table name or alias refused by legacy `CREATE TABLE`.
+pub(crate) fn is_known_builtin_table_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low.starts_with("system.")
+        || crate::engine::is_builtin_table_name(&low)
+        || normalize_builtin_extensible_table(&low).is_some()
+}
+
+/// Return `true` when `name` refers to a known built-in table or a materialized/live view
+/// (not a custom table or legacy relational user table).
+pub(crate) fn is_known_builtin_or_mv(db: &TrajectDb, name: &str) -> Result<bool> {
+    if is_known_builtin_table_name(name) {
+        return Ok(true);
+    }
+    if db.mv_catalog().get_mv(name)?.is_some() {
+        return Ok(true);
+    }
+    let low = name.trim().to_ascii_lowercase();
+    if low != name && db.mv_catalog().get_mv(&low)?.is_some() {
+        return Ok(true);
+    }
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    Ok(guard.eval_lsm.get_materialized_view(&low)?.is_some())
+}
+
+#[inline]
+fn builtin_unsupported_dml_invalid_arg_enabled() -> bool {
+    !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_BUILTIN_UNSUPPORTED_DML_INVALID_ARG,
+    )
+}
+
 fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option<String> {
     let bare = col_name.rsplit('.').next().unwrap_or(col_name);
     let low = bare.to_ascii_lowercase();
@@ -4424,11 +4459,25 @@ pub(crate) fn pre_check_ddl_authorization(
                 .eval_lsm
                 .get_materialized_view(&name.to_ascii_lowercase())?
             {
+                // At apply level 2+, a non-superuser `can_admin` role owns the snapshot MV it
+                // creates (`owner_role = Some(role)`) so its own RLS-filtered snapshot remains
+                // readable and refreshable under DEFINER semantics. Match its own role name when
+                // re-creating that MV, while also accepting unowned (`None`) MVs created prior to
+                // level-2 adoption and refusing MVs owned by any other role.
+                let effective_requested_role = if caller.is_admin && !caller.is_superuser {
+                    if existing.owner_role.is_none() {
+                        None
+                    } else {
+                        caller.role_name.as_deref()
+                    }
+                } else {
+                    requested_role
+                };
                 crate::storage::custom_tables::check_create_owner(
                     name,
                     existing.owner_role.as_deref(),
                     None,
-                    requested_role,
+                    effective_requested_role,
                     None,
                 )?;
             }
@@ -5835,6 +5884,784 @@ fn validate_live_view_acyclic(db: &TrajectDb, root_name: &str, root_sql: &str) -
             work.push((dep_sql, next_path));
         }
     }
+    Ok(())
+}
+
+fn is_span_or_trace_linked_table_for_mv_rls(table_lower: &str) -> bool {
+    table_lower.starts_with("dataset:")
+        || matches!(
+            table_lower,
+            "spans"
+                | "observations"
+                | "tracer_observation_span"
+                | "tracer_observation_span_v2"
+                | "traces"
+                | "tracer_trace"
+                | "conversations"
+                | "sessions"
+                | "trace_sessions"
+                | "users"
+                | "end_users"
+                | "prompt_cache_stats"
+                | "attribute_catalog"
+                | "observed_attribute_keys"
+                | "property_definition_catalog"
+                | "scores"
+                | "annotations"
+                | "eval_results"
+                | "tracer_eval_logger"
+                | "tracer_eval_logger_v2"
+                | "model_hub_score"
+                | "checkpoints"
+                | "rl_signals"
+                | "sensor_frames"
+                | "plans"
+                | "media_assets"
+                | "computer_actions"
+                | "voice_sessions"
+                | "voice_turns"
+                | "media_tracks"
+                | "experiments"
+                | "dataset_runs"
+                | "memories"
+                | "rollout_forest"
+        )
+}
+
+fn expr_contains_subquery_for_mv_rls(expr: &Expr) -> bool {
+    match expr {
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => true,
+        Expr::Binary { left, right, .. } => {
+            expr_contains_subquery_for_mv_rls(left) || expr_contains_subquery_for_mv_rls(right)
+        }
+        Expr::UnaryNeg(e)
+        | Expr::Not(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => expr_contains_subquery_for_mv_rls(e),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_contains_subquery_for_mv_rls(e)
+                || expr_contains_subquery_for_mv_rls(low)
+                || expr_contains_subquery_for_mv_rls(high)
+        }
+        Expr::Function { args, .. } => args.iter().any(expr_contains_subquery_for_mv_rls),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expr_contains_subquery_for_mv_rls)
+                || branches.iter().any(|(c, v)| {
+                    expr_contains_subquery_for_mv_rls(c) || expr_contains_subquery_for_mv_rls(v)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_contains_subquery_for_mv_rls)
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_contains_subquery_for_mv_rls)
+                || partition_by_exprs
+                    .iter()
+                    .any(expr_contains_subquery_for_mv_rls)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_subquery_for_mv_rls))
+        }
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+    }
+}
+
+fn select_has_subqueries_for_mv_rls(sel: &SelectStmt) -> bool {
+    sel.projections.iter().any(|p| match p {
+        SelectItem::Wildcard => false,
+        SelectItem::Expr { expr, .. } => expr_contains_subquery_for_mv_rls(expr),
+    }) || sel
+        .where_clause
+        .as_ref()
+        .is_some_and(expr_contains_subquery_for_mv_rls)
+        || sel
+            .having
+            .as_ref()
+            .is_some_and(expr_contains_subquery_for_mv_rls)
+        || sel
+            .group_by_exprs
+            .iter()
+            .any(expr_contains_subquery_for_mv_rls)
+        || sel
+            .order_by
+            .iter()
+            .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_subquery_for_mv_rls))
+        || sel
+            .limit_by
+            .as_ref()
+            .is_some_and(|(_, exprs)| exprs.iter().any(expr_contains_subquery_for_mv_rls))
+        || sel
+            .array_joins
+            .iter()
+            .any(|aj| expr_contains_subquery_for_mv_rls(&aj.expr))
+        || sel
+            .joins
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(expr_contains_subquery_for_mv_rls))
+}
+
+fn collect_mv_stmt_base_tables(
+    stmt: &Statement,
+    db: &TrajectDb,
+    guard: &crate::engine::DbInner,
+    visited_views: &mut HashSet<String>,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+) -> std::result::Result<(), ()> {
+    if depth > MAX_LIVE_VIEW_DEPTH {
+        return Err(());
+    }
+    match stmt {
+        Statement::Select(sel) => collect_mv_select_base_tables(
+            sel,
+            &HashSet::new(),
+            db,
+            guard,
+            visited_views,
+            depth,
+            out,
+        ),
+        Statement::SetOp { left, right, .. } => {
+            collect_mv_stmt_base_tables(left, db, guard, visited_views, depth, out)?;
+            collect_mv_stmt_base_tables(right, db, guard, visited_views, depth, out)
+        }
+        _ => Err(()),
+    }
+}
+
+fn collect_mv_expr_base_tables(
+    expr: &Expr,
+    ctes: &HashSet<String>,
+    db: &TrajectDb,
+    guard: &crate::engine::DbInner,
+    visited_views: &mut HashSet<String>,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+) -> std::result::Result<(), ()> {
+    match expr {
+        Expr::ScalarSubquery(sub) | Expr::Exists(sub) => {
+            collect_mv_select_base_tables(sub, ctes, db, guard, visited_views, depth, out)
+        }
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            collect_mv_expr_base_tables(expr, ctes, db, guard, visited_views, depth, out)?;
+            collect_mv_select_base_tables(subquery, ctes, db, guard, visited_views, depth, out)
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_mv_expr_base_tables(left, ctes, db, guard, visited_views, depth, out)?;
+            collect_mv_expr_base_tables(right, ctes, db, guard, visited_views, depth, out)
+        }
+        Expr::UnaryNeg(e)
+        | Expr::Not(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => {
+            collect_mv_expr_base_tables(e, ctes, db, guard, visited_views, depth, out)
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            collect_mv_expr_base_tables(e, ctes, db, guard, visited_views, depth, out)?;
+            collect_mv_expr_base_tables(low, ctes, db, guard, visited_views, depth, out)?;
+            collect_mv_expr_base_tables(high, ctes, db, guard, visited_views, depth, out)
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_mv_expr_base_tables(a, ctes, db, guard, visited_views, depth, out)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_mv_expr_base_tables(op, ctes, db, guard, visited_views, depth, out)?;
+            }
+            for (c, v) in branches {
+                collect_mv_expr_base_tables(c, ctes, db, guard, visited_views, depth, out)?;
+                collect_mv_expr_base_tables(v, ctes, db, guard, visited_views, depth, out)?;
+            }
+            if let Some(el) = else_expr {
+                collect_mv_expr_base_tables(el, ctes, db, guard, visited_views, depth, out)?;
+            }
+            Ok(())
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                collect_mv_expr_base_tables(a, ctes, db, guard, visited_views, depth, out)?;
+            }
+            for pe in partition_by_exprs {
+                collect_mv_expr_base_tables(pe, ctes, db, guard, visited_views, depth, out)?;
+            }
+            for ob in order_by {
+                if let Some(ref oe) = ob.expr {
+                    collect_mv_expr_base_tables(oe, ctes, db, guard, visited_views, depth, out)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => Ok(()),
+    }
+}
+
+fn collect_mv_tref_base_tables(
+    tref_pair: (&TableRef, Option<&str>),
+    ctes: &HashSet<String>,
+    db: &TrajectDb,
+    guard: &crate::engine::DbInner,
+    visited_views: &mut HashSet<String>,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+) -> std::result::Result<(), ()> {
+    let (tref, raw_name) = tref_pair;
+    match tref {
+        TableRef::Subquery(sub) => {
+            collect_mv_select_base_tables(sub, ctes, db, guard, visited_views, depth, out)
+        }
+        TableRef::DatasetNamed { name, .. } => {
+            out.insert(format!("dataset:{}", name.to_ascii_lowercase()));
+            out.insert("datasets".to_string());
+            Ok(())
+        }
+        TableRef::MaterializedView(name) => {
+            let low = name.to_ascii_lowercase();
+            if low == "__dual__"
+                || ctes.contains(&low)
+                || crate::query::namespace::references_cte(raw_name, ctes)
+            {
+                return Ok(());
+            }
+            let in_default = raw_name
+                .and_then(|n| n.split_once('.'))
+                .is_none_or(|(db_pfx, _)| db_pfx.eq_ignore_ascii_case("default"));
+            let bare_low = low.strip_prefix("default.").unwrap_or(&low);
+            if in_default
+                && let Some(nested_mv) = guard
+                    .eval_lsm
+                    .get_materialized_view(bare_low)
+                    .map_err(|_| ())?
+            {
+                if depth >= MAX_LIVE_VIEW_DEPTH || !visited_views.insert(bare_low.to_string()) {
+                    return Err(());
+                }
+                let raw_sql = nested_mv
+                    .query_sql
+                    .strip_prefix(LIVE_VIEW_PREFIX)
+                    .unwrap_or(&nested_mv.query_sql);
+                let (parsed_nested, _) = parse_view_sql_with_dialect(raw_sql).map_err(|_| ())?;
+                let res = collect_mv_stmt_base_tables(
+                    &parsed_nested,
+                    db,
+                    guard,
+                    visited_views,
+                    depth + 1,
+                    out,
+                );
+                visited_views.remove(bare_low);
+                return res;
+            }
+            if let Some(inc_mv) = db
+                .mv_catalog()
+                .get_mv(name)
+                .map_err(|_| ())?
+                .or_else(|| db.mv_catalog().get_mv(bare_low).ok().flatten())
+            {
+                out.insert(inc_mv.source_table.as_str().to_ascii_lowercase());
+                out.insert(bare_low.to_string());
+                return Ok(());
+            }
+            out.insert(bare_low.to_string());
+            if bare_low != low {
+                out.insert(low);
+            }
+            Ok(())
+        }
+        other => {
+            let name = table_ref_name_lower(other);
+            if !name.is_empty() && name != "__dual__" {
+                out.insert(name);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn collect_mv_select_base_tables(
+    sel: &SelectStmt,
+    outer_ctes: &HashSet<String>,
+    db: &TrajectDb,
+    guard: &crate::engine::DbInner,
+    visited_views: &mut HashSet<String>,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+) -> std::result::Result<(), ()> {
+    let mut ctes = outer_ctes.clone();
+    for cte in &sel.ctes {
+        collect_mv_select_base_tables(&cte.query, &ctes, db, guard, visited_views, depth, out)?;
+        ctes.insert(cte.name.to_ascii_lowercase());
+    }
+    collect_mv_tref_base_tables(
+        (&sel.from, sel.from_raw_name.as_deref()),
+        &ctes,
+        db,
+        guard,
+        visited_views,
+        depth,
+        out,
+    )?;
+    for j in &sel.joins {
+        collect_mv_tref_base_tables(
+            (&j.table, j.table_raw_name.as_deref()),
+            &ctes,
+            db,
+            guard,
+            visited_views,
+            depth,
+            out,
+        )?;
+        if let Some(ref on_e) = j.on {
+            collect_mv_expr_base_tables(on_e, &ctes, db, guard, visited_views, depth, out)?;
+        }
+    }
+    for aj in &sel.array_joins {
+        collect_mv_expr_base_tables(&aj.expr, &ctes, db, guard, visited_views, depth, out)?;
+    }
+    for p in &sel.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            collect_mv_expr_base_tables(expr, &ctes, db, guard, visited_views, depth, out)?;
+        }
+    }
+    if let Some(ref w) = sel.where_clause {
+        collect_mv_expr_base_tables(w, &ctes, db, guard, visited_views, depth, out)?;
+    }
+    for ge in &sel.group_by_exprs {
+        collect_mv_expr_base_tables(ge, &ctes, db, guard, visited_views, depth, out)?;
+    }
+    if let Some(ref h) = sel.having {
+        collect_mv_expr_base_tables(h, &ctes, db, guard, visited_views, depth, out)?;
+    }
+    for ob in &sel.order_by {
+        if let Some(ref oe) = ob.expr {
+            collect_mv_expr_base_tables(oe, &ctes, db, guard, visited_views, depth, out)?;
+        }
+    }
+    if let Some((_, ref lb_exprs)) = sel.limit_by {
+        for le in lb_exprs {
+            collect_mv_expr_base_tables(le, &ctes, db, guard, visited_views, depth, out)?;
+        }
+    }
+    for (_, right_sel) in &sel.set_ops {
+        collect_mv_select_base_tables(right_sel, &ctes, db, guard, visited_views, depth, out)?;
+    }
+    Ok(())
+}
+
+fn is_mv_rls_attr_map_col(col: &str) -> bool {
+    matches!(
+        col.to_ascii_lowercase().as_str(),
+        "attributes"
+            | "attrs_string"
+            | "attrs_numeric"
+            | "attrs_bool"
+            | "span_attributes"
+            | "resource_attributes"
+    )
+}
+
+fn direct_source_col_of_expr(
+    expr: &Expr,
+    is_spans: bool,
+    valid_qualifiers: &[String],
+) -> Option<String> {
+    match expr {
+        Expr::Column(raw) => {
+            let trimmed = raw.trim().trim_matches('`');
+            if trimmed.is_empty() || trimmed == "*" {
+                return None;
+            }
+            if let Some((qual, col)) = trimmed.split_once('.') {
+                let q = qual.trim().trim_matches('`');
+                let c = col.trim().trim_matches('`');
+                if c.is_empty() || c == "*" || c.contains('.') {
+                    return None;
+                }
+                if valid_qualifiers.iter().any(|vq| vq.eq_ignore_ascii_case(q)) {
+                    Some(c.to_string())
+                } else {
+                    None
+                }
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Expr::JsonExtract { column, path, .. } if is_spans => {
+            let col_ok = if let Some((qual, col)) = column.split_once('.') {
+                valid_qualifiers
+                    .iter()
+                    .any(|vq| vq.eq_ignore_ascii_case(qual))
+                    && is_mv_rls_attr_map_col(col)
+            } else {
+                is_mv_rls_attr_map_col(column)
+            };
+            if !col_ok {
+                return None;
+            }
+            let clean = path.trim().trim_start_matches("$.");
+            if clean.is_empty() || clean.contains('.') || clean.contains('[') {
+                None
+            } else {
+                Some(clean.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Enforce source-table row-level security policies on a non-superuser reader of a snapshot
+/// materialized view, filtering materialized rows when every applicable policy column is directly
+/// projected from a single source table and failing closed otherwise.
+fn enforce_snapshot_mv_rls(
+    db: &TrajectDb,
+    guard: &crate::engine::DbInner,
+    mv_meta: (&str, &str, &[String]),
+    mv_rows: &mut Vec<Vec<JsonValue>>,
+    role_policies: &[RlsPolicy],
+    span_rls_policies: &[RlsPolicy],
+) -> Result<()> {
+    if role_policies.is_empty() {
+        return Ok(());
+    }
+    let (mv_name, mv_query_sql, mv_columns) = mv_meta;
+    let deny = |source_table: &str, col: &str| -> DbError {
+        DbError::PermissionDenied(format!(
+            "permission denied: materialized view '{mv_name}' reads '{source_table}' without exposing row-level security column '{col}'"
+        ))
+    };
+    let fallback_policy = span_rls_policies.first().or_else(|| role_policies.first());
+    let (parsed_stmt, _) = match parse_view_sql_with_dialect(mv_query_sql) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            if let Some(pol) = fallback_policy {
+                return Err(deny(&pol.table_name, &pol.filter_column));
+            }
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied: materialized view '{mv_name}' cannot be verified against row-level security policies"
+            )));
+        }
+    };
+
+    let mut referenced_tables: BTreeSet<String> = BTreeSet::new();
+    let mut visited_views: HashSet<String> = HashSet::new();
+    visited_views.insert(mv_name.to_ascii_lowercase());
+    if collect_mv_stmt_base_tables(
+        &parsed_stmt,
+        db,
+        guard,
+        &mut visited_views,
+        0,
+        &mut referenced_tables,
+    )
+    .is_err()
+    {
+        if let Some(pol) = fallback_policy {
+            return Err(deny(&pol.table_name, &pol.filter_column));
+        }
+        return Err(DbError::PermissionDenied(format!(
+            "permission denied: materialized view '{mv_name}' cannot be verified against row-level security policies"
+        )));
+    }
+
+    let mut applicable: Vec<(String, &RlsPolicy)> = Vec::new();
+    let mut seen_pols: HashSet<(String, String)> = HashSet::new();
+    for src_tbl in &referenced_tables {
+        if is_span_or_trace_linked_table_for_mv_rls(src_tbl) {
+            for pol in span_rls_policies {
+                let key = (
+                    pol.filter_column.to_ascii_lowercase(),
+                    pol.filter_value.clone(),
+                );
+                if seen_pols.insert(key) {
+                    applicable.push((src_tbl.clone(), pol));
+                }
+            }
+        }
+        for pol in role_policies {
+            if pol.table_name.eq_ignore_ascii_case(src_tbl) || pol.table_name == "*" {
+                let key = (
+                    pol.filter_column.to_ascii_lowercase(),
+                    pol.filter_value.clone(),
+                );
+                if seen_pols.insert(key) {
+                    applicable.push((src_tbl.clone(), pol));
+                }
+            }
+        }
+    }
+    if applicable.is_empty() {
+        return Ok(());
+    }
+
+    let Statement::Select(ref sel) = parsed_stmt else {
+        let (src, pol) = &applicable[0];
+        return Err(deny(src, &pol.filter_column));
+    };
+
+    let direct_source: Option<(String, bool)> = if sel.ctes.is_empty()
+        && sel.joins.is_empty()
+        && sel.array_joins.is_empty()
+        && sel.set_ops.is_empty()
+        && sel.from_column_aliases.is_empty()
+        && !sel.with_rollup
+        && !stmt_has_window(sel)
+        && !select_has_subqueries_for_mv_rls(sel)
+    {
+        match &sel.from {
+            TableRef::Spans => Some(("spans".to_string(), true)),
+            TableRef::MaterializedView(n) => {
+                let low = n.to_ascii_lowercase();
+                let bare = low.strip_prefix("default.").unwrap_or(&low);
+                let is_view = guard
+                    .eval_lsm
+                    .get_materialized_view(bare)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let is_inc_mv = db
+                    .mv_catalog()
+                    .get_mv(n)
+                    .ok()
+                    .flatten()
+                    .or_else(|| db.mv_catalog().get_mv(bare).ok().flatten())
+                    .is_some();
+                if !is_view && !is_inc_mv && !is_span_or_trace_linked_table_for_mv_rls(bare) {
+                    Some((bare.to_string(), false))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some((src_name, is_spans)) = direct_source else {
+        let (src, pol) = &applicable[0];
+        return Err(deny(src, &pol.filter_column));
+    };
+    if referenced_tables.len() != 1 || !referenced_tables.contains(&src_name) {
+        let (src, pol) = &applicable[0];
+        return Err(deny(src, &pol.filter_column));
+    }
+
+    let mut valid_qualifiers: Vec<String> = vec![src_name.clone()];
+    if is_spans {
+        valid_qualifiers.push("observations".to_string());
+        valid_qualifiers.push("tracer_observation_span".to_string());
+        valid_qualifiers.push("tracer_observation_span_v2".to_string());
+    }
+    if let Some(ref al) = sel.from_alias {
+        valid_qualifiers.push(al.to_ascii_lowercase());
+    }
+    if let Some(ref raw) = sel.from_raw_name {
+        valid_qualifiers.push(raw.to_ascii_lowercase());
+        valid_qualifiers.push(implicit_alias(raw).to_ascii_lowercase());
+    }
+
+    let has_wildcard_except = sel.projections.iter().any(|p| {
+        matches!(
+            p,
+            SelectItem::Expr {
+                expr: Expr::Function { name, .. },
+                ..
+            } if name == "__WILDCARD_EXCEPT__"
+        )
+    });
+    if has_wildcard_except {
+        let (src, pol) = &applicable[0];
+        return Err(deny(src, &pol.filter_column));
+    }
+    let has_wildcard = sel.projections.iter().any(|p| match p {
+        SelectItem::Wildcard => true,
+        SelectItem::Expr {
+            expr: Expr::Column(c),
+            ..
+        } => c.strip_suffix(".*").is_some_and(|q| {
+            valid_qualifiers
+                .iter()
+                .any(|vq| vq.eq_ignore_ascii_case(q.trim().trim_matches('`')))
+        }),
+        _ => false,
+    });
+    let has_agg_or_group = !sel.group_by.is_empty()
+        || !sel.group_by_exprs.is_empty()
+        || sel.having.is_some()
+        || sel.projections.iter().any(|p| match p {
+            SelectItem::Wildcard => false,
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+        });
+
+    enum SnapshotRlsColSource {
+        ColIdx(usize),
+        SpanAttrIdx(usize),
+        EmptyOk,
+    }
+
+    let mut checks: Vec<(SnapshotRlsColSource, &RlsPolicy)> = Vec::with_capacity(applicable.len());
+    for (trigger_src, pol) in &applicable {
+        let col_name = &pol.filter_column;
+        let has_conflicting_alias = sel.projections.iter().any(|p| match p {
+            SelectItem::Expr {
+                expr,
+                alias: Some(al),
+            } if al.eq_ignore_ascii_case(col_name) => {
+                !direct_source_col_of_expr(expr, is_spans, &valid_qualifiers)
+                    .is_some_and(|c| c.eq_ignore_ascii_case(col_name))
+            }
+            _ => false,
+        });
+
+        if has_conflicting_alias {
+            return Err(deny(trigger_src, col_name));
+        }
+
+        if has_agg_or_group {
+            let grouped_by_direct_col = if !sel.group_by_exprs.is_empty() {
+                sel.group_by_exprs.iter().any(|ge| {
+                    direct_source_col_of_expr(ge, is_spans, &valid_qualifiers)
+                        .is_some_and(|c| c.eq_ignore_ascii_case(col_name))
+                })
+            } else {
+                sel.group_by.iter().any(|g| {
+                    direct_source_col_of_expr(&Expr::Column(g.clone()), is_spans, &valid_qualifiers)
+                        .is_some_and(|c| c.eq_ignore_ascii_case(col_name))
+                })
+            };
+            if !grouped_by_direct_col {
+                return Err(deny(trigger_src, col_name));
+            }
+        }
+
+        let source = if !has_wildcard {
+            let proj_idx = sel.projections.iter().position(|p| match p {
+                SelectItem::Expr { expr, .. } => {
+                    direct_source_col_of_expr(expr, is_spans, &valid_qualifiers)
+                        .is_some_and(|c| c.eq_ignore_ascii_case(col_name))
+                }
+                SelectItem::Wildcard => false,
+            });
+            let Some(idx) = proj_idx else {
+                return Err(deny(trigger_src, col_name));
+            };
+            if idx < mv_columns.len() {
+                SnapshotRlsColSource::ColIdx(idx)
+            } else if mv_rows.is_empty() {
+                SnapshotRlsColSource::EmptyOk
+            } else {
+                return Err(deny(trigger_src, col_name));
+            }
+        } else {
+            let matching_indices: Vec<usize> = mv_columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.eq_ignore_ascii_case(col_name).then_some(i))
+                .collect();
+            if matching_indices.len() == 1 {
+                SnapshotRlsColSource::ColIdx(matching_indices[0])
+            } else if matching_indices.len() > 1 {
+                return Err(deny(trigger_src, col_name));
+            } else if is_spans {
+                let attr_conflict = sel.projections.iter().any(|p| match p {
+                    SelectItem::Expr {
+                        expr,
+                        alias: Some(al),
+                    } if al.eq_ignore_ascii_case("attributes") => {
+                        !direct_source_col_of_expr(expr, is_spans, &valid_qualifiers)
+                            .is_some_and(|c| c.eq_ignore_ascii_case("attributes"))
+                    }
+                    _ => false,
+                });
+                let attr_indices: Vec<usize> = mv_columns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| c.eq_ignore_ascii_case("attributes").then_some(i))
+                    .collect();
+                if !attr_conflict && attr_indices.len() == 1 {
+                    SnapshotRlsColSource::SpanAttrIdx(attr_indices[0])
+                } else if mv_rows.is_empty() && mv_columns.is_empty() {
+                    SnapshotRlsColSource::EmptyOk
+                } else {
+                    return Err(deny(trigger_src, col_name));
+                }
+            } else if mv_rows.is_empty() && mv_columns.is_empty() {
+                SnapshotRlsColSource::EmptyOk
+            } else {
+                return Err(deny(trigger_src, col_name));
+            }
+        };
+        checks.push((source, *pol));
+    }
+
+    mv_rows.retain(|vals| {
+        checks.iter().all(|(src, pol)| match src {
+            SnapshotRlsColSource::ColIdx(idx) => vals
+                .get(*idx)
+                .is_some_and(|v| rls_value_matches(v, &pol.filter_value)),
+            SnapshotRlsColSource::SpanAttrIdx(attr_idx) => vals
+                .get(*attr_idx)
+                .and_then(|v| v.as_object())
+                .and_then(|m| {
+                    m.get(&pol.filter_column).or_else(|| {
+                        m.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                            .map(|(_, v)| v)
+                    })
+                })
+                .is_some_and(|v| rls_value_matches(v, &pol.filter_value)),
+            SnapshotRlsColSource::EmptyOk => false,
+        })
+    });
     Ok(())
 }
 
@@ -7712,6 +8539,29 @@ fn execute_statement_inner_body(
                             old_name,
                             new_name,
                         } => {
+                            if old_name != new_name
+                                && crate::cluster::apply_level::apply_semantics_at_least(
+                                    crate::cluster::apply_level::LEVEL_MV_RENAME_COLUMN_GUARD,
+                                )
+                            {
+                                let schema = db.custom_tables().describe_table(&actual_name)?;
+                                schema.check_owner_access(
+                                    caller.role_name.as_deref(),
+                                    caller.is_admin,
+                                    caller.tenant_scope.as_deref(),
+                                )?;
+                                if schema.columns.iter().any(|c| c.name == old_name) {
+                                    let deps = db
+                                        .mv_catalog()
+                                        .views_referencing_custom_column(&actual_name, &old_name)?;
+                                    if !deps.is_empty() {
+                                        return Err(DbError::InvalidArgument(format!(
+                                            "cannot rename column '{old_name}' of table '{actual_name}' because it is referenced by materialized view(s): {} (drop and recreate the view first)",
+                                            deps.join(", ")
+                                        )));
+                                    }
+                                }
+                            }
                             db.custom_tables().rename_column(
                                 &actual_name,
                                 &old_name,
@@ -8247,6 +9097,22 @@ fn execute_statement_inner_body(
             }
 
             // Legacy relational user table fallback
+            if builtin_unsupported_dml_invalid_arg_enabled()
+                && database.eq_ignore_ascii_case("default")
+                && {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    load_effective_table_in(&guard, session_id, &table.to_ascii_lowercase())?
+                        .is_none()
+                }
+                && is_known_builtin_or_mv(db, &table)?
+            {
+                return Err(DbError::InvalidArgument(format!(
+                    "ALTER TABLE is not supported on table '{table}'"
+                )));
+            }
             let mut affected = 0usize;
             for (action_idx, action) in actions.into_iter().enumerate() {
                 let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
@@ -8402,8 +9268,32 @@ fn execute_statement_inner_body(
             let _ = check_dml_table_and_rls(db, active_role, &old_name)?;
             db.custom_tables().ensure_not_unavailable(&old_name, "RENAME TABLE")?;
             db.custom_tables().ensure_not_unavailable(&new_name, "RENAME TABLE")?;
-            let actual_old = resolve_custom_table_name(db, &old_name)
-                .ok_or_else(|| DbError::NotFound(format!("table '{old_name}' not found")))?;
+            let actual_old = match resolve_custom_table_name(db, &old_name) {
+                Some(name) => name,
+                None => {
+                    let eff_db = old_database.as_deref().unwrap_or(active_db);
+                    if builtin_unsupported_dml_invalid_arg_enabled()
+                        && eff_db.eq_ignore_ascii_case("default")
+                        && (is_known_builtin_or_mv(db, &old_name)? || {
+                            let guard = db
+                                .inner
+                                .read()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            load_effective_table_in(
+                                &guard,
+                                session_id,
+                                &old_name.to_ascii_lowercase(),
+                            )?
+                            .is_some()
+                        })
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "RENAME TABLE is not supported on table '{old_name}'"
+                        )));
+                    }
+                    return Err(DbError::NotFound(format!("table '{old_name}' not found")));
+                }
+            };
             db.custom_tables().rename_table_in(
                 &actual_old,
                 &new_name,
@@ -8453,6 +9343,22 @@ fn execute_statement_inner_body(
                     return Ok(ok_status_res(&format!("TRUNCATE TABLE {name}"), 0, start));
                 }
                 return Err(DbError::NotFound(format!("table '{database}.{name}' not found")));
+            }
+            if !if_exists
+                && builtin_unsupported_dml_invalid_arg_enabled()
+                && {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    load_effective_table_in(&guard, session_id, &name.to_ascii_lowercase())?
+                        .is_none()
+                }
+                && is_known_builtin_or_mv(db, &name)?
+            {
+                return Err(DbError::InvalidArgument(format!(
+                    "TRUNCATE TABLE is not supported on table '{name}'"
+                )));
             }
             if !caller.is_admin {
                 return Err(DbError::PermissionDenied(format!(
@@ -8715,6 +9621,13 @@ fn execute_statement_inner_body(
             };
             let Some(t_cols) = loaded_cols else {
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
+                if builtin_unsupported_dml_invalid_arg_enabled()
+                    && is_known_builtin_or_mv(db, &table)?
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "INSERT INTO is not supported on table '{table}'"
+                    )));
+                }
                 return Err(DbError::NotFound(format!("table '{table}' not found")));
             };
             let schema_cols: Vec<String> = t_cols.into_iter().map(|c| c.name).collect();
@@ -8860,7 +9773,7 @@ fn execute_statement_inner_body(
                 return Ok(ok_status_res("UPDATE", updated as i64, start));
             }
             qctx.check()?;
-            let updated = db.update_user_table_in(
+            let updated = match db.update_user_table_in(
                 session_id,
                 &table,
                 move |cols| {
@@ -8893,7 +9806,19 @@ fn execute_statement_inner_body(
                     }
                     Ok(Some(next_row))
                 },
-            )?;
+            ) {
+                Ok(updated) => updated,
+                Err(DbError::NotFound(_))
+                    if builtin_unsupported_dml_invalid_arg_enabled()
+                        && database.eq_ignore_ascii_case("default")
+                        && is_known_builtin_or_mv(db, &table)? =>
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "UPDATE is not supported on table '{table}'"
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
             db.bump_data_generation();
             Ok(ok_status_res("UPDATE", updated as i64, start))
         }
@@ -9015,7 +9940,7 @@ fn execute_statement_inner_body(
                 db.sync_catalog_to_stateless_s3()?;
                 return Ok(ok_status_res("DELETE", deleted as i64, start));
             }
-            let deleted = db.delete_from_user_table_in(
+            let deleted = match db.delete_from_user_table_in(
                 session_id,
                 &table,
                 move |cols| {
@@ -9033,7 +9958,19 @@ fn execute_statement_inner_body(
                     }
                     Ok(should_del)
                 },
-            )?;
+            ) {
+                Ok(deleted) => deleted,
+                Err(DbError::NotFound(_))
+                    if builtin_unsupported_dml_invalid_arg_enabled()
+                        && database.eq_ignore_ascii_case("default")
+                        && is_known_builtin_or_mv(db, &table)? =>
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "DELETE FROM is not supported on table '{table}'; use the table-specific API or /api/v1/admin/delete-by-filter"
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
             db.bump_data_generation();
             Ok(ok_status_res("DELETE", deleted as i64, start))
         }
@@ -18727,7 +19664,7 @@ fn extract_ct_text_pred(
     }
 }
 
-fn normalize_builtin_extensible_table(name: &str) -> Option<&'static str> {
+pub(crate) fn normalize_builtin_extensible_table(name: &str) -> Option<&'static str> {
     match name.trim().to_ascii_lowercase().as_str() {
         "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2" => {
             Some("spans")
@@ -38106,7 +39043,10 @@ fn execute_select_leaf_inner(
                 .get_mv(view_name)?
                 .or_else(|| db.mv_catalog().get_mv(&low).ok().flatten())
             {
-                // Enforce `spans` tenant RLS policies when reading MVs sourced from `spans` (P0 #6/#7)!
+                let legacy_mv_rls = crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_MV_SNAPSHOT_RLS,
+                );
+                let mut mv_policy_filters: Vec<(String, RlsPolicy)> = Vec::new();
                 let mv_scoped_to_caller = mv_def
                     .tenant_scope
                     .as_deref()
@@ -38116,22 +39056,94 @@ fn execute_select_leaf_inner(
                             .as_deref()
                             .is_some_and(|ct| ct.eq_ignore_ascii_case(mt))
                     });
-                if !caller_id.is_admin
-                    && !span_rls_policies.is_empty()
-                    && mv_def.source_table == MvSourceTable::Spans
-                    && !mv_scoped_to_caller
-                {
-                    for pol in &span_rls_policies {
-                        let has_col = mv_def
-                            .group_by_keys
-                            .iter()
-                            .any(|gk| gk.output_name().eq_ignore_ascii_case(&pol.filter_column));
-                        if !has_col {
-                            return Err(DbError::PermissionDenied(format!(
-                                "permission denied: materialized view '{}' aggregates spans without tenant RLS column '{}'",
-                                mv_def.name, pol.filter_column
-                            )));
+                if legacy_mv_rls {
+                    if !caller_id.is_admin
+                        && !span_rls_policies.is_empty()
+                        && mv_def.source_table == MvSourceTable::Spans
+                        && !mv_scoped_to_caller
+                    {
+                        for pol in &span_rls_policies {
+                            let has_col = mv_def
+                                .group_by_keys
+                                .iter()
+                                .any(|gk| gk.output_name().eq_ignore_ascii_case(&pol.filter_column));
+                            if !has_col {
+                                return Err(DbError::PermissionDenied(format!(
+                                    "permission denied: materialized view '{}' aggregates spans without tenant RLS column '{}'",
+                                    mv_def.name, pol.filter_column
+                                )));
+                            }
                         }
+                    }
+                } else if !caller_is_admin {
+                    // Enforce source-table row-level security policies on non-superuser readers of
+                    // incremental MVs sourced from `spans`, `scores`, or policy-protected tables.
+                    let mut required_mv_policies: Vec<RlsPolicy> = Vec::new();
+                    match &mv_def.source_table {
+                        MvSourceTable::Spans | MvSourceTable::Scores => {
+                            required_mv_policies.extend(span_rls_policies.iter().cloned());
+                            if mv_def.source_table == MvSourceTable::Scores
+                                && let Some(role_name) = active_role
+                            {
+                                for p in guard.all_policies_effective()? {
+                                    if p.role_name.eq_ignore_ascii_case(role_name)
+                                        && p.table_name == "scores"
+                                    {
+                                        required_mv_policies.push(p);
+                                    }
+                                }
+                            }
+                        }
+                        MvSourceTable::Custom(src_tbl) => {
+                            if let Some(role_name) = active_role {
+                                for p in guard.all_policies_effective()? {
+                                    if p.role_name.eq_ignore_ascii_case(role_name)
+                                        && (p.table_name.eq_ignore_ascii_case(src_tbl)
+                                            || p.table_name == "*")
+                                    {
+                                        required_mv_policies.push(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for pol in required_mv_policies {
+                        let is_tenant_scope_col = matches!(
+                            pol.filter_column.to_ascii_lowercase().as_str(),
+                            "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                        );
+                        let enforced_by_scope = mv_scoped_to_caller
+                            && is_tenant_scope_col
+                            && matches!(
+                                mv_def.source_table,
+                                MvSourceTable::Spans | MvSourceTable::Scores
+                            )
+                            && mv_def
+                                .tenant_scope
+                                .as_deref()
+                                .is_some_and(|mt| mt.eq_ignore_ascii_case(&pol.filter_value));
+                        let already_enforced = enforced_by_scope
+                            || (!pol.filter_value.eq_ignore_ascii_case("NULL")
+                                && mv_def.rls_filters.iter().any(|(col, val)| {
+                                    col.eq_ignore_ascii_case(&pol.filter_column)
+                                        && val == &pol.filter_value
+                                }));
+                        if already_enforced {
+                            continue;
+                        }
+                        let matched_gk = mv_def.group_by_keys.iter().find(|gk| {
+                            gk.direct_source_column()
+                                .is_some_and(|src| src.eq_ignore_ascii_case(&pol.filter_column))
+                        });
+                        let Some(gk) = matched_gk else {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied: materialized view '{}' reads '{}' without exposing row-level security column '{}'",
+                                mv_def.name,
+                                mv_def.source_table.as_str(),
+                                pol.filter_column
+                            )));
+                        };
+                        mv_policy_filters.push((gk.output_name().to_string(), pol));
                     }
                 }
                 let mut cols: Vec<String> = Vec::new();
@@ -38158,15 +39170,25 @@ fn execute_select_leaf_inner(
                         r
                     })
                     .collect();
-                if !caller_id.is_admin
-                    && !span_rls_policies.is_empty()
-                    && mv_def.source_table == MvSourceTable::Spans
-                    && !mv_scoped_to_caller
-                {
+                if legacy_mv_rls {
+                    if !caller_id.is_admin
+                        && !span_rls_policies.is_empty()
+                        && mv_def.source_table == MvSourceTable::Spans
+                        && !mv_scoped_to_caller
+                    {
+                        rows.retain(|row| {
+                            span_rls_policies.iter().all(|pol| {
+                                row.iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                    .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
+                            })
+                        });
+                    }
+                } else if !mv_policy_filters.is_empty() {
                     rows.retain(|row| {
-                        span_rls_policies.iter().all(|pol| {
+                        mv_policy_filters.iter().all(|(out_col, pol)| {
                             row.iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                .find(|(k, _)| k.eq_ignore_ascii_case(out_col))
                                 .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
                         })
                     });
@@ -39532,8 +40554,34 @@ fn execute_select_leaf_inner(
                     (Vec::new(), Vec::new())
                 } else {
                     let cols = mv.columns.clone();
-                    let rows = mv
-                        .rows
+                    let mut mv_rows = mv.rows;
+                    let is_mv_owner = active_role.is_some_and(|role_name| {
+                        mv.owner_role
+                            .as_deref()
+                            .is_some_and(|owner| owner.eq_ignore_ascii_case(role_name))
+                    });
+                    if !caller_is_admin
+                        && !is_mv_owner
+                        && !crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_MV_SNAPSHOT_RLS,
+                        )
+                        && let Some(role_name) = active_role
+                    {
+                        let role_policies: Vec<RlsPolicy> = guard
+                            .all_policies_effective()?
+                            .into_iter()
+                            .filter(|p| p.role_name.eq_ignore_ascii_case(role_name))
+                            .collect();
+                        enforce_snapshot_mv_rls(
+                            db,
+                            guard,
+                            (&mv.name, &mv.query_sql, &cols),
+                            &mut mv_rows,
+                            &role_policies,
+                            &span_rls_policies,
+                        )?;
+                    }
+                    let rows = mv_rows
                         .into_iter()
                         .map(|vals| {
                             let mut r = BTreeMap::new();

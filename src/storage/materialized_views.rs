@@ -201,6 +201,25 @@ impl MvGroupKey {
         }
     }
 
+    /// Return the underlying source column name when this group key directly projects a single
+    /// source column or span attribute (without arbitrary expression aliasing).
+    pub fn direct_source_column(&self) -> Option<&str> {
+        match self {
+            MvGroupKey::Column(c) => {
+                let t = c.trim().trim_matches('`');
+                if t.is_empty() || t.contains('(') || t.contains(char::is_whitespace) {
+                    return None;
+                }
+                Some(t.rsplit('.').next().unwrap_or(t).trim_matches('`'))
+            }
+            MvGroupKey::Attribute { key, .. } => {
+                let k = key.trim();
+                (!k.is_empty()).then_some(k)
+            }
+            MvGroupKey::TimeBucket { .. } | MvGroupKey::Expr { .. } => None,
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         match self {
@@ -741,6 +760,75 @@ pub struct MaterializedViewDef {
 }
 
 impl MaterializedViewDef {
+    /// Return `true` if any group key, `WHERE` filter, aggregate expression/condition, or
+    /// RLS filter of this view reads source column `col_name` (exact case, matching custom-table
+    /// column lookup and `ALTER TABLE ... RENAME COLUMN`).
+    pub fn references_column(&self, col_name: &str) -> bool {
+        let target = col_name.trim().trim_matches('`');
+        if target.is_empty() {
+            return false;
+        }
+        let ignored: Vec<&str> = self
+            .const_array_joins
+            .iter()
+            .map(|(alias, _)| alias.as_str())
+            .collect();
+        for gk in &self.group_by_keys {
+            match gk {
+                MvGroupKey::Column(c) => {
+                    let clean = c.trim().trim_matches('`');
+                    let col = clean.rsplit('.').next().unwrap_or(clean).trim_matches('`');
+                    if !ignored.contains(&col) && col == target {
+                        return true;
+                    }
+                }
+                MvGroupKey::TimeBucket { column, .. } => {
+                    let clean = column.trim().trim_matches('`');
+                    let col = clean.rsplit('.').next().unwrap_or(clean).trim_matches('`');
+                    if (!ignored.contains(&col) && col == target)
+                        || mv_expr_references_column(column, target, &ignored)
+                    {
+                        return true;
+                    }
+                }
+                MvGroupKey::Attribute { key, .. } => {
+                    if key == target {
+                        return true;
+                    }
+                }
+                MvGroupKey::Expr { expr, .. } => {
+                    if mv_expr_references_column(expr, target, &ignored) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(ref flt) = self.where_filter
+            && mv_filter_references_column(flt, target, &ignored)
+        {
+            return true;
+        }
+        for agg in &self.aggregates {
+            if mv_expr_references_column(&agg.expr, target, &ignored) {
+                return true;
+            }
+            if let Some(ref cond) = agg.condition
+                && mv_filter_references_column(cond, target, &ignored)
+            {
+                return true;
+            }
+            match &agg.func {
+                MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr }
+                    if mv_expr_references_column(arg_expr, target, &ignored) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.rls_filters.iter().any(|(col, _)| col == target)
+    }
+
     pub fn new(
         name: impl Into<String>,
         source_table: MvSourceTable,
@@ -5382,6 +5470,33 @@ impl MaterializedViewCatalog {
         self.populations.active(&source) || self.mvs.read().map_or(true, |g| g.count(&source) > 0)
     }
 
+    /// Return sorted names of all registered incremental materialized views sourcing custom table
+    /// `table_name` that reference `col_name`.
+    pub fn views_referencing_custom_column(
+        &self,
+        table_name: &str,
+        col_name: &str,
+    ) -> Result<Vec<String>> {
+        if !self.has_mvs() {
+            return Ok(Vec::new());
+        }
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<String> = guard
+            .views
+            .values()
+            .filter(|m| {
+                matches!(&m.def.source_table, MvSourceTable::Custom(src) if src == table_name)
+                    && m.def.references_column(col_name)
+            })
+            .map(|m| m.def.name.clone())
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
     fn update_source_counts(&self, registry: &MvRegistry) {
         self.span_count.store(registry.count(&MvSourceTable::Spans), AtomicOrdering::Release);
         self.score_count.store(registry.count(&MvSourceTable::Scores), AtomicOrdering::Release);
@@ -7154,6 +7269,145 @@ impl RowAccessor for CustomRowAccessor<'_> {
         }
         self.0.get(field).cloned()
     }
+}
+
+fn mv_filter_references_column(flt: &MvFilter, target: &str, ignored: &[&str]) -> bool {
+    match flt {
+        MvFilter::IsNotNull(field)
+        | MvFilter::IsNotEmpty(field)
+        | MvFilter::Equals { field, .. }
+        | MvFilter::NotEquals { field, .. }
+        | MvFilter::GreaterThan { field, .. }
+        | MvFilter::GreaterOrEqual { field, .. }
+        | MvFilter::LessThan { field, .. }
+        | MvFilter::LessOrEqual { field, .. } => mv_expr_references_column(field, target, ignored),
+        MvFilter::And(items) | MvFilter::Or(items) => items
+            .iter()
+            .any(|item| mv_filter_references_column(item, target, ignored)),
+        MvFilter::Not(inner) => mv_filter_references_column(inner, target, ignored),
+    }
+}
+
+fn mv_bare_column(raw: &str) -> &str {
+    let clean = raw.trim().trim_matches('`');
+    clean.rsplit('.').next().unwrap_or(clean).trim_matches('`')
+}
+
+/// Return `true` if MV expression `expr` reads source column `target` (exact case),
+/// mirroring [`eval_mv_expr_depth`] and [`eval_mv_condition`] so SQL keywords/operators
+/// (`AND`, `OR`, `NOT`, `IS`, `INTERVAL N UNIT`) never shadow real columns of the same name
+/// and never false-positive when used purely as SQL syntax.
+fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool {
+    mv_expr_references_column_depth(expr, target, ignored, 0)
+}
+
+fn mv_expr_references_column_depth(
+    raw: &str,
+    target: &str,
+    ignored: &[&str],
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return false;
+    }
+
+    // String literal
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return false;
+    }
+    // Single backtick-quoted identifier (e.g. `` `or` `` or `` `a+b` ``; compound
+    // expressions like `` `or` + `not` `` contain inner backticks and fall through to
+    // arithmetic splitting).
+    let is_backticked =
+        s.starts_with('`') && s.ends_with('`') && s.len() >= 2 && !s[1..s.len() - 1].contains('`');
+    if !is_backticked {
+        // Null / bool / numeric literals (matching `eval_mv_expr_depth`)
+        if s.eq_ignore_ascii_case("null")
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("false")
+        {
+            return false;
+        }
+        if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok_and(f64::is_finite) {
+            return false;
+        }
+    }
+
+    // Function call `func(arg1, arg2, ...)`
+    if let Some((func_name, inner)) = split_func_call(s) {
+        let args = split_expr_args(inner);
+        let lower = func_name.to_ascii_lowercase();
+        return match lower.as_str() {
+            "if" if args.len() == 3 => {
+                mv_condition_references_column(args[0], target, ignored, depth + 1)
+                    || mv_expr_references_column_depth(args[1], target, ignored, depth + 1)
+                    || mv_expr_references_column_depth(args[2], target, ignored, depth + 1)
+            }
+            "tostartofinterval" if args.len() == 2 => {
+                // `args[1]` is `INTERVAL N UNIT`, never a column reference.
+                mv_expr_references_column_depth(args[0], target, ignored, depth + 1)
+            }
+            "arrayelement" if args.len() == 2 => {
+                let bare = mv_bare_column(strip_outer_parens(args[0].trim()));
+                (!bare.is_empty() && !ignored.contains(&bare) && bare == target)
+                    || mv_expr_references_column_depth(args[1], target, ignored, depth + 1)
+            }
+            _ => args
+                .iter()
+                .any(|a| mv_expr_references_column_depth(a, target, ignored, depth + 1)),
+        };
+    }
+
+    // Exact bare / table-qualified column match before arithmetic splitting (handles
+    // backticked or hyphenated column names directly).
+    if is_backticked || (!s.contains(' ') && !s.contains('(')) {
+        let bare = mv_bare_column(s);
+        if !bare.is_empty() && !ignored.contains(&bare) && bare == target {
+            return true;
+        }
+    }
+
+    // Binary arithmetic (+, -, *, /) outside quotes & parens
+    if !is_backticked
+        && let Some((lhs, _op, rhs)) = split_top_level_arith(s)
+    {
+        return mv_expr_references_column_depth(lhs, target, ignored, depth + 1)
+            || mv_expr_references_column_depth(rhs, target, ignored, depth + 1);
+    }
+
+    // Fallback: direct column lookup (matching `eval_mv_expr_depth`)
+    let bare = mv_bare_column(s);
+    !bare.is_empty() && !ignored.contains(&bare) && bare == target
+}
+
+fn mv_condition_references_column(
+    raw: &str,
+    target: &str,
+    ignored: &[&str],
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    let upper = s.to_ascii_uppercase();
+    if let Some(pos) = upper.rfind(" IS NOT NULL") {
+        return mv_expr_references_column_depth(&s[..pos], target, ignored, depth + 1);
+    }
+    if let Some(pos) = upper.rfind(" IS NULL") {
+        return mv_expr_references_column_depth(&s[..pos], target, ignored, depth + 1);
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            return mv_expr_references_column_depth(lhs, target, ignored, depth + 1)
+                || mv_expr_references_column_depth(rhs, target, ignored, depth + 1);
+        }
+    }
+    mv_expr_references_column_depth(s, target, ignored, depth + 1)
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`Span`] (P0 #13).

@@ -39,9 +39,10 @@ use trajectdb::streaming::kafka_nats::{
     KafkaFetchRequest, KafkaProduceRecord, KafkaRecordHeader, KafkaSaslPlain, KafkaWireClient,
     KafkaWireReader, KafkaWireWriter, NatsClientConfig, NatsJetStreamClient, OffsetCheckpointStore,
     PayloadFormat, StreamSourceCatalog, StreamSourceDef, StreamSourceKind, KAFKA_API_API_VERSIONS,
-    KAFKA_API_FETCH, KAFKA_API_LIST_OFFSETS, KAFKA_API_METADATA, KAFKA_API_OFFSET_COMMIT,
-    KAFKA_API_OFFSET_FETCH, KAFKA_API_PRODUCE, KAFKA_API_SASL_AUTHENTICATE,
-    KAFKA_API_SASL_HANDSHAKE, KAFKA_OFFSET_EARLIEST, KAFKA_OFFSET_LATEST, MAX_KAFKA_FRAME_BYTES,
+    KAFKA_API_FETCH, KAFKA_API_FIND_COORDINATOR, KAFKA_API_LIST_OFFSETS, KAFKA_API_METADATA,
+    KAFKA_API_OFFSET_COMMIT, KAFKA_API_OFFSET_FETCH, KAFKA_API_PRODUCE,
+    KAFKA_API_SASL_AUTHENTICATE, KAFKA_API_SASL_HANDSHAKE, KAFKA_OFFSET_EARLIEST,
+    KAFKA_OFFSET_LATEST, MAX_KAFKA_FRAME_BYTES,
 };
 use trajectdb::streaming::{is_forbidden_ssrf_ip, SecretString};
 use trajectdb::{DbConfig, TrajectDb};
@@ -265,13 +266,14 @@ fn handle_mock_kafka_conn(
         match api_key {
             KAFKA_API_API_VERSIONS => {
                 resp.write_i16(0);
-                let apis: [(i16, i16, i16); 9] = [
+                let apis: [(i16, i16, i16); 10] = [
                     (KAFKA_API_PRODUCE, 3, 7),
                     (KAFKA_API_FETCH, 4, 11),
                     (KAFKA_API_LIST_OFFSETS, 1, 1),
                     (KAFKA_API_METADATA, 1, 1),
                     (KAFKA_API_OFFSET_COMMIT, 2, 2),
                     (KAFKA_API_OFFSET_FETCH, 1, 1),
+                    (KAFKA_API_FIND_COORDINATOR, 0, 0),
                     (KAFKA_API_SASL_HANDSHAKE, 1, 1),
                     (KAFKA_API_API_VERSIONS, 0, 2),
                     (KAFKA_API_SASL_AUTHENTICATE, 0, 1),
@@ -506,6 +508,13 @@ fn handle_mock_kafka_conn(
                         let _ = resp.write_nullable_bytes(batch_bytes.as_deref());
                     }
                 }
+            }
+            KAFKA_API_FIND_COORDINATOR => {
+                let _group = r.read_string().unwrap_or_default();
+                resp.write_i16(0);
+                resp.write_i32(1);
+                let _ = resp.write_string("127.0.0.1");
+                resp.write_i32(port);
             }
             KAFKA_API_OFFSET_COMMIT => {
                 let group = r.read_string().unwrap_or_default();

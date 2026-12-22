@@ -4,18 +4,21 @@
 //! Uses only APIs present on the pre-fix baseline so it compiles and proves failure there
 //! and passes after the TRA-62 fix.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use trajectdb::cluster::apply_level::APPLY_LEVEL_MAX;
 use trajectdb::cluster::multi_raft::{
-    MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardGroupStatus,
+    MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, MultiRaftTransport, ShardGroupStatus,
+    ShardLeaderRouter, ShardLeaderTracker, ShardReplicaEndpoint,
 };
 use trajectdb::cluster::raft::RaftRole;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::crypto::aead::{derive_key_from_secret, KeyRing};
 use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::error::DbError;
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -426,6 +429,647 @@ fn test_tra62_tde_locked_keyring_on_follower_halts_apply_and_recovers_on_unlock(
     );
     for (i, db) in dbs.iter().enumerate() {
         assert_eq!(query_count(db, "t_tde"), 101, "tde node {i}");
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn query_count_where(db: &TrajectDb, sql: &str) -> u64 {
+    let res = db.query(sql).expect("count query");
+    let row = res.rows.first().expect("count row");
+    match row.first().expect("count col") {
+        JsonValue::Int(n) => *n as u64,
+        JsonValue::Float(n) => *n as u64,
+        other => panic!("unexpected count value: {other:?}"),
+    }
+}
+
+fn wait_all_replicas_applied(
+    nodes: &[Arc<MultiRaftClusterNode>],
+    target_index: u64,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while nodes
+        .iter()
+        .any(|node| node.shard_status(0).unwrap().last_applied < target_index)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for all replicas to apply index {target_index}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn spawn_three_node_shard_with_router(
+    tag: &str,
+) -> (
+    PathBuf,
+    Vec<Arc<MultiRaftClusterNode>>,
+    Vec<Arc<TrajectDb>>,
+    ShardLeaderRouter,
+) {
+    let dir = make_temp_dir(tag);
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let tracker = Arc::new(ShardLeaderTracker::new());
+    let endpoints: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .map(|n| ShardReplicaEndpoint {
+            node_id: n.node_id(),
+            shard_id: 0,
+            http_addr: String::new(),
+            raft_addr: n.addr().to_string(),
+        })
+        .collect();
+    tracker.register_shard(0, endpoints);
+    let transport = Arc::new(MultiRaftTransport::new(None, "localhost"));
+    let router = ShardLeaderRouter::new(tracker, transport);
+    let _ = router.discover_leader(0);
+
+    // Wait for automatic apply-level adoption to settle on all replicas so background adoption
+    // entries do not change commit_index during the assertions below.
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let leader_commit = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = leader_commit
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == APPLY_LEVEL_MAX && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "timed out waiting for shard 0 replicas to adopt apply level {APPLY_LEVEL_MAX}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = router.discover_leader(0);
+    (dir, nodes, dbs, router)
+}
+
+#[test]
+fn test_unsupported_builtin_sql_mutation_rejected_before_log_without_halting_replicas() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_shard_with_router("unsupported_builtin_sql");
+
+    let create_receipt = router
+        .propose_ddl_quorum(
+            0,
+            "CREATE TABLE t_after (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("create t_after");
+    wait_all_replicas_applied(&nodes, create_receipt.index, Duration::from_secs(5));
+
+    let before_commits: Vec<u64> = nodes
+        .iter()
+        .map(|n| n.shard_status(0).unwrap().commit_index)
+        .collect();
+
+    // 1. `DELETE FROM memories` via `/api/v1/query` is rejected with 4xx (`InvalidArgument`)
+    //    well within 5 seconds without entering the Raft log.
+    let start = Instant::now();
+    let http_err = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/query".into(),
+            String::new(),
+            br#"{"query":"DELETE FROM memories WHERE memory_id = 'x'"}"#,
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect_err("DELETE FROM memories must be rejected");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "rejection took too long: {:?}",
+        start.elapsed()
+    );
+    match http_err {
+        DbError::InvalidArgument(msg) => {
+            assert!(
+                msg.contains("DELETE FROM is not supported on table 'memories'"),
+                "unexpected message: {msg}"
+            );
+            assert!(
+                msg.contains("/api/v1/admin/delete-by-filter"),
+                "message should point to admin delete API: {msg}"
+            );
+        }
+        other => panic!("expected InvalidArgument for DELETE FROM memories, got {other:?}"),
+    }
+
+    // 2. Direct ExecuteDdl variants targeting unsupported built-in tables are also rejected
+    //    before the Raft log with `InvalidArgument`.
+    for sql in [
+        "DELETE FROM memories WHERE memory_id = 'x'",
+        "UPDATE memories SET content = 'y' WHERE memory_id = 'x'",
+        "INSERT INTO memories (memory_id) VALUES ('x')",
+        "ALTER TABLE memories ADD COLUMN extra String",
+        "TRUNCATE TABLE memories",
+        "RENAME TABLE memories TO memories_renamed",
+    ] {
+        let t0 = Instant::now();
+        let err = match router.propose_ddl_quorum(0, sql.into(), None, Duration::from_secs(5)) {
+            Err(err) => err,
+            Ok(receipt) => panic!("expected rejection for `{sql}`, got {receipt:?}"),
+        };
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "`{sql}` took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for `{sql}`, got {err:?}"
+        );
+    }
+
+    let (_, leader_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    for (i, node) in nodes.iter().enumerate() {
+        let st = node.shard_status(0).unwrap();
+        assert!(
+            st.commit_index <= before_commits[i] + 1,
+            "replica {i} commit_index grew unexpectedly: before={} after={}",
+            before_commits[i],
+            st.commit_index
+        );
+        assert!(
+            !dbs[i].is_multi_raft_apply_halted(),
+            "replica {i} halted apply unexpectedly"
+        );
+        assert_eq!(
+            st.last_applied, leader_st.commit_index,
+            "replica {i} did not stay at leader commit_index"
+        );
+    }
+
+    // Subsequent writes continue to replicate and apply across all 3 replicas.
+    let ins_receipt = router
+        .propose_custom_rows_quorum(
+            0,
+            "t_after".into(),
+            make_rows_json(3),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("subsequent write after rejected built-in mutation");
+    wait_all_replicas_applied(&nodes, ins_receipt.index, Duration::from_secs(5));
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(!db.is_multi_raft_apply_halted(), "replica {i} halted");
+        assert_eq!(query_count(db, "t_after"), 3, "replica {i} row count");
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_leader_not_found_proposed_at_most_once() {
+    let (dir, nodes, dbs, router) = spawn_three_node_shard_with_router("leader_not_found_once");
+
+    let create_receipt = router
+        .propose_ddl_quorum(
+            0,
+            "CREATE TABLE t_nf (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("create t_nf");
+    wait_all_replicas_applied(&nodes, create_receipt.index, Duration::from_secs(5));
+
+    let (leader_idx, before_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let before_commit = before_st.commit_index;
+
+    let start = Instant::now();
+    let ddl_err = router
+        .propose_ddl_quorum(
+            0,
+            "DELETE FROM unknown_missing_table WHERE id = 1".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect_err("missing table DELETE must return NotFound");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "NotFound took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        matches!(ddl_err, DbError::NotFound(_)),
+        "expected NotFound, got {ddl_err:?}"
+    );
+
+    let after_ddl_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    assert!(
+        after_ddl_commit <= before_commit + 1,
+        "NotFound DDL must be proposed at most once: before={before_commit} after={after_ddl_commit}"
+    );
+
+    let http_err = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/query".into(),
+            String::new(),
+            br#"{"query":"DELETE FROM unknown_missing_table WHERE id = 1"}"#,
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect_err("missing table HTTP DELETE must return NotFound");
+    assert!(
+        matches!(http_err, DbError::NotFound(_)),
+        "expected NotFound for HTTP query, got {http_err:?}"
+    );
+    let after_http_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    assert!(
+        after_http_commit <= after_ddl_commit + 1,
+        "NotFound HTTP query must be proposed at most once: before={after_ddl_commit} after={after_http_commit}"
+    );
+
+    let col_err = router
+        .propose_ddl_quorum(
+            0,
+            "ALTER TABLE t_nf DROP COLUMN missing_column_xyz".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect_err("missing column ALTER must return NotFound");
+    assert!(
+        matches!(col_err, DbError::NotFound(_)),
+        "expected NotFound for missing column, got {col_err:?}"
+    );
+    let after_col_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    assert!(
+        after_col_commit <= after_http_commit + 1,
+        "NotFound ALTER must be proposed at most once: before={after_http_commit} after={after_col_commit}"
+    );
+
+    // No replica halts, and a subsequent write still succeeds on all 3 replicas.
+    let ins_receipt = router
+        .propose_custom_rows_quorum(
+            0,
+            "t_nf".into(),
+            make_rows_json(2),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("subsequent insert into t_nf");
+    wait_all_replicas_applied(&nodes, ins_receipt.index, Duration::from_secs(5));
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(!db.is_multi_raft_apply_halted(), "replica {i} halted");
+        assert_eq!(query_count(db, "t_nf"), 2, "replica {i} row count");
+    }
+
+    // Built-in / namespace parity: `DELETE FROM spans` in `default` succeeds, `DELETE FROM spans`
+    // in a non-default database is rejected before the log with `NotFound` (matching single-node
+    // namespace binding without halting followers), and `DROP TABLE <builtin>` keeps v1.12.0 no-op.
+    let def_spans_receipt = router
+        .propose_ddl_quorum(
+            0,
+            "DELETE FROM spans WHERE name = 'nonexistent_span'".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("DELETE FROM spans in default database must succeed");
+    wait_all_replicas_applied(&nodes, def_spans_receipt.index, Duration::from_secs(5));
+    let create_db_receipt = router
+        .propose_ddl_quorum(0, "CREATE DATABASE alt_db".into(), None, Duration::from_secs(5))
+        .expect("create alt_db");
+    wait_all_replicas_applied(&nodes, create_db_receipt.index, Duration::from_secs(5));
+    let alt_spans_err = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/query".into(),
+            "database=alt_db".into(),
+            br#"{"query":"DELETE FROM spans WHERE name = 'nonexistent_span'"}"#,
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect_err("DELETE FROM spans in alt_db must match single-node NotFound");
+    assert!(
+        matches!(alt_spans_err, DbError::NotFound(_)),
+        "expected NotFound for alt_db.spans, got {alt_spans_err:?}"
+    );
+    let drop_mem_receipt = router
+        .propose_ddl_quorum(0, "DROP TABLE memories".into(), None, Duration::from_secs(5))
+        .expect("DROP TABLE memories admin no-op must preserve v1.12.0 behavior");
+    wait_all_replicas_applied(&nodes, drop_mem_receipt.index, Duration::from_secs(5));
+
+    // Non-vacuous AC3: a statement whose target exists (so leader pre-check admits it)
+    // but whose referenced source table is missing fails with `NotFound` AT APPLY TIME on
+    // the leader. Verify it enters the Raft log ONCE (`commit_index` grows by exactly 1)
+    // and the router returns `NotFound` immediately without re-proposing.
+    let (leader_idx, pre_apply_nf_st) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let before_apply_nf_commit = pre_apply_nf_st.commit_index;
+    let apply_nf_start = Instant::now();
+    let apply_nf_err = router
+        .propose_ddl_quorum(
+            0,
+            "DELETE FROM t_nf WHERE id IN (SELECT missing_col FROM missing_source_tbl_ac3)".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect_err("apply-time missing subquery source must return NotFound");
+    assert!(
+        apply_nf_start.elapsed() < Duration::from_secs(5),
+        "apply-time NotFound took too long: {:?}",
+        apply_nf_start.elapsed()
+    );
+    assert!(
+        matches!(apply_nf_err, DbError::NotFound(_)),
+        "expected apply-time NotFound, got {apply_nf_err:?}"
+    );
+    let after_apply_nf_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    assert_eq!(
+        after_apply_nf_commit,
+        before_apply_nf_commit + 1,
+        "apply-time NotFound must be proposed into the Raft log exactly once (not 0 and not retried): before={before_apply_nf_commit} after={after_apply_nf_commit}"
+    );
+    assert!(
+        !dbs[leader_idx].is_multi_raft_apply_halted(),
+        "leader must record locally proposed apply-time NotFound without halting"
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_admin_delete_by_filter_replicates_and_survives_follower_snapshot_catchup() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_shard_with_router("delete_by_filter_snapshot");
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+    let f1_idx = followers[0];
+    let f2_idx = followers[1];
+
+    // Seed spans for two users across all 3 replicas via replicated span ingestion.
+    let s1 = router
+        .propose_span_batch_quorum(
+            0,
+            vec![trajectdb::model::span::Span {
+                trace_id: trajectdb::model::ids::TraceId::from_hex(
+                    "000000000000000000000000000000a1",
+                )
+                .unwrap(),
+                span_id: trajectdb::model::ids::SpanId::from_hex("00000000000000a1").unwrap(),
+                user_id: "user_del".into(),
+                name: "del_span".into(),
+                output_text: "remove_me".into(),
+                ..trajectdb::model::span::Span::default()
+            }],
+            Duration::from_secs(5),
+        )
+        .expect("insert user_del span");
+    let s2 = router
+        .propose_span_batch_quorum(
+            0,
+            vec![trajectdb::model::span::Span {
+                trace_id: trajectdb::model::ids::TraceId::from_hex(
+                    "000000000000000000000000000000b2",
+                )
+                .unwrap(),
+                span_id: trajectdb::model::ids::SpanId::from_hex("00000000000000b2").unwrap(),
+                user_id: "user_keep".into(),
+                name: "keep_span".into(),
+                output_text: "keep_me".into(),
+                ..trajectdb::model::span::Span::default()
+            }],
+            Duration::from_secs(5),
+        )
+        .expect("insert user_keep span");
+    // Seed a memory record for each user via the replicated `/api/v1/memories` endpoint too.
+    let m1 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/memories".into(),
+            String::new(),
+            br#"{"memory_id":"mem_del","user_id":"user_del","content":"delete me"}"#,
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("insert user_del memory");
+    let m2 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/memories".into(),
+            String::new(),
+            br#"{"memory_id":"mem_keep","user_id":"user_keep","content":"keep me"}"#,
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("insert user_keep memory");
+    wait_all_replicas_applied(
+        &nodes,
+        s1.index.max(s2.index).max(m1.index).max(m2.index),
+        Duration::from_secs(5),
+    );
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM spans WHERE user_id = 'user_del'"),
+            1,
+            "seed user_del on replica {i}"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM spans WHERE user_id = 'user_keep'"),
+            1,
+            "seed user_keep on replica {i}"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM memories WHERE user_id = 'user_del'"),
+            1,
+            "seed user_del memory on replica {i}"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM memories WHERE user_id = 'user_keep'"),
+            1,
+            "seed user_keep memory on replica {i}"
+        );
+    }
+
+    // Partition follower f2 so it misses the delete and must catch up via snapshot.
+    nodes[f2_idx].set_partitioned(true);
+
+    let del_receipt = router
+        .propose_delete_by_filter_quorum(
+            0,
+            None,
+            Some("user_del".into()),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("propose /api/v1/admin/delete-by-filter");
+    assert!(
+        del_receipt.index > 0,
+        "expected committed index from delete-by-filter"
+    );
+
+    // Wait for leader and f1 to apply the deletion.
+    let del_deadline = Instant::now() + Duration::from_secs(5);
+    while nodes[leader_idx].shard_status(0).unwrap().last_applied < del_receipt.index
+        || nodes[f1_idx].shard_status(0).unwrap().last_applied < del_receipt.index
+    {
+        assert!(Instant::now() < del_deadline, "quorum did not apply delete");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for idx in [leader_idx, f1_idx] {
+        assert_eq!(
+            query_count_where(
+                &dbs[idx],
+                "SELECT count() FROM spans WHERE user_id = 'user_del'"
+            ),
+            0,
+            "deleted user_del still visible on replica {idx}"
+        );
+        assert_eq!(
+            query_count_where(
+                &dbs[idx],
+                "SELECT count() FROM spans WHERE user_id = 'user_keep'"
+            ),
+            1,
+            "user_keep missing on replica {idx}"
+        );
+        assert_eq!(
+            query_count_where(
+                &dbs[idx],
+                "SELECT count() FROM memories WHERE user_id = 'user_del'"
+            ),
+            0,
+            "deleted user_del memory still visible on replica {idx}"
+        );
+        assert_eq!(
+            query_count_where(
+                &dbs[idx],
+                "SELECT count() FROM memories WHERE user_id = 'user_keep'"
+            ),
+            1,
+            "user_keep memory missing on replica {idx}"
+        );
+    }
+
+    // Append one more write before compacting so the snapshot index strictly exceeds f2's next_index.
+    let pre_snap = router
+        .propose_span_batch_quorum(
+            0,
+            vec![trajectdb::model::span::Span {
+                trace_id: trajectdb::model::ids::TraceId::from_hex(
+                    "000000000000000000000000000000c3",
+                )
+                .unwrap(),
+                span_id: trajectdb::model::ids::SpanId::from_hex("00000000000000c3").unwrap(),
+                user_id: "user_keep".into(),
+                name: "keep_span_2".into(),
+                output_text: "keep_me_2".into(),
+                ..trajectdb::model::span::Span::default()
+            }],
+            Duration::from_secs(5),
+        )
+        .expect("insert pre-snapshot span");
+    let pre_deadline = Instant::now() + Duration::from_secs(5);
+    while nodes[leader_idx].shard_status(0).unwrap().last_applied < pre_snap.index {
+        assert!(Instant::now() < pre_deadline, "leader did not apply pre_snap");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let snap_idx = nodes[leader_idx]
+        .force_compact_snapshot(0)
+        .expect("compact leader snapshot");
+    assert!(
+        snap_idx >= del_receipt.index,
+        "snapshot index {snap_idx} should cover delete index {}",
+        del_receipt.index
+    );
+
+    // Unpartition f2 and wait for it to install the snapshot and reach the leader's index.
+    nodes[f2_idx].set_partitioned(false);
+    let catchup_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = nodes[f2_idx].shard_status(0).unwrap();
+        if st.last_applied >= pre_snap.index && st.snapshot_index >= snap_idx {
+            break;
+        }
+        assert!(
+            Instant::now() < catchup_deadline,
+            "f2 did not catch up via snapshot (last_applied={}, snapshot_index={}, expected snap>={snap_idx})",
+            st.last_applied,
+            st.snapshot_index
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(!db.is_multi_raft_apply_halted(), "replica {i} halted");
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM spans WHERE user_id = 'user_del'"),
+            0,
+            "deleted user_del resurrected on replica {i}"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM spans WHERE user_id = 'user_keep'"),
+            2,
+            "user_keep count mismatch on replica {i}"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM memories WHERE user_id = 'user_del'"),
+            0,
+            "deleted user_del memory resurrected on replica {i}"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM memories WHERE user_id = 'user_keep'"),
+            1,
+            "user_keep memory count mismatch on replica {i}"
+        );
     }
 
     for n in &nodes {

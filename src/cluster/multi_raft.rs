@@ -5064,6 +5064,7 @@ impl AppliedEntryError {
         }
         low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
             || low.contains("cannot shadow materialized view")
+            || low.contains("without exposing row-level security column")
             || low.contains("cross-tenant ")
             || low.contains("belongs to another tenant")
     }
@@ -11459,42 +11460,17 @@ impl ShardRaftGroup {
             (Some(false), None) => (false, principal_tenant.map(str::to_string)),
         };
 
-        let is_known_builtin_or_non_custom = |name: &str| -> Result<bool> {
+        let has_legacy_user_table = |name: &str| -> Result<bool> {
             let low = name.trim().to_ascii_lowercase();
-            if crate::storage::custom_tables::is_reserved_table_name(&low)
-                || matches!(
-                    low.as_str(),
-                    "memories"
-                        | "datasets"
-                        | "media_assets"
-                        | "media_tracks"
-                        | "media_chunks"
-                        | "computer_actions"
-                        | "voice_sessions"
-                        | "voice_turns"
-                        | "sensor_frames"
-                        | "plan_graphs"
-                        | "rl_signals"
-                        | "checkpoints"
-                        | "generations"
-                        | "dictionaries"
-                        | "alerts"
-                        | "branches"
-                        | "rollups"
-                )
-            {
-                return Ok(true);
-            }
-            if self.db.mv_catalog().get_mv(name)?.is_some() {
-                return Ok(true);
-            }
             let guard = self
                 .db
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            Ok(guard.eval_lsm.get_materialized_view(&low)?.is_some()
-                || guard.eval_lsm.user_table_exists(&low)?)
+            guard.eval_lsm.user_table_exists(&low)
+        };
+        let is_known_builtin_or_mv = |name: &str| -> Result<bool> {
+            crate::query::executor::is_known_builtin_or_mv(&self.db, name)
         };
 
         match stmt {
@@ -11538,10 +11514,39 @@ impl ShardRaftGroup {
                                     "column '{name}' does not exist in table '{table}'"
                                 )));
                             }
+                            AlterTableAction::RenameColumn {
+                                old_name, new_name, ..
+                            } if old_name != new_name
+                                && schema.columns.iter().any(|c| c.name == *old_name) =>
+                            {
+                                let deps = self
+                                    .db
+                                    .mv_catalog()
+                                    .views_referencing_custom_column(&schema.name, old_name)?;
+                                if !deps.is_empty() {
+                                    return Err(DbError::InvalidArgument(format!(
+                                        "cannot rename column '{old_name}' of table '{}' because it is referenced by materialized view(s): {} (drop and recreate the view first)",
+                                        schema.name,
+                                        deps.join(", ")
+                                    )));
+                                }
+                            }
                             _ => {}
                         }
                     }
-                } else if !is_known_builtin_or_non_custom(table)? {
+                } else if has_legacy_user_table(table)? {
+                    // Legacy relational user table: preserve dev pre-check behavior across databases.
+                } else if !eff_db.eq_ignore_ascii_case("default") {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if crate::query::executor::normalize_builtin_extensible_table(table)
+                    .is_some()
+                {
+                    // Built-in extensible tables (`spans`/`scores` aliases) in `default`.
+                } else if is_known_builtin_or_mv(table)? {
+                    return Err(DbError::InvalidArgument(format!(
+                        "ALTER TABLE is not supported on table '{table}'"
+                    )));
+                } else {
                     return Err(DbError::NotFound(format!(
                         "table '{table}' does not exist"
                     )));
@@ -11576,9 +11581,42 @@ impl ShardRaftGroup {
                         .is_ok()
                     && self.leader_ready_for_catalog_check()?
                     && self.db.custom_tables().describe_table(name).is_err()
-                    && !is_known_builtin_or_non_custom(name)?
+                    && !{
+                        let low = name.trim().to_ascii_lowercase();
+                        crate::storage::custom_tables::is_reserved_table_name(&low)
+                            || matches!(
+                                low.as_str(),
+                                "memories"
+                                    | "datasets"
+                                    | "media_assets"
+                                    | "media_tracks"
+                                    | "media_chunks"
+                                    | "computer_actions"
+                                    | "voice_sessions"
+                                    | "voice_turns"
+                                    | "sensor_frames"
+                                    | "plan_graphs"
+                                    | "rl_signals"
+                                    | "checkpoints"
+                                    | "generations"
+                                    | "dictionaries"
+                                    | "alerts"
+                                    | "branches"
+                                    | "rollups"
+                            )
+                            || self.db.mv_catalog().get_mv(name)?.is_some()
+                            || {
+                                let guard = self
+                                    .db
+                                    .inner
+                                    .read()
+                                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                guard.eval_lsm.get_materialized_view(&low)?.is_some()
+                                    || guard.eval_lsm.get_user_table(&low)?.is_some()
+                            }
+                    }
                 {
-                    // Refuse before the log: apply would treat the missing table as an already
+                    // Refuse before the log: apply would treat a missing table as an already
                     // applied DROP and report success. The check reads the catalog only once
                     // this leader has applied every entry that may change it, including all
                     // entries of earlier terms (`leader_ready_for_catalog_check`). A leader that
@@ -11708,10 +11746,20 @@ impl ShardRaftGroup {
                         Err(DbError::NotFound(_)) if *if_exists => {}
                         Err(e) => return Err(e),
                     }
-                } else if !*if_exists && !is_known_builtin_or_non_custom(name)? {
-                    return Err(DbError::NotFound(format!(
-                        "table '{name}' does not exist"
-                    )));
+                } else if !*if_exists {
+                    if !eff_db.eq_ignore_ascii_case("default") {
+                        self.db.custom_tables().check_table_database(name, eff_db)?;
+                    } else if has_legacy_user_table(name)? {
+                        // Legacy relational user table.
+                    } else if is_known_builtin_or_mv(name)? {
+                        return Err(DbError::InvalidArgument(format!(
+                            "TRUNCATE TABLE is not supported on table '{name}'"
+                        )));
+                    } else {
+                        return Err(DbError::NotFound(format!(
+                            "table '{name}' does not exist"
+                        )));
+                    }
                 }
             }
             Statement::RenameTable {
@@ -11728,7 +11776,13 @@ impl ShardRaftGroup {
                         .custom_tables()
                         .check_table_database(old_name, eff_db)?;
                     schema.check_owner_access(active_role, is_admin, tenant_scope.as_deref())?;
-                } else if !is_known_builtin_or_non_custom(old_name)? {
+                } else if eff_db.eq_ignore_ascii_case("default")
+                    && (is_known_builtin_or_mv(old_name)? || has_legacy_user_table(old_name)?)
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "RENAME TABLE is not supported on table '{old_name}'"
+                    )));
+                } else {
                     return Err(DbError::NotFound(format!(
                         "table '{old_name}' does not exist"
                     )));
@@ -11736,20 +11790,70 @@ impl ShardRaftGroup {
             }
             Statement::DeleteFrom {
                 database, table, ..
+            } => {
+                let eff_db = database
+                    .as_deref()
+                    .or(active_database)
+                    .unwrap_or("default");
+                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if has_legacy_user_table(table)? {
+                    // Legacy relational user table: preserve dev pre-check behavior across databases.
+                } else if !eff_db.eq_ignore_ascii_case("default") {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if table.eq_ignore_ascii_case("spans") {
+                    // `DELETE FROM spans` in `default`.
+                } else if is_known_builtin_or_mv(table)? {
+                    return Err(DbError::InvalidArgument(format!(
+                        "DELETE FROM is not supported on table '{table}'; use the table-specific API or /api/v1/admin/delete-by-filter"
+                    )));
+                } else {
+                    return Err(DbError::NotFound(format!(
+                        "table '{table}' does not exist"
+                    )));
+                }
             }
-            | Statement::UpdateTable {
-                database, table, ..
-            }
-            | Statement::InsertInto {
+            Statement::UpdateTable {
                 database, table, ..
             } => {
                 let eff_db = database
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                let is_inline_dict = matches!(stmt, Statement::InsertInto { .. })
-                    && eff_db.eq_ignore_ascii_case("default")
-                    && self
+                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if has_legacy_user_table(table)? {
+                    // Legacy relational user table: preserve dev pre-check behavior across databases.
+                } else if !eff_db.eq_ignore_ascii_case("default") {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if is_known_builtin_or_mv(table)? {
+                    return Err(DbError::InvalidArgument(format!(
+                        "UPDATE is not supported on table '{table}'"
+                    )));
+                } else {
+                    return Err(DbError::NotFound(format!(
+                        "table '{table}' does not exist"
+                    )));
+                }
+            }
+            Statement::InsertInto {
+                database, table, ..
+            } => {
+                let eff_db = database
+                    .as_deref()
+                    .or(active_database)
+                    .unwrap_or("default");
+                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if has_legacy_user_table(table)? {
+                    // Legacy relational user table: preserve dev pre-check behavior across databases.
+                } else if !eff_db.eq_ignore_ascii_case("default") {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else {
+                    let is_spans_insert = table.eq_ignore_ascii_case("spans")
+                        || table.eq_ignore_ascii_case("observations")
+                        || table.eq_ignore_ascii_case("tracer_observation_span");
+                    let is_dict = self
                         .db
                         .dictionaries()
                         .get_dictionary(table)?
@@ -11770,12 +11874,17 @@ impl ShardRaftGroup {
                                     )
                                     .is_ok()
                         });
-                if self.db.custom_tables().resolve_table_name(table).is_some() {
-                    self.db.custom_tables().check_table_database(table, eff_db)?;
-                } else if !is_inline_dict && !is_known_builtin_or_non_custom(table)? {
-                    return Err(DbError::NotFound(format!(
-                        "table '{table}' does not exist"
-                    )));
+                    if is_spans_insert || is_dict {
+                        // `INSERT INTO spans` aliases and inline dictionaries in `default`.
+                    } else if is_known_builtin_or_mv(table)? {
+                        return Err(DbError::InvalidArgument(format!(
+                            "INSERT INTO is not supported on table '{table}'"
+                        )));
+                    } else {
+                        return Err(DbError::NotFound(format!(
+                            "table '{table}' does not exist"
+                        )));
+                    }
                 }
             }
             _ => {}
@@ -42511,6 +42620,415 @@ mod tests {
         drop(follower);
         drop(leader);
         let _ = fs::remove_dir_all(&fdir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_level_2_unsupported_builtin_dml_records_invalid_arg_without_halting_follower()
+    -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
+        let dir = temp_dir("builtin_dml_level2_follower");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Follower at level 2: direct log entry `DELETE FROM memories` records InvalidArgument
+        // and continues applying subsequent entries without halting.
+        let l2_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_l2")))?);
+        let mut l2_peers = HashMap::new();
+        l2_peers.insert(1u64, "127.0.0.1:19998".to_string());
+        let l2_cfg = ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:19999",
+            l2_peers,
+            dir.join("raft_l2"),
+            Arc::clone(&l2_db),
+        );
+        let follower_l2 = ShardRaftGroup::open(l2_cfg)?;
+
+        // Verify leader pre-check preserves non-default-database UPDATE/DELETE/ALTER on legacy
+        // `eval_lsm` user tables while still rejecting unsupported built-ins and missing tables.
+        l2_db.create_table(
+            "legacy_user_tbl",
+            vec![
+                crate::storage::relations::ColumnDef {
+                    name: "id".into(),
+                    col_type: "INT".into(),
+                    primary_key: true,
+                    not_null: true,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "val".into(),
+                    col_type: "TEXT".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+            ],
+        )?;
+        for sql in [
+            "UPDATE legacy_user_tbl SET val = 'x' WHERE id = 1",
+            "DELETE FROM legacy_user_tbl WHERE id = 1",
+            "ALTER TABLE legacy_user_tbl ADD COLUMN note TEXT",
+        ] {
+            let stmt = crate::query::parser::parse_query(sql)?;
+            follower_l2
+                .pre_check_leader_sql_objects(
+                    &stmt,
+                    None,
+                    Some(true),
+                    None,
+                    Some("other_db"),
+                    crate::query::lexer::SqlDialect::Standard,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("leader pre-check must accept legacy user table DML `{sql}` with non-default eff_db: {e}")
+                });
+        }
+        let missing_stmt =
+            crate::query::parser::parse_query("UPDATE no_such_tbl SET val = 'x' WHERE id = 1")?;
+        assert!(matches!(
+            follower_l2.pre_check_leader_sql_objects(
+                &missing_stmt,
+                None,
+                Some(true),
+                None,
+                Some("other_db"),
+                crate::query::lexer::SqlDialect::Standard,
+            ),
+            Err(DbError::NotFound(_))
+        ));
+        let alt_spans_stmt =
+            crate::query::parser::parse_query("DELETE FROM spans WHERE name = 'x'")?;
+        assert!(matches!(
+            follower_l2.pre_check_leader_sql_objects(
+                &alt_spans_stmt,
+                None,
+                Some(true),
+                None,
+                Some("other_db"),
+                crate::query::lexer::SqlDialect::Standard,
+            ),
+            Err(DbError::NotFound(_))
+        ));
+        let builtin_stmt =
+            crate::query::parser::parse_query("UPDATE memories SET content = 'x' WHERE memory_id = '1'")?;
+        assert!(matches!(
+            follower_l2.pre_check_leader_sql_objects(
+                &builtin_stmt,
+                None,
+                Some(true),
+                None,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+            ),
+            Err(DbError::InvalidArgument(_))
+        ));
+
+        let adopt_bytes = MultiRaftCmd::AdoptApplyLevel {
+            level: APPLY_LEVEL_MAX,
+        }
+        .to_log_bytes(APPLY_LEVEL_MAX);
+        let del_bytes = MultiRaftCmd::execute_ddl(
+            1,
+            "DELETE FROM memories WHERE memory_id = 'x'".into(),
+            None,
+        )
+        .to_log_bytes(APPLY_LEVEL_MAX);
+        let create_bytes = MultiRaftCmd::execute_ddl(
+            1,
+            "CREATE TABLE t_after_l2 (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+            None,
+        )
+        .to_log_bytes(APPLY_LEVEL_MAX);
+
+        let entries = vec![
+            RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: adopt_bytes,
+            },
+            RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: del_bytes,
+            },
+            RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: create_bytes,
+            },
+        ];
+        let resp = follower_l2.handle_append_entries(&AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries,
+            leader_commit: 3,
+        })?;
+        assert!(resp.success);
+        follower_l2.apply_committed()?;
+        let st_l2 = follower_l2.status()?;
+        assert_eq!(st_l2.last_applied, 3);
+        assert!(!l2_db.is_multi_raft_apply_halted());
+        assert!(l2_db.custom_tables().describe_table("t_after_l2").is_ok());
+        drop(follower_l2);
+
+        // Follower at level 1: preserves baseline level-1 `NotFound` fallback parity.
+        let l1_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_l1")))?);
+        let mut l1_peers = HashMap::new();
+        l1_peers.insert(1u64, "127.0.0.1:19998".to_string());
+        let l1_cfg = ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:19999",
+            l1_peers,
+            dir.join("raft_l1"),
+            Arc::clone(&l1_db),
+        );
+        let follower_l1 = ShardRaftGroup::open(l1_cfg)?;
+        let del_l1_bytes = MultiRaftCmd::execute_ddl(
+            1,
+            "DELETE FROM memories WHERE memory_id = 'x'".into(),
+            None,
+        )
+        .to_log_bytes(APPLY_LEVEL_MIN);
+        let resp_l1 = follower_l1.handle_append_entries(&AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: del_l1_bytes,
+            }],
+            leader_commit: 1,
+        })?;
+        assert!(resp_l1.success);
+        let _ = follower_l1.apply_committed();
+        let st_l1 = follower_l1.status()?;
+        assert_eq!(
+            st_l1.last_applied, 0,
+            "level-1 entry must keep baseline NotFound follower behavior for mixed-version parity"
+        );
+        assert!(l1_db.is_multi_raft_apply_halted());
+        drop(follower_l1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_level_2_can_admin_recreate_own_snapshot_mv_via_leader() -> Result<()> {
+        use std::collections::HashSet;
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, ApplyLevelScope};
+        use crate::model::ids::now_unix_nanos;
+        use crate::security::RoleDef;
+
+        let dir = temp_dir("can_admin_recreate_own_snapshot_mv_l2");
+        let _ = fs::remove_dir_all(&dir);
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19982".to_string());
+        peers.insert(3u64, "127.0.0.1:19983".to_string());
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:19981",
+            peers,
+            dir.join("raft"),
+            Arc::clone(&db),
+        );
+        cfg.preserve_downgrade = false;
+        let leader = ShardRaftGroup::open(cfg)?;
+
+        let rv = leader.trigger_election()?.expect("3-voter RequestVote");
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.leader_noop_index;
+        }
+        leader.apply_committed()?;
+
+        let caps = PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: APPLY_LEVEL_MIN,
+            apply_level_max: APPLY_LEVEL_MAX,
+        };
+        leader.record_peer_supported_ops(2, caps.clone());
+        leader.record_peer_supported_ops(3, caps);
+        assert!(leader.maybe_propose_apply_level_adoption()?);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+        }
+        leader.apply_committed()?;
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
+
+        // Seed two tenants' spans and create non-superuser `can_admin` roles (`ops`, `ops2`) plus
+        // a non-admin role (`tenant_user`), each confined by `spans` RLS.
+        let mut sp_a = apply_level_test_span("span_a");
+        sp_a.attributes
+            .insert("project_id".into(), JsonValue::String("tenantA".into()));
+        let mut sp_b = apply_level_test_span("span_b");
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("tenantB".into()));
+        db.ingest_spans(vec![sp_a, sp_b])?;
+
+        for (role_name, can_admin, api_key) in [
+            ("ops", true, "ops_key_l2"),
+            ("ops2", true, "ops2_key_l2"),
+            ("tenant_user", false, "user_key_l2"),
+        ] {
+            db.create_role(RoleDef {
+                role_name: role_name.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(api_key.into()),
+                created_ns: now_unix_nanos(),
+            })?;
+        }
+        db.query("CREATE POLICY ops_rls ON spans FOR ops USING (project_id = 'tenantA')")?;
+        db.query("CREATE POLICY ops2_rls ON spans FOR ops2 USING (project_id = 'tenantB')")?;
+        db.query("CREATE POLICY user_rls ON spans FOR tenant_user USING (project_id = 'tenantA')")?;
+
+        let exec_via_leader = |sql: &str, role: Option<&str>| -> Result<()> {
+            let (idx, _, _) = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, sql.to_string(), role.map(str::to_string)),
+                    None,
+                )?
+                .expect("leader");
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.commit_index = idx;
+            }
+            leader.apply_committed()?;
+            Ok(())
+        };
+
+        // 1. Initial CREATE MATERIALIZED VIEW by non-superuser `can_admin` role `ops` at level 2.
+        exec_via_leader(
+            "CREATE MATERIALIZED VIEW ops_snap AS SELECT name FROM spans",
+            Some("ops"),
+        )?;
+        {
+            let guard = db.inner.read().unwrap();
+            let mv = guard
+                .eval_lsm
+                .get_materialized_view("ops_snap")?
+                .expect("ops_snap must exist");
+            assert_eq!(mv.owner_role.as_deref(), Some("ops"));
+        }
+        assert_eq!(
+            db.query_as_role("SELECT name FROM ops_snap ORDER BY name", Some("ops"))?
+                .rows,
+            vec![vec![JsonValue::String("span_a".into())]]
+        );
+        assert!(matches!(
+            db.query_as_role("SELECT name FROM ops_snap", Some("ops2")),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        // 2. Re-run CREATE MATERIALIZED VIEW over its own snapshot MV through the level-2 leader.
+        let mut sp_a2 = apply_level_test_span("span_a2");
+        sp_a2
+            .attributes
+            .insert("project_id".into(), JsonValue::String("tenantA".into()));
+        db.ingest_spans(vec![sp_a2])?;
+        exec_via_leader(
+            "CREATE MATERIALIZED VIEW ops_snap AS SELECT name FROM spans",
+            Some("ops"),
+        )?;
+        {
+            let guard = db.inner.read().unwrap();
+            let mv = guard
+                .eval_lsm
+                .get_materialized_view("ops_snap")?
+                .expect("ops_snap must still exist");
+            assert_eq!(mv.owner_role.as_deref(), Some("ops"));
+        }
+        assert_eq!(
+            db.query_as_role("SELECT name FROM ops_snap ORDER BY name", Some("ops"))?
+                .rows,
+            vec![
+                vec![JsonValue::String("span_a".into())],
+                vec![JsonValue::String("span_a2".into())],
+            ]
+        );
+
+        // 3. Another `can_admin` role (`ops2`) and a non-admin role (`tenant_user`) must be
+        //    refused at leader pre-check without appending to the Raft log.
+        let log_len_before = leader.runtime.lock().unwrap().node.last_log_index();
+        for intruder in ["ops2", "tenant_user"] {
+            let err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "CREATE MATERIALIZED VIEW ops_snap AS SELECT name FROM spans".into(),
+                        Some(intruder.into()),
+                    ),
+                    None,
+                )
+                .expect_err("other role must not overwrite ops's snapshot MV");
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "intruder {intruder}: expected PermissionDenied, got {err:?}"
+            );
+        }
+        assert_eq!(
+            leader.runtime.lock().unwrap().node.last_log_index(),
+            log_len_before,
+            "refused pre-checks must not append to the Raft log"
+        );
+
+        // 4. Pre-upgrade level-1 MV (`owner_role == None`) remains re-creatable by `ops` at level 2.
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            db.create_materialized_view_as_role(
+                "legacy_ops_snap",
+                "SELECT name FROM spans",
+                Some("ops"),
+            )?;
+            let guard = db.inner.read().unwrap();
+            let mv = guard
+                .eval_lsm
+                .get_materialized_view("legacy_ops_snap")?
+                .expect("legacy_ops_snap must exist");
+            assert_eq!(mv.owner_role, None);
+        }
+        exec_via_leader(
+            "CREATE MATERIALIZED VIEW legacy_ops_snap AS SELECT name FROM spans",
+            Some("ops"),
+        )?;
+        {
+            let guard = db.inner.read().unwrap();
+            let mv = guard
+                .eval_lsm
+                .get_materialized_view("legacy_ops_snap")?
+                .expect("legacy_ops_snap must exist after level-2 recreate");
+            assert_eq!(mv.owner_role.as_deref(), Some("ops"));
+        }
+        assert_eq!(
+            db.query_as_role("SELECT name FROM legacy_ops_snap ORDER BY name", Some("ops"))?
+                .rows,
+            vec![
+                vec![JsonValue::String("span_a".into())],
+                vec![JsonValue::String("span_a2".into())],
+            ]
+        );
+
+        drop(leader);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

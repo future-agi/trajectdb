@@ -584,3 +584,316 @@ fn migrations_dir_refuses_every_view_body_the_query_path_refuses() {
         );
     }
 }
+
+#[test]
+fn custom_table_mv_rename_column_guard() {
+    use trajectdb::error::DbError;
+
+    let dir = TempDirGuard::new("tdb_mv_rename_guard");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    db.query(
+        "CREATE TABLE events (category String, value Float64, extra String) \
+         ENGINE = MergeTree ORDER BY category",
+    )
+    .expect("create events");
+    db.query(
+        "CREATE TABLE events_agg_target (category String, total AggregateFunction(sum, Float64)) \
+         ENGINE = AggregatingMergeTree ORDER BY category",
+    )
+    .expect("create target");
+    db.query("INSERT INTO events VALUES ('x', 1.0, 'a')")
+        .expect("insert initial row");
+    db.query(
+        "CREATE MATERIALIZED VIEW events_agg TO events_agg_target POPULATE AS \
+         SELECT category, sumState(value) AS total FROM events GROUP BY category",
+    )
+    .expect("create incremental mv");
+
+    let before = db
+        .query("SELECT category, sumMerge(total) AS total FROM events_agg_target GROUP BY category ORDER BY category")
+        .expect("query initial mv");
+    assert_eq!(before.rows.len(), 1);
+    assert_eq!(before.rows[0][0], JsonValue::String("x".into()));
+    assert!((before.rows[0][1].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
+    // Renaming a referenced group-key column must fail with InvalidArgument naming the MV.
+    let err_key = db
+        .query("ALTER TABLE events RENAME COLUMN category TO category2")
+        .expect_err("renaming referenced group key column must fail");
+    assert!(
+        matches!(err_key, DbError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err_key:?}"
+    );
+    let err_key_msg = err_key.to_string();
+    assert!(
+        err_key_msg.contains("events_agg") && err_key_msg.contains("category"),
+        "error must name the dependent MV and column, got: {err_key_msg}"
+    );
+
+    // Renaming a referenced aggregate-argument column must also fail naming the MV.
+    let err_agg = db
+        .query("ALTER TABLE events RENAME COLUMN value TO value2")
+        .expect_err("renaming referenced aggregate argument column must fail");
+    assert!(
+        matches!(err_agg, DbError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err_agg:?}"
+    );
+    assert!(
+        err_agg.to_string().contains("events_agg"),
+        "error must name events_agg, got: {err_agg}"
+    );
+
+    // Subsequent inserts still feed the MV accurately with no NULL group keys.
+    db.query("INSERT INTO events VALUES ('y', 2.5, 'b')")
+        .expect("insert second row");
+    let after_insert = db
+        .query("SELECT category, sumMerge(total) AS total FROM events_agg_target GROUP BY category ORDER BY category")
+        .expect("query mv after insert");
+    assert_eq!(after_insert.rows.len(), 2);
+    assert_eq!(after_insert.rows[0][0], JsonValue::String("x".into()));
+    assert!((after_insert.rows[0][1].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert_eq!(after_insert.rows[1][0], JsonValue::String("y".into()));
+    assert!((after_insert.rows[1][1].as_f64().unwrap() - 2.5).abs() < 1e-9);
+
+    // Renaming an unreferenced column succeeds cleanly.
+    db.query("ALTER TABLE events RENAME COLUMN extra TO extra2")
+        .expect("renaming unreferenced column must succeed");
+    db.query("INSERT INTO events VALUES ('x', 3.0, 'c')")
+        .expect("insert after unreferenced rename");
+    let after_unreferenced = db
+        .query("SELECT category, sumMerge(total) AS total FROM events_agg_target GROUP BY category ORDER BY category")
+        .expect("query mv after unreferenced rename");
+    assert_eq!(after_unreferenced.rows.len(), 2);
+    assert_eq!(after_unreferenced.rows[0][0], JsonValue::String("x".into()));
+    assert!((after_unreferenced.rows[0][1].as_f64().unwrap() - 4.0).abs() < 1e-9);
+    assert_eq!(after_unreferenced.rows[1][0], JsonValue::String("y".into()));
+    assert!((after_unreferenced.rows[1][1].as_f64().unwrap() - 2.5).abs() < 1e-9);
+
+    // IF EXISTS on a missing column stays a clean no-op; without IF EXISTS returns NotFound.
+    db.query("ALTER TABLE events RENAME COLUMN IF EXISTS nonexistent TO other")
+        .expect("IF EXISTS missing column should be a no-op");
+    let err_missing = db
+        .query("ALTER TABLE events RENAME COLUMN nonexistent TO other")
+        .expect_err("missing column without IF EXISTS must fail");
+    assert!(
+        matches!(err_missing, DbError::NotFound(_)),
+        "expected NotFound, got {err_missing:?}"
+    );
+
+    // After dropping the dependent MV, renaming the column succeeds cleanly.
+    db.query("DROP MATERIALIZED VIEW events_agg")
+        .expect("drop events_agg");
+    db.query("ALTER TABLE events RENAME COLUMN category TO category2")
+        .expect("rename after dropping dependent MV must succeed");
+}
+
+#[test]
+fn custom_table_mv_rename_column_guard_apply_level_parity() {
+    use trajectdb::cluster::apply_level::{
+        ApplyLevelScope, LEVEL_MV_RENAME_COLUMN_GUARD, replicated_apply_below,
+    };
+    use trajectdb::error::DbError;
+
+    let dir = TempDirGuard::new("tdb_mv_rename_level");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    db.query(
+        "CREATE TABLE events_lvl (category String, value Float64) \
+         ENGINE = MergeTree ORDER BY category",
+    )
+    .expect("create events_lvl");
+    db.query(
+        "CREATE MATERIALIZED VIEW events_lvl_agg TO events_lvl_target POPULATE AS \
+         SELECT category, sumState(value) AS total FROM events_lvl GROUP BY category",
+    )
+    .expect("create mv");
+
+    // Level 2 enforces the dependency guard.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        assert!(!replicated_apply_below(LEVEL_MV_RENAME_COLUMN_GUARD));
+        let err = db
+            .query("ALTER TABLE events_lvl RENAME COLUMN category TO category2")
+            .expect_err("level 2 must reject renaming referenced column");
+        assert!(matches!(err, DbError::InvalidArgument(_)));
+    }
+
+    // Level 1 preserves pre-guard replicated apply behavior.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        assert!(replicated_apply_below(LEVEL_MV_RENAME_COLUMN_GUARD));
+        db.query("ALTER TABLE events_lvl RENAME COLUMN category TO category2")
+            .expect("level 1 must preserve legacy rename behavior");
+    }
+}
+
+#[test]
+fn custom_table_mv_rename_column_guard_handles_case_only_and_temporal_column_names() {
+    use trajectdb::error::DbError;
+
+    let dir = TempDirGuard::new("tdb_mv_rename_case_and_day");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    // 1. Case-only rename (`category` -> `Category`) must be rejected while an MV reads `category`.
+    db.query(
+        "CREATE TABLE ev_case (category String, value Float64) \
+         ENGINE = MergeTree ORDER BY category",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_case_mv TO ev_case_target POPULATE AS \
+         SELECT category, sumState(value) AS total FROM ev_case GROUP BY category",
+    )
+    .unwrap();
+    let err_case = db
+        .query("ALTER TABLE ev_case RENAME COLUMN category TO Category")
+        .expect_err("case-only rename of MV-referenced column must fail");
+    assert!(
+        matches!(err_case, DbError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err_case:?}"
+    );
+    // `IF EXISTS` with mismatched case (`Category` when column is `category`) remains a v1.12.0 no-op.
+    db.query("ALTER TABLE ev_case RENAME COLUMN IF EXISTS Category TO c2")
+        .expect("IF EXISTS with mismatched case must remain a no-op");
+
+    // 2. Real column named `day` (a temporal keyword in INTERVAL expressions) must still be guarded.
+    db.query(
+        "CREATE TABLE ev_day (day String, value Float64) \
+         ENGINE = MergeTree ORDER BY day",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_day_mv TO ev_day_target POPULATE AS \
+         SELECT day, sumState(value) AS total FROM ev_day GROUP BY day",
+    )
+    .unwrap();
+    let err_day = db
+        .query("ALTER TABLE ev_day RENAME COLUMN day TO day2")
+        .expect_err("renaming column named `day` referenced by an MV must fail");
+    assert!(
+        matches!(err_day, DbError::InvalidArgument(_)),
+        "expected InvalidArgument for `day` column rename, got {err_day:?}"
+    );
+    assert!(err_day.to_string().contains("ev_day_mv"), "{err_day}");
+
+    // 3. Migration runner must enforce the same RENAME COLUMN guard (never bypass via
+    //    `in_replicated_apply()`).
+    let mig_dir = dir.0.join("migs_rename_guard");
+    fs::create_dir_all(&mig_dir).unwrap();
+    fs::write(
+        mig_dir.join("0001_rename_referenced.sql"),
+        "ALTER TABLE ev_case RENAME COLUMN category TO category_mig;\n",
+    )
+    .unwrap();
+    let err_mig = db
+        .apply_migrations_dir(&mig_dir, None)
+        .expect_err("migration renaming MV-referenced column must fail");
+    assert!(
+        err_mig.to_string().contains("ev_case_mv"),
+        "expected MV name in migration error, got {err_mig}"
+    );
+    assert!(
+        db.migrations().list_applied().unwrap().is_empty(),
+        "failed migration must not be recorded"
+    );
+
+    // 4. Digit-leading column names (`1col`) and columns literally named `interval` referenced in
+    //    aliased group keys, aggregate expressions, or WHERE filters must be blocked from rename,
+    //    while `toStartOfInterval(ts, INTERVAL 5 MINUTE)` must NOT false-positive on an unrelated
+    //    `interval` column.
+    db.query(
+        "CREATE TABLE ev_edge_cols (`1col` Int64, `interval` Int64, ts DateTime, unused_iv Int64) \
+         ENGINE = MergeTree ORDER BY ts",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_1col_mv TO ev_1col_target POPULATE AS \
+         SELECT `1col` AS k, sumState(toInt64(`1col`)) AS total FROM ev_edge_cols GROUP BY k",
+    )
+    .unwrap();
+    let err_1col = db
+        .query("ALTER TABLE ev_edge_cols RENAME COLUMN `1col` TO col_one")
+        .expect_err("renaming digit-leading column `1col` referenced by an MV must fail");
+    assert!(
+        matches!(err_1col, DbError::InvalidArgument(_)) && err_1col.to_string().contains("ev_1col_mv"),
+        "unexpected error for `1col` rename: {err_1col:?}"
+    );
+
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_iv_mv TO ev_iv_target POPULATE AS \
+         SELECT toStartOfInterval(ts, INTERVAL 5 MINUTE) AS bkt, sumState(toInt64(`interval`)) AS total \
+         FROM ev_edge_cols WHERE `interval` > 0 GROUP BY bkt",
+    )
+    .unwrap();
+    let err_iv = db
+        .query("ALTER TABLE ev_edge_cols RENAME COLUMN `interval` TO interval2")
+        .expect_err("renaming column named `interval` referenced by an MV must fail");
+    assert!(
+        matches!(err_iv, DbError::InvalidArgument(_)) && err_iv.to_string().contains("ev_iv_mv"),
+        "unexpected error for `interval` rename: {err_iv:?}"
+    );
+
+    // Drop `ev_iv_mv` and create an MV that ONLY uses SQL `INTERVAL 5 MINUTE` (not the `interval` column):
+    // renaming `interval` must then succeed (proving `INTERVAL 5 MINUTE` does not false-positive).
+    db.query("DROP VIEW ev_iv_mv").unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_bkt_only_mv TO ev_bkt_only_target POPULATE AS \
+         SELECT toStartOfInterval(ts, INTERVAL 5 MINUTE) AS bkt, countState() AS cnt \
+         FROM ev_edge_cols GROUP BY bkt",
+    )
+    .unwrap();
+    db.query("ALTER TABLE ev_edge_cols RENAME COLUMN `interval` TO interval_renamed")
+        .expect("renaming unreferenced `interval` column when MV only uses INTERVAL 5 MINUTE must succeed");
+
+    // 5. Columns literally named `or`, `not`, `is`, and `and` inside MV functions and conditions
+    //    must be guarded when referenced, while SQL `AND` / `IS NOT NULL` syntax must NOT
+    //    false-positive on unreferenced columns with those names.
+    db.query(
+        "CREATE TABLE ev_kw_cols (`and` Int64, `or` String, `not` Float64, `is` Nullable(Int64), a Int64, b Int64) \
+         ENGINE = MergeTree ORDER BY a",
+    )
+    .unwrap();
+    db.query("INSERT INTO ev_kw_cols VALUES (9, 'k1', 2.5, NULL, 1, 2)")
+        .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_kw_mv TO ev_kw_target POPULATE AS \
+         SELECT toString(`or`) AS k, \
+                sumState(toFloat64(`not`)) AS total, \
+                sumState(if(`is` IS NULL, 1, 0)) AS nulls \
+         FROM ev_kw_cols WHERE a = 1 AND b = 2 GROUP BY k",
+    )
+    .unwrap();
+    for (col_sql, new_name) in [("`or`", "or2"), ("`not`", "not2"), ("`is`", "is2")] {
+        let err = db
+            .query(&format!(
+                "ALTER TABLE ev_kw_cols RENAME COLUMN {col_sql} TO {new_name}"
+            ))
+            .expect_err(&format!(
+                "renaming MV-referenced keyword column {col_sql} must fail"
+            ));
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)) && err.to_string().contains("ev_kw_mv"),
+            "unexpected error for {col_sql} rename: {err:?}"
+        );
+    }
+    // Negative control: `WHERE a = 1 AND b = 2` uses SQL `AND`, NOT the unrelated column `and`.
+    db.query("ALTER TABLE ev_kw_cols RENAME COLUMN `and` TO and_renamed")
+        .expect("renaming unreferenced `and` column must not be blocked by WHERE ... AND ...");
+
+    // Negative control: `if(b IS NOT NULL, 1, 0)` uses SQL `IS NOT NULL`, NOT columns `is` / `not`.
+    db.query(
+        "CREATE TABLE ev_kw_neg (`is` Int64, `not` Int64, a Int64, b Nullable(Int64)) \
+         ENGINE = MergeTree ORDER BY a",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_kw_neg_mv TO ev_kw_neg_target POPULATE AS \
+         SELECT a, sumState(if(b IS NOT NULL, 1, 0)) AS present FROM ev_kw_neg GROUP BY a",
+    )
+    .unwrap();
+    db.query("ALTER TABLE ev_kw_neg RENAME COLUMN `is` TO is_renamed")
+        .expect("renaming unreferenced `is` column must not be blocked by IS NOT NULL");
+    db.query("ALTER TABLE ev_kw_neg RENAME COLUMN `not` TO not_renamed")
+        .expect("renaming unreferenced `not` column must not be blocked by IS NOT NULL");
+}

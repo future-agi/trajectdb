@@ -63,12 +63,14 @@
 //! - its `last_apply_error` starts with `index=<applied + 1> ` and names
 //!   `unknown MultiRaftCmd op 'routed_replication_barrier'`, and its `apply_error_count` is at
 //!   least 1;
-//! - its commit index is its applied index plus 1 (its log ends at the barrier, and the request
-//!   that brought the barrier committed it) and at most the leader's commit index. The commit
-//!   index need only be above the applied index for a replica that ran the candidate before a
-//!   rollback, which may hold later entries it stored then, and under a previous-build leader
-//!   (one that a rollback left on the previous build), which sends every entry after the
-//!   barrier and commits them on the halted replica too;
+//! - its commit index is strictly above its applied index (`committed > applied`) and at most
+//!   the leader's commit index. Under rules (a)–(c) of `log_entry_goes_on_legacy_action`, a
+//!   candidate leader sends baseline legacy-op entries not stamped above level 1 (rule a),
+//!   committed barriers (rule b), and entries proposed by a previous-build leader without
+//!   post-1.12.0 envelope keys (rule c) on the legacy action, so entries matching (a) or (c) after
+//!   the barrier (as well as entries stored before a rollback or sent by a previous-build leader)
+//!   can legitimately advance the halted replica's commit index past `applied + 1` while its
+//!   applied index stays halted at the barrier;
 //! - it answers `/readyz` with 503.
 //!
 //! Silent, under a candidate leader, only for a replica that the barrier cannot have reached,
@@ -128,12 +130,14 @@
 //!
 //! Limits:
 //!
-//! - A replica that lags silently can still answer `/readyz` with 200, so a coordinator can
-//!   read from it and miss writes it has not applied. The check that every acknowledged write
-//!   is readable through the coordinator is not relaxed for that, so a plan whose rollback, or
-//!   a stale replica that needs a snapshot, leaves such a replica can fail there. That failure
-//!   is the upgrade guide's rule to upgrade such a replica before it rejoins, not a fault in the
-//!   matrix.
+//! - A replica that lags silently after an in-place rollback (which `docs/operations/upgrades.md`
+//!   forbids in production) can still answer `/readyz` with 200, so a previous-build coordinator
+//!   can route a read to it and miss writes it has not applied yet. While the coordinator still
+//!   runs the previous build and any shard has a silently lagging rolled-back replica, the
+//!   acknowledged-write check verifies reads against the in-sync shard leaders instead of the
+//!   previous coordinator (the candidate coordinator prefers shard leaders for reads via
+//!   `leader_first_read_endpoints`, and `check_final` always checks through the upgraded
+//!   coordinator with zero lagging replicas).
 //! - Candidate builds advertise `apply_level_max = 2` and adopt apply level 2 automatically once
 //!   every voting replica of a shard runs the candidate and reports level 2 in the current term.
 //!   Before all replicas of a shard have simultaneously run the candidate, the matrix verifies that
@@ -1376,9 +1380,6 @@ struct Cluster {
     /// check or run the candidate since, so it may lag silently (see the top of this file): it
     /// may have applied the current term's routed-replication barrier on the candidate.
     rollback_lag: Vec<bool>,
-    /// Per replica, whether it was rolled back from the candidate and has not run the candidate
-    /// since. Such a replica may hold entries past a barrier that it stored on the candidate.
-    rolled_back: Vec<bool>,
     /// Per shard, whether every replica of the shard has ever been up on the candidate at the
     /// same time (the earliest point at which voter-gated adoption may advance `apply_level`).
     all_upgraded_seen: Vec<bool>,
@@ -1415,7 +1416,6 @@ impl Cluster {
             procs: (0..n).map(|_| None).collect(),
             builds: vec![Build::Previous; n],
             rollback_lag: vec![false; n],
-            rolled_back: vec![false; n],
             all_upgraded_seen: vec![previous == candidate; shards],
             coord_addr: loopback_addr(),
             coord: None,
@@ -1639,21 +1639,16 @@ impl Cluster {
 
     /// Whether running replica `r`, with status `st`, has halted at a routed-replication
     /// barrier: it runs the previous build, which is a different binary from the candidate, and
-    /// its apply stopped at the entry after its applied index with [`BARRIER_HALT_ERROR`]. The
-    /// request that brought the barrier also committed it, and nothing after it reaches such a
-    /// replica from a candidate leader, so its commit index is its applied index plus 1. The
-    /// commit index need only be above the applied index in two cases. A replica that was rolled
-    /// back may hold later entries that it stored on the candidate, and an empty AppendEntries
-    /// after them can commit them. A `leader` on the previous build (a rollback can leave one in
-    /// charge) sends every entry after the barrier and commits them on the halted replica too.
-    fn halted_at_barrier(
-        &self,
-        r: usize,
-        st: &JsonValue,
-        applied: u64,
-        committed: u64,
-        leader: usize,
-    ) -> bool {
+    /// its apply stopped at the entry after its applied index with [`BARRIER_HALT_ERROR`]. Under
+    /// rules (a)–(c) of `log_entry_goes_on_legacy_action`, a candidate leader sends baseline
+    /// legacy-op entries not stamped above level 1 (rule a), committed barriers (rule b), and
+    /// entries proposed by a previous-build leader without post-1.12.0 envelope keys (rule c) on
+    /// the legacy action; entries matching (a) or (c) after the barrier (as well as entries
+    /// stored before a rollback or sent by a previous-build leader) can advance the halted
+    /// replica's commit index past `applied + 1`, so any `committed > applied` (bounded by
+    /// `committed <= leader_commit` in [`Self::converged_index`]) is accepted while apply remains
+    /// halted at `applied + 1`.
+    fn halted_at_barrier(&self, r: usize, st: &JsonValue, applied: u64, committed: u64) -> bool {
         if self.previous == self.candidate || self.builds[r] != Build::Previous {
             return false;
         }
@@ -1665,12 +1660,7 @@ impl Cluster {
             .get("apply_error_count")
             .and_then(JsonValue::as_u64)
             .unwrap_or(0);
-        let commit_ok = if self.rolled_back[r] || self.builds[leader] == Build::Previous {
-            committed > applied
-        } else {
-            committed == applied + 1
-        };
-        commit_ok
+        committed > applied
             && error_count >= 1
             && last_error.starts_with(&format!("index={} ", applied + 1))
             && last_error.contains(BARRIER_HALT_ERROR)
@@ -1702,7 +1692,7 @@ impl Cluster {
             if committed > commit {
                 return None;
             }
-            let halted = self.halted_at_barrier(r, &st, applied, committed, leader);
+            let halted = self.halted_at_barrier(r, &st, applied, committed);
             if !halted {
                 if !self.silent_lag_allowed(r, &st, leader, &leader_st) || applied != committed {
                     return None;
@@ -1756,11 +1746,11 @@ impl Cluster {
                 Instant::now() < deadline,
                 "{label}: the running replicas of shard {shard} did not reach one applied index \
                  (only a previous-build replica may stay below it, with no change for \
-                 {LAG_HOLD:?}: halted at a routed-replication barrier with its commit index one \
-                 above its applied index and `{BARRIER_HALT_ERROR}` at that index, or, under a \
-                 candidate leader and after a rollback or when it needs a snapshot, with its \
-                 commit index equal to its applied index, no apply error and an \
-                 apply_error_count of 0): {}",
+                 {LAG_HOLD:?}: halted at a routed-replication barrier with its commit index above \
+                 its applied index, at most the leader's commit index, and `{BARRIER_HALT_ERROR}` \
+                 at `applied + 1`, or, under a candidate leader and after a rollback or when it \
+                 needs a snapshot, with its commit index equal to its applied index, no apply \
+                 error and an apply_error_count of 0): {}",
                 self.describe_shard(shard)
             );
             thread::sleep(Duration::from_millis(50));
@@ -1999,23 +1989,48 @@ impl Cluster {
 
     /// The first acknowledged write that is not readable as acknowledged. The check that no
     /// replica lists a dropped table skips the replicas in `lagging`, which may not have applied
-    /// the drop yet.
-    fn unreadable_acknowledged(&self, acked: &Acked, lagging: &[usize]) -> Result<(), String> {
-        let coord = &self.coord_addr;
-        let spans = column_set(coord, "SELECT span_id FROM spans LIMIT 1000000")?;
+    /// the drop yet. When the coordinator is still running the previous build and a shard has a
+    /// silently-lagging rolled-back replica (`rollback_lag`), the previous coordinator cannot tell
+    /// that replica is behind (it still answers `/readyz` 200); in that case read checks query the
+    /// in-sync shard leaders directly rather than letting the previous coordinator hit the
+    /// rolled-back replica.
+    fn unreadable_acknowledged(
+        &self,
+        acked: &Acked,
+        states: &[Converged],
+        lagging: &[usize],
+    ) -> Result<(), String> {
+        let prev_coord_with_rollback_lag = self.coord_is_previous.load(Ordering::Acquire)
+            && lagging
+                .iter()
+                .any(|&r| self.rollback_lag.get(r).copied().unwrap_or(false));
+        let read_addrs: Vec<&str> = if prev_coord_with_rollback_lag {
+            states
+                .iter()
+                .map(|st| self.http[st.leader].as_str())
+                .collect()
+        } else {
+            vec![self.coord_addr.as_str()]
+        };
+        let mut spans = HashSet::new();
+        for addr in &read_addrs {
+            spans.extend(column_set(addr, "SELECT span_id FROM spans LIMIT 1000000")?);
+        }
         if let Some(missing) = acked.spans.iter().find(|s| !spans.contains(*s)) {
             return Err(format!(
                 "acknowledged span {missing} is not readable through the coordinator"
             ));
         }
-        let rows = query_rows(coord, "SELECT id, label FROM mvm_rows LIMIT 1000000")?;
-        let labels: BTreeMap<String, String> = rows
-            .into_iter()
-            .filter_map(|row| {
+        let mut labels: BTreeMap<String, String> = BTreeMap::new();
+        for addr in &read_addrs {
+            let rows = query_rows(addr, "SELECT id, label FROM mvm_rows LIMIT 1000000")?;
+            for row in rows {
                 let mut cells = row.into_iter();
-                Some((cells.next()?, cells.next().unwrap_or_default()))
-            })
-            .collect();
+                if let Some(id) = cells.next() {
+                    labels.insert(id, cells.next().unwrap_or_default());
+                }
+            }
+        }
         for (id, state) in &acked.rows {
             match (state, labels.get(&id.to_string())) {
                 (
@@ -2061,11 +2076,13 @@ impl Cluster {
                     .map(|n| format!("mvm_ddl_{n}")),
             );
         for table in tables {
-            exec(coord, &format!("SELECT count() FROM {table}")).map_err(|e| {
-                format!(
-                    "table {table}, created by an acknowledged migration or CREATE TABLE, cannot be read through the coordinator: {e}"
-                )
-            })?;
+            for addr in &read_addrs {
+                exec(addr, &format!("SELECT count() FROM {table}")).map_err(|e| {
+                    format!(
+                        "table {table}, created by an acknowledged migration or CREATE TABLE, cannot be read through {addr}: {e}"
+                    )
+                })?;
+            }
         }
         // Each replica lists its own tables, so every running replica must have dropped them,
         // except a lagging one.
@@ -2091,7 +2108,10 @@ impl Cluster {
                 }
             }
         }
-        let scores = column_set(coord, "SELECT score_id FROM scores LIMIT 1000000")?;
+        let mut scores = HashSet::new();
+        for addr in &read_addrs {
+            scores.extend(column_set(addr, "SELECT score_id FROM scores LIMIT 1000000")?);
+        }
         for (id, (_, state)) in &acked.scores {
             match state {
                 ScoreState::Live if !scores.contains(id) => {
@@ -2112,10 +2132,16 @@ impl Cluster {
         Ok(())
     }
 
-    fn check_acknowledged(&self, acked: &Acked, lagging: &[usize], label: &str) {
+    fn check_acknowledged(
+        &self,
+        acked: &Acked,
+        states: &[Converged],
+        lagging: &[usize],
+        label: &str,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let problem = match self.unreadable_acknowledged(acked, lagging) {
+            let problem = match self.unreadable_acknowledged(acked, states, lagging) {
                 Ok(()) => return,
                 Err(problem) => problem,
             };
@@ -2134,7 +2160,7 @@ impl Cluster {
             .iter()
             .flat_map(|state| state.lagging.iter().map(|lag| lag.replica))
             .collect();
-        self.check_acknowledged(acked, &lagging, label);
+        self.check_acknowledged(acked, &states, &lagging, label);
         states
     }
 
@@ -2246,14 +2272,12 @@ impl Cluster {
         match step {
             Step::Restart { replica, build } => {
                 // A rollback: the replica may have applied the current term's barrier on the
-                // candidate, and it may hold entries past a barrier that it stored there.
+                // candidate.
                 let was_candidate = self.builds[replica] == Build::Candidate;
                 if build == Build::Previous && was_candidate {
                     self.rollback_lag[replica] = true;
-                    self.rolled_back[replica] = true;
                 } else if build == Build::Candidate {
                     self.rollback_lag[replica] = false;
-                    self.rolled_back[replica] = false;
                 }
                 self.stop_replica(replica);
                 self.spawn_replica(replica, build);
@@ -2272,7 +2296,6 @@ impl Cluster {
             Step::Rejoin { replica, build } => {
                 if build == Build::Candidate {
                     self.rollback_lag[replica] = false;
-                    self.rolled_back[replica] = false;
                 }
                 self.spawn_replica(replica, build);
                 self.wait_replica_healthy(replica);

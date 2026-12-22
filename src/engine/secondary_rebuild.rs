@@ -25,6 +25,9 @@ pub(super) struct Built {
     pub fulltext: FullTextIndex,
     pub complete: bool,
     pub vector: HnswIndex,
+    pub vector_partitions: BTreeMap<usize, HnswIndex>,
+    pub vector_partition_dims: HashMap<(TraceId, SpanId), usize>,
+    pub skipped_explicit_dims: HashSet<usize>,
     pub excluded: HashSet<[u8; 24]>,
 }
 
@@ -69,14 +72,18 @@ impl Sources {
             fulltext: FullTextIndex::new(),
             complete: !self.disabled && !self.segments.iter().any(|s| s.is_cold_remote()),
             vector: HnswIndex::new(self.dim, DistanceMetric::Cosine),
+            vector_partitions: BTreeMap::new(),
+            vector_partition_dims: HashMap::new(),
+            skipped_explicit_dims: HashSet::new(),
             excluded: HashSet::new(),
         };
         out.vector.set_compression_profile(self.profile);
         if self.lww || !self.tombstones.is_empty() {
             self.build_lww(&mut out)?;
         } else {
+            let mut seen_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
             for sp in self.mem.iter().rev() {
-                self.index(&mut out, sp);
+                self.index_newest_first(&mut out, sp, &mut seen_ids);
             }
             for seg in self.segments.iter().rev().filter(|s| !s.is_cold_remote()) {
                 if out.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS {
@@ -87,14 +94,26 @@ impl Sources {
                 }
                 seg.for_each_row_group(None, None, |rows| {
                     decoded(rows.len());
-                    for sp in &rows {
-                        self.index(&mut out, sp);
+                    for sp in rows.iter().rev() {
+                        self.index_newest_first(&mut out, sp, &mut seen_ids);
                     }
                     Ok(true)
                 })?;
             }
         }
         Ok(out)
+    }
+
+    fn index_newest_first(
+        &self,
+        out: &mut Built,
+        sp: &Span,
+        seen_ids: &mut HashSet<(TraceId, SpanId)>,
+    ) {
+        if !sp.span_id.is_zero() && !seen_ids.insert((sp.trace_id, sp.span_id)) {
+            return;
+        }
+        self.index(out, sp);
     }
 
     fn index(&self, out: &mut Built, sp: &Span) {
@@ -104,12 +123,25 @@ impl Sources {
             }
             return;
         }
-        out.complete &= index_span_with_handle(
+        if let Some(ref emb) = sp.embedding
+            && (emb.len() > MAX_EXPLICIT_VECTOR_DIM
+                || (emb.len() != out.vector.dim()
+                    && !out.vector_partitions.contains_key(&emb.len())
+                    && out.vector_partitions.len() >= MAX_EXPLICIT_PARTITION_DIMS))
+        {
+            out.skipped_explicit_dims.insert(emb.len());
+        }
+        out.complete &= index_span_with_handle_partitioned(
             sp,
             &self.merkle,
             &mut out.fulltext,
             &mut out.vector,
+            &mut out.vector_partitions,
+            &mut out.vector_partition_dims,
+            None,
+            self.profile,
             self.auto_sketch,
+            true,
         );
     }
 

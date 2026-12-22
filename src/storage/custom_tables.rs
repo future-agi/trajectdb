@@ -11286,6 +11286,17 @@ pub struct CustomTableStore {
     remote_prefix: RwLock<Option<String>>,
     mounted_epoch: AtomicU64,
     key_ring: RwLock<Option<KeyRing>>,
+    key_ring_gen: AtomicU64,
+    /// Number of active `with_consistent_snapshot_lock` callbacks pinning immutable segments and
+    /// catalog snapshots. While non-zero, `insert_rows` skips optional auto-flush WAL truncation
+    /// so concurrent INSERTs complete immediately without truncating pinned WAL files.
+    backup_pin_count: AtomicUsize,
+    /// Shared/exclusive gate protecting `.ctseg` / `manifest.json` publication against concurrent
+    /// `with_consistent_snapshot_lock` (`BACKUP`) snapshots. Segment/manifest publishers take
+    /// `read()` before per-table locks (concurrent in normal operation), while `BACKUP` holds
+    /// `write()` across `f()` so no `OPTIMIZE`, compaction, flush, or bulk segment ingest can
+    /// publish a manifest referencing an uncopied segment while `INSERT` and `SELECT` stay live.
+    publish_gate: RwLock<()>,
     /// Named encryption keys recorded as retired/shredded in the durable retirement ledger.
     /// Allows WAL replay, flush, and compaction to omit shredded column payloads while keeping
     /// non-shredded columns intact and keeping reads of shredded columns failing closed (403).
@@ -12275,6 +12286,9 @@ impl CustomTableStore {
             remote_prefix: RwLock::new(None),
             mounted_epoch: AtomicU64::new(0),
             key_ring: RwLock::new(key_ring),
+            key_ring_gen: AtomicU64::new(0),
+            backup_pin_count: AtomicUsize::new(0),
+            publish_gate: RwLock::new(()),
             retired_named_keys: RwLock::new(retired_named_keys),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
@@ -12413,6 +12427,10 @@ impl CustomTableStore {
     ) -> Result<PublishedSegmentMeta> {
         {
             let lease = self.tables.lease(table, false)?;
+            let _publish_guard = self
+                .publish_gate
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut guard = lease.edit(table)?;
             let state = &mut *guard;
             if !state.memtable.is_empty() {
@@ -12915,6 +12933,9 @@ impl CustomTableStore {
             remote_prefix: RwLock::new(Some(clean_prefix)),
             mounted_epoch: AtomicU64::new(epoch),
             key_ring: RwLock::new(key_ring),
+            key_ring_gen: AtomicU64::new(0),
+            backup_pin_count: AtomicUsize::new(0),
+            publish_gate: RwLock::new(()),
             retired_named_keys: RwLock::new(HashSet::new()),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
@@ -12980,6 +13001,13 @@ impl CustomTableStore {
                 })
                 .collect()
         };
+
+        #[cfg(test)]
+        REMOTE_REFRESH_PREPARE_IO.with(|hook| {
+            if let Some(cb) = hook.take() {
+                cb();
+            }
+        });
 
         let has_master = kr.as_ref().is_some_and(|k| k.has_master_key());
         let mut new_tables: HashMap<String, TableState> =
@@ -13134,23 +13162,46 @@ impl CustomTableStore {
         }))
     }
 
-    /// Phase 2 of 2-phase lock-free monotonic remote refresh: acquires `self.tables.write()`,
-    /// atomically re-checks `staged.epoch > mounted_epoch` (returning `false` with ZERO rollback
-    /// if superseded), swaps updated tables, updates `mounted_epoch`, and invalidates affected
-    /// tables in `self.block_cache` BEFORE dropping `tables.write()`.
+    /// Phase 2 of 2-phase lock-free monotonic remote refresh: acquires `self.tables.ddl()`
+    /// (never taking the whole-store `tables.write()` maintenance barrier so unrelated tables
+    /// continue serving reads and writes concurrently), atomically re-checks
+    /// `staged.epoch > mounted_epoch` (returning `false` with ZERO rollback if superseded),
+    /// swaps only changed/added/removed tables, updates `mounted_epoch`, and invalidates affected
+    /// tables in `self.block_cache`.
     pub fn commit_remote_refresh(&self, staged: StagedCustomTableRefresh) -> bool {
-        let Ok(mut guard) = self.tables.write() else {
+        let Ok(ddl) = self.tables.ddl() else {
             return false;
         };
         if staged.epoch <= self.mounted_epoch.load(AtomicOrdering::Acquire) {
             return false;
         }
+        #[cfg(test)]
+        COMMIT_REMOTE_REFRESH_PAUSE.with(|hook| {
+            if let Some(cb) = hook.take() {
+                cb();
+            }
+        });
 
+        let Ok(current_slots) = ddl.slots() else {
+            return false;
+        };
+        let mut new_tables = staged.new_tables;
         let mut to_invalidate: HashSet<String> = staged.invalidated_tables.into_iter().collect();
-        for (old_name, old_st) in guard.iter() {
-            match staged.new_tables.get(old_name) {
+        for (old_name, old_slot) in current_slots {
+            let Ok(Some(old_st)) = old_slot.snapshot() else {
+                continue;
+            };
+            match new_tables.remove(&old_name) {
                 None => {
+                    drop(old_st);
+                    // Take the per-table writer lock (matching `drop_table`) before replacing
+                    // the slot so any in-flight `INSERT` or flush finishes cleanly before
+                    // `old_slot.published` becomes `None`.
+                    let Ok(_writer) = old_slot.lock(&old_name) else {
+                        continue;
+                    };
                     to_invalidate.insert(old_name.clone());
+                    let _ = ddl.replace(&old_name, &old_slot, None);
                 }
                 Some(new_st) => {
                     let changed = old_st.schema.schema_version != new_st.schema.schema_version
@@ -13170,14 +13221,22 @@ impl CustomTableStore {
                                     _ => true,
                                 }
                         });
+                    drop(old_st);
                     if changed {
+                        let Ok(_writer) = old_slot.lock(&old_name) else {
+                            continue;
+                        };
                         to_invalidate.insert(old_name.clone());
+                        let _ = ddl.replace(&old_name, &old_slot, Some(new_st));
                     }
                 }
             }
         }
+        for (new_name, new_st) in new_tables {
+            to_invalidate.insert(new_name.clone());
+            let _ = ddl.insert(new_name, new_st);
+        }
 
-        *guard = staged.new_tables;
         if let Ok(mut rs) = self.remote_store.write() {
             *rs = Some(staged.store);
         }
@@ -13189,7 +13248,7 @@ impl CustomTableStore {
         for tname in to_invalidate {
             self.block_cache.invalidate_table(&tname);
         }
-        drop(guard);
+        drop(ddl);
         true
     }
 
@@ -13211,40 +13270,118 @@ impl CustomTableStore {
 
     /// Attach or replace the active KMS [`KeyRing`] (for whole-DB TDE and named per-column keys).
     pub fn set_key_ring(&self, key_ring: Option<KeyRing>) {
-        // Security fail-closed: hold `tables.write()` across BOTH the key_ring swap AND
-        // `block_cache.clear()` so no concurrent reader can repopulate `block_cache` with
-        // blocks decrypted under the previous key!
+        struct PendingPgmLoad {
+            table_name: String,
+            table_uuid: String,
+            seg_id: u64,
+            path: PathBuf,
+            row_count: u64,
+            cols_by_id: HashMap<u32, CtsegColEntry>,
+            tde_encrypted: bool,
+        }
+
+        // Hold `tables.write()` strictly across the in-memory key_ring swap, generation bump,
+        // and `block_cache.clear()` so no concurrent reader can repopulate `block_cache` with
+        // blocks decrypted under the previous key, while keeping all `.pgm` sidecar disk I/O
+        // off-lock.
         let master_kr = key_ring.as_ref().filter(|kr| kr.has_master_key()).cloned();
-        if let Ok(mut tables) = self.tables.write() {
+        let (kr_gen, pending_pgms) = if let Ok(tables) = self.tables.write() {
             if let Ok(mut g) = self.key_ring.write() {
                 *g = key_ring;
             }
+            let next_gen = self.key_ring_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
             self.block_cache.clear();
-            // Lazily decrypt & attach any encrypted `<seg>.pgm` sidecars that were skipped before
-            // `set_key_ring` was called (e.g. post-open keyring attachment).
-            if let Some(ref kr) = master_kr {
-                for state in tables.values_mut() {
-                    let tname = state.schema.name.clone();
-                    for seg in &mut state.segments {
+            let mut pending = Vec::new();
+            if master_kr.is_some() {
+                for state in tables.values() {
+                    for seg in &state.segments {
                         if seg.pgm_index.is_none() && !seg.is_remote() {
-                            seg.pgm_index = try_load_ctseg_pgm_sidecar(
-                                &seg.path,
-                                &tname,
-                                seg.seg_id,
-                                seg.row_count,
-                                &seg.cols_by_id,
-                                seg.tde_encrypted,
-                                Some(kr),
-                            );
+                            pending.push(PendingPgmLoad {
+                                table_name: state.schema.name.clone(),
+                                table_uuid: state.schema.table_uuid.clone(),
+                                seg_id: seg.seg_id,
+                                path: seg.path.clone(),
+                                row_count: seg.row_count,
+                                cols_by_id: seg.cols_by_id.clone(),
+                                tde_encrypted: seg.tde_encrypted,
+                            });
                         }
                     }
                 }
             }
+            (next_gen, pending)
         } else {
             if let Ok(mut g) = self.key_ring.write() {
                 *g = key_ring;
             }
+            let next_gen = self.key_ring_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
             self.block_cache.clear();
+            (next_gen, Vec::new())
+        };
+
+        // Lazily load & decrypt any encrypted `<seg>.pgm` sidecars completely off `tables.write()`,
+        // then attach them per table while verifying the key ring generation and segment identity.
+        if let Some(ref kr) = master_kr
+            && !pending_pgms.is_empty()
+        {
+            #[cfg(test)]
+            SET_KEY_RING_PGM_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+            let mut loaded_by_table: HashMap<(String, String), Vec<(u64, CtsegPgmIndex)>> =
+                HashMap::new();
+            for item in pending_pgms {
+                if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen {
+                    return;
+                }
+                if let Some(pgm) = try_load_ctseg_pgm_sidecar(
+                    &item.path,
+                    &item.table_name,
+                    item.seg_id,
+                    item.row_count,
+                    &item.cols_by_id,
+                    item.tde_encrypted,
+                    Some(kr),
+                ) {
+                    loaded_by_table
+                        .entry((item.table_name, item.table_uuid))
+                        .or_default()
+                        .push((item.seg_id, pgm));
+                }
+            }
+            for ((tname, table_uuid), items) in loaded_by_table {
+                if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen {
+                    break;
+                }
+                let Ok(lease) = self.tables.lease(&tname, false) else {
+                    continue;
+                };
+                let Ok(mut edit) = lease.edit(&tname) else {
+                    continue;
+                };
+                if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen
+                    || edit.schema.table_uuid != table_uuid
+                {
+                    edit.discard();
+                    continue;
+                }
+                let mut attached = false;
+                for (seg_id, pgm) in items {
+                    if let Some(seg) = edit
+                        .segments
+                        .iter_mut()
+                        .find(|s| s.seg_id == seg_id && s.pgm_index.is_none() && !s.is_remote())
+                    {
+                        seg.pgm_index = Some(pgm);
+                        attached = true;
+                    }
+                }
+                if !attached {
+                    edit.discard();
+                }
+            }
         }
     }
 
@@ -13294,31 +13431,54 @@ impl CustomTableStore {
 
     pub(crate) fn try_purge_memtables_for_key(&self, key_name: &str) -> Result<()> {
         // A snapshot export that started before the purge may already hold values read with
-        // the purged key. It stops at its next check instead of finishing, and this purge waits
-        // for at most the export's current segment decode and chunk write.
+        // the purged key. It stops at its next check instead of finishing, and this purge runs
+        // under `ddl()` plus per-table locks only on tables that actually reference `key_name`
+        // so unrelated tables keep serving reads and writes concurrently.
         self.tables.cancel_exports();
-        let guard = self.tables.write();
+        let ddl = self.tables.ddl()?;
         self.block_cache.clear();
-        let mut guard = guard?;
-        for state in guard.values_mut() {
-            let matching_cols: Vec<(String, u32)> = state
-                .schema
-                .columns
-                .iter()
-                .filter_map(|c| match &c.encryption {
-                    Some(ColumnEncryption::NamedKey(k)) if k == key_name => {
-                        Some((c.name.clone(), c.col_id))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if matching_cols.is_empty() || state.memtable.is_empty() {
+        for (tname, slot) in ddl.slots()? {
+            let matching_cols: Vec<(String, u32)> = {
+                let Some(snap) = slot.snapshot()? else {
+                    continue;
+                };
+                // Check ONLY schema metadata under `ddl()` (schema cannot change while `ddl()`
+                // is held). Do NOT skip based on an unlocked `snap.memtable.is_empty()` check:
+                // an in-flight INSERT holding `slot.writer` may have passed key validation before
+                // the key was removed and not yet published its plaintext rows to `memtable`.
+                snap.schema
+                    .columns
+                    .iter()
+                    .filter_map(|c| match &c.encryption {
+                        Some(ColumnEncryption::NamedKey(k)) if k == key_name => {
+                            Some((c.name.clone(), c.col_id))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            if matching_cols.is_empty() {
+                continue;
+            }
+            #[cfg(test)]
+            PURGE_MEMTABLES_FOR_KEY_PAUSE.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+            let mut edit = match slot.edit(&tname) {
+                Ok(e) => e,
+                Err(DbError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if edit.memtable.is_empty() {
+                edit.discard();
                 continue;
             }
             for (_, col_id) in &matching_cols {
-                state.shredded_memtable_col_ids.insert(*col_id);
+                edit.shredded_memtable_col_ids.insert(*col_id);
             }
-            for row in &mut state.memtable {
+            for row in &mut edit.memtable {
                 if let Some(map) = Arc::get_mut(&mut row.data) {
                     for (col_name, _) in &matching_cols {
                         if let Some(mut old_val) = map.remove(col_name) {
@@ -13361,32 +13521,296 @@ impl CustomTableStore {
                     .into(),
             ));
         }
-        let mut guard = self
-            .tables
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        #[derive(PartialEq, Eq)]
+        struct TdeTableVersion {
+            table_uuid: String,
+            schema_version: u64,
+            next_seq: u64,
+            flushed_through_seq: u64,
+            next_seg_id: u64,
+            memtable_len: usize,
+            seg_count: usize,
+        }
+        impl TdeTableVersion {
+            fn of(st: &TableState) -> Self {
+                Self {
+                    table_uuid: st.schema.table_uuid.clone(),
+                    schema_version: st.schema.schema_version,
+                    next_seq: st.next_seq,
+                    flushed_through_seq: st.flushed_through_seq,
+                    next_seg_id: st.next_seg_id,
+                    memtable_len: st.memtable.len(),
+                    seg_count: st.segments.len(),
+                }
+            }
+        }
+        struct TdeTableSnap {
+            version: TdeTableVersion,
+            clean_deduped: bool,
+            rows: Vec<StoredRow>,
+        }
+        struct TdeStagedTable {
+            version: TdeTableVersion,
+            state: TableState,
+        }
+
+        let start_kr_gen = self.key_ring_gen.load(AtomicOrdering::Acquire);
         let old_kr = self.key_ring_clone();
-        let mut snapshots: Vec<(String, Vec<StoredRow>, bool)> = Vec::with_capacity(guard.len());
-        for (tname, state_ref) in guard.iter() {
-            let rows = read_all_rows_evolved_locked(state_ref, true, old_kr.as_ref())?;
-            snapshots.push((tname.clone(), rows, state_ref.clean_deduped));
+
+        // Phase 1: Read every existing table under `ddl` (`maintenance.read()`), keeping
+        // store-wide `tables.write()` unheld across segment reads.
+        let mut ddl = Some(self.tables.ddl()?);
+        if self.has_interrupted_rename() {
+            return Err(DbError::Corruption(
+                "refusing the TDE upgrade while a RENAME TABLE whose file moves did not finish holds a table unavailable; resolve the paths its error names, then restart"
+                    .into(),
+            ));
+        }
+        let initial_slots = ddl.as_ref().unwrap().slots()?;
+        let mut snapshots: Vec<(String, TdeTableSnap)> = Vec::with_capacity(initial_slots.len());
+        for (tname, slot) in &initial_slots {
+            let Some(snap) = slot.snapshot()? else {
+                continue;
+            };
+            let rows = read_all_rows_evolved_locked(&snap, true, old_kr.as_ref())?;
+            snapshots.push((
+                tname.clone(),
+                TdeTableSnap {
+                    version: TdeTableVersion::of(&snap),
+                    clean_deduped: snap.clean_deduped,
+                    rows,
+                },
+            ));
         }
         #[cfg(test)]
         if let Some(hook) = TDE_UPGRADE_TABLES_READ.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
+
         let ring = enable_master()?;
-        self.block_cache.clear();
-        if let Ok(mut kr_guard) = self.key_ring.write() {
-            *kr_guard = Some(ring.clone());
-        }
-        for (tname, rows, was_clean) in snapshots {
-            if let Some(state) = guard.get_mut(&tname) {
-                self.replace_all_data_locked(&tname, state, &rows, was_clean)?;
+
+        let run_uid = generate_table_uuid();
+        let stage_cleanup = TempDirCleanup::new(
+            self.root_dir
+                .join(format!(".populate-ct-tde-stage-{run_uid}.tmp")),
+        );
+        let mut trash_guard = RollbackSwapGuard::new(
+            self.root_dir
+                .join(format!(".populate-ct-tde-trash-{run_uid}.tmp")),
+        );
+        fs::create_dir_all(stage_cleanup.path())?;
+        fs::create_dir_all(trash_guard.trash_dir())?;
+
+        let stage_table = |tname: &str,
+                           state_base: &TableState,
+                           rows: &[StoredRow],
+                           was_clean: bool|
+         -> Result<TdeStagedTable> {
+            let stage_dir = stage_cleanup.path().join(tname);
+            let stage_wal = stage_cleanup.path().join(format!("{tname}.wal"));
+            remove_dir_if_exists(&stage_dir)?;
+            remove_file_if_exists(&stage_wal)?;
+            let mut staged_state = state_base.clone();
+            self.replace_all_data_in_dir_with_keyring(
+                tname,
+                &stage_dir,
+                false,
+                &mut staged_state,
+                rows,
+                was_clean,
+                None,
+                Some(&ring),
+            )?;
+            init_wal_file(&stage_wal)?;
+            relocate_table_segments(&mut staged_state, &self.table_dir(tname));
+            staged_state.retired_files.clear();
+            Ok(TdeStagedTable {
+                version: TdeTableVersion::of(state_base),
+                state: staged_state,
+            })
+        };
+
+        // Phase 2: Stage re-encrypted segments, manifests, and WALs off `tables.write()`.
+        let mut staged: HashMap<String, TdeStagedTable> = HashMap::with_capacity(snapshots.len());
+        #[cfg(test)]
+        let mut rewrite_hook_fired = false;
+        for (tname, snap_info) in snapshots {
+            #[cfg(test)]
+            if !rewrite_hook_fired {
+                rewrite_hook_fired = true;
+                TDE_UPGRADE_REWRITE_IO.with(|hook| {
+                    if let Some(cb) = hook.take() {
+                        cb();
+                    }
+                });
             }
+            let Some(slot) = ddl.as_ref().unwrap().find(&tname, false)? else {
+                continue;
+            };
+            let Some(cur) = slot.snapshot()? else {
+                continue;
+            };
+            let (rows, was_clean) = if TdeTableVersion::of(&cur) != snap_info.version {
+                let fresh_rows = read_all_rows_evolved_locked(&cur, true, old_kr.as_ref())?;
+                (fresh_rows, cur.clean_deduped)
+            } else {
+                (snap_info.rows, snap_info.clean_deduped)
+            };
+            let state_base = (*cur).clone();
+            drop(cur);
+            let entry = stage_table(&tname, &state_base, &rows, was_clean)?;
+            staged.insert(tname, entry);
         }
-        if !guard.is_empty() || self.root_dir.join("catalog.json").exists() {
-            self.persist_catalog_locked(&guard)?;
+        #[cfg(test)]
+        if !rewrite_hook_fired {
+            TDE_UPGRADE_REWRITE_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+        }
+        drop(ddl.take());
+
+        // Phase 3: Atomically swap staged files and in-memory states under a brief `tables.write()`.
+        // If a concurrent write advanced any table between releasing `ddl` and taking `tables.write()`,
+        // re-stage only the affected table(s) off-lock and retry. After `MAX_OPTIMISTIC_SWAP_ATTEMPTS`,
+        // pause writers only on the dirty table(s) via `pause_writers` (leaving unrelated tables
+        // completely unblocked) while re-staging them off `tables.write()`, so segment reads and
+        // re-encryption NEVER run under `tables.write()`.
+        let mut trash_idx = 0usize;
+        let has_tables = {
+            const MAX_OPTIMISTIC_SWAP_ATTEMPTS: usize = 3;
+            let mut attempt = 0usize;
+            let mut paused_guards = Vec::new();
+            let mut paused_names: HashSet<String> = HashSet::new();
+            loop {
+                attempt += 1;
+                let mismatch: Option<(Vec<String>, Vec<String>)> = {
+                    let mut guard = self
+                        .tables
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if self.has_interrupted_rename() {
+                        return Err(DbError::Corruption(
+                            "refusing the TDE upgrade while a RENAME TABLE whose file moves did not finish holds a table unavailable; resolve the paths its error names, then restart"
+                                .into(),
+                        ));
+                    }
+                    if self.key_ring_gen.load(AtomicOrdering::Acquire) != start_kr_gen {
+                        return Err(DbError::Conflict(
+                            "key ring changed concurrently during TDE upgrade".into(),
+                        ));
+                    }
+                    let mut to_restage = Vec::new();
+                    for (tname, cur) in guard.iter() {
+                        let cur_ver = TdeTableVersion::of(cur);
+                        let matches = staged.get(tname).is_some_and(|st| st.version == cur_ver);
+                        if !matches {
+                            to_restage.push(tname.clone());
+                        }
+                    }
+                    let mut to_drop = Vec::new();
+                    for tname in staged.keys() {
+                        if !guard.contains_key(tname) {
+                            to_drop.push(tname.clone());
+                        }
+                    }
+                    if to_restage.is_empty() && to_drop.is_empty() {
+                        let mut new_tables = HashMap::with_capacity(staged.len());
+                        for (tname, item) in staged.drain() {
+                            trash_guard.move_aside(
+                                &self.snap_path(&tname),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            trash_guard.move_aside(
+                                &self.wal_path(&tname),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            trash_guard.move_aside(
+                                &self.table_dir(&tname),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            trash_guard.install_from(
+                                &stage_cleanup.path().join(&tname),
+                                &self.table_dir(&tname),
+                            )?;
+                            trash_guard.install_from(
+                                &stage_cleanup.path().join(format!("{tname}.wal")),
+                                &self.wal_path(&tname),
+                            )?;
+                            new_tables.insert(tname, item.state);
+                        }
+                        trash_guard.commit();
+                        self.block_cache.clear();
+                        if let Ok(mut kr_guard) = self.key_ring.write() {
+                            *kr_guard = Some(ring.clone());
+                        }
+                        self.key_ring_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                        let any_tables = !new_tables.is_empty();
+                        *guard = new_tables;
+                        drop(guard);
+                        break any_tables;
+                    }
+                    Some((to_restage, to_drop))
+                };
+
+                if let Some((to_restage, to_drop)) = mismatch {
+                    for tname in to_drop {
+                        staged.remove(&tname);
+                        let _ = remove_dir_if_exists(&stage_cleanup.path().join(&tname));
+                        let _ = remove_file_if_exists(
+                            &stage_cleanup.path().join(format!("{tname}.wal")),
+                        );
+                    }
+                    if attempt >= MAX_OPTIMISTIC_SWAP_ATTEMPTS {
+                        let newly_paused: Vec<String> = to_restage
+                            .iter()
+                            .filter(|t| paused_names.insert((*t).clone()))
+                            .cloned()
+                            .collect();
+                        if !newly_paused.is_empty() {
+                            paused_guards.push(self.tables.pause_writers(&newly_paused));
+                        }
+                    }
+                    let retry_ddl = self.tables.ddl()?;
+                    for tname in to_restage {
+                        let Some(slot) = retry_ddl.find(&tname, false)? else {
+                            staged.remove(&tname);
+                            let _ = remove_dir_if_exists(&stage_cleanup.path().join(&tname));
+                            let _ = remove_file_if_exists(
+                                &stage_cleanup.path().join(format!("{tname}.wal")),
+                            );
+                            continue;
+                        };
+                        if paused_names.contains(&tname) {
+                            // Drain any writer that entered `lease()` before `pause_writers`.
+                            let _ = slot.lock(&tname);
+                        }
+                        let Some(cur) = slot.snapshot()? else {
+                            continue;
+                        };
+                        let fresh_rows = read_all_rows_evolved_locked(&cur, true, old_kr.as_ref())?;
+                        let was_clean = cur.clean_deduped;
+                        let state_base = (*cur).clone();
+                        drop(cur);
+                        let entry = stage_table(&tname, &state_base, &fresh_rows, was_clean)?;
+                        staged.insert(tname, entry);
+                    }
+                }
+            }
+        };
+
+        // Phase 4: Sync directory renames, remove moved-aside old files, and checkpoint the
+        // encrypted catalog completely off `tables.write()`.
+        sync_dir_entries(&self.root_dir)?;
+        drop(trash_guard);
+        drop(stage_cleanup);
+        if has_tables || self.root_dir.join("catalog.json").exists() {
+            self.persist_catalog_under_ddl()?;
         }
         Ok(ring)
     }
@@ -14113,6 +14537,7 @@ impl CustomTableStore {
             if let Some((shard_id, raft_index, step)) =
                 crate::cluster::multi_raft::next_raft_apply_step()
                 && let Ok(lease) = self.tables.lease(table, false)
+                && let Ok(_publish_guard) = self.publish_gate.read()
                 && let Ok(mut guard) = lease.edit(table)
             {
                 let state = &mut *guard;
@@ -14197,6 +14622,12 @@ impl CustomTableStore {
         // No publication lock while encoding, writing or syncing the WAL.
         // The per-table writer keeps this batch's sequence reservation stable.
         drop(state);
+        #[cfg(test)]
+        INSERT_BEFORE_APPEND_PAUSE.with(|hook| {
+            if let Some(cb) = hook.take() {
+                cb();
+            }
+        });
         let count = prepared.len();
         let coerced_out: Vec<CustomRow> = if capture_coerced {
             prepared.iter().map(|sr| (*sr.data).clone()).collect()
@@ -14223,11 +14654,18 @@ impl CustomTableStore {
                 state.wal_bytes = state.wal_bytes.saturating_add(written_bytes);
 
                 let memtable_max = self.memtable_max_rows.load(AtomicOrdering::Relaxed).max(1);
-                state.memtable.len() >= memtable_max
-                    || state.wal_frames >= DEFAULT_AUTO_FLUSH_WAL_FRAMES
-                    || state.wal_bytes >= DEFAULT_AUTO_FLUSH_WAL_BYTES
+                self.backup_pin_count.load(AtomicOrdering::Acquire) == 0
+                    && (state.memtable.len() >= memtable_max
+                        || state.wal_frames >= DEFAULT_AUTO_FLUSH_WAL_FRAMES
+                        || state.wal_bytes >= DEFAULT_AUTO_FLUSH_WAL_BYTES)
             },
-            |state| self.flush_state_locked(&actual_table, state, true),
+            |state| {
+                // Skip optional auto-flush if a backup snapshot acquired `publish_gate.write()`.
+                let Ok(_publish_guard) = self.publish_gate.try_read() else {
+                    return Ok(());
+                };
+                self.flush_state_locked(&actual_table, state, true)
+            },
         )?;
         Ok((count, false, coerced_out))
     }
@@ -14239,6 +14677,10 @@ impl CustomTableStore {
             return Ok(0);
         }
         let lease = self.tables.lease(table, true)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         let actual_table = state.schema.name.clone();
@@ -14314,6 +14756,10 @@ impl CustomTableStore {
         // (`TRA-37`), and reserve `(seg_id, write_seq)`.
         let (actual_table, schema, seg_id, start_seq, end_seq, table_dir, profile, col_map_indices) = {
             let lease = self.tables.lease(table, true)?;
+            let _publish_guard = self
+                .publish_gate
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut guard = lease.edit(table)?;
             let state = &mut *guard;
             let actual_table = state.schema.name.clone();
@@ -14994,6 +15440,10 @@ impl CustomTableStore {
 
         // Reacquire the same table incarnation before publishing the segment.
         let lease = self.tables.lease(&actual_table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(&actual_table)?;
         let state = &mut *guard;
         if state.schema.table_uuid != schema.table_uuid || state.schema.schema_version != schema.schema_version {
@@ -15185,6 +15635,10 @@ impl CustomTableStore {
                 return Ok(None);
             };
             let lease = self.tables.lease(&actual_table, false)?;
+            let _publish_guard = self
+                .publish_gate
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut guard = lease.edit(&actual_table)?;
             let state = &mut *guard;
             if state.schema.table_uuid != schema.table_uuid || state.schema.schema_version != schema.schema_version {
@@ -15510,6 +15964,10 @@ impl CustomTableStore {
         if slot.current()?.memtable.is_empty() {
             return Ok(false);
         }
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         slot.rewrite(
             table,
             |state| {
@@ -15551,25 +16009,115 @@ impl CustomTableStore {
         }
     }
 
-    /// Flush all custom table memtables and hold the store's write lock across
-    /// `f`, guaranteeing a point-in-time consistent snapshot for hot backups
-    /// with zero concurrent flushes, compactions, or DDL races.
+    /// Flush all custom table memtables and hold per-table write/DDL locks and
+    /// read pins across `f`, guaranteeing a point-in-time consistent snapshot
+    /// for hot backups with zero concurrent flushes, compactions, or DDL races
+    /// without holding the store-wide maintenance write lock.
     pub fn with_consistent_snapshot_lock<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce() -> Result<R>,
     {
-        let mut guard = self
-            .tables
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let names: Vec<String> = guard.keys().cloned().collect();
-        for name in names {
-            if let Some(state) = guard.get_mut(&name) {
-                self.flush_state_locked(&name, state, true)?;
+        // Phase 1: Pre-flush memtables per table off `tables.write()` and `ddl` so heavy
+        // segment I/O never stalls reads/writes on unrelated tables.
+        let mut recorded = false;
+        #[cfg(test)]
+        let mut hook_fired = false;
+        self.tables.flush_all(|name, slot| {
+            #[cfg(test)]
+            if !hook_fired && !slot.current()?.memtable.is_empty() {
+                hook_fired = true;
+                SNAPSHOT_LOCK_PREFLUSH_IO.with(|hook| {
+                    if let Some(cb) = hook.take() {
+                        cb();
+                    }
+                });
+            }
+            recorded |= self.flush_slot(name, slot)?;
+            Ok(())
+        })?;
+        #[cfg(test)]
+        if !hook_fired {
+            SNAPSHOT_LOCK_PREFLUSH_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+        }
+        if recorded {
+            self.checkpoint_catalog_after_flush_record()?;
+        }
+
+        // Phase 2: Acquire `ddl` (`maintenance.read()` + DDL mutex), pin `backup_pin_count`
+        // (deferring only optional auto-flush WAL truncation during `f`), and acquire
+        // `publish_gate.write()` so no concurrent `OPTIMIZE`, compaction, flush, or bulk segment
+        // ingest can publish a new `.ctseg` or rewrite `manifest.json` during `capture_backup`.
+        // Flush any straggler memtable rows one table at a time via `slot.rewrite` (which drops
+        // even that table's writer lock during segment/manifest I/O and never holds any other
+        // table's writer lock), pin every table's published state so retired `.ctseg` files stay
+        // live, checkpoint `catalog.json` with zero per-table writer locks held, and execute `f()`
+        // while both `SELECT` and `INSERT` on every table remain unblocked.
+        let ddl = self.tables.ddl()?;
+        if self.has_interrupted_rename() {
+            return Err(DbError::Corruption(
+                "refusing a custom table catalog checkpoint while a RENAME TABLE whose file moves did not finish holds a table unavailable; resolve the paths its error names, then restart"
+                    .into(),
+            ));
+        }
+        struct BackupPinGuard<'a>(&'a AtomicUsize);
+        impl Drop for BackupPinGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, AtomicOrdering::AcqRel);
             }
         }
-        self.persist_catalog_locked(&guard)?;
-        f()
+        self.backup_pin_count.fetch_add(1, AtomicOrdering::AcqRel);
+        let _backup_pin = BackupPinGuard(&self.backup_pin_count);
+        let _publish_guard = self
+            .publish_gate
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let slots = ddl.slots()?;
+        #[cfg(test)]
+        let mut phase2_flush_hook_fired = false;
+        for (name, slot) in &slots {
+            if !slot.current()?.memtable.is_empty() {
+                slot.rewrite(
+                    name,
+                    |state| {
+                        #[cfg(test)]
+                        if !phase2_flush_hook_fired {
+                            phase2_flush_hook_fired = true;
+                            SNAPSHOT_LOCK_PHASE2_FLUSH_IO.with(|hook| {
+                                if let Some(cb) = hook.take() {
+                                    cb();
+                                }
+                            });
+                        }
+                        self.flush_state_locked(name, state, true)
+                    },
+                    || init_wal_file(&self.wal_path(name)),
+                )?;
+            }
+        }
+        let mut pins = Vec::with_capacity(slots.len());
+        for (_, slot) in &slots {
+            if let Some(pin) = slot.snapshot()? {
+                pins.push(pin);
+            }
+        }
+        #[cfg(test)]
+        SNAPSHOT_LOCK_PHASE2_CATALOG_IO.with(|hook| {
+            if let Some(cb) = hook.take() {
+                cb();
+            }
+        });
+        let refs: Vec<&TableState> = pins.iter().map(|p| &**p).collect();
+        self.persist_catalog_from_refs(refs)?;
+        let res = f();
+        drop(pins);
+        drop(_publish_guard);
+        drop(_backup_pin);
+        drop(ddl);
+        res
     }
 
     /// Zone-map pruned, column-projected scan across `.ctseg` segments + memtable.
@@ -27328,6 +27876,10 @@ impl CustomTableStore {
         }
         validate_col_encryption_key(&col, kr.as_ref())?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -27372,6 +27924,7 @@ impl CustomTableStore {
         state.rebuild_col_types();
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -27389,6 +27942,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -27489,6 +28046,7 @@ impl CustomTableStore {
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -27509,6 +28067,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -27555,6 +28117,7 @@ impl CustomTableStore {
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -27574,6 +28137,10 @@ impl CustomTableStore {
     ) -> Result<()> {
         validate_identifier(new_name)?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -27676,6 +28243,7 @@ impl CustomTableStore {
         state.rebuild_col_types();
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -27692,6 +28260,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -27755,6 +28327,7 @@ impl CustomTableStore {
             state.record_raft_step(shard_id, raft_index, step);
         }
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -27820,6 +28393,10 @@ impl CustomTableStore {
         F: Fn(&mut CustomRow) -> Result<()>,
     {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         if !state.schema.matches_database(database) {
@@ -28031,6 +28608,7 @@ impl CustomTableStore {
             }
         };
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         if updated_count > 0 {
             self.checkpoint_catalog_after_delta()?;
@@ -28069,6 +28647,10 @@ impl CustomTableStore {
         mut predicate: impl FnMut(&CustomRow) -> Result<bool>,
     ) -> Result<usize> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         if !state.schema.matches_database(database) {
@@ -28166,6 +28748,7 @@ impl CustomTableStore {
         if surviving.is_empty() {
             self.persist_entry(state, None)?;
             drop(guard);
+            drop(_publish_guard);
             drop(lease);
             self.checkpoint_catalog_after_delta()?;
         }
@@ -28527,14 +29110,20 @@ impl CustomTableStore {
     ///   a missing directory (a corrupt catalog entry, an unfinished rename), before any file is
     ///   touched;
     /// - otherwise clear the holds that guard a missing directory ([`MISSING_TABLE_DIR_REASON`])
-    ///   and remove those tables' leftover WAL and legacy snapshot files. The snapshot is the
-    ///   authoritative state and carries the rows such a hold protects.
+    ///   and move those tables' leftover WAL and legacy snapshot files aside into `trash_dir`
+    ///   so unlinking happens after the write lock is released. The snapshot is the authoritative
+    ///   state and carries the rows such a hold protects.
     ///
-    /// An install deletes the old tables' files before it writes the new catalog, so a crash in
+    /// An install moves the old tables' files out before it writes the new catalog, so a crash in
     /// between leaves the old catalog naming tables whose directories are gone. Without this, the
     /// holds placed at the next open would refuse every later install, and the node could not
     /// catch up without manual repair.
-    fn clear_missing_dir_holds_for_reset(&self, op: &str) -> Result<()> {
+    fn clear_missing_dir_holds_for_reset_into(
+        &self,
+        op: &str,
+        trash_guard: &mut RollbackSwapGuard,
+        trash_idx: &mut usize,
+    ) -> Result<()> {
         let mut unavail = self
             .corrupt_unavailable_tables
             .write()
@@ -28551,14 +29140,20 @@ impl CustomTableStore {
                 kept.join(", ")
             )));
         }
+        let mut names: Vec<String> = Vec::with_capacity(unavail.len());
         for (key, (_, raw_entry)) in unavail.iter() {
             let name = raw_entry
                 .get("name")
                 .and_then(|x| x.as_str())
                 .unwrap_or(key.as_str());
             validate_identifier(name)?;
-            remove_file_if_exists(&self.wal_path(name))?;
-            remove_file_if_exists(&self.snap_path(name))?;
+            names.push(name.to_string());
+        }
+        for name in &names {
+            trash_guard.move_aside(&self.wal_path(name), &format!("held_{}", *trash_idx))?;
+            *trash_idx += 1;
+            trash_guard.move_aside(&self.snap_path(name), &format!("held_{}", *trash_idx))?;
+            *trash_idx += 1;
         }
         unavail.clear();
         Ok(())
@@ -28689,9 +29284,14 @@ impl CustomTableStore {
             opts
         };
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let report = lease.rewrite(table, |state| self.compact_snapshot(table, state, opts),
             || init_wal_file(&self.wal_path(table)))?;
         // A compaction to empty appends a catalog delta; checkpoint with no lease held.
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()?;
         Ok(report)
@@ -30431,6 +31031,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -30474,6 +31078,7 @@ impl CustomTableStore {
         }
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -30594,6 +31199,10 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
     ) -> Result<()> {
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -30616,6 +31225,7 @@ impl CustomTableStore {
         self.flush_state_locked(table, state, false)?;
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -31159,66 +31769,157 @@ impl CustomTableStore {
             }
         }
 
-        let mut guard = self
-            .tables
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        // Refused, before any file is touched, while a table is held for any reason other than
-        // a missing directory; those holds are cleared, since this state replaces every table.
-        self.clear_missing_dir_holds_for_reset("import_state_bytes")?;
+        self.ensure_snapshot_install_allowed("import_state_bytes")?;
 
-        // Clean up files of previously existing tables.
-        let old_names: Vec<String> = guard.keys().cloned().collect();
-        for old_name in old_names {
-            remove_file_if_exists(&self.snap_path(&old_name))?;
-            remove_file_if_exists(&self.wal_path(&old_name))?;
-            remove_dir_if_exists(&self.table_dir(&old_name))?;
-        }
-        // The old catalog still names the deleted tables until `persist_catalog_locked` below.
-        crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
-
-        let mut new_tables = HashMap::new();
-        let kr = self.key_ring_clone();
-        for (schema, next_seq, rows, applied_op_ids) in imported {
-            let name = schema.name.clone();
-            let table_dir = self.table_dir(&name);
-            remove_dir_if_exists(&table_dir)?;
-            fs::create_dir_all(&table_dir)?;
-
-            let mut segments = Vec::new();
-            let mut next_seg_id = 1u64;
-            if !rows.is_empty() {
-                let seg_path = ctseg_path_in(&table_dir, next_seg_id);
-                let meta =
-                    write_ctseg_file(&seg_path, next_seg_id, &schema, &rows, next_seq, kr.as_ref())?;
-                segments.push(meta);
-                next_seg_id += 1;
-            }
-            let clean_snap = !schema.engine.has_final_merge_semantics() || segments.is_empty();
-            let mut table_state = TableState::new(
-                schema,
-                Vec::new(),
-                segments,
-                next_seg_id,
-                next_seq,
-                next_seq,
-                clean_snap,
-                0,
-                WAL_HEADER_LEN as u64,
+        const MAX_KEY_RETRIES: usize = 16;
+        for attempt in 0..MAX_KEY_RETRIES {
+            let kr_gen = self.key_ring_gen.load(AtomicOrdering::Acquire);
+            let kr = self.key_ring_clone();
+            let run_uid = generate_table_uuid();
+            let stage_cleanup = TempDirCleanup::new(
+                self.root_dir
+                    .join(format!(".populate-ct-import-stage-{run_uid}.tmp")),
             );
-            for (op_id, op_cnt) in applied_op_ids {
-                table_state.record_applied_op_id(op_id, op_cnt);
+            let mut trash_guard = RollbackSwapGuard::new(
+                self.root_dir
+                    .join(format!(".populate-ct-import-trash-{run_uid}.tmp")),
+            );
+            fs::create_dir_all(stage_cleanup.path())?;
+            fs::create_dir_all(trash_guard.trash_dir())?;
+
+            // Stage all imported table directories, segments, manifests, and WALs off-lock.
+            let mut new_tables = HashMap::with_capacity(imported.len());
+            for (schema, next_seq, rows, applied_op_ids) in &imported {
+                let name = schema.name.clone();
+                let stage_table_dir = stage_cleanup.path().join(&name);
+                let stage_wal = stage_cleanup.path().join(format!("{name}.wal"));
+                remove_dir_if_exists(&stage_table_dir)?;
+                remove_file_if_exists(&stage_wal)?;
+                fs::create_dir_all(&stage_table_dir)?;
+
+                let mut segments = Vec::new();
+                let mut next_seg_id = 1u64;
+                if !rows.is_empty() {
+                    let seg_path = ctseg_path_in(&stage_table_dir, next_seg_id);
+                    let meta = write_ctseg_file(
+                        &seg_path,
+                        next_seg_id,
+                        schema,
+                        rows,
+                        *next_seq,
+                        kr.as_ref(),
+                    )?;
+                    segments.push(meta);
+                    next_seg_id += 1;
+                }
+                let clean_snap = !schema.engine.has_final_merge_semantics() || segments.is_empty();
+                let mut table_state = TableState::new(
+                    schema.clone(),
+                    Vec::new(),
+                    segments,
+                    next_seg_id,
+                    *next_seq,
+                    *next_seq,
+                    clean_snap,
+                    0,
+                    WAL_HEADER_LEN as u64,
+                );
+                for (op_id, op_cnt) in applied_op_ids {
+                    table_state.record_applied_op_id(op_id.clone(), *op_cnt);
+                }
+                let manifest = table_state.manifest_with_raft_step(None);
+                write_table_manifest(&stage_table_dir, &name, &manifest, kr.as_ref())?;
+                init_wal_file(&stage_wal)?;
+                relocate_table_segments(&mut table_state, &self.table_dir(&name));
+
+                new_tables.insert(name, table_state);
             }
-            let manifest = table_state.manifest_with_raft_step(None);
-            write_table_manifest(&table_dir, &name, &manifest, kr.as_ref())?;
-            init_wal_file(&self.wal_path(&name))?;
 
-            new_tables.insert(name, table_state);
+            #[cfg(test)]
+            IMPORT_STATE_STAGE_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+
+            let swapped = {
+                let mut guard = self
+                    .tables
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen {
+                    false
+                } else {
+                    let mut trash_idx = 0usize;
+                    // Refused, before any file is touched, while a table is held for any reason
+                    // other than a missing directory; those holds are cleared, moving leftover
+                    // WAL/snap files aside to unlink off-lock.
+                    self.clear_missing_dir_holds_for_reset_into(
+                        "import_state_bytes",
+                        &mut trash_guard,
+                        &mut trash_idx,
+                    )?;
+
+                    // Move files of previously existing tables aside via fast O(1) rename.
+                    let old_names: Vec<String> = guard.keys().cloned().collect();
+                    for old_name in &old_names {
+                        trash_guard
+                            .move_aside(&self.snap_path(old_name), &format!("old_{trash_idx}"))?;
+                        trash_idx += 1;
+                        trash_guard
+                            .move_aside(&self.wal_path(old_name), &format!("old_{trash_idx}"))?;
+                        trash_idx += 1;
+                        trash_guard
+                            .move_aside(&self.table_dir(old_name), &format!("old_{trash_idx}"))?;
+                        trash_idx += 1;
+                    }
+                    for name in new_tables.keys() {
+                        if !guard.contains_key(name) {
+                            trash_guard
+                                .move_aside(&self.table_dir(name), &format!("old_{trash_idx}"))?;
+                            trash_idx += 1;
+                            trash_guard
+                                .move_aside(&self.wal_path(name), &format!("old_{trash_idx}"))?;
+                            trash_idx += 1;
+                            trash_guard
+                                .move_aside(&self.snap_path(name), &format!("old_{trash_idx}"))?;
+                            trash_idx += 1;
+                        }
+                    }
+                    // The old catalog still names the deleted tables until the catalog checkpoint below.
+                    crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
+
+                    for name in new_tables.keys() {
+                        trash_guard.install_from(
+                            &stage_cleanup.path().join(name),
+                            &self.table_dir(name),
+                        )?;
+                        trash_guard.install_from(
+                            &stage_cleanup.path().join(format!("{name}.wal")),
+                            &self.wal_path(name),
+                        )?;
+                    }
+                    trash_guard.commit();
+
+                    *guard = new_tables;
+                    self.block_cache.clear();
+                    true
+                }
+            };
+
+            if swapped {
+                sync_dir_entries(&self.root_dir)?;
+                drop(trash_guard);
+                drop(stage_cleanup);
+                self.persist_catalog_under_ddl()?;
+                return Ok(id_remap);
+            }
+            if attempt + 1 >= MAX_KEY_RETRIES {
+                return Err(DbError::Conflict(
+                    "key ring changed concurrently during import_state_bytes".into(),
+                ));
+            }
         }
-
-        *guard = new_tables;
-        self.block_cache.clear();
-        self.persist_catalog_locked(&guard)?;
         Ok(id_remap)
     }
 
@@ -31530,50 +32231,146 @@ impl CustomTableStore {
                 new_schemas.push((schema, next_seq, applied_op_ids));
             }
             id_remap = Some(remap);
-            let mut guard = self
-                .tables
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            // Refused, before any file is touched, while a table is held for any reason other
-            // than a missing directory.
-            self.clear_missing_dir_holds_for_reset("import_snapshot_chunk_bytes")?;
-            let old_names: Vec<String> = guard.keys().cloned().collect();
-            for old_name in old_names {
-                remove_file_if_exists(&self.snap_path(&old_name))?;
-                remove_file_if_exists(&self.wal_path(&old_name))?;
-                remove_dir_if_exists(&self.table_dir(&old_name))?;
-            }
-            // The old catalog still names the deleted tables until `persist_catalog_locked` below.
-            crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
-            let mut new_tables = HashMap::new();
-            let kr = self.key_ring_clone();
-            for (schema, next_seq, applied_op_ids) in new_schemas {
-                let name = schema.name.clone();
-                let table_dir = self.table_dir(&name);
-                remove_dir_if_exists(&table_dir)?;
-                fs::create_dir_all(&table_dir)?;
-                let mut table_state = TableState::new(
-                    schema,
-                    Vec::new(),
-                    Vec::new(),
-                    1,
-                    next_seq,
-                    next_seq,
-                    true,
-                    0,
-                    WAL_HEADER_LEN as u64,
+            self.ensure_snapshot_install_allowed("import_snapshot_chunk_bytes")?;
+
+            const MAX_KEY_RETRIES: usize = 16;
+            for attempt in 0..MAX_KEY_RETRIES {
+                let kr_gen = self.key_ring_gen.load(AtomicOrdering::Acquire);
+                let kr = self.key_ring_clone();
+                let run_uid = generate_table_uuid();
+                let stage_cleanup = TempDirCleanup::new(
+                    self.root_dir
+                        .join(format!(".populate-ct-import-stage-{run_uid}.tmp")),
                 );
-                for (op_id, op_cnt) in applied_op_ids {
-                    table_state.record_applied_op_id(op_id, op_cnt);
+                let mut trash_guard = RollbackSwapGuard::new(
+                    self.root_dir
+                        .join(format!(".populate-ct-import-trash-{run_uid}.tmp")),
+                );
+                fs::create_dir_all(stage_cleanup.path())?;
+                fs::create_dir_all(trash_guard.trash_dir())?;
+
+                // Pre-stage all new table directories, manifests, and WALs off-lock.
+                let mut new_tables = HashMap::with_capacity(new_schemas.len());
+                for (schema, next_seq, applied_op_ids) in &new_schemas {
+                    let name = schema.name.clone();
+                    let stage_table_dir = stage_cleanup.path().join(&name);
+                    let stage_wal = stage_cleanup.path().join(format!("{name}.wal"));
+                    remove_dir_if_exists(&stage_table_dir)?;
+                    remove_file_if_exists(&stage_wal)?;
+                    fs::create_dir_all(&stage_table_dir)?;
+                    let mut table_state = TableState::new(
+                        schema.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        1,
+                        *next_seq,
+                        *next_seq,
+                        true,
+                        0,
+                        WAL_HEADER_LEN as u64,
+                    );
+                    for (op_id, op_cnt) in applied_op_ids {
+                        table_state.record_applied_op_id(op_id.clone(), *op_cnt);
+                    }
+                    let manifest = table_state.manifest_with_raft_step(None);
+                    write_table_manifest(&stage_table_dir, &name, &manifest, kr.as_ref())?;
+                    init_wal_file(&stage_wal)?;
+                    new_tables.insert(name, table_state);
                 }
-                let manifest = table_state.manifest_with_raft_step(None);
-                write_table_manifest(&table_dir, &name, &manifest, kr.as_ref())?;
-                init_wal_file(&self.wal_path(&name))?;
-                new_tables.insert(name, table_state);
+
+                #[cfg(test)]
+                IMPORT_CHUNK_RESET_STAGE_IO.with(|hook| {
+                    if let Some(cb) = hook.take() {
+                        cb();
+                    }
+                });
+
+                let swapped = {
+                    let mut guard = self
+                        .tables
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen {
+                        false
+                    } else {
+                        let mut trash_idx = 0usize;
+                        // Refused, before any file is touched, while a table is held for any reason
+                        // other than a missing directory.
+                        self.clear_missing_dir_holds_for_reset_into(
+                            "import_snapshot_chunk_bytes",
+                            &mut trash_guard,
+                            &mut trash_idx,
+                        )?;
+                        let old_names: Vec<String> = guard.keys().cloned().collect();
+                        for old_name in &old_names {
+                            trash_guard.move_aside(
+                                &self.snap_path(old_name),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            trash_guard.move_aside(
+                                &self.wal_path(old_name),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            trash_guard.move_aside(
+                                &self.table_dir(old_name),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                        }
+                        for name in new_tables.keys() {
+                            if !guard.contains_key(name) {
+                                trash_guard.move_aside(
+                                    &self.table_dir(name),
+                                    &format!("old_{trash_idx}"),
+                                )?;
+                                trash_idx += 1;
+                                trash_guard.move_aside(
+                                    &self.wal_path(name),
+                                    &format!("old_{trash_idx}"),
+                                )?;
+                                trash_idx += 1;
+                                trash_guard.move_aside(
+                                    &self.snap_path(name),
+                                    &format!("old_{trash_idx}"),
+                                )?;
+                                trash_idx += 1;
+                            }
+                        }
+                        // The old catalog still names the deleted tables until the catalog checkpoint below.
+                        crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
+
+                        for name in new_tables.keys() {
+                            trash_guard.install_from(
+                                &stage_cleanup.path().join(name),
+                                &self.table_dir(name),
+                            )?;
+                            trash_guard.install_from(
+                                &stage_cleanup.path().join(format!("{name}.wal")),
+                                &self.wal_path(name),
+                            )?;
+                        }
+                        trash_guard.commit();
+                        *guard = new_tables;
+                        self.block_cache.clear();
+                        true
+                    }
+                };
+
+                if swapped {
+                    sync_dir_entries(&self.root_dir)?;
+                    drop(trash_guard);
+                    drop(stage_cleanup);
+                    self.persist_catalog_under_ddl()?;
+                    break;
+                }
+                if attempt + 1 >= MAX_KEY_RETRIES {
+                    return Err(DbError::Conflict(
+                        "key ring changed concurrently during import_snapshot_chunk_bytes".into(),
+                    ));
+                }
             }
-            *guard = new_tables;
-            self.block_cache.clear();
-            self.persist_catalog_locked(&guard)?;
         }
 
         if let Some(table_name) = parsed.get("table").and_then(|x| x.as_str()) {
@@ -31924,35 +32721,49 @@ impl CustomTableStore {
     /// write. Errors are logged, not returned: the rows are already durable in the directory, and
     /// a table whose record was not written gets it at its next flush.
     pub fn record_unrecorded_flushes(&self) {
-        let mut guard = match self.tables.write() {
-            Ok(guard) => guard,
-            Err(err) => {
-                eprintln!(
-                    "[trajectdb] WARN: custom table catalog records of earlier flushes were not checked at open: {err}"
-                );
-                return;
-            }
-        };
         let mut recorded = false;
-        for st in guard.values_mut() {
-            if st.catalog_records_flush || st.flushed_through_seq <= 1 {
-                continue;
+        let scan_res = self.tables.flush_all(|name, slot| {
+            let cur = slot.current()?;
+            if cur.catalog_records_flush || cur.flushed_through_seq <= 1 {
+                return Ok(());
             }
-            match self.persist_entry(st, None) {
+            drop(cur);
+            let mut edit = slot.edit(name)?;
+            if edit.catalog_records_flush || edit.flushed_through_seq <= 1 {
+                edit.discard();
+                return Ok(());
+            }
+            #[cfg(test)]
+            RECORD_UNRECORDED_FLUSH_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+            match self.persist_entry(&edit, None) {
                 Ok(()) => {
-                    st.catalog_records_flush = true;
+                    edit.catalog_records_flush = true;
                     recorded = true;
                 }
-                Err(err) => eprintln!(
-                    "[trajectdb] WARN: custom table '{}' holds rows flushed into its directory that its catalog entry does not record, and the record could not be written at open ({err}); it is retried at the next flush",
-                    st.schema.name
-                ),
+                Err(err) => {
+                    edit.discard();
+                    eprintln!(
+                        "[trajectdb] WARN: custom table '{}' holds rows flushed into its directory that its catalog entry does not record, and the record could not be written at open ({err}); it is retried at the next flush",
+                        name
+                    );
+                }
             }
+            Ok(())
+        });
+        if let Err(err) = scan_res {
+            eprintln!(
+                "[trajectdb] WARN: custom table catalog records of earlier flushes were not checked at open: {err}"
+            );
+            return;
         }
         if recorded
             && self.catalog_log.has_pending()
             && !self.has_interrupted_rename()
-            && let Err(err) = self.persist_catalog_locked(&guard)
+            && let Err(err) = self.fold_catalog(false)
         {
             eprintln!(
                 "[trajectdb] WARN: custom table catalog checkpoint after recording earlier flushes failed; the records are durable and a later checkpoint folds them: {err}"
@@ -31963,16 +32774,6 @@ impl CustomTableStore {
     /// Atomically replace all segments + memtable of `table` with `rows` in a
     /// single new `.ctseg` (or 0 segments if `rows` is empty), update manifest,
     /// remove old `.ctseg` files, and reset `.wal`.
-    fn replace_all_data_locked(
-        &self,
-        table: &str,
-        state: &mut TableState,
-        rows: &[StoredRow],
-        mark_clean_deduped: bool,
-    ) -> Result<()> {
-        self.replace_all_data_locked_with_raft_step(table, state, rows, mark_clean_deduped, None)
-    }
-
     fn replace_all_data_locked_with_raft_step(
         &self,
         table: &str,
@@ -31995,8 +32796,8 @@ impl CustomTableStore {
 
     /// [`Self::replace_all_data_locked_with_raft_step`] writing the segments and manifest into
     /// `table_dir`. With `reset_wal_and_snap` false the table's `.wal` and `.snap` paths are left
-    /// untouched, so an encrypted RENAME can stage a copy outside the table's paths (an empty
-    /// WAL is created on the first append).
+    /// untouched, so an encrypted RENAME or TDE upgrade can stage a copy outside the table's paths
+    /// (an empty WAL is created on the first append or installed at swap time).
     #[allow(clippy::too_many_arguments)]
     fn replace_all_data_in_dir_locked(
         &self,
@@ -32009,6 +32810,30 @@ impl CustomTableStore {
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
         let kr = self.key_ring_clone();
+        self.replace_all_data_in_dir_with_keyring(
+            table,
+            table_dir,
+            reset_wal_and_snap,
+            state,
+            rows,
+            mark_clean_deduped,
+            raft_step,
+            kr.as_ref(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_all_data_in_dir_with_keyring(
+        &self,
+        table: &str,
+        table_dir: &Path,
+        reset_wal_and_snap: bool,
+        state: &mut TableState,
+        rows: &[StoredRow],
+        mark_clean_deduped: bool,
+        raft_step: Option<(u32, u64, u32)>,
+        kr: Option<&KeyRing>,
+    ) -> Result<()> {
         let retired_keys = if crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
         ) {
@@ -32017,7 +32842,7 @@ impl CustomTableStore {
             HashSet::new()
         };
         if !rows.is_empty() {
-            validate_schema_write_keys_for_maintenance(&state.schema, kr.as_ref(), &retired_keys)?;
+            validate_schema_write_keys_for_maintenance(&state.schema, kr, &retired_keys)?;
         }
         let table_dir = table_dir.to_path_buf();
         fs::create_dir_all(&table_dir)?;
@@ -32064,7 +32889,7 @@ impl CustomTableStore {
                             &state.schema,
                             slice,
                             state.next_seq,
-                            kr.as_ref(),
+                            kr,
                             self.compression_profile(),
                             &retired_keys,
                         ) {
@@ -32095,7 +32920,7 @@ impl CustomTableStore {
                         &state.schema,
                         slice,
                         state.next_seq,
-                        kr.as_ref(),
+                        kr,
                         self.compression_profile(),
                         &retired_keys,
                     ) {
@@ -32125,7 +32950,7 @@ impl CustomTableStore {
         new_manifest.clean_deduped = effective_clean;
         new_manifest.temporal_zm_modes = collect_temporal_zm_modes(new_segments.iter());
         if let Err(err) =
-            write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
+            write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr)
         {
             for p in &written_paths {
                 remove_ctseg_and_sidecars(p);
@@ -32256,7 +33081,37 @@ impl CustomTableStore {
         self.catalog_log.append(&state.schema.name, previous, Some(JsonValue::Object(item)), kr.as_ref())
     }
 
+    /// Write a full `catalog.json` checkpoint (and remove folded `.ddl` records) under `ddl`
+    /// and sorted per-table locks without acquiring the store-wide `tables.write()` maintenance
+    /// lock. Readers (`SELECT`) remain completely unblocked throughout.
+    fn persist_catalog_under_ddl(&self) -> Result<()> {
+        let ddl = self.tables.ddl()?;
+        if self.has_interrupted_rename() {
+            return Err(DbError::Corruption(
+                "refusing a custom table catalog checkpoint while a RENAME TABLE whose file moves did not finish holds a table unavailable; resolve the paths its error names, then restart"
+                    .into(),
+            ));
+        }
+        let slots = ddl.slots()?;
+        let mut locks = Vec::with_capacity(slots.len());
+        for (name, slot) in &slots {
+            locks.push((slot, slot.lock(name)?));
+        }
+        let mut snaps = Vec::with_capacity(locks.len());
+        for (slot, _) in &locks {
+            snaps.push(slot.current()?);
+        }
+        let refs: Vec<&TableState> = snaps.iter().map(Arc::as_ref).collect();
+        self.persist_catalog_from_refs(refs)
+    }
+
+    #[cfg(test)]
     fn persist_catalog_locked(&self, tables: &HashMap<String, TableState>) -> Result<()> {
+        let refs: Vec<&TableState> = tables.values().collect();
+        self.persist_catalog_from_refs(refs)
+    }
+
+    fn persist_catalog_from_refs(&self, mut sorted: Vec<&TableState>) -> Result<()> {
         // A full checkpoint folds every pending catalog record, including that of a rename
         // whose file moves did not finish; the next open needs that record.
         if self.has_interrupted_rename() {
@@ -32265,7 +33120,6 @@ impl CustomTableStore {
                     .into(),
             ));
         }
-        let mut sorted: Vec<&TableState> = tables.values().collect();
         sorted.sort_by(|a, b| a.schema.name.cmp(&b.schema.name));
         let mut entries = Vec::with_capacity(sorted.len());
         for st in sorted {
@@ -32294,6 +33148,96 @@ impl CustomTableStore {
         self.catalog_log.checkpoint(
             &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", self.key_ring_clone().as_ref(),
         )
+    }
+}
+
+/// RAII cleanup guard for temporary staging/trash directories under `custom_tables/`.
+/// Always declared outside any `tables.write()` scope so recursive unlinks run off-lock.
+struct TempDirCleanup(Option<PathBuf>);
+
+impl TempDirCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp dir path still active")
+    }
+}
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = remove_dir_if_exists(&p);
+        }
+    }
+}
+
+/// Rollback-safe swap guard for staged directory/WAL replacements.
+///
+/// Tracks every moved-aside original path and every newly installed staged path. If `commit()` is
+/// called after all live renames succeed, `Drop` cleans up `trash_dir` off-lock. If any rename
+/// fails mid-swap and the guard drops uncommitted, `Drop` reverses every completed rename in
+/// reverse order and never recursively deletes `trash_dir`, preventing data loss on error.
+struct RollbackSwapGuard {
+    trash_dir: PathBuf,
+    moved_originals: Vec<(PathBuf, PathBuf)>,
+    installed_staged: Vec<(PathBuf, PathBuf)>,
+    committed: bool,
+}
+
+impl RollbackSwapGuard {
+    fn new(trash_dir: PathBuf) -> Self {
+        Self {
+            trash_dir,
+            moved_originals: Vec::new(),
+            installed_staged: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn trash_dir(&self) -> &Path {
+        &self.trash_dir
+    }
+
+    fn move_aside(&mut self, live: &Path, trash_name: &str) -> Result<()> {
+        let dst = self.trash_dir.join(trash_name);
+        match fs::rename(live, &dst) {
+            Ok(()) => {
+                self.moved_originals.push((live.to_path_buf(), dst));
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(DbError::Io(e)),
+        }
+    }
+
+    fn install_from(&mut self, stage: &Path, live: &Path) -> Result<()> {
+        fs::rename(stage, live)?;
+        self.installed_staged
+            .push((live.to_path_buf(), stage.to_path_buf()));
+        Ok(())
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RollbackSwapGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            let _ = remove_dir_if_exists(&self.trash_dir);
+            return;
+        }
+        for (live, stage) in self.installed_staged.drain(..).rev() {
+            let _ = fs::rename(&live, &stage);
+        }
+        for (live, trash) in self.moved_originals.drain(..).rev() {
+            let _ = fs::rename(&trash, &live);
+        }
+        // Only remove `trash_dir` if empty after rollback; never recursively delete un-restored originals.
+        let _ = fs::remove_dir(&self.trash_dir);
     }
 }
 
@@ -105607,6 +106551,20 @@ thread_local! {
     /// Runs on this thread after `fold_catalog` folded the pending catalog records into
     /// `catalog.json` (`TRA-283`).
     static CATALOG_FOLDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Off-lock I/O pause hooks used to verify that whole-store maintenance operations do not
+    /// block unrelated custom table reads or writes during file or object-store I/O.
+    static REMOTE_REFRESH_PREPARE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static COMMIT_REMOTE_REFRESH_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static PURGE_MEMTABLES_FOR_KEY_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static INSERT_BEFORE_APPEND_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static SET_KEY_RING_PGM_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static TDE_UPGRADE_REWRITE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static SNAPSHOT_LOCK_PREFLUSH_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static SNAPSHOT_LOCK_PHASE2_FLUSH_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static SNAPSHOT_LOCK_PHASE2_CATALOG_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static IMPORT_STATE_STAGE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static IMPORT_CHUNK_RESET_STAGE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static RECORD_UNRECORDED_FLUSH_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn append_wal_batch(
@@ -106052,11 +107010,14 @@ pub(crate) fn scrub_custom_tables_dir(
             ));
             continue;
         }
-        // A RENAME TABLE staging directory (`.rename-<table>`) and a path that a replicated
-        // RENAME moved aside (`<path>.orphan.<unix-ns>`) are not tables of this name: their
-        // files are bound to another table name, so checking them under this one would report
-        // corruption that is not there.
-        if fname.starts_with(".rename-") || fname.contains(".orphan.") {
+        // A RENAME TABLE staging directory (`.rename-<table>`), temporary staging/trash
+        // directories (`.populate-*`), and a path that a replicated RENAME moved aside
+        // (`<path>.orphan.<unix-ns>`) are not tables of this name: their files are bound to
+        // another table name or lifecycle, so checking them here would report false corruption.
+        if fname.starts_with(".rename-")
+            || fname.starts_with(".populate-")
+            || fname.contains(".orphan.")
+        {
             continue;
         }
         if path.is_file() {
@@ -120847,5 +121808,852 @@ mod scan_perf_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod maintenance_io_concurrency_tests {
+    use super::*;
+    use crate::storage::object_store::InMemoryObjectStore;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    const HANG: Duration = Duration::from_secs(30);
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ct_maint_io_{tag}_{}_{}",
+            std::process::id(),
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn id_schema(name: &str) -> CustomTableSchema {
+        CustomTableSchema::new(
+            name,
+            vec![CustomColDef::new("id", CustomColType::Int64)],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        )
+    }
+
+    fn id_row(id: i64) -> CustomRow {
+        CustomRow::from([("id".into(), JsonValue::Int(id))])
+    }
+
+    fn has_temp_staging_dirs(data_dir: &Path) -> bool {
+        let ct_dir = data_dir.join("custom_tables");
+        let Ok(rd) = fs::read_dir(&ct_dir) else {
+            return false;
+        };
+        rd.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".populate-"))
+        })
+    }
+
+    fn assert_unrelated_rw_completes(store: &Arc<CustomTableStore>, table: &str, new_id: i64) -> usize {
+        assert!(
+            !store.tables.maintenance_locked(),
+            "whole-store maintenance write lock must not be held during off-lock I/O"
+        );
+        let s = Arc::clone(store);
+        let tname = table.to_string();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let inserted = s.insert_rows(&tname, vec![id_row(new_id)]).unwrap();
+            assert_eq!(inserted, 1);
+            let rows = s.scan_rows(&tname, false).unwrap();
+            done_tx.send(rows.len()).unwrap();
+        });
+        let count = done_rx
+            .recv_timeout(HANG)
+            .expect("INSERT and SELECT on unrelated table must complete while I/O is paused");
+        worker.join().unwrap();
+        count
+    }
+
+    #[test]
+    fn prepare_remote_refresh_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("remote_refresh");
+        let writer = CustomTableStore::open(dir.join("writer")).unwrap();
+        writer.create_table(id_schema("remote_a"), false).unwrap();
+        writer
+            .insert_rows("remote_a", vec![id_row(1), id_row(2)])
+            .unwrap();
+        writer.flush_all().unwrap();
+        let obj: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        writer
+            .publish_to_object_store(obj.as_ref(), "tenant", 1)
+            .unwrap();
+        drop(writer);
+
+        let store = Arc::new(CustomTableStore::open(dir.join("local")).unwrap());
+        store.create_table(id_schema("other"), false).unwrap();
+        store.insert_rows("other", vec![id_row(10)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let obj_ref = Arc::clone(&obj);
+        let refresh = thread::spawn(move || {
+            REMOTE_REFRESH_PREPARE_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            let staged = s
+                .prepare_remote_refresh(&obj_ref, "tenant", None)
+                .unwrap()
+                .expect("epoch 1 refresh staged");
+            assert!(s.commit_remote_refresh(staged));
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "other", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        refresh.join().unwrap();
+
+        assert_eq!(store.mounted_epoch(), 1);
+        assert_eq!(store.scan_rows("remote_a", false).unwrap().len(), 2);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_remote_refresh_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("commit_remote_refresh");
+        let writer = CustomTableStore::open(dir.join("writer")).unwrap();
+        writer.create_table(id_schema("remote_a"), false).unwrap();
+        writer
+            .insert_rows("remote_a", vec![id_row(1), id_row(2)])
+            .unwrap();
+        writer.flush_all().unwrap();
+        let obj: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        writer
+            .publish_to_object_store(obj.as_ref(), "tenant", 1)
+            .unwrap();
+        drop(writer);
+
+        let store = Arc::new(CustomTableStore::open(dir.join("local")).unwrap());
+        store.create_table(id_schema("other"), false).unwrap();
+        store.insert_rows("other", vec![id_row(10)]).unwrap();
+
+        let staged = store
+            .prepare_remote_refresh(&obj, "tenant", None)
+            .unwrap()
+            .expect("epoch 1 refresh staged");
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let commit_thread = thread::spawn(move || {
+            COMMIT_REMOTE_REFRESH_PAUSE.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            assert!(s.commit_remote_refresh(staged));
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "other", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        commit_thread.join().unwrap();
+
+        assert_eq!(store.mounted_epoch(), 1);
+        assert_eq!(store.scan_rows("remote_a", false).unwrap().len(), 2);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_remote_refresh_waits_for_inflight_insert_without_panicking() {
+        let dir = scratch_dir("commit_remote_refresh_inflight_insert");
+        let obj: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let writer = CustomTableStore::open(dir.join("writer")).unwrap();
+        writer.create_table(id_schema("remote_a"), false).unwrap();
+        writer.create_table(id_schema("z_other"), false).unwrap();
+        writer
+            .insert_rows("remote_a", vec![id_row(1), id_row(2)])
+            .unwrap();
+        writer.insert_rows("z_other", vec![id_row(10)]).unwrap();
+        writer.flush_all().unwrap();
+        writer
+            .publish_to_object_store(obj.as_ref(), "tenant", 1)
+            .unwrap();
+
+        let store = Arc::new(CustomTableStore::open(dir.join("local")).unwrap());
+        store.create_table(id_schema("remote_a"), false).unwrap();
+        store.create_table(id_schema("z_other"), false).unwrap();
+        store.insert_rows("z_other", vec![id_row(10)]).unwrap();
+
+        // Prepare epoch 1 refresh that replaces `remote_a` with the remote segments.
+        let staged = store
+            .prepare_remote_refresh(&obj, "tenant", None)
+            .unwrap()
+            .expect("epoch 1 refresh staged");
+        drop(writer);
+
+        // Start an in-flight INSERT on `remote_a` paused right before `lease.append` while holding
+        // `remote_a`'s per-table writer lock.
+        let (ins_entered, ins_wait) = mpsc::channel();
+        let (ins_release, ins_resume) = mpsc::channel();
+        let s_ins = Arc::clone(&store);
+        let inserter = thread::spawn(move || {
+            INSERT_BEFORE_APPEND_PAUSE.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    ins_entered.send(()).unwrap();
+                    ins_resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s_ins.insert_rows("remote_a", vec![id_row(99)]).unwrap()
+        });
+        ins_wait.recv_timeout(HANG).unwrap();
+
+        // Concurrently run `commit_remote_refresh` replacing `remote_a`. It MUST wait on
+        // `remote_a`'s per-table writer lock instead of clearing `published = None` underneath the
+        // in-flight INSERT, while unrelated `other` table INSERT + SELECT stay unblocked!
+        let (commit_done_tx, commit_done_rx) = mpsc::channel();
+        let s_commit = Arc::clone(&store);
+        let committer = thread::spawn(move || {
+            let ok = s_commit.commit_remote_refresh(staged);
+            let _ = commit_done_tx.send(ok);
+        });
+        assert!(
+            commit_done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "commit_remote_refresh must wait for in-flight INSERT on the replaced table"
+        );
+        let other_rows = assert_unrelated_rw_completes(&store, "z_other", 11);
+        assert_eq!(other_rows, 2);
+
+        // Release the paused INSERT: it finishes `lease.append` cleanly (no panic), then
+        // `commit_remote_refresh` completes the slot replacement.
+        ins_release.send(()).unwrap();
+        assert_eq!(inserter.join().unwrap(), 1);
+        assert!(
+            commit_done_rx
+                .recv_timeout(HANG)
+                .expect("commit_remote_refresh must finish after in-flight INSERT releases")
+        );
+        committer.join().unwrap();
+        assert_eq!(store.mounted_epoch(), 1);
+        assert_eq!(store.scan_rows("remote_a", false).unwrap().len(), 2);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_purge_memtables_for_key_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("purge_key_memtables");
+        let kr = KeyRing::new(1, [42u8; 32]);
+        kr.register_named_key("tenant-k1", [33u8; 32]).unwrap();
+        let store = Arc::new(CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap());
+        let mut secret_col = CustomColDef::new("secret", CustomColType::String);
+        secret_col.encryption = Some(ColumnEncryption::NamedKey("tenant-k1".into()));
+        let secret_schema = CustomTableSchema::new(
+            "secret_t",
+            vec![CustomColDef::new("id", CustomColType::Int64), secret_col],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(secret_schema, false).unwrap();
+        store.create_table(id_schema("other"), false).unwrap();
+        let mut srow = BTreeMap::new();
+        srow.insert("id".into(), JsonValue::Int(1));
+        srow.insert("secret".into(), JsonValue::String("classified".into()));
+        store.insert_rows("secret_t", vec![srow]).unwrap();
+        store.insert_rows("other", vec![id_row(10)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let purger = thread::spawn(move || {
+            PURGE_MEMTABLES_FOR_KEY_PAUSE.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.try_purge_memtables_for_key("tenant-k1").unwrap();
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "other", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        purger.join().unwrap();
+
+        let secret_err = store
+            .scan_rows("secret_t", false)
+            .expect_err("purged named-key column must fail closed as cryptographically shredded");
+        assert!(
+            secret_err.to_string().contains("cryptographically shredded"),
+            "unexpected error after try_purge_memtables_for_key: {secret_err}"
+        );
+        assert_eq!(store.scan_rows("other", false).unwrap().len(), 2);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_purge_memtables_for_key_waits_for_inflight_insert_on_empty_memtable() {
+        let dir = scratch_dir("purge_key_inflight_insert_race");
+        let kr = KeyRing::new(1, [42u8; 32]);
+        kr.register_named_key("tenant-k1", [33u8; 32]).unwrap();
+        let store = Arc::new(CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap());
+        let mut secret_col = CustomColDef::new("secret", CustomColType::String);
+        secret_col.encryption = Some(ColumnEncryption::NamedKey("tenant-k1".into()));
+        let secret_schema = CustomTableSchema::new(
+            "secret_t",
+            vec![CustomColDef::new("id", CustomColType::Int64), secret_col],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(secret_schema, false).unwrap();
+        // Memtable starts EMPTY: a buggy unlocked `snap.memtable.is_empty()` pre-check would skip
+        // this table while an in-flight INSERT is between `validate_schema_write_keys` and
+        // `lease.append`, leaving the inserted row readable in plaintext!
+        assert!(store.tables.get("secret_t").unwrap().memtable.is_empty());
+
+        let (ins_entered, ins_wait) = mpsc::channel();
+        let (ins_release, ins_resume) = mpsc::channel();
+        let s_ins = Arc::clone(&store);
+        let inserter = thread::spawn(move || {
+            INSERT_BEFORE_APPEND_PAUSE.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    ins_entered.send(()).unwrap();
+                    ins_resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            let mut srow = BTreeMap::new();
+            srow.insert("id".into(), JsonValue::Int(1));
+            srow.insert("secret".into(), JsonValue::String("classified-race".into()));
+            s_ins.insert_rows("secret_t", vec![srow]).unwrap()
+        });
+
+        // Wait until the INSERT has passed `validate_schema_write_keys` and written WAL, paused
+        // right before `lease.append` while holding `slot.writer`.
+        ins_wait.recv_timeout(HANG).unwrap();
+
+        // Remove the named key (matching `key_retirement.rs`) and start key purge concurrently.
+        assert!(kr.shred_named_key("tenant-k1").unwrap());
+        let (purge_done_tx, purge_done_rx) = mpsc::channel();
+        let s_purge = Arc::clone(&store);
+        let purger = thread::spawn(move || {
+            s_purge.try_purge_memtables_for_key("tenant-k1").unwrap();
+            let _ = purge_done_tx.send(());
+        });
+
+        // Key purge MUST block on `secret_t`'s per-table writer lock rather than skipping it!
+        assert!(
+            purge_done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "try_purge_memtables_for_key must wait for in-flight INSERT on empty memtable instead of skipping"
+        );
+
+        // Release the in-flight INSERT -> it publishes its row to memtable and drops `slot.writer`
+        // -> key purge acquires `slot.edit` and zeroizes the newly published row!
+        ins_release.send(()).unwrap();
+        assert_eq!(inserter.join().unwrap(), 1);
+        purge_done_rx
+            .recv_timeout(HANG)
+            .expect("try_purge_memtables_for_key must complete after in-flight INSERT finishes");
+        purger.join().unwrap();
+
+        let secret_err = store
+            .scan_rows("secret_t", false)
+            .expect_err("row published by in-flight INSERT must be cryptographically shredded, never readable in plaintext");
+        assert!(
+            secret_err.to_string().contains("cryptographically shredded"),
+            "unexpected error after concurrent key purge: {secret_err}"
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn pgm_indexed_segments(store: &CustomTableStore, table: &str) -> usize {
+        store
+            .tables
+            .get(table)
+            .unwrap()
+            .segments
+            .iter()
+            .filter(|s| s.pgm_index.is_some())
+            .count()
+    }
+
+    #[test]
+    fn set_key_ring_pgm_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("set_key_ring_pgm");
+        let kr = KeyRing::new(1, [42u8; 32]);
+        let store = Arc::new(CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap());
+        store.create_table(id_schema("a"), false).unwrap();
+        store.create_table(id_schema("b"), false).unwrap();
+
+        let n = CTSEG_PGM_MIN_ROWS;
+        let ids: Vec<i64> = (0..n as i64).collect();
+        store
+            .ingest_columnar_segment_no_wal(
+                "a",
+                n,
+                vec![("id".into(), BulkColumnInput::Int64 { values: ids, null_bm: None })],
+            )
+            .unwrap();
+        assert_eq!(pgm_indexed_segments(&store, "a"), 1);
+        store.insert_rows("b", vec![id_row(1)]).unwrap();
+
+        // Clear the loaded in-memory PGM handle so `set_key_ring` must reload & decrypt it from disk.
+        {
+            let lease = store.tables.lease("a", false).unwrap();
+            let mut edit = lease.edit("a").unwrap();
+            for seg in &mut edit.segments {
+                seg.pgm_index = None;
+            }
+        }
+        assert_eq!(pgm_indexed_segments(&store, "a"), 0);
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let kr_clone = kr.clone();
+        let rekey = thread::spawn(move || {
+            SET_KEY_RING_PGM_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.set_key_ring(Some(kr_clone));
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "b", 2);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        rekey.join().unwrap();
+
+        assert_eq!(pgm_indexed_segments(&store, "a"), 1);
+        assert_eq!(store.scan_rows("b", false).unwrap().len(), 2);
+        drop(store);
+        let reopened = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
+        assert_eq!(pgm_indexed_segments(&reopened, "a"), 1);
+        assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_to_tde_key_ring_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("tde_upgrade");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("a"), false).unwrap();
+        store.create_table(id_schema("b"), false).unwrap();
+        store.insert_rows("a", vec![id_row(1), id_row(2)]).unwrap();
+        store.insert_rows("b", vec![id_row(10)]).unwrap();
+        store.flush_all().unwrap();
+
+        let kr = KeyRing::new(1, [77u8; 32]);
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let kr_for_upgrade = kr.clone();
+        let upgrader = thread::spawn(move || {
+            TDE_UPGRADE_REWRITE_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.upgrade_to_tde_key_ring(move || Ok(kr_for_upgrade)).unwrap()
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "b", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        let _ = upgrader.join().unwrap();
+
+        assert!(!has_temp_staging_dirs(&dir));
+        assert_eq!(store.scan_rows("a", false).unwrap().len(), 2);
+        assert_eq!(store.scan_rows("b", false).unwrap().len(), 2);
+        for tbl in ["a", "b"] {
+            for part in store.check_table(tbl).unwrap() {
+                assert!(part.passed, "{tbl}/{}: {}", part.part_name, part.message);
+            }
+        }
+        drop(store);
+
+        assert!(
+            CustomTableStore::open(&dir).is_err(),
+            "reopening an upgraded TDE store without a master key ring must fail closed"
+        );
+        let reopened = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
+        assert_eq!(reopened.scan_rows("a", false).unwrap().len(), 2);
+        let b_ids: Vec<i64> = reopened
+            .scan_rows("b", false)
+            .unwrap()
+            .into_iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(b_ids, vec![10, 11]);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_consistent_snapshot_lock_preflush_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("snapshot_lock");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("a"), false).unwrap();
+        store.create_table(id_schema("b"), false).unwrap();
+        // Leave rows unflushed in memtable so Phase 1 pre-flush runs disk I/O.
+        store.insert_rows("a", vec![id_row(1), id_row(2)]).unwrap();
+        store.insert_rows("b", vec![id_row(10)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (p2_cat_entered, p2_cat_wait) = mpsc::channel();
+        let (p2_cat_release, p2_cat_resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let snap_thread = thread::spawn(move || {
+            SNAPSHOT_LOCK_PREFLUSH_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            SNAPSHOT_LOCK_PHASE2_CATALOG_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    p2_cat_entered.send(()).unwrap();
+                    p2_cat_resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            let s_inner = Arc::clone(&s);
+            s.with_consistent_snapshot_lock(move || {
+                assert!(
+                    !s_inner.tables.maintenance_locked(),
+                    "snapshot callback must not hold whole-store maintenance write lock"
+                );
+                Ok(42usize)
+            })
+            .unwrap()
+        });
+
+        // 1. Paused inside Phase 1 pre-flush I/O: unrelated INSERT + SELECT on `b` complete!
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "b", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        // Phase 2 catalog hook fires unconditionally: verify unrelated INSERT + SELECT on `b`!
+        p2_cat_wait.recv_timeout(HANG).unwrap();
+        let cat_rows = assert_unrelated_rw_completes(&store, "b", 111);
+        assert_eq!(cat_rows, 3);
+        p2_cat_release.send(()).unwrap();
+        assert_eq!(snap_thread.join().unwrap(), 42);
+
+        // 2. Deterministic Phase 2 straggler segment flush I/O pause test:
+        //    Flush all tables first so BOTH `a` and `b` have empty memtables entering Phase 1;
+        //    `SNAPSHOT_LOCK_PREFLUSH_IO` then fires strictly AFTER Phase 1's `flush_all` finishes
+        //    and BEFORE Phase 2 starts. Inserting straggler row `3` into `a` there guarantees
+        //    deterministically (independent of HashMap order) that Phase 2 runs `slot.rewrite`
+        //    on `a` and pauses inside `SNAPSHOT_LOCK_PHASE2_FLUSH_IO`! While paused inside Phase
+        //    2's straggler flush I/O for `a`, BOTH INSERT and SELECT on unrelated table `b` MUST
+        //    complete without blocking!
+        store.flush_all().unwrap();
+        let (p1b_entered, p1b_wait) = mpsc::channel();
+        let (p1b_release, p1b_resume) = mpsc::channel();
+        let (p2a_entered, p2a_wait) = mpsc::channel();
+        let (p2a_release, p2a_resume) = mpsc::channel();
+        let s_p2 = Arc::clone(&store);
+        let p2_thread = thread::spawn(move || {
+            SNAPSHOT_LOCK_PREFLUSH_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    p1b_entered.send(()).unwrap();
+                    p1b_resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            SNAPSHOT_LOCK_PHASE2_FLUSH_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    p2a_entered.send(()).unwrap();
+                    p2a_resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s_p2.with_consistent_snapshot_lock(|| Ok(99usize)).unwrap()
+        });
+        p1b_wait.recv_timeout(HANG).unwrap();
+        // Phase 1 already passed empty `a` and is paused on `b`; insert straggler row into `a`.
+        store.insert_rows("a", vec![id_row(3)]).unwrap();
+        p1b_release.send(()).unwrap();
+
+        // Phase 2 now flushes straggler `a` and pauses inside `SNAPSHOT_LOCK_PHASE2_FLUSH_IO`.
+        p2a_wait.recv_timeout(HANG).unwrap();
+        let p2_rows = assert_unrelated_rw_completes(&store, "b", 112);
+        assert_eq!(p2_rows, 4);
+        p2a_release.send(()).unwrap();
+        assert_eq!(p2_thread.join().unwrap(), 99);
+
+        // 3. Also verify BOTH INSERT and SELECT on an unrelated table complete while paused inside
+        // the snapshot callback `f()` itself!
+        let (cb_entered, cb_wait) = mpsc::channel();
+        let (cb_release, cb_resume) = mpsc::channel();
+        let s2 = Arc::clone(&store);
+        let cb_thread = thread::spawn(move || {
+            s2.with_consistent_snapshot_lock(move || {
+                cb_entered.send(()).unwrap();
+                cb_resume.recv_timeout(HANG + HANG).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        cb_wait.recv_timeout(HANG).unwrap();
+        let cb_rows = assert_unrelated_rw_completes(&store, "b", 12);
+        assert_eq!(cb_rows, 5);
+        // Concurrent compaction must NOT publish new segments or rewrite `manifest.json` while
+        // the backup callback `f()` is paused, then completes once `f()` finishes.
+        let (comp_done_tx, comp_done_rx) = mpsc::channel();
+        let s3 = Arc::clone(&store);
+        let comp_thread = thread::spawn(move || {
+            s3.compact_table("a").unwrap();
+            let _ = comp_done_tx.send(());
+        });
+        assert!(
+            comp_done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "compact_table must wait until with_consistent_snapshot_lock finishes"
+        );
+        cb_release.send(()).unwrap();
+        cb_thread.join().unwrap();
+        comp_done_rx
+            .recv_timeout(HANG)
+            .expect("compact_table should finish after backup callback releases");
+        comp_thread.join().unwrap();
+
+        drop(store);
+        let reopened = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(reopened.scan_rows("a", false).unwrap().len(), 3);
+        assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 5);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_to_tde_key_ring_completes_under_continuous_write_load_without_conflict() {
+        let dir = scratch_dir("tde_upgrade_write_load");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("hot"), false).unwrap();
+        store.insert_rows("hot", vec![id_row(0)]).unwrap();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let s_w = Arc::clone(&store);
+        let writer = thread::spawn(move || {
+            let mut n = 1i64;
+            while !stop_w.load(AtomicOrdering::Relaxed) {
+                let _ = s_w.insert_rows("hot", vec![id_row(n)]);
+                n += 1;
+            }
+            n - 1
+        });
+        thread::sleep(Duration::from_millis(15));
+        let kr = KeyRing::new(1, [88u8; 32]);
+        let kr_c = kr.clone();
+        store
+            .upgrade_to_tde_key_ring(move || Ok(kr_c))
+            .expect("TDE upgrade must complete under continuous write load rather than returning Conflict");
+        stop.store(true, AtomicOrdering::Relaxed);
+        let written = writer.join().unwrap();
+        assert!(written >= 1);
+        assert!(!store.scan_rows("hot", false).unwrap().is_empty());
+        drop(store);
+        let reopened = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
+        assert!(!reopened.scan_rows("hot", false).unwrap().is_empty());
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_swap_guard_restores_originals_on_mid_swap_rename_error() {
+        let dir = scratch_dir("swap_rollback");
+        let live_a = dir.join("tbl_a");
+        let live_b = dir.join("tbl_b");
+        let stage_a = dir.join("stage_a");
+        let missing_stage_b = dir.join("stage_b_missing");
+        let trash_dir = dir.join("trash");
+        fs::create_dir_all(&live_a).unwrap();
+        fs::create_dir_all(&live_b).unwrap();
+        fs::create_dir_all(&stage_a).unwrap();
+        fs::create_dir_all(&trash_dir).unwrap();
+        fs::write(live_a.join("orig.txt"), b"original-a").unwrap();
+        fs::write(live_b.join("orig.txt"), b"original-b").unwrap();
+        fs::write(stage_a.join("new.txt"), b"staged-a").unwrap();
+
+        let err = (|| -> Result<()> {
+            let mut guard = RollbackSwapGuard::new(trash_dir.clone());
+            guard.move_aside(&live_a, "old_0")?;
+            guard.install_from(&stage_a, &live_a)?;
+            guard.move_aside(&live_b, "old_1")?;
+            // Fails because `missing_stage_b` does not exist; guard drops uncommitted and must roll back!
+            guard.install_from(&missing_stage_b, &live_b)?;
+            guard.commit();
+            Ok(())
+        })();
+        assert!(err.is_err());
+        assert_eq!(fs::read(live_a.join("orig.txt")).unwrap(), b"original-a");
+        assert!(!live_a.join("new.txt").exists());
+        assert_eq!(fs::read(live_b.join("orig.txt")).unwrap(), b"original-b");
+        assert_eq!(fs::read(stage_a.join("new.txt")).unwrap(), b"staged-a");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_state_bytes_staging_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("import_state");
+        let src = CustomTableStore::open(dir.join("src")).unwrap();
+        src.create_table(id_schema("imported_tbl"), false).unwrap();
+        src.insert_rows("imported_tbl", vec![id_row(100), id_row(200)])
+            .unwrap();
+        let bytes = src.export_state_bytes().unwrap();
+        drop(src);
+
+        let dst_dir = dir.join("dst");
+        let dst = Arc::new(CustomTableStore::open(&dst_dir).unwrap());
+        dst.create_table(id_schema("other"), false).unwrap();
+        dst.insert_rows("other", vec![id_row(1)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let d = Arc::clone(&dst);
+        let importer = thread::spawn(move || {
+            IMPORT_STATE_STAGE_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            d.import_state_bytes(&bytes).unwrap();
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&dst, "other", 2);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        importer.join().unwrap();
+
+        assert!(!has_temp_staging_dirs(&dst_dir));
+        assert!(dst.tables.lookup("other", false).unwrap().is_none());
+        assert_eq!(dst.scan_rows("imported_tbl", false).unwrap().len(), 2);
+        drop(dst);
+        let reopened = CustomTableStore::open(&dst_dir).unwrap();
+        assert_eq!(reopened.scan_rows("imported_tbl", false).unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_snapshot_chunk_reset_staging_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("import_chunk_reset");
+        let src = CustomTableStore::open(dir.join("src")).unwrap();
+        src.create_table(id_schema("imported_tbl"), false).unwrap();
+        src.insert_rows("imported_tbl", vec![id_row(100), id_row(200)])
+            .unwrap();
+        let mut chunks = Vec::new();
+        src.stream_snapshot_chunks(64 * 1024, |c| {
+            chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+        assert!(chunks.len() >= 2);
+        drop(src);
+
+        let dst_dir = dir.join("dst");
+        let dst = Arc::new(CustomTableStore::open(&dst_dir).unwrap());
+        dst.create_table(id_schema("other"), false).unwrap();
+        dst.insert_rows("other", vec![id_row(1)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let d = Arc::clone(&dst);
+        let reset_chunk = chunks[0].clone();
+        let importer = thread::spawn(move || {
+            IMPORT_CHUNK_RESET_STAGE_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            d.import_snapshot_chunk_bytes(reset_chunk.as_bytes())
+                .unwrap();
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&dst, "other", 2);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        importer.join().unwrap();
+
+        for chunk in &chunks[1..] {
+            dst.import_snapshot_chunk_bytes(chunk.as_bytes()).unwrap();
+        }
+        assert!(!has_temp_staging_dirs(&dst_dir));
+        assert!(dst.tables.lookup("other", false).unwrap().is_none());
+        assert_eq!(dst.scan_rows("imported_tbl", false).unwrap().len(), 2);
+        drop(dst);
+        let reopened = CustomTableStore::open(&dst_dir).unwrap();
+        assert_eq!(reopened.scan_rows("imported_tbl", false).unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_unrecorded_flushes_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("record_unrecorded");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("a"), false).unwrap();
+        store.create_table(id_schema("b"), false).unwrap();
+        store.insert_rows("a", vec![id_row(1), id_row(2)]).unwrap();
+        store.flush_table("a").unwrap();
+        store.insert_rows("b", vec![id_row(10)]).unwrap();
+
+        // Simulate a flushed table whose catalog entry has not yet recorded its flushed sequence.
+        {
+            let lease = store.tables.lease("a", false).unwrap();
+            let mut edit = lease.edit("a").unwrap();
+            edit.catalog_records_flush = false;
+        }
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let recorder = thread::spawn(move || {
+            RECORD_UNRECORDED_FLUSH_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.record_unrecorded_flushes();
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "b", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        recorder.join().unwrap();
+
+        assert!(store.tables.get("a").unwrap().catalog_records_flush);
+        assert_eq!(store.catalog_log.pending_count(), 0);
+        drop(store);
+        let reopened = CustomTableStore::open(&dir).unwrap();
+        assert!(reopened.tables.get("a").unwrap().catalog_records_flush);
+        assert_eq!(reopened.scan_rows("a", false).unwrap().len(), 2);
+        assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

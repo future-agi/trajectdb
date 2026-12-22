@@ -23,10 +23,10 @@ use trajectdb::crypto::aead::KeyRing;
 use trajectdb::crypto::crc32c::crc32c;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::streaming::kafka_nats::{
-    KAFKA_API_FETCH, KAFKA_API_LIST_OFFSETS, KAFKA_API_OFFSET_COMMIT, KAFKA_API_OFFSET_FETCH,
-    KAFKA_OFFSET_LATEST, KafkaWireReader, KafkaWireWriter, MAX_KAFKA_DECOMPRESSED_BATCH_BYTES,
-    MAX_KAFKA_FRAME_BYTES, OFFSET_STORE_MAGIC, PayloadFormat, StreamSourceCatalog, StreamSourceDef,
-    StreamSourceKind,
+    KAFKA_API_FETCH, KAFKA_API_FIND_COORDINATOR, KAFKA_API_LIST_OFFSETS, KAFKA_API_OFFSET_COMMIT,
+    KAFKA_API_OFFSET_FETCH, KAFKA_OFFSET_LATEST, KafkaWireReader, KafkaWireWriter,
+    MAX_KAFKA_DECOMPRESSED_BATCH_BYTES, MAX_KAFKA_FRAME_BYTES, OFFSET_STORE_MAGIC, PayloadFormat,
+    StreamSourceCatalog, StreamSourceDef, StreamSourceKind,
 };
 use trajectdb::streaming::save_sealed_envelope;
 
@@ -215,7 +215,9 @@ impl MockKafkaBroker {
     fn spawn(topic: String, batches: Vec<MockKafkaBatch>, high_watermark: i64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let local_addr = listener.local_addr().unwrap();
+        let addr = local_addr.to_string();
+        let local_port = local_addr.port() as i32;
         let committed = Arc::new(AtomicI64::new(-1));
         let fetch_calls = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -261,6 +263,13 @@ impl MockKafkaBroker {
                             let mut w = KafkaWireWriter::new();
                             w.write_i32(corr_id);
                             match api_key {
+                                KAFKA_API_FIND_COORDINATOR => {
+                                    let _group = r.read_string().unwrap_or_default();
+                                    w.write_i16(0);
+                                    w.write_i32(1);
+                                    let _ = w.write_string("127.0.0.1");
+                                    w.write_i32(local_port);
+                                }
                                 KAFKA_API_OFFSET_FETCH => {
                                     w.write_i32(1);
                                     let _ = w.write_string(&topic);

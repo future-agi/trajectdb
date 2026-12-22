@@ -624,3 +624,350 @@ fn tra426_stats_unchanged_across_reopen_flush_and_second_reopen() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lww_absent_key_and_soft_deleted_floors_survive_graceful_flush_and_reopen() {
+    let dir = make_temp_dir("graceful_flush_floor");
+    let (absent_tid, absent_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (live_tid, live_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (soft_tid, soft_sid) = (TraceId::new_random(), SpanId::new_random());
+    {
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        // Seed one live span and one span that will be soft-deleted in a flushed segment.
+        assert_eq!(
+            db.ingest_spans_lww(vec![
+                lww_span(live_tid, live_sid, "keep_live", 1, false),
+                lww_span(soft_tid, soft_sid, "soft_v5", 5, false),
+            ])
+            .unwrap(),
+            2
+        );
+        db.flush().unwrap();
+        // Absent-key LWW delete and soft-delete on a plain store (no span MVs or rollups),
+        // followed by a graceful flush that advances the WAL checkpoint past both tombstones.
+        assert_eq!(
+            db.ingest_spans_lww(vec![
+                lww_span(absent_tid, absent_sid, "absent_v10_del", 10, true),
+                lww_span(soft_tid, soft_sid, "soft_v12_del", 12, true),
+            ])
+            .unwrap(),
+            2
+        );
+        // Trigger another live write + graceful flush so WAL segments containing the tombstones
+        // are checkpointed and pruned, matching a graceful SIGTERM shutdown.
+        assert_eq!(
+            db.ingest_spans_lww(vec![lww_span(live_tid, live_sid, "keep_live_v2", 2, false)])
+                .unwrap(),
+            1
+        );
+        db.flush().unwrap();
+    }
+
+    let db = TrajectDb::open(cfg(&dir)).unwrap();
+    assert_eq!(names_for_trace(&db, live_tid), vec!["keep_live_v2".to_string()]);
+    assert!(names_for_trace(&db, absent_tid).is_empty());
+    assert!(names_for_trace(&db, soft_tid).is_empty());
+    assert_eq!(
+        db.ingest_spans_lww(vec![
+            lww_span(absent_tid, absent_sid, "absent_v9_stale", 9, false),
+            lww_span(absent_tid, absent_sid, "absent_v10_stale", 10, false),
+            lww_span(soft_tid, soft_sid, "soft_v11_stale", 11, false),
+        ])
+        .unwrap(),
+        0,
+        "stale live writes at or below flushed delete floors must stay rejected after graceful flush + reopen"
+    );
+    assert!(names_for_trace(&db, absent_tid).is_empty());
+    assert!(names_for_trace(&db, soft_tid).is_empty());
+
+    // Strictly higher live versions supersede the persisted delete floors cleanly.
+    assert_eq!(
+        db.ingest_spans_lww(vec![
+            lww_span(absent_tid, absent_sid, "absent_v11_live", 11, false),
+            lww_span(soft_tid, soft_sid, "soft_v13_live", 13, false),
+        ])
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        names_for_trace(&db, absent_tid),
+        vec!["absent_v11_live".to_string()]
+    );
+    assert_eq!(
+        names_for_trace(&db, soft_tid),
+        vec!["soft_v13_live".to_string()]
+    );
+    db.flush().unwrap();
+    drop(db);
+
+    // Reopen again: superseded delete floors must not hide the newer live spans.
+    let db2 = TrajectDb::open(cfg(&dir)).unwrap();
+    assert_eq!(
+        names_for_trace(&db2, absent_tid),
+        vec!["absent_v11_live".to_string()]
+    );
+    assert_eq!(
+        names_for_trace(&db2, soft_tid),
+        vec!["soft_v13_live".to_string()]
+    );
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lww_winning_delete_replicates_to_http_follower_without_views() {
+    let leader_dir = make_temp_dir("http_leader");
+    let follower_dir = make_temp_dir("http_follower");
+    let leader = TrajectDb::open(cfg(&leader_dir)).unwrap();
+    let follower = TrajectDb::open(cfg(&follower_dir)).unwrap();
+
+    let (k_tid, k_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (live_tid, live_sid) = (TraceId::new_random(), SpanId::new_random());
+    assert_eq!(
+        leader
+            .ingest_spans_lww(vec![
+                lww_span(k_tid, k_sid, "k_v19", 19, false),
+                lww_span(live_tid, live_sid, "live_v1", 1, false),
+            ])
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        leader
+            .ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v20_deleted", 20, true)])
+            .unwrap(),
+        1
+    );
+
+    let http_srv = trajectdb::server::http::spawn_server(leader.clone(), "127.0.0.1:0", 2)
+        .expect("spawn http");
+    let url = format!("http://{}", http_srv.addr);
+    let applied = follower.replicate_from_leader(&url).unwrap();
+    assert!(applied >= 3);
+    assert!(
+        names_for_trace(&follower, k_tid).is_empty(),
+        "HTTP follower must hide LWW-deleted span on a plain store"
+    );
+    assert_eq!(
+        names_for_trace(&follower, live_tid),
+        vec!["live_v1".to_string()]
+    );
+    // Follower flushes and reopens: delete floor stays durable.
+    follower.flush().unwrap();
+    drop(follower);
+    http_srv.stop();
+
+    let follower2 = TrajectDb::open(cfg(&follower_dir)).unwrap();
+    assert!(names_for_trace(&follower2, k_tid).is_empty());
+    assert_eq!(
+        follower2
+            .ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v19_stale", 19, false)])
+            .unwrap(),
+        0,
+        "HTTP follower must keep the delete floor across flush + reopen"
+    );
+    drop(follower2);
+    drop(leader);
+    let _ = fs::remove_dir_all(&leader_dir);
+    let _ = fs::remove_dir_all(&follower_dir);
+}
+
+#[test]
+fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn query_pairs(db: &TrajectDb, sql: &str) -> Vec<(String, String)> {
+        db.query(sql)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap_or("").to_string(),
+                    r[1].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    let root = make_temp_dir("seeds_101_follower_pitr");
+    let base_seed: u64 = 1_592_590_336;
+    let mut distinct_schedules: std::collections::HashSet<Vec<(usize, u64, bool)>> =
+        std::collections::HashSet::new();
+    for offset in 0u64..=100 {
+        let seed = base_seed + offset;
+        let mut rng = seed;
+        let seed_dir = root.join(format!("s_{offset}"));
+        let leader_dir = seed_dir.join("leader");
+        let follower_dir = seed_dir.join("follower");
+        let pitr_dir = seed_dir.join("pitr");
+        fs::create_dir_all(&leader_dir).unwrap();
+        fs::create_dir_all(&follower_dir).unwrap();
+
+        let leader = TrajectDb::open(cfg(&leader_dir)).unwrap();
+        let follower = TrajectDb::open(cfg(&follower_dir)).unwrap();
+
+        let keys: Vec<(TraceId, SpanId, String)> = (0u8..10)
+            .map(|i| {
+                (
+                    TraceId::from_hex(&format!("{:032x}", (i as u128) + 1)).unwrap(),
+                    SpanId::from_hex(&format!("{:016x}", (i as u64) + 1)).unwrap(),
+                    format!("k{i:02}"),
+                )
+            })
+            .collect();
+
+        let mut ops: Vec<(usize, u64, bool, Span)> = Vec::new();
+        for (idx, (tid, sid, kname)) in keys.iter().enumerate() {
+            // Pin `k08`'s exact out-of-order tombstone sequence (v10 live, v20 delete, v18 delete,
+            // v19 live) OUTSIDE the Fisher-Yates shuffle on the named base seed (`offset == 0`) so
+            // its literal arrival order is deterministically exercised across separate batches.
+            if offset == 0 && idx == 8 {
+                continue;
+            }
+            let n_writes = 2 + (splitmix64(&mut rng) % 4) as usize;
+            for _ in 0..n_writes {
+                let ver = 1 + (splitmix64(&mut rng) % 25);
+                let is_del = splitmix64(&mut rng).is_multiple_of(3);
+                let label = format!("{kname}_v{ver}");
+                let mut sp = lww_span(*tid, *sid, &label, ver, is_del);
+                sp.start_ns = 1_700_000_000_000_000_000 + (idx as u64) * 1_000 + ver;
+                sp.end_ns = sp.start_ns + 1;
+                ops.push((idx, ver, is_del, sp));
+            }
+        }
+        // Deterministic Fisher-Yates shuffle.
+        for i in (1..ops.len()).rev() {
+            let j = (splitmix64(&mut rng) as usize) % (i + 1);
+            ops.swap(i, j);
+        }
+        let sig: Vec<(usize, u64, bool)> = ops.iter().map(|&(i, v, d, _)| (i, v, d)).collect();
+        distinct_schedules.insert(sig);
+
+        // On the base seed (`offset == 0`), ingest `k08`'s four writes in exact literal order
+        // (`v10 live`, `v20 delete`, `v18 delete`, `v19 live`) as separate batches outside the shuffle.
+        if offset == 0 {
+            let (tid, sid, kname) = &keys[8];
+            for (ver, is_del) in [(10u64, false), (20, true), (18, true), (19, false)] {
+                let label = format!("{kname}_v{ver}");
+                let mut sp = lww_span(*tid, *sid, &label, ver, is_del);
+                sp.start_ns = 1_700_000_000_000_000_000 + 8 * 1_000 + ver;
+                sp.end_ns = sp.start_ns + 1;
+                leader.ingest_spans_lww(vec![sp]).unwrap();
+            }
+        }
+
+        // Ingest in shuffled batches of 1..=4, occasionally flushing mid-run on some seeds.
+        let mut pos = 0usize;
+        let mut flushed_mid = false;
+        while pos < ops.len() {
+            let batch_len = (1 + (splitmix64(&mut rng) % 4) as usize).min(ops.len() - pos);
+            let batch: Vec<Span> = ops[pos..pos + batch_len]
+                .iter()
+                .map(|(_, _, _, sp)| sp.clone())
+                .collect();
+            leader.ingest_spans_lww(batch).unwrap();
+            pos += batch_len;
+            if offset % 10 == 0 && !flushed_mid && pos >= ops.len() / 2 {
+                leader.flush().unwrap();
+                flushed_mid = true;
+            }
+        }
+
+        let wal_entries = leader.wal_entries_since(0, 100_000).unwrap();
+        follower.apply_replicated_wal_entries(wal_entries).unwrap();
+
+        let target_lsn = leader.stats().unwrap().last_lsn;
+        TrajectDb::restore_point_in_time_with_keyring(&leader_dir, &pitr_dir, target_lsn, None)
+            .expect("PITR restore");
+        let restored = TrajectDb::open(cfg(&pitr_dir)).unwrap();
+
+        for sql in [
+            "SELECT span_id, name FROM spans ORDER BY span_id",
+            "SELECT span_id, name FROM spans ORDER BY span_id LIMIT 4",
+        ] {
+            let l_rows = query_pairs(&leader, sql);
+            let f_rows = query_pairs(&follower, sql);
+            let p_rows = query_pairs(&restored, sql);
+            assert_eq!(
+                f_rows, l_rows,
+                "seed {seed} follower mismatch for `{sql}`"
+            );
+            assert_eq!(
+                p_rows, l_rows,
+                "seed {seed} PITR mismatch for `{sql}`"
+            );
+        }
+        if offset == 0 {
+            let k08_hex = keys[8].1.to_hex();
+            let k08_rows = query_pairs(
+                &leader,
+                &format!("SELECT span_id, name FROM spans WHERE span_id = '{k08_hex}'"),
+            );
+            assert!(
+                k08_rows.is_empty(),
+                "k08 (v10 live, v20 del, v18 del, v19 live) must stay deleted: {k08_rows:?}"
+            );
+        }
+
+        drop(restored);
+        drop(follower);
+        drop(leader);
+        let _ = fs::remove_dir_all(&seed_dir);
+    }
+    assert_eq!(
+        distinct_schedules.len(),
+        101,
+        "all 101 seeds must produce distinct schedules"
+    );
+
+    // Span MV + rollup view integration check: delete retracts cleanly and counts stay exact.
+    let mv_dir = root.join("span_mv_and_rollup");
+    {
+        let db = TrajectDb::open(cfg(&mv_dir)).unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_model_cnt ENGINE = AggregatingMergeTree ORDER BY model AS \
+             SELECT model, countState() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        db.query(
+            "CREATE ROLLUP VIEW rollup_model_cnt BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)",
+        )
+        .unwrap();
+        let (t1, s1) = (TraceId::new_random(), SpanId::new_random());
+        let (t2, s2) = (TraceId::new_random(), SpanId::new_random());
+        let mut a = lww_span(t1, s1, "a_v1", 1, false);
+        a.model = "gpt-4o".into();
+        a.cost_usd = 2.0;
+        let mut b = lww_span(t2, s2, "b_v1", 1, false);
+        b.model = "gpt-4o".into();
+        b.cost_usd = 3.0;
+        db.ingest_spans_lww(vec![a, b]).unwrap();
+        let mut b_del = lww_span(t2, s2, "b_v2_del", 2, true);
+        b_del.model = "gpt-4o".into();
+        db.ingest_spans_lww(vec![b_del]).unwrap();
+        let mv_rows = db
+            .query("SELECT model, countMerge(cnt) FROM mv_model_cnt GROUP BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            mv_rows,
+            vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]],
+            "span MV must retract deleted span exactly once"
+        );
+        let (rollup_cnt, rollup_sum) = query_rollup_count_sum(&db, "rollup_model_cnt");
+        assert_eq!(rollup_cnt, 1, "rollup view must retract deleted span count");
+        assert!(
+            (rollup_sum - 2.0).abs() < 1e-9,
+            "rollup view must retract deleted span cost_usd, got {rollup_sum}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

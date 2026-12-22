@@ -218,7 +218,9 @@ fn spawn_mock_kafka_broker(
 ) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
+    let local_addr = listener.local_addr().unwrap();
+    let addr = local_addr.to_string();
+    let local_port = i32::from(local_addr.port());
     let handle = thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
             match listener.accept() {
@@ -244,6 +246,14 @@ fn spawn_mock_kafka_broker(
                         let mut w = KafkaWireWriter::new();
                         w.write_i32(corr_id);
                         match api_key {
+                            10 => {
+                                // FindCoordinator v0
+                                let _group = r.read_string().unwrap();
+                                w.write_i16(0);
+                                w.write_i32(1);
+                                w.write_string("127.0.0.1").unwrap();
+                                w.write_i32(local_port);
+                            }
                             9 => {
                                 // OffsetFetch v1
                                 let _group = r.read_string().unwrap();

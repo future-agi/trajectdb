@@ -381,6 +381,10 @@ impl HnswIndex {
         self.dim
     }
 
+    pub fn live_ids(&self) -> impl Iterator<Item = (TraceId, SpanId)> + '_ {
+        self.lookup.keys().copied()
+    }
+
     /// Retrieve the bit-exact full-precision `f32` vector for `node_id` if stored.
     /// Returns `None` for legacy v1/v2 `.thnsw` nodes that predate `TV01` lossless persistence.
     pub fn get_exact_vector(&self, node_id: u32) -> Option<&[f32]> {
@@ -559,6 +563,13 @@ impl HnswIndex {
             return self.search_rabitq_full_scan(&query, qr, k, live_len);
         }
 
+        // Exact scan for small graphs where RaBitQ is not active (e.g. low-dimensional
+        // explicit embedding partitions or non-cosine metrics): guarantees 100% recall
+        // and exact full-precision distances even after many updates or deletions.
+        if q_rabitq.is_none() && self.nodes.len() <= 32_768 {
+            return self.search_linear_full_scan(&query, k);
+        }
+
         let mut curr_dist = self.dist_to_node(&query, curr_ep);
 
         for lc in (1..=self.max_level).rev() {
@@ -655,7 +666,7 @@ impl HnswIndex {
         let mut reranked: Vec<Candidate> = shortlist
             .into_iter()
             .map(|(_, id)| Candidate {
-                dist: OrdF32(self.dist_to_node(query, id)),
+                dist: OrdF32(self.exact_dist_to_node(query, id)),
                 id,
             })
             .collect();
@@ -674,7 +685,7 @@ impl HnswIndex {
             if self.is_excluded_from_search(id) {
                 continue;
             }
-            let d = self.dist_to_node(query, id);
+            let d = self.exact_dist_to_node(query, id);
             if best.len() < k {
                 best.push(Candidate { dist: OrdF32(d), id });
             } else if let Some(worst) = best.peek()
@@ -825,6 +836,33 @@ impl HnswIndex {
     fn dist_to_node(&self, query: &[f32], node_id: u32) -> f32 {
         let target = &self.nodes[node_id as usize].vector;
         distance_sq8(query, target, self.metric)
+    }
+
+    fn exact_dist_to_node(&self, query: &[f32], node_id: u32) -> f32 {
+        let Some(raw) = self.get_exact_vector(node_id) else {
+            return self.dist_to_node(query, node_id);
+        };
+        match self.metric {
+            DistanceMetric::Cosine => {
+                let sim = cosine_similarity(query, raw);
+                (1.0 - sim).max(0.0)
+            }
+            DistanceMetric::L2 => {
+                let mut sum = 0.0f32;
+                for (&a, &b) in query.iter().zip(raw.iter()) {
+                    let d = a - b;
+                    sum += d * d;
+                }
+                sum.sqrt()
+            }
+            DistanceMetric::Dot => {
+                let mut dot = 0.0f32;
+                for (&a, &b) in query.iter().zip(raw.iter()) {
+                    dot += a * b;
+                }
+                -dot
+            }
+        }
     }
 
     /// Serialize HNSW graph to `.thnsw` (v3 `THN3`) bytes in RAM with LZ4 graph + optional

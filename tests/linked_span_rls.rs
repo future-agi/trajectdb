@@ -550,3 +550,433 @@ fn null_literal_policy_never_matches_missing_or_null_project() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn snapshot_materialized_view_enforces_spans_rls() -> Result<()> {
+    use std::collections::HashSet;
+    use trajectdb::cluster::apply_level::{
+        ApplyLevelScope, LEVEL_MV_SNAPSHOT_RLS, replicated_apply_below,
+    };
+    use trajectdb::error::DbError;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let dir = Dir::default();
+    let db_path = dir.0.join("db");
+    {
+        let db = TrajectDb::open(DbConfig::new(&db_path))?;
+        let tid_a = TraceId([0x11; 16]);
+        let tid_b = TraceId([0x22; 16]);
+
+        let mut sp_a = span(tid_a, 1, "tenantA");
+        sp_a.name = "span_a".into();
+        sp_a.model = "gpt-4o".into();
+
+        let mut sp_b = span(tid_b, 2, "tenantB");
+        sp_b.name = "span_b".into();
+        // Set `model` to match tenantA so an aliased `model AS project_id` projection would
+        // evaluate to `'tenantA'` if column provenance were not verified.
+        sp_b.model = "tenantA".into();
+
+        db.ingest_spans(vec![sp_a, sp_b])?;
+        db.flush()?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_mv_key'")?;
+        for sql in [
+            "CREATE ROLE tenant_a API_KEY 'tenant_a_key'",
+            "GRANT SELECT ON spans TO tenant_a",
+            "CREATE POLICY tenant_a_mv_policy ON spans FOR tenant_a USING (project_id = 'tenantA')",
+            "CREATE MATERIALIZED VIEW tenant_mv AS SELECT project_id, name FROM spans",
+            "GRANT SELECT ON tenant_mv TO tenant_a",
+            "CREATE MATERIALIZED VIEW hidden_mv AS SELECT name FROM spans",
+            "GRANT SELECT ON hidden_mv TO tenant_a",
+            "CREATE MATERIALIZED VIEW aliased_mv AS SELECT model AS project_id, name FROM spans",
+            "GRANT SELECT ON aliased_mv TO tenant_a",
+            "CREATE MATERIALIZED VIEW wild_mv AS SELECT * FROM spans",
+            "GRANT SELECT ON wild_mv TO tenant_a",
+            "CREATE MATERIALIZED VIEW grouped_mv AS SELECT project_id, count(*) AS cnt FROM spans GROUP BY project_id",
+            "GRANT SELECT ON grouped_mv TO tenant_a",
+            "CREATE MATERIALIZED VIEW ungrouped_mv AS SELECT count(*) AS cnt FROM spans",
+            "GRANT SELECT ON ungrouped_mv TO tenant_a",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        // Also register a non-superuser role with `can_admin = true` and a `spans` policy.
+        db.create_role(RoleDef {
+            role_name: "tenant_a_ops".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some("tenant_a_ops_key".into()),
+            created_ns: now_unix_nanos(),
+        })?;
+        db.query_as_role(
+            "CREATE POLICY tenant_a_ops_policy ON spans FOR tenant_a_ops USING (project_id = 'tenantA')",
+            Some("owner_su"),
+        )?;
+
+        let expected_row = vec![vec![
+            JsonValue::String("tenantA".into()),
+            JsonValue::String("span_a".into()),
+        ]];
+
+        // Direct `spans` read returns only tenantA.
+        let direct = db
+            .query_as_role(
+                "SELECT project_id, name FROM spans ORDER BY name",
+                Some("tenant_a"),
+            )?
+            .rows;
+        assert_eq!(direct, expected_row);
+
+        // Snapshot MV before and after REFRESH returns only tenantA.
+        for phase in ["before_refresh", "after_refresh"] {
+            if phase == "after_refresh" {
+                db.query_as_role("REFRESH MATERIALIZED VIEW tenant_mv", Some("owner_su"))?;
+                db.query_as_role("REFRESH MATERIALIZED VIEW wild_mv", Some("owner_su"))?;
+                db.query_as_role("REFRESH MATERIALIZED VIEW grouped_mv", Some("owner_su"))?;
+            }
+            for role in ["tenant_a", "tenant_a_ops"] {
+                let mv_rows = db
+                    .query_as_role(
+                        "SELECT project_id, name FROM tenant_mv ORDER BY name",
+                        Some(role),
+                    )?
+                    .rows;
+                assert_eq!(mv_rows, expected_row, "{phase} {role} tenant_mv");
+
+                let wild_rows = db
+                    .query_as_role(
+                        "SELECT project_id, name FROM wild_mv ORDER BY name",
+                        Some(role),
+                    )?
+                    .rows;
+                assert_eq!(wild_rows, expected_row, "{phase} {role} wild_mv");
+
+                let grouped_rows = db
+                    .query_as_role(
+                        "SELECT project_id, cnt FROM grouped_mv ORDER BY project_id",
+                        Some(role),
+                    )?
+                    .rows;
+                assert_eq!(
+                    grouped_rows,
+                    vec![vec![JsonValue::String("tenantA".into()), JsonValue::Int(1)]],
+                    "{phase} {role} grouped_mv"
+                );
+
+                for denied_view in ["hidden_mv", "aliased_mv", "ungrouped_mv"] {
+                    let err = db
+                        .query_as_role(&format!("SELECT * FROM {denied_view}"), Some(role))
+                        .expect_err("view without direct RLS column must be denied");
+                    assert!(
+                        matches!(err, DbError::PermissionDenied(_)),
+                        "{phase} {role} {denied_view}: expected PermissionDenied, got {err:?}"
+                    );
+                }
+            }
+        }
+
+        // Superuser sees both tenants.
+        let su_rows = db
+            .query_as_role(
+                "SELECT project_id, name FROM tenant_mv ORDER BY name",
+                Some("owner_su"),
+            )?
+            .rows;
+        assert_eq!(su_rows.len(), 2);
+
+        // Verify level-1 replicated apply parity vs level-2 enforcement with real MV reads:
+        // level 1 preserves the earlier permissive behavior, while level 2 fails closed.
+        {
+            let _lvl1 = ApplyLevelScope::enter(1);
+            assert!(replicated_apply_below(LEVEL_MV_SNAPSHOT_RLS));
+            let lvl1_rows = db
+                .query_as_role("SELECT * FROM hidden_mv", Some("tenant_a"))?
+                .rows;
+            assert_eq!(
+                lvl1_rows.len(),
+                2,
+                "level 1 replicated apply must preserve legacy un-filtered snapshot MV reads"
+            );
+        }
+        {
+            let _lvl2 = ApplyLevelScope::enter(2);
+            assert!(!replicated_apply_below(LEVEL_MV_SNAPSHOT_RLS));
+            let err = db
+                .query_as_role("SELECT * FROM hidden_mv", Some("tenant_a"))
+                .expect_err("level 2 must enforce snapshot MV RLS");
+            assert!(matches!(err, DbError::PermissionDenied(_)));
+        }
+    }
+
+    // Reopen database and confirm policy enforcement persists across restart.
+    let db = TrajectDb::open(DbConfig::new(&db_path))?;
+    let reopened = db
+        .query_as_role(
+            "SELECT project_id, name FROM tenant_mv ORDER BY name",
+            Some("tenant_a"),
+        )?
+        .rows;
+    assert_eq!(
+        reopened,
+        vec![vec![
+            JsonValue::String("tenantA".into()),
+            JsonValue::String("span_a".into()),
+        ]]
+    );
+    let err_reopen = db
+        .query_as_role("SELECT * FROM hidden_mv", Some("tenant_a"))
+        .expect_err("hidden_mv must remain denied after reopen");
+    assert!(matches!(err_reopen, DbError::PermissionDenied(_)));
+    let err_alias_reopen = db
+        .query_as_role("SELECT * FROM aliased_mv", Some("tenant_a"))
+        .expect_err("aliased_mv must remain denied after reopen");
+    assert!(matches!(err_alias_reopen, DbError::PermissionDenied(_)));
+
+    Ok(())
+}
+
+#[test]
+fn incremental_materialized_view_enforces_spans_and_scores_rls() -> Result<()> {
+    use std::collections::HashSet;
+    use trajectdb::error::DbError;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let dir = Dir::default();
+    let db_path = dir.0.join("db");
+    {
+        let db = TrajectDb::open(DbConfig::new(&db_path))?;
+        let tid_a = TraceId([0x31; 16]);
+        let tid_b = TraceId([0x32; 16]);
+
+        let mut sp_a = span(tid_a, 1, "tenantA");
+        sp_a.name = "span_a".into();
+        sp_a.model = "gpt-4o".into();
+
+        let mut sp_b = span(tid_b, 2, "tenantB");
+        sp_b.name = "span_b".into();
+        sp_b.model = "tenantA".into();
+
+        db.ingest_spans(vec![sp_a, sp_b])?;
+        db.put_scores(vec![
+            score(tid_a, Some(1), "score_a"),
+            score(tid_b, Some(2), "score_b"),
+        ])?;
+        db.flush()?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_inc_key'")?;
+        for sql in [
+            "CREATE ROLE tenant_a API_KEY 'tenant_a_inc_key'",
+            "GRANT SELECT ON spans TO tenant_a",
+            "GRANT SELECT ON scores TO tenant_a",
+            "CREATE POLICY tenant_a_inc_policy ON spans FOR tenant_a USING (project_id = 'tenantA')",
+            "CREATE MATERIALIZED VIEW span_agg TO span_agg_target POPULATE AS SELECT project_id, countState() AS cnt FROM spans GROUP BY project_id",
+            "GRANT SELECT ON span_agg TO tenant_a",
+            "GRANT SELECT ON span_agg_target TO tenant_a",
+            "CREATE MATERIALIZED VIEW span_no_rls TO span_no_rls_target POPULATE AS SELECT name, countState() AS cnt FROM spans GROUP BY name",
+            "GRANT SELECT ON span_no_rls TO tenant_a",
+            "GRANT SELECT ON span_no_rls_target TO tenant_a",
+            "CREATE MATERIALIZED VIEW span_alias_mv TO span_alias_target POPULATE AS SELECT model AS project_id, countState() AS cnt FROM spans GROUP BY project_id",
+            "GRANT SELECT ON span_alias_mv TO tenant_a",
+            "GRANT SELECT ON span_alias_target TO tenant_a",
+            "CREATE MATERIALIZED VIEW score_agg TO score_agg_target POPULATE AS SELECT name, countState() AS cnt FROM scores GROUP BY name",
+            "GRANT SELECT ON score_agg TO tenant_a",
+            "GRANT SELECT ON score_agg_target TO tenant_a",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        // Non-superuser role with `can_admin = true` and a `spans` policy must still have RLS
+        // enforced on incremental MVs.
+        db.create_role(RoleDef {
+            role_name: "tenant_a_admin".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some("tenant_a_admin_key".into()),
+            created_ns: now_unix_nanos(),
+        })?;
+        db.query_as_role(
+            "CREATE POLICY tenant_a_admin_policy ON spans FOR tenant_a_admin USING (project_id = 'tenantA')",
+            Some("owner_su"),
+        )?;
+
+        let expected = vec![vec![JsonValue::String("tenantA".into()), JsonValue::Int(1)]];
+        for role in ["tenant_a", "tenant_a_admin"] {
+            for relation in ["span_agg", "span_agg_target"] {
+                let rows = db
+                    .query_as_role(
+                        &format!(
+                            "SELECT project_id, countMerge(cnt) AS total FROM {relation} GROUP BY project_id ORDER BY project_id"
+                        ),
+                        Some(role),
+                    )?
+                    .rows;
+                assert_eq!(rows, expected, "{role} querying {relation}");
+            }
+
+            for denied in [
+                "span_no_rls",
+                "span_no_rls_target",
+                "span_alias_mv",
+                "span_alias_target",
+                "score_agg",
+                "score_agg_target",
+            ] {
+                let err = db
+                    .query_as_role(&format!("SELECT * FROM {denied}"), Some(role))
+                    .expect_err("incremental MV without direct RLS key must be denied");
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "{role} querying {denied}: expected PermissionDenied, got {err:?}"
+                );
+            }
+        }
+
+        // Superuser sees both tenants.
+        let su_rows = db
+            .query_as_role(
+                "SELECT project_id, countMerge(cnt) AS total FROM span_agg_target GROUP BY project_id ORDER BY project_id",
+                Some("owner_su"),
+            )?
+            .rows;
+        assert_eq!(
+            su_rows,
+            vec![
+                vec![JsonValue::String("tenantA".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("tenantB".into()), JsonValue::Int(1)],
+            ]
+        );
+        db.flush()?;
+    }
+
+    // Reopen database and verify both MV name and TO target table preserve identical isolation.
+    let db = TrajectDb::open(DbConfig::new(&db_path))?;
+    let expected = vec![vec![JsonValue::String("tenantA".into()), JsonValue::Int(1)]];
+    for relation in ["span_agg", "span_agg_target"] {
+        let rows = db
+            .query_as_role(
+                &format!(
+                    "SELECT project_id, countMerge(cnt) AS total FROM {relation} GROUP BY project_id ORDER BY project_id"
+                ),
+                Some("tenant_a"),
+            )?
+            .rows;
+        assert_eq!(rows, expected, "after reopen querying {relation}");
+    }
+    for denied in ["span_no_rls", "span_no_rls_target", "span_alias_mv", "score_agg"] {
+        let err = db
+            .query_as_role(&format!("SELECT * FROM {denied}"), Some("tenant_a"))
+            .expect_err("denied incremental MV must stay denied after reopen");
+        assert!(matches!(err, DbError::PermissionDenied(_)));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn tenant_owner_can_read_own_aggregated_snapshot_mv_while_other_tenants_fail_closed() -> Result<()>
+{
+    use trajectdb::error::DbError;
+    use trajectdb::model::ids::SpanId;
+    use trajectdb::model::span::Span;
+
+    let tmp = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(tmp.0.join("db")))?;
+    db.query("CREATE ROLE tenant_a API_KEY 'ta_own_snap_key'")?;
+    db.query("CREATE ROLE tenant_b API_KEY 'tb_own_snap_key'")?;
+    db.query("GRANT WRITE ON * TO tenant_a")?;
+    db.query("GRANT SELECT ON spans TO tenant_a")?;
+    db.query("GRANT SELECT ON spans TO tenant_b")?;
+    db.query("CREATE POLICY pol_a ON spans FOR tenant_a USING (project_id = 'tenantA')")?;
+    db.query("CREATE POLICY pol_b ON spans FOR tenant_b USING (project_id = 'tenantB')")?;
+
+    let mut sp_a = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "a1".into(),
+        model: "gpt-4o".into(),
+        ..Span::default()
+    };
+    sp_a.attributes
+        .insert("project_id".into(), JsonValue::String("tenantA".into()));
+    let mut sp_b = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "b1".into(),
+        model: "gpt-4o".into(),
+        ..Span::default()
+    };
+    sp_b.attributes
+        .insert("project_id".into(), JsonValue::String("tenantB".into()));
+    db.ingest_spans(vec![sp_a, sp_b])?;
+
+    // Non-admin tenant creates an aggregated snapshot MV omitting `project_id`.
+    // Its stored rows are already filtered by tenant_a's RLS at CREATE/REFRESH time,
+    // so tenant_a (the owner) must continue to read it back cleanly.
+    db.query_as_role(
+        "CREATE MATERIALIZED VIEW my_models AS SELECT model, count(*) AS cnt FROM spans GROUP BY model",
+        Some("tenant_a"),
+    )?;
+    let own_rows = db
+        .query_as_role("SELECT model, cnt FROM my_models", Some("tenant_a"))?
+        .rows;
+    assert_eq!(
+        own_rows,
+        vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]]
+    );
+
+    // Refresh by admin preserves owner DEFINER RLS and owner readability.
+    db.query("REFRESH MATERIALIZED VIEW my_models")?;
+    let after_refresh = db
+        .query_as_role("SELECT model, cnt FROM my_models", Some("tenant_a"))?
+        .rows;
+    assert_eq!(
+        after_refresh,
+        vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]]
+    );
+
+    // Another tenant granted access still cannot bypass RLS on an aggregated snapshot MV.
+    db.query("GRANT SELECT ON my_models TO tenant_b")?;
+    let err_b = db
+        .query_as_role("SELECT model, cnt FROM my_models", Some("tenant_b"))
+        .expect_err("non-owner tenant_b must be denied reading aggregated snapshot MV");
+    assert!(matches!(err_b, DbError::PermissionDenied(_)), "got {err_b:?}");
+
+    // A non-superuser role with `can_admin = true` and a `spans` policy also retains ownership
+    // and readability of its own already-RLS-filtered aggregated snapshot MV, while another
+    // tenant granted SELECT still fails closed.
+    db.create_role(trajectdb::security::RoleDef {
+        role_name: "tenant_a_admin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+        api_key: Some("ta_admin_own_snap_key".into()),
+        created_ns: trajectdb::model::ids::now_unix_nanos(),
+    })?;
+    db.query("CREATE POLICY pol_a_admin ON spans FOR tenant_a_admin USING (project_id = 'tenantA')")?;
+    db.query_as_role(
+        "CREATE MATERIALIZED VIEW my_admin_models AS SELECT model, count(*) AS cnt FROM spans GROUP BY model",
+        Some("tenant_a_admin"),
+    )?;
+    let admin_own_rows = db
+        .query_as_role("SELECT model, cnt FROM my_admin_models", Some("tenant_a_admin"))?
+        .rows;
+    assert_eq!(
+        admin_own_rows,
+        vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]]
+    );
+    db.query("GRANT SELECT ON my_admin_models TO tenant_b")?;
+    let err_b_admin = db
+        .query_as_role("SELECT model, cnt FROM my_admin_models", Some("tenant_b"))
+        .expect_err("non-owner tenant_b must be denied reading tenant_a_admin aggregated snapshot MV");
+    assert!(matches!(err_b_admin, DbError::PermissionDenied(_)), "got {err_b_admin:?}");
+
+    Ok(())
+}
