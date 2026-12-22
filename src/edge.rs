@@ -3971,9 +3971,12 @@ impl TrajectEdgeDb {
 
         if has_text {
             let ns = concat2("mem:", user_id);
+            // The index also holds invalidated versions, so a top-k cut before
+            // the valid-time filter can hide every valid memory. Score all
+            // matches in this namespace and rank only the valid ones.
             let bm25_hits = self
                 .text_index()
-                .search(query_text, Some(&ns), Some("memory"), valid_mems.len().max(32));
+                .search(query_text, Some(&ns), Some("memory"), usize::MAX);
             let mut rank = 0usize;
             for (id, _, _, _, _) in bm25_hits {
                 if let Ok(idx) = valid_mems.binary_search_by(|m| m.id.as_str().cmp(id.as_str())) {
@@ -4572,8 +4575,10 @@ impl TrajectEdgeDb {
             .collect();
 
         let has_agg = parsed.select_items.iter().any(|s| s.agg.is_some());
+        let is_grouped = !parsed.group_by.is_empty() || has_agg;
+        let mut group_order_vals: Option<Vec<JsonValue>> = None;
         let (columns, mut out_rows): (Vec<String>, Vec<Vec<JsonValue>>) =
-            if !parsed.group_by.is_empty() || has_agg {
+            if is_grouped {
                 let mut groups: PoolMap<String, Vec<usize>> = PoolMap::default();
                 if parsed.group_by.is_empty() {
                     groups.insert(String::new(), (0..filtered.len()).collect());
@@ -4599,15 +4604,53 @@ impl TrajectEdgeDb {
                     .iter()
                     .map(|item| item.output_name())
                     .collect();
+                let extra_order_item = if let Some((ref order_col, _)) = parsed.order_by {
+                    let in_select = cols.iter().any(|c| c.eq_ignore_ascii_case(order_col))
+                        || (!parsed.select_star
+                            && parsed.select_items.iter().any(|it| {
+                                it.raw_label.eq_ignore_ascii_case(order_col)
+                                    || (it.agg.is_none()
+                                        && it.expr.eq_ignore_ascii_case(order_col))
+                            }));
+                    if in_select {
+                        None
+                    } else if let Some(gb) = parsed
+                        .group_by
+                        .iter()
+                        .find(|c| c.eq_ignore_ascii_case(order_col))
+                    {
+                        Some(SqlSelectItem {
+                            expr: gb.clone(),
+                            agg: None,
+                            alias: None,
+                            raw_label: gb.clone(),
+                        })
+                    } else if let Some(agg_item) = parse_order_agg(order_col) {
+                        Some(agg_item)
+                    } else {
+                        return Err(qparse(
+                            "ORDER BY must reference a selected column, alias, GROUP BY column, or aggregate",
+                        ));
+                    }
+                } else {
+                    None
+                };
                 let mut rows_vec = Vec::with_capacity(gkeys.len());
+                let mut order_vec = extra_order_item
+                    .as_ref()
+                    .map(|_| Vec::with_capacity(gkeys.len()));
                 for gk in gkeys {
                     let idxs = &groups[gk];
                     let mut vals = Vec::with_capacity(parsed.select_items.len());
                     for item in &parsed.select_items {
                         vals.push(eval_select_agg(&filtered, idxs, item));
                     }
+                    if let (Some(oi), Some(ov)) = (&extra_order_item, &mut order_vec) {
+                        ov.push(eval_select_agg(&filtered, idxs, oi));
+                    }
                     rows_vec.push(vals);
                 }
+                group_order_vals = order_vec;
                 (cols, rows_vec)
             } else {
                 let cols = if parsed.select_star {
@@ -4638,23 +4681,40 @@ impl TrajectEdgeDb {
             };
 
         if let Some((ref order_col, desc)) = parsed.order_by {
-            let order_idx = columns
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case(order_col));
-            let keys: Option<Vec<JsonValue>> = if let Some(idx) = order_idx {
-                Some(out_rows.iter().map(|r| r[idx].clone()).collect())
-            } else if !has_agg && parsed.group_by.is_empty() && !filtered.is_empty() {
-                Some(
-                    filtered
-                        .iter()
-                        .map(|r| r.get(order_col).cloned().unwrap_or(JsonValue::Null))
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            if let Some(keys) = keys {
-                let mut paired: Vec<(usize, JsonValue, Vec<JsonValue>)> = keys
+            let mut key_vals = group_order_vals;
+            if key_vals.is_none() {
+                let order_idx = columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(order_col))
+                    .or_else(|| {
+                        if parsed.select_star {
+                            return None;
+                        }
+                        parsed.select_items.iter().position(|it| {
+                            it.raw_label.eq_ignore_ascii_case(order_col)
+                                || (it.agg.is_none() && it.expr.eq_ignore_ascii_case(order_col))
+                        })
+                    });
+                if let Some(idx) = order_idx {
+                    key_vals = Some(out_rows.iter().map(|r| r[idx].clone()).collect());
+                } else if !is_grouped {
+                    if parse_order_agg(order_col).is_some() {
+                        return Err(qparse(
+                            "aggregate ORDER BY requires GROUP BY or aggregate SELECT",
+                        ));
+                    }
+                    if !filtered.is_empty() {
+                        key_vals = Some(
+                            filtered
+                                .iter()
+                                .map(|r| r.get(order_col).cloned().unwrap_or(JsonValue::Null))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            if let Some(order_vals) = key_vals {
+                let mut paired: Vec<(usize, JsonValue, Vec<JsonValue>)> = order_vals
                     .into_iter()
                     .zip(out_rows)
                     .enumerate()
@@ -11439,7 +11499,7 @@ pub fn prolly_reconcile_diff(
 }
 
 #[inline(never)]
-fn compute_merkle_node_hash(parent: Option<[u8; 32]>, role: &str, content: &[u8]) -> [u8; 32] {
+pub(crate) fn compute_merkle_node_hash(parent: Option<[u8; 32]>, role: &str, content: &[u8]) -> [u8; 32] {
     let mut h = Blake3Hasher::new();
     h.update(b"TEDG-NODE\0");
     if let Some(p) = parent {
@@ -12544,6 +12604,38 @@ enum SqlAgg {
     Avg,
     Min,
     Max,
+}
+
+fn parse_sql_agg(name: &str) -> Option<SqlAgg> {
+    if name.eq_ignore_ascii_case("COUNT") {
+        Some(SqlAgg::Count)
+    } else if name.eq_ignore_ascii_case("SUM") {
+        Some(SqlAgg::Sum)
+    } else if name.eq_ignore_ascii_case("AVG") {
+        Some(SqlAgg::Avg)
+    } else if name.eq_ignore_ascii_case("MIN") {
+        Some(SqlAgg::Min)
+    } else if name.eq_ignore_ascii_case("MAX") {
+        Some(SqlAgg::Max)
+    } else {
+        None
+    }
+}
+
+fn parse_order_agg(order_col: &str) -> Option<SqlSelectItem> {
+    let open = order_col.find('(')?;
+    let inner = order_col.strip_suffix(')')?;
+    let agg = parse_sql_agg(&order_col[..open])?;
+    let arg = inner.get(open + 1..)?;
+    if arg.is_empty() {
+        return None;
+    }
+    Some(SqlSelectItem {
+        expr: arg.to_string(),
+        agg: Some(agg),
+        alias: None,
+        raw_label: order_col.to_string(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -17119,6 +17211,160 @@ mod tests {
             v112_parse_plaintext_snapshot(&snap_bytes)
                 .expect("v1.12.0 reader must accept native default checkpoint snapshot");
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn edge_sql_grouped_orderby_resolves_aliased_aggregates_and_columns() {
+        let mut db = TrajectEdgeDb::new();
+        // Alphabetically: "alpha" (1 span, avg 50ms), "mid" (2 spans, avg 300ms),
+        // "zeta" (4 spans, avg 100ms). Group-key order would wrongly pick "alpha".
+        let rows: &[(&str, f64)] = &[
+            ("alpha", 50.0),
+            ("mid", 300.0),
+            ("mid", 300.0),
+            ("zeta", 100.0),
+            ("zeta", 100.0),
+            ("zeta", 100.0),
+            ("zeta", 100.0),
+        ];
+        for (i, &(model, latency_ms)) in rows.iter().enumerate() {
+            db.ingest_span(EdgeSpan {
+                span_id: format!("sp-{i}"),
+                trace_id: "tr-ord".into(),
+                name: "gen".into(),
+                kind: "llm".into(),
+                model: Some(model.into()),
+                latency_ms,
+                timestamp_ms: 1_000 + i as u64,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let by_count = db
+            .query_sql(
+                "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY COUNT(*) DESC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(by_count.rows.len(), 1);
+        assert_eq!(by_count.rows[0][0].as_str(), Some("zeta"));
+        assert_eq!(by_count.rows[0][1].as_i64(), Some(4));
+
+        let by_avg = db
+            .query_sql(
+                "SELECT model, AVG(latency_ms) AS avg_ms FROM spans GROUP BY model ORDER BY AVG(latency_ms) DESC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(by_avg.rows.len(), 1);
+        assert_eq!(by_avg.rows[0][0].as_str(), Some("mid"));
+        assert_eq!(by_avg.rows[0][1].as_f64(), Some(300.0));
+
+        let by_source_col = db
+            .query_sql(
+                "SELECT model AS m, COUNT(*) AS n FROM spans GROUP BY model ORDER BY model DESC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(by_source_col.columns, vec!["m".to_string(), "n".to_string()]);
+        assert_eq!(by_source_col.rows.len(), 1);
+        assert_eq!(by_source_col.rows[0][0].as_str(), Some("zeta"));
+        assert_eq!(by_source_col.rows[0][1].as_i64(), Some(4));
+
+        let by_alias = db
+            .query_sql(
+                "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY n DESC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(by_alias.rows[0][0].as_str(), Some("zeta"));
+
+        let unprojected_agg = db
+            .query_sql("SELECT model FROM spans GROUP BY model ORDER BY COUNT(*) DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(unprojected_agg.rows[0][0].as_str(), Some("zeta"));
+
+        let unprojected_group = db
+            .query_sql("SELECT COUNT(*) AS n FROM spans GROUP BY model ORDER BY model DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(unprojected_group.rows[0][0].as_i64(), Some(4));
+
+        // Unresolvable non-grouped ORDER BY key must error, never silently keep group-key order.
+        assert!(
+            db.query_sql(
+                "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY latency_ms DESC LIMIT 1"
+            )
+            .is_err()
+        );
+        assert!(
+            db.query_sql(
+                "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY nonexistent DESC LIMIT 1"
+            )
+            .is_err()
+        );
+        assert!(
+            db.query_sql("SELECT model FROM spans ORDER BY COUNT(*) DESC LIMIT 1")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn edge_recall_text_survives_many_invalidated_versions_and_as_of_history() {
+        for stale_count in [32usize, 40, 210] {
+            let mut db = TrajectEdgeDb::new();
+            for i in 0..stale_count {
+                let id = format!("mem-old-{i:04}");
+                let valid_from = (i as u64) * 1_000;
+                let valid_until = valid_from + 1_000;
+                // Shorter text gives invalidated entries higher BM25 scores than the longer active one.
+                db.remember(
+                    &id,
+                    "u1",
+                    "aurora deployment token",
+                    Some(vec![1.0, 0.0, 0.0, 0.0]),
+                    valid_from,
+                    0.5,
+                )
+                .unwrap();
+                db.invalidate_memory(&id, valid_until).unwrap();
+            }
+            let active_from = (stale_count as u64) * 1_000;
+            db.remember(
+                "mem-active",
+                "u1",
+                "aurora deployment token with additional active metadata context payload",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                active_from,
+                0.9,
+            )
+            .unwrap();
+
+            // Active text recall must still find the valid memory past 32/40/210 stale versions.
+            let active_hits = db.recall_memory("u1", "aurora deployment token", None, None, 5);
+            assert_eq!(
+                active_hits.len(),
+                1,
+                "stale_count={stale_count}: expected active memory to be recalled"
+            );
+            assert_eq!(active_hits[0].id, "mem-active");
+
+            // Historical `as_of_ms` recall must find the version valid at that timestamp.
+            let target_idx = stale_count / 2;
+            let as_of = (target_idx as u64) * 1_000 + 500;
+            let hist_hits = db.recall_memory("u1", "aurora deployment token", None, Some(as_of), 5);
+            assert_eq!(
+                hist_hits.len(),
+                1,
+                "stale_count={stale_count}: expected historical as_of_ms memory to be recalled"
+            );
+            assert_eq!(hist_hits[0].id, format!("mem-old-{target_idx:04}"));
+
+            // Empty-query and vector-only recall remain intact.
+            let empty_hits = db.recall_memory("u1", "", None, None, 5);
+            assert_eq!(empty_hits.len(), 1);
+            assert_eq!(empty_hits[0].id, "mem-active");
+
+            let vec_hits = db.recall_memory("u1", "", Some(&[0.0, 1.0, 0.0, 0.0]), None, 5);
+            assert_eq!(vec_hits.len(), 1);
+            assert_eq!(vec_hits[0].id, "mem-active");
         }
     }
 }

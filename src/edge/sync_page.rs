@@ -3,8 +3,16 @@
 use super::*;
 
 // Leave room for the JSON envelope and worst-case LZ4 overhead in a 32 MiB
-// WAL frame. Track raw chunk bytes separately from serialized wire bytes.
+// WAL frame. Track raw chunk bytes separately from serialized wire bytes, and
+// bound per-page section counts and span/memory materialized budgets to match
+// server ingest limits.
 const PAGE_BYTES: usize = MAX_EDGE_WAL_FRAME_BYTES * 3 / 4;
+const PAGE_MAX_CHUNKS: usize = 4_096;
+const PAGE_MAX_SPANS: usize = 10_000;
+const PAGE_MAX_MEMORIES: usize = 4_096;
+const PAGE_MAX_CHUNK_RAW_BYTES: usize = MAX_EDGE_WAL_FRAME_BYTES;
+const PAGE_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
+const PAGE_MATERIALIZED_TURNS: usize = 50_000;
 
 struct Page {
     delta: EdgeSyncDelta,
@@ -12,6 +20,8 @@ struct Page {
     consumed: usize,
     wire: usize,
     raw: usize,
+    mat_bytes: usize,
+    mat_turns: usize,
 }
 
 impl Page {
@@ -25,29 +35,45 @@ impl Page {
             consumed: 0,
             wire: 512,
             raw: 0,
+            mat_bytes: 0,
+            mat_turns: 0,
         }
     }
 
     // The caller stops at the first item that won't fit, before considering
     // anything that might depend on it. The cursor never counts receiver rows.
     #[inline(never)]
-    fn accepts(&mut self, wire: usize, raw: usize) -> bool {
+    fn accepts(
+        &mut self,
+        wire: usize,
+        raw: usize,
+        mat_bytes: usize,
+        mat_turns: usize,
+        cap_hit: bool,
+    ) -> bool {
         if self.consumed < self.skip {
             self.consumed += 1;
             return false;
         }
+        let first = self.consumed == self.skip;
         if self.wire.saturating_add(wire) > PAGE_BYTES
-            || self.raw.saturating_add(raw) > MAX_EDGE_SNAPSHOT_BYTES
+            || self.raw.saturating_add(raw) > PAGE_MAX_CHUNK_RAW_BYTES
             || self.consumed - self.skip >= MAX_SYNC_DELTA_ITEMS
+            || cap_hit
+            || (!first
+                && (self.mat_bytes.saturating_add(mat_bytes) > PAGE_MATERIALIZED_BYTES
+                    || self.mat_turns.saturating_add(mat_turns) > PAGE_MATERIALIZED_TURNS))
         {
             self.delta.has_more = true;
-            if self.consumed != self.skip {
+            if !first {
                 self.delta.next_cursor = Some(self.consumed);
             }
             return false;
         }
         self.wire += wire;
         self.raw += raw;
+        self.mat_bytes = self.mat_bytes.saturating_add(mat_bytes);
+        self.mat_turns = self.mat_turns.saturating_add(mat_turns);
         self.consumed += 1;
         true
     }
@@ -79,7 +105,7 @@ pub(super) fn edge_hash(from: &str, relation: &str, to: &str) -> [u8; 32] {
 }
 
 #[inline(never)]
-fn refill_hash_set(set: &mut HashSet<[u8; 32]>, hashes: &[String]) {
+fn refill_hash_set(set: &mut Hash32Set, hashes: &[String]) {
     set.clear();
     for s in hashes {
         if let Ok(h) = parse_hash32(s) {
@@ -100,7 +126,7 @@ fn refill_positions(map: &mut HashMap<[u8; 32], usize>, ids: &[String], hash_len
 }
 
 #[inline(never)]
-fn key_requested(keys: Option<&HashSet<[u8; 32]>>, prefix: &[u8], id: &str) -> bool {
+fn key_requested(keys: Option<&Hash32Set>, prefix: &[u8], id: &str) -> bool {
     let Some(set) = keys else {
         return true;
     };
@@ -111,7 +137,7 @@ fn key_requested(keys: Option<&HashSet<[u8; 32]>>, prefix: &[u8], id: &str) -> b
 }
 
 #[inline(never)]
-fn record_opt_blobs(set: &mut HashSet<[u8; 32]>, blobs: &[Option<[u8; 32]>]) {
+fn record_opt_blobs(set: &mut Hash32Set, blobs: &[Option<[u8; 32]>]) {
     for &bh in blobs.iter().flatten() {
         set.insert(bh);
     }
@@ -164,7 +190,7 @@ impl TrajectEdgeDb {
 
     #[inline(never)]
     pub fn build_sync_page_for_keys(&self, keys: &[String], cursor: usize) -> EdgeSyncDelta {
-        let mut key_set = HashSet::with_capacity(keys.len());
+        let mut key_set = Hash32Set::with_capacity(keys.len());
         let mut extra_nodes = Vec::new();
         for k in keys {
             key_set.insert(blake3::hash(k.as_bytes()));
@@ -186,15 +212,15 @@ impl TrajectEdgeDb {
     fn sync_page_inner(
         &self,
         remote: &EdgeSyncManifest,
-        keys: Option<&HashSet<[u8; 32]>>,
+        keys: Option<&Hash32Set>,
         extra_nodes: &[[u8; 32]],
         cursor: usize,
     ) -> EdgeSyncDelta {
         let mut page = Page::new(self.next_seq, cursor);
-        let mut known_set = HashSet::new();
+        let mut known_set = Hash32Set::new();
         let mut pos_map = HashMap::new();
-        let mut required_nodes = HashSet::new();
-        let mut referenced = HashSet::new();
+        let mut required_nodes = Hash32Set::new();
+        let mut referenced = Hash32Set::new();
 
         refill_positions(&mut pos_map, &remote.span_ids, remote.span_hashes.len());
         let mut spans = Vec::new();
@@ -231,23 +257,6 @@ impl TrajectEdgeDb {
             self.collect_ancestors(hash, &mut required_nodes);
         }
         known_set.clear();
-        for s in &remote.merkle_heads {
-            if let Ok(head) = parse_hash32(s) {
-                self.collect_ancestors(head, &mut known_set);
-            }
-        }
-        let mut nodes = Vec::new();
-        for h in &required_nodes {
-            if !known_set.contains(h)
-                && let Some(n) = self.merkle_nodes.get(h)
-            {
-                referenced.insert(n.content_blob);
-                nodes.push((*h, n));
-            }
-        }
-        drop(required_nodes);
-        sort_sync_merkle_nodes(&mut nodes);
-
         refill_positions(&mut pos_map, &remote.memory_ids, remote.memory_hashes.len());
         let mut memories: Vec<&str> = Vec::new();
         for (id, mem) in &self.memories {
@@ -263,12 +272,44 @@ impl TrajectEdgeDb {
                 memories.push(id.as_str());
             }
         }
-        drop(pos_map);
+        pos_map.clear();
         heapsort_ord(&mut memories);
+
+        for s in &remote.merkle_heads {
+            if let Ok(head) = parse_hash32(s) {
+                self.collect_ancestors(head, &mut known_set);
+            }
+        }
+        // Sort ALL required nodes (including ancestors already present on the remote) in
+        // parent-first order so `pos_map` computes exact full-chain materialized bytes even when
+        // extending an already-synced conversation, while `nodes` emits only unsynced nodes.
+        let mut all_req = Vec::new();
+        for h in required_nodes.keys() {
+            if let Some(n) = self.merkle_nodes.get(h) {
+                all_req.push((*h, n));
+            }
+        }
+        drop(required_nodes);
+        sort_sync_merkle_nodes(&mut all_req);
+        let mut nodes = Vec::new();
+        for (h, n) in all_req {
+            let p_bytes = n.parent.and_then(|p| pos_map.get(&p).copied()).unwrap_or(0);
+            pos_map.insert(
+                h,
+                p_bytes
+                    .saturating_add(self.strings.resolve(n.role_id).len())
+                    .saturating_add(n.raw_len as usize)
+                    .saturating_add(128),
+            );
+            if !known_set.contains(&h) {
+                referenced.insert(n.content_blob);
+                nodes.push((h, n));
+            }
+        }
 
         refill_hash_set(&mut known_set, &remote.chunk_hashes);
         let mut chunk_keys: Vec<&[u8; 32]> = Vec::new();
-        let mut shipped = HashSet::new();
+        let mut shipped = Hash32Set::new();
         for hash in self.chunks.chunks.keys() {
             if !known_set.contains(hash)
                 && (keys.is_none() || key_requested(keys, b"chunk:", &hex_encode(hash)))
@@ -313,6 +354,9 @@ impl TrajectEdgeDb {
                 if page.accepts(
                     160 + 4 * chunk.compressed.len().div_ceil(3),
                     chunk.raw_len as usize,
+                    0,
+                    0,
+                    page.delta.chunks.len() >= PAGE_MAX_CHUNKS,
                 ) {
                     page.delta.chunks.push(EdgeSyncChunk {
                         hash: hex_encode(hash),
@@ -330,7 +374,7 @@ impl TrajectEdgeDb {
                 } else {
                     192 + 67 * blob.chunk_hashes.len()
                 };
-                if page.accepts(cost, 0) {
+                if page.accepts(cost, 0, 0, 0, false) {
                     let mut chunk_hashes = Vec::with_capacity(blob.chunk_hashes.len());
                     for h in &blob.chunk_hashes {
                         chunk_hashes.push(hex_encode(h));
@@ -345,7 +389,9 @@ impl TrajectEdgeDb {
                 }
             }
             for (hash, node) in nodes {
-                if page.accepts(448 + escaped(self.strings.resolve(node.role_id)), 0) {
+                let role = self.strings.resolve(node.role_id);
+                let node_mat = (node.raw_len as usize).saturating_add(role.len());
+                if page.accepts(448 + escaped(role), 0, node_mat, 0, false) {
                     page.delta.merkle_nodes.push(self.node_to_sync(hash, node));
                 } else if page.delta.has_more {
                     break 'emit;
@@ -364,7 +410,37 @@ impl TrajectEdgeDb {
                 if let Some(sid) = s.tool_name_id {
                     wire += escaped(self.strings.resolve(sid));
                 }
-                if page.accepts(wire, 0) {
+                let mut mat_bytes = 0usize;
+                for bh in [
+                    s.tool_args_blob,
+                    s.tool_result_blob,
+                    s.error_blob,
+                    s.output_blob,
+                    s.attrs_blob,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    mat_bytes = mat_bytes.saturating_add(self.blob_raw_len(bh));
+                }
+                let (mat_turns, prompt_bytes) = match s.prompt_head_hash {
+                    Some(head) => (
+                        self.merkle_nodes.get(&head).map_or(0, |n| n.depth as usize),
+                        pos_map
+                            .get(&head)
+                            .copied()
+                            .unwrap_or_else(|| self.blob_raw_len(head)),
+                    ),
+                    None => (0, 0),
+                };
+                mat_bytes = mat_bytes.saturating_add(prompt_bytes);
+                if page.accepts(
+                    wire,
+                    0,
+                    mat_bytes,
+                    mat_turns,
+                    page.delta.spans.len() >= PAGE_MAX_SPANS,
+                ) {
                     page.delta.spans.push(self.span_to_sync(s));
                 } else if page.delta.has_more {
                     break 'emit;
@@ -378,7 +454,14 @@ impl TrajectEdgeDb {
                     .map_or(0, |v| v.dim as usize);
                 let wire =
                     512 + escaped(id) + escaped(self.strings.resolve(mem.user_id_str)) + 72 * dim;
-                if page.accepts(wire, 0) {
+                let mat_bytes = self.blob_raw_len(mem.content_blob);
+                if page.accepts(
+                    wire,
+                    0,
+                    mat_bytes,
+                    0,
+                    page.delta.memories.len() >= PAGE_MAX_MEMORIES,
+                ) {
                     page.delta.memories.push(self.memory_to_sync(mem));
                 } else if page.delta.has_more {
                     break 'emit;
@@ -395,6 +478,9 @@ impl TrajectEdgeDb {
                 if page.accepts(
                     80 + escaped(&edge.from_id) + escaped(relation) + escaped(&edge.to_id),
                     0,
+                    0,
+                    0,
+                    false,
                 ) {
                     page.delta.memory_edges.push(EdgeMemoryEdge {
                         from_id: edge.from_id.clone(),
@@ -410,7 +496,17 @@ impl TrajectEdgeDb {
     }
 
     #[inline(never)]
-    fn collect_ancestors(&self, head: [u8; 32], out: &mut HashSet<[u8; 32]>) {
+    fn blob_raw_len(&self, h: [u8; 32]) -> usize {
+        self.chunks
+            .blobs
+            .get(&h)
+            .map(|b| b.raw_len.min(usize::MAX as u64) as usize)
+            .or_else(|| self.chunks.chunks.get(&h).map(|c| c.raw_len as usize))
+            .unwrap_or(0)
+    }
+
+    #[inline(never)]
+    fn collect_ancestors(&self, head: [u8; 32], out: &mut Hash32Set) {
         let mut current = Some(head);
         while let Some(h) = current {
             if !out.insert(h) {

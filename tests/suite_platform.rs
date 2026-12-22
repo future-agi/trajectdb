@@ -15,6 +15,8 @@ mod ci_required_gate;
 mod concurrency_stress;
 #[path = "e2e_alerts_cdc_atql_pgwire_pricing.rs"]
 mod e2e_alerts_cdc_atql_pgwire_pricing;
+#[path = "e2e_edge_sql_recall_and_sync_blobs.rs"]
+mod e2e_edge_sql_recall_and_sync_blobs;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;

@@ -3060,6 +3060,8 @@ struct MerkleReadIndex {
     staged_index: HashMap<Hash256, (usize, usize)>,
     /// True byte- and entry-bounded LRU cache (`hash -> (payload, last_access_tick)`).
     blob_cache: HashMap<Hash256, (Vec<u8>, u64)>,
+    /// Ordered `(last_access_tick, hash)` index for O(log N) exact LRU eviction from `blob_cache`.
+    blob_cache_lru: std::collections::BTreeSet<(u64, Hash256)>,
     /// Byte-bounded LRU cache of decompressed solid Zstd blocks (`(pack_id, offset) -> (Arc<raw>, tick)`).
     #[allow(clippy::type_complexity)]
     solid_block_cache: HashMap<(u32, u64), (Arc<Vec<u8>>, u64)>,
@@ -3092,15 +3094,17 @@ impl MerkleReadIndex {
         }
         self.lru_tick = self.lru_tick.wrapping_add(1);
         let tick = self.lru_tick;
-        if let Some((old, _)) = self.blob_cache.insert(hash, (data, tick)) {
+        if let Some((old, old_tick)) = self.blob_cache.insert(hash, (data, tick)) {
+            self.blob_cache_lru.remove(&(old_tick, hash));
             self.cache_bytes = self.cache_bytes.saturating_sub(old.len());
         }
+        self.blob_cache_lru.insert((tick, hash));
         self.cache_bytes = self.cache_bytes.saturating_add(len);
         // Evict strictly the oldest (least-recently-used) entries until within both caps!
         while self.blob_cache.len() > self.max_cache_entries
             || self.cache_bytes > self.max_cache_bytes
         {
-            let Some((&victim, _)) = self.blob_cache.iter().min_by_key(|(_, (_, t))| *t) else {
+            let Some((_, victim)) = self.blob_cache_lru.pop_first() else {
                 break;
             };
             if let Some((evicted, _)) = self.blob_cache.remove(&victim) {
@@ -3503,6 +3507,21 @@ impl MerkleReadHandle {
         self.chunk_disk_idx.contains(&hash.0)
     }
 
+    /// Lock-free O(1) check whether a server Merkle DAG node hash (domain `0x01`) is already
+    /// persisted in RAM or in the on-disk node index.
+    pub fn contains_node_fast(&self, hash: &Hash256) -> Result<bool> {
+        let in_ram = self
+            .index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .nodes
+            .contains_key(hash);
+        if in_ram {
+            return Ok(true);
+        }
+        self.node_disk_idx.contains(&hash.0)
+    }
+
     pub fn has_remote_store(&self) -> bool {
         self.remote_store.is_some()
     }
@@ -3553,6 +3572,7 @@ impl MerkleReadHandle {
     pub fn clear_solid_caches(&self) {
         if let Ok(mut idx) = self.index.write() {
             idx.blob_cache.clear();
+            idx.blob_cache_lru.clear();
             idx.cache_bytes = 0;
             idx.solid_block_cache.clear();
             idx.dict_meta_cache.clear();
@@ -4968,7 +4988,10 @@ impl MerkleReadHandle {
                     w.lru_tick = w.lru_tick.wrapping_add(1);
                     let tick = w.lru_tick;
                     if let Some((_, t)) = w.blob_cache.get_mut(&hash) {
+                        let old_tick = *t;
                         *t = tick;
+                        w.blob_cache_lru.remove(&(old_tick, hash));
+                        w.blob_cache_lru.insert((tick, hash));
                     }
                 }
                 return Ok(hit);
@@ -5765,9 +5788,25 @@ impl MerkleReadHandle {
         head: Hash256,
         max_bytes: usize,
     ) -> Result<Option<Vec<ChatMessage>>> {
-        let chain = self.node_chain(head)?;
+        let mut chain = Vec::new();
+        let mut cur = Some(head);
         let mut total = 0usize;
-        for node in &chain {
+        let mut seen = HashSet::new();
+        while let Some(h) = cur {
+            if !seen.insert(h) {
+                return Err(DbError::Corruption("cycle detected in Merkle-DAG".into()));
+            }
+            let Some(node) = self.resolve_dag_node(h)? else {
+                return Err(DbError::NotFound(format!("DAG node {}", h.to_hex())));
+            };
+            // Every stored message chunk is a JSON object (>= 2 bytes `{}`), so if the
+            // remaining chain depth alone exceeds `max_bytes`, bail out without walking
+            // tens of thousands of ancestors.
+            if node.depth > 0
+                && total.saturating_add((node.depth as usize).saturating_mul(2)) > max_bytes
+            {
+                return Ok(None);
+            }
             let Some(rl) = self.blob_raw_len(node.chunk_hash)? else {
                 return Ok(None);
             };
@@ -5775,7 +5814,10 @@ impl MerkleReadHandle {
             if total > max_bytes {
                 return Ok(None);
             }
+            cur = node.parent_hash;
+            chain.push(node);
         }
+        chain.reverse();
         let chunk_hashes: Vec<Hash256> = chain.iter().map(|n| n.chunk_hash).collect();
         let blobs = self.read_blobs_batch(&chunk_hashes)?;
         let mut msgs = Vec::with_capacity(blobs.len());
@@ -6488,6 +6530,7 @@ impl MerkleDagStore {
                 staged_entries: Vec::new(),
                 staged_index: HashMap::new(),
                 blob_cache: HashMap::new(),
+                blob_cache_lru: std::collections::BTreeSet::new(),
                 solid_block_cache: HashMap::new(),
                 dict_meta_cache: HashMap::new(),
                 solid_frame_cache: HashMap::new(),
@@ -7471,6 +7514,43 @@ impl MerkleDagStore {
             self.flush_batch(false)?;
         }
         Ok((parent, messages.len() as u32))
+    }
+
+    /// Intern a single `ChatMessage` node directly on top of an already-interned `parent` node
+    /// hash (O(1) per unique node without re-walking or cloning prefix turns). Callers batching
+    /// many nodes should bracket with `begin_solid_batch` / `end_solid_batch` or call
+    /// `flush_batch(false)` afterwards.
+    pub fn intern_dag_node_for_message(
+        &mut self,
+        msg: &ChatMessage,
+        parent: Option<Hash256>,
+        depth: u32,
+    ) -> Result<Hash256> {
+        let (node, bytes) = DagNode::for_message(msg, parent, depth);
+        let chunk_hash = node.chunk_hash;
+        self.stats.total_message_refs += 1;
+        self.stats.total_logical_bytes += bytes.len() as u64;
+        if self.contains_chunk(&chunk_hash)? {
+            self.stats.deduplicated_message_refs += 1;
+        } else {
+            self.write_chunk(chunk_hash, &bytes)?;
+        }
+
+        let node_hash = node.node_hash;
+        if !self.contains_node(&node_hash)? {
+            self.append_dag_node(&node)?;
+            let (ram_chunks, ram_nodes) = {
+                let mut idx_w = self
+                    .index
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                idx_w.nodes.insert(node_hash, node);
+                (idx_w.chunks.len(), idx_w.nodes.len())
+            };
+            self.refresh_index_stats(ram_chunks, ram_nodes);
+            self.spill_if_needed()?;
+        }
+        Ok(node_hash)
     }
 
     /// Reconstruct the full chronological `Vec<ChatMessage>` from a Merkle-DAG head hash.

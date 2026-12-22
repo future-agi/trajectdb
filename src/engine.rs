@@ -32895,6 +32895,30 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
+    /// Role-aware deduplicating span ingest for `POST /api/v1/edge/sync`. Keys listed in
+    /// `repair_keys` may replace an existing live span at the exact same LWW version (used only
+    /// to repair earlier empty-payload rows without synthesizing a higher `_version`).
+    pub fn ingest_spans_edge_sync_as_role(
+        &self,
+        mut spans: Vec<Span>,
+        repair_keys: &HashSet<SpanLwwKey>,
+        role: Option<&str>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.validate_span_write_scope(&mut spans, role)?;
+        let write_policies = self.resolve_span_write_rls_policies(role)?;
+        let repair_opt = (!repair_keys.is_empty()).then_some(repair_keys);
+        let res = self.ingest_spans_lww_inner_with_repairs(
+            spans,
+            &write_policies,
+            SpanWriteSource::Versioned,
+            None,
+            repair_opt,
+        );
+        self.flush_wan_lww_feed();
+        let (live_ids, _) = res?;
+        Ok(live_ids)
+    }
+
     /// Superuser span append with an explicit last-write-wins scope (`lww_scope`, see
     /// [`parse_lww_scope`]). Each span is stamped as if a role with one span write policy per
     /// `col=val` pair had written it, so a later write by such a role, or by a superuser with the
@@ -33213,7 +33237,7 @@ impl TrajectDb {
         self.ingest_spans_internal_with_pii(to_insert, SpanWriteSource::Append, Some(kept_pii))
     }
 
-    fn resolve_span_write_rls_policies(&self, role: Option<&str>) -> Result<Vec<RlsPolicy>> {
+    pub(crate) fn resolve_span_write_rls_policies(&self, role: Option<&str>) -> Result<Vec<RlsPolicy>> {
         let Some(role_name) = role else {
             return Ok(Vec::new());
         };
@@ -33270,6 +33294,7 @@ impl TrajectDb {
             SpanWriteSource::Versioned,
             Some(proven_winners),
             Some(wan_tenants),
+            None,
         )
     }
 
@@ -33280,6 +33305,23 @@ impl TrajectDb {
         source: SpanWriteSource,
         wan_tenants: Option<&[String]>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
+        self.ingest_spans_lww_inner_with_repairs(
+            spans,
+            write_rls_policies,
+            source,
+            wan_tenants,
+            None,
+        )
+    }
+
+    fn ingest_spans_lww_inner_with_repairs(
+        &self,
+        spans: Vec<Span>,
+        write_rls_policies: &[RlsPolicy],
+        source: SpanWriteSource,
+        wan_tenants: Option<&[String]>,
+        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+    ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         let guard = self.lock_dedup_import()?;
         let out = self.ingest_spans_lww_with_guard(
             &guard,
@@ -33288,12 +33330,14 @@ impl TrajectDb {
             source,
             None,
             wan_tenants,
+            allow_equal_version_replace,
         )?;
         drop(guard);
         out.finish_stateless_rollup_publish(self);
         Ok((out.live_ids, out.applied_tombstones))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_spans_lww_with_guard(
         &self,
         _guard: &std::sync::MutexGuard<'_, ()>,
@@ -33302,6 +33346,7 @@ impl TrajectDb {
         source: SpanWriteSource,
         wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
         wan_tenants: Option<&[String]>,
+        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
     ) -> Result<LwwIngestOutcome> {
         use crate::storage::columnar_seg::ColMask;
 
@@ -33680,6 +33725,37 @@ impl TrajectDb {
             .map(|k| (k.trace_id, k.span_id))
             .collect();
 
+        // If any equal-version empty-payload repair key currently resides in the active memtable,
+        // flush the memtable first so the superseded empty row moves to a columnar segment where
+        // TDV deletes only that exact old copy without affecting the newly ingested equal-version
+        // repaired copy (and without resurrecting on WAL replay).
+        if let Some(repair_keys) = allow_equal_version_replace
+            && !repair_keys.is_empty()
+        {
+            let repair_pairs: HashSet<(TraceId, SpanId)> = repair_keys
+                .iter()
+                .map(|k| (k.trace_id, k.span_id))
+                .collect();
+            let in_mem = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                !db.span_memtable.active_is_empty()
+                    && !db
+                        .span_memtable
+                        .active_matching_id_pairs(&repair_pairs)
+                        .is_empty()
+            };
+            if in_mem {
+                let _cut = self.mv_catalog.source_write(&MvSourceTable::Spans)?;
+                let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+                if !db.span_memtable.active_is_empty() {
+                    flush_local_data_inner(&mut db, false)?;
+                }
+            }
+        }
+
         // Phase 2: Brief read-lock snapshot of striped memtable, LWW tombstones, and segment Arcs.
         // Uses O(1/16) per-stripe `id_set` probing (skips untouched stripes and non-matching stripes!).
         let mut existing_state: HashMap<SpanLwwKey, ExistingSpanState> = HashMap::new();
@@ -34007,8 +34083,16 @@ impl TrajectDb {
                                 superseded_merkle_refs.extend_from_slice(refs);
                             }
                         }
-                    } else if in_ver > ex.max_ver || force_override {
-                        // Strictly newer live update (or resurrection over an older tombstone).
+                    } else if in_ver > ex.max_ver
+                        || force_override
+                        || (in_ver == ex.max_ver
+                            && !ex.is_tombstoned_only
+                            && allow_equal_version_replace
+                                .is_some_and(|keys| keys.contains(&key)))
+                    {
+                        // Strictly newer live update (or resurrection over an older tombstone),
+                        // WAN proven winner, or equal-version repair of an earlier empty-payload
+                        // edge span.
                         applied_versions.push((key.clone(), in_ver));
                         live_to_insert.push(sp);
                         live_updates_to_prune.insert(key.clone(), in_ver);
