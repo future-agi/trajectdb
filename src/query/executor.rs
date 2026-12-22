@@ -57590,74 +57590,13 @@ fn fst_target_has_case_mapping(expr: &Expr) -> bool {
     }
 }
 
-/// Returns `true` when an attribute key or nested attribute path targets
-/// `ATTR_WAN_TENANT_PROVENANCE` (`__trajectdb_wan_tenant`, e.g. `__trajectdb_wan_tenant`,
-/// Returns `true` when a JSON path expression stays at the root of the JSON document
-/// (e.g. `""`, `"$"`, `"$."`, `"."`), meaning it exposes every attribute including
-/// `__trajectdb_wan_tenant`.
-#[inline]
-fn is_root_json_path(key: &str) -> bool {
-    let t = key
-        .trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
-        .trim()
-        .trim_start_matches('$')
-        .trim_start_matches('.')
-        .trim();
-    t.is_empty()
-}
-
-/// Returns `true` when an attribute key or JSON path targets `__trajectdb_wan_tenant` directly or
-/// via a nested path (e.g. `__trajectdb_wan_tenant`, `__trajectdb_wan_tenant.foo`,
-/// `$.__trajectdb_wan_tenant[0]`, `$["__trajectdb_wan_tenant"]`, or
-/// `attributes.__trajectdb_wan_tenant.foo`).
-#[inline]
-fn targets_wan_tenant_provenance_attr(key: &str) -> bool {
-    let mut s = key.trim();
-    if let Some(rest) = s.strip_prefix('$') {
-        s = rest.trim_start();
-    }
-    s = s.trim_start_matches('.');
-    for prefix in ["attributes", "attrs_string", "attrs_number", "attrs_bool"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            if let Some(after_dot) = rest.strip_prefix('.') {
-                s = after_dot;
-                break;
-            }
-            if rest.starts_with('[') {
-                s = rest;
-                break;
-            }
-        }
-    }
-    if let Some(rest) = s.strip_prefix('[') {
-        let first_seg = rest
-            .split(']')
-            .next()
-            .unwrap_or(rest)
-            .trim()
-            .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
-        return first_seg.eq_ignore_ascii_case(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
-    }
-    let first_seg = s
-        .split(['.', '['])
-        .next()
-        .unwrap_or(s)
-        .trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
-    first_seg.eq_ignore_ascii_case(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE)
-}
-
 /// Returns `(scope, split_newlines, via_upper)` for an expression eligible for `.tidx` FST pruning.
 fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQueryScope, bool, bool)> {
     use crate::storage::fst_index::FstQueryScope;
     let (inner, via_upper) = unwrap_fst_target(expr);
     match inner {
         Expr::Column(c) => {
-            if let Some(attr_key) = extract_dotted_attr_col(c) {
-                if targets_wan_tenant_provenance_attr(&attr_key) {
-                    return None;
-                }
+            if extract_dotted_attr_col(c).is_some() {
                 return Some((FstQueryScope::AttributesOnly, false, via_upper));
             }
             let cl = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
@@ -57707,12 +57646,6 @@ fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQuer
         Expr::JsonExtract { column, path, .. }
             if is_attr_map_col(column) && is_shredded_path(path) =>
         {
-            if targets_wan_tenant_provenance_attr(path)
-                || (crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
-                    && is_root_json_path(path))
-            {
-                return None;
-            }
             Some((FstQueryScope::AttributesOnly, false, via_upper))
         }
         Expr::Function { name, args }
@@ -57727,20 +57660,6 @@ fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQuer
                             .eq_ignore_ascii_case("attributes")
                 ) =>
         {
-            let legacy_wan = crate::cluster::apply_level::legacy_wan_tenant_provenance_active();
-            for arg in &args[1..] {
-                match arg {
-                    Expr::Literal(Literal::Str(k))
-                        if targets_wan_tenant_provenance_attr(k)
-                            || (legacy_wan && is_root_json_path(k)) =>
-                    {
-                        return None;
-                    }
-                    Expr::Literal(Literal::Str(_)) => {}
-                    _ if legacy_wan => return None,
-                    _ => {}
-                }
-            }
             Some((FstQueryScope::AttributesOnly, false, via_upper))
         }
         _ => None,
@@ -57916,13 +57835,6 @@ fn extract_conjunctive_fst_needles(
         }
         Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
             "SEARCH_TEXT" | "TEXT_SEARCH" => {
-                // Under level-1 replicated apply, `__trajectdb_wan_tenant` is still visible to
-                // queries, whereas segments flushed outside an apply scope (background flush /
-                // compaction / rebuild) omit its tokens from `.tidx`. Skip `AllText` FST pruning
-                // at level 1 so results never depend on which thread flushed a segment.
-                if crate::cluster::apply_level::legacy_wan_tenant_provenance_active() {
-                    return;
-                }
                 if let Some(Expr::Literal(Literal::Str(needle))) = args.first() {
                     let trimmed = needle.trim();
                     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
@@ -57948,26 +57860,11 @@ fn extract_conjunctive_fst_needles(
             }
             "PHRASE_SEARCH" => {
                 // Only push into `.tidx` when 1-arg (all span text) OR when 2-arg haystack is a
-                // direct span column — NEVER push computed expressions (`COALESCE`/`CONCAT`),
-                // `__trajectdb_wan_tenant` attribute paths, or level-1 all-text/attributes scans!
-                let legacy_wan = crate::cluster::apply_level::legacy_wan_tenant_provenance_active();
+                // direct span column — NEVER push computed expressions (`COALESCE`/`CONCAT`)!
                 let (can_push, phrase_arg) = if args.len() >= 2 {
-                    let col_ok = match args.first() {
-                        Some(Expr::Column(c)) => {
-                            let targets_wan = extract_dotted_attr_col(c)
-                                .is_some_and(|k| targets_wan_tenant_provenance_attr(&k));
-                            let is_attrs_map = c
-                                .rsplit('.')
-                                .next()
-                                .unwrap_or(c)
-                                .eq_ignore_ascii_case("attributes");
-                            !targets_wan && !(legacy_wan && is_attrs_map)
-                        }
-                        _ => false,
-                    };
-                    (col_ok, args.get(1))
+                    (matches!(args.first(), Some(Expr::Column(_))), args.get(1))
                 } else {
-                    (!legacy_wan, args.first())
+                    (true, args.first())
                 };
                 if can_push
                     && let Some(Expr::Literal(Literal::Str(phrase))) = phrase_arg
@@ -57983,9 +57880,6 @@ fn extract_conjunctive_fst_needles(
                 }
             }
             "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" => {
-                if crate::cluster::apply_level::legacy_wan_tenant_provenance_active() {
-                    return;
-                }
                 if let Some(Expr::Literal(Literal::Str(needle))) = args.first()
                     && crate::storage::fst_index::is_unicode_fold_queryable(needle)
                 {
@@ -58735,8 +58629,8 @@ fn is_rls_scope_pass0_unsafe(seg: &ColumnarSegment, w_low: &str) -> bool {
 }
 
 /// Returns `true` when Pass-0 exact-word `.tidx` hits on `seg` could originate from a hidden
-/// `__trajectdb_wan_tenant` attribute indexed by `v1.12.0` or a level-1 flush, so direct /
-/// level-2 reads must fall back to row-level verification instead of trusting Pass-0 counts/rows.
+/// `__trajectdb_wan_tenant` attribute, so direct / level-2 reads must fall back to row-level
+/// verification instead of trusting Pass-0 counts/rows.
 #[inline]
 fn is_wan_provenance_pass0_unsafe(seg: &ColumnarSegment, w_low: &str) -> bool {
     if crate::cluster::apply_level::legacy_wan_tenant_provenance_active() {
@@ -58749,10 +58643,11 @@ fn is_wan_provenance_pass0_unsafe(seg: &ColumnarSegment, w_low: &str) -> bool {
     {
         return true;
     }
-    // Every `v1.12.0` or level-1 segment that indexed any token from `__trajectdb_wan_tenant`
-    // (including multi-token strings, nested JSON, or arrays that full-value `attr_val_bloom`
-    // cannot match per token) indexed the key name itself into `NS_ATTR_WORD` first. Clean
-    // level-2 segments skip the key in `TidxBuilder::index_span` and answer empty in O(1).
+    // `TidxBuilder::index_span` indexes `__trajectdb_wan_tenant` uniformly across flush threads
+    // (preserving level-1 FST parity with `v1.12.0`), feeding the key name into `NS_ATTR_WORD`
+    // before any value token (including multi-token strings, nested JSON, or arrays that
+    // full-value `attr_val_bloom` cannot match per token). Segments without the key answer empty
+    // on the `.tidx` dictionary lookup and remain Pass-0 eligible.
     let Some(idx) = seg.fst_index() else {
         return true;
     };

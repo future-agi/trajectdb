@@ -1456,18 +1456,15 @@ impl SegmentFstIndex {
         } else {
             let chunk_sz = order.len().div_ceil(workers);
             let rh_ref = read_handle;
-            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let mut parts: Vec<TidxBuilder> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for chunk in order.chunks(chunk_sz) {
                     handles.push(scope.spawn(move || {
-                        crate::cluster::apply_level::with_apply_context(apply_ctx, || {
-                            let mut b = TidxBuilder::new(chunk.len(), total_rows);
-                            for &idx in chunk {
-                                b.index_span(idx as u32, spans[idx], rh_ref);
-                            }
-                            b
-                        })
+                        let mut b = TidxBuilder::new(chunk.len(), total_rows);
+                        for &idx in chunk {
+                            b.index_span(idx as u32, spans[idx], rh_ref);
+                        }
+                        b
                     }));
                 }
                 handles
@@ -3952,7 +3949,7 @@ impl TidxBuilder {
             let mut deferred_extra: Vec<(&str, &str)> = Vec::new();
             for (k, v) in &s.attributes {
                 if k.starts_with("__trajectdb_raw_")
-                    || crate::model::ids::is_internal_raw_id_attr(k)
+                    || k == crate::model::ids::ATTR_RLS_TENANT_SCOPE
                 {
                     continue;
                 }

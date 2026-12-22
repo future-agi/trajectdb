@@ -53599,8 +53599,9 @@ mod tests {
             db.ingest_spans(vec![sp_flat, sp_nested]).unwrap();
         }
 
-        // Flush OUTSIDE any apply scope (just like BgFlushJob / compaction / rebuild), so `.tidx`
-        // skips `__trajectdb_wan_tenant` tokens completely.
+        // Flush OUTSIDE any apply scope (just like BgFlushJob / compaction / rebuild); `.tidx`
+        // indexes `__trajectdb_wan_tenant` uniformly across flush threads so level-1 FST queries
+        // never depend on which thread flushed a segment.
         db.flush().unwrap();
 
         {
