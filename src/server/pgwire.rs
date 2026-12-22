@@ -4122,6 +4122,32 @@ pub fn validate_pg_startup_client_encoding(
     Ok(())
 }
 
+/// Rejects `role` and `session_authorization` startup parameters (including `-c role=...` and
+/// `-c session_authorization=...` inside `options`) on the coordinator PGwire listener, which
+/// binds each session strictly to the authenticated login credential.
+pub fn validate_pg_startup_no_role_change(
+    startup_gucs: &[(String, String)],
+) -> std::result::Result<(), &'static str> {
+    let is_role_param = |k: &str| {
+        k.eq_ignore_ascii_case("role")
+            || k.eq_ignore_ascii_case("session_authorization")
+            || k.eq_ignore_ascii_case("session-authorization")
+    };
+    const MSG: &str = "session role or authorization changes are unsupported on the coordinator; connect with a credential bound to the target role";
+    for (k, v) in startup_gucs {
+        if is_role_param(k) {
+            return Err(MSG);
+        } else if k.eq_ignore_ascii_case("options") {
+            for (ok, _) in parse_pg_startup_options(v) {
+                if is_role_param(&ok) {
+                    return Err(MSG);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pg_set_client_encoding(upper: &str) -> Option<std::result::Result<&'static str, &'static str>> {
     let rest = upper.strip_prefix("SET ")?;
     let rest = rest
@@ -4168,16 +4194,132 @@ fn starts_with_pg_session_keyword(upper: &str) -> bool {
     false
 }
 
-/// The coordinator forwards SQL but does not implement session state changes.
-/// Only client setup settings with no effect on execution receive a SET tag.
-pub fn coordinator_driver_setting(
-    sql: &str,
-) -> Option<std::result::Result<(), (&'static str, &'static str)>> {
+/// Classification of a coordinator PGwire Simple Query against locally handled client setup
+/// settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorDriverSettingOutcome {
+    /// Harmless client setup setting acknowledged locally with a `SET` tag.
+    Acknowledge,
+    /// Unsupported or invalid session setting refused with `(sqlstate, message)`.
+    /// When `lock_session` is `true`, the statement requested a role or session-authorization
+    /// change (or could not be cleanly separated from one), so the coordinator session locks
+    /// against executing further statements until the client reconnects.
+    Refuse {
+        code: &'static str,
+        message: &'static str,
+        lock_session: bool,
+    },
+}
+
+fn sql_mentions_role_or_auth_keyword(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if word.eq_ignore_ascii_case("ROLE")
+                || word.eq_ignore_ascii_case("AUTHORIZATION")
+                || word.eq_ignore_ascii_case("SESSION_AUTHORIZATION")
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Returns `true` when normalized uppercase statement `upper` is a `SET`/`RESET` targeting `ROLE`
+/// or `SESSION AUTHORIZATION` (including `EXPLAIN`-wrapped, scoped, parameter-assignment, or
+/// non-ASCII-separated forms).
+fn is_pg_role_or_auth_statement(upper: &str) -> bool {
+    let upper = pg_explain_target(upper).unwrap_or(upper);
+    if let Some(rest) = pg_starts_with_kw(upper, "RESET") {
+        let name = rest.trim().trim_matches('"');
+        return matches!(
+            name,
+            "ROLE" | "SESSION AUTHORIZATION" | "SESSION_AUTHORIZATION"
+        ) || name.starts_with("ROLE ")
+            || name.starts_with("SESSION AUTHORIZATION ")
+            || name.starts_with("SESSION_AUTHORIZATION ");
+    }
+    if let Some(rest) = upper.strip_prefix("RESET") {
+        let trimmed = rest.trim_start_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '_' && c != '"'
+        });
+        let trimmed = trimmed.trim_matches('"');
+        if trimmed == "ROLE"
+            || trimmed.starts_with("ROLE ")
+            || trimmed.starts_with("SESSION AUTHORIZATION")
+            || trimmed.starts_with("SESSION_AUTHORIZATION")
+        {
+            return true;
+        }
+    }
+    let body = if let Some(rest) = pg_starts_with_kw(upper, "SET") {
+        rest
+    } else if let Some(rest) = upper.strip_prefix("SET") {
+        match rest.chars().next() {
+            Some(ch) if !(ch.is_ascii_alphanumeric() || ch == '_') => {
+                rest.trim_start_matches(|c: char| {
+                    !c.is_ascii_alphanumeric() && c != '_' && c != '"' && c != '\''
+                })
+            }
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+    let mut body = body.trim_start();
+    loop {
+        if body
+            .strip_prefix("SESSION AUTHORIZATION")
+            .is_some_and(|after| after.is_empty() || after.starts_with([' ', '\'', '"']))
+        {
+            return true;
+        }
+        let Some(next) = body
+            .strip_prefix("SESSION ")
+            .or_else(|| body.strip_prefix("LOCAL "))
+        else {
+            break;
+        };
+        body = next.trim_start();
+    }
+    let role_keyword = body
+        .strip_prefix("ROLE")
+        .filter(|after| after.is_empty() || after.starts_with([' ', '\'', '"']));
+    if role_keyword.is_some() {
+        return true;
+    }
+    let (word, _) = body.split_at(body.find([' ', '=', '\'']).unwrap_or(body.len()));
+    let name = word.trim_matches('"');
+    name == "ROLE" || name == "SESSION_AUTHORIZATION"
+}
+
+/// Classifies a coordinator PGwire Simple Query against locally supported client setup settings.
+///
+/// Only client setup settings with no effect on execution receive
+/// [`CoordinatorDriverSettingOutcome::Acknowledge`]. Any role or session-authorization change
+/// returns [`CoordinatorDriverSettingOutcome::Refuse`] with `lock_session: true` so the
+/// coordinator session refuses all subsequent statements until the client reconnects.
+pub fn classify_coordinator_driver_setting(sql: &str) -> Option<CoordinatorDriverSettingOutcome> {
+    const UNSUPPORTED_MSG: &str = "session setting is unsupported on the coordinator";
+    const ROLE_UNSUPPORTED_MSG: &str =
+        "session role or authorization change is unsupported on the coordinator; reconnect with a credential bound to the target role";
+
     // Avoid allocating a normalized copy for ordinary single-statement SELECT and DML.
-    let trimmed = sql.trim_start();
+    let trimmed_raw = sql.trim_start();
+    let trimmed = trimmed_raw.trim_start_matches('\u{FEFF}').trim_start();
+    let has_bom = trimmed_raw.starts_with('\u{FEFF}');
     let first = trimmed.as_bytes().first()?.to_ascii_uppercase();
-    let has_semi = sql.contains(';');
-    if !has_semi && !matches!(first, b'S' | b'R' | b'/' | b'-' | b';') {
+    let has_semi = trimmed.contains(';');
+    if !has_semi && !matches!(first, b'S' | b'R' | b'E' | b'/' | b'-' | b';') {
         return None;
     }
     if !has_semi
@@ -4186,31 +4328,54 @@ pub fn coordinator_driver_setting(
     {
         return None;
     }
+    if !has_semi
+        && first == b'E'
+        && !trimmed
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("explain"))
+    {
+        return None;
+    }
+    let inspect_sql = if has_bom { trimmed } else { sql };
     // Never hand malformed lexical input to the coordinator's generic query
     // path. Its leading-comment stripper is intentionally lightweight and a
     // truncated nested comment could otherwise expose a hidden SET ROLE.
-    if !pg_sql_lexically_complete(sql) {
-        return Some(Err(("42601", "unterminated SQL comment or quoted literal")));
+    if !pg_sql_lexically_complete(inspect_sql) {
+        return Some(CoordinatorDriverSettingOutcome::Refuse {
+            code: "42601",
+            message: "unterminated SQL comment or quoted literal",
+            lock_session: sql_mentions_role_or_auth_keyword(inspect_sql),
+        });
     }
-    let unsupported = Some(Err(("0A000", "session setting is unsupported on the coordinator")));
+    let refuse = |lock_session: bool| {
+        Some(CoordinatorDriverSettingOutcome::Refuse {
+            code: "0A000",
+            message: if lock_session {
+                ROLE_UNSUPPORTED_MSG
+            } else {
+                UNSUPPORTED_MSG
+            },
+            lock_session,
+        })
+    };
     // The coordinator and shard lexer disagree about nested block comments.
     // Refuse the statement if stripping comments under either rule changes it,
     // so hidden session changes cannot be exposed on one side only.
-    let cleaned = strip_pg_sql_comments(sql);
-    if cleaned != strip_pg_sql_comments_without_nested_blocks(sql) {
-        return unsupported;
+    let cleaned = strip_pg_sql_comments(inspect_sql);
+    if cleaned != strip_pg_sql_comments_without_nested_blocks(inspect_sql) {
+        return refuse(sql_mentions_role_or_auth_keyword(inspect_sql));
     }
     // A statement made entirely of comments is not a driver setting. Refuse
     // it here so SET text hidden inside a balanced comment cannot fall through
     // to the coordinator's generic SQL path.
     if cleaned.trim().is_empty() {
         return if trimmed.starts_with("/*") || trimmed.starts_with("--") {
-            unsupported
+            refuse(sql_mentions_role_or_auth_keyword(inspect_sql))
         } else {
             None
         };
     }
-    let stmts: Vec<String> = split_sql_statements(sql)
+    let stmts: Vec<String> = split_sql_statements(inspect_sql)
         .into_iter()
         .filter_map(|stmt| {
             let c = strip_pg_sql_comments(&stmt);
@@ -4221,55 +4386,106 @@ pub fn coordinator_driver_setting(
     if stmts.is_empty() {
         return None;
     }
-    let any_session_stmt = stmts
-        .iter()
-        .any(|s| starts_with_pg_session_keyword(&s.to_ascii_uppercase()));
+    let any_session_stmt = stmts.iter().any(|s| {
+        let up = s.to_ascii_uppercase();
+        let target = pg_explain_target(&up).unwrap_or(&up);
+        starts_with_pg_session_keyword(target)
+    });
     if !any_session_stmt {
         return None;
     }
+    let any_role_stmt = stmts
+        .iter()
+        .any(|s| is_pg_role_or_auth_statement(&s.to_ascii_uppercase()));
     if stmts.len() != 1 {
-        return unsupported;
+        return refuse(any_role_stmt || sql_mentions_role_or_auth_keyword(inspect_sql));
     }
     let upper = stmts[0].to_ascii_uppercase();
     // Dollar-quoted payloads inside SET/RESET can contain semicolons and
     // arbitrary commands. Refuse them rather than acknowledging SET while
     // silently dropping a hidden command.
     if upper.contains('$') {
-        return unsupported;
+        return refuse(any_role_stmt || sql_mentions_role_or_auth_keyword(inspect_sql));
+    }
+    if pg_explain_target(&upper).is_some() {
+        return refuse(any_role_stmt);
+    }
+    if any_role_stmt {
+        return refuse(true);
     }
     if pg_starts_with_kw(&upper, "RESET").is_some() {
-        return unsupported;
+        return refuse(false);
     }
     let Some(rest) = pg_starts_with_kw(&upper, "SET") else {
         // Non-ASCII or punctuation separator right after SET (e.g. `SET\u{00a0}ROLE`).
-        return unsupported;
+        return refuse(sql_mentions_role_or_auth_keyword(inspect_sql));
     };
+    if has_bom {
+        return Some(CoordinatorDriverSettingOutcome::Refuse {
+            code: "42601",
+            message: "unexpected leading byte order mark in session setting",
+            lock_session: false,
+        });
+    }
     if let Some(zone) = pg_set_timezone(&upper) {
-        return Some(zone.map(|_| ()).map_err(|msg| ("22023", msg)));
+        return Some(match zone {
+            Ok(_) => CoordinatorDriverSettingOutcome::Acknowledge,
+            Err(message) => CoordinatorDriverSettingOutcome::Refuse {
+                code: "22023",
+                message,
+                lock_session: false,
+            },
+        });
     }
     if let Some(enc) = pg_set_client_encoding(&upper) {
-        return Some(enc.map(|_| ()).map_err(|msg| ("22023", msg)));
+        return Some(match enc {
+            Ok(_) => CoordinatorDriverSettingOutcome::Acknowledge,
+            Err(message) => CoordinatorDriverSettingOutcome::Refuse {
+                code: "22023",
+                message,
+                lock_session: false,
+            },
+        });
     }
     let rest = rest
         .strip_prefix("SESSION ")
         .or_else(|| rest.strip_prefix("LOCAL "))
         .unwrap_or(rest);
     let Some((name, value)) = rest.split_once('=').or_else(|| rest.split_once(" TO ")) else {
-        return unsupported;
+        return refuse(false);
     };
     let value = value.trim();
     if value.is_empty() {
-        return Some(Err(("42601", "SET requires a value")));
+        return Some(CoordinatorDriverSettingOutcome::Refuse {
+            code: "42601",
+            message: "SET requires a value",
+            lock_session: false,
+        });
     }
     match name.trim().trim_matches('"') {
         "EXTRA_FLOAT_DIGITS" | "APPLICATION_NAME" | "DATESTYLE" | "INTERVALSTYLE"
-        | "CLIENT_MIN_MESSAGES" => Some(Ok(())),
+        | "CLIENT_MIN_MESSAGES" => Some(CoordinatorDriverSettingOutcome::Acknowledge),
         "STANDARD_CONFORMING_STRINGS" => match value.trim_matches(['\'', '"']) {
-            "ON" | "TRUE" | "1" | "DEFAULT" => Some(Ok(())),
-            _ => Some(Err(("22023", "the coordinator uses standard SQL strings"))),
+            "ON" | "TRUE" | "1" | "DEFAULT" => Some(CoordinatorDriverSettingOutcome::Acknowledge),
+            _ => Some(CoordinatorDriverSettingOutcome::Refuse {
+                code: "22023",
+                message: "the coordinator uses standard SQL strings",
+                lock_session: false,
+            }),
         },
-        _ => unsupported,
+        _ => refuse(false),
     }
+}
+
+/// The coordinator forwards SQL but does not implement session state changes.
+/// Only client setup settings with no effect on execution receive a SET tag.
+pub fn coordinator_driver_setting(
+    sql: &str,
+) -> Option<std::result::Result<(), (&'static str, &'static str)>> {
+    classify_coordinator_driver_setting(sql).map(|outcome| match outcome {
+        CoordinatorDriverSettingOutcome::Acknowledge => Ok(()),
+        CoordinatorDriverSettingOutcome::Refuse { code, message, .. } => Err((code, message)),
+    })
 }
 
 #[cfg(test)]
@@ -4340,6 +4556,121 @@ fn tra339_coordinator_driver_settings_have_explicit_outcomes() {
     assert_eq!(
         coordinator_driver_setting("-- note\nSELECT 'SET ROLE'"),
         None
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn coordinator_role_change_classification_and_startup_validation() {
+    for sql in [
+        "SET ROLE acme_reader",
+        "set  role acme_reader",
+        "SET\tROLE acme_reader",
+        "SET LOCAL ROLE acme_reader",
+        "SET SESSION ROLE acme_reader",
+        "SET SESSION AUTHORIZATION acme_reader",
+        "SET LOCAL SESSION AUTHORIZATION acme_reader",
+        "SET SESSION AUTHORIZATION DEFAULT",
+        "SET role = 'acme_reader'",
+        "SET role TO 'acme_reader'",
+        "SET \"role\" = 'acme_reader'",
+        "SET ROLE'acme_reader'",
+        "SET ROLE\"acme_reader\"",
+        "SET\u{00a0}ROLE acme_reader",
+        "SET/**/ROLE acme_reader",
+        "RESET ROLE",
+        "RESET \"role\"",
+        "RESET SESSION AUTHORIZATION",
+        "RESET session_authorization",
+        "EXPLAIN SET ROLE acme_reader",
+        "EXPLAIN ANALYZE SET ROLE acme_reader",
+        "EXPLAIN ESTIMATE RESET ROLE",
+        "\u{FEFF}SET ROLE acme_reader",
+        "/* note */ SET ROLE acme_reader",
+        "SET ROLE acme_reader; DELETE FROM spans WHERE project_id = 'globex'",
+        "SELECT 1; SET ROLE acme_reader",
+        "; SET ROLE acme_reader",
+        "SET application_name = $$'$$; SET ROLE acme_reader",
+        "/* /* */ SET ROLE acme_reader -- */",
+    ] {
+        assert!(
+            matches!(
+                classify_coordinator_driver_setting(sql),
+                Some(CoordinatorDriverSettingOutcome::Refuse {
+                    code: "0A000",
+                    lock_session: true,
+                    ..
+                })
+            ),
+            "{sql:?}: {:?}",
+            classify_coordinator_driver_setting(sql)
+        );
+    }
+
+    assert!(matches!(
+        classify_coordinator_driver_setting("/* /* */ SET ROLE acme_reader"),
+        Some(CoordinatorDriverSettingOutcome::Refuse {
+            code: "42601",
+            lock_session: true,
+            ..
+        })
+    ));
+
+    // Non-role unsupported settings are refused without locking the session.
+    for (sql, expected_code) in [
+        ("SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'", "0A000"),
+        ("SET statement_timeout = 1000", "0A000"),
+        ("SET TimeZone = 'Asia/Kolkata'", "22023"),
+        ("SET client_encoding = 'LATIN1'", "22023"),
+        ("RESET statement_timeout", "0A000"),
+        ("\u{FEFF}SET application_name = 'bi'", "42601"),
+    ] {
+        assert!(
+            matches!(
+                classify_coordinator_driver_setting(sql),
+                Some(CoordinatorDriverSettingOutcome::Refuse {
+                    code,
+                    lock_session: false,
+                    ..
+                }) if code == expected_code
+            ),
+            "{sql:?}: {:?}",
+            classify_coordinator_driver_setting(sql)
+        );
+    }
+
+    // Ordinary statements (including EXPLAIN SELECT) pass through untouched.
+    for sql in [
+        "SELECT 1",
+        "EXPLAIN SELECT 1",
+        "EXPLAIN ANALYZE SELECT 1",
+        "DELETE FROM spans WHERE project_id = 'globex'",
+        "-- note\nSELECT 'SET ROLE'",
+    ] {
+        assert_eq!(classify_coordinator_driver_setting(sql), None, "{sql:?}");
+    }
+
+    // Startup role / session_authorization parameters are refused (direct and via options).
+    for gucs in [
+        vec![("user".into(), "admin".into()), ("role".into(), "acme_reader".into())],
+        vec![("session_authorization".into(), "acme_reader".into())],
+        vec![("options".into(), "-c role=acme_reader".into())],
+        vec![("options".into(), "-c session_authorization=acme_reader".into())],
+        vec![("options".into(), "--session-authorization=acme_reader".into())],
+    ] {
+        assert!(
+            validate_pg_startup_no_role_change(&gucs).is_err(),
+            "{gucs:?}"
+        );
+    }
+    assert!(
+        validate_pg_startup_no_role_change(&[
+            ("user".into(), "admin".into()),
+            ("database".into(), "trajectdb".into()),
+            ("application_name".into(), "psql".into()),
+            ("options".into(), "-c client_encoding=UTF8".into()),
+        ])
+        .is_ok()
     );
 }
 
