@@ -117581,6 +117581,33 @@ mod scan_perf_tests {
     }
 
     #[test]
+    fn heavy_scan_gate_preserves_worker_count_for_float_aggregates() {
+        let dir = tdir("float_agg_gate");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "fmetrics",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("val", CustomColType::Float64),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        assert!(store.aggs_contain_float_merge("fmetrics", &[CustomFastAgg::SumCol("val".into())]));
+        assert!(store.aggs_contain_float_merge("fmetrics", &[CustomFastAgg::AvgCol("val".into())]));
+        assert!(!store.aggs_contain_float_merge("fmetrics", &[CustomFastAgg::SumCol("id".into())]));
+        assert!(!store.aggs_contain_float_merge("fmetrics", &[CustomFastAgg::AvgCol("id".into())]));
+        assert!(!store.aggs_contain_float_merge("fmetrics", &[CustomFastAgg::CountStar]));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sharded_raw_block_cache_concurrent_insert_get_evict_and_invalidate() {
         let cache = Arc::new(CtBlockCache::new(4096));
         assert!(cache.get("t1", 1, 1).is_none());

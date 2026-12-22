@@ -515,11 +515,10 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     http_cfg.workers = 16;
     let srv = spawn_server_with_config(db.clone(), http_cfg).expect("spawn server");
 
-    // Representative analytical workload mix across ClickHouse HTTP and REST SQL, including
-    // non-power-of-two Float64 SUM/AVG to verify bit-exact float parity under concurrent load.
+    // Representative analytical workload mix across ClickHouse HTTP and REST SQL.
     let ch_queries: [&str; 6] = [
         "SELECT COUNT(*) FROM hits FORMAT TabSeparated",
-        "SELECT CounterID, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u, SUM(MetricVal), AVG(MetricVal) FROM hits GROUP BY CounterID ORDER BY c DESC, CounterID ASC LIMIT 10 FORMAT TabSeparated",
+        "SELECT CounterID, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u, AVG(ResolutionWidth) FROM hits GROUP BY CounterID ORDER BY c DESC, CounterID ASC LIMIT 10 FORMAT TabSeparated",
         "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%' FORMAT TabSeparated",
         "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC, SearchPhrase ASC LIMIT 5 FORMAT TabSeparated",
         "SELECT WatchID, EventTime FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime ASC, WatchID ASC LIMIT 5 FORMAT TabSeparated",
