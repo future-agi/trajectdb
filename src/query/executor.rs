@@ -96802,10 +96802,6 @@ fn strip_alias_prefix_expr(expr: &Expr, alias: &str) -> Expr {
                 .as_ref()
                 .map(|e| Box::new(strip_alias_prefix_expr(e, alias))),
         },
-        Expr::Lambda { params, body } => Expr::Lambda {
-            params: params.clone(),
-            body: Box::new(strip_alias_prefix_expr(body, alias)),
-        },
         other => other.clone(),
     }
 }
