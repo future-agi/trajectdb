@@ -269,6 +269,13 @@ impl TrajectDb {
                 stage.0.join(SKETCH_INPUT_STAMP_FILE),
                 sketch_input_stamp(&stage.0.join("vectors.thnsw"))?,
             )?;
+            fs::write(
+                stage.0.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+                multimodal_synth_id_stamp(
+                    &stage.0.join("fulltext.tidx"),
+                    &stage.0.join("vectors.thnsw"),
+                )?,
+            )?;
             fs::write(stage.0.join("watermark.lsn"), format!("{watermark}\n"))?;
 
             // Spans whose winning row is a delete, before the tombstones and the journal (which
@@ -433,6 +440,7 @@ impl TrajectDb {
                     ivf_vector: next_ivf,
                     ivf_covered_segments: coverage,
                     sketches_current: true,
+                    multimodal_synth_ids_current: true,
                     ivf_delta,
                     ivf_delta_vectors,
                     ivf_delta_tenants,
@@ -446,6 +454,7 @@ impl TrajectDb {
                 "fulltext.tidx",
                 "vectors.thnsw",
                 SKETCH_INPUT_STAMP_FILE,
+                MULTIMODAL_SYNTH_ID_STAMP_FILE,
                 "watermark.lsn",
             ] {
                 fs::rename(stage.0.join(file), dir.join(file))?;

@@ -4382,3 +4382,215 @@ fn vacuum_rebuild_then_user_erasure_prunes_spanless_multimodal_bm25_and_hnsw() {
     let db2 = open_at(tmp.path());
     assert_erased_absent_and_kept_present(&db2, "after restart");
 }
+
+/// Regression: A persisted secondary index written by an earlier release (or pre-fix `VACUUM`)
+/// lacks `indexes/multimodal_synth_ids.version` and may hold span-less multimodal records under
+/// legacy random `SpanId`s (even when `vectors.thnsw` is empty or carries a current
+/// `sketch_input.version`). `delete_user_data` must detect the missing stamp, fall back once to a
+/// full secondary rebuild so legacy random-ID entries are purged from both BM25 and HNSW, and
+/// write the stamp upon completion.
+#[test]
+fn legacy_unstamped_random_id_multimodal_index_falls_back_on_user_erasure_and_stamps() {
+    use trajectdb::storage::fulltext::FullTextIndex;
+    use trajectdb::storage::ivf_vector::IvfVectorIndex;
+    use trajectdb::storage::vector::HnswIndex;
+
+    for with_vectors in [false, true] {
+        let tmp = TempDirGuard::new(if with_vectors {
+            "legacy_mm_erasure_with_vec"
+        } else {
+            "legacy_mm_erasure_empty_vec"
+        });
+        let open_at = |p: &Path| {
+            let mut cfg = DbConfig::new(p);
+            cfg.vector_dim = 16;
+            cfg.auto_sketch_embeddings = with_vectors;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let t_erase = TraceId::new_random();
+        let t_keep = TraceId::new_random();
+        let t_erase_hex = t_erase.to_hex();
+        let t_keep_hex = t_keep.to_hex();
+
+        let erase_tok = "legacymediarebuildtok99";
+        let keep_tok = "legacykeptmediatok99";
+        let legacy_only_tok = "legacyrandomidghosttok99";
+
+        let mut legacy_vec = vec![0.0f32; 16];
+        legacy_vec[0] = 1.0;
+
+        let mk_media = |id: &str, tid: TraceId, user: &str, tok: &str| MediaAsset {
+            asset_id: id.into(),
+            trace_id: tid,
+            span_id: None,
+            user_id: user.into(),
+            step_index: 0,
+            timestamp_ns: 1_500,
+            modality: MediaModality::Screenshot,
+            mime_type: "image/png".into(),
+            blob_hash: Hash256::ZERO,
+            byte_len: 0,
+            width: Some(16),
+            height: Some(16),
+            duration_ms: None,
+            sample_rate_hz: None,
+            fps: None,
+            codec: "png".into(),
+            transcript: tok.into(),
+            caption: String::new(),
+            storage_tier: "HOT".into(),
+            attributes: BTreeMap::new(),
+        };
+
+        let keep_media = mk_media("legacy_keep", t_keep, "u_keep", keep_tok);
+        let keep_sketch = embed_text_sketch(&keep_media.searchable_text(), 16);
+
+        // 1. Seed a normal flushed DB.
+        {
+            let db = open_at(tmp.path());
+            db.ingest_spans(vec![
+                mk_span(t_erase, SpanId::new_random(), "u_erase", "erase_owner", None, 1_000, None, None),
+                mk_span(t_keep, SpanId::new_random(), "u_keep", "keep_owner", None, 2_000, None, None),
+            ])
+            .unwrap();
+            db.put_media_blob(b"erase_bytes", mk_media("legacy_erase", t_erase, "u_erase", erase_tok))
+                .unwrap();
+            db.put_media_blob(b"keep_bytes", keep_media).unwrap();
+            db.flush().unwrap();
+        }
+
+        // 2. Inject a legacy random-SpanId multimodal entry directly into persisted `fulltext.tidx`
+        //    (and `vectors.thnsw` when `with_vectors`), remove `multimodal_synth_ids.version`, and
+        //    keep `sketch_input.version` matching `vectors.thnsw` so open() does NOT trigger a
+        //    sketch-version rebuild.
+        let idx_dir = tmp.path().join("indexes");
+        let tidx_path = idx_dir.join("fulltext.tidx");
+        let thnsw_path = idx_dir.join("vectors.thnsw");
+        let stamp_path = idx_dir.join("multimodal_synth_ids.version");
+        let sketch_stamp_path = idx_dir.join("sketch_input.version");
+        assert!(
+            stamp_path.exists(),
+            "with_vectors={with_vectors}: flush must write multimodal_synth_ids.version"
+        );
+
+        let random_legacy_sid = SpanId::new_random();
+        let mut ft = FullTextIndex::load(&tidx_path).unwrap();
+        ft.append_to_document(t_erase, random_legacy_sid, &[legacy_only_tok], &[]);
+        ft.save(&tidx_path).unwrap();
+
+        if with_vectors {
+            let mut hnsw = HnswIndex::load(&thnsw_path).unwrap();
+            hnsw.insert(t_erase, random_legacy_sid, &legacy_vec);
+            hnsw.save(&thnsw_path).unwrap();
+            let fp = IvfVectorIndex::file_fingerprint(&thnsw_path).unwrap();
+            fs::write(
+                &sketch_stamp_path,
+                format!("2 {}\n", Hash256(fp).to_hex()),
+            )
+            .unwrap();
+        }
+        fs::remove_file(&stamp_path).unwrap();
+
+        let vec_hit_traces = |db: &TrajectDb, v: &[f32]| -> Vec<String> {
+            let q_body = format!(
+                r#"{{"vector":{},"k":10}}"#,
+                JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+                    .to_canonical_string()
+            );
+            let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
+            assert_eq!(st, 200, "{txt}");
+            j.get("hits")
+                .and_then(|h| h.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|h| {
+                            h.get("trace_id")
+                                .and_then(|s| s.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // 3. Reopen legacy-unstamped store and erase `u_erase`.
+        {
+            let db = open_at(tmp.path());
+            if with_vectors {
+                let pre_traces = vec_hit_traces(&db, &legacy_vec);
+                assert!(
+                    pre_traces.contains(&t_erase_hex),
+                    "pre-erasure HNSW must load injected legacy random-ID vector: {pre_traces:?}"
+                );
+            }
+            assert!(
+                !FullTextIndex::load(&tidx_path)
+                    .unwrap()
+                    .search(legacy_only_tok, 10)
+                    .is_empty(),
+                "pre-erasure persisted fulltext.tidx must contain injected legacy random-ID doc"
+            );
+
+            db.delete_user_data("u_erase").unwrap();
+
+            assert!(
+                stamp_path.exists(),
+                "with_vectors={with_vectors}: fallback rebuild on delete_user_data must write multimodal_synth_ids.version"
+            );
+            for tok in [erase_tok, legacy_only_tok] {
+                let hits = db.search_fulltext(tok, 10).unwrap();
+                assert!(
+                    hits.is_empty(),
+                    "with_vectors={with_vectors}: erased token {tok} must be absent from BM25: {hits:?}"
+                );
+                let disk_hits = FullTextIndex::load(&tidx_path).unwrap().search(tok, 10);
+                assert!(
+                    disk_hits.is_empty(),
+                    "with_vectors={with_vectors}: erased token {tok} must be absent from persisted fulltext.tidx: {disk_hits:?}"
+                );
+            }
+            if with_vectors {
+                let traces = vec_hit_traces(&db, &legacy_vec);
+                assert!(
+                    !traces.contains(&t_erase_hex),
+                    "legacy random-ID vector must be absent from HNSW after erasure: {traces:?}"
+                );
+                let keep_traces = vec_hit_traces(&db, &keep_sketch);
+                assert!(
+                    keep_traces.contains(&t_keep_hex),
+                    "kept user sketch must remain searchable in HNSW: {keep_traces:?}"
+                );
+            }
+            let keep_hits = db.search_fulltext(keep_tok, 10).unwrap();
+            assert!(
+                keep_hits.iter().any(|h| h.doc_ref.trace_id == t_keep),
+                "with_vectors={with_vectors}: kept user media token must stay searchable in BM25: {keep_hits:?}"
+            );
+        }
+
+        // 4. Reopen again: stamp persists and erased legacy entries stay absent.
+        let db2 = open_at(tmp.path());
+        for tok in [erase_tok, legacy_only_tok] {
+            assert!(
+                db2.search_fulltext(tok, 10).unwrap().is_empty(),
+                "with_vectors={with_vectors}: erased token {tok} must stay absent after restart"
+            );
+        }
+        if with_vectors {
+            let traces = vec_hit_traces(&db2, &legacy_vec);
+            assert!(
+                !traces.contains(&t_erase_hex),
+                "legacy random-ID vector must stay absent from HNSW after restart: {traces:?}"
+            );
+        }
+        assert!(
+            db2.search_fulltext(keep_tok, 10)
+                .unwrap()
+                .iter()
+                .any(|h| h.doc_ref.trace_id == t_keep),
+            "with_vectors={with_vectors}: kept user token must stay searchable after restart"
+        );
+    }
+}

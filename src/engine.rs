@@ -812,6 +812,11 @@ pub(crate) struct SecondaryIndexes {
     /// another rule or by an earlier release, until a complete rebuild replaces the index (a
     /// writable open runs one). Saving a non-current index leaves it unstamped.
     pub sketches_current: bool,
+    /// Every span-less multimodal entry in `fulltext` and `vector` uses deterministic
+    /// [`synthetic_multimodal_span_id`] keys. `false` when non-empty persisted secondary indexes
+    /// were loaded without a matching [`MULTIMODAL_SYNTH_ID_STAMP_FILE`], so `delete_user_data`
+    /// falls back once to a full secondary rebuild and writes the stamp upon completion.
+    pub multimodal_synth_ids_current: bool,
     /// IDs of live spans whose current vector `ivf_vector` cannot return because an update
     /// replaced the indexed one; the IVF search APIs score them from `vector` (see `ivf_delta`).
     pub ivf_delta: HashSet<[u8; 24]>,
@@ -1585,7 +1590,7 @@ pub(crate) struct DbInner {
     pub flush_errors_total: AtomicU64,
     pub s3_errors_total: AtomicU64,
     pub scrub_corrupted_objects: AtomicU64,
-    pub query_cache: Mutex<HashMap<String, (u64, QueryResult)>>,
+    pub query_cache: Mutex<HashMap<String, (u64, QueryResult, bool)>>,
     pub query_log: Mutex<VecDeque<QueryLogEntry>>,
     pub active_txs: HashMap<String, TransactionState>,
     pub next_tx_id: u64,
@@ -4604,6 +4609,27 @@ impl TrajectDb {
                 let _ = columnar.forget_missing_held_remote_segments(cs);
             }
         }
+        // Custom-table WAL replay at open must recognize every key in `shredded_keys` (including
+        // `pending = true` records whose vault slot was already removed before a crash mid-SHRED)
+        // so a replica restarting mid-SHRED can still reopen and replay/complete the retirement.
+        // The post-open in-memory retired set stays strictly limited to committed (`!pending`)
+        // records so maintenance visibility matches `is_named_key_retired` deterministically across
+        // replicas.
+        let (wal_replay_retired_named_keys, initial_retired_named_keys): (
+            HashSet<String>,
+            HashSet<String>,
+        ) = {
+            let guard = shredded_keys
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let wal_replay = guard.keys().cloned().collect();
+            let committed = guard
+                .iter()
+                .filter(|(_, r)| !r.pending)
+                .map(|(k, _)| k.clone())
+                .collect();
+            (wal_replay, committed)
+        };
         let custom_tables = if read_only
             && let Some(ref cs) = effective_cold_store
         {
@@ -4622,15 +4648,18 @@ impl TrajectDb {
                     initial_ct_manifest_key.as_deref(),
                     key_ring.clone(),
                 )?;
+                ct.set_retired_named_keys(initial_retired_named_keys);
                 if config.block_cache_bytes == 0 {
                     ct.set_block_cache_capacity_bytes(0);
                 }
                 Arc::new(ct)
             } else {
-                let ct = CustomTableStore::open_with_keyring_and_profile(
+                let ct = CustomTableStore::open_with_keyring_profile_and_retired_keys(
                     &storage_root,
                     key_ring.clone(),
                     config.compression_profile,
+                    &wal_replay_retired_named_keys,
+                    initial_retired_named_keys,
                 )?;
                 if config.block_cache_bytes == 0 {
                     ct.set_block_cache_capacity_bytes(0);
@@ -4638,10 +4667,12 @@ impl TrajectDb {
                 Arc::new(ct)
             }
         } else {
-            let ct = CustomTableStore::open_with_keyring_and_profile(
+            let ct = CustomTableStore::open_with_keyring_profile_and_retired_keys(
                 &storage_root,
                 key_ring.clone(),
                 config.compression_profile,
+                &wal_replay_retired_named_keys,
+                initial_retired_named_keys,
             )?;
             if config.block_cache_bytes == 0 {
                 ct.set_block_cache_capacity_bytes(0);
@@ -4814,6 +4845,14 @@ impl TrajectDb {
             || (need_full_rebuild && !config.object_store_primary && !read_only);
         let rebuild_stale_sketches_after_open =
             !sketches_current && !config.object_store_primary && !read_only;
+        let loaded_legacy_multimodal_ids = (fulltext.doc_count() > 0 || !vector.is_empty())
+            && !multimodal_synth_id_stamp_matches(
+                &tidx_path,
+                &thnsw_path,
+                &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+            );
+        let mut multimodal_synth_ids_current = !loaded_legacy_multimodal_ids
+            || (need_full_rebuild && !config.object_store_primary && !read_only);
 
         // Incremental watermark-based secondary index catch-up:
         // - If persisted indexes loaded cleanly and watermark.lsn exists, ONLY index segments with
@@ -6176,6 +6215,7 @@ impl TrajectDb {
                 config.auto_sketch_embeddings,
                 config.vector_dim,
             )?;
+            multimodal_synth_ids_current = true;
             indexes_dirty = true;
         } else {
             // Reconcile loaded HNSW & BM25 indexes against WAL-replayed LWW tombstones, durable
@@ -6463,6 +6503,7 @@ impl TrajectDb {
             ivf_vector,
             ivf_covered_segments,
             sketches_current,
+            multimodal_synth_ids_current,
             ivf_delta: HashSet::new(),
             ivf_delta_vectors: HashMap::new(),
             ivf_delta_tenants: HashMap::new(),
@@ -10095,6 +10136,12 @@ impl TrajectDb {
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn is_named_key_retired(&self, clean: &str) -> bool {
+        self.shredded_keys
+            .read()
+            .is_ok_and(|retired| retired.get(clean).is_some_and(|r| !r.pending))
     }
 
     fn commit_named_key_change(
@@ -13945,6 +13992,18 @@ impl TrajectDb {
         scores: &mut [EvalScore],
         role: Option<&str>,
     ) -> Result<()> {
+        let require_existing_trace = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_STRICT_SCORE_TRACE_RLS,
+        );
+        self.validate_score_write_scope_with_trace_mode(scores, role, require_existing_trace)
+    }
+
+    pub(crate) fn validate_score_write_scope_with_trace_mode(
+        &self,
+        scores: &mut [EvalScore],
+        role: Option<&str>,
+        require_existing_trace: bool,
+    ) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
         };
@@ -14031,7 +14090,7 @@ impl TrajectDb {
         if !tenant_span_policies.is_empty() && !scores.is_empty() {
             let trace_ids: HashSet<TraceId> = scores.iter().map(|s| s.trace_id).collect();
             let mut spans_by_trace: HashMap<TraceId, Vec<Span>> = HashMap::new();
-            let segments_snap: Vec<Arc<ColumnarSegment>> = {
+            let (segments_snap, has_pending_cold): (Vec<Arc<ColumnarSegment>>, bool) = {
                 let db = self
                     .inner
                     .read()
@@ -14042,17 +14101,26 @@ impl TrajectDb {
                         .or_default()
                         .push((*sp).clone());
                 }
-                db.columnar.segments.clone()
+                (db.columnar.segments.clone(), db.columnar.has_pending_cold())
             };
             // Probe segments completely off-lock using Split-Block Bloom + O(log T) `trace_index`.
-            if let Some(ref s3_eng) = self.stateless_s3 {
+            // Remote `stateless_s3` reads depend on each node's remote manifest view, so a miss
+            // there is treated as uncertain (halting Storage error rather than a recorded client
+            // PermissionDenied) whenever `require_existing_trace` is active.
+            let remote_span_read_uncertain = if let Some(ref s3_eng) = self.stateless_s3 {
                 for &tid in &trace_ids {
-                    let found = s3_eng.read_trace_spans(tid)?;
+                    let found = s3_eng
+                        .read_trace_spans(tid)
+                        .map_err(map_replicated_hydration_error)?;
                     if !found.is_empty() {
                         spans_by_trace.entry(tid).or_default().extend(found);
                     }
                 }
-            }
+                true
+            } else {
+                false
+            };
+            let span_visibility_uncertain = has_pending_cold || remote_span_read_uncertain;
             // TRA-80: a legacy trace Bloom miss must not hide a foreign tenant's span.
             verify_legacy_segment_crcs(&segments_snap)?;
             for seg in &segments_snap {
@@ -14061,7 +14129,9 @@ impl TrajectDb {
                 }
                 for &tid in &trace_ids {
                     if seg.zonemap.may_match_trace(&tid) {
-                        let found = seg.read_trace_spans(&tid)?;
+                        let found = seg
+                            .read_trace_spans(&tid)
+                            .map_err(map_replicated_hydration_error)?;
                         if !found.is_empty() {
                             spans_by_trace.entry(tid).or_default().extend(found);
                         }
@@ -14070,12 +14140,32 @@ impl TrajectDb {
             }
 
             for sc in scores.iter() {
-                let Some(trace_spans) = spans_by_trace.get(&sc.trace_id) else {
-                    continue;
+                let is_session_derived = sc.span_id.is_none()
+                    && extract_score_rationale_meta_value(&sc.rationale, "session_id", "session_id")
+                        .is_some_and(|sess| {
+                            let trimmed = sess.trim();
+                            !trimmed.is_empty()
+                                && crate::model::eval::derive_session_trace_id(trimmed)
+                                    == sc.trace_id
+                        });
+                let Some(trace_spans) = spans_by_trace
+                    .get(&sc.trace_id)
+                    .filter(|sp| !sp.is_empty())
+                else {
+                    if is_session_derived || !require_existing_trace {
+                        continue;
+                    }
+                    if span_visibility_uncertain {
+                        return Err(DbError::Storage(
+                            REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                        ));
+                    }
+                    return Err(DbError::PermissionDenied(format!(
+                        "cross-tenant score write rejected: cannot score unknown or invisible trace '{}' under active RLS policy for role '{}'",
+                        sc.trace_id.to_hex(),
+                        role_info.role_name
+                    )));
                 };
-                if trace_spans.is_empty() {
-                    continue;
-                }
                 if let Some(target_sid) = sc.span_id {
                     let matching_span: Vec<&Span> = trace_spans
                         .iter()
@@ -14093,6 +14183,23 @@ impl TrajectDb {
                                 role_info.role_name
                             )));
                         }
+                        if require_existing_trace && has_pending_cold && !is_session_derived {
+                            return Err(DbError::Storage(
+                                REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                            ));
+                        }
+                    } else if require_existing_trace {
+                        if span_visibility_uncertain {
+                            return Err(DbError::Storage(
+                                REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                            ));
+                        }
+                        return Err(DbError::PermissionDenied(format!(
+                            "cross-tenant score write rejected: cannot score unknown or invisible span '{}:{}' under active RLS policy for role '{}'",
+                            sc.trace_id.to_hex(),
+                            target_sid.to_hex(),
+                            role_info.role_name
+                        )));
                     } else if !trace_spans
                         .iter()
                         .all(|sp| span_matches_rls_policies(sp, &tenant_span_policies))
@@ -14112,6 +14219,10 @@ impl TrajectDb {
                         sc.trace_id.to_hex(),
                         role_info.role_name
                     )));
+                } else if require_existing_trace && has_pending_cold && !is_session_derived {
+                    return Err(DbError::Storage(
+                        REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                    ));
                 }
             }
         }
@@ -18569,14 +18680,70 @@ impl TrajectDb {
             db.pending_stateless_purges.clear();
         }
 
-        let (need_local_ivf_compact, rebuild_res) = match prune_secondary_indexes_for_erasure(
-            &mut db,
-            &ivf_excluded_ids,
-            &HashSet::new(),
-            &extra_lsm_ids,
-        ) {
-            Ok(need) => (need, Ok(())),
-            Err(e) => (false, Err(e)),
+        let multimodal_ids_current = db
+            .indexes
+            .read()
+            .is_ok_and(|g| g.multimodal_synth_ids_current);
+        let (need_local_ivf_compact, rebuild_res) = if !multimodal_ids_current {
+            // Persisted secondary indexes loaded without a matching deterministic multimodal-ID
+            // stamp may contain pre-existing random-SpanId multimodal documents that targeted
+            // pruning cannot match. Rebuild once from surviving data and persist the stamp so
+            // subsequent erasures use the fast O(k) targeted prune path.
+            let res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                &mut db,
+                &ivf_excluded_ids,
+                &HashSet::new(),
+            );
+            if res.is_ok()
+                && let Ok(mut idx) = db.indexes.write()
+            {
+                idx.has_unpersisted_erasure = true;
+                if db.config.stateless_s3.is_none() && !db.config.read_only {
+                    let idx_dir = db.config.data_dir.join("indexes");
+                    let tidx_path = idx_dir.join("fulltext.tidx");
+                    let thnsw_path = idx_dir.join("vectors.thnsw");
+                    let kr = db.config.resolved_key_ring();
+                    if fs::create_dir_all(&idx_dir).is_ok()
+                        && save_secondary_fulltext_index(&idx.fulltext, &tidx_path, kr.as_ref())
+                            .is_ok()
+                        && save_secondary_vector_index(&idx.vector, &thnsw_path, kr.as_ref())
+                            .is_ok()
+                    {
+                        if idx.sketches_current {
+                            let _ = write_sketch_input_stamp(
+                                &thnsw_path,
+                                &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
+                            );
+                        }
+                        let stamped = write_multimodal_synth_id_stamp(
+                            &tidx_path,
+                            &thnsw_path,
+                            &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+                        )
+                        .is_ok();
+                        let wm_ok = write_watermark_atomic(
+                            &idx_dir.join("watermark.lsn"),
+                            &format!("{}\n", db.columnar.flushed_lsn),
+                        )
+                        .is_ok();
+                        if stamped && wm_ok {
+                            idx.dirty = false;
+                            idx.has_unpersisted_erasure = false;
+                        }
+                    }
+                }
+            }
+            (false, res)
+        } else {
+            match prune_secondary_indexes_for_erasure(
+                &mut db,
+                &ivf_excluded_ids,
+                &HashSet::new(),
+                &extra_lsm_ids,
+            ) {
+                Ok(need) => (need, Ok(())),
+                Err(e) => (false, Err(e)),
+            }
         };
         // Rebuild views and record the audit event even on secondary index errors.
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -27090,9 +27257,12 @@ impl TrajectDb {
                     if self.span_memtable.in_flight_inserts() == 0
                         && db.data_generation.load(Ordering::SeqCst) == gen_now
                         && let Ok(cache) = db.query_cache.lock()
-                        && let Some((cached_gen, cached_res)) = cache.get(ck)
+                        && let Some((cached_gen, cached_res, cached_named_enc)) = cache.get(ck)
                         && *cached_gen == gen_now
                     {
+                        if *cached_named_enc {
+                            crate::storage::custom_tables::mark_named_encrypted_col_read();
+                        }
                         db.query_cache_hits.fetch_add(1, Ordering::Relaxed);
                         let mut out = cached_res.clone();
                         out.elapsed_ms = q_start.elapsed().as_secs_f64() * 1000.0;
@@ -27201,14 +27371,21 @@ impl TrajectDb {
                     BindMode::Sql
                 };
                 STATELESS_CUSTOM_INSERT_PUBLISHED.with(|published| published.set(false));
-                let res = execute_statement_inner(
-                    self,
-                    stmt,
-                    effective_role.as_deref(),
-                    session_id,
-                    &qctx,
-                    binding,
-                )?;
+                let (res, saw_named_encrypted_col) =
+                    crate::storage::custom_tables::track_named_encrypted_col_reads(|| {
+                        execute_statement_inner(
+                            self,
+                            stmt,
+                            effective_role.as_deref(),
+                            session_id,
+                            &qctx,
+                            binding,
+                        )
+                    });
+                let res = res?;
+                if saw_named_encrypted_col {
+                    crate::storage::custom_tables::mark_named_encrypted_col_read();
+                }
                 // `INSERT ... VALUES` into a custom table changes nothing else in the catalog,
                 // and it returned only after a published bundle held its rows, so a second
                 // publish here would upload the same bundle again. Any other statement, and an
@@ -27242,7 +27419,7 @@ impl TrajectDb {
                         if cache.len() >= cache_cap {
                             cache.clear();
                         }
-                        cache.insert(ck, (gen_now, res.clone()));
+                        cache.insert(ck, (gen_now, res.clone(), saw_named_encrypted_col));
                     }
                     if let Ok(mut log) = db.query_log.lock() {
                         if log.len() >= 256 {
@@ -28536,7 +28713,8 @@ impl TrajectDb {
                 let is_mutable_active = active_pak.as_deref() == Some(fname.as_str())
                     || fname.ends_with(".tidx")
                     || fname.ends_with(".thnsw")
-                    || fname == SKETCH_INPUT_STAMP_FILE;
+                    || fname == SKETCH_INPUT_STAMP_FILE
+                    || fname == MULTIMODAL_SYNTH_ID_STAMP_FILE;
                 data_files.push((key, p, is_mutable_active));
             }
         }
@@ -32151,6 +32329,13 @@ fn flush_local_data(
                 &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
             );
         }
+        if idx.multimodal_synth_ids_current {
+            let _ = write_multimodal_synth_id_stamp(
+                &idx_dir.join("fulltext.tidx"),
+                &idx_dir.join("vectors.thnsw"),
+                &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+            );
+        }
         let wm_final = idx_dir.join("watermark.lsn");
         write_watermark_atomic(
             &wm_final,
@@ -32166,6 +32351,7 @@ fn flush_local_data(
         let idx_dir = db.config.data_dir.join("indexes");
         let _ = fs::remove_file(idx_dir.join("vectors.thnsw"));
         let _ = fs::remove_file(idx_dir.join("fulltext.tidx"));
+        let _ = fs::remove_file(idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE));
         idx.has_unpersisted_erasure = false;
     }
 
@@ -35246,6 +35432,37 @@ pub(crate) use lww_tombstones::{
     LWW_TOMBSTONE_DIR, LWW_TOMBSTONE_MANIFEST, LwwTombstoneSnapshot, LwwTombstoneStore,
 };
 
+/// Version of the deterministic synthetic `SpanId` rule ([`synthetic_multimodal_span_id`]) used
+/// to key span-less multimodal records in BM25 and HNSW secondary indexes.
+const MULTIMODAL_SYNTH_ID_VERSION: u32 = 1;
+
+/// File beside `fulltext.tidx` and `vectors.thnsw` that records that both persisted secondary
+/// indexes were built with deterministic synthetic multimodal `SpanId`s, bound to both files'
+/// fingerprints. Older releases (which used random `SpanId`s) do not write this stamp, and
+/// rolling back to an older release invalidates the fingerprints automatically.
+const MULTIMODAL_SYNTH_ID_STAMP_FILE: &str = "multimodal_synth_ids.version";
+
+fn multimodal_synth_id_stamp(tidx: &Path, thnsw: &Path) -> Result<String> {
+    let ft_fp = IvfVectorIndex::file_fingerprint(tidx)?;
+    let vec_fp = IvfVectorIndex::file_fingerprint(thnsw)?;
+    Ok(format!(
+        "{MULTIMODAL_SYNTH_ID_VERSION} {} {}\n",
+        Hash256(ft_fp).to_hex(),
+        Hash256(vec_fp).to_hex(),
+    ))
+}
+
+fn multimodal_synth_id_stamp_matches(tidx: &Path, thnsw: &Path, stamp: &Path) -> bool {
+    let Ok(found) = fs::read_to_string(stamp) else {
+        return false;
+    };
+    multimodal_synth_id_stamp(tidx, thnsw).is_ok_and(|want| found == want)
+}
+
+fn write_multimodal_synth_id_stamp(tidx: &Path, thnsw: &Path, stamp: &Path) -> Result<()> {
+    write_watermark_atomic(stamp, &multimodal_synth_id_stamp(tidx, thnsw)?)
+}
+
 /// O(k) targeted erasure of deleted spans/traces from in-memory HNSW & BM25 secondary indexes
 /// without rebuilding the entire HNSW graph under the engine write lock. Re-indexes any rare
 /// surviving cross-tenant span that shares an erased `(trace_id, span_id)` and masks any attached
@@ -35627,6 +35844,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         idx.fulltext_complete = new_ft_complete;
         idx.vector = new_vec;
         idx.sketches_current = true;
+        idx.multimodal_synth_ids_current = true;
         idx.ivf_vector = match &ivf_res {
             Ok(v) => v.clone(),
             Err(DbError::Corruption(_)) => {
@@ -43807,6 +44025,12 @@ fn hydrate_view_attributes(
 /// Merkle-DAG or FastCDC payload locally. Never includes chunk hex hashes, node hashes, or paths.
 pub(crate) const REPLICATED_HYDRATION_STORAGE_MSG: &str =
     "cannot hydrate span payload during replicated apply: local payload storage unavailable";
+
+/// Fixed client-facing error message when strict score write-scope validation cannot verify
+/// target trace/span visibility because cold span segments are detached or span storage is
+/// remote-backed. Never includes trace/span IDs, roles, or paths.
+pub(crate) const REPLICATED_SCORE_SCOPE_STORAGE_MSG: &str =
+    "cannot validate score write scope: local span storage is incomplete or detached; attach cold object store first";
 
 /// `true` for an error kind that depends on this replica's own storage (a missing or unreadable
 /// chunk, a failed read, a poisoned lock, a stored-data corruption, an object store fault).

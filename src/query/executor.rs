@@ -74632,26 +74632,44 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if parallel_leaves.len() >= 2 {
-            // Spawned loaders resolve the custom-table worker cap and apply-level context like this thread does.
+            // Spawned loaders resolve the custom-table worker cap and apply-level context like
+            // this thread does, and also propagate named-key encrypted column read tracking so
+            // cache-bypass headers are never lost on parallel star-join dimension loads.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
             let apply_ctx = crate::cluster::apply_level::capture_apply_context();
-            let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>)> =
+            let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
+            let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>, bool)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = parallel_leaves
                         .into_iter()
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
                             s.spawn(move || {
-                                let loaded = crate::cluster::apply_level::with_apply_context(
-                                    apply_ctx,
-                                    || {
-                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                            cap_pin,
-                                            || load_fn(u, &u_preds),
-                                        )
-                                    },
-                                );
-                                (u, loaded)
+                                let (loaded, saw_enc) =
+                                    crate::cluster::apply_level::with_apply_context(
+                                        apply_ctx,
+                                        || {
+                                            if track_enc {
+                                                crate::storage::custom_tables::track_named_encrypted_col_reads(
+                                                    || {
+                                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                            cap_pin,
+                                                            || load_fn(u, &u_preds),
+                                                        )
+                                                    },
+                                                )
+                                            } else {
+                                                (
+                                                    crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                        cap_pin,
+                                                        || load_fn(u, &u_preds),
+                                                    ),
+                                                    false,
+                                                )
+                                            }
+                                        },
+                                    );
+                                (u, loaded, saw_enc)
                             })
                         })
                         .collect();
@@ -74660,11 +74678,19 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|h| h.join().expect("parallel leaf dim loader panicked"))
                         .collect()
                 });
-            for (u, res) in loaded_res {
+            let mut any_saw_enc = false;
+            for (u, res, saw_enc) in loaded_res {
+                any_saw_enc |= saw_enc;
                 let Some(tbl) = res? else {
+                    if any_saw_enc {
+                        crate::storage::custom_tables::mark_named_encrypted_col_read();
+                    }
                     return Ok(None);
                 };
                 tables_opt[u] = Some(tbl);
+            }
+            if any_saw_enc {
+                crate::storage::custom_tables::mark_named_encrypted_col_read();
             }
         }
     }
