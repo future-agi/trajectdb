@@ -31,7 +31,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod persist;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +44,7 @@ use crate::crypto::proofs::{
     DOMAIN_FLIGHT_TRIGGER_POLICY, HybridPqSignature, HybridPqSigningKey, HybridPqVerifyingKey,
 };
 use crate::crypto::xchacha20;
+use crate::edge::Hash32Set;
 use crate::error::Result;
 
 /// `TDFR` v1 flight-data-recorder clip container magic bytes.
@@ -889,11 +890,13 @@ impl TriggerPolicy {
         if self.rules.len() > MAX_POLICY_RULES {
             return Err(crate::edge::inv_arg("TriggerPolicy exceeds maximum rules"));
         }
-        let mut seen_ids = HashSet::with_capacity(self.rules.len());
+        let mut seen_ids: Vec<&str> = Vec::with_capacity(self.rules.len());
         for rule in &self.rules {
             rule.validate()?;
-            if !seen_ids.insert(rule.rule_id.as_str()) {
-                return Err(crate::edge::inv_arg("duplicate rule_id in TriggerPolicy"));
+            let rid = rule.rule_id.as_str();
+            match seen_ids.binary_search(&rid) {
+                Ok(_) => return Err(crate::edge::inv_arg("duplicate rule_id in TriggerPolicy")),
+                Err(pos) => seen_ids.insert(pos, rid),
             }
         }
         Ok(())
@@ -1022,18 +1025,35 @@ fn build_tdfr_aad(
     aad
 }
 
+#[inline(never)]
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline(never)]
+fn push_u64_le(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline(never)]
+fn push_i64_le(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline(never)]
 fn write_str_u32(out: &mut Vec<u8>, s: &str) -> Result<()> {
     let len = u32::try_from(s.len())
         .map_err(|_| crate::edge::too_large("string exceeds u32 length"))?;
-    out.extend_from_slice(&len.to_le_bytes());
+    push_u32_le(out, len);
     out.extend_from_slice(s.as_bytes());
     Ok(())
 }
 
+#[inline(never)]
 fn write_bytes_u32(out: &mut Vec<u8>, b: &[u8]) -> Result<()> {
     let len = u32::try_from(b.len())
         .map_err(|_| crate::edge::too_large("byte payload exceeds u32 length"))?;
-    out.extend_from_slice(&len.to_le_bytes());
+    push_u32_le(out, len);
     out.extend_from_slice(b);
     Ok(())
 }
@@ -1154,37 +1174,37 @@ fn serialize_canonical_clip_parts(
     write_str_u32(&mut out, meta.fleet_id)?;
     write_str_u32(&mut out, meta.vehicle_or_node_id)?;
     write_str_u32(&mut out, meta.policy_id)?;
-    out.extend_from_slice(&meta.policy_version.to_le_bytes());
+    push_u64_le(&mut out, meta.policy_version);
     write_str_u32(&mut out, meta.primary_rule_id)?;
     out.push(meta.priority);
-    out.extend_from_slice(&meta.triggered_at_ms.to_le_bytes());
-    out.extend_from_slice(&meta.window_start_ms.to_le_bytes());
-    out.extend_from_slice(&meta.window_end_ms.to_le_bytes());
+    push_i64_le(&mut out, meta.triggered_at_ms);
+    push_i64_le(&mut out, meta.window_start_ms);
+    push_i64_le(&mut out, meta.window_end_ms);
 
     let trig_len = u32::try_from(meta.trigger_events.len())
         .map_err(|_| crate::edge::too_large("trigger count overflow"))?;
-    out.extend_from_slice(&trig_len.to_le_bytes());
+    push_u32_le(&mut out, trig_len);
     for ev in meta.trigger_events {
         validate_ident("rule_id", &ev.rule_id)?;
         validate_ident("policy_id", &ev.policy_id)?;
         write_str_u32(&mut out, &ev.rule_id)?;
         write_str_u32(&mut out, &ev.policy_id)?;
-        out.extend_from_slice(&ev.policy_version.to_le_bytes());
+        push_u64_le(&mut out, ev.policy_version);
         out.push(ev.priority);
-        out.extend_from_slice(&ev.triggered_at_ms.to_le_bytes());
-        out.extend_from_slice(&ev.pre_trigger_ms.to_le_bytes());
-        out.extend_from_slice(&ev.post_trigger_ms.to_le_bytes());
+        push_i64_le(&mut out, ev.triggered_at_ms);
+        push_i64_le(&mut out, ev.pre_trigger_ms);
+        push_i64_le(&mut out, ev.post_trigger_ms);
         out.push(u8::from(ev.merged_into_active_clip));
     }
 
     let frame_len = u32::try_from(meta.frame_count)
         .map_err(|_| crate::edge::too_large("frame count overflow"))?;
-    out.extend_from_slice(&frame_len.to_le_bytes());
+    push_u32_le(&mut out, frame_len);
 
     let mut written_frames = 0usize;
     for f in frames {
         written_frames += 1;
-        out.extend_from_slice(&f.timestamp_ms.to_le_bytes());
+        push_i64_le(&mut out, f.timestamp_ms);
         let (mtag, msub) = f.modality.wire_pair();
         out.push(mtag);
         out.push(msub);
@@ -1197,13 +1217,13 @@ fn serialize_canonical_clip_parts(
         }
         let mlen = u32::try_from(f.metrics.len())
             .map_err(|_| crate::edge::too_large("metrics count overflow"))?;
-        out.extend_from_slice(&mlen.to_le_bytes());
+        push_u32_le(&mut out, mlen);
         for (k, &v) in &f.metrics {
             if k.len() > MAX_IDENTIFIER_BYTES {
                 return Err(crate::edge::inv_arg("frame metric key exceeds maximum length"));
             }
             write_str_u32(&mut out, k)?;
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
+            push_u64_le(&mut out, v.to_bits());
         }
         if out.len() > MAX_CLIP_BUNDLE_BYTES {
             return Err(crate::edge::too_large("serialized clip payload exceeds cap"));
@@ -1659,11 +1679,11 @@ pub struct UploadQueue {
     max_bytes: usize,
     clips: Vec<Arc<FrozenClip>>,
     queued_bytes: usize,
-    pending_ids: HashSet<[u8; 32]>,
-    in_flight_ids: HashSet<[u8; 32]>,
+    pending_ids: Hash32Set,
+    in_flight_ids: Hash32Set,
     in_flight_clips: Vec<Arc<FrozenClip>>,
     in_flight_clip_bytes: usize,
-    acked_ids: HashSet<[u8; 32]>,
+    acked_ids: Hash32Set,
     acked_order: VecDeque<[u8; 32]>,
     acked_total: u64,
     evicted_low_priority: u64,
@@ -1686,11 +1706,11 @@ impl UploadQueue {
             max_bytes,
             clips: Vec::new(),
             queued_bytes: 0,
-            pending_ids: HashSet::new(),
-            in_flight_ids: HashSet::new(),
+            pending_ids: Hash32Set::new(),
+            in_flight_ids: Hash32Set::new(),
             in_flight_clips: Vec::new(),
             in_flight_clip_bytes: 0,
-            acked_ids: HashSet::new(),
+            acked_ids: Hash32Set::new(),
             acked_order: VecDeque::new(),
             acked_total: 0,
             evicted_low_priority: 0,
@@ -1849,7 +1869,10 @@ impl UploadQueue {
         if self.in_flight_ids.len() == MAX_IN_FLIGHT_CLIP_IDS
             && self.in_flight_clips.len() < MAX_IN_FLIGHT_CLIP_IDS
         {
-            self.in_flight_ids = self.in_flight_clips.iter().map(|c| c.clip_id).collect();
+            self.in_flight_ids.clear();
+            for c in &self.in_flight_clips {
+                self.in_flight_ids.insert(c.clip_id);
+            }
         }
         crate::edge::heapsort_by(&mut self.clips, |a, b| Self::cmp_drain_order(a, b));
 
