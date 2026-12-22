@@ -65,14 +65,17 @@ The [gRPC mapper](https://github.com/future-agi/trajectdb/blob/main/src/server/g
 
 ## MCP
 
-The [JSON-RPC handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) returns many errors inside HTTP 200. Check `error` first and then `result.isError`.
+The [JSON-RPC handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) serves legacy handshake clients and 2026-07-28 clients on `POST /mcp`. Legacy JSON-RPC errors use HTTP 200. The 2026-07-28 path maps protocol errors to HTTP 400 or 404 as shown in the table. Check `error` first and then `result.isError`. See [MCP protocol compatibility](mcp.md#protocol-compatibility) for the version, header and `_meta` rules.
 
-| JSON-RPC result | Retry decision |
-| --- | --- |
-| `-32700` | Fix JSON or UTF-8 encoding. |
-| `-32601` | Check the method and refresh [tools/list](mcp.md#tool-catalogue). |
-| `-32003` | A write targets a read-only replica. Check the destination and intended operation. |
-| `result.isError` true | Read `result.content` and resolve the tool-specific cause. Retry only transient, safe operations. |
+| JSON-RPC error | HTTP status (2026-07-28) | Retry decision |
+| --- | --- | --- |
+| `-32700` | `400` with modern headers, `200` on the legacy path | Fix JSON or UTF-8 encoding. |
+| `-32020` HeaderMismatch | `400` | Align `MCP-Protocol-Version`, `Mcp-Method` and (for `tools/call`) `Mcp-Name` with the JSON-RPC body. |
+| `-32022` UnsupportedProtocolVersion | `400` | Choose a version from `error.data.supported` and retry; `error.data.requested` names the rejected version. |
+| `-32602` Invalid params | `400` | Supply `params._meta["io.modelcontextprotocol/protocolVersion"]` and `params._meta["io.modelcontextprotocol/clientCapabilities"]`, and correct the request parameters. |
+| `-32601` | `404` on 2026-07-28, `200` on the legacy path | Check the method and refresh [tools/list](mcp.md#tool-catalogue). The removed handshake methods `initialize`, `notifications/initialized` and `ping` return this on 2026-07-28. |
+| `-32003` | `200` | A write targets a read-only replica. Check the destination and intended operation. |
+| `result.isError` true | `200` | Read `result.content` and resolve the tool-specific cause. Retry only transient, safe operations. |
 
 ## Limits
 

@@ -26448,15 +26448,42 @@ fn handle_coordinator_mcp(
     if !state.check_coord_auth(req) {
         return HttpResponse::error_json(401, "unauthorized: valid API key required for /mcp");
     }
+    use crate::server::routes;
     let Ok(s) = std::str::from_utf8(&req.body) else {
-        return coord_mcp_err(JsonValue::Null, -32700, "invalid utf8");
+        return routes::mcp_parse_failure_response(req, "invalid utf8");
     };
     let Ok(val) = json::parse(s) else {
-        return coord_mcp_err(JsonValue::Null, -32700, "parse error: invalid JSON");
+        return routes::mcp_parse_failure_response(req, "parse error: invalid JSON");
     };
+    let modern = routes::mcp_request_uses_modern_protocol(req, &val);
+    if modern && let Err(resp) = routes::mcp_validate_modern_request(req, &val) {
+        return resp;
+    }
+    let method = val
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let resp = handle_coordinator_mcp_dispatch(state, req, fwd_hdrs, &val, modern);
+    routes::mcp_finalize_response(resp, modern, &method)
+}
+
+fn handle_coordinator_mcp_dispatch(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    val: &JsonValue,
+    modern: bool,
+) -> HttpResponse {
     let id = val.get("id").cloned().unwrap_or(JsonValue::Null);
     let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
     match method {
+        "server/discover" if modern => {
+            coord_mcp_ok(id, crate::server::routes::mcp_discover_result_json())
+        }
+        "initialize" | "notifications/initialized" | "ping" if modern => {
+            coord_mcp_err(id, -32601, &format!("method not found: '{method}'"))
+        }
         "initialize" => coord_mcp_ok(id, crate::server::routes::mcp_initialize_result_json()),
         "notifications/initialized" => HttpResponse::json(202, r#"{"ok":true}"#.into()),
         "ping" => coord_mcp_ok(id, JsonValue::Object(BTreeMap::new())),

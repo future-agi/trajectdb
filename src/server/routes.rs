@@ -10354,6 +10354,46 @@ pub(crate) fn parse_query_param(query: &str, key: &str) -> Option<String> {
 }
 
 // ── Native Model Context Protocol (MCP) JSON-RPC 2.0 Server (`POST /mcp`) ───────────────────────
+//
+// `/mcp` is dual-era. A request without modern protocol markers keeps the legacy `2024-11-05`
+// handshake behavior (including HTTP 200 JSON-RPC error envelopes). A request that declares the
+// modern per-request-metadata protocol (`MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` headers
+// or `io.modelcontextprotocol/*` `_meta` keys) is validated and served under revision `2026-07-28`
+// (SEP-2575, SEP-2243, SEP-2322, SEP-2549).
+
+const MCP_LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
+const MCP_MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+const MCP_MODERN_SUPPORTED_VERSIONS: &[&str] = &[MCP_MODERN_PROTOCOL_VERSION];
+const MCP_HEADER_PROTOCOL_VERSION: &str = "mcp-protocol-version";
+const MCP_HEADER_METHOD: &str = "mcp-method";
+const MCP_HEADER_NAME: &str = "mcp-name";
+const MCP_META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const MCP_META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+const MCP_META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const MCP_META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+const MCP_RESULT_TYPE_COMPLETE: &str = "complete";
+/// Freshness hint for the static `tools/list` manifest and `server/discover` document.
+const MCP_CACHE_TTL_MS: i64 = 3_600_000;
+
+pub(crate) fn mcp_jsonrpc_error_response(
+    status: u16,
+    id: JsonValue,
+    code: i64,
+    message: &str,
+    data: Option<JsonValue>,
+) -> HttpResponse {
+    let mut err = BTreeMap::new();
+    err.insert("code".into(), JsonValue::Int(code));
+    err.insert("message".into(), JsonValue::String(message.into()));
+    if let Some(data) = data {
+        err.insert("data".into(), data);
+    }
+    let mut m = BTreeMap::new();
+    m.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    m.insert("id".into(), id);
+    m.insert("error".into(), JsonValue::Object(err));
+    HttpResponse::json(status, JsonValue::Object(m).to_canonical_string())
+}
 
 fn mcp_jsonrpc_ok(id: JsonValue, result: JsonValue) -> HttpResponse {
     let mut m = BTreeMap::new();
@@ -10364,14 +10404,312 @@ fn mcp_jsonrpc_ok(id: JsonValue, result: JsonValue) -> HttpResponse {
 }
 
 fn mcp_jsonrpc_err(id: JsonValue, code: i64, message: &str) -> HttpResponse {
-    let mut err = BTreeMap::new();
-    err.insert("code".into(), JsonValue::Int(code));
-    err.insert("message".into(), JsonValue::String(message.into()));
-    let mut m = BTreeMap::new();
-    m.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
-    m.insert("id".into(), id);
-    m.insert("error".into(), JsonValue::Object(err));
-    HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
+    mcp_jsonrpc_error_response(200, id, code, message, None)
+}
+
+fn mcp_header_mismatch(id: JsonValue, message: &str) -> HttpResponse {
+    mcp_jsonrpc_error_response(400, id, -32020, message, None)
+}
+
+fn mcp_invalid_params(id: JsonValue, message: &str) -> HttpResponse {
+    mcp_jsonrpc_error_response(400, id, -32602, message, None)
+}
+
+fn mcp_unsupported_version(id: JsonValue, requested: &str) -> HttpResponse {
+    let mut data = BTreeMap::new();
+    data.insert(
+        "supported".into(),
+        JsonValue::Array(
+            MCP_MODERN_SUPPORTED_VERSIONS
+                .iter()
+                .map(|v| JsonValue::String((*v).into()))
+                .collect(),
+        ),
+    );
+    data.insert("requested".into(), JsonValue::String(requested.into()));
+    mcp_jsonrpc_error_response(
+        400,
+        id,
+        -32022,
+        "Unsupported protocol version",
+        Some(JsonValue::Object(data)),
+    )
+}
+
+const MCP_LEGACY_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+/// True when the request carries a Streamable HTTP 2026-07-28 header marker: `Mcp-Method` /
+/// `Mcp-Name`, or an `MCP-Protocol-Version` that is not a known legacy revision. Legacy clients
+/// (2025-06-18+) may send `MCP-Protocol-Version: 2025-11-25` and must keep working.
+fn mcp_modern_header_marker_present(req: &HttpRequest) -> bool {
+    if req.headers.contains_key(MCP_HEADER_METHOD) || req.headers.contains_key(MCP_HEADER_NAME) {
+        return true;
+    }
+    req.headers
+        .get(MCP_HEADER_PROTOCOL_VERSION)
+        .is_some_and(|v| !MCP_LEGACY_PROTOCOL_VERSIONS.contains(&v.as_str()))
+}
+
+fn mcp_valid_header_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t' || (0x21..=0x7e).contains(&b))
+}
+
+/// Decode the Streamable HTTP Base64 sentinel (`=?base64?{Base64}?=`) for header values that
+/// cannot be represented as plain ASCII. Plain values pass through unchanged; malformed
+/// sentinels return `None` so the caller rejects them as a `HeaderMismatch`.
+fn mcp_decode_header_value(value: &str) -> Option<String> {
+    let Some(inner) = value
+        .strip_prefix("=?base64?")
+        .and_then(|rest| rest.strip_suffix("?="))
+    else {
+        return Some(value.to_string());
+    };
+    let bytes = base64::base64_decode(inner).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Classify a parsed `/mcp` request as modern (2026-07-28 per-request metadata) or legacy.
+pub(crate) fn mcp_request_uses_modern_protocol(req: &HttpRequest, val: &JsonValue) -> bool {
+    if mcp_modern_header_marker_present(req) {
+        return true;
+    }
+    val.get("params")
+        .and_then(|params| params.get("_meta"))
+        .is_some_and(|meta| {
+            meta.get(MCP_META_PROTOCOL_VERSION).is_some()
+                || meta.get(MCP_META_CLIENT_CAPABILITIES).is_some()
+                || meta.get(MCP_META_CLIENT_INFO).is_some()
+        })
+}
+
+/// UTF-8/JSON parse failures keep HTTP 200 on the legacy path and are HTTP 400 once modern
+/// protocol headers identify the connection as speaking the 2026-07-28 transport rules.
+pub(crate) fn mcp_parse_failure_response(req: &HttpRequest, message: &str) -> HttpResponse {
+    let status = if mcp_modern_header_marker_present(req) {
+        400
+    } else {
+        200
+    };
+    mcp_jsonrpc_error_response(status, JsonValue::Null, -32700, message, None)
+}
+
+/// Validate the 2026-07-28 request metadata and mirrored Streamable HTTP headers. Returns an
+/// HTTP 400 JSON-RPC error response (`HeaderMismatch`, `UnsupportedProtocolVersion`, or
+/// `Invalid params`) when the request must be rejected before dispatch.
+pub(crate) fn mcp_validate_modern_request(
+    req: &HttpRequest,
+    val: &JsonValue,
+) -> Result<(), HttpResponse> {
+    let id = val.get("id").cloned().unwrap_or(JsonValue::Null);
+    let body_method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+    let header_version = req
+        .headers
+        .get(MCP_HEADER_PROTOCOL_VERSION)
+        .map(String::as_str)
+        .filter(|v| mcp_valid_header_value(v))
+        .ok_or_else(|| {
+            mcp_header_mismatch(
+                id.clone(),
+                "Header mismatch: missing or malformed MCP-Protocol-Version header",
+            )
+        })?;
+    let header_method = req
+        .headers
+        .get(MCP_HEADER_METHOD)
+        .map(String::as_str)
+        .filter(|v| mcp_valid_header_value(v))
+        .ok_or_else(|| {
+            mcp_header_mismatch(
+                id.clone(),
+                "Header mismatch: missing or malformed Mcp-Method header",
+            )
+        })?;
+    if body_method.is_empty() || header_method != body_method {
+        return Err(mcp_header_mismatch(
+            id,
+            &format!(
+                "Header mismatch: Mcp-Method header value '{header_method}' does not match body value '{body_method}'"
+            ),
+        ));
+    }
+    if body_method == "tools/call" {
+        let header_name = req
+            .headers
+            .get(MCP_HEADER_NAME)
+            .map(String::as_str)
+            .filter(|v| mcp_valid_header_value(v))
+            .ok_or_else(|| {
+                mcp_header_mismatch(
+                    id.clone(),
+                    "Header mismatch: missing or malformed Mcp-Name header",
+                )
+            })?;
+        let body_name = val
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(|name| name.as_str())
+            .unwrap_or("");
+        let header_name_decoded = mcp_decode_header_value(header_name).unwrap_or_default();
+        if body_name.is_empty() || header_name_decoded != body_name {
+            return Err(mcp_header_mismatch(
+                id,
+                &format!(
+                    "Header mismatch: Mcp-Name header value '{header_name}' does not match body value '{body_name}'"
+                ),
+            ));
+        }
+    }
+
+    let Some(meta) = val
+        .get("params")
+        .and_then(|params| params.get("_meta"))
+        .and_then(|meta| meta.as_object())
+    else {
+        // A header-only unsupported version still fails closed with `UnsupportedProtocolVersion`
+        // rather than being served under a different revision or masked by missing `_meta`.
+        if !MCP_MODERN_SUPPORTED_VERSIONS.contains(&header_version) {
+            return Err(mcp_unsupported_version(id, header_version));
+        }
+        return Err(mcp_invalid_params(
+            id,
+            "Invalid params: missing required params._meta for the 2026-07-28 protocol",
+        ));
+    };
+    let Some(meta_version) = meta
+        .get(MCP_META_PROTOCOL_VERSION)
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+    else {
+        // A header-only unsupported version still fails closed with `UnsupportedProtocolVersion`
+        // rather than being served under a different revision.
+        if !MCP_MODERN_SUPPORTED_VERSIONS.contains(&header_version) {
+            return Err(mcp_unsupported_version(id, header_version));
+        }
+        return Err(mcp_invalid_params(
+            id,
+            "Invalid params: missing required io.modelcontextprotocol/protocolVersion in params._meta",
+        ));
+    };
+    if header_version != meta_version {
+        return Err(mcp_header_mismatch(
+            id,
+            &format!(
+                "Header mismatch: MCP-Protocol-Version header value '{header_version}' does not match body value '{meta_version}'"
+            ),
+        ));
+    }
+    if !MCP_MODERN_SUPPORTED_VERSIONS.contains(&meta_version) {
+        return Err(mcp_unsupported_version(id, meta_version));
+    }
+    if meta
+        .get(MCP_META_CLIENT_CAPABILITIES)
+        .and_then(|v| v.as_object())
+        .is_none()
+    {
+        return Err(mcp_invalid_params(
+            id,
+            "Invalid params: params._meta must contain io.modelcontextprotocol/clientCapabilities as an object",
+        ));
+    }
+    Ok(())
+}
+
+fn mcp_server_info_json() -> JsonValue {
+    let mut info = BTreeMap::new();
+    info.insert("name".into(), JsonValue::String("trajectdb".into()));
+    info.insert("version".into(), JsonValue::String(env!("CARGO_PKG_VERSION").into()));
+    JsonValue::Object(info)
+}
+
+fn mcp_capabilities_json() -> JsonValue {
+    let mut caps = BTreeMap::new();
+    caps.insert("tools".into(), JsonValue::Object(BTreeMap::new()));
+    JsonValue::Object(caps)
+}
+
+pub(crate) fn mcp_discover_result_json() -> JsonValue {
+    let mut meta = BTreeMap::new();
+    meta.insert(MCP_META_SERVER_INFO.into(), mcp_server_info_json());
+    let mut res = BTreeMap::new();
+    res.insert("resultType".into(), JsonValue::String(MCP_RESULT_TYPE_COMPLETE.into()));
+    res.insert(
+        "supportedVersions".into(),
+        JsonValue::Array(
+            MCP_MODERN_SUPPORTED_VERSIONS
+                .iter()
+                .map(|v| JsonValue::String((*v).into()))
+                .collect(),
+        ),
+    );
+    res.insert("capabilities".into(), mcp_capabilities_json());
+    res.insert("_meta".into(), JsonValue::Object(meta));
+    res.insert("ttlMs".into(), JsonValue::Int(MCP_CACHE_TTL_MS));
+    res.insert("cacheScope".into(), JsonValue::String("public".into()));
+    JsonValue::Object(res)
+}
+
+/// Apply the 2026-07-28 result envelope to a dispatched response: `resultType: "complete"` and
+/// `_meta['io.modelcontextprotocol/serverInfo']` on every result, cache hints on `tools/list` and
+/// `server/discover`, and HTTP 404 for `-32601` method/tool not found. Legacy responses are
+/// returned untouched.
+pub(crate) fn mcp_finalize_response(
+    mut resp: HttpResponse,
+    modern: bool,
+    method: &str,
+) -> HttpResponse {
+    if !modern {
+        return resp;
+    }
+    let Ok(text) = std::str::from_utf8(&resp.body) else {
+        return resp;
+    };
+    let Ok(mut val) = json::parse(text) else {
+        return resp;
+    };
+    let JsonValue::Object(root) = &mut val else {
+        return resp;
+    };
+    if let Some(code) = root
+        .get("error")
+        .and_then(|err| err.get("code"))
+        .and_then(|code| code.as_i64())
+    {
+        if code == -32601 {
+            resp.status = 404;
+            resp.status_text = crate::server::http::reason_phrase(404);
+        }
+        return resp;
+    }
+    let Some(JsonValue::Object(result)) = root.get_mut("result") else {
+        return resp;
+    };
+    result
+        .entry("resultType".into())
+        .or_insert(JsonValue::String(MCP_RESULT_TYPE_COMPLETE.into()));
+    if !matches!(result.get("_meta"), Some(JsonValue::Object(_))) {
+        result.insert("_meta".into(), JsonValue::Object(BTreeMap::new()));
+    }
+    if let Some(JsonValue::Object(meta)) = result.get_mut("_meta") {
+        meta.entry(MCP_META_SERVER_INFO.into())
+            .or_insert_with(mcp_server_info_json);
+    }
+    if matches!(method, "tools/list" | "server/discover") {
+        result
+            .entry("ttlMs".into())
+            .or_insert(JsonValue::Int(MCP_CACHE_TTL_MS));
+        result
+            .entry("cacheScope".into())
+            .or_insert(JsonValue::String("public".into()));
+    }
+    resp.body = JsonValue::Object(std::mem::take(root))
+        .to_canonical_string()
+        .into_bytes();
+    resp
 }
 
 fn mcp_tool_result(id: JsonValue, text: String, is_error: bool) -> HttpResponse {
@@ -10763,15 +11101,13 @@ pub(crate) fn mcp_tools_manifest_json() -> JsonValue {
 }
 
 pub(crate) fn mcp_initialize_result_json() -> JsonValue {
-    let mut info = BTreeMap::new();
-    info.insert("name".into(), JsonValue::String("trajectdb".into()));
-    info.insert("version".into(), JsonValue::String(env!("CARGO_PKG_VERSION").into()));
-    let mut caps = BTreeMap::new();
-    caps.insert("tools".into(), JsonValue::Object(BTreeMap::new()));
     let mut res = BTreeMap::new();
-    res.insert("protocolVersion".into(), JsonValue::String("2024-11-05".into()));
-    res.insert("serverInfo".into(), JsonValue::Object(info));
-    res.insert("capabilities".into(), JsonValue::Object(caps));
+    res.insert(
+        "protocolVersion".into(),
+        JsonValue::String(MCP_LEGACY_PROTOCOL_VERSION.into()),
+    );
+    res.insert("serverInfo".into(), mcp_server_info_json());
+    res.insert("capabilities".into(), mcp_capabilities_json());
     JsonValue::Object(res)
 }
 
@@ -10809,18 +11145,45 @@ fn handle_mcp_rpc(
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
+    let Ok(s) = std::str::from_utf8(&req.body) else {
+        return mcp_parse_failure_response(req, "invalid utf8");
+    };
+    let Ok(val) = json::parse(s) else {
+        return mcp_parse_failure_response(req, "parse error: invalid JSON");
+    };
+    let modern = mcp_request_uses_modern_protocol(req, &val);
+    if modern
+        && let Err(resp) = mcp_validate_modern_request(req, &val)
+    {
+        return resp;
+    }
+    let method = val
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let resp = handle_mcp_rpc_dispatch(db, &val, principal, modern);
+    mcp_finalize_response(resp, modern, &method)
+}
+
+fn handle_mcp_rpc_dispatch(
+    db: &TrajectDb,
+    val: &JsonValue,
+    principal: &AuthenticatedPrincipal,
+    modern: bool,
+) -> HttpResponse {
     let resolved_role = principal.resolved_role.as_deref();
     let is_admin = principal.is_admin;
     let can_write = principal.can_write;
-    let Ok(s) = std::str::from_utf8(&req.body) else {
-        return mcp_jsonrpc_err(JsonValue::Null, -32700, "invalid utf8");
-    };
-    let Ok(val) = json::parse(s) else {
-        return mcp_jsonrpc_err(JsonValue::Null, -32700, "parse error: invalid JSON");
-    };
     let id = val.get("id").cloned().unwrap_or(JsonValue::Null);
     let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
     match method {
+        // 2026-07-28 replaces the `initialize` handshake with per-request metadata and
+        // `server/discover`; the legacy handshake methods are not part of that revision.
+        "server/discover" if modern => mcp_jsonrpc_ok(id, mcp_discover_result_json()),
+        "initialize" | "notifications/initialized" | "ping" if modern => {
+            mcp_jsonrpc_err(id, -32601, &format!("method not found: '{method}'"))
+        }
         "initialize" => mcp_jsonrpc_ok(id, mcp_initialize_result_json()),
         "notifications/initialized" => HttpResponse::json(202, r#"{"ok":true}"#.into()),
         "ping" => mcp_jsonrpc_ok(id, JsonValue::Object(BTreeMap::new())),

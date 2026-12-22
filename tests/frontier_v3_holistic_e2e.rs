@@ -2485,3 +2485,267 @@ fn test_v3_security_cte_rbac_query_log_redaction_and_raft_mtls_identity() {
     rnode2.stop();
     let _ = fs::remove_dir_all(&base);
 }
+
+// ── 2026-07-28 MCP Streamable HTTP header validation on coordinator `/mcp` ──────────────────
+
+#[test]
+fn test_v3_mcp_protocol_2026_07_28_coordinator_discover_and_headers() {
+    let ring = ConsistentHashRing::new(64);
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let addr = coord.addr.clone();
+
+    // Legacy behavior stays intact: initialize answers 2024-11-05 without protocol headers.
+    let (st_legacy, _, body_legacy) = raw_http_call(
+        &addr,
+        "POST",
+        "/mcp",
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        &[("Content-Type", "application/json")],
+    );
+    assert_eq!(st_legacy, 200);
+    let legacy = json::parse(&String::from_utf8_lossy(&body_legacy)).unwrap();
+    let legacy_result = legacy.get("result").expect("legacy initialize result");
+    assert_eq!(
+        legacy_result.get("protocolVersion").and_then(|v| v.as_str()),
+        Some("2024-11-05")
+    );
+    assert!(legacy_result.get("resultType").is_none());
+
+    // Modern server/discover.
+    let discover_body = r#"{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+    let discover_headers = [
+        ("Content-Type", "application/json"),
+        ("MCP-Protocol-Version", "2026-07-28"),
+        ("Mcp-Method", "server/discover"),
+    ];
+    let (st_disc, _, b_disc) = raw_http_call(
+        &addr,
+        "POST",
+        "/mcp",
+        discover_body.as_bytes(),
+        &discover_headers,
+    );
+    assert_eq!(
+        st_disc,
+        200,
+        "coordinator server/discover failed: {}",
+        String::from_utf8_lossy(&b_disc)
+    );
+    let disc = json::parse(&String::from_utf8_lossy(&b_disc)).unwrap();
+    let disc_result = disc.get("result").expect("discover result");
+    assert_eq!(
+        disc_result.get("resultType").and_then(|v| v.as_str()),
+        Some("complete")
+    );
+    assert!(
+        disc_result
+            .get("supportedVersions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("2026-07-28"))),
+        "supportedVersions must advertise 2026-07-28: {disc_result:?}"
+    );
+    let server_info = disc_result
+        .get("_meta")
+        .and_then(|m| m.get("io.modelcontextprotocol/serverInfo"))
+        .expect("discover result _meta.serverInfo");
+    assert_eq!(
+        server_info.get("name").and_then(|v| v.as_str()),
+        Some("trajectdb")
+    );
+    assert_eq!(
+        disc_result.get("cacheScope").and_then(|v| v.as_str()),
+        Some("public")
+    );
+    assert!(disc_result.get("ttlMs").and_then(|v| v.as_i64()).is_some());
+
+    // Modern tools/list advertises cache hints and deterministic manifest order.
+    let list_body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+    let list_headers = [
+        ("Content-Type", "application/json"),
+        ("MCP-Protocol-Version", "2026-07-28"),
+        ("Mcp-Method", "tools/list"),
+    ];
+    let (st_list, _, b_list) =
+        raw_http_call(&addr, "POST", "/mcp", list_body.as_bytes(), &list_headers);
+    assert_eq!(st_list, 200);
+    let list = json::parse(&String::from_utf8_lossy(&b_list)).unwrap();
+    let list_result = list.get("result").expect("tools/list result");
+    assert_eq!(
+        list_result.get("resultType").and_then(|v| v.as_str()),
+        Some("complete")
+    );
+    assert_eq!(
+        list_result.get("cacheScope").and_then(|v| v.as_str()),
+        Some("public")
+    );
+    assert!(list_result.get("ttlMs").and_then(|v| v.as_i64()).is_some());
+    let first_tool = list_result
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|t| t.get("name"))
+        .and_then(|n| n.as_str());
+    assert_eq!(first_tool, Some("trajectdb_query_sql"));
+
+    // Missing Mcp-Method header -> HTTP 400 HeaderMismatch (-32020).
+    let (st_missing, _, b_missing) = raw_http_call(
+        &addr,
+        "POST",
+        "/mcp",
+        list_body.as_bytes(),
+        &[
+            ("Content-Type", "application/json"),
+            ("MCP-Protocol-Version", "2026-07-28"),
+        ],
+    );
+    assert_eq!(st_missing, 400);
+    let missing = json::parse(&String::from_utf8_lossy(&b_missing)).unwrap();
+    assert_eq!(
+        missing
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_i64()),
+        Some(-32020),
+        "{missing:?}"
+    );
+
+    // Mismatched Mcp-Method header vs body -> HTTP 400 HeaderMismatch (-32020).
+    let (st_mismatch, _, b_mismatch) = raw_http_call(
+        &addr,
+        "POST",
+        "/mcp",
+        list_body.as_bytes(),
+        &[
+            ("Content-Type", "application/json"),
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+        ],
+    );
+    assert_eq!(st_mismatch, 400);
+    let mismatch = json::parse(&String::from_utf8_lossy(&b_mismatch)).unwrap();
+    assert_eq!(
+        mismatch
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_i64()),
+        Some(-32020),
+        "{mismatch:?}"
+    );
+
+    // Missing Mcp-Name on tools/call -> HTTP 400 HeaderMismatch (-32020).
+    let call_unknown = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"no_such_tool","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+    let (st_no_name, _, b_no_name) = raw_http_call(
+        &addr,
+        "POST",
+        "/mcp",
+        call_unknown.as_bytes(),
+        &[
+            ("Content-Type", "application/json"),
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+        ],
+    );
+    assert_eq!(st_no_name, 400);
+    let no_name = json::parse(&String::from_utf8_lossy(&b_no_name)).unwrap();
+    assert_eq!(
+        no_name
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_i64()),
+        Some(-32020),
+        "{no_name:?}"
+    );
+
+    // Unknown tool with matching headers (including base64 sentinel Mcp-Name) -> 404 -32601.
+    let encoded_name = format!(
+        "=?base64?{}?=",
+        trajectdb::codec::base64::base64_encode(b"no_such_tool")
+    );
+    let (st_unknown_tool, _, b_unknown_tool) = raw_http_call(
+        &addr,
+        "POST",
+        "/mcp",
+        call_unknown.as_bytes(),
+        &[
+            ("Content-Type", "application/json"),
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", &encoded_name),
+        ],
+    );
+    assert_eq!(st_unknown_tool, 404);
+    let unknown_tool = json::parse(&String::from_utf8_lossy(&b_unknown_tool)).unwrap();
+    assert_eq!(
+        unknown_tool
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_i64()),
+        Some(-32601),
+        "{unknown_tool:?}"
+    );
+
+    // Unsupported protocol version -> HTTP 400 UnsupportedProtocolVersion (-32022).
+    let bad_version_body = r#"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1900-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+    let (st_bad_ver, _, b_bad_ver) = raw_http_call(
+        &addr,
+        "POST",
+        "/mcp",
+        bad_version_body.as_bytes(),
+        &[
+            ("Content-Type", "application/json"),
+            ("MCP-Protocol-Version", "1900-01-01"),
+            ("Mcp-Method", "tools/list"),
+        ],
+    );
+    assert_eq!(st_bad_ver, 400);
+    let bad_ver = json::parse(&String::from_utf8_lossy(&b_bad_ver)).unwrap();
+    let err = bad_ver.get("error").expect("unsupported version error");
+    assert_eq!(err.get("code").and_then(|c| c.as_i64()), Some(-32022));
+    let data = err.get("data").expect("error.data");
+    assert_eq!(
+        data.get("requested").and_then(|v| v.as_str()),
+        Some("1900-01-01")
+    );
+    assert!(
+        data.get("supported")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("2026-07-28")))
+    );
+
+    // Unknown modern method (including removed legacy handshake methods) -> HTTP 404 -32601.
+    let ping_modern = r#"{"jsonrpc":"2.0","id":6,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+    let (st_ping_modern, _, b_ping_modern) = raw_http_call(
+        &addr,
+        "POST",
+        "/mcp",
+        ping_modern.as_bytes(),
+        &[
+            ("Content-Type", "application/json"),
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "ping"),
+        ],
+    );
+    assert_eq!(st_ping_modern, 404);
+    let ping_modern_json = json::parse(&String::from_utf8_lossy(&b_ping_modern)).unwrap();
+    assert_eq!(
+        ping_modern_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_i64()),
+        Some(-32601),
+        "{ping_modern_json:?}"
+    );
+
+    // Legacy ping/tools/list keep HTTP 200 and their old shapes.
+    let (st_ping, _, b_ping) = raw_http_call(
+        &addr,
+        "POST",
+        "/mcp",
+        br#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{}}"#,
+        &[("Content-Type", "application/json")],
+    );
+    assert_eq!(st_ping, 200);
+    assert!(String::from_utf8_lossy(&b_ping).contains(r#""result":{}"#));
+
+    coord.stop();
+}
