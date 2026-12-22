@@ -1,8 +1,10 @@
 # Reproducible multi-stage Rust build for TrajectDB
 # Production CI recommendation: pin base image digests (@sha256:...) and sign artifacts via cosign + CycloneDX SBOM.
 FROM rust:1.100-slim-bookworm AS builder
+ARG TRAJECTDB_GIT_SHA=""
+ENV TRAJECTDB_GIT_SHA=${TRAJECTDB_GIT_SHA}
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 # Cargo.toml names each example (with required-features), so their sources must be present.
 COPY examples ./examples

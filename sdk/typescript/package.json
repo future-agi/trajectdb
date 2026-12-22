@@ -29,6 +29,10 @@
     "url": "https://github.com/future-agi/trajectdb.git",
     "directory": "sdk/typescript"
   },
+  "homepage": "https://future-agi.github.io/trajectdb/",
+  "bugs": {
+    "url": "https://github.com/future-agi/trajectdb/issues"
+  },
   "engines": {
     "node": ">=20.0.0"
   },

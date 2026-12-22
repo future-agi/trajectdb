@@ -7,6 +7,7 @@ name = "trajectdb"
 version = "1.12.0"
 description = "Zero-dependency Python SDK for TrajectDB — the AI Agent Telemetry, Voice/Robotics Multimodal, Cognitive Memory & RLVR Database by Future AGI"
 readme = "README.md"
+authors = [{ name = "Future AGI", email = "engineering@futureagi.com" }]
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
 dependencies = []
@@ -17,6 +18,11 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Database",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
@@ -32,3 +38,5 @@ py-modules = ["trajectdb", "trajectdb_dlpack"]
 Homepage = "https://github.com/future-agi/trajectdb"
 Repository = "https://github.com/future-agi/trajectdb"
 Documentation = "https://future-agi.github.io/trajectdb/"
+Changelog = "https://github.com/future-agi/trajectdb/blob/main/CHANGELOG.md"
+Issues = "https://github.com/future-agi/trajectdb/issues"
