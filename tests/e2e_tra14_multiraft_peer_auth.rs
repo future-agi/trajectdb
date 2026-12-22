@@ -545,6 +545,94 @@ fn test_tra14_cli_refusal_flag_registration_and_crlf_fail_closed() {
         "unauthenticated execute_ddl MUST NOT create table pwned; SHOW TABLES={tables_str}"
     );
 
+    // Authenticated token-mode caller_role contract:
+    // - empty / unknown caller_role returns 403 and creates no table;
+    // - non-string caller_role returns 400 and creates no table;
+    // - omitted caller_role commits on the cluster-admin path and increments
+    //   trajectdb_multi_raft_roleless_without_assertion_total when admin_assertion is absent.
+    let auth_hdrs = [
+        ("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok"),
+        ("Content-Type", "application/json"),
+    ];
+    for (label, body, expected_status) in [
+        (
+            "empty caller_role",
+            br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE role_empty_t (x Int64) ENGINE=MergeTree ORDER BY x","caller_role":""},"timeout_ms":3000}"#.as_slice(),
+            403u16,
+        ),
+        (
+            "unknown caller_role",
+            br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE role_unknown_t (x Int64) ENGINE=MergeTree ORDER BY x","caller_role":"ghost_role"},"timeout_ms":3000}"#.as_slice(),
+            403u16,
+        ),
+        (
+            "non-string caller_role",
+            br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE role_int_t (x Int64) ENGINE=MergeTree ORDER BY x","caller_role":123},"timeout_ms":3000}"#.as_slice(),
+            400u16,
+        ),
+    ] {
+        let (st, resp) = http_req_plain(
+            &mr_addr3,
+            "POST",
+            "/raft/group/0/propose",
+            &auth_hdrs,
+            body,
+        )
+        .expect(label);
+        assert_eq!(st, expected_status, "{label} must return {expected_status}, got {st}: {resp}");
+    }
+    let tables_after_reject = sql_query_json(&http_addr3, "SHOW TABLES").to_canonical_string();
+    for forbidden in ["\"role_empty_t\"", "\"role_unknown_t\"", "\"role_int_t\""] {
+        assert!(
+            !tables_after_reject.contains(forbidden),
+            "rejected caller_role created {forbidden}: {tables_after_reject}"
+        );
+    }
+    let parse_roleless_counter = |metrics_text: &str| -> u64 {
+        metrics_text
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("trajectdb_multi_raft_roleless_without_assertion_total ")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    };
+    let (_, metrics_before) =
+        http_req_plain(&http_addr3, "GET", "/metrics", &[], &[]).expect("metrics before roleless");
+    let before_unasserted = parse_roleless_counter(&metrics_before);
+    let (st_asserted, body_asserted) = http_req_plain(
+        &mr_addr3,
+        "POST",
+        "/raft/group/0/propose",
+        &auth_hdrs,
+        br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE roleless_asserted_t (x Int64) ENGINE=MergeTree ORDER BY x"},"admin_assertion":{"actor":"api_key_role:admin","reason":"roleless test"},"timeout_ms":5000}"#,
+    )
+    .expect("asserted roleless ddl");
+    assert_eq!(st_asserted, 200, "asserted roleless ddl failed: {body_asserted}");
+    let (_, metrics_mid) =
+        http_req_plain(&http_addr3, "GET", "/metrics", &[], &[]).expect("metrics after asserted");
+    assert_eq!(
+        parse_roleless_counter(&metrics_mid),
+        before_unasserted,
+        "asserted roleless ddl must not increment missing-assertion counter"
+    );
+    let (st_unasserted, body_unasserted) = http_req_plain(
+        &mr_addr3,
+        "POST",
+        "/raft/group/0/propose",
+        &auth_hdrs,
+        br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE roleless_unasserted_t (x Int64) ENGINE=MergeTree ORDER BY x"},"timeout_ms":5000}"#,
+    )
+    .expect("unasserted roleless ddl");
+    assert_eq!(st_unasserted, 200, "unasserted roleless ddl failed: {body_unasserted}");
+    let (_, metrics_after) =
+        http_req_plain(&http_addr3, "GET", "/metrics", &[], &[]).expect("metrics after unasserted");
+    assert_eq!(
+        parse_roleless_counter(&metrics_after),
+        before_unasserted + 1,
+        "unasserted roleless ddl must increment missing-assertion counter by 1"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

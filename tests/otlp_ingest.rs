@@ -211,9 +211,12 @@ fn pii_redaction_card_redacts_free_text_identifier_values() -> trajectdb::Result
     use trajectdb::engine::DbConfig;
 
     const ROOM: &str = "dispute 4111 1111 1111 1111";
-    const GROUPED: &str = "4111 1111 1111 1111";
-    // Luhn-valid single token, so card redaction rewrites it in free text.
+    const GROUPED_SPACE: &str = "4111 1111 1111 1111";
+    const GROUPED_DASH: &str = "4111-1111-1111-1111";
+    const GROUPED_AMEX: &str = "3782-822463-10005";
+    // Luhn-valid single token and date-prefixed ID, both preserved in identifier fields.
     const NUMERIC_SESSION: &str = "1765555200000000002";
+    const DATE_PREFIXED_ROOM: &str = "2026-12-22-1234568";
     for flush in [false, true] {
         let ctx = format!("flush={flush}");
         let dir = std::env::temp_dir()
@@ -228,13 +231,29 @@ fn pii_redaction_card_redacts_free_text_identifier_values() -> trajectdb::Result
                 "startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000",
                 "attributes":[
                     {{"key":"livekit.room.name","value":{{"stringValue":"{ROOM}"}}}},
-                    {{"key":"session.id","value":{{"stringValue":"{GROUPED}"}}}}
+                    {{"key":"session.id","value":{{"stringValue":"{GROUPED_SPACE}"}}}},
+                    {{"key":"service.name","value":{{"stringValue":"{GROUPED_DASH}"}}}},
+                    {{"key":"device.serial","value":{{"stringValue":"{GROUPED_AMEX}"}}}}
                 ]
             }}]}}]}}]}}"#,
             trace_room.to_hex(),
             SpanId::new_random().to_hex()
         );
         assert_eq!(db.ingest_otlp_json(&body)?, 1);
+        let trace_dash = TraceId::new_random();
+        let body_dash = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+                "traceId":"{}","spanId":"{}","name":"chat",
+                "startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000",
+                "attributes":[
+                    {{"key":"session.id","value":{{"stringValue":"{GROUPED_DASH}"}}}},
+                    {{"key":"livekit.room.name","value":{{"stringValue":"{DATE_PREFIXED_ROOM}"}}}}
+                ]
+            }}]}}]}}]}}"#,
+            trace_dash.to_hex(),
+            SpanId::new_random().to_hex()
+        );
+        assert_eq!(db.ingest_otlp_json(&body_dash)?, 1);
         let trace_numeric =
             ingest_numeric_id(&db, "stringValue", NUMERIC_SESSION, &["session.id"])?;
         if flush {
@@ -247,6 +266,8 @@ fn pii_redaction_card_redacts_free_text_identifier_values() -> trajectdb::Result
         // conversation_id is promoted from livekit.room.name ahead of session.id.
         assert_eq!(span.conversation_id, "dispute [REDACTED_CARD]", "{ctx}");
         assert_eq!(span.session_id, "[REDACTED_CARD]", "{ctx}");
+        assert_eq!(span.agent_name, "[REDACTED_CARD]", "{ctx}");
+        assert_eq!(span.embodiment_id, "[REDACTED_CARD]", "{ctx}");
         assert_eq!(
             span.attributes.get("livekit.room.name").and_then(JsonValue::as_str),
             Some("dispute [REDACTED_CARD]"),
@@ -255,6 +276,35 @@ fn pii_redaction_card_redacts_free_text_identifier_values() -> trajectdb::Result
         assert_eq!(
             span.attributes.get("session.id").and_then(JsonValue::as_str),
             Some("[REDACTED_CARD]"),
+            "{ctx}"
+        );
+        assert_eq!(
+            span.attributes.get("service.name").and_then(JsonValue::as_str),
+            Some("[REDACTED_CARD]"),
+            "{ctx}"
+        );
+        assert_eq!(
+            span.attributes.get("device.serial").and_then(JsonValue::as_str),
+            Some("[REDACTED_CARD]"),
+            "{ctx}"
+        );
+
+        let spans_dash = db.get_trace_spans(&trace_dash)?;
+        assert_eq!(spans_dash.len(), 1, "{ctx}");
+        let span_dash = &spans_dash[0];
+        assert_eq!(span_dash.session_id, "[REDACTED_CARD]", "{ctx}");
+        assert_eq!(
+            span_dash.attributes.get("session.id").and_then(JsonValue::as_str),
+            Some("[REDACTED_CARD]"),
+            "{ctx}"
+        );
+        assert_eq!(span_dash.conversation_id, DATE_PREFIXED_ROOM, "{ctx}");
+        assert_eq!(
+            span_dash
+                .attributes
+                .get("livekit.room.name")
+                .and_then(JsonValue::as_str),
+            Some(DATE_PREFIXED_ROOM),
             "{ctx}"
         );
 
