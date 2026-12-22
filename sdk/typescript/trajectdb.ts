@@ -39,16 +39,31 @@ function encodePathSegment(value: string, label = "path segment"): string {
   return encodeURIComponent(value);
 }
 
+export interface BatchSpanProcessorOptions {
+  maxBatchSize?: number;
+  flushIntervalMs?: number;
+  maxQueueSize?: number;
+  onDrop?: (span: SpanPayload) => void;
+  onExportError?: (batch: SpanPayload[], error: unknown) => void;
+}
+
 export interface TrajectClientOptions {
   baseUrl?: string;
   apiKey?: string;
   timeoutMs?: number;
   maxRetries?: number;
   backoffBaseMs?: number;
+  backoffMaxMs?: number;
   caCertPath?: string;
   clientCertPath?: string;
   clientKeyPath?: string;
   rejectUnauthorized?: boolean;
+  batchExport?: boolean;
+  batchSize?: number;
+  batchFlushMs?: number;
+  maxQueueSize?: number;
+  onDrop?: (span: SpanPayload) => void;
+  onExportError?: (batch: SpanPayload[], error: unknown) => void;
 }
 
 export interface SpanPayload {
@@ -64,8 +79,8 @@ export interface SpanPayload {
   kind?: string;
   model?: string;
   tool_name?: string;
-  start_ns?: number;
-  end_ns?: number;
+  start_ns?: number | bigint | string;
+  end_ns?: number | bigint | string;
   status?: "OK" | "ERROR" | "UNSET";
   input_tokens?: number;
   output_tokens?: number;
@@ -179,7 +194,7 @@ export interface CompactionEdgePayload {
   post_compaction_first_hash?: string | null;
   pre_tokens?: number;
   summary_tokens?: number;
-  timestamp_ns?: number;
+  timestamp_ns?: number | bigint | string;
   strategy?: string;
   metadata?: Record<string, string>;
 }
@@ -225,7 +240,7 @@ export interface CreateContinuousAlertOptions {
 
 export interface AlertHistoryOptions {
   limit?: number;
-  since_seq?: number;
+  since_seq?: number | bigint | string;
   tenant_id?: string;
 }
 
@@ -269,7 +284,7 @@ export interface DlpackExportOptions {
 export interface IngestVideoTrackOptions {
   rig_id?: string;
   codec?: "h264" | "h265" | "av1" | string;
-  frame_timestamps_ns?: (number | string)[];
+  frame_timestamps_ns?: (number | bigint | string)[];
   tenant_id?: string;
 }
 
@@ -286,8 +301,8 @@ export interface Spatial4dBBoxInput {
 }
 
 export interface Spatial4dEntryInput {
-  record_id: number | string;
-  timestamp_ns: number | string;
+  record_id: number | bigint | string;
+  timestamp_ns: number | bigint | string;
   lat?: number;
   lon?: number;
   alt_m?: number;
@@ -304,8 +319,8 @@ export interface QuerySpatial4dOptions {
   radius_m?: number;
   min_xyz?: [number, number, number];
   max_xyz?: [number, number, number];
-  t_start_ns?: number | string;
-  t_end_ns?: number | string;
+  t_start_ns?: number | bigint | string;
+  t_end_ns?: number | bigint | string;
   limit?: number;
   tenant_id?: string;
 }
@@ -361,8 +376,8 @@ export interface CreateRollupViewOptions {
 }
 
 export interface QueryRollupViewOptions {
-  start_ns?: number | string;
-  end_ns?: number | string;
+  start_ns?: number | bigint | string;
+  end_ns?: number | bigint | string;
   tenant_id?: string;
 }
 
@@ -414,6 +429,485 @@ export interface QueryExternalLakeOptions {
 
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
 
+const READ_ONLY_POST_PATHS = new Set([
+  "/api/v1/export/parquet",
+  "/api/v1/flight/query",
+  "/api/v1/arrow/query",
+  "/api/v1/flight/rl",
+  "/api/v1/arrow/rl",
+  "/api/v1/rl/rollout-forest",
+  "/api/v1/vectors/search",
+  "/api/v1/experiments/diff",
+  "/api/v1/search/hybrid",
+  "/api/v1/failures/cluster",
+  "/api/v1/memories/recall",
+  "/api/v1/contamination/check",
+  "/api/v1/merkle/scan-pii",
+  "/api/v1/merkle/scan-patterns",
+  "/api/v1/merkle/bm25",
+  "/api/v1/merkle/causal-forks",
+  "/api/v1/merkle/simulate-kv",
+  "/api/v1/analytics/cohort-retention",
+  "/api/v1/analytics/drift",
+  "/api/v1/analytics/changepoints",
+  "/api/v1/analytics/correlation",
+  "/api/v1/compaction/rehydrate",
+  "/api/v1/compaction/analyze",
+  "/api/v1/security/prove/trace",
+  "/api/v1/security/prove/erasure",
+  "/api/v1/security/verify-proof",
+  "/api/v1/branches/diff",
+  "/api/v1/robotics/scenarios/mine",
+  "/api/v1/robotics/video/slice",
+  "/api/v1/robotics/spatial/query",
+  "/api/v1/training/per/sample",
+  "/api/v1/training/grpo/stream",
+  "/api/v1/lake/query",
+]);
+
+const IDEMPOTENT_MUTATING_POST_PATHS = new Set([
+  "/v1/traces",
+  "/api/v1/spans",
+  "/api/v1/spans/batch",
+  "/api/v1/scores",
+  "/api/v1/annotations",
+  "/api/v1/memories",
+  "/api/v1/blobs",
+  "/api/v1/media",
+  "/api/v1/media/image",
+  "/api/v1/computer-use",
+  "/api/v1/voice/sessions",
+  "/api/v1/voice/turns",
+  "/api/v1/robotics/frames",
+  "/api/v1/robotics/plans",
+  "/api/v1/robotics/mcap",
+  "/api/v1/robotics/video/ingest",
+  "/api/v1/robotics/spatial/ingest",
+  "/api/v1/robotics/flight-recorder/policy",
+  "/api/v1/training/per/priorities",
+  "/api/v1/training/dlpack/export",
+  "/api/v1/rl/generations",
+  "/api/v1/rl/signals",
+  "/api/v1/datasets",
+  "/api/v1/datasets/promote",
+  "/api/v1/experiments",
+  "/api/v1/edge/sync",
+  "/api/v1/compaction/record",
+  "/api/v1/branches",
+  "/api/v1/branches/merge",
+  "/api/v1/branches/drop",
+  "/api/v1/alerts",
+  "/api/v1/alerts/drop",
+  "/api/v1/streaming/rollups",
+  "/api/v1/streaming/sources",
+  "/api/v1/streaming/cdc-sinks",
+  "/api/v1/cluster/geo/policies",
+  "/api/v1/lake/external-tables",
+  "/api/v1/vectors/build",
+  "/api/v1/admin/flush",
+  "/api/v1/admin/compact",
+  "/api/v1/admin/vacuum",
+  "/api/v1/admin/scrub",
+  "/mcp",
+]);
+
+const PRESEND_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+
+function isReadOnlySqlBody(body: Buffer | string | object | undefined): boolean {
+  let sql: unknown;
+  if (typeof body === "string") {
+    sql = body;
+  } else if (body && typeof body === "object" && !Buffer.isBuffer(body)) {
+    const rec = body as Record<string, unknown>;
+    sql = rec.query ?? rec.sql;
+  }
+  if (typeof sql !== "string") return false;
+  let s = sql.trimStart();
+  while (s.startsWith("--") || s.startsWith("/*")) {
+    if (s.startsWith("--")) {
+      const nl = s.indexOf("\n");
+      s = nl < 0 ? "" : s.slice(nl + 1).trimStart();
+    } else {
+      const end = s.indexOf("*/");
+      s = end < 0 ? "" : s.slice(end + 2).trimStart();
+    }
+  }
+  const first = (s.split(/\s+/, 1)[0] ?? "").toUpperCase();
+  return first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN";
+}
+
+function classifyPostRoute(
+  reqPath: string,
+  body: Buffer | string | object | undefined
+): { mutating: boolean; serverDeduped: boolean; autoRetryable: boolean } {
+  const noQuery = reqPath.split("?", 1)[0];
+  const norm = noQuery.length > 1 ? noQuery.replace(/\/+$/, "") : noQuery;
+  if (READ_ONLY_POST_PATHS.has(norm)) {
+    return { mutating: false, serverDeduped: false, autoRetryable: true };
+  }
+  if (norm === "/api/v1/query" || norm === "/") {
+    return { mutating: !isReadOnlySqlBody(body), serverDeduped: true, autoRetryable: true };
+  }
+  if (
+    IDEMPOTENT_MUTATING_POST_PATHS.has(norm) ||
+    norm.startsWith("/api/v1/media/tracks") ||
+    norm.startsWith("/api/v1/replay/") ||
+    (norm.startsWith("/api/v1/dictionaries/") && norm.endsWith("/rows")) ||
+    (norm.startsWith("/api/v1/iceberg/v1/namespaces/") && norm.endsWith("/refs"))
+  ) {
+    return { mutating: true, serverDeduped: true, autoRetryable: true };
+  }
+  return { mutating: true, serverDeduped: false, autoRetryable: false };
+}
+
+/**
+ * Parse an HTTP `Retry-After` header (delta-seconds or RFC 7231 HTTP-date).
+ * Returns a non-negative delay in milliseconds capped at `maxMs`, or `undefined` if invalid.
+ */
+export function parseRetryAfterMs(
+  value: string | string[] | undefined,
+  maxMs = 10_000,
+  nowMs: number = Date.now()
+): number | undefined {
+  const rawVal = Array.isArray(value) ? value[0] : value;
+  if (typeof rawVal !== "string") return undefined;
+  const raw = rawVal.trim();
+  if (raw.length === 0) return undefined;
+  const cap = Math.max(0, maxMs);
+  if (/^-?\d+(?:\.\d+)?$/.test(raw)) {
+    const secs = Number(raw);
+    if (!Number.isFinite(secs) || secs < 0) return undefined;
+    return Math.min(secs * 1000, cap);
+  }
+  const parsedMs = Date.parse(raw);
+  if (!Number.isFinite(parsedMs)) return undefined;
+  return Math.max(0, Math.min(parsedMs - nowMs, cap));
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Parse JSON while preserving integers outside IEEE-754 safe-integer range
+ * (`[-9007199254740991, 9007199254740991]`) as exact `bigint` values instead of
+ * rounding them through `number` (float64).
+ */
+export function parseJsonLossless(raw: string): unknown {
+  if (!/\d{16}/.test(raw)) {
+    return JSON.parse(raw);
+  }
+  let pos = 0;
+  const len = raw.length;
+
+  const skipWs = (): void => {
+    while (pos < len) {
+      const c = raw.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
+        pos++;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const parseString = (): string => {
+    const start = pos;
+    pos++;
+    while (pos < len) {
+      const c = raw.charCodeAt(pos);
+      if (c === 0x5c) {
+        pos += 2;
+      } else if (c === 0x22) {
+        pos++;
+        return JSON.parse(raw.slice(start, pos)) as string;
+      } else {
+        pos++;
+      }
+    }
+    throw new SyntaxError("Unterminated string in JSON");
+  };
+
+  const parseNumber = (): number | bigint => {
+    const start = pos;
+    if (raw.charCodeAt(pos) === 0x2d) pos++;
+    let isFloat = false;
+    while (pos < len) {
+      const c = raw.charCodeAt(pos);
+      if (c >= 0x30 && c <= 0x39) {
+        pos++;
+      } else if (c === 0x2e || c === 0x65 || c === 0x45) {
+        isFloat = true;
+        pos++;
+        if (pos < len && (raw.charCodeAt(pos) === 0x2b || raw.charCodeAt(pos) === 0x2d)) {
+          pos++;
+        }
+      } else {
+        break;
+      }
+    }
+    const token = raw.slice(start, pos);
+    if (!isFloat && /^-?(?:0|[1-9]\d*)$/.test(token)) {
+      if (token.length >= 16) {
+        const bi = BigInt(token);
+        if (bi < MIN_SAFE_BIGINT || bi > MAX_SAFE_BIGINT) {
+          return bi;
+        }
+      }
+      return Number(token);
+    }
+    return JSON.parse(token) as number;
+  };
+
+  const parseValue = (): unknown => {
+    skipWs();
+    if (pos >= len) throw new SyntaxError("Unexpected end of JSON input");
+    const c = raw.charCodeAt(pos);
+    if (c === 0x7b) {
+      pos++;
+      const obj: Record<string, unknown> = {};
+      skipWs();
+      if (pos < len && raw.charCodeAt(pos) === 0x7d) {
+        pos++;
+        return obj;
+      }
+      while (true) {
+        skipWs();
+        if (pos >= len || raw.charCodeAt(pos) !== 0x22) {
+          throw new SyntaxError(`Expected property name in JSON at position ${pos}`);
+        }
+        const key = parseString();
+        skipWs();
+        if (pos >= len || raw.charCodeAt(pos) !== 0x3a) {
+          throw new SyntaxError(`Expected ':' in JSON at position ${pos}`);
+        }
+        pos++;
+        const val = parseValue();
+        if (key === "__proto__") {
+          Object.defineProperty(obj, key, {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          obj[key] = val;
+        }
+        skipWs();
+        if (pos >= len) throw new SyntaxError("Unexpected end of JSON object");
+        const sep = raw.charCodeAt(pos);
+        if (sep === 0x2c) {
+          pos++;
+          continue;
+        }
+        if (sep === 0x7d) {
+          pos++;
+          return obj;
+        }
+        throw new SyntaxError(`Expected ',' or '}' in JSON at position ${pos}`);
+      }
+    }
+    if (c === 0x5b) {
+      pos++;
+      const arr: unknown[] = [];
+      skipWs();
+      if (pos < len && raw.charCodeAt(pos) === 0x5d) {
+        pos++;
+        return arr;
+      }
+      while (true) {
+        arr.push(parseValue());
+        skipWs();
+        if (pos >= len) throw new SyntaxError("Unexpected end of JSON array");
+        const sep = raw.charCodeAt(pos);
+        if (sep === 0x2c) {
+          pos++;
+          continue;
+        }
+        if (sep === 0x5d) {
+          pos++;
+          return arr;
+        }
+        throw new SyntaxError(`Expected ',' or ']' in JSON at position ${pos}`);
+      }
+    }
+    if (c === 0x22) return parseString();
+    if (c === 0x74 && raw.startsWith("true", pos)) {
+      pos += 4;
+      return true;
+    }
+    if (c === 0x66 && raw.startsWith("false", pos)) {
+      pos += 5;
+      return false;
+    }
+    if (c === 0x6e && raw.startsWith("null", pos)) {
+      pos += 4;
+      return null;
+    }
+    if (c === 0x2d || (c >= 0x30 && c <= 0x39)) {
+      return parseNumber();
+    }
+    throw new SyntaxError(`Unexpected token in JSON at position ${pos}`);
+  };
+
+  const result = parseValue();
+  skipWs();
+  if (pos !== len) {
+    throw new SyntaxError(`Unexpected trailing token in JSON at position ${pos}`);
+  }
+  return result;
+}
+
+/**
+ * Serialize a JS value to JSON, emitting `bigint` values as exact unquoted
+ * JSON integer tokens instead of throwing `TypeError`.
+ */
+export function stringifyJsonLossless(value: unknown): string {
+  const serialize = (val: unknown): string | undefined => {
+    if (val === null) return "null";
+    const t = typeof val;
+    if (t === "bigint") return (val as bigint).toString();
+    if (t === "boolean" || t === "string") return JSON.stringify(val);
+    if (t === "number") return Number.isFinite(val as number) ? String(val) : "null";
+    if (t === "undefined" || t === "function" || t === "symbol") return undefined;
+    if (typeof (val as { toJSON?: unknown }).toJSON === "function") {
+      return serialize((val as { toJSON: () => unknown }).toJSON());
+    }
+    if (Array.isArray(val)) {
+      const parts: string[] = [];
+      for (let i = 0; i < val.length; i++) {
+        const s = serialize(val[i]);
+        parts.push(s === undefined ? "null" : s);
+      }
+      return `[${parts.join(",")}]`;
+    }
+    const obj = val as Record<string, unknown>;
+    const entries: string[] = [];
+    for (const key of Object.keys(obj)) {
+      const s = serialize(obj[key]);
+      if (s !== undefined) {
+        entries.push(`${JSON.stringify(key)}:${s}`);
+      }
+    }
+    return `{${entries.join(",")}}`;
+  };
+  const out = serialize(value);
+  return out === undefined ? "null" : out;
+}
+
+const I64_MAX = 9223372036854775807n;
+
+function normalizeInt64Field(value: unknown, field: string): number | bigint | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(`${field} must be a finite number, got ${value}`);
+    }
+    return value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+      throw new RangeError(
+        `${field} must be a decimal integer string, got ${JSON.stringify(value)}`
+      );
+    }
+    return BigInt(trimmed.startsWith("+") ? trimmed.slice(1) : trimmed);
+  }
+  throw new TypeError(
+    `${field} must be a bigint, decimal integer string, or finite number`
+  );
+}
+
+/**
+ * Normalize a JSON-body UInt64 field. Values up to `i64::MAX` serialize as
+ * exact unquoted JSON integers, while values above `i64::MAX` serialize as
+ * exact decimal strings so servers whose JSON integer representation is signed
+ * 64-bit parse the full unsigned 64-bit range without float widening.
+ */
+function normalizeUInt64JsonField(
+  value: unknown,
+  field: string
+): number | bigint | string | undefined {
+  const normalized = normalizeInt64Field(value, field);
+  if (typeof normalized === "bigint" && normalized > I64_MAX) {
+    return normalized.toString();
+  }
+  return normalized;
+}
+
+function normalizeSpanPayload(span: SpanPayload): SpanPayload {
+  const out: SpanPayload = { ...span };
+  if (out.start_ns !== undefined) {
+    out.start_ns = normalizeUInt64JsonField(out.start_ns, "SpanPayload.start_ns");
+  }
+  if (out.end_ns !== undefined) {
+    out.end_ns = normalizeUInt64JsonField(out.end_ns, "SpanPayload.end_ns");
+  }
+  return out;
+}
+
+/**
+ * Normalize positional array rows into label-keyed objects when all column
+ * labels are distinct, matching the HTTP `/api/v1/query` contract.
+ * Repeated column labels keep positional array rows.
+ */
+export function normalizeQueryResponseRows<Row = Record<string, unknown>>(
+  resp: QueryResponse<unknown>
+): QueryResponse<Row> {
+  const columns = Array.isArray(resp.columns) ? resp.columns : [];
+  const hasDup = new Set(columns).size !== columns.length;
+  if (hasDup || !Array.isArray(resp.rows)) {
+    return resp as QueryResponse<Row>;
+  }
+  const rows = resp.rows.map((row) => {
+    if (!Array.isArray(row)) {
+      return row;
+    }
+    const obj: Record<string, unknown> = {};
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i];
+      if (col === "__proto__") {
+        Object.defineProperty(obj, col, {
+          value: row[i],
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
+        obj[col] = row[i];
+      }
+    }
+    return obj;
+  });
+  return { ...resp, rows: rows as Row[] };
+}
+
 export function newTraceId(): string {
   return crypto.randomBytes(16).toString("hex");
 }
@@ -436,21 +930,232 @@ export class TrajectHttpError extends Error {
   }
 }
 
+export class AmbiguousWriteError extends Error {
+  readonly idempotencyKey: string;
+  readonly idempotency_key: string;
+  readonly path: string;
+  readonly status?: number;
+  readonly body?: string;
+  readonly cause?: unknown;
+
+  constructor(
+    message: string,
+    opts: {
+      idempotencyKey: string;
+      path: string;
+      status?: number;
+      body?: string;
+      cause?: unknown;
+    }
+  ) {
+    super(message);
+    this.idempotencyKey = opts.idempotencyKey;
+    this.idempotency_key = opts.idempotencyKey;
+    this.path = opts.path;
+    this.status = opts.status;
+    this.body = opts.body;
+    this.cause = opts.cause;
+    this.name = "AmbiguousWriteError";
+  }
+}
+
+export class BatchSpanProcessor {
+  private readonly client: TrajectClient;
+  private readonly maxBatchSize: number;
+  private readonly flushIntervalMs: number;
+  private readonly maxQueueSize: number;
+  private readonly onDrop?: (span: SpanPayload) => void;
+  private readonly onExportError?: (batch: SpanPayload[], error: unknown) => void;
+  private readonly queue: SpanPayload[] = [];
+  private timer?: ReturnType<typeof setInterval>;
+  private activeDrain?: Promise<void>;
+  private activeAbort?: AbortController;
+  private closed = false;
+  exportedSpans = 0;
+  droppedSpans = 0;
+  failedSpans = 0;
+
+  constructor(client: TrajectClient, opts: BatchSpanProcessorOptions = {}) {
+    this.client = client;
+    this.maxBatchSize = Math.max(1, opts.maxBatchSize ?? 256);
+    this.flushIntervalMs = Math.max(50, opts.flushIntervalMs ?? 2_000);
+    this.maxQueueSize = Math.max(1, opts.maxQueueSize ?? 10_000);
+    this.onDrop = opts.onDrop;
+    this.onExportError = opts.onExportError;
+    this.timer = setInterval(() => {
+      void this.triggerDrain();
+    }, this.flushIntervalMs);
+    if (typeof (this.timer as { unref?: () => void }).unref === "function") {
+      (this.timer as { unref: () => void }).unref();
+    }
+  }
+
+  get exported_spans(): number {
+    return this.exportedSpans;
+  }
+
+  get dropped_spans(): number {
+    return this.droppedSpans;
+  }
+
+  get failed_spans(): number {
+    return this.failedSpans;
+  }
+
+  private notifyDrop(span: SpanPayload): void {
+    if (this.onDrop) {
+      try {
+        this.onDrop(span);
+      } catch {
+        // Never allow user callback exceptions to crash span telemetry.
+      }
+    }
+  }
+
+  private notifyExportError(batch: SpanPayload[], err: unknown): void {
+    if (this.onExportError) {
+      try {
+        this.onExportError(batch.slice(), err);
+      } catch {
+        // Never allow user callback exceptions to crash span telemetry.
+      }
+    }
+  }
+
+  enqueue(span: SpanPayload): boolean {
+    const normalized = normalizeSpanPayload(span);
+    if (this.closed || this.queue.length >= this.maxQueueSize) {
+      this.droppedSpans += 1;
+      this.notifyDrop(normalized);
+      return false;
+    }
+    this.queue.push(normalized);
+    if (this.queue.length >= this.maxBatchSize) {
+      void this.triggerDrain();
+    }
+    return true;
+  }
+
+  private triggerDrain(deadlineMs?: number): Promise<void> {
+    if (this.activeDrain) {
+      return this.activeDrain;
+    }
+    const run = (async () => {
+      while (this.queue.length > 0) {
+        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+          break;
+        }
+        const batch = this.queue.splice(0, this.maxBatchSize);
+        const controller = new AbortController();
+        this.activeAbort = controller;
+        const remainingMs =
+          deadlineMs !== undefined ? Math.max(20, deadlineMs - Date.now()) : undefined;
+        try {
+          await this.client._ingestSpansInternal(batch, {
+            signal: controller.signal,
+            timeoutMs: remainingMs,
+          });
+          this.exportedSpans += batch.length;
+        } catch (err) {
+          this.failedSpans += batch.length;
+          this.notifyExportError(batch, err);
+          if (controller.signal.aborted) {
+            break;
+          }
+        } finally {
+          if (this.activeAbort === controller) {
+            this.activeAbort = undefined;
+          }
+        }
+      }
+    })();
+    this.activeDrain = run.finally(() => {
+      if (this.activeDrain === run) {
+        this.activeDrain = undefined;
+      }
+    });
+    return this.activeDrain;
+  }
+
+  async flush(timeoutMs = 10_000): Promise<void> {
+    const deadlineMs = Date.now() + Math.max(0, timeoutMs);
+    const drain = this.triggerDrain(deadlineMs);
+    if (timeoutMs <= 0) {
+      return drain;
+    }
+    await Promise.race([
+      drain,
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, timeoutMs);
+        if (typeof (t as { unref?: () => void }).unref === "function") {
+          (t as { unref: () => void }).unref();
+        }
+      }),
+    ]);
+  }
+
+  async close(timeoutMs = 10_000): Promise<void> {
+    await this.shutdown(timeoutMs);
+  }
+
+  async shutdown(timeoutMs = 10_000): Promise<void> {
+    this.closed = true;
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    const totalMs = Math.max(0, timeoutMs);
+    const deadlineMs = Date.now() + totalMs;
+    const drain = this.triggerDrain(deadlineMs);
+    if (totalMs === 0) {
+      this.activeAbort?.abort();
+    } else {
+      const graceMs = Math.max(10, Math.floor(totalMs * 0.7));
+      let finished = false;
+      const marked = drain.then(() => {
+        finished = true;
+      });
+      await Promise.race([
+        marked,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, graceMs);
+          if (typeof (t as { unref?: () => void }).unref === "function") {
+            (t as { unref: () => void }).unref();
+          }
+        }),
+      ]);
+      if (!finished) {
+        this.activeAbort?.abort();
+      }
+    }
+    await drain;
+    if (this.queue.length > 0) {
+      const leftover = this.queue.splice(0, this.queue.length);
+      const err = new Error("TrajectDB BatchSpanProcessor closed with unsent spans");
+      this.failedSpans += leftover.length;
+      this.notifyExportError(leftover, err);
+    }
+  }
+}
+
 export class TrajectClient {
   private readonly url: URL;
   private readonly apiKey?: string;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   private readonly backoffBaseMs: number;
+  private readonly backoffMaxMs: number;
   private readonly httpAgent?: http.Agent;
   private readonly httpsAgent?: https.Agent;
+  readonly batchProcessor?: BatchSpanProcessor;
 
   constructor(opts: TrajectClientOptions = {}) {
     this.url = new URL(opts.baseUrl ?? "http://127.0.0.1:4318");
     this.apiKey = opts.apiKey;
     this.timeoutMs = opts.timeoutMs ?? 30_000;
     this.maxRetries = Math.max(0, opts.maxRetries ?? 3);
-    this.backoffBaseMs = Math.max(20, opts.backoffBaseMs ?? 200);
+    this.backoffBaseMs = Math.max(1, opts.backoffBaseMs ?? 200);
+    this.backoffMaxMs = Math.max(this.backoffBaseMs, opts.backoffMaxMs ?? 10_000);
 
     if (this.url.protocol === "https:") {
       this.httpsAgent = new https.Agent({
@@ -464,18 +1169,71 @@ export class TrajectClient {
     } else {
       this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
     }
+
+    if (opts.batchExport) {
+      this.batchProcessor = new BatchSpanProcessor(this, {
+        maxBatchSize: opts.batchSize,
+        flushIntervalMs: opts.batchFlushMs,
+        maxQueueSize: opts.maxQueueSize,
+        onDrop: opts.onDrop,
+        onExportError: opts.onExportError,
+      });
+    }
+  }
+
+  get failedSpans(): number {
+    return this.batchProcessor?.failedSpans ?? 0;
+  }
+
+  get droppedSpans(): number {
+    return this.batchProcessor?.droppedSpans ?? 0;
+  }
+
+  enqueueSpan(span: SpanPayload): boolean {
+    if (!this.batchProcessor) {
+      throw new Error("TrajectClient was not created with batchExport: true");
+    }
+    return this.batchProcessor.enqueue(span);
   }
 
   close(): void {
+    if (this.batchProcessor) {
+      void this.batchProcessor.shutdown(0);
+    }
     this.httpAgent?.destroy();
     this.httpsAgent?.destroy();
   }
 
+  async closeAsync(timeoutMs = 10_000): Promise<void> {
+    if (this.batchProcessor) {
+      await this.batchProcessor.shutdown(timeoutMs);
+    }
+    this.httpAgent?.destroy();
+    this.httpsAgent?.destroy();
+  }
+
+  /** @internal */
+  async _ingestSpansInternal(
+    spans: SpanPayload[],
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {}
+  ): Promise<Record<string, unknown>> {
+    const normalized = spans.map(normalizeSpanPayload);
+    const r = await this.requestRaw(
+      "POST",
+      "/api/v1/spans/batch",
+      { spans: normalized },
+      "application/json",
+      opts
+    );
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
+  }
+
   private async requestRaw(
     method: string,
-    path: string,
+    reqPath: string,
     body?: Buffer | string | object,
-    contentType?: string
+    contentType?: string,
+    extraOpts?: { idempotencyKey?: string; signal?: AbortSignal; timeoutMs?: number }
   ): Promise<{ status: number; headers: http.IncomingHttpHeaders; data: Buffer }> {
     const payload =
       body === undefined
@@ -484,13 +1242,42 @@ export class TrajectClient {
         ? body
         : typeof body === "string"
         ? Buffer.from(body, "utf8")
-        : Buffer.from(JSON.stringify(body), "utf8");
+        : Buffer.from(stringifyJsonLossless(body), "utf8");
 
-    const idempotencyKey = method === "POST" ? crypto.randomUUID() : undefined;
+    const upperMethod = method.toUpperCase();
+    let mutating = upperMethod === "PUT" || upperMethod === "PATCH" || upperMethod === "DELETE";
+    let idempotencyKey = extraOpts?.idempotencyKey;
+    let canRetryAfterSend = true;
+    if (upperMethod === "POST") {
+      const cls = classifyPostRoute(reqPath, body);
+      mutating = cls.mutating;
+      if (!idempotencyKey && cls.serverDeduped) {
+        idempotencyKey = crypto.randomUUID();
+      }
+      canRetryAfterSend = cls.autoRetryable || Boolean(idempotencyKey);
+    }
+
     const basePath = this.url.pathname.replace(/\/$/, "");
-    const targetPath = `${basePath}${path}`;
+    const targetPath = `${basePath}${reqPath}`;
+    const signal = extraOpts?.signal;
+    const effTimeoutMs =
+      extraOpts?.timeoutMs !== undefined ? Math.min(this.timeoutMs, extraOpts.timeoutMs) : this.timeoutMs;
+    let outcomeAmbiguous = false;
+    let lastErr: unknown;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      if (signal?.aborted) {
+        const abortErr = new Error("TrajectDB request aborted");
+        if (outcomeAmbiguous && idempotencyKey) {
+          throw new AmbiguousWriteError(
+            `TrajectDB write outcome unknown on ${reqPath} (aborted, Idempotency-Key=${idempotencyKey})`,
+            { idempotencyKey, path: reqPath, cause: abortErr }
+          );
+        }
+        throw abortErr;
+      }
+
+      let requestSent = false;
       try {
         const res = await new Promise<{
           status: number;
@@ -515,98 +1302,207 @@ export class TrajectClient {
             hostname: this.url.hostname,
             port: this.url.port || (this.url.protocol === "https:" ? 443 : 80),
             path: targetPath,
-            method,
+            method: upperMethod,
             headers,
-            timeout: this.timeoutMs,
+            timeout: effTimeoutMs,
             agent: this.url.protocol === "https:" ? this.httpsAgent : this.httpAgent,
           };
           const transport = this.url.protocol === "https:" ? https : http;
+          let settled = false;
+          const cleanupAbort = () => {
+            if (signal) signal.removeEventListener("abort", onAbort);
+          };
+          const doneResolve = (val: {
+            status: number;
+            headers: http.IncomingHttpHeaders;
+            data: Buffer;
+          }) => {
+            if (!settled) {
+              settled = true;
+              cleanupAbort();
+              resolve(val);
+            }
+          };
+          const doneReject = (err: unknown) => {
+            if (!settled) {
+              settled = true;
+              cleanupAbort();
+              reject(err);
+            }
+          };
           const req = transport.request(reqOpts, (resp) => {
+            requestSent = true;
             const chunks: Buffer[] = [];
             resp.on("data", (c: Buffer) => chunks.push(c));
             resp.on("end", () =>
-              resolve({
+              doneResolve({
                 status: resp.statusCode ?? 500,
                 headers: resp.headers,
                 data: Buffer.concat(chunks),
               })
             );
+            resp.on("error", doneReject);
+          });
+          const onAbort = () => {
+            req.destroy(new Error("TrajectDB request aborted"));
+          };
+          if (signal) {
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+          req.on("socket", (socket) => {
+            const connectEvt = this.url.protocol === "https:" ? "secureConnect" : "connect";
+            if (!socket.connecting) {
+              requestSent = true;
+            } else {
+              socket.once(connectEvt, () => {
+                requestSent = true;
+              });
+            }
           });
           req.on("timeout", () => req.destroy(new Error("TrajectDB request timeout")));
-          req.on("error", reject);
+          req.on("error", doneReject);
           if (payload) req.write(payload);
           req.end();
         });
 
-        if (RETRYABLE_STATUS.has(res.status) && attempt < this.maxRetries) {
-          const retryAfter = Number(res.headers["retry-after"]);
-          const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
-            ? Math.min(retryAfter * 1000, 10_000)
-            : Math.min(10_000, this.backoffBaseMs * 2 ** attempt) * (0.5 + Math.random() * 0.5);
-          await new Promise((r) => setTimeout(r, delayMs));
-          continue;
+        const retryAfterRaw = res.headers["retry-after"] as string | string[] | undefined;
+        const hasRetryAfter =
+          typeof retryAfterRaw === "string"
+            ? retryAfterRaw.trim().length > 0
+            : Array.isArray(retryAfterRaw) && retryAfterRaw.some((v) => v.trim().length > 0);
+        const isInflight409 = res.status === 409 && Boolean(idempotencyKey) && hasRetryAfter;
+
+        if (isInflight409) {
+          outcomeAmbiguous = true;
+          if (attempt < this.maxRetries) {
+            const parsedDelay = parseRetryAfterMs(retryAfterRaw, this.backoffMaxMs);
+            const delayMs =
+              parsedDelay !== undefined
+                ? parsedDelay
+                : Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** attempt) *
+                  (0.5 + Math.random() * 0.5);
+            const keptGoing = await sleepAbortable(delayMs, signal);
+            if (keptGoing) continue;
+          }
+          const bodyStr = res.data.toString("utf8");
+          throw new AmbiguousWriteError(
+            `TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
+              `(HTTP 409 in-flight conflict, Idempotency-Key=${idempotencyKey}): ${bodyStr}`,
+            { idempotencyKey: idempotencyKey!, path: reqPath, status: 409, body: bodyStr }
+          );
         }
+
+        if (RETRYABLE_STATUS.has(res.status) && canRetryAfterSend && attempt < this.maxRetries) {
+          const parsedDelay = parseRetryAfterMs(retryAfterRaw, this.backoffMaxMs);
+          const delayMs =
+            parsedDelay !== undefined
+              ? parsedDelay
+              : Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** attempt) *
+                (0.5 + Math.random() * 0.5);
+          const keptGoing = await sleepAbortable(delayMs, signal);
+          if (keptGoing) continue;
+        }
+
         if (res.status >= 400) {
-          throw new TrajectHttpError(res.status, res.data.toString("utf8"), path);
+          const bodyStr = res.data.toString("utf8");
+          if (RETRYABLE_STATUS.has(res.status) && outcomeAmbiguous && idempotencyKey) {
+            throw new AmbiguousWriteError(
+              `TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
+                `(HTTP ${res.status}, Idempotency-Key=${idempotencyKey}): ${bodyStr}`,
+              { idempotencyKey, path: reqPath, status: res.status, body: bodyStr }
+            );
+          }
+          throw new TrajectHttpError(res.status, bodyStr, reqPath);
         }
         return res;
       } catch (err) {
-        if (err instanceof TrajectHttpError || attempt >= this.maxRetries) {
+        if (err instanceof TrajectHttpError || err instanceof AmbiguousWriteError) {
           throw err;
         }
-        const delayMs = Math.min(10_000, this.backoffBaseMs * 2 ** attempt) * (0.5 + Math.random() * 0.5);
-        await new Promise((r) => setTimeout(r, delayMs));
+        lastErr = err;
+        const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
+        const definitelyPreSend = !requestSent || (typeof errCode === "string" && PRESEND_ERROR_CODES.has(errCode));
+        if (!definitelyPreSend && mutating && idempotencyKey) {
+          outcomeAmbiguous = true;
+        }
+        const mayRetry = definitelyPreSend || canRetryAfterSend;
+        if (mayRetry && attempt < this.maxRetries && !signal?.aborted) {
+          const delayMs =
+            Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** attempt) *
+            (0.5 + Math.random() * 0.5);
+          const keptGoing = await sleepAbortable(delayMs, signal);
+          if (keptGoing) continue;
+        }
+        if (outcomeAmbiguous && idempotencyKey) {
+          throw new AmbiguousWriteError(
+            `TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
+              `(transport error: ${err instanceof Error ? err.message : String(err)}, Idempotency-Key=${idempotencyKey})`,
+            { idempotencyKey, path: reqPath, cause: err }
+          );
+        }
+        throw err;
       }
     }
-    throw new Error("TrajectDB request retries exhausted");
+    if (outcomeAmbiguous && idempotencyKey) {
+      throw new AmbiguousWriteError(
+        `TrajectDB write outcome unknown on ${reqPath} (Idempotency-Key=${idempotencyKey})`,
+        { idempotencyKey, path: reqPath, cause: lastErr }
+      );
+    }
+    throw lastErr instanceof Error ? lastErr : new Error("TrajectDB request retries exhausted");
   }
 
   async health(): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("GET", "/health");
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async ingestSpan(span: SpanPayload): Promise<Record<string, unknown>> {
-    const nowNs = Date.now() * 1_000_000;
-    const enriched: SpanPayload = {
+    const nowNs = BigInt(Date.now()) * 1_000_000n;
+    const enriched = normalizeSpanPayload({
       span_id: newSpanId(),
       start_ns: nowNs,
       end_ns: nowNs,
       status: "OK",
       ...span,
-    };
+    });
     const r = await this.requestRaw("POST", "/api/v1/spans", enriched);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async ingestSpans(spans: SpanPayload[]): Promise<Record<string, unknown>> {
-    const r = await this.requestRaw("POST", "/api/v1/spans/batch", { spans });
-    return JSON.parse(r.data.toString("utf8"));
+    const normalized = spans.map(normalizeSpanPayload);
+    const r = await this.requestRaw("POST", "/api/v1/spans/batch", { spans: normalized });
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async ingestOtlpJson(otlp: Record<string, unknown>): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("POST", "/v1/traces", otlp);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async logVoiceSession(session: Record<string, unknown>): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("POST", "/api/v1/voice/sessions", session);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async logVoiceTurn(turn: Record<string, unknown>): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("POST", "/api/v1/voice/turns", turn);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async logSensorFrame(frame: Record<string, unknown>): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("POST", "/api/v1/robotics/frames", frame);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async query<Row = Record<string, unknown>>(sql: string): Promise<QueryResponse<Row>> {
     const r = await this.requestRaw("POST", "/api/v1/query", { query: sql });
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as QueryResponse<Row>;
   }
 
   async queryArrowIpc(sql: string): Promise<Buffer> {
@@ -624,7 +1520,7 @@ export class TrajectClient {
 
   async flush(): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("POST", "/api/v1/admin/flush", {});
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async mcpCall(toolName: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
@@ -634,7 +1530,7 @@ export class TrajectClient {
       method: "tools/call",
       params: { name: toolName, arguments: args },
     });
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   // ── Factorized Merkle-DAG Query Algebra & Vectorized Analytics (v1.8.0) ────────────────────────
@@ -644,7 +1540,7 @@ export class TrajectClient {
     if (opts.tenant !== undefined) body.tenant = opts.tenant;
     if (opts.limit !== undefined) body.limit = opts.limit;
     const r = await this.requestRaw("POST", "/api/v1/merkle/scan-pii", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async scanMerklePatterns(
@@ -658,7 +1554,7 @@ export class TrajectClient {
     if (opts.tenant !== undefined) body.tenant = opts.tenant;
     if (opts.limit !== undefined) body.limit = opts.limit;
     const r = await this.requestRaw("POST", "/api/v1/merkle/scan-patterns", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async searchMerkleBm25(
@@ -673,7 +1569,7 @@ export class TrajectClient {
     if (opts.b !== undefined) body.b = opts.b;
     if (opts.tenant !== undefined) body.tenant = opts.tenant;
     const r = await this.requestRaw("POST", "/api/v1/merkle/bm25", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async discoverCausalForks(opts: CausalForkOptions = {}): Promise<Record<string, unknown>> {
@@ -689,7 +1585,7 @@ export class TrajectClient {
     }
     if (opts.tenant !== undefined) body.tenant = opts.tenant;
     const r = await this.requestRaw("POST", "/api/v1/merkle/causal-forks", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async simulateKvRouting(opts: KvRoutingSimOptions = {}): Promise<Record<string, unknown>> {
@@ -704,7 +1600,7 @@ export class TrajectClient {
     if (opts.monthly_scale_factor !== undefined) body.monthly_scale_factor = opts.monthly_scale_factor;
     if (opts.tenant !== undefined) body.tenant = opts.tenant;
     const r = await this.requestRaw("POST", "/api/v1/merkle/simulate-kv", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async analyzeCohortRetention(opts: CohortRetentionOptions): Promise<Record<string, unknown>> {
@@ -715,7 +1611,7 @@ export class TrajectClient {
     };
     if (opts.where !== undefined) body.where = opts.where;
     const r = await this.requestRaw("POST", "/api/v1/analytics/cohort-retention", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async analyzeDrift(opts: DriftAnalysisOptions): Promise<Record<string, unknown>> {
@@ -729,7 +1625,7 @@ export class TrajectClient {
     };
     if (opts.where !== undefined) body.where = opts.where;
     const r = await this.requestRaw("POST", "/api/v1/analytics/drift", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async detectChangepoints(opts: ChangepointOptions): Promise<Record<string, unknown>> {
@@ -745,7 +1641,7 @@ export class TrajectClient {
     if (opts.where !== undefined) body.where = opts.where;
     if (opts.limit !== undefined) body.limit = opts.limit;
     const r = await this.requestRaw("POST", "/api/v1/analytics/changepoints", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async analyzeCorrelation(opts: CorrelationOptions): Promise<Record<string, unknown>> {
@@ -755,7 +1651,7 @@ export class TrajectClient {
     };
     if (opts.where !== undefined) body.where = opts.where;
     const r = await this.requestRaw("POST", "/api/v1/analytics/correlation", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   // ── v1.9.0 Compaction DAG, Post-Quantum Proofs, CoW Branching, Alerts, Robotics & DLPack ──
@@ -764,11 +1660,18 @@ export class TrajectClient {
     edge: CompactionEdgePayload,
     opts: RecordCompactionOptions = {}
   ): Promise<Record<string, unknown>> {
-    const body: Record<string, unknown> = { edge };
+    const normalizedEdge: CompactionEdgePayload = { ...edge };
+    if (normalizedEdge.timestamp_ns !== undefined) {
+      normalizedEdge.timestamp_ns = normalizeInt64Field(
+        normalizedEdge.timestamp_ns,
+        "CompactionEdgePayload.timestamp_ns"
+      );
+    }
+    const body: Record<string, unknown> = { edge: normalizedEdge };
     if (opts.trace_head !== undefined) body.trace_head = opts.trace_head;
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/compaction/record", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async rehydrateTrajectory(
@@ -782,7 +1685,7 @@ export class TrajectClient {
     if (opts.turn !== undefined) body.turn = opts.turn;
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/compaction/rehydrate", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async analyzeCompaction(
@@ -792,27 +1695,27 @@ export class TrajectClient {
     const body: Record<string, unknown> = { trace_id: traceId };
     if (tenantId !== undefined) body.tenant_id = tenantId;
     const r = await this.requestRaw("POST", "/api/v1/compaction/analyze", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async proveTrace(traceId: string, tenantId?: string): Promise<Record<string, unknown>> {
     const body: Record<string, unknown> = { trace_id: traceId };
     if (tenantId !== undefined) body.tenant_id = tenantId;
     const r = await this.requestRaw("POST", "/api/v1/security/prove/trace", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async proveErasure(keyName: string): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("POST", "/api/v1/security/prove/erasure", {
       key_name: keyName,
     });
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async verifyProof(proof: Record<string, unknown> | string): Promise<Record<string, unknown>> {
     const body = typeof proof === "string" ? { proof_json: proof } : { proof };
     const r = await this.requestRaw("POST", "/api/v1/security/verify-proof", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async createBranch(
@@ -826,13 +1729,13 @@ export class TrajectClient {
     if (opts.parent !== undefined) body.parent = opts.parent;
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/branches", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async listBranches(tenantId?: string): Promise<Record<string, unknown>> {
     const qs = tenantId !== undefined ? `?tenant_id=${encodeURIComponent(tenantId)}` : "";
     const r = await this.requestRaw("GET", `/api/v1/branches${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async diffBranches(
@@ -843,7 +1746,7 @@ export class TrajectClient {
     const body: Record<string, unknown> = { base, target };
     if (tenantId !== undefined) body.tenant_id = tenantId;
     const r = await this.requestRaw("POST", "/api/v1/branches/diff", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async mergeBranch(
@@ -858,7 +1761,7 @@ export class TrajectClient {
     };
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/branches/merge", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async dropBranch(name: string, opts: DropOptions = {}): Promise<Record<string, unknown>> {
@@ -868,7 +1771,7 @@ export class TrajectClient {
     };
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/branches/drop", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async createContinuousAlert(
@@ -890,13 +1793,13 @@ export class TrajectClient {
     if (opts.sink !== undefined) body.sink = opts.sink;
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/alerts", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async listContinuousAlerts(tenantId?: string): Promise<Record<string, unknown>> {
     const qs = tenantId !== undefined ? `?tenant_id=${encodeURIComponent(tenantId)}` : "";
     const r = await this.requestRaw("GET", `/api/v1/alerts${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async dropContinuousAlert(
@@ -909,25 +1812,31 @@ export class TrajectClient {
     };
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/alerts/drop", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async alertHistory(opts: AlertHistoryOptions = {}): Promise<Record<string, unknown>> {
     const params: string[] = [`limit=${opts.limit ?? 100}`];
-    if (opts.since_seq !== undefined && opts.since_seq > 0) {
-      params.push(`since_seq=${opts.since_seq}`);
+    if (opts.since_seq !== undefined) {
+      const sinceSeq = normalizeInt64Field(opts.since_seq, "AlertHistoryOptions.since_seq");
+      if (sinceSeq !== undefined && sinceSeq > 0) {
+        params.push(`since_seq=${sinceSeq}`);
+      }
     }
     if (opts.tenant_id !== undefined) {
       params.push(`tenant_id=${encodeURIComponent(opts.tenant_id)}`);
     }
     const r = await this.requestRaw("GET", `/api/v1/alerts/history?${params.join("&")}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async streamAlerts(opts: AlertHistoryOptions = {}): Promise<Record<string, unknown>[]> {
     const params: string[] = [`limit=${opts.limit ?? 100}`];
-    if (opts.since_seq !== undefined && opts.since_seq > 0) {
-      params.push(`since_seq=${opts.since_seq}`);
+    if (opts.since_seq !== undefined) {
+      const sinceSeq = normalizeInt64Field(opts.since_seq, "AlertHistoryOptions.since_seq");
+      if (sinceSeq !== undefined && sinceSeq > 0) {
+        params.push(`since_seq=${sinceSeq}`);
+      }
     }
     if (opts.tenant_id !== undefined) {
       params.push(`tenant_id=${encodeURIComponent(opts.tenant_id)}`);
@@ -938,7 +1847,7 @@ export class TrajectClient {
       if (line.startsWith("data: ")) {
         const payload = line.slice(6).trim();
         if (payload.length > 0) {
-          events.push(JSON.parse(payload));
+          events.push(parseJsonLossless(payload) as Record<string, unknown>);
         }
       }
     }
@@ -964,7 +1873,7 @@ export class TrajectClient {
         buf,
         "application/octet-stream"
       );
-      return JSON.parse(r.data.toString("utf8"));
+      return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
     }
     const body: Record<string, unknown> = {
       mcap_base64: buf.toString("base64"),
@@ -973,7 +1882,7 @@ export class TrajectClient {
     if (opts.master_channel !== undefined) body.master_channel = opts.master_channel;
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/robotics/mcap", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async mineScenarios(opts: MineScenariosOptions = {}): Promise<Record<string, unknown>> {
@@ -997,7 +1906,7 @@ export class TrajectClient {
     if (opts.limit !== undefined) body.limit = opts.limit;
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/robotics/scenarios/mine", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async deployFlightTriggerPolicy(
@@ -1013,12 +1922,12 @@ export class TrajectClient {
     if (opts.policy_hash !== undefined) body.policy_hash = opts.policy_hash;
     if (opts.fleet_signature !== undefined) body.fleet_signature = opts.fleet_signature;
     const r = await this.requestRaw("POST", "/api/v1/robotics/flight-recorder/policy", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async listFlightTriggerPolicies(): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("GET", "/api/v1/robotics/flight-recorder/policies");
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async exportRlvrDlpackShm(
@@ -1034,14 +1943,14 @@ export class TrajectClient {
     };
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/training/dlpack/export", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   // v1.10.0 Post-Quantum Attestation, Multi-Cam Video GOP, 4D Spatial, Live PER/GRPO & Iceberg v2 Refs
 
   async getAttestationPublicKey(): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("GET", "/api/v1/security/attestation-key");
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async ingestVideoTrack(
@@ -1061,45 +1970,59 @@ export class TrajectClient {
       raw_b64,
     };
     if (opts.rig_id !== undefined) body.rig_id = opts.rig_id;
-    if (opts.frame_timestamps_ns !== undefined) body.frame_timestamps_ns = opts.frame_timestamps_ns;
+    if (opts.frame_timestamps_ns !== undefined) {
+      body.frame_timestamps_ns = opts.frame_timestamps_ns.map((ts, i) =>
+        normalizeUInt64JsonField(ts, `IngestVideoTrackOptions.frame_timestamps_ns[${i}]`)
+      );
+    }
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/robotics/video/ingest", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async sliceVideo(
     trackOrRig: string,
-    startNs: number | string,
-    endNs: number | string,
+    startNs: number | bigint | string,
+    endNs: number | bigint | string,
     opts: SliceVideoOptions = {}
   ): Promise<Record<string, unknown>> {
     const body: Record<string, unknown> = {
       track_or_rig: trackOrRig,
-      start_ns: startNs,
-      end_ns: endNs,
+      start_ns: normalizeUInt64JsonField(startNs, "sliceVideo.startNs"),
+      end_ns: normalizeUInt64JsonField(endNs, "sliceVideo.endNs"),
       format: opts.format ?? "mp4",
     };
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/robotics/video/slice", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async ingestSpatial4d(
     entries: Spatial4dEntryInput[],
     tenantId?: string
   ): Promise<Record<string, unknown>> {
-    const body: Record<string, unknown> = { entries };
+    const normalizedEntries = entries.map((entry, i) => ({
+      ...entry,
+      record_id: normalizeUInt64JsonField(entry.record_id, `Spatial4dEntryInput[${i}].record_id`),
+      timestamp_ns: normalizeInt64Field(entry.timestamp_ns, `Spatial4dEntryInput[${i}].timestamp_ns`),
+    }));
+    const body: Record<string, unknown> = { entries: normalizedEntries };
     if (tenantId !== undefined) body.tenant_id = tenantId;
     const r = await this.requestRaw("POST", "/api/v1/robotics/spatial/ingest", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async querySpatial4d(opts: QuerySpatial4dOptions): Promise<Record<string, unknown>> {
     const body: Record<string, unknown> = {
-      t_start_ns: opts.t_start_ns ?? 0,
+      t_start_ns:
+        opts.t_start_ns !== undefined
+          ? normalizeUInt64JsonField(opts.t_start_ns, "QuerySpatial4dOptions.t_start_ns")
+          : 0,
       limit: opts.limit ?? 100,
     };
-    if (opts.t_end_ns !== undefined) body.t_end_ns = opts.t_end_ns;
+    if (opts.t_end_ns !== undefined) {
+      body.t_end_ns = normalizeUInt64JsonField(opts.t_end_ns, "QuerySpatial4dOptions.t_end_ns");
+    }
     if (opts.lat !== undefined) body.lat = opts.lat;
     if (opts.lon !== undefined) body.lon = opts.lon;
     if (opts.radius_m !== undefined) body.radius_m = opts.radius_m;
@@ -1107,7 +2030,7 @@ export class TrajectClient {
     if (opts.max_xyz !== undefined) body.max_xyz = opts.max_xyz;
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/robotics/spatial/query", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async updateTrainingPriorities(
@@ -1119,7 +2042,7 @@ export class TrajectClient {
       : { ...updatesOrOpts };
     if (tenantId !== undefined) body.tenant_id = tenantId;
     const r = await this.requestRaw("POST", "/api/v1/training/per/priorities", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async samplePerBatch(opts: SamplePerBatchOptions = {}): Promise<Record<string, unknown>> {
@@ -1130,7 +2053,7 @@ export class TrajectClient {
     };
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/training/per/sample", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async streamGrpoBatches(opts: StreamGrpoBatchesOptions = {}): Promise<Record<string, unknown>> {
@@ -1161,20 +2084,20 @@ export class TrajectClient {
         batch_count,
       };
     }
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async trainingStreamStats(tenantId?: string): Promise<Record<string, unknown>> {
     const qs = tenantId !== undefined ? `?tenant_id=${encodeURIComponent(tenantId)}` : "";
     const r = await this.requestRaw("GET", `/api/v1/training/stream/stats${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async icebergSetRef(
     namespace: string,
     table: string,
     refName: string,
-    snapshotId: number | string,
+    snapshotId: number | bigint | string,
     opts: IcebergSetRefOptions = {}
   ): Promise<Record<string, unknown>> {
     const nsEnc = encodePathSegment(namespace, "namespace");
@@ -1182,7 +2105,7 @@ export class TrajectClient {
     const body: Record<string, unknown> = {
       ref_name: refName,
       ref_type: opts.ref_type ?? "branch",
-      snapshot_id: snapshotId,
+      snapshot_id: normalizeInt64Field(snapshotId, "icebergSetRef.snapshotId"),
     };
     if (opts.min_snapshots_to_keep !== undefined) {
       body.min_snapshots_to_keep = opts.min_snapshots_to_keep;
@@ -1195,7 +2118,7 @@ export class TrajectClient {
       `/api/v1/iceberg/v1/namespaces/${nsEnc}/tables/${tblEnc}/refs`,
       body
     );
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async icebergRemoveRef(
@@ -1210,14 +2133,14 @@ export class TrajectClient {
       "DELETE",
       `/api/v1/iceberg/v1/namespaces/${nsEnc}/tables/${tblEnc}/refs?ref=${refEnc}`
     );
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   // v1.11.0 Compliance POST, Incremental Rollup MVs, Streaming Sources & CDC Sinks, Geo-Residency & External Lakehouse
 
   async verifyCompliance(): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("GET", "/api/v1/security/compliance-report");
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async createRollupView(
@@ -1236,13 +2159,13 @@ export class TrajectClient {
     if (opts.max_groups !== undefined) body.max_groups = opts.max_groups;
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/streaming/rollups", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async listRollupViews(tenantId?: string): Promise<Record<string, unknown>> {
     const qs = tenantId !== undefined ? `?tenant_id=${encodeURIComponent(tenantId)}` : "";
     const r = await this.requestRaw("GET", `/api/v1/streaming/rollups${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async queryRollupView(
@@ -1251,12 +2174,18 @@ export class TrajectClient {
   ): Promise<Record<string, unknown>> {
     const nameEnc = encodePathSegment(name, "rollup view name");
     const params: string[] = [];
-    if (opts.start_ns !== undefined) params.push(`start_ns=${encodeURIComponent(String(opts.start_ns))}`);
-    if (opts.end_ns !== undefined) params.push(`end_ns=${encodeURIComponent(String(opts.end_ns))}`);
+    if (opts.start_ns !== undefined) {
+      const startNs = normalizeInt64Field(opts.start_ns, "QueryRollupViewOptions.start_ns");
+      params.push(`start_ns=${encodeURIComponent(String(startNs))}`);
+    }
+    if (opts.end_ns !== undefined) {
+      const endNs = normalizeInt64Field(opts.end_ns, "QueryRollupViewOptions.end_ns");
+      params.push(`end_ns=${encodeURIComponent(String(endNs))}`);
+    }
     if (opts.tenant_id !== undefined) params.push(`tenant_id=${encodeURIComponent(opts.tenant_id)}`);
     const qs = params.length > 0 ? `?${params.join("&")}` : "";
     const r = await this.requestRaw("GET", `/api/v1/streaming/rollups/${nameEnc}/query${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async dropRollupView(name: string, opts: DropOptions = {}): Promise<Record<string, unknown>> {
@@ -1266,13 +2195,13 @@ export class TrajectClient {
     if (opts.if_exists) params.push("if_exists=true");
     const qs = params.length > 0 ? `?${params.join("&")}` : "";
     const r = await this.requestRaw("DELETE", `/api/v1/streaming/rollups/${nameEnc}${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async listStreamSources(tenantId?: string): Promise<Record<string, unknown>> {
     const qs = tenantId !== undefined ? `?tenant_id=${encodeURIComponent(tenantId)}` : "";
     const r = await this.requestRaw("GET", `/api/v1/streaming/sources${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async registerStreamSource(
@@ -1289,7 +2218,7 @@ export class TrajectClient {
     if (opts.tenant_id !== undefined && opts.tenant_id !== "") body.tenant_id = opts.tenant_id;
     if (opts.org_id !== undefined) body.org_id = opts.org_id;
     const r = await this.requestRaw("POST", "/api/v1/streaming/sources", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async dropStreamSource(
@@ -1302,13 +2231,13 @@ export class TrajectClient {
     if (opts.if_exists) params.push("if_exists=true");
     const qs = params.length > 0 ? `?${params.join("&")}` : "";
     const r = await this.requestRaw("DELETE", `/api/v1/streaming/sources/${idEnc}${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async listCdcSinks(tenantId?: string): Promise<Record<string, unknown>> {
     const qs = tenantId !== undefined ? `?tenant_id=${encodeURIComponent(tenantId)}` : "";
     const r = await this.requestRaw("GET", `/api/v1/streaming/cdc-sinks${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async registerCdcSink(
@@ -1324,7 +2253,7 @@ export class TrajectClient {
     };
     if (opts.tenant_id !== undefined && opts.tenant_id !== "") body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/streaming/cdc-sinks", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async dropCdcSink(sinkId: string, opts: DropOptions = {}): Promise<Record<string, unknown>> {
@@ -1334,12 +2263,12 @@ export class TrajectClient {
     if (opts.if_exists) params.push("if_exists=true");
     const qs = params.length > 0 ? `?${params.join("&")}` : "";
     const r = await this.requestRaw("DELETE", `/api/v1/streaming/cdc-sinks/${idEnc}${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async cdcSinkStats(): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("GET", "/api/v1/streaming/cdc-sinks/stats");
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async setGeoResidencyPolicy(
@@ -1357,12 +2286,12 @@ export class TrajectClient {
     if (opts.replica_regions !== undefined) body.replica_regions = opts.replica_regions;
     if (opts.compliance_tags !== undefined) body.compliance_tags = opts.compliance_tags;
     const r = await this.requestRaw("POST", "/api/v1/cluster/geo/policies", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async listGeoResidencyPolicies(): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("GET", "/api/v1/cluster/geo/policies");
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async deleteGeoResidencyPolicy(
@@ -1372,12 +2301,12 @@ export class TrajectClient {
     const tEnc = encodePathSegment(tenantId, "tenantId");
     const qs = opts.if_exists ? "?if_exists=true" : "";
     const r = await this.requestRaw("DELETE", `/api/v1/cluster/geo/policies/${tEnc}${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async geoReplicationStatus(): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("GET", "/api/v1/cluster/geo/status");
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async createExternalTable(
@@ -1395,13 +2324,13 @@ export class TrajectClient {
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     if (opts.properties !== undefined) body.properties = opts.properties;
     const r = await this.requestRaw("POST", "/api/v1/lake/external-tables", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async listExternalTables(tenantId?: string): Promise<Record<string, unknown>> {
     const qs = tenantId !== undefined ? `?tenant_id=${encodeURIComponent(tenantId)}` : "";
     const r = await this.requestRaw("GET", `/api/v1/lake/external-tables${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async queryExternalLake(opts: QueryExternalLakeOptions): Promise<Record<string, unknown>> {
@@ -1414,35 +2343,40 @@ export class TrajectClient {
     if (opts.time_travel !== undefined) {
       const tt: Record<string, unknown> = {};
       if (opts.time_travel.snapshot_id !== undefined) {
-        tt.snapshot_id = typeof opts.time_travel.snapshot_id === "bigint"
-          ? opts.time_travel.snapshot_id.toString()
-          : opts.time_travel.snapshot_id;
+        const sid = normalizeInt64Field(
+          opts.time_travel.snapshot_id,
+          "ExternalLakeTimeTravel.snapshot_id"
+        );
+        tt.snapshot_id = typeof sid === "bigint" ? sid.toString() : sid;
       }
       if (opts.time_travel.ref_name !== undefined) tt.ref_name = opts.time_travel.ref_name;
       if (opts.time_travel.as_of_timestamp_ms !== undefined) {
-        tt.as_of_timestamp_ms = typeof opts.time_travel.as_of_timestamp_ms === "bigint"
-          ? opts.time_travel.as_of_timestamp_ms.toString()
-          : opts.time_travel.as_of_timestamp_ms;
+        const asOf = normalizeInt64Field(
+          opts.time_travel.as_of_timestamp_ms,
+          "ExternalLakeTimeTravel.as_of_timestamp_ms"
+        );
+        tt.as_of_timestamp_ms = typeof asOf === "bigint" ? asOf.toString() : asOf;
       }
       if (Object.keys(tt).length > 0) body.time_travel = tt;
     } else {
       const tt: Record<string, unknown> = {};
       if (opts.snapshot_id !== undefined) {
-        tt.snapshot_id = typeof opts.snapshot_id === "bigint"
-          ? opts.snapshot_id.toString()
-          : opts.snapshot_id;
+        const sid = normalizeInt64Field(opts.snapshot_id, "QueryExternalLakeOptions.snapshot_id");
+        tt.snapshot_id = typeof sid === "bigint" ? sid.toString() : sid;
       }
       if (opts.ref_name !== undefined) tt.ref_name = opts.ref_name;
       if (opts.as_of_timestamp_ms !== undefined) {
-        tt.as_of_timestamp_ms = typeof opts.as_of_timestamp_ms === "bigint"
-          ? opts.as_of_timestamp_ms.toString()
-          : opts.as_of_timestamp_ms;
+        const asOf = normalizeInt64Field(
+          opts.as_of_timestamp_ms,
+          "QueryExternalLakeOptions.as_of_timestamp_ms"
+        );
+        tt.as_of_timestamp_ms = typeof asOf === "bigint" ? asOf.toString() : asOf;
       }
       if (Object.keys(tt).length > 0) body.time_travel = tt;
     }
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
     const r = await this.requestRaw("POST", "/api/v1/lake/query", body);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   async dropExternalTable(name: string, opts: DropOptions = {}): Promise<Record<string, unknown>> {
@@ -1452,7 +2386,7 @@ export class TrajectClient {
     if (opts.if_exists) params.push("if_exists=true");
     const qs = params.length > 0 ? `?${params.join("&")}` : "";
     const r = await this.requestRaw("DELETE", `/api/v1/lake/external-tables/${nameEnc}${qs}`);
-    return JSON.parse(r.data.toString("utf8"));
+    return parseJsonLossless(r.data.toString("utf8")) as Record<string, unknown>;
   }
 
   // Snake-case ergonomic aliases matching Python SDK method names
@@ -1717,9 +2651,10 @@ export class EmbeddedTrajectDb {
 
   ingestSpans(spans: SpanPayload[]): void {
     this.assertOpen();
+    const normalized = spans.map(normalizeSpanPayload);
     const tmp = path.join(os.tmpdir(), `tdb-ingest-${crypto.randomUUID()}.jsonl`);
     try {
-      fs.writeFileSync(tmp, spans.map((s) => JSON.stringify(s)).join("\n") + "\n", "utf8");
+      fs.writeFileSync(tmp, normalized.map((s) => stringifyJsonLossless(s)).join("\n") + "\n", "utf8");
       this.dirty = true;
       this.runCli(["ingest", "--data", this.workDir, "--file", tmp]);
     } finally {
@@ -1727,15 +2662,15 @@ export class EmbeddedTrajectDb {
     }
   }
 
-  query(sql: string): QueryResponse {
+  query<Row = unknown[]>(sql: string): QueryResponse<Row> {
     this.assertOpen();
     // SQL also accepts writes, so retain the workspace on any failed publish.
     this.dirty = true;
     const out = this.runCli(["query", "--data", this.workDir, "--format", "json", "--sql-stdin"], undefined, sql);
-    return JSON.parse(out) as QueryResponse;
+    return parseJsonLossless(out) as QueryResponse<Row>;
   }
 
-  stats(): QueryResponse {
+  stats(): QueryResponse<unknown[]> {
     return this.query("STATS");
   }
 

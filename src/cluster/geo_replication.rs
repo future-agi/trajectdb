@@ -12543,4 +12543,106 @@ mod tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wan_tenant_provenance_level_1_pii_redaction_forwards_to_span_prep_workers() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::server::http::HttpRequest;
+        use crate::server::routes::handle_request;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_lvl1_pii_workers_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = crate::engine::DbConfig::new(&dir);
+        cfg.enable_pii_redaction = true;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let build_200_span_batch = |trace_hex: &str, sid_prefix: u64| -> HttpRequest {
+            let mut items = Vec::with_capacity(200);
+            for i in 0..200u64 {
+                let sid = format!("{:016x}", sid_prefix + i);
+                items.push(format!(
+                    r#"{{"trace_id":"{trace_hex}","span_id":"{sid}","name":"batch_{i}","start_ns":{},"end_ns":{},"attributes":{{"__trajectdb_wan_tenant":"alice@example.com"}}}}"#,
+                    1_760_000_000_000_000_000u64 + i,
+                    1_760_000_000_000_500_000u64 + i
+                ));
+            }
+            HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/spans/batch".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: format!("[{}]", items.join(",")).into_bytes(),
+            }
+        };
+
+        // 1. Level-1 replicated apply with 200 spans (>= 128 triggers `std::thread::scope`
+        //    worker fan-out in `ingest_spans_internal`): every span must keep
+        //    `__trajectdb_wan_tenant` AND have its email value PII-redacted by the workers,
+        //    matching v1.12.0 bit-for-bit.
+        let tid_l1 = "5c0e0000000000000000000000000201";
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let resp = handle_request(&db, &build_200_span_batch(tid_l1, 0x5c0e_0000_0001_0000));
+            assert!((200..300).contains(&resp.status));
+        }
+        let l1_spans = db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l1).unwrap())
+            .unwrap();
+        assert_eq!(l1_spans.len(), 200);
+        for sp in &l1_spans {
+            let val = sp
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str())
+                .expect("level-1 200-span batch must retain __trajectdb_wan_tenant");
+            assert!(
+                !val.contains("alice@example.com") && val.contains("REDACTED"),
+                "level-1 span prep worker must PII-redact __trajectdb_wan_tenant, got: {val:?}"
+            );
+        }
+
+        // 2. Level-2 replicated apply with 200 spans: `__trajectdb_wan_tenant` is stripped.
+        let tid_l2 = "5c0e0000000000000000000000000202";
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+            let resp = handle_request(&db, &build_200_span_batch(tid_l2, 0x5c0e_0000_0002_0000));
+            assert!((200..300).contains(&resp.status));
+        }
+        let l2_spans = db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l2).unwrap())
+            .unwrap();
+        assert_eq!(l2_spans.len(), 200);
+        assert!(
+            l2_spans
+                .iter()
+                .all(|sp| !sp.attributes.contains_key(ATTR_WAN_TENANT_PROVENANCE)),
+            "level-2 200-span batch must strip __trajectdb_wan_tenant on every span"
+        );
+
+        // 3. Direct execution (outside replicated apply) with 200 spans: stripped on every span.
+        let tid_direct = "5c0e0000000000000000000000000203";
+        let resp_direct =
+            handle_request(&db, &build_200_span_batch(tid_direct, 0x5c0e_0000_0003_0000));
+        assert!((200..300).contains(&resp_direct.status));
+        let direct_spans = db
+            .get_trace_spans(&TraceId::parse_flexible(tid_direct).unwrap())
+            .unwrap();
+        assert_eq!(direct_spans.len(), 200);
+        assert!(
+            direct_spans
+                .iter()
+                .all(|sp| !sp.attributes.contains_key(ATTR_WAN_TENANT_PROVENANCE)),
+            "direct 200-span batch must strip __trajectdb_wan_tenant on every span"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

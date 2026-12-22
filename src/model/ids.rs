@@ -34,17 +34,18 @@ pub const ATTR_WAN_TENANT_PROVENANCE: &str = "__trajectdb_wan_tenant";
 /// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs,
 /// server-stamped RLS tenant scope, or WAN tenant provenance at direct/level-2+ execution) that
 /// must be stripped/rejected on client ingest and hidden from public JSON `attributes` output.
-/// During level-1 replicated apply (`replicated_apply_below(LEVEL_WAN_TENANT_PROVENANCE)`),
-/// `ATTR_WAN_TENANT_PROVENANCE` is left unreserved for mixed-version apply parity with `v1.12.0`.
+/// During level-1 replicated apply (`legacy_wan_tenant_provenance_active()`, forwarded onto scoped
+/// worker threads), `ATTR_WAN_TENANT_PROVENANCE` is left unreserved for mixed-version apply parity
+/// with `v1.12.0`.
 #[inline]
 pub fn is_internal_raw_id_attr(key: &str) -> bool {
     match key {
         ATTR_RAW_SPAN_ID | ATTR_RAW_TRACE_ID | ATTR_RAW_PARENT_SPAN_ID | ATTR_RLS_TENANT_SCOPE => {
             true
         }
-        ATTR_WAN_TENANT_PROVENANCE => !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_WAN_TENANT_PROVENANCE,
-        ),
+        ATTR_WAN_TENANT_PROVENANCE => {
+            !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+        }
         _ => false,
     }
 }
