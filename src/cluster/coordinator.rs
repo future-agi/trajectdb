@@ -18340,40 +18340,75 @@ fn scatter_gather_clickhouse(
             HttpResponse::chunked(200, "application/x-ndjson; charset=utf-8", Box::new(stream))
         }
         "CSV" | "CSVWithNames" => {
-            let mut out = String::new();
-            if canon_fmt == "CSVWithNames" {
-                out.push_str(
-                    &merged
-                        .columns
-                        .iter()
-                        .map(|c| crate::security::escape_csv_cell(&JsonValue::String(c.clone())))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
-                out.push('\n');
+            if crate::server::ch_http_format::should_stream_rows(&rows_pos) {
+                crate::server::ch_http_format::stream_positional_rows(
+                    canon_fmt,
+                    merged.columns,
+                    rows_pos,
+                    ch_col_types,
+                )
+                .unwrap_or_else(|| HttpResponse::bytes(200, "text/csv; charset=utf-8", Vec::new()))
+            } else {
+                let mut out = String::new();
+                if canon_fmt == "CSVWithNames" {
+                    out.push_str(
+                        &merged
+                            .columns
+                            .iter()
+                            .map(|c| crate::security::escape_csv_cell(&JsonValue::String(c.clone())))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                    out.push('\n');
+                }
+                for r in &rows_pos {
+                    out.push_str(
+                        &r.iter()
+                            .enumerate()
+                            .map(|(idx, v)| {
+                                let cell = ch_cell(v.clone(), idx);
+                                crate::security::escape_csv_cell(&cell)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                    out.push('\n');
+                }
+                HttpResponse::bytes(200, "text/csv; charset=utf-8", out.into_bytes())
             }
-            for r in &rows_pos {
-                out.push_str(
-                    &r.iter()
-                        .enumerate()
-                        .map(|(idx, v)| {
-                            let cell = ch_cell(v.clone(), idx);
-                            crate::security::escape_csv_cell(&cell)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
-                out.push('\n');
-            }
-            HttpResponse::bytes(200, "text/csv; charset=utf-8", out.into_bytes())
         }
         _ => {
-            if let Some((ct, body)) = crate::server::ch_http_format::encode_positional_rows(
-                canon_fmt,
-                &merged.columns,
-                &rows_pos,
-                &ch_col_types,
-            ) {
+            if canon_fmt != "Pretty"
+                && crate::server::ch_http_format::should_stream_rows(&rows_pos)
+                && matches!(
+                    canon_fmt,
+                    "TabSeparated"
+                        | "TabSeparatedWithNames"
+                        | "TabSeparatedWithNamesAndTypes"
+                        | "JSONEachRow"
+                        | "JSONStringsEachRow"
+                        | "JSONEachRowWithNamesAndTypes"
+                        | "JSONCompactEachRow"
+                        | "JSONCompactEachRowWithNames"
+                        | "JSONCompactEachRowWithNamesAndTypes"
+                        | "Native"
+                )
+            {
+                crate::server::ch_http_format::stream_positional_rows(
+                    canon_fmt,
+                    merged.columns,
+                    rows_pos,
+                    ch_col_types,
+                )
+                .unwrap_or_else(|| HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new()))
+            } else if let Some((ct, body)) =
+                crate::server::ch_http_format::encode_positional_rows(
+                    canon_fmt,
+                    &merged.columns,
+                    &rows_pos,
+                    &ch_col_types,
+                )
+            {
                 HttpResponse::bytes(200, ct, body)
             } else {
                 let msg = crate::server::ch_http_format::unknown_format_message(&format);

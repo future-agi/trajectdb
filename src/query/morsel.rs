@@ -488,9 +488,11 @@ pub fn run_scoped<F>(num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    // Pool workers evaluate custom-table aggregates, temporal scans, trajectory subqueries, and
-    // query tasks for the caller, so they inherit only the caller's dedicated replicated-apply
-    // compatibility flags (without forwarding the full apply context) and any active query budget.
+    // Pool workers evaluate custom-table aggregates, temporal/segment scans, trajectory subqueries,
+    // and query tasks for the caller, so they inherit whether the caller applies a replicated log
+    // entry (see `ct_int_expr_legacy`, which also governs `QueryExecutionContext::scan_budget_exempt`),
+    // the caller's dedicated replicated-apply compatibility flags (without forwarding the full
+    // apply context), and any active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();

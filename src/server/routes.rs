@@ -6715,27 +6715,19 @@ fn handle_export_parquet(db: &TrajectDb, req: &HttpRequest, role: Option<&str>) 
     let use_v1 = parse_query_param(&req.query, "format")
         .as_deref()
         .is_some_and(|f| f.eq_ignore_ascii_case("v1"));
+    let export_err_resp = |e: crate::error::DbError| -> HttpResponse {
+        let msg = e.to_string();
+        if msg.contains("413") {
+            HttpResponse::error_json(413, &msg)
+        } else {
+            query_error_response(&e)
+        }
+    };
     if use_v1 {
         let _permit = permit;
         return match db.export_query_to_parquet_bytes_as_role(sql, role) {
             Ok(bytes) => HttpResponse::bytes(200, "application/vnd.apache.parquet", bytes),
-            Err(e) => {
-                let msg = e.to_string();
-                let status = if msg.contains("413") {
-                    413
-                } else if matches!(
-                    e,
-                    crate::error::DbError::QueryCancelled(_)
-                        | crate::error::DbError::Timeout(_)
-                        | crate::error::DbError::ResourceExhausted(_)
-                        | crate::error::DbError::PayloadTooLarge(_)
-                ) {
-                    e.http_status()
-                } else {
-                    400
-                };
-                HttpResponse::error_json(status, &msg)
-            }
+            Err(e) => export_err_resp(e),
         };
     }
     match db.stream_query_to_parquet_zstd_as_role(sql, role) {
@@ -6747,23 +6739,7 @@ fn handle_export_parquet(db: &TrajectDb, req: &HttpRequest, role: Option<&str>) 
                 _permit: permit,
             }),
         ),
-        Err(e) => {
-            let msg = e.to_string();
-            let status = if msg.contains("413") {
-                413
-            } else if matches!(
-                e,
-                crate::error::DbError::QueryCancelled(_)
-                    | crate::error::DbError::Timeout(_)
-                    | crate::error::DbError::ResourceExhausted(_)
-                    | crate::error::DbError::PayloadTooLarge(_)
-            ) {
-                e.http_status()
-            } else {
-                400
-            };
-            HttpResponse::error_json(status, &msg)
-        }
+        Err(e) => export_err_resp(e),
     }
 }
 
@@ -6831,20 +6807,11 @@ fn handle_flight_query(
         ),
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("413") {
-                413
-            } else if matches!(
-                e,
-                crate::error::DbError::QueryCancelled(_)
-                    | crate::error::DbError::Timeout(_)
-                    | crate::error::DbError::ResourceExhausted(_)
-                    | crate::error::DbError::PayloadTooLarge(_)
-            ) {
-                e.http_status()
+            if msg.contains("413") {
+                HttpResponse::error_json(413, &msg)
             } else {
-                400
-            };
-            HttpResponse::error_json(status, &msg)
+                query_error_response(&e)
+            }
         }
     }
 }
@@ -7661,6 +7628,73 @@ fn execute_audited_http_query_with_filter(
                 )
             {
                 HttpResponse::bytes(200, crate::cluster::coordinator::TDBR_MEDIA_TYPE, frame)
+            } else if res.text_output.is_none()
+                && res.extra_json.is_none()
+                && crate::server::ch_http_format::should_stream_rows(&res.rows)
+            {
+                let has_dup_cols = res.has_duplicate_columns();
+                let cols_json = JsonValue::Array(
+                    res.columns
+                        .iter()
+                        .map(|c| JsonValue::String(c.clone()))
+                        .collect(),
+                )
+                .to_canonical_string();
+                let elapsed_str = crate::codec::json::format_f64_shortest(res.elapsed_ms);
+                let row_count = res.rows.len();
+                let seg_pruned = res.segments_pruned;
+                let seg_scanned = res.segments_scanned;
+                let prefix = format!(
+                    r#"{{"columns":{cols_json},"elapsed_ms":{elapsed_str},"row_count":{row_count},"rows":["#
+                );
+                let suffix = format!(
+                    r#"],"segments_pruned":{seg_pruned},"segments_scanned":{seg_scanned}}}"#
+                );
+                let cols = res.columns;
+                let mut rows_iter = res.rows.into_iter();
+                let mut state: u8 = 0; // 0 = prefix+rows, 1 = rows, 2 = done
+                let mut prefix_opt = Some(prefix);
+                let mut suffix_opt = Some(suffix);
+                let mut emitted_rows = 0usize;
+                let stream = std::iter::from_fn(move || {
+                    if state == 2 {
+                        return None;
+                    }
+                    let mut buf = if state == 0 {
+                        state = 1;
+                        prefix_opt.take().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let mut n = 0usize;
+                    for r in rows_iter.by_ref() {
+                        if emitted_rows > 0 {
+                            buf.push(',');
+                        }
+                        if has_dup_cols {
+                            buf.push_str(&JsonValue::Array(r).to_canonical_string());
+                        } else {
+                            let mut obj = BTreeMap::new();
+                            for (c, v) in cols.iter().zip(r) {
+                                obj.insert(c.clone(), v);
+                            }
+                            buf.push_str(&JsonValue::Object(obj).to_canonical_string());
+                        }
+                        emitted_rows += 1;
+                        n += 1;
+                        if n >= 256 {
+                            break;
+                        }
+                    }
+                    if n < 256 {
+                        state = 2;
+                        if let Some(suf) = suffix_opt.take() {
+                            buf.push_str(&suf);
+                        }
+                    }
+                    Some(Ok(buf.into_bytes()))
+                });
+                HttpResponse::chunked(200, "application/json", Box::new(stream))
             } else {
                 normalize_custom_table_datetime_int_cells(db, sql, active_db, &mut res);
                 HttpResponse::json(200, res.to_json().to_canonical_string())
@@ -12310,40 +12344,113 @@ fn handle_clickhouse_http(
     }
     let row_count = res.rows.len();
     let ch_col_types = resolve_clickhouse_col_types(db, &res, Some(&sql));
-    let resp = match canon_fmt {
+    let stream_large = crate::server::ch_http_format::should_stream_rows(&res.rows);
+    let resp = if matches!(canon_fmt, "JSONEachRow" | "JSONStringsEachRow")
+        || (stream_large
+            && !matches!(canon_fmt, "JSON" | "JSONCompact" | "Pretty")
+            && !(canon_fmt == "Native" && res.columns.is_empty() && res.text_output.is_some()))
+    {
+        crate::server::ch_http_format::stream_positional_rows(
+            canon_fmt,
+            res.columns,
+            res.rows,
+            ch_col_types,
+        )
+        .unwrap_or_else(|| HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new()))
+    } else if stream_large && matches!(canon_fmt, "JSON" | "JSONCompact") {
+        let meta_str = build_clickhouse_meta(db, &res, Some(&sql)).to_canonical_string();
+        let elapsed_str = crate::codec::json::format_f64_shortest(res.elapsed_ms / 1000.0);
+        let is_compact = canon_fmt == "JSONCompact";
+        let cols = res.columns;
+        let types_owned = ch_col_types;
+        let suffix = format!(
+            r#"],"meta":{meta_str},"rows":{row_count},"statistics":{{"bytes_read":0,"elapsed":{elapsed_str},"rows_read":{row_count}}}}}"#
+        );
+        let mut rows_iter = res.rows.into_iter();
+        let mut state: u8 = 0;
+        let mut suffix_opt = Some(suffix);
+        let mut emitted = 0usize;
+        let stream = std::iter::from_fn(move || {
+            if state == 2 {
+                return None;
+            }
+            let mut buf = if state == 0 {
+                state = 1;
+                String::from(r#"{"data":["#)
+            } else {
+                String::new()
+            };
+            let mut n = 0usize;
+            for r in rows_iter.by_ref() {
+                if emitted > 0 {
+                    buf.push(',');
+                }
+                if is_compact {
+                    let arr = JsonValue::Array(
+                        r.iter()
+                            .enumerate()
+                            .map(|(idx, v)| {
+                                format_ch_http_json_cell(v, types_owned.get(idx).map(String::as_str))
+                            })
+                            .collect(),
+                    );
+                    buf.push_str(&arr.to_canonical_string());
+                } else {
+                    let mut rm = BTreeMap::new();
+                    for (idx, (c, v)) in cols.iter().zip(r.iter()).enumerate() {
+                        rm.insert(
+                            c.clone(),
+                            format_ch_http_json_cell(v, types_owned.get(idx).map(String::as_str)),
+                        );
+                    }
+                    buf.push_str(&JsonValue::Object(rm).to_canonical_string());
+                }
+                emitted += 1;
+                n += 1;
+                if n >= 256 {
+                    break;
+                }
+            }
+            if n < 256 {
+                state = 2;
+                if let Some(suf) = suffix_opt.take() {
+                    buf.push_str(&suf);
+                }
+            }
+            Some(Ok(buf.into_bytes()))
+        });
+        HttpResponse::chunked(200, "application/json", Box::new(stream))
+    } else {
+        match canon_fmt {
         "Native" => {
-            let (cols, row_maps): (Vec<String>, Vec<crate::server::clickhouse_tcp::RowMap>) =
+            let (cols, mut row_vecs): (Vec<String>, Vec<Vec<JsonValue>>) =
                 if res.columns.is_empty() && res.text_output.is_some() {
                     let lines = res
                         .text_output
                         .as_deref()
                         .unwrap_or("")
                         .lines()
-                        .map(|l| {
-                            let mut rm = crate::server::clickhouse_tcp::RowMap::new();
-                            rm.insert("explain".into(), JsonValue::String(l.to_string()));
-                            rm
-                        })
+                        .map(|l| vec![JsonValue::String(l.to_string())])
                         .collect();
                     (vec!["explain".into()], lines)
                 } else {
-                    let maps = res
-                        .rows
-                        .iter()
-                        .map(|r| {
-                            let mut rm = crate::server::clickhouse_tcp::RowMap::new();
-                            for (c, v) in res.columns.iter().zip(r.iter()) {
-                                rm.insert(c.clone(), sanitize_public_json(v).into_owned());
-                            }
-                            rm
-                        })
-                        .collect();
-                    (res.columns.clone(), maps)
+                    (res.columns, res.rows)
                 };
+            for r in &mut row_vecs {
+                for v in r.iter_mut() {
+                    if let JsonValue::Object(map) = v
+                        && map
+                            .keys()
+                            .any(|k| crate::model::ids::is_internal_raw_id_attr(k))
+                    {
+                        map.retain(|k, _| !crate::model::ids::is_internal_raw_id_attr(k));
+                    }
+                }
+            }
             let native_bytes =
-                crate::server::clickhouse_tcp::encode_http_native_block_with_hints(
+                crate::server::clickhouse_tcp::encode_http_native_block_rows_with_hints(
                     &cols,
-                    &row_maps,
+                    &row_vecs,
                     &ch_col_types,
                 );
             HttpResponse::bytes(200, "application/octet-stream", native_bytes)
@@ -12408,67 +12515,6 @@ fn handle_clickhouse_http(
             stats.insert("bytes_read".into(), JsonValue::Int(0));
             m.insert("statistics".into(), JsonValue::Object(stats));
             HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
-        }
-        "JSONEachRow" => {
-            // Stream NDJSON in 256-row HTTP chunks (zero monolithic response buffer!)
-            let cols = res.columns;
-            let types_owned = ch_col_types.clone();
-            let mut rows_iter = res.rows.into_iter();
-            let stream = std::iter::from_fn(move || {
-                let mut buf = String::new();
-                let mut n = 0usize;
-                for r in rows_iter.by_ref() {
-                    let mut rm = BTreeMap::new();
-                    for (idx, (c, v)) in cols.iter().zip(r).enumerate() {
-                        rm.insert(
-                            c.clone(),
-                            format_ch_http_json_cell(&v, types_owned.get(idx).map(String::as_str)),
-                        );
-                    }
-                    buf.push_str(&JsonValue::Object(rm).to_canonical_string());
-                    buf.push('\n');
-                    n += 1;
-                    if n >= 256 {
-                        break;
-                    }
-                }
-                if buf.is_empty() {
-                    None
-                } else {
-                    Some(Ok(buf.into_bytes()))
-                }
-            });
-            HttpResponse::chunked(200, "application/x-ndjson; charset=utf-8", Box::new(stream))
-        }
-        "JSONStringsEachRow" => {
-            let cols = res.columns;
-            let types_owned = ch_col_types.clone();
-            let mut rows_iter = res.rows.into_iter();
-            let stream = std::iter::from_fn(move || {
-                let mut buf = String::new();
-                let mut n = 0usize;
-                for r in rows_iter.by_ref() {
-                    let sanitized: Vec<JsonValue> = r
-                        .iter()
-                        .map(|v| sanitize_public_json(v).into_owned())
-                        .collect();
-                    buf.push_str(&crate::server::ch_http_format::json_strings_row_line(
-                        &cols,
-                        &sanitized,
-                        &types_owned,
-                    ));
-                    n += 1;
-                    if n >= 256 {
-                        break;
-                    }
-                }
-                if buf.is_empty() {
-                    None
-                } else {
-                    Some(Ok(buf.into_bytes()))
-                }
-            });
-            HttpResponse::chunked(200, "application/x-ndjson; charset=utf-8", Box::new(stream))
         }
         "JSONEachRowWithNamesAndTypes" => {
             let mut out = String::new();
@@ -12611,11 +12657,34 @@ fn handle_clickhouse_http(
             }
             HttpResponse::bytes(200, "text/csv; charset=utf-8", out.into_bytes())
         }
-        "Pretty" => HttpResponse::bytes(
-            200,
-            "text/plain; charset=utf-8",
-            res.render_ascii().into_bytes(),
-        ),
+        "Pretty" => {
+            let budget = db.default_query_ctx(None).max_memory_bytes;
+            if budget > 0 && !crate::query::executor::QueryExecutionContext::scan_budget_exempt() {
+                let est = res
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(crate::query::spill::estimate_json_bytes)
+                            .fold(32usize, usize::saturating_add)
+                    })
+                    .fold(0usize, usize::saturating_add);
+                if est > budget {
+                    return clickhouse_mapped_db_error(
+                        &crate::error::DbError::ResourceExhausted(format!(
+                            "query exceeded max_query_memory_bytes budget during Pretty formatting ({est} > {budget} bytes)"
+                        )),
+                        &query_id,
+                        canon_fmt,
+                    );
+                }
+            }
+            HttpResponse::bytes(
+                200,
+                "text/plain; charset=utf-8",
+                res.render_ascii().into_bytes(),
+            )
+        }
         "TabSeparatedWithNames" => {
             let mut out = String::new();
             if !res.columns.is_empty() {
@@ -12672,6 +12741,7 @@ fn handle_clickhouse_http(
                 out.into_bytes(),
             )
         }
+    }
     };
 
     let result_bytes = resp.body.len();

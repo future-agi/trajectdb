@@ -39,8 +39,8 @@ use crate::query::planner::{build_select_plan, row_group_may_match, segment_may_
 use crate::security::{read_copy_file, write_copy_file, RlsPolicy, RoleDef};
 use crate::storage::columnar_seg::ColumnarSegment;
 use crate::storage::custom_tables::{
-    AddColumnPosition, ColumnEncryption, CtAggExpr, CtColCmpOp, CtColPred, CtIntSet, CtStrSet,
-    CustomColDef, CustomColType, CustomIndexDef, CustomProjectionDef, CustomRow,
+    AddColumnPosition, ColumnEncryption, CtAggExpr, CtColCmpOp, CtColPred, CtIntSet, CtRlsScope,
+    CtStrSet, CustomColDef, CustomColType, CustomIndexDef, CustomProjectionDef, CustomRow,
     CustomTableEngine, CustomTableSchema, TableCheckPartReport,
 };
 use crate::storage::dictionaries::{
@@ -651,6 +651,29 @@ impl QueryExecutionContext {
             ));
         }
         Ok(())
+    }
+
+    /// `true` while a replicated log entry is applied on this thread, directly or as a
+    /// [`crate::query::morsel::ScopedWorkerPool`] worker acting for such a caller. The incremental
+    /// scan, projection and export accounting never fails a committed entry, so replicas of every
+    /// build apply it identically (see [`crate::storage::custom_tables::ct_int_expr_legacy`]).
+    #[inline]
+    pub(crate) fn scan_budget_exempt() -> bool {
+        crate::storage::custom_tables::ct_int_expr_legacy()
+    }
+
+    /// Bytes charged for one scanned span. Replicated apply keeps the earlier charge so a
+    /// committed entry fails on exactly the same spans on every replica.
+    #[inline]
+    pub(crate) fn span_scan_charge(sp: &Span) -> usize {
+        if Self::scan_budget_exempt() {
+            512 + sp.output_text.len()
+        } else {
+            512 + sp.output_text.len()
+                + sp.input_messages_bytes()
+                + sp.tool_args.len()
+                + sp.tool_result.len()
+        }
     }
 
     /// Account working memory and abort immediately if the per-query memory budget is exceeded!
@@ -3759,6 +3782,227 @@ pub(crate) fn rls_value_matches(value: &JsonValue, expected: &str) -> bool {
     !expected.eq_ignore_ascii_case("NULL")
         && !matches!(value, JsonValue::Null)
         && format_cell(value) == expected
+}
+
+#[inline]
+fn redact_rls_budget_err(err: DbError) -> DbError {
+    match err {
+        DbError::ResourceExhausted(ref msg) if msg.contains("max_query_memory_bytes") => {
+            DbError::ResourceExhausted("query exceeded max_query_memory_bytes budget".into())
+        }
+        other => other,
+    }
+}
+
+fn has_ci_duplicate_cols(cols: &[String]) -> bool {
+    for (i, a) in cols.iter().enumerate() {
+        if cols[i + 1..].iter().any(|b| a.eq_ignore_ascii_case(b)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rename_single_row_with_column_aliases(
+    row: &RowMap,
+    old_cols: &[String],
+    aliases: &[String],
+) -> RowMap {
+    let mut src = row.clone();
+    let mut renamed = BTreeMap::new();
+    for (old_c, new_c) in old_cols.iter().zip(aliases.iter()) {
+        let val = src
+            .remove(old_c)
+            .or_else(|| {
+                let key = src
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(old_c))
+                    .cloned()?;
+                src.remove(&key)
+            })
+            .unwrap_or(JsonValue::Null);
+        renamed.insert(new_c.clone(), val);
+    }
+    renamed
+}
+
+/// Evaluate `policies` against a columnar `(cols, vals)` row with the same
+/// lookup and SQL three-valued semantics as [`row_satisfies_rls`], allowing
+/// static materialized-view scans to filter rows before allocating `RowMap`s or
+/// reserving query memory.
+fn slice_row_satisfies_rls(
+    cols: &[String],
+    vals: &[JsonValue],
+    policies: &[RlsPolicy],
+) -> bool {
+    let n = cols.len().min(vals.len());
+    let cols = &cols[..n];
+    let vals = &vals[..n];
+    let attrs_idx = cols.iter().rposition(|c| c == "attributes");
+    policies.iter().all(|pol| {
+        let direct = cols
+            .iter()
+            .rposition(|c| c == &pol.filter_column)
+            .map(|idx| &vals[idx]);
+        let val = direct.or_else(|| {
+            attrs_idx
+                .and_then(|ai| vals[ai].as_object())
+                .and_then(|m| {
+                    m.get(&pol.filter_column).or_else(|| {
+                        m.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                            .map(|(_, v)| v)
+                    })
+                })
+        });
+        val.is_some_and(|v| rls_value_matches(v, &pol.filter_value))
+    })
+}
+
+/// Evaluate `policies` against an aliased columnar `(cols, vals)` row matching
+/// `rename_rowmaps_with_column_aliases` + [`row_satisfies_rls`] exactly, including
+/// duplicate source column names where the first alias consumes the key and later
+/// duplicates resolve to `NULL`.
+fn aliased_slice_row_satisfies_rls(
+    cols: &[String],
+    aliases: &[String],
+    vals: &[JsonValue],
+    policies: &[RlsPolicy],
+    cols_have_ci_dups: bool,
+) -> bool {
+    if !cols_have_ci_dups {
+        return slice_row_satisfies_rls(aliases, vals, policies);
+    }
+    let mut row = BTreeMap::new();
+    for (c, v) in cols.iter().zip(vals.iter()) {
+        row.insert(c.clone(), v.clone());
+    }
+    let renamed = rename_single_row_with_column_aliases(&row, cols, aliases);
+    row_satisfies_rls(&renamed, policies)
+}
+
+/// Evaluate `policies` against a `RowMap` using post-alias column names
+/// (`aliases` paired 1:1 with `old_cols`), matching
+/// `rename_rowmaps_with_column_aliases` + [`row_satisfies_rls`] without
+/// charging filtered-out rows.
+fn row_satisfies_rls_aliased(
+    row: &BTreeMap<String, JsonValue>,
+    old_cols: &[String],
+    aliases: &[String],
+    policies: &[RlsPolicy],
+    cols_have_ci_dups: bool,
+) -> bool {
+    if cols_have_ci_dups {
+        let renamed = rename_single_row_with_column_aliases(row, old_cols, aliases);
+        return row_satisfies_rls(&renamed, policies);
+    }
+    let lookup_old = |old_c: &str| -> Option<&JsonValue> {
+        row.get(old_c).or_else(|| {
+            row.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(old_c))
+                .map(|(_, v)| v)
+        })
+    };
+    let lookup_aliased = |target: &str| -> Option<&JsonValue> {
+        let idx = aliases.iter().rposition(|a| a == target)?;
+        Some(lookup_old(&old_cols[idx]).unwrap_or(&JsonValue::Null))
+    };
+    policies.iter().all(|pol| {
+        lookup_aliased(&pol.filter_column)
+            .or_else(|| {
+                lookup_aliased("attributes")
+                    .and_then(|a| a.as_object())
+                    .and_then(|m| {
+                        m.get(&pol.filter_column).or_else(|| {
+                            m.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                .map(|(_, v)| v)
+                        })
+                    })
+            })
+            .is_some_and(|v| rls_value_matches(v, &pol.filter_value))
+    })
+}
+
+/// Returns `true` when `active_role` is a non-superuser role with at least one
+/// active row-level security policy, used on the `ResourceExhausted` error path
+/// to keep query budget error messages independent of filtered rows.
+fn role_has_any_rls_policy(db: &TrajectDb, active_role: Option<&str>) -> bool {
+    let Some(role_name) = active_role else {
+        return false;
+    };
+    let Ok(guard) = db.inner.read() else {
+        return false;
+    };
+    let Ok(Some(role)) = guard.get_role_effective(role_name) else {
+        return false;
+    };
+    if role.is_superuser {
+        return false;
+    }
+    guard.all_policies_effective().is_ok_and(|pols| {
+        pols.iter()
+            .any(|p| p.role_name.eq_ignore_ascii_case(role_name))
+    })
+}
+
+/// Push exact `String`-column RLS equality policies into `ct_preds` so invisible rows are
+/// eliminated inside the columnar scan before decoding, counting, or memory-budget charging.
+/// Post-scan RLS retention remains active as defense in depth.
+fn push_rls_ct_preds(
+    schema: &CustomTableSchema,
+    rls_policies: &[RlsPolicy],
+    span_rls_policies: &[RlsPolicy],
+    caller_is_admin: bool,
+    caller_id_is_admin: bool,
+    ct_preds: &mut Vec<CtColPred>,
+) {
+    let mut push_one = |pol: &RlsPolicy| {
+        if pol.filter_value.eq_ignore_ascii_case("NULL") {
+            return;
+        }
+        let Some(col_def) = schema
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&pol.filter_column))
+        else {
+            return;
+        };
+        if !matches!(
+            unwrap_custom_col_type(&col_def.col_type),
+            CustomColType::String
+        ) {
+            return;
+        }
+        let already_present = ct_preds.iter().any(|existing| {
+            matches!(
+                existing,
+                CtColPred::EqStr(c, v) if c == &col_def.name && v == &pol.filter_value
+            )
+        });
+        if !already_present {
+            ct_preds.push(CtColPred::EqStr(
+                col_def.name.clone(),
+                pol.filter_value.clone(),
+            ));
+        }
+    };
+    if !caller_is_admin {
+        for pol in rls_policies {
+            push_one(pol);
+        }
+    }
+    if !caller_id_is_admin {
+        for pol in span_rls_policies {
+            if schema
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&pol.filter_column))
+            {
+                push_one(pol);
+            }
+        }
+    }
 }
 
 /// Canonical HLL++ hashing helper shared by BOTH vectorized and slow aggregation paths so
@@ -7768,27 +8012,30 @@ fn execute_statement_inner_body(
             };
             let lres = execute_statement_inner(db, *left, active_role, session_id, qctx, BindMode::Bound)?;
             let rres = execute_statement_inner(db, *right, active_role, session_id, qctx, BindMode::Bound)?;
-            let lcols = lres.columns.clone();
-            let rcols = rres.columns.clone();
-            let cols = if !lres.columns.is_empty() {
-                lres.columns
-            } else {
-                rres.columns
-            };
             let (col_sort_types, merged_col_types, merged_sort_types) =
                 if order_by.is_empty() || join_exact_int_agg_legacy() {
-                    (vec![None; cols.len()], HashMap::new(), HashMap::new())
+                    let preview_len = if !lres.columns.is_empty() {
+                        lres.columns.len()
+                    } else {
+                        rres.columns.len()
+                    };
+                    (vec![None; preview_len], HashMap::new(), HashMap::new())
                 } else {
-                    let mut col_types = Vec::with_capacity(cols.len());
+                    let preview_cols = if !lres.columns.is_empty() {
+                        &lres.columns
+                    } else {
+                        &rres.columns
+                    };
+                    let mut col_types = Vec::with_capacity(preview_cols.len());
                     let mut cmap = HashMap::new();
                     let mut smap = HashMap::new();
-                    for (i, cname) in cols.iter().enumerate() {
+                    for (i, cname) in preview_cols.iter().enumerate() {
                         let static_lt = l_branch
                             .0
                             .get(i)
                             .and_then(Option::as_ref)
                             .or_else(|| {
-                                lcols
+                                lres.columns
                                     .get(i)
                                     .and_then(|c| l_branch.1.get(&c.to_ascii_lowercase()))
                             });
@@ -7797,7 +8044,7 @@ fn execute_statement_inner_body(
                             .get(i)
                             .and_then(Option::as_ref)
                             .or_else(|| {
-                                rcols
+                                rres.columns
                                     .get(i)
                                     .and_then(|c| r_branch.1.get(&c.to_ascii_lowercase()))
                             });
@@ -7823,11 +8070,11 @@ fn execute_statement_inner_body(
                         } else {
                             static_rt.cloned()
                         };
-                        let mut merged =
+                        let mut merged_ty =
                             merge_sort_expr_types(lt_refined.as_ref(), rt_refined.as_ref());
                         if either_wide
                             && !matches!(
-                                merged,
+                                merged_ty,
                                 Some(
                                     SortExprType::WideInt(_)
                                         | SortExprType::WideFloat
@@ -7835,65 +8082,26 @@ fn execute_statement_inner_body(
                                 )
                             )
                         {
-                            merged = Some(match merged {
+                            merged_ty = Some(match merged_ty {
                                 Some(SortExprType::Float) => SortExprType::WideFloat,
                                 _ => SortExprType::WideInt(CustomColType::Int128),
                             });
                         }
-                        if let Some(ref m) = merged {
+                        if let Some(ref m) = merged_ty {
                             if let SortExprType::WideInt(ty) = m {
                                 cmap.insert(cname.to_ascii_lowercase(), ty.clone());
                             }
                             smap.insert(cname.to_ascii_lowercase(), m.clone());
                         }
-                        col_types.push(merged);
+                        col_types.push(merged_ty);
                     }
                     (col_types, cmap, smap)
                 };
-            let row_key = |r: &[JsonValue]| -> Vec<TypedGroupKey> {
-                r.iter().map(to_group_key).collect()
-            };
-            let mut rows = match op {
-                SetOpKind::UnionAll => {
-                    let mut out = lres.rows;
-                    out.extend(rres.rows);
-                    out
-                }
-                SetOpKind::Union => {
-                    let mut seen = HashSet::new();
-                    let mut out = Vec::new();
-                    for r in lres.rows.into_iter().chain(rres.rows) {
-                        if seen.insert(row_key(&r)) {
-                            out.push(r);
-                        }
-                    }
-                    out
-                }
-                SetOpKind::Intersect => {
-                    let rset: HashSet<Vec<TypedGroupKey>> =
-                        rres.rows.iter().map(|r| row_key(r)).collect();
-                    let mut seen = HashSet::new();
-                    lres.rows
-                        .into_iter()
-                        .filter(|r| {
-                            let k = row_key(r);
-                            rset.contains(&k) && seen.insert(k)
-                        })
-                        .collect()
-                }
-                SetOpKind::Except => {
-                    let rset: HashSet<Vec<TypedGroupKey>> =
-                        rres.rows.iter().map(|r| row_key(r)).collect();
-                    let mut seen = HashSet::new();
-                    lres.rows
-                        .into_iter()
-                        .filter(|r| {
-                            let k = row_key(r);
-                            !rset.contains(&k) && seen.insert(k)
-                        })
-                        .collect()
-                }
-            };
+            let merged = merge_set_op_results(lres, op, rres, start, Some(qctx))?;
+            let cols = merged.columns;
+            let mut rows = merged.rows;
+            let segments_scanned = merged.segments_scanned;
+            let segments_pruned = merged.segments_pruned;
             if !order_by.is_empty() {
                 for ob in &order_by {
                     if let Some(ref e) = ob.expr {
@@ -7983,9 +8191,11 @@ fn execute_statement_inner_body(
                     }
                     JsonValue::Null
                 };
+                let mut sort_scratch = QueryScratch::new_scan(qctx);
                 let mut keyed: Vec<(Vec<JsonValue>, Vec<JsonValue>)> =
-                    Vec::with_capacity(rows.len());
-                for r in rows {
+                    Vec::with_capacity(rows.len().min(4096));
+                let mut pending = 0usize;
+                for (i, r) in rows.into_iter().enumerate() {
                     let mut keys = Vec::with_capacity(order_by.len());
                     for ob in &order_by {
                         keys.push(eval_setop_ob(ob, &r));
@@ -7993,7 +8203,19 @@ fn execute_statement_inner_body(
                             return Err(err);
                         }
                     }
+                    let kb = keys
+                        .iter()
+                        .map(crate::query::spill::estimate_json_bytes)
+                        .fold(24usize, usize::saturating_add);
+                    pending = pending.saturating_add(kb);
+                    if (i + 1).is_multiple_of(256) {
+                        sort_scratch.reserve(pending)?;
+                        pending = 0;
+                    }
                     keyed.push((keys, r));
+                }
+                if pending > 0 {
+                    sort_scratch.reserve(pending)?;
                 }
                 let ob_wide_flags: Vec<Option<bool>> = ob_sort_types
                     .iter()
@@ -8038,8 +8260,8 @@ fn execute_statement_inner_body(
                 columns: cols,
                 rows,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                segments_scanned: lres.segments_scanned + rres.segments_scanned,
-                segments_pruned: lres.segments_pruned + rres.segments_pruned,
+                segments_scanned,
+                segments_pruned,
                 text_output: None,
                 extra_json: None,
             })
@@ -11850,7 +12072,7 @@ fn execute_statement_inner_body(
                             .map(|s| std::mem::size_of::<EvalScore>() + s.encode_bin().len())
                             .sum();
                         qctx.reserve_memory(bytes)?;
-                        let _scratch = QueryScratch { ctx: qctx, bytes };
+                        let _scratch = QueryScratch { ctx: qctx, bytes, exempt: false };
                         drop(cut);
                         if !caller.is_admin
                             && let Some(ref tenant) = caller.tenant_scope
@@ -25398,55 +25620,172 @@ fn merge_set_op_results(
     op: SetOpKind,
     rres: QueryResult,
     start: Instant,
-) -> QueryResult {
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<QueryResult> {
     let cols = if !lres.columns.is_empty() {
         lres.columns
     } else {
         rres.columns
     };
     let row_key = |r: &[JsonValue]| -> Vec<TypedGroupKey> { r.iter().map(to_group_key).collect() };
+    let row_bytes = |r: &[JsonValue]| -> usize {
+        24usize.saturating_add(
+            r.iter()
+                .map(crate::query::spill::estimate_json_bytes)
+                .fold(0usize, usize::saturating_add),
+        )
+    };
+    let mut scratch = qctx.map(QueryScratch::new_scan);
     let rows = match op {
         SetOpKind::UnionAll => {
             let mut out = lres.rows;
-            out.extend(rres.rows);
+            if let Some(ref mut sc) = scratch {
+                let mut pending = 0usize;
+                for (i, r) in out.iter().enumerate() {
+                    pending = pending.saturating_add(row_bytes(r));
+                    if (i + 1).is_multiple_of(256) {
+                        sc.reserve(pending)?;
+                        pending = 0;
+                    }
+                }
+                if pending > 0 {
+                    sc.reserve(pending)?;
+                }
+            }
+            let mut pending = 0usize;
+            for (i, r) in rres.rows.into_iter().enumerate() {
+                if let Some(ref mut sc) = scratch {
+                    pending = pending.saturating_add(row_bytes(&r));
+                    if (i + 1).is_multiple_of(256) {
+                        sc.reserve(pending)?;
+                        pending = 0;
+                    }
+                }
+                out.push(r);
+            }
+            if pending > 0
+                && let Some(ref mut sc) = scratch
+            {
+                sc.reserve(pending)?;
+            }
             out
         }
         SetOpKind::Union => {
             let mut seen = HashSet::new();
             let mut out = Vec::new();
-            for r in lres.rows.into_iter().chain(rres.rows) {
-                if seen.insert(row_key(&r)) {
+            let mut pending = 0usize;
+            for (i, r) in lres.rows.into_iter().chain(rres.rows).enumerate() {
+                let k = row_key(&r);
+                if seen.insert(k) {
+                    if let Some(ref mut sc) = scratch {
+                        pending = pending.saturating_add(row_bytes(&r).saturating_add(64));
+                        if (i + 1).is_multiple_of(256) {
+                            sc.reserve(pending)?;
+                            pending = 0;
+                        }
+                    }
                     out.push(r);
+                } else if (i + 1).is_multiple_of(1024)
+                    && let Some(ref sc) = scratch
+                {
+                    sc.check()?;
                 }
+            }
+            if pending > 0
+                && let Some(ref mut sc) = scratch
+            {
+                sc.reserve(pending)?;
             }
             out
         }
         SetOpKind::Intersect => {
-            let rset: HashSet<Vec<TypedGroupKey>> =
-                rres.rows.iter().map(|r| row_key(r)).collect();
+            let mut rset: HashSet<Vec<TypedGroupKey>> = HashSet::new();
+            let mut pending = 0usize;
+            for (i, r) in rres.rows.iter().enumerate() {
+                let k = row_key(r);
+                if rset.insert(k)
+                    && let Some(ref mut sc) = scratch
+                {
+                    pending = pending.saturating_add(row_bytes(r).saturating_add(64));
+                    if (i + 1).is_multiple_of(256) {
+                        sc.reserve(pending)?;
+                        pending = 0;
+                    }
+                }
+            }
+            if pending > 0
+                && let Some(ref mut sc) = scratch
+            {
+                sc.reserve(pending)?;
+                pending = 0;
+            }
             let mut seen = HashSet::new();
-            lres.rows
-                .into_iter()
-                .filter(|r| {
-                    let k = row_key(r);
-                    rset.contains(&k) && seen.insert(k)
-                })
-                .collect()
+            let mut out = Vec::new();
+            for (i, r) in lres.rows.into_iter().enumerate() {
+                let k = row_key(&r);
+                if rset.contains(&k) && seen.insert(k) {
+                    if let Some(ref mut sc) = scratch {
+                        pending = pending.saturating_add(row_bytes(&r).saturating_add(64));
+                        if (i + 1).is_multiple_of(256) {
+                            sc.reserve(pending)?;
+                            pending = 0;
+                        }
+                    }
+                    out.push(r);
+                }
+            }
+            if pending > 0
+                && let Some(ref mut sc) = scratch
+            {
+                sc.reserve(pending)?;
+            }
+            out
         }
         SetOpKind::Except => {
-            let rset: HashSet<Vec<TypedGroupKey>> =
-                rres.rows.iter().map(|r| row_key(r)).collect();
+            let mut rset: HashSet<Vec<TypedGroupKey>> = HashSet::new();
+            let mut pending = 0usize;
+            for (i, r) in rres.rows.iter().enumerate() {
+                let k = row_key(r);
+                if rset.insert(k)
+                    && let Some(ref mut sc) = scratch
+                {
+                    pending = pending.saturating_add(row_bytes(r).saturating_add(64));
+                    if (i + 1).is_multiple_of(256) {
+                        sc.reserve(pending)?;
+                        pending = 0;
+                    }
+                }
+            }
+            if pending > 0
+                && let Some(ref mut sc) = scratch
+            {
+                sc.reserve(pending)?;
+                pending = 0;
+            }
             let mut seen = HashSet::new();
-            lres.rows
-                .into_iter()
-                .filter(|r| {
-                    let k = row_key(r);
-                    !rset.contains(&k) && seen.insert(k)
-                })
-                .collect()
+            let mut out = Vec::new();
+            for (i, r) in lres.rows.into_iter().enumerate() {
+                let k = row_key(&r);
+                if !rset.contains(&k) && seen.insert(k) {
+                    if let Some(ref mut sc) = scratch {
+                        pending = pending.saturating_add(row_bytes(&r).saturating_add(64));
+                        if (i + 1).is_multiple_of(256) {
+                            sc.reserve(pending)?;
+                            pending = 0;
+                        }
+                    }
+                    out.push(r);
+                }
+            }
+            if pending > 0
+                && let Some(ref mut sc) = scratch
+            {
+                sc.reserve(pending)?;
+            }
+            out
         }
     };
-    QueryResult {
+    Ok(QueryResult {
         columns: cols,
         rows,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -25454,7 +25793,7 @@ fn merge_set_op_results(
         segments_pruned: lres.segments_pruned + rres.segments_pruned,
         text_output: None,
         extra_json: None,
-    }
+    })
 }
 
 fn apply_column_aliases_to_result(
@@ -33156,6 +33495,35 @@ fn decorrelate_where_subqueries(
 #[allow(clippy::too_many_arguments)]
 fn execute_select_with_ctes_depth(
     db: &TrajectDb,
+    stmt: Box<SelectStmt>,
+    ctes: &CteMap,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<Box<QueryResult>> {
+    match execute_select_with_ctes_depth_inner(
+        db,
+        stmt,
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth,
+    ) {
+        Err(err @ DbError::ResourceExhausted(_)) if role_has_any_rls_policy(db, active_role) => {
+            Err(redact_rls_budget_err(err))
+        }
+        other => other,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute_select_with_ctes_depth_inner(
+    db: &TrajectDb,
     mut stmt: Box<SelectStmt>,
     ctes: &CteMap,
     start: Instant,
@@ -33314,17 +33682,26 @@ fn execute_select_with_ctes_depth(
                     &from_col_aliases,
                     "derived table",
                 )?;
-                let rows: Vec<RowMap> = sub_res
-                    .rows
-                    .into_iter()
-                    .map(|vals| {
-                        let mut m = BTreeMap::new();
-                        for (c, v) in sub_res.columns.iter().zip(vals) {
-                            m.insert(c.clone(), v);
-                        }
-                        m
-                    })
-                    .collect();
+                let mut sub_scratch = QueryScratch::new_scan(qctx);
+                let mut rows: Vec<RowMap> = Vec::with_capacity(sub_res.rows.len().min(4096));
+                let mut pending = 0usize;
+                for (i, vals) in sub_res.rows.into_iter().enumerate() {
+                    let mut m = BTreeMap::new();
+                    for (c, v) in sub_res.columns.iter().zip(vals) {
+                        m.insert(c.clone(), v);
+                    }
+                    pending = pending
+                        .saturating_add(crate::storage::custom_tables::estimate_custom_row_bytes(&m));
+                    if (i + 1).is_multiple_of(256) {
+                        sub_scratch.reserve(pending)?;
+                        pending = 0;
+                    }
+                    rows.push(m);
+                }
+                if pending > 0 {
+                    sub_scratch.reserve(pending)?;
+                }
+                drop(sub_scratch);
                 merged_ctes.insert(
                     synth_name,
                     (sub_res.columns, rows, sub_col_types, sub_sort_types),
@@ -33352,7 +33729,7 @@ fn execute_select_with_ctes_depth(
                 qctx,
                 depth + 1,
             )?;
-            acc = merge_set_op_results(acc, op, *rres, start);
+            acc = merge_set_op_results(acc, op, *rres, start, Some(qctx))?;
         }
         return Ok(Box::new(acc));
     }
@@ -33371,8 +33748,24 @@ fn execute_select_leaf_boxed(
     qctx: &QueryExecutionContext,
     depth: usize,
 ) -> Result<Box<QueryResult>> {
-    let res = execute_select_leaf_inner(db, *stmt, ctes, start, active_role, session_id, qctx, depth)?;
-    Ok(Box::new(res))
+    let mut redact_budget_errs = false;
+    let res = execute_select_leaf_inner(
+        db,
+        *stmt,
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth,
+        &mut redact_budget_errs,
+    );
+    let res = if redact_budget_errs {
+        res.map_err(redact_rls_budget_err)
+    } else {
+        res
+    };
+    Ok(Box::new(res?))
 }
 
 fn numeric_type_name(name: &str) -> bool {
@@ -33569,6 +33962,7 @@ fn execute_select_leaf_inner(
     session_id: &str,
     qctx: &QueryExecutionContext,
     depth: usize,
+    redact_budget_errs: &mut bool,
 ) -> Result<QueryResult> {
     qctx.check()?;
     // `attrs_string['k']` and the other span attribute subscripts read a custom source's own
@@ -34094,6 +34488,9 @@ fn execute_select_leaf_inner(
                         span_rls_policies.push(p);
                     }
                 }
+            }
+            if !rls_policies.is_empty() || !span_rls_policies.is_empty() {
+                *redact_budget_errs = true;
             }
         }
         // Global catalog tables (`datasets`, `generations`) lack per-row project columns:
@@ -37342,7 +37739,7 @@ fn execute_select_leaf_inner(
                             ))?;
                             continue;
                         }
-                        qctx.reserve_memory(512 + sp.output_text.len())?;
+                        qctx.reserve_memory(QueryExecutionContext::span_scan_charge(&sp))?;
                         insert_span_lww(&mut dedup, seg_order, sp);
                     }
                 } else if let Some(target_sid) = lww_span_id_eq
@@ -37421,7 +37818,7 @@ fn execute_select_leaf_inner(
                             if !keep {
                                 continue;
                             }
-                            qctx.reserve_memory(512 + sp.output_text.len())?;
+                            qctx.reserve_memory(QueryExecutionContext::span_scan_charge(&sp))?;
                             insert_span_lww(&mut dedup, seg_order, sp);
                         }
                     }
@@ -37452,7 +37849,7 @@ fn execute_select_leaf_inner(
                                 if !keep {
                                     continue;
                                 }
-                                qctx.reserve_memory(512 + sp.output_text.len())?;
+                                qctx.reserve_memory(QueryExecutionContext::span_scan_charge(&sp))?;
                                 insert_span_lww(&mut dedup, seg_order, sp);
                             }
                             Ok(true)
@@ -37486,7 +37883,7 @@ fn execute_select_leaf_inner(
                 if !keep {
                     continue;
                 }
-                qctx.reserve_memory(512 + sp.output_text.len())?;
+                qctx.reserve_memory(QueryExecutionContext::span_scan_charge(&sp))?;
                 insert_span_lww(&mut dedup, u64::MAX, (*sp).clone());
             }
             loaded_spans = if lww_filtered {
@@ -37669,6 +38066,7 @@ fn execute_select_leaf_inner(
     let mut external_table_name: Option<String> = None;
     let mut lake_external_table_name: Option<String> = None;
     let mut lake_resolved_auth: Option<(String, bool)> = None;
+    let mut scan_scratch = QueryScratch::new_scan(qctx);
     let (default_cols, source_rows): (Vec<String>, Vec<RowMap>) = if need_spans {
         match &stmt.from {
             TableRef::Spans => {
@@ -39511,10 +39909,14 @@ fn execute_select_leaf_inner(
                     return Ok(sub_res);
                 }
 
-                // Zero-RowMap Direct Columnar Single-Int Projection Fast Path (`SELECT id FROM tbl
-                // WHERE ...`, including decorrelated `col <op> __CORR_SCALAR_LOOKUP(...)` residuals
-                // like TPC-H Q20 `part`/`partsupp` and Q16 `supplier` `IN` subqueries!).
-                // Eliminates thousands of `BTreeMap` `RowMap`s and AST `eval_bool` calls!
+                // Zero-RowMap Direct Columnar Single-Column Projection Fast Path (`SELECT col FROM
+                // tbl WHERE ...`, including decorrelated `col <op> __CORR_SCALAR_LOOKUP(...)`
+                // residuals and large single-column `IN (SELECT ...)` subqueries).
+                // Eliminates per-row `BTreeMap` `RowMap` allocations and AST `eval_bool` calls!
+                let single_col_fast_path_v2 =
+                    !crate::cluster::apply_level::replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_STREAMING_EXPORT_BUDGET,
+                    );
                 if !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
@@ -39529,6 +39931,7 @@ fn execute_select_leaf_inner(
                     && !stmt.distinct
                     && !stmt.with_rollup
                     && !stmt_has_window(&stmt)
+                    && (!single_col_fast_path_v2 || stmt.from_column_aliases.is_empty())
                     && stmt.projections.len() == 1
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
@@ -39540,7 +39943,26 @@ fn execute_select_leaf_inner(
                         ref alias,
                     } = stmt.projections[0]
                 {
-                    let proj_bare = proj_col.rsplit('.').next().unwrap_or(proj_col);
+                    let proj_bare = if single_col_fast_path_v2 {
+                        match proj_col.rsplit_once('.') {
+                            Some((pfx, bare)) => {
+                                let tbl_pfx = pfx.rsplit('.').next().unwrap_or(pfx);
+                                if stmt
+                                    .from_alias
+                                    .as_deref()
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(tbl_pfx))
+                                    || actual_name.eq_ignore_ascii_case(tbl_pfx)
+                                {
+                                    bare
+                                } else {
+                                    ""
+                                }
+                            }
+                            None => proj_col.as_str(),
+                        }
+                    } else {
+                        proj_col.rsplit('.').next().unwrap_or(proj_col)
+                    };
                     if let Some(out_cd) = schema
                         .columns
                         .iter()
@@ -39555,7 +39977,13 @@ fn execute_select_leaf_inner(
                                 | CustomColType::UInt16
                                 | CustomColType::UInt32
                                 | CustomColType::UInt64
+                                | CustomColType::String
                         )
+                        && (single_col_fast_path_v2
+                            || !matches!(
+                                unwrap_custom_col_type(&out_cd.col_type),
+                                CustomColType::String
+                            ))
                     {
                         struct ColCorrCmp {
                             val_col: String,
@@ -39700,24 +40128,36 @@ fn execute_select_leaf_inner(
                                         (vi, c.op, c.slot_id, kis)
                                     })
                                     .collect();
-                            if let Some(tbl) = db.custom_tables().load_typed_columns_filtered(
-                                &actual_name,
-                                apply_final,
-                                &ct_preds,
-                                &load_names,
-                            )? {
+                            if let Some((tbl, tbl_charged)) =
+                                db.custom_tables().load_typed_columns_filtered_ctx(
+                                    &actual_name,
+                                    apply_final,
+                                    &ct_preds,
+                                    &load_names,
+                                    Some(qctx),
+                                )?
+                            {
+                                let mut typed_scratch = QueryScratch::new_scan(qctx);
+                                typed_scratch.absorb(tbl_charged);
                                 let out_col_name = alias
                                     .clone()
                                     .unwrap_or_else(|| out_cd.name.clone());
                                 let out_c = &tbl.cols[0];
                                 let mut out_rows: Vec<Vec<JsonValue>> =
-                                    Vec::with_capacity(tbl.row_count);
+                                    Vec::with_capacity(tbl.row_count.min(4096));
+                                let mut pending_out_bytes = 0usize;
                                 if compiled_cmps.is_empty() {
                                     for r in 0..tbl.row_count {
-                                        let cell = match out_c.int_at(r) {
-                                            Some(v) => JsonValue::Int(v),
-                                            None => JsonValue::Null,
-                                        };
+                                        let cell = out_c.json_at(r);
+                                        pending_out_bytes = pending_out_bytes.saturating_add(
+                                            24usize.saturating_add(
+                                                crate::query::spill::estimate_json_bytes(&cell),
+                                            ),
+                                        );
+                                        if (r + 1).is_multiple_of(256) {
+                                            typed_scratch.reserve(pending_out_bytes)?;
+                                            pending_out_bytes = 0;
+                                        }
                                         out_rows.push(vec![cell]);
                                     }
                                 } else {
@@ -39725,6 +40165,9 @@ fn execute_select_leaf_inner(
                                         &ctx.extras.as_deref().unwrap().corr_scalar_tables;
                                     let mut key_buf: Vec<TypedGroupKey> = Vec::with_capacity(2);
                                     for r in 0..tbl.row_count {
+                                        if r.is_multiple_of(1024) {
+                                            typed_scratch.check()?;
+                                        }
                                         let mut pass = true;
                                         for (vi, op, sid, kis) in &compiled_cmps {
                                             let Some(lhs_f) = tbl.cols[*vi].f64_at(r) else {
@@ -39773,13 +40216,22 @@ fn execute_select_leaf_inner(
                                             }
                                         }
                                         if pass {
-                                            let cell = match out_c.int_at(r) {
-                                                Some(v) => JsonValue::Int(v),
-                                                None => JsonValue::Null,
-                                            };
+                                            let cell = out_c.json_at(r);
+                                            pending_out_bytes = pending_out_bytes.saturating_add(
+                                                24usize.saturating_add(
+                                                    crate::query::spill::estimate_json_bytes(&cell),
+                                                ),
+                                            );
                                             out_rows.push(vec![cell]);
+                                            if out_rows.len().is_multiple_of(256) {
+                                                typed_scratch.reserve(pending_out_bytes)?;
+                                                pending_out_bytes = 0;
+                                            }
                                         }
                                     }
+                                }
+                                if pending_out_bytes > 0 {
+                                    typed_scratch.reserve(pending_out_bytes)?;
                                 }
                                 let (_, seg_pruned, seg_scanned) = db
                                     .custom_tables()
@@ -40461,24 +40913,115 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 };
-                let mut rows = if let Some((ref order_specs, topk_lim)) = push_topk {
-                    db.custom_tables().read_rows_filtered_topk_multi(
+                let (mut rows, ct_charged) = if let Some((ref order_specs, topk_lim)) = push_topk {
+                    db.custom_tables().read_rows_filtered_topk_multi_ctx(
                         &actual_name,
                         apply_final,
                         &ct_preds,
                         custom_proj.as_deref(),
                         order_specs,
                         topk_lim,
+                        Some(qctx),
                     )?
-                } else {
-                    db.custom_tables().read_rows_filtered_with_final(
+                } else if rls_applies_to_custom {
+                    *redact_budget_errs = true;
+                    if !caller_is_admin
+                        && !rls_policies.is_empty()
+                        && !stmt.from_column_aliases.is_empty()
+                        && !schema.allow_extra_columns
+                        && stmt.from_column_aliases.len() != cols.len()
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "table alias specifies {} column alias(es) but table returned {} column(s)",
+                            stmt.from_column_aliases.len(),
+                            cols.len()
+                        )));
+                    }
+                    let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
+                        &rls_policies
+                    } else {
+                        &[]
+                    };
+                    push_rls_ct_preds(
+                        &schema,
+                        ct_push_rls,
+                        &span_rls_policies,
+                        caller_is_admin,
+                        caller_id.is_admin,
+                        &mut ct_preds,
+                    );
+                    let declared_span_rls: Vec<&RlsPolicy> = if !caller_id.is_admin {
+                        span_rls_policies
+                            .iter()
+                            .filter(|p| {
+                                schema
+                                    .columns
+                                    .iter()
+                                    .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let apply_table_rls = !caller_is_admin
+                        && !rls_policies.is_empty()
+                        && (stmt.from_column_aliases.is_empty()
+                            || (!schema.allow_extra_columns
+                                && stmt.from_column_aliases.len() == cols.len()));
+                    let ct_cols_have_dups = apply_table_rls
+                        && !stmt.from_column_aliases.is_empty()
+                        && has_ci_duplicate_cols(&cols);
+                    let rls_filter = |row: &CustomRow| -> bool {
+                        if apply_table_rls {
+                            let visible = if stmt.from_column_aliases.is_empty() {
+                                row_satisfies_rls(row, &rls_policies)
+                            } else {
+                                row_satisfies_rls_aliased(
+                                    row,
+                                    &cols,
+                                    &stmt.from_column_aliases,
+                                    &rls_policies,
+                                    ct_cols_have_dups,
+                                )
+                            };
+                            if !visible {
+                                return false;
+                            }
+                        }
+                        declared_span_rls.iter().all(|pol| {
+                            row.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
+                        })
+                    };
+                    let has_row_filter = apply_table_rls || !declared_span_rls.is_empty();
+                    let rls_scope = CtRlsScope {
+                        row_filter: if has_row_filter {
+                            Some(&rls_filter)
+                        } else {
+                            None
+                        },
+                    };
+                    db.custom_tables().read_rows_filtered_with_final_rls_ctx(
                         &actual_name,
                         apply_final,
                         &ct_preds,
                         custom_proj.as_deref(),
                         push_limit,
+                        Some(qctx),
+                        Some(&rls_scope),
+                    )?
+                } else {
+                    db.custom_tables().read_rows_filtered_with_final_ctx(
+                        &actual_name,
+                        apply_final,
+                        &ct_preds,
+                        custom_proj.as_deref(),
+                        push_limit,
+                        Some(qctx),
                     )?
                 };
+                scan_scratch.absorb(ct_charged);
                 if all_where_pushed && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
                     streamed_where_applied = true;
                 }
@@ -40581,16 +41124,61 @@ fn execute_select_leaf_inner(
                             &span_rls_policies,
                         )?;
                     }
-                    let rows = mv_rows
-                        .into_iter()
-                        .map(|vals| {
-                            let mut r = BTreeMap::new();
-                            for (c, v) in cols.iter().zip(vals) {
-                                r.insert(c.clone(), v);
+                    if !rls_policies.is_empty()
+                        && !stmt.from_column_aliases.is_empty()
+                        && stmt.from_column_aliases.len() != cols.len()
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "table alias specifies {} column alias(es) but table returned {} column(s)",
+                            stmt.from_column_aliases.len(),
+                            cols.len()
+                        )));
+                    }
+                    let mv_cols_have_dups = !rls_policies.is_empty()
+                        && !stmt.from_column_aliases.is_empty()
+                        && has_ci_duplicate_cols(&cols);
+                    let mut rows = Vec::with_capacity(if rls_policies.is_empty() {
+                        mv_rows.len().min(4096)
+                    } else {
+                        0
+                    });
+                    let mut pending_mv = 0usize;
+                    for (i, vals) in mv_rows.into_iter().enumerate() {
+                        let visible = if rls_policies.is_empty() {
+                            true
+                        } else if stmt.from_column_aliases.is_empty() {
+                            slice_row_satisfies_rls(&cols, &vals, &rls_policies)
+                        } else {
+                            aliased_slice_row_satisfies_rls(
+                                &cols,
+                                &stmt.from_column_aliases,
+                                &vals,
+                                &rls_policies,
+                                mv_cols_have_dups,
+                            )
+                        };
+                        if !visible {
+                            if (i + 1).is_multiple_of(1024) {
+                                scan_scratch.check()?;
                             }
-                            r
-                        })
-                        .collect();
+                            continue;
+                        }
+                        let mut r = BTreeMap::new();
+                        for (c, v) in cols.iter().zip(vals) {
+                            r.insert(c.clone(), v);
+                        }
+                        pending_mv = pending_mv.saturating_add(
+                            crate::storage::custom_tables::estimate_custom_row_bytes(&r),
+                        );
+                        rows.push(r);
+                        if rows.len().is_multiple_of(256) {
+                            scan_scratch.reserve(pending_mv)?;
+                            pending_mv = 0;
+                        }
+                    }
+                    if pending_mv > 0 {
+                        scan_scratch.reserve(pending_mv)?;
+                    }
                     (cols, rows)
                 }
             } else if let Some(ut) = load_effective_table_in(guard, session_id, &low)? {
@@ -40598,7 +41186,68 @@ fn execute_select_leaf_inner(
                     prepare_user_predicate(&mut stmt.where_clause, &ut.columns)?;
                 }
                 let cols: Vec<String> = ut.columns.into_iter().map(|c| c.name).collect();
-                (cols, ut.rows)
+                let kept_rows = if rls_policies.is_empty() {
+                    let mut pending_ut = 0usize;
+                    for (i, r) in ut.rows.iter().enumerate() {
+                        pending_ut = pending_ut.saturating_add(
+                            crate::storage::custom_tables::estimate_custom_row_bytes(r),
+                        );
+                        if (i + 1).is_multiple_of(256) {
+                            scan_scratch.reserve(pending_ut)?;
+                            pending_ut = 0;
+                        }
+                    }
+                    if pending_ut > 0 {
+                        scan_scratch.reserve(pending_ut)?;
+                    }
+                    ut.rows
+                } else {
+                    if !stmt.from_column_aliases.is_empty()
+                        && stmt.from_column_aliases.len() != cols.len()
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "table alias specifies {} column alias(es) but table returned {} column(s)",
+                            stmt.from_column_aliases.len(),
+                            cols.len()
+                        )));
+                    }
+                    let ut_cols_have_dups =
+                        !stmt.from_column_aliases.is_empty() && has_ci_duplicate_cols(&cols);
+                    let mut kept = Vec::new();
+                    let mut pending_ut = 0usize;
+                    for (i, r) in ut.rows.into_iter().enumerate() {
+                        let visible = if stmt.from_column_aliases.is_empty() {
+                            row_satisfies_rls(&r, &rls_policies)
+                        } else {
+                            row_satisfies_rls_aliased(
+                                &r,
+                                &cols,
+                                &stmt.from_column_aliases,
+                                &rls_policies,
+                                ut_cols_have_dups,
+                            )
+                        };
+                        if !visible {
+                            if (i + 1).is_multiple_of(1024) {
+                                scan_scratch.check()?;
+                            }
+                            continue;
+                        }
+                        pending_ut = pending_ut.saturating_add(
+                            crate::storage::custom_tables::estimate_custom_row_bytes(&r),
+                        );
+                        kept.push(r);
+                        if kept.len().is_multiple_of(256) {
+                            scan_scratch.reserve(pending_ut)?;
+                            pending_ut = 0;
+                        }
+                    }
+                    if pending_ut > 0 {
+                        scan_scratch.reserve(pending_ut)?;
+                    }
+                    kept
+                };
+                (cols, kept_rows)
             } else {
                 let lake_cat = db.external_lake_catalog()?;
                 let lake_exists = lake_cat
@@ -41561,13 +42210,78 @@ fn execute_select_leaf_inner(
 
             let r_apply_final = jc.final_modifier
                 || matches!(r_schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
-            let mut r_rows = db.custom_tables().read_rows_filtered_with_final(
-                &r_actual,
-                r_apply_final,
-                &r_ct_preds,
-                r_proj.as_deref(),
-                None,
-            )?;
+            let r_rls_applies = (!caller_is_admin && !r_rls_policies.is_empty())
+                || (!caller_id.is_admin
+                    && !span_rls_policies.is_empty()
+                    && (r_schema.allow_extra_columns
+                        || span_rls_policies.iter().any(|p| {
+                            r_declared_by_low.contains_key(&p.filter_column.to_ascii_lowercase())
+                        })));
+            let (mut r_rows, r_charged) = if r_rls_applies {
+                *redact_budget_errs = true;
+                push_rls_ct_preds(
+                    &r_schema,
+                    &r_rls_policies,
+                    &span_rls_policies,
+                    caller_is_admin,
+                    caller_id.is_admin,
+                    &mut r_ct_preds,
+                );
+                let r_declared_span_rls: Vec<&RlsPolicy> = if !caller_id.is_admin {
+                    span_rls_policies
+                        .iter()
+                        .filter(|p| {
+                            r_declared_by_low.contains_key(&p.filter_column.to_ascii_lowercase())
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let apply_r_table_rls = !caller_is_admin && !r_rls_policies.is_empty();
+                let r_rls_filter = |row: &CustomRow| -> bool {
+                    if apply_r_table_rls
+                        && !r_rls_policies.iter().all(|pol| {
+                            row.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
+                        })
+                    {
+                        return false;
+                    }
+                    r_declared_span_rls.iter().all(|pol| {
+                        row.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                            .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
+                    })
+                };
+                let r_has_row_filter = apply_r_table_rls || !r_declared_span_rls.is_empty();
+                let r_rls_scope = CtRlsScope {
+                    row_filter: if r_has_row_filter {
+                        Some(&r_rls_filter)
+                    } else {
+                        None
+                    },
+                };
+                db.custom_tables().read_rows_filtered_with_final_rls_ctx(
+                    &r_actual,
+                    r_apply_final,
+                    &r_ct_preds,
+                    r_proj.as_deref(),
+                    None,
+                    Some(qctx),
+                    Some(&r_rls_scope),
+                )?
+            } else {
+                db.custom_tables().read_rows_filtered_with_final_ctx(
+                    &r_actual,
+                    r_apply_final,
+                    &r_ct_preds,
+                    r_proj.as_deref(),
+                    None,
+                    Some(qctx),
+                )?
+            };
+            scan_scratch.absorb(r_charged);
 
             if !caller_is_admin && !r_rls_policies.is_empty() {
                 r_rows.retain(|row| {
@@ -42022,7 +42736,16 @@ fn execute_select_leaf_inner(
     } else if streamed_where_applied && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
         stmt.where_clause = None;
     }
-    finish_select(stmt, default_cols, source_rows, &ctx, &plan, start, Some(qctx))
+    finish_select_with_scratch(
+        stmt,
+        default_cols,
+        source_rows,
+        &ctx,
+        &plan,
+        start,
+        Some(qctx),
+        Some(&mut scan_scratch),
+    )
 }
 
 fn qualify_source_row(row: &mut RowMap, alias: &str) {
@@ -42468,15 +43191,41 @@ fn vector_distance_order(stmt: &SelectStmt) -> bool {
 pub(crate) struct QueryScratch<'a> {
     ctx: &'a QueryExecutionContext,
     bytes: usize,
+    /// Replicated apply never fails on the per-query budget of the newer streaming
+    /// accounting, so a committed entry applies identically on every replica.
+    exempt: bool,
 }
 
 impl<'a> QueryScratch<'a> {
     pub(crate) fn new(ctx: &'a QueryExecutionContext) -> Self {
-        Self { ctx, bytes: 0 }
+        Self {
+            ctx,
+            bytes: 0,
+            exempt: false,
+        }
+    }
+
+    /// Scratch for scan, projection, `DISTINCT` and set-operation accounting. It reserves
+    /// nothing while a replicated log entry is applied (including on scoped pool workers via
+    /// [`QueryExecutionContext::scan_budget_exempt`]).
+    pub(crate) fn new_scan(ctx: &'a QueryExecutionContext) -> Self {
+        Self {
+            ctx,
+            bytes: 0,
+            exempt: QueryExecutionContext::scan_budget_exempt(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.exempt || is_in_replicated_apply() {
+            return Ok(());
+        }
+        self.ctx.check()
     }
 
     pub(crate) fn reserve(&mut self, bytes: usize) -> Result<()> {
-        if is_in_replicated_apply() {
+        if self.exempt || is_in_replicated_apply() {
             return Ok(());
         }
         self.ctx.reserve_memory(bytes)?;
@@ -42484,6 +43233,18 @@ impl<'a> QueryScratch<'a> {
             self.bytes = self.bytes.saturating_add(bytes);
         }
         Ok(())
+    }
+
+    pub(crate) fn absorb(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    pub(crate) fn release_partial(&mut self, bytes: usize) {
+        let drop_b = bytes.min(self.bytes);
+        if drop_b > 0 {
+            self.ctx.release_memory(drop_b);
+            self.bytes -= drop_b;
+        }
     }
 }
 
@@ -42666,6 +43427,19 @@ fn execute_stateless_span_page(
 }
 
 fn finish_select(
+    stmt: SelectStmt,
+    default_cols: Vec<String>,
+    source_rows: Vec<RowMap>,
+    ctx: &EvalContext,
+    plan: &crate::query::planner::QueryPlan,
+    start: Instant,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<QueryResult> {
+    finish_select_with_scratch(stmt, default_cols, source_rows, ctx, plan, start, qctx, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_select_with_scratch(
     mut stmt: SelectStmt,
     default_cols: Vec<String>,
     source_rows: Vec<RowMap>,
@@ -42673,6 +43447,7 @@ fn finish_select(
     plan: &crate::query::planner::QueryPlan,
     start: Instant,
     qctx: Option<&QueryExecutionContext>,
+    source_scratch: Option<&mut QueryScratch<'_>>,
 ) -> Result<QueryResult> {
     let ctx_with_bm25 = build_span_bm25_ctx_if_needed(&stmt, &source_rows, ctx);
     let ctx = ctx_with_bm25.as_ref().unwrap_or(ctx);
@@ -42771,7 +43546,7 @@ fn finish_select(
         compute_window_columns(&stmt, &mut filtered, ctx, qctx, false)?;
     }
 
-    let mut proj_scratch = qctx.map(QueryScratch::new);
+    let mut proj_scratch = qctx.map(QueryScratch::new_scan);
     let (columns, mut result_rows): (Vec<String>, Vec<ProjectedRow>) =
         if has_agg {
             let (cols, mut agg_rows) = execute_aggregation(&stmt, &filtered, ctx, qctx)?;
@@ -42883,22 +43658,52 @@ fn finish_select(
                 (cols, expanded)
             }
         } else {
-            execute_projection_with_source_budgeted(
+            execute_projection_with_source_scratch(
                 &stmt,
                 &default_cols,
                 filtered,
                 ctx,
                 qctx,
+                source_scratch,
                 proj_scratch.as_mut(),
             )?
         };
 
     if stmt.distinct {
         let mut seen: HashSet<Vec<TypedGroupKey>> = HashSet::new();
-        result_rows.retain(|(vals, _, _)| {
-            let k: Vec<TypedGroupKey> = vals.iter().map(to_group_key).collect();
-            seen.insert(k)
-        });
+        let mut distinct_scratch = qctx.map(QueryScratch::new_scan);
+        let mut kept = Vec::with_capacity(result_rows.len().min(4096));
+        let mut pending = 0usize;
+        for (idx, row) in result_rows.into_iter().enumerate() {
+            let k: Vec<TypedGroupKey> = row.0.iter().map(to_group_key).collect();
+            if seen.insert(k.clone()) {
+                if let Some(ref mut sc) = distinct_scratch {
+                    let kb = 64usize.saturating_add(
+                        k.iter()
+                            .map(typed_group_key_bytes)
+                            .fold(0usize, usize::saturating_add),
+                    );
+                    pending = pending.saturating_add(kb);
+                    if (idx + 1).is_multiple_of(256) {
+                        sc.reserve(pending)?;
+                        pending = 0;
+                    }
+                }
+                kept.push(row);
+            } else if (idx + 1).is_multiple_of(1024)
+                && let Some(ref sc) = distinct_scratch
+            {
+                sc.check()?;
+            }
+        }
+        if pending > 0
+            && let Some(ref mut sc) = distinct_scratch
+        {
+            sc.reserve(pending)?;
+        }
+        drop(seen);
+        drop(distinct_scratch);
+        result_rows = kept;
         if let Some(qc) = qctx {
             qc.check()?;
         }
@@ -42941,7 +43746,14 @@ fn finish_select(
             result_rows.clear();
         } else {
             let mut counts: HashMap<Vec<TypedGroupKey>, usize> = HashMap::new();
-            let mut kept = Vec::with_capacity(result_rows.len());
+            // During replicated apply keep pre-level-2 non-releasing `LIMIT BY` accounting
+            // identical to dev so mixed-version replicas never diverge on memory-budget hits.
+            let mut limit_by_scratch = if QueryExecutionContext::scan_budget_exempt() {
+                None
+            } else {
+                qctx.map(QueryScratch::new)
+            };
+            let mut kept = Vec::with_capacity(result_rows.len().min(4096));
             for (vals, pa, sa) in result_rows {
                 let key: Vec<TypedGroupKey> = by_exprs
                     .iter()
@@ -42958,8 +43770,13 @@ fn finish_select(
                     })
                     .collect();
                 let is_new = !counts.contains_key(&key);
-                if is_new && let Some(qc) = qctx {
-                    qc.reserve_memory(64 + key.len().saturating_mul(32))?;
+                if is_new {
+                    let bytes = 64 + key.len().saturating_mul(32);
+                    if let Some(ref mut sc) = limit_by_scratch {
+                        sc.reserve(bytes)?;
+                    } else if let Some(qc) = qctx {
+                        qc.reserve_memory(bytes)?;
+                    }
                 }
                 let entry = counts.entry(key).or_insert(0);
                 if *entry < limit_by_n {
@@ -42967,6 +43784,8 @@ fn finish_select(
                     kept.push((vals, pa, sa));
                 }
             }
+            drop(counts);
+            drop(limit_by_scratch);
             result_rows = kept;
         }
     }
@@ -55866,8 +56685,8 @@ fn expand_wildcard_columns(
 
 type ProjectedRow = (Vec<JsonValue>, RowMap, RowMap);
 
-/// Project `rows` through the SELECT list. With a query context, cancellation and the deadline
-/// are checked every 1,024 rows.
+/// Project `rows` through the SELECT list. With a query context, cancellation, deadline, and
+/// projected-row memory are checked incrementally.
 fn execute_projection_with_source(
     stmt: &SelectStmt,
     default_cols: &[String],
@@ -55875,29 +56694,192 @@ fn execute_projection_with_source(
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
 ) -> Result<(Vec<String>, Vec<ProjectedRow>)> {
-    let mut local_scratch = qctx.map(QueryScratch::new);
-    execute_projection_with_source_budgeted(
+    let mut local_scratch = qctx.map(QueryScratch::new_scan);
+    execute_projection_with_source_scratch(
         stmt,
         default_cols,
         rows,
         ctx,
         qctx,
+        None,
         local_scratch.as_mut(),
     )
 }
 
-fn execute_projection_with_source_budgeted(
+fn insert_projected_name_variants(raw: &str, out: &mut HashSet<String>) {
+    if raw.is_empty() {
+        return;
+    }
+    out.insert(raw.to_ascii_lowercase());
+    if let Some((base, _)) = raw.split_once("->")
+        && !base.is_empty()
+    {
+        out.insert(base.to_ascii_lowercase());
+    }
+    if let Some((root, _)) = raw.split_once('.')
+        && !root.is_empty()
+    {
+        out.insert(root.to_ascii_lowercase());
+    }
+    if let Some((_, bare)) = raw.rsplit_once('.')
+        && !bare.is_empty()
+    {
+        out.insert(bare.to_ascii_lowercase());
+        if let Some(canon) = canonical_span_alias(bare) {
+            out.insert(canon.to_string());
+        }
+    } else if let Some(canon) = canonical_span_alias(raw) {
+        out.insert(canon.to_string());
+    }
+}
+
+fn collect_projected_ref_names_expr(
+    expr: &Expr,
+    out: &mut HashSet<String>,
+    keep_all: &mut bool,
+) {
+    if *keep_all {
+        return;
+    }
+    match expr {
+        Expr::Literal(_) => {}
+        Expr::Column(c) => {
+            if c == "*" || c.ends_with(".*") {
+                *keep_all = true;
+            } else {
+                insert_projected_name_variants(c, out);
+            }
+        }
+        Expr::JsonExtract { column, path, .. } => {
+            insert_projected_name_variants(column, out);
+            let clean = path.trim_matches('\'').trim_matches('"');
+            out.insert(format!("{column}->{clean}").to_ascii_lowercase());
+            out.insert(format!("{column}->{path}").to_ascii_lowercase());
+        }
+        Expr::Function { name, args } => {
+            if name.eq_ignore_ascii_case("__WILDCARD_EXCEPT__")
+                || name.eq_ignore_ascii_case("ANY_ATTR_CONTAINS")
+                || name.eq_ignore_ascii_case("SEARCH_TEXT")
+                || name.eq_ignore_ascii_case("TEXT_SEARCH")
+                || (args.len() < 2
+                    && (name.eq_ignore_ascii_case("PHRASE_SEARCH")
+                        || name.eq_ignore_ascii_case("FUZZY_SEARCH")
+                        || name.eq_ignore_ascii_case("BM25_SCORE")
+                        || name.eq_ignore_ascii_case("BM25")))
+            {
+                *keep_all = true;
+                return;
+            }
+            for a in args {
+                collect_projected_ref_names_expr(a, out, keep_all);
+            }
+        }
+        Expr::Lambda { body, .. } => collect_projected_ref_names_expr(body, out, keep_all),
+        Expr::CountDistinct(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::Not(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::IsNull { expr: e, .. } => collect_projected_ref_names_expr(e, out, keep_all),
+        Expr::Binary { left, right, .. } => {
+            collect_projected_ref_names_expr(left, out, keep_all);
+            collect_projected_ref_names_expr(right, out, keep_all);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_projected_ref_names_expr(expr, out, keep_all);
+            collect_projected_ref_names_expr(low, out, keep_all);
+            collect_projected_ref_names_expr(high, out, keep_all);
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_projected_ref_names_expr(op, out, keep_all);
+            }
+            for (c, t) in branches {
+                collect_projected_ref_names_expr(c, out, keep_all);
+                collect_projected_ref_names_expr(t, out, keep_all);
+            }
+            if let Some(ee) = else_expr {
+                collect_projected_ref_names_expr(ee, out, keep_all);
+            }
+        }
+        Expr::Window { .. }
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => {
+            *keep_all = true;
+        }
+    }
+}
+
+/// Collect the lowercased projected column/alias names that `ORDER BY` or `LIMIT BY` may look up
+/// in `ProjectedRow.1` (`projected: RowMap`). Returns `None` when every projected column must be
+/// kept in `projected` (e.g., wildcard or whole-row search expression).
+fn collect_order_limit_by_projected_names(
+    stmt: &SelectStmt,
+    num_columns: usize,
+) -> Option<HashSet<String>> {
+    let mut needed = HashSet::new();
+    let mut keep_all = false;
+    for ob in &stmt.order_by {
+        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+            && *ord >= 1
+            && (*ord as usize) <= num_columns
+        {
+            continue;
+        }
+        insert_projected_name_variants(&ob.column, &mut needed);
+        if let Some(ref e) = ob.expr {
+            insert_projected_name_variants(&default_expr_name(e), &mut needed);
+            collect_projected_ref_names_expr(e, &mut needed, &mut keep_all);
+        }
+        if keep_all {
+            return None;
+        }
+    }
+    if let Some((_, ref by_exprs)) = stmt.limit_by {
+        for e in by_exprs {
+            if let Expr::Literal(Literal::Int(ord)) = e
+                && *ord >= 1
+                && (*ord as usize) <= num_columns
+            {
+                continue;
+            }
+            insert_projected_name_variants(&default_expr_name(e), &mut needed);
+            collect_projected_ref_names_expr(e, &mut needed, &mut keep_all);
+            if keep_all {
+                return None;
+            }
+        }
+    }
+    Some(needed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_projection_with_source_scratch(
     stmt: &SelectStmt,
     default_cols: &[String],
     rows: Vec<RowMap>,
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
-    mut retained_scratch: Option<&mut QueryScratch<'_>>,
+    mut source_scratch: Option<&mut QueryScratch<'_>>,
+    mut proj_scratch: Option<&mut QueryScratch<'_>>,
 ) -> Result<(Vec<String>, Vec<ProjectedRow>)> {
     enum ProjPlan<'a> {
-        Wildcard(Vec<String>),
-        Pairs(Vec<(String, String)>),
-        Expr(&'a Expr, String, bool),
+        Wildcard(Vec<(String, bool)>),
+        Pairs(Vec<(String, String, bool)>),
+        Expr(&'a Expr, String, bool, bool),
     }
 
     let mut columns = Vec::new();
@@ -55909,7 +56891,7 @@ fn execute_projection_with_source_budgeted(
                 for c in default_cols {
                     if !columns.contains(c) {
                         columns.push(c.clone());
-                        added.push(c.clone());
+                        added.push((c.clone(), false));
                     }
                 }
                 plan.push(ProjPlan::Wildcard(added));
@@ -55923,7 +56905,7 @@ fn execute_projection_with_source_budgeted(
                 for (out_name, lookup_key) in pairs {
                     if !columns.contains(&out_name) {
                         columns.push(out_name.clone());
-                        added.push((out_name, lookup_key));
+                        added.push((out_name, lookup_key, false));
                     }
                 }
                 plan.push(ProjPlan::Pairs(added));
@@ -55948,7 +56930,7 @@ fn execute_projection_with_source_budgeted(
                 for (out_name, lookup_key) in pairs {
                     if !columns.contains(&out_name) {
                         columns.push(out_name.clone());
-                        added.push((out_name, lookup_key));
+                        added.push((out_name, lookup_key, false));
                     }
                 }
                 plan.push(ProjPlan::Pairs(added));
@@ -55956,78 +56938,110 @@ fn execute_projection_with_source_budgeted(
             SelectItem::Expr { expr, alias } => {
                 let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
                 columns.push(name.clone());
-                plan.push(ProjPlan::Expr(expr, name, alias.is_some()));
+                plan.push(ProjPlan::Expr(expr, name, alias.is_some(), false));
             }
         }
     }
 
     let needs_source = !stmt.order_by.is_empty() || stmt.limit_by.is_some();
+    if needs_source {
+        let needed_out = collect_order_limit_by_projected_names(stmt, columns.len());
+        let want = |name: &str| -> bool {
+            match &needed_out {
+                None => true,
+                Some(set) => set.contains(&name.to_ascii_lowercase()),
+            }
+        };
+        for step in &mut plan {
+            match step {
+                ProjPlan::Wildcard(cols_to_emit) => {
+                    for (c, keep) in cols_to_emit {
+                        *keep = want(c);
+                    }
+                }
+                ProjPlan::Pairs(pairs) => {
+                    for (out_name, _, keep) in pairs {
+                        *keep = want(out_name);
+                    }
+                }
+                ProjPlan::Expr(_, name, _, keep) => {
+                    *keep = want(name);
+                }
+            }
+        }
+    }
     let track_aliases = plan.len() > 1 || needs_source;
+    let move_single_wildcard = !needs_source && plan.len() == 1;
     let ncols = columns.len();
 
-    let mut out_rows = Vec::with_capacity(rows.len());
-    let mut pending_retained_bytes = 0usize;
-    let track_retained = retained_scratch.is_some()
-        && qctx.is_some_and(|qc| qc.max_memory_bytes > 0)
-        && !is_in_replicated_apply();
+    let mut out_rows = Vec::with_capacity(rows.len().min(4096));
+    let mut pending_proj_bytes = 0usize;
+    let mut pending_src_release = 0usize;
     for (row_idx, mut eval_row) in rows.into_iter().enumerate() {
         if row_idx.is_multiple_of(1024)
             && let Some(qc) = qctx
         {
             qc.check()?;
         }
+        let src_row_bytes = if !needs_source && source_scratch.is_some() {
+            crate::storage::custom_tables::estimate_custom_row_bytes(&eval_row)
+        } else {
+            0
+        };
         let mut vals = Vec::with_capacity(ncols);
         let mut out = BTreeMap::new();
         for step in &plan {
             match step {
                 ProjPlan::Wildcard(cols_to_emit) => {
-                    for c in cols_to_emit {
-                        let val = eval_row
-                            .get(c)
-                            .or_else(|| {
-                                eval_row
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(c))
-                                    .map(|(_, v)| v)
-                            })
-                            .cloned()
-                            .unwrap_or(JsonValue::Null);
-                        if track_retained {
-                            pending_retained_bytes =
-                                pending_retained_bytes.saturating_add(json_value_mem_bytes(&val));
-                            if pending_retained_bytes >= 4096
-                                && let Some(ref mut sc) = retained_scratch
-                            {
-                                sc.reserve(pending_retained_bytes)?;
-                                pending_retained_bytes = 0;
+                    for (c, keep_in_out) in cols_to_emit {
+                        let val = if move_single_wildcard {
+                            if let Some(v) = eval_row.remove(c) {
+                                v
+                            } else {
+                                let ci_key = eval_row
+                                    .keys()
+                                    .find(|k| k.eq_ignore_ascii_case(c))
+                                    .cloned();
+                                ci_key
+                                    .and_then(|k| eval_row.remove(&k))
+                                    .unwrap_or(JsonValue::Null)
                             }
+                        } else {
+                            eval_row
+                                .get(c)
+                                .or_else(|| {
+                                    eval_row
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(c))
+                                        .map(|(_, v)| v)
+                                })
+                                .cloned()
+                                .unwrap_or(JsonValue::Null)
+                        };
+                        if *keep_in_out {
+                            vals.push(val.clone());
+                            out.entry(c.clone()).or_insert(val);
+                        } else {
+                            vals.push(val);
                         }
-                        vals.push(val.clone());
-                        out.entry(c.clone()).or_insert(val);
                     }
                 }
                 ProjPlan::Pairs(pairs) => {
-                    for (out_name, lookup_key) in pairs {
+                    for (out_name, lookup_key, keep_in_out) in pairs {
                         let val = eval_row
                             .get(lookup_key)
                             .or_else(|| eval_row.get(out_name))
                             .cloned()
                             .unwrap_or(JsonValue::Null);
-                        if track_retained {
-                            pending_retained_bytes =
-                                pending_retained_bytes.saturating_add(json_value_mem_bytes(&val));
-                            if pending_retained_bytes >= 4096
-                                && let Some(ref mut sc) = retained_scratch
-                            {
-                                sc.reserve(pending_retained_bytes)?;
-                                pending_retained_bytes = 0;
-                            }
+                        if *keep_in_out {
+                            vals.push(val.clone());
+                            out.entry(out_name.clone()).or_insert(val);
+                        } else {
+                            vals.push(val);
                         }
-                        vals.push(val.clone());
-                        out.entry(out_name.clone()).or_insert(val);
                     }
                 }
-                ProjPlan::Expr(expr, name, is_explicit_alias) => {
+                ProjPlan::Expr(expr, name, is_explicit_alias, keep_in_out) => {
                     let mark = eval_thread_charged();
                     let val = eval_expr(expr, &eval_row, ctx);
                     let charged = eval_thread_charged().saturating_sub(mark);
@@ -56039,16 +57053,6 @@ fn execute_projection_with_source_budgeted(
                     {
                         return Err(err);
                     }
-                    if track_retained {
-                        pending_retained_bytes =
-                            pending_retained_bytes.saturating_add(json_value_mem_bytes(&val));
-                        if pending_retained_bytes >= 4096
-                            && let Some(ref mut sc) = retained_scratch
-                        {
-                            sc.reserve(pending_retained_bytes)?;
-                            pending_retained_bytes = 0;
-                        }
-                    }
                     // Allow ClickHouse-style reuse of explicit SELECT aliases in subsequent projections,
                     // WITHOUT letting unaliased qualified cols (`r.id`) or swapped aliases (`b AS a, a AS b`)
                     // overwrite an existing source column!
@@ -56058,13 +57062,41 @@ fn execute_projection_with_source_budgeted(
                     {
                         eval_row.insert(name.clone(), val.clone());
                     }
-                    vals.push(val.clone());
-                    if *is_explicit_alias {
-                        out.insert(name.clone(), val);
+                    if *keep_in_out {
+                        vals.push(val.clone());
+                        if *is_explicit_alias {
+                            out.insert(name.clone(), val);
+                        } else {
+                            out.entry(name.clone()).or_insert(val);
+                        }
                     } else {
-                        out.entry(name.clone()).or_insert(val);
+                        vals.push(val);
                     }
                 }
+            }
+        }
+        if proj_scratch.is_some() {
+            let mut rb = vals
+                .iter()
+                .map(crate::query::spill::estimate_json_bytes)
+                .fold(0usize, usize::saturating_add)
+                .max(std::mem::size_of::<Vec<JsonValue>>());
+            if !out.is_empty() {
+                rb = rb.saturating_add(crate::storage::custom_tables::estimate_custom_row_bytes(&out));
+            }
+            pending_proj_bytes = pending_proj_bytes.saturating_add(rb);
+            pending_src_release = pending_src_release.saturating_add(src_row_bytes);
+            if (row_idx + 1).is_multiple_of(256) {
+                if pending_src_release > 0
+                    && let Some(ref mut src_sc) = source_scratch
+                {
+                    src_sc.release_partial(pending_src_release);
+                    pending_src_release = 0;
+                }
+                if let Some(ref mut ps) = proj_scratch {
+                    ps.reserve(pending_proj_bytes)?;
+                }
+                pending_proj_bytes = 0;
             }
         }
         if needs_source {
@@ -56073,10 +57105,15 @@ fn execute_projection_with_source_budgeted(
             out_rows.push((vals, out, BTreeMap::new()));
         }
     }
-    if pending_retained_bytes > 0
-        && let Some(ref mut sc) = retained_scratch
+    if pending_src_release > 0
+        && let Some(ref mut src_sc) = source_scratch
     {
-        sc.reserve(pending_retained_bytes)?;
+        src_sc.release_partial(pending_src_release);
+    }
+    if pending_proj_bytes > 0
+        && let Some(ref mut ps) = proj_scratch
+    {
+        ps.reserve(pending_proj_bytes)?;
     }
     Ok((columns, out_rows))
 }
@@ -124129,6 +125166,98 @@ mod tests {
     }
 
     #[test]
+    fn replicated_apply_is_exempt_from_incremental_scan_memory_budget_and_keeps_buffered_reply() {
+        let dir = test_temp_dir("replicated_apply_budget_exempt");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_ms = None;
+        cfg.max_query_memory_bytes = 64 * 1024; // 64 KiB tight budget
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE rep_src (id Int64, payload String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        let pad = "a".repeat(256);
+        let mut batch = Vec::with_capacity(1_500);
+        for i in 0..1_500i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(i));
+            row.insert("payload".into(), JsonValue::String(format!("{i:06}:{pad}")));
+            batch.push(row);
+        }
+        db.custom_tables().insert_rows("rep_src", batch).unwrap();
+        db.custom_tables().flush_table("rep_src").unwrap();
+
+        // Outside replicated apply, scanning / projecting / DISTINCT / UNION over 64 KiB fails.
+        for sql in [
+            "SELECT * FROM rep_src",
+            "SELECT DISTINCT id, payload FROM rep_src",
+            "SELECT id, payload FROM rep_src UNION ALL SELECT id, payload FROM rep_src",
+        ] {
+            let err = db.query(sql).expect_err("over-budget read must fail outside apply");
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_)),
+                "{sql}: expected ResourceExhausted, got {err:?}"
+            );
+        }
+
+        // Inside replicated apply, the exact same queries succeed without tripping the new scan
+        // budget so mixed-version replicas never diverge on committed DML subqueries, and
+        // `should_stream_rows` returns false so HTTP apply replies stay buffered (non-empty body).
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let r_scan = db
+                .query("SELECT * FROM rep_src")
+                .expect("replicated apply scan must be exempt from incremental scan budget");
+            assert_eq!(r_scan.rows.len(), 1_500);
+            assert!(
+                !crate::server::ch_http_format::should_stream_rows(&r_scan.rows),
+                "replicated apply must keep HTTP SQL replies buffered"
+            );
+
+            let r_dist = db
+                .query("SELECT DISTINCT id, payload FROM rep_src")
+                .expect("replicated apply DISTINCT must be exempt");
+            assert_eq!(r_dist.rows.len(), 1_500);
+
+            let r_union = db
+                .query("SELECT id, payload FROM rep_src UNION ALL SELECT id, payload FROM rep_src")
+                .expect("replicated apply UNION ALL must be exempt");
+            assert_eq!(r_union.rows.len(), 3_000);
+
+            // A replicated HTTP query request through `handle_request` returns a buffered non-empty body.
+            let req = crate::server::http::HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: std::collections::HashMap::new(),
+                body: br#"{"query":"SELECT id, payload FROM rep_src"}"#.to_vec(),
+            };
+            let resp = crate::server::routes::handle_request(&db, &req);
+            assert_eq!(resp.status, 200);
+            assert!(resp.stream.is_none(), "replicated apply HTTP reply must not stream");
+            assert!(!resp.body.is_empty(), "replicated apply HTTP reply body must not be empty");
+
+            // ClickHouse HTTP TabSeparated reply during replicated apply also stays buffered.
+            let ch_req = crate::server::http::HttpRequest {
+                method: "POST".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: std::collections::HashMap::new(),
+                body: b"SELECT id, payload FROM rep_src FORMAT TabSeparated".to_vec(),
+            };
+            let ch_resp = crate::server::routes::handle_request(&db, &ch_req);
+            assert_eq!(ch_resp.status, 200);
+            assert!(ch_resp.stream.is_none(), "replicated apply CH HTTP reply must not stream");
+            assert!(!ch_resp.body.is_empty(), "replicated apply CH HTTP reply body must not be empty");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn exact_u128_i128_div_to_f64_is_ieee754_correctly_rounded() {
         let two53 = 1u128 << 53;
         // Mean of (2^53 + 1) and (2^53 + 2) is 2^53 + 1.5 -> rounds up to 2^53 + 2 (NOT 2^53).
@@ -124570,6 +125699,121 @@ mod tests {
     }
 
     #[test]
+    fn level1_replicated_delete_over_multi_segment_custom_table_succeeds_across_parallel_workers() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let dir = test_temp_dir("level1_replicated_delete_parallel_ct");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_ms = None;
+        cfg.max_query_memory_bytes = 64 * 1024; // 64 KiB tight budget
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE rep_del_src (id Int64, payload String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE rep_del_target (id Int64, tag String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+
+        // Seed 4 flushed `.ctseg` segments (4 x 600 = 2,400 rows) so multi-core scans fan out
+        // across `run_scoped_map` parallel workers, with each segment exceeding the 64 KiB cap.
+        let pad = "d".repeat(256);
+        for seg in 0..4usize {
+            let mut batch = Vec::with_capacity(600);
+            for i in 0..600usize {
+                let id = (seg * 600 + i) as i64;
+                let mut row = BTreeMap::new();
+                row.insert("id".into(), JsonValue::Int(id));
+                row.insert("payload".into(), JsonValue::String(format!("{id:06}:{pad}")));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows("rep_del_src", batch).unwrap();
+            db.custom_tables().flush_table("rep_del_src").unwrap();
+        }
+
+        // Target table holds 20 rows: 10 matching `rep_del_src` (ids 0..10) and 10 unmatched.
+        let mut target_rows = Vec::with_capacity(20);
+        for id in 0..10i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("tag".into(), JsonValue::String("victim".into()));
+            target_rows.push(row);
+        }
+        for id in 10_000..10_010i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("tag".into(), JsonValue::String("keep".into()));
+            target_rows.push(row);
+        }
+        db.custom_tables()
+            .insert_rows("rep_del_target", target_rows)
+            .unwrap();
+        db.custom_tables().flush_table("rep_del_target").unwrap();
+
+        // Use a residual expression (`length(payload) > 0`) in the subquery so execution takes
+        // `read_rows_filtered_with_final_ctx` (not the single-column typed fast path) and fans
+        // out all 4 flushed segments across `run_scoped_map` parallel workers.
+        let delete_sql =
+            "DELETE FROM rep_del_target WHERE id IN (SELECT id FROM rep_del_src WHERE length(payload) > 0)";
+
+        // Outside replicated apply, the multi-segment DELETE subquery MUST trip the 64 KiB budget.
+        let err = db
+            .query(delete_sql)
+            .expect_err("over-budget multi-segment DELETE subquery must fail outside apply");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted outside apply, got {err:?}"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM rep_del_target").unwrap().rows[0][0].as_i64(),
+            Some(20),
+            "rejected direct DELETE must not remove rows"
+        );
+
+        // Inside a Multi-Raft level-1 replicated apply entry (WITHOUT ReplicatedApplyGuard,
+        // matching an unstamped/floorless level-1 entry), parallel segment workers MUST inherit
+        // the replicated-apply budget exemption and complete the DELETE cleanly!
+        let del_res = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 101, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            db.query(delete_sql)
+        })
+        .expect(
+            "level-1 replicated DELETE over multi-segment custom table must succeed across \
+             parallel scan workers",
+        );
+        assert_eq!(
+            del_res.rows[0][1].as_i64(),
+            Some(10),
+            "level-1 replicated DELETE must remove the 10 matching rows"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM rep_del_target").unwrap().rows[0][0].as_i64(),
+            Some(10),
+            "exactly 10 unmatched rows must remain after level-1 replicated DELETE"
+        );
+
+        // Verify a pool worker running directly with `with_ct_int_expr_legacy(true, ...)` also
+        // observes `QueryExecutionContext::scan_budget_exempt() == true`.
+        let worker_exempt = crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+            QueryExecutionContext::scan_budget_exempt()
+        });
+        assert!(
+            worker_exempt,
+            "scoped-pool workers must observe scan_budget_exempt() == true during replicated apply"
+        );
+        assert!(
+            !QueryExecutionContext::scan_budget_exempt(),
+            "scan_budget_exempt() must reset to false outside replicated apply"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn totypename_and_tuple_functions_keep_legacy_semantics_under_replicated_apply() {
         let dir = test_temp_dir("totypename_replicated_apply");
         let mut cfg = DbConfig::new(&dir);
@@ -124678,6 +125922,50 @@ mod tests {
         assert_eq!(
             stored.rows,
             vec![vec![JsonValue::String("Array(Dynamic)".into()); 7]]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limit_by_preserves_dev_non_releasing_accounting_during_replicated_apply() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+        use crate::query::parser::parse_query;
+
+        let dir = test_temp_dir("limit_by_replicated_apply_accounting");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_ms = None;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE lb_tbl (id Int64, grp String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        for i in 0..50i64 {
+            db.query(&format!("INSERT INTO lb_tbl VALUES ({i}, 'g_{i}')"))
+                .unwrap();
+        }
+        let stmt = parse_query("SELECT id, grp FROM lb_tbl ORDER BY id LIMIT 1 BY grp").unwrap();
+
+        // Direct query releases LIMIT BY scratch on completion.
+        let qctx_direct = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+        let res_direct = execute_statement_with_ctx(&db, stmt.clone(), None, "", &qctx_direct).unwrap();
+        assert_eq!(res_direct.rows.len(), 50);
+        let used_direct = qctx_direct.used_bytes.load(std::sync::atomic::Ordering::Relaxed);
+
+        // Level-1 replicated apply preserves dev's non-releasing LIMIT BY reserve_memory semantics
+        // (50 distinct 1-col keys => >= 50 * 96 = 4,800 bytes retained on qctx.used_bytes).
+        let qctx_repl = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+        let res_repl = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 102, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            execute_statement_with_ctx(&db, stmt.clone(), None, "", &qctx_repl)
+        })
+        .unwrap();
+        assert_eq!(res_repl.rows.len(), 50);
+        let used_repl = qctx_repl.used_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            used_repl >= used_direct + 50 * 96,
+            "replicated apply LIMIT BY must retain dev's non-releasing per-key charge \
+             (used_direct={used_direct}, used_repl={used_repl})"
         );
 
         drop(db);
@@ -124840,6 +126128,69 @@ mod tests {
     }
 
     #[test]
+    fn limit_by_union_all_matches_dev_budget_error_during_level1_replicated_apply() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let dir = test_temp_dir("limit_by_union_all_replicated_apply_parity");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_ms = None;
+        cfg.max_query_memory_bytes = 64 * 1024; // 64 KiB budget
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE lb_a (k Int64, v String) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE lb_b (k Int64, v String) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE lb_dst (k Int64, v String) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        for tbl in ["lb_a", "lb_b"] {
+            let mut batch = Vec::with_capacity(400);
+            for k in 0..400i64 {
+                let mut row = BTreeMap::new();
+                row.insert("k".into(), JsonValue::Int(k));
+                row.insert("v".into(), JsonValue::String(format!("v{k}")));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows(tbl, batch).unwrap();
+            db.custom_tables().flush_table(tbl).unwrap();
+        }
+        db.query("INSERT INTO lb_dst VALUES (1, 'keep')").unwrap();
+
+        // Each LIMIT BY branch reserves 400 * (64 + 32) = 38,400 bytes. Retaining per-key
+        // charges during replicated apply matches dev: branch b pushes used_bytes to 76,800 >
+        // 65,536 and fails with ResourceExhausted (whereas releasing after branch a would succeed).
+        let sel_sql = "(SELECT k, v FROM lb_a LIMIT 1 BY k) UNION ALL (SELECT k, v FROM lb_b LIMIT 1 BY k)";
+        let dml_sql = "DELETE FROM lb_dst WHERE EXISTS ((SELECT k, v FROM lb_a LIMIT 1 BY k) UNION ALL (SELECT k, v FROM lb_b LIMIT 1 BY k))";
+
+        let sel_res = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 103, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            db.query(sel_sql)
+        });
+        assert!(
+            matches!(sel_res, Err(DbError::ResourceExhausted(_))),
+            "expected ResourceExhausted on two-branch LIMIT BY SELECT during level-1 apply, got {sel_res:?}"
+        );
+
+        let dml_res = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 104, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            db.query(dml_sql)
+        });
+        assert!(
+            matches!(dml_res, Err(DbError::ResourceExhausted(_))),
+            "expected ResourceExhausted on two-branch LIMIT BY DML during level-1 apply, got {dml_res:?}"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM lb_dst").unwrap().rows[0][0].as_i64(),
+            Some(1),
+            "rejected level-1 replicated DELETE must not modify lb_dst"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn derived_subquery_wildcard_merge_keeps_legacy_under_replicated_apply() {
         let dir = test_temp_dir("derived_subquery_wc_legacy");
         let mut cfg = DbConfig::new(&dir);
@@ -124920,6 +126271,115 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_rls_budget_err_only_rewrites_memory_budget_errors() {
+        let budget_err = DbError::ResourceExhausted(
+            "query exceeded max_query_memory_bytes budget (98304 > 65536 bytes)".into(),
+        );
+        assert!(matches!(
+            redact_rls_budget_err(budget_err),
+            DbError::ResourceExhausted(ref m) if m == "query exceeded max_query_memory_bytes budget"
+        ));
+
+        let predecode_err = DbError::ResourceExhausted(
+            "query exceeded max_query_memory_bytes budget before decoding 5000 rows (100000 > 4096 bytes)"
+                .into(),
+        );
+        assert!(matches!(
+            redact_rls_budget_err(predecode_err),
+            DbError::ResourceExhausted(ref m) if m == "query exceeded max_query_memory_bytes budget"
+        ));
+
+        let fanin_err = DbError::ResourceExhausted(
+            "scatter-gather fan-in exceeded max_fanin_bytes (128 > 64)".into(),
+        );
+        assert!(matches!(
+            redact_rls_budget_err(fanin_err),
+            DbError::ResourceExhausted(ref m)
+                if m == "scatter-gather fan-in exceeded max_fanin_bytes (128 > 64)"
+        ));
+
+        let retry_err =
+            DbError::ResourceExhausted("payload visibility changed during scan; retry".into());
+        assert!(matches!(
+            redact_rls_budget_err(retry_err),
+            DbError::ResourceExhausted(ref m)
+                if m == "payload visibility changed during scan; retry"
+        ));
+
+        let invalid = DbError::InvalidArgument("bad syntax".into());
+        assert!(matches!(
+            redact_rls_budget_err(invalid),
+            DbError::InvalidArgument(ref m) if m == "bad syntax"
+        ));
+    }
+
+    #[test]
+    fn aliased_mv_rls_prefilter_matches_rename_on_duplicate_column_names() {
+        let pol = vec![RlsPolicy {
+            policy_name: "p_tenant".into(),
+            table_name: "dup_mv".into(),
+            role_name: "reader".into(),
+            filter_column: "tenant".into(),
+            filter_value: "acme".into(),
+            created_ns: 0,
+        }];
+        let cols = vec!["dup".to_string(), "dup".to_string()];
+        assert!(has_ci_duplicate_cols(&cols));
+
+        // Case 1: second duplicate column aliased to RLS column -> rename removes "dup" on the
+        // first alias and assigns NULL to the second alias, so the row must NOT match.
+        let aliases_second = vec!["first_alias".to_string(), "tenant".to_string()];
+        let vals_both_acme = vec![
+            JsonValue::String("acme".into()),
+            JsonValue::String("acme".into()),
+        ];
+        let mut dev_cols = cols.clone();
+        let mut dev_row = BTreeMap::new();
+        for (c, v) in cols.iter().zip(vals_both_acme.iter()) {
+            dev_row.insert(c.clone(), v.clone());
+        }
+        let mut dev_rows = vec![dev_row.clone()];
+        rename_rowmaps_with_column_aliases(&mut dev_cols, &mut dev_rows, &aliases_second, "mv")
+            .unwrap();
+        let dev_visible = row_satisfies_rls(&dev_rows[0], &pol);
+        assert!(!dev_visible);
+        assert_eq!(
+            aliased_slice_row_satisfies_rls(&cols, &aliases_second, &vals_both_acme, &pol, true),
+            dev_visible
+        );
+        assert_eq!(
+            row_satisfies_rls_aliased(&dev_row, &cols, &aliases_second, &pol, true),
+            dev_visible
+        );
+
+        // Case 2: first duplicate column aliased to RLS column -> last-wins BTreeMap stores
+        // "acme" under "dup", first alias consumes it, so the row MUST match.
+        let aliases_first = vec!["tenant".to_string(), "second_alias".to_string()];
+        let vals_last_acme = vec![
+            JsonValue::String("globex".into()),
+            JsonValue::String("acme".into()),
+        ];
+        let mut dev_cols2 = cols.clone();
+        let mut dev_row2 = BTreeMap::new();
+        for (c, v) in cols.iter().zip(vals_last_acme.iter()) {
+            dev_row2.insert(c.clone(), v.clone());
+        }
+        let mut dev_rows2 = vec![dev_row2.clone()];
+        rename_rowmaps_with_column_aliases(&mut dev_cols2, &mut dev_rows2, &aliases_first, "mv")
+            .unwrap();
+        let dev_visible2 = row_satisfies_rls(&dev_rows2[0], &pol);
+        assert!(dev_visible2);
+        assert_eq!(
+            aliased_slice_row_satisfies_rls(&cols, &aliases_first, &vals_last_acme, &pol, true),
+            dev_visible2
+        );
+        assert_eq!(
+            row_satisfies_rls_aliased(&dev_row2, &cols, &aliases_first, &pol, true),
+            dev_visible2
+        );
     }
 
     #[test]
@@ -125011,6 +126471,644 @@ mod tests {
                 "Array(Dynamic)"
             );
         }
+    }
+
+    #[test]
+    fn query_scratch_new_stays_exempt_during_replicated_apply() {
+        let tight = QueryExecutionContext::new(None, 1024, None);
+        // Outside replicated apply, reserving more than max_memory_bytes must fail.
+        {
+            let mut scratch = QueryScratch::new(&tight);
+            let err = scratch
+                .reserve(4096)
+                .expect_err("direct QueryScratch::new must enforce memory budget");
+            assert!(matches!(err, DbError::ResourceExhausted(_)));
+        }
+        // Inside Multi-Raft replicated apply (both ReplicatedApplyGuard and
+        // with_raft_apply_entry_for_test), QueryScratch::new AND QueryScratch::new_scan must
+        // remain 100% exempt even when reserving above max_memory_bytes or with an expired
+        // local deadline.
+        let expired = QueryExecutionContext::new(Some(0), 1024, None);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 777, || {
+            let mut scratch = QueryScratch::new(&expired);
+            scratch
+                .reserve(16 * 1024 * 1024)
+                .expect("QueryScratch::new must stay exempt during replicated apply");
+            let mut scan = QueryScratch::new_scan(&expired);
+            scan.reserve(16 * 1024 * 1024)
+                .expect("QueryScratch::new_scan must stay exempt during replicated apply");
+        });
+        assert_eq!(
+            expired.used_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "exempt replicated-apply scratch must charge 0 bytes"
+        );
+    }
+
+    #[test]
+    fn replicated_apply_exempt_from_local_deadline_across_parallel_scan_setop_fastpath_and_rls() {
+        let dir = test_temp_dir("replicated_apply_expired_deadline_exempt");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_ms = None;
+        cfg.max_query_memory_bytes = 64 * 1024 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // 1. Multi-segment custom table (4 flushed segments) to force the parallel `run_scoped_map`
+        // branch inside `read_rows_filtered_with_final_inner_ctx` as well as the single-column
+        // columnar fast path with correlated scalar residual (`compiled_cmps`).
+        db.query("CREATE TABLE exp_ct (id Int64, grp Int64, val Int64, payload String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE exp_thr (grp Int64, v Int64) ENGINE = MergeTree ORDER BY grp")
+            .unwrap();
+        for seg in 0..4i64 {
+            let mut batch = Vec::with_capacity(400);
+            for k in 0..400i64 {
+                let id = seg * 400 + k;
+                let mut row = BTreeMap::new();
+                row.insert("id".into(), JsonValue::Int(id));
+                row.insert("grp".into(), JsonValue::Int(id % 4));
+                row.insert("val".into(), JsonValue::Int(id));
+                row.insert("payload".into(), JsonValue::String(format!("p-{id}")));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows("exp_ct", batch).unwrap();
+            db.custom_tables().flush_table("exp_ct").unwrap();
+        }
+        for grp in 0..4i64 {
+            db.query(&format!("INSERT INTO exp_thr VALUES ({grp}, 100)"))
+                .unwrap();
+        }
+
+        // 2. User table + static MV with 1,200 hidden rows for RLS role `r_exp` so the RLS
+        // filter loops hit `(i + 1).is_multiple_of(1024)` on rejected rows.
+        db.query("CREATE TABLE ut_exp (id INT, tenant TEXT)").unwrap();
+        let mut ut_rows = Vec::with_capacity(1_200);
+        for id in 0..1_200i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("tenant".into(), JsonValue::String("other".into()));
+            ut_rows.push(row);
+        }
+        db.insert_into_table("ut_exp", ut_rows).unwrap();
+        db.query("CREATE MATERIALIZED VIEW mv_exp AS SELECT id, tenant FROM ut_exp")
+            .unwrap();
+
+        let allowed: std::collections::HashSet<String> =
+            ["ut_exp".to_string(), "mv_exp".to_string()].into_iter().collect();
+        db.create_role(crate::security::RoleDef {
+            role_name: "r_exp".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: allowed,
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        for tbl in ["ut_exp", "mv_exp"] {
+            db.create_policy(RlsPolicy {
+                policy_name: format!("p_exp_{tbl}"),
+                table_name: tbl.into(),
+                role_name: "r_exp".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+        }
+
+        // Build an ALREADY-EXPIRED local deadline context (`max_query_ms = 1`, slept past).
+        let expired = QueryExecutionContext::new(Some(1), 64 * 1024 * 1024, None);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(
+            matches!(expired.check(), Err(DbError::Timeout(_))),
+            "expired qctx must already be past deadline"
+        );
+
+        // Sanity-check non-vacuousness: outside replicated apply, every path fails with Timeout
+        // (and with QueryCancelled when cancelled).
+        let direct_scan_err = db
+            .custom_tables()
+            .read_rows_filtered_with_final_ctx("exp_ct", false, &[], None, None, Some(&expired))
+            .expect_err("direct multi-segment scan must honor expired deadline");
+        assert!(matches!(direct_scan_err, DbError::Timeout(_)));
+
+        let make_dup_res = || QueryResult {
+            columns: vec!["id".into()],
+            rows: (0..1_100i64).map(|i| vec![JsonValue::Int(i)]).collect(),
+            elapsed_ms: 0.0,
+            segments_scanned: 0,
+            segments_pruned: 0,
+            text_output: None,
+            extra_json: None,
+        };
+        let direct_union_err = merge_set_op_results(
+            make_dup_res(),
+            SetOpKind::Union,
+            make_dup_res(),
+            Instant::now(),
+            Some(&expired),
+        )
+        .expect_err("direct UNION dedup must honor expired deadline");
+        assert!(matches!(direct_union_err, DbError::Timeout(_)));
+
+        let direct_scratch_err = QueryScratch::new_scan(&expired)
+            .check()
+            .expect_err("direct QueryScratch::check must honor expired deadline");
+        assert!(matches!(direct_scratch_err, DbError::Timeout(_)));
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancelled = QueryExecutionContext::new(None, 64 * 1024 * 1024, Some(cancel));
+        assert!(matches!(
+            QueryScratch::new_scan(&cancelled).check(),
+            Err(DbError::QueryCancelled(_))
+        ));
+
+        let fastpath_sql = "SELECT id FROM exp_ct WHERE val > (SELECT avg(v) FROM exp_thr WHERE exp_thr.grp = exp_ct.grp)";
+
+        // Inside Multi-Raft replicated apply, all incremental check paths must succeed
+        // despite an already-expired local deadline or cancel flag (including parallel
+        // `run_scoped_map` segment workers, `UNION` dedup, and `QueryScratch::check` used by the
+        // single-column fast-path loop, MV/user-table RLS loops, and `DISTINCT` loop).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 778, || {
+            let (rows, charged) = db
+                .custom_tables()
+                .read_rows_filtered_with_final_ctx("exp_ct", false, &[], None, None, Some(&expired))
+                .expect("replicated-apply multi-segment parallel scan must ignore expired deadline");
+            assert_eq!(rows.len(), 1_600);
+            assert_eq!(charged, 0);
+
+            let (rows_c, _) = db
+                .custom_tables()
+                .read_rows_filtered_with_final_ctx(
+                    "exp_ct",
+                    false,
+                    &[],
+                    None,
+                    None,
+                    Some(&cancelled),
+                )
+                .expect("replicated-apply multi-segment parallel scan must ignore cancel flag");
+            assert_eq!(rows_c.len(), 1_600);
+
+            let union_res = merge_set_op_results(
+                make_dup_res(),
+                SetOpKind::Union,
+                make_dup_res(),
+                Instant::now(),
+                Some(&expired),
+            )
+            .expect("replicated-apply UNION dedup must ignore expired deadline");
+            assert_eq!(union_res.rows.len(), 1_100);
+
+            QueryScratch::new_scan(&expired)
+                .check()
+                .expect("QueryScratch::new_scan::check must stay exempt on expired deadline");
+            QueryScratch::new_scan(&cancelled)
+                .check()
+                .expect("QueryScratch::new_scan::check must stay exempt on cancel flag");
+            QueryScratch::new(&expired)
+                .check()
+                .expect("QueryScratch::new::check must stay exempt on expired deadline");
+
+            // Also verify `QueryScratch::new_scan::check` on a ScopedWorkerPool helper thread.
+            let worker_checks = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                QueryScratch::new_scan(&expired).check()
+            });
+            assert!(worker_checks.into_iter().all(|r| r.is_ok()));
+
+            // End-to-end execution of the single-column fast-path correlated loop, MV RLS loop,
+            // user-table RLS loop, and DISTINCT loop under replicated apply with a tiny 1 KiB
+            // budget (and no expired pre-entry deadline) completes cleanly with 0 bytes charged.
+            let tight_apply = QueryExecutionContext::new(None, 1024, None);
+            let fp_res = execute_statement_with_ctx(
+                &db,
+                crate::query::parser::parse_query(fastpath_sql).unwrap(),
+                None,
+                "s",
+                &tight_apply,
+            )
+            .expect("replicated-apply single-col fast-path loop must succeed");
+            assert_eq!(fp_res.rows.len(), 1_499);
+
+            let mv_res = execute_statement_with_ctx(
+                &db,
+                crate::query::parser::parse_query("SELECT * FROM mv_exp").unwrap(),
+                Some("r_exp"),
+                "s",
+                &tight_apply,
+            )
+            .expect("replicated-apply MV RLS loop must succeed");
+            assert!(mv_res.rows.is_empty());
+
+            let ut_res = execute_statement_with_ctx(
+                &db,
+                crate::query::parser::parse_query("SELECT * FROM ut_exp").unwrap(),
+                Some("r_exp"),
+                "s",
+                &tight_apply,
+            )
+            .expect("replicated-apply user-table RLS loop must succeed");
+            assert!(ut_res.rows.is_empty());
+
+            let dist_res = execute_statement_with_ctx(
+                &db,
+                crate::query::parser::parse_query("SELECT DISTINCT grp FROM exp_ct").unwrap(),
+                None,
+                "s",
+                &tight_apply,
+            )
+            .expect("replicated-apply DISTINCT loop must succeed");
+            assert_eq!(dist_res.rows.len(), 4);
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_column_fast_path_column_aliases_and_qualifier_gated_by_apply_level() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_STREAMING_EXPORT_BUDGET,
+        };
+
+        let dir = test_temp_dir("single_col_fast_path_apply_level");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE t_fp (a Int64, b Int64) ENGINE = MergeTree ORDER BY a")
+            .unwrap();
+        db.query("INSERT INTO t_fp VALUES (10, 20)").unwrap();
+        db.query("CREATE TABLE t_fp_str (a String, b String) ENGINE = MergeTree ORDER BY a")
+            .unwrap();
+        db.query("INSERT INTO t_fp_str VALUES ('aa', 'bb')").unwrap();
+        db.query("CREATE TABLE dst_fp_l1 (v Int64) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO dst_fp_l1 VALUES (20)").unwrap();
+        db.query("CREATE TABLE dst_fp_l2 (v Int64) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO dst_fp_l2 VALUES (20)").unwrap();
+
+        let swapped_sql = "SELECT b FROM t_fp AS x(b, a)";
+        let mismatch_sql = "SELECT b FROM t_fp AS x(only_one)";
+        let wrong_qual_sql = "SELECT other_tbl.b FROM t_fp";
+        let str_swapped_sql = "SELECT b FROM t_fp_str AS x(b, a)";
+
+        // Direct queries use the strict level-2 guards: column aliases fall back to slow path
+        // (no longer returning t_fp.b = 20), alias-count mismatches error, and unknown qualifiers
+        // fall back to slow path (returning NULL instead of 20).
+        let direct_swapped = db.query(swapped_sql).unwrap();
+        assert_ne!(
+            direct_swapped.rows,
+            vec![vec![JsonValue::Int(20)]],
+            "direct query must fall back to slow path instead of fast-pathing t_fp.b"
+        );
+        let direct_mismatch = db.query(mismatch_sql);
+        assert!(
+            matches!(direct_mismatch, Err(DbError::InvalidArgument(_))),
+            "direct alias-count mismatch must error, got {direct_mismatch:?}"
+        );
+        let direct_wrong_qual = db.query(wrong_qual_sql).unwrap();
+        assert_eq!(direct_wrong_qual.rows, vec![vec![JsonValue::Null]]);
+        let direct_str_swapped = db.query(str_swapped_sql).unwrap();
+        assert_ne!(
+            direct_str_swapped.rows,
+            vec![vec![JsonValue::String("bb".into())]]
+        );
+
+        // Level-1 replicated apply preserves exact dev behavior (`Int*` takes fast path even with
+        // column aliases / alias mismatch / unknown qualifier; `String` stays on slow path).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 779, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            assert_eq!(
+                db.query(swapped_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(20)]],
+                "level-1 apply must preserve dev fast-path result for swapped column aliases"
+            );
+            assert_eq!(
+                db.query(mismatch_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(20)]],
+                "level-1 apply must preserve dev fast-path result for alias-count mismatch"
+            );
+            assert_eq!(
+                db.query(wrong_qual_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(20)]],
+                "level-1 apply must preserve dev fast-path result for unknown table qualifier"
+            );
+            assert_eq!(
+                db.query(str_swapped_sql).unwrap().rows,
+                direct_str_swapped.rows,
+                "level-1 apply must keep String columns on slow path like dev"
+            );
+            db.query("DELETE FROM dst_fp_l1 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
+                .unwrap();
+        });
+        assert!(
+            db.query("SELECT v FROM dst_fp_l1").unwrap().rows.is_empty(),
+            "level-1 replicated DELETE IN (subquery) must match dev and delete v=20"
+        );
+
+        // Level-2 replicated apply adopts the strict guards, matching direct queries.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 780, || {
+            let _level = ApplyLevelScope::enter(LEVEL_STREAMING_EXPORT_BUDGET);
+            assert_eq!(
+                db.query(swapped_sql).unwrap().rows,
+                direct_swapped.rows,
+                "level-2 apply must match direct query for swapped column aliases"
+            );
+            let l2_mismatch = db.query(mismatch_sql);
+            assert!(
+                matches!(l2_mismatch, Err(DbError::InvalidArgument(_))),
+                "level-2 apply must reject alias-count mismatch, got {l2_mismatch:?}"
+            );
+            assert_eq!(
+                db.query(wrong_qual_sql).unwrap().rows,
+                direct_wrong_qual.rows,
+                "level-2 apply must match direct query for unknown table qualifier"
+            );
+            assert_eq!(
+                db.query(str_swapped_sql).unwrap().rows,
+                direct_str_swapped.rows
+            );
+            db.query("DELETE FROM dst_fp_l2 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT v FROM dst_fp_l2").unwrap().rows,
+            vec![vec![JsonValue::Int(20)]],
+            "level-2 replicated DELETE IN (subquery) must use strict slow-path result"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_table_rls_with_from_column_aliases_matches_post_rename_semantics() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let dir = test_temp_dir("custom_table_rls_from_col_aliases");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE ct_rls_alias (tenant String, v String) ENGINE = MergeTree ORDER BY tenant",
+        )
+        .unwrap();
+        db.query("INSERT INTO ct_rls_alias VALUES ('acme', 'x'), ('beta', 'acme')")
+            .unwrap();
+        db.custom_tables().flush_table("ct_rls_alias").unwrap();
+
+        let allowed: std::collections::HashSet<String> = [
+            "ct_rls_alias".to_string(),
+            "dst_rls_alias".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        db.create_role(crate::security::RoleDef {
+            role_name: "r_ct_alias".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: allowed,
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_ct_alias_tenant".into(),
+            table_name: "ct_rls_alias".into(),
+            role_name: "r_ct_alias".into(),
+            filter_column: "tenant".into(),
+            filter_value: "acme".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        db.query_as_role(
+            "CREATE TABLE dst_rls_alias (k String) ENGINE = MergeTree ORDER BY k",
+            Some("r_ct_alias"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO dst_rls_alias VALUES ('acme'), ('x')",
+            Some("r_ct_alias"),
+        )
+        .unwrap();
+
+        // Direct query: FROM column aliases rename (tenant, v) -> (z, tenant) before RLS
+        // evaluates `tenant = 'acme'`, so row 2 ('beta', 'acme') is kept and row 1 is filtered.
+        let direct = db
+            .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+            .unwrap();
+        assert_eq!(direct.columns, vec!["z", "tenant"]);
+        assert_eq!(
+            direct.rows,
+            vec![vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+            ]]
+        );
+
+        // Alias-count mismatch still returns the standard InvalidArgument error.
+        let mismatch = db.query_as_role(
+            "SELECT * FROM ct_rls_alias AS x(only_one)",
+            Some("r_ct_alias"),
+        );
+        assert!(
+            matches!(mismatch, Err(DbError::InvalidArgument(_))),
+            "expected InvalidArgument for alias-count mismatch, got {mismatch:?}"
+        );
+
+        // Level-1 replicated apply preserves exact post-rename RLS semantics for both SELECT
+        // and DML subqueries.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 781, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            let l1_sel = db
+                .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+                .unwrap();
+            assert_eq!(l1_sel.columns, vec!["z", "tenant"]);
+            assert_eq!(l1_sel.rows, direct.rows);
+
+            db.query_as_role(
+                "DELETE FROM dst_rls_alias WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_rls_alias AS x(z, tenant)) AS s)",
+                Some("r_ct_alias"),
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT k FROM dst_rls_alias ORDER BY k")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("x".into())]],
+            "level-1 replicated DELETE using aliased custom-table RLS must match dev and delete 'acme'"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_table_fixed_schema_aliased_rls_filters_before_budget_and_matches_level1() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let dir = test_temp_dir("custom_table_fixed_schema_aliased_rls");
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+
+            db.query(
+                "CREATE TABLE ct_fixed_rls (tenant String, v String, payload String) \
+                 ENGINE = MergeTree ORDER BY tenant SETTINGS allow_extra_columns = 0",
+            )
+            .unwrap();
+            assert!(
+                !db.custom_tables()
+                    .describe_table("ct_fixed_rls")
+                    .unwrap()
+                    .allow_extra_columns,
+                "SETTINGS allow_extra_columns = 0 must produce a fixed-schema table"
+            );
+
+            let pad = "x".repeat(512);
+            let mut batch = Vec::with_capacity(1_002);
+            for i in 0..1_000i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("acme".into()));
+                row.insert("v".into(), JsonValue::String("other".into()));
+                row.insert("payload".into(), JsonValue::String(format!("h-{i:04}:{pad}")));
+                batch.push(row);
+            }
+            for i in 0..2i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("beta".into()));
+                row.insert("v".into(), JsonValue::String("acme".into()));
+                row.insert("payload".into(), JsonValue::String(format!("ok-{i}")));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows("ct_fixed_rls", batch).unwrap();
+            db.custom_tables().flush_table("ct_fixed_rls").unwrap();
+
+            let allowed: std::collections::HashSet<String> = [
+                "ct_fixed_rls".to_string(),
+                "dst_fixed_rls".to_string(),
+            ]
+            .into_iter()
+            .collect();
+            db.create_role(crate::security::RoleDef {
+                role_name: "r_fixed_rls".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: allowed,
+                api_key: None,
+                created_ns: 1,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: "p_fixed_rls_tenant".into(),
+                table_name: "ct_fixed_rls".into(),
+                role_name: "r_fixed_rls".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+            db.query_as_role(
+                "CREATE TABLE dst_fixed_rls (k String) ENGINE = MergeTree ORDER BY k",
+                Some("r_fixed_rls"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO dst_fixed_rls VALUES ('acme'), ('other')",
+                Some("r_fixed_rls"),
+            )
+            .unwrap();
+        }
+
+        // Reopen with a tight 64 KiB budget: the 1,000 hidden rows (~650 KiB) exceed the budget,
+        // while the 2 visible aliased rows (~300 B) fit easily if filtered in-scan before charging.
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_memory_bytes = 64 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let admin_err = db
+            .query("SELECT * FROM ct_fixed_rls")
+            .expect_err("admin full scan over 1,002 rows must exceed 64 KiB budget");
+        assert!(
+            matches!(admin_err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for admin scan, got {admin_err:?}"
+        );
+
+        // Direct query: fixed-schema aliased RLS runs `row_satisfies_rls_aliased` in-scan before
+        // memory reservation, returning the 2 visible rows without tripping the 64 KiB budget.
+        let direct = db
+            .query_as_role(
+                "SELECT * FROM ct_fixed_rls AS x(z, tenant, payload) ORDER BY payload",
+                Some("r_fixed_rls"),
+            )
+            .expect("fixed-schema aliased RLS must filter hidden rows before charging budget");
+        assert_eq!(direct.columns, vec!["z", "tenant", "payload"]);
+        assert_eq!(
+            direct.rows,
+            vec![
+                vec![
+                    JsonValue::String("beta".into()),
+                    JsonValue::String("acme".into()),
+                    JsonValue::String("ok-0".into()),
+                ],
+                vec![
+                    JsonValue::String("beta".into()),
+                    JsonValue::String("acme".into()),
+                    JsonValue::String("ok-1".into()),
+                ],
+            ]
+        );
+
+        // Alias-count mismatch on a fixed-schema table fails early with InvalidArgument rather
+        // than charging hidden rows and failing with ResourceExhausted.
+        let mismatch = db.query_as_role(
+            "SELECT * FROM ct_fixed_rls AS x(only_one)",
+            Some("r_fixed_rls"),
+        );
+        assert!(
+            matches!(mismatch, Err(DbError::InvalidArgument(_))),
+            "expected InvalidArgument for fixed-schema alias-count mismatch, got {mismatch:?}"
+        );
+
+        // Level-1 replicated apply produces the exact same visible aliased rows and DML result.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 782, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            let l1 = db
+                .query_as_role(
+                    "SELECT * FROM ct_fixed_rls AS x(z, tenant, payload) ORDER BY payload",
+                    Some("r_fixed_rls"),
+                )
+                .unwrap();
+            assert_eq!(l1.columns, direct.columns);
+            assert_eq!(l1.rows, direct.rows);
+
+            db.query_as_role(
+                "DELETE FROM dst_fixed_rls WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_fixed_rls AS x(z, tenant, payload)) AS s)",
+                Some("r_fixed_rls"),
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT k FROM dst_fixed_rls ORDER BY k")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("other".into())]],
+            "level-1 replicated DELETE using fixed-schema aliased RLS must delete 'acme'"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 #[cfg(test)]
