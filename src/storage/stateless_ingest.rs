@@ -6773,6 +6773,47 @@ impl StatelessS3ServerEngine {
         self.rewrite_matching_spans(true, matches, before_commit)
     }
 
+    /// Read-only scan of all spans (including hidden/superseded rows) across buffered spans and
+    /// flushed stateless segments without publishing buffered spans or mutating remote state.
+    /// Falls back to flushing only if an async drain is already in flight.
+    pub(crate) fn scan_all_spans_read_only(
+        &self,
+        mut visit: impl FnMut(&Span) -> Result<()>,
+    ) -> Result<()> {
+        let buffered: Option<Vec<Span>> = {
+            let buf = self
+                .ingestor
+                .core
+                .buffer
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if buf.in_flight_bytes == 0 && buf.drains.is_empty() {
+                Some(buf.spans.clone())
+            } else {
+                None
+            }
+        };
+        match buffered {
+            Some(spans) => {
+                for span in &spans {
+                    visit(span)?;
+                }
+            }
+            None => {
+                self.flush()?;
+            }
+        }
+        let Some(manifest) = self.refresh_manifest()? else {
+            return Ok(());
+        };
+        for seg in &manifest.segments {
+            for span in self.read_spans(seg, None)? {
+                visit(&span)?;
+            }
+        }
+        Ok(())
+    }
+
     fn rewrite_matching_spans(
         &self,
         include_hidden: bool,

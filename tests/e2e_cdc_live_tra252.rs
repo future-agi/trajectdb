@@ -148,6 +148,10 @@ impl LivePostgresGuard {
                 "-c",
                 "max_wal_senders=8",
                 "-c",
+                "max_prepared_transactions=8",
+                "-c",
+                "logical_decoding_work_mem=64kB",
+                "-c",
                 "listen_addresses=127.0.0.1",
                 "-c",
                 "ssl=off",
@@ -999,6 +1003,112 @@ fn test_live_pg_drop_readd_recopy_reconciles_columns_changed_after_it() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The mirror restarts behind a non-binary-coercible `ALTER COLUMN TYPE ... USING`, and a later
+/// transaction adds one column and drops another before the mirror resumes. The re-copy introspects
+/// inside its REPEATABLE READ snapshot, and the later transaction's relation message is skipped as
+/// covered by the copy, so the destination schema, copied values, and checkpoint must already match
+/// the snapshot layout.
+#[test]
+fn test_live_pg_retype_recopy_reconciles_columns_changed_after_it() {
+    let dir = temp_dir("retype_recopy_reconcile");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        if require_live_pg() {
+            panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
+        }
+        eprintln!(
+            "SKIPPING test_live_pg_retype_recopy_reconciles_columns_changed_after_it: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        r#"
+        CREATE TABLE o_rec(id int PRIMARY KEY, amount int, note text, gone text);
+        INSERT INTO o_rec SELECT g, 10, '', 'g' FROM generate_series(1, 20) g;
+        CREATE PUBLICATION p_retype_recopy_reconcile FOR TABLE o_rec;
+        "#,
+    );
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_retype_recopy_reconcile",
+        "p_retype_recopy_reconcile",
+        "o_rec",
+        Duration::from_millis(50),
+    );
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    drop(db);
+
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE o_rec SET amount = 77 WHERE id = 5; \
+         ALTER TABLE o_rec ALTER COLUMN amount TYPE bigint USING amount::bigint * 100; \
+         UPDATE o_rec SET note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+    pg.exec_sql(
+        "BEGIN; \
+         ALTER TABLE o_rec ADD COLUMN extra text; \
+         UPDATE o_rec SET extra = 'e' WHERE id = 2; \
+         ALTER TABLE o_rec DROP COLUMN gone; \
+         COMMIT;",
+    );
+    pg.exec_sql("INSERT INTO o_rec (id, amount, note, extra) VALUES (21, 500, 'after', 'e21');");
+
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_retype_recopy_reconcile",
+        "p_retype_recopy_reconcile",
+        "o_rec",
+        Duration::from_millis(50),
+    );
+    wait_until(Duration::from_secs(30), "post-DDL commits applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `o_rec` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly while re-copying behind a retype and later column changes"
+    );
+    let cols: Vec<String> = db
+        .custom_tables()
+        .describe_table("o_rec")
+        .unwrap()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert!(
+        cols.iter().any(|c| c == "extra"),
+        "the column PostgreSQL added after the retype must exist on the destination: {cols:?}"
+    );
+    assert!(
+        !cols.iter().any(|c| c == "gone"),
+        "the column PostgreSQL dropped after the retype must be gone from the destination: {cols:?}"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT amount FROM `o_rec` FINAL WHERE `id` = 5"),
+        7700,
+        "the retyped column value must reflect the USING expression"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `o_rec` FINAL WHERE `extra` = 'e'"),
+        1,
+        "the copied value of the added column must be present"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `o_rec` FINAL WHERE `extra` = 'e21'"),
+        1,
+        "the row inserted after the column changes must carry the added column"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A same-transaction DROP + re-ADD on one source of a destination shared through
 /// `table_route_overrides` cannot be re-copied without wiping the sibling source's rows: the
 /// mirror stops with an error naming the column and the shared destination, applies nothing of
@@ -1270,5 +1380,494 @@ fn test_live_pg_retype_using_and_drop_readd_buffered_batch_race() {
         1,
         "post-ADD UPDATE must land cleanly"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Same-transaction `DROP COLUMN` + `ADD COLUMN` under the same name with a different destination
+/// type (e.g. `text` -> `int`): the re-copy drops and re-adds the column with its live type
+/// because `pg_attribute.attnum` changed, instead of failing the in-place type-equality check.
+#[test]
+fn test_live_pg_same_tx_drop_readd_different_type() {
+    let dir = temp_dir("same_tx_drop_readd_diff_type");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        if require_live_pg() {
+            panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
+        }
+        eprintln!("SKIPPING test_live_pg_same_tx_drop_readd_different_type: local postgres unavailable");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        r#"
+        CREATE TABLE s_readd_int(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_readd_int SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE PUBLICATION p_readd_int FOR TABLE s_readd_int;
+        "#,
+    );
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_readd_int",
+        "p_readd_int",
+        "s_readd_int",
+        Duration::from_millis(50),
+    );
+
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_readd_int SET status = 'x' WHERE id = 5; \
+         ALTER TABLE s_readd_int DROP COLUMN status; \
+         ALTER TABLE s_readd_int ADD COLUMN status int; \
+         UPDATE s_readd_int SET status = 42, note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+    pg.exec_sql("INSERT INTO s_readd_int (id, status, note) VALUES (21, 99, 'after');");
+
+    wait_until(Duration::from_secs(30), "post-DDL insert applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `s_readd_int` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly on same-transaction DROP text + ADD int"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT `status` FROM `s_readd_int` FINAL WHERE `id` = 1"),
+        42,
+        "re-added int column must hold copied value 42 on row 1"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT `status` FROM `s_readd_int` FINAL WHERE `id` = 21"),
+        99,
+        "post-DDL insert must carry the new int column value"
+    );
+    assert_eq!(
+        query_i64(
+            &db,
+            "SELECT COUNT(*) FROM `s_readd_int` FINAL WHERE `id` = 5 AND `status` IS NULL"
+        ),
+        1,
+        "pre-DROP update on row 5 must not populate the re-added int column"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// With `--pgoutput-streaming` and `--pgoutput-two-phase` enabled (and `logical_decoding_work_mem`
+/// set to 64kB so large transactions stream while in progress), uncommitted DDL is deferred until
+/// `StreamCommit` / `CommitPrepared`, when PostgreSQL catalogs reflect the committed transaction:
+///   1. Streamed same-tx UPDATE + DROP + ADD (same type) never leaks pre-DROP values.
+///   2. Streamed same-tx DROP (text) + ADD (int) re-copies cleanly with the new Int64 column.
+///   3. Prepared (2PC) same-tx UPDATE + DROP + ADD (same type) reconciles on `COMMIT PREPARED`.
+///   4. Prepared (2PC) same-tx UPDATE + `ALTER COLUMN TYPE ... USING` reconciles on `COMMIT PREPARED`
+///      without deadlocking against the prepared transaction's `ACCESS EXCLUSIVE` lock.
+///   5. Prepared (2PC) `ADD COLUMN` followed by `ROLLBACK PREPARED` never mutates the destination.
+#[test]
+fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
+    let dir = temp_dir("stream_2pc_ddl");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        if require_live_pg() {
+            panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
+        }
+        eprintln!(
+            "SKIPPING test_live_pg_streaming_and_two_phase_drop_readd_and_retype: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+
+    pg.exec_sql(
+        r#"
+        CREATE TABLE s_str(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_str SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE TABLE s_str_int(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_str_int SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE TABLE s_2pc(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_2pc SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE TABLE o_2pc(id int PRIMARY KEY, amount int, note text);
+        INSERT INTO o_2pc SELECT g, 10, '' FROM generate_series(1, 20) g;
+        CREATE TABLE filler_stream(id int PRIMARY KEY, pad text);
+        CREATE PUBLICATION p_s2pc_ddl FOR TABLE s_str, s_str_int, s_2pc, o_2pc, filler_stream;
+        "#,
+    );
+
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
+    let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let mut cfg = PgMirrorConfig::new(
+        "127.0.0.1",
+        pg.port,
+        "postgres",
+        &pg.user,
+        &pg.password,
+        "slot_s2pc_ddl",
+        "p_s2pc_ddl",
+        dir.join("slot_s2pc_ddl.pgcd"),
+    );
+    cfg.pg_tls_mode = PgTlsMode::Disable;
+    cfg.network_policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: true,
+    };
+    cfg.tables = vec![
+        "public.s_str".into(),
+        "public.s_str_int".into(),
+        "public.s_2pc".into(),
+        "public.o_2pc".into(),
+        "public.filler_stream".into(),
+    ];
+    cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+    cfg.pgoutput_proto_version = 4;
+    cfg.pgoutput_streaming = true;
+    cfg.pgoutput_two_phase = true;
+    cfg.flush_interval = Duration::from_millis(50);
+    cfg.status_interval = Duration::from_millis(250);
+
+    let runner = Arc::new(PgMirrorRunner::new(cfg, sink).unwrap());
+    let metrics = runner.metrics();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let r_bg = Arc::clone(&runner);
+    let s_bg = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || r_bg.run_until_shutdown(s_bg));
+
+    wait_until(Duration::from_secs(20), "initial snapshot complete", || {
+        metrics.snapshot_complete.load(Ordering::Acquire)
+    });
+    pg.exec_sql(
+        "UPDATE s_str SET note = 'prime' WHERE id = 20; \
+         UPDATE s_str_int SET note = 'prime' WHERE id = 20; \
+         UPDATE s_2pc SET note = 'prime' WHERE id = 20; \
+         UPDATE o_2pc SET note = 'prime' WHERE id = 20;",
+    );
+    wait_until(Duration::from_secs(20), "prime rows replicated", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `note` = 'prime'") == 1
+    });
+    assert!(!handle.is_finished(), "mirror stopped during priming");
+
+    // 1. Streamed tx (>64kB) with pre-DROP UPDATE + DROP + ADD (same type) + post-ADD UPDATE.
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_str SET status = 'x' WHERE id = 5; \
+         INSERT INTO filler_stream SELECT g, repeat('a', 512) FROM generate_series(1, 300) g; \
+         ALTER TABLE s_str DROP COLUMN status; \
+         ALTER TABLE s_str ADD COLUMN status text; \
+         UPDATE s_str SET note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+
+    // 2. Streamed tx (>64kB) with DROP text + ADD int.
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_str_int SET status = 'x' WHERE id = 5; \
+         INSERT INTO filler_stream SELECT g, repeat('b', 512) FROM generate_series(301, 600) g; \
+         ALTER TABLE s_str_int DROP COLUMN status; \
+         ALTER TABLE s_str_int ADD COLUMN status int; \
+         UPDATE s_str_int SET status = 42, note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+
+    // 3. 2PC tx: pre-DROP UPDATE + DROP + ADD (same type) + post-ADD UPDATE.
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_2pc SET status = 'x' WHERE id = 5; \
+         ALTER TABLE s_2pc DROP COLUMN status; \
+         ALTER TABLE s_2pc ADD COLUMN status text; \
+         UPDATE s_2pc SET note = 'post' WHERE id = 1; \
+         PREPARE TRANSACTION 'gid_s2pc_b2b';",
+    );
+    thread::sleep(Duration::from_millis(200));
+    pg.exec_sql("COMMIT PREPARED 'gid_s2pc_b2b';");
+
+    // 4. 2PC tx: pre-ALTER UPDATE + ALTER COLUMN TYPE ... USING + post-ALTER UPDATE.
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE o_2pc SET amount = 77 WHERE id = 5; \
+         ALTER TABLE o_2pc ALTER COLUMN amount TYPE bigint USING amount::bigint * 100; \
+         UPDATE o_2pc SET note = 'post' WHERE id = 1; \
+         PREPARE TRANSACTION 'gid_o2pc_retype';",
+    );
+    thread::sleep(Duration::from_millis(200));
+    pg.exec_sql("COMMIT PREPARED 'gid_o2pc_retype';");
+
+    // 5. 2PC tx with ADD COLUMN followed by ROLLBACK PREPARED must not mutate destination.
+    pg.exec_sql(
+        "BEGIN; \
+         ALTER TABLE o_2pc ADD COLUMN rolled_back_col text; \
+         UPDATE o_2pc SET rolled_back_col = 'nope' WHERE id = 2; \
+         PREPARE TRANSACTION 'gid_o2pc_abort';",
+    );
+    thread::sleep(Duration::from_millis(200));
+    pg.exec_sql("ROLLBACK PREPARED 'gid_o2pc_abort';");
+
+    pg.exec_sql("INSERT INTO o_2pc (id, amount, note) VALUES (21, 900, 'sentinel');");
+    wait_until(Duration::from_secs(30), "all streaming and 2PC tx applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly during streaming/2PC DDL transactions"
+    );
+    assert!(
+        metrics.streamed_tx_committed_total.load(Ordering::Acquire) >= 2,
+        "expected >= 2 streamed transactions to commit, saw {}",
+        metrics.streamed_tx_committed_total.load(Ordering::Acquire)
+    );
+    assert!(
+        metrics.two_phase_committed_total.load(Ordering::Acquire) >= 2,
+        "expected >= 2 two-phase transactions to commit, saw {}",
+        metrics.two_phase_committed_total.load(Ordering::Acquire)
+    );
+
+    // Leg 1 assertions (streamed DROP+ADD same type)
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_str` FINAL WHERE `status` = 'x'"),
+        0,
+        "streamed pre-DROP update must not survive StreamCommit"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_str` FINAL WHERE `status` = 'old'"),
+        0
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_str` FINAL WHERE `note` = 'post'"),
+        1
+    );
+
+    // Leg 2 assertions (streamed DROP text + ADD int)
+    assert_eq!(
+        query_i64(&db, "SELECT `status` FROM `s_str_int` FINAL WHERE `id` = 1"),
+        42
+    );
+    assert_eq!(
+        query_i64(
+            &db,
+            "SELECT COUNT(*) FROM `s_str_int` FINAL WHERE `id` = 5 AND `status` IS NULL"
+        ),
+        1
+    );
+
+    // Leg 3 assertions (2PC DROP+ADD same type)
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_2pc` FINAL WHERE `status` = 'x'"),
+        0,
+        "2PC pre-DROP update must not survive CommitPrepared"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_2pc` FINAL WHERE `status` = 'old'"),
+        0
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_2pc` FINAL WHERE `note` = 'post'"),
+        1
+    );
+
+    // Leg 4 assertions (2PC ALTER COLUMN TYPE ... USING)
+    assert_eq!(
+        query_i64(&db, "SELECT `amount` FROM `o_2pc` FINAL WHERE `id` = 5"),
+        7700
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `amount` = 1000"),
+        19
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `note` = 'post'"),
+        1
+    );
+
+    // Leg 5 assertions (rolled-back 2PC ADD COLUMN)
+    let o_2pc_cols: Vec<String> = db
+        .custom_tables()
+        .describe_table("o_2pc")
+        .unwrap()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert!(
+        !o_2pc_cols.iter().any(|c| c == "rolled_back_col"),
+        "rolled-back 2PC ADD COLUMN must not exist on destination: {o_2pc_cols:?}"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Live-PostgreSQL regression test: when the mirror lags behind a later `RENAME COLUMN` or
+/// `DROP COLUMN` and replays a spilled streamed transaction (`T1`, DML only) followed by an
+/// intervening pre-DDL transaction (`Tx`) and then the DDL transaction (`T2`), `StreamCommit`
+/// must not apply `T2`'s RENAME/DROP early from live `pg_attribute`.
+#[test]
+fn test_live_pg_stream_commit_with_ahead_rename_and_drop_after_lag() {
+    let dir = temp_dir("stream_ahead_ddl");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        if require_live_pg() {
+            panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
+        }
+        eprintln!(
+            "SKIPPING test_live_pg_stream_commit_with_ahead_rename_and_drop_after_lag: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+
+    pg.exec_sql(
+        r#"
+        CREATE TABLE t_ren_lag(id int PRIMARY KEY, y text, note text);
+        INSERT INTO t_ren_lag VALUES (1, 'init1', ''), (2, 'init2', ''), (3, 'init3', '');
+        CREATE TABLE t_drop_lag(id int PRIMARY KEY, y text, note text);
+        INSERT INTO t_drop_lag VALUES (1, 'init1', ''), (2, 'init2', ''), (3, 'init3', '');
+        CREATE TABLE filler_lag(id int PRIMARY KEY, pad text);
+        CREATE PUBLICATION p_ahead_lag FOR TABLE t_ren_lag, t_drop_lag, filler_lag;
+        "#,
+    );
+
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
+    let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let ck_path = dir.join("slot_ahead_lag.pgcd");
+
+    let make_cfg = |spill_thresh: Option<usize>| {
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            pg.port,
+            "postgres",
+            &pg.user,
+            &pg.password,
+            "slot_ahead_lag",
+            "p_ahead_lag",
+            &ck_path,
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.tables = vec![
+            "public.t_ren_lag".into(),
+            "public.t_drop_lag".into(),
+            "public.filler_lag".into(),
+        ];
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        cfg.pgoutput_proto_version = 4;
+        cfg.pgoutput_streaming = true;
+        cfg.tx_spill_threshold_bytes = spill_thresh;
+        cfg.flush_interval = Duration::from_millis(50);
+        cfg.status_interval = Duration::from_millis(250);
+        cfg
+    };
+
+    // Session 1: complete initial snapshot, then stop the mirror so PG moves ahead while lagging.
+    let runner1 = Arc::new(PgMirrorRunner::new(make_cfg(None), sink.clone()).unwrap());
+    let m1 = runner1.metrics();
+    let s1 = Arc::new(AtomicBool::new(false));
+    let r1_bg = Arc::clone(&runner1);
+    let s1_bg = Arc::clone(&s1);
+    let h1 = thread::spawn(move || r1_bg.run_until_shutdown(s1_bg));
+    wait_until(Duration::from_secs(20), "session 1 snapshot complete", || {
+        m1.snapshot_complete.load(Ordering::Acquire)
+    });
+    s1.store(true, Ordering::Release);
+    h1.join().unwrap().unwrap();
+
+    // While the mirror is stopped, commit:
+    //   T1 (streamed >64kB, DML only on t_ren_lag and t_drop_lag)
+    //   Tx (regular pre-DDL UPDATE on t_ren_lag.y and t_drop_lag.y)
+    //   T2 (RENAME y -> z on t_ren_lag and DROP COLUMN y on t_drop_lag + post-DDL UPDATEs)
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE t_ren_lag SET y = 'from_t1', note = 'n1' WHERE id = 1; \
+         UPDATE t_drop_lag SET y = 'stale_t1', note = 'n1' WHERE id = 1; \
+         INSERT INTO filler_lag SELECT g, repeat('x', 512) FROM generate_series(1, 300) g; \
+         COMMIT;",
+    );
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE t_ren_lag SET y = 'from_tx', note = 'n2' WHERE id = 2; \
+         UPDATE t_drop_lag SET y = 'stale_tx', note = 'n2' WHERE id = 2; \
+         COMMIT;",
+    );
+    pg.exec_sql(
+        "BEGIN; \
+         ALTER TABLE t_ren_lag RENAME COLUMN y TO z; \
+         UPDATE t_ren_lag SET z = 'from_t2', note = 'n3' WHERE id = 3; \
+         ALTER TABLE t_drop_lag DROP COLUMN y; \
+         UPDATE t_drop_lag SET note = 'n3' WHERE id = 3; \
+         COMMIT;",
+    );
+
+    // Session 2: restart with spill enabled (1-byte threshold so T1 spills to disk) while live
+    // pg_attribute already shows t_ren_lag.z and t_drop_lag without y.
+    let runner2 = Arc::new(PgMirrorRunner::new(make_cfg(Some(1)), sink).unwrap());
+    let m2 = runner2.metrics();
+    let s2 = Arc::new(AtomicBool::new(false));
+    let r2_bg = Arc::clone(&runner2);
+    let s2_bg = Arc::clone(&s2);
+    let h2 = thread::spawn(move || r2_bg.run_until_shutdown(s2_bg));
+
+    wait_until(Duration::from_secs(30), "lagged streaming + DDL caught up", || {
+        h2.is_finished()
+            || (query_i64(
+                &db,
+                "SELECT COUNT(*) FROM `t_ren_lag` FINAL WHERE `id` = 3 AND `note` = 'n3'",
+            ) == 1
+                && query_i64(
+                    &db,
+                    "SELECT COUNT(*) FROM `t_drop_lag` FINAL WHERE `id` = 3 AND `note` = 'n3'",
+                ) == 1)
+    });
+    assert!(
+        !h2.is_finished(),
+        "mirror stopped unexpectedly while replaying spilled T1 ahead of later RENAME/DROP"
+    );
+    assert!(
+        m2.streamed_tx_committed_total.load(Ordering::Acquire) >= 1,
+        "expected >= 1 streamed tx committed"
+    );
+    assert!(
+        m2.tx_spills_total.load(Ordering::Acquire) >= 1,
+        "expected spilled T1"
+    );
+
+    for (id, expected) in [(1, "from_t1"), (2, "from_tx"), (3, "from_t2")] {
+        let res = db
+            .query(&format!(
+                "SELECT `z` FROM `t_ren_lag` FINAL WHERE `id` = {id}"
+            ))
+            .unwrap();
+        assert_eq!(
+            res.rows[0][0].as_str(),
+            Some(expected),
+            "t_ren_lag id={id} must preserve value under renamed column z"
+        );
+    }
+
+    // Re-add `y` on t_drop_lag in PostgreSQL and update row 3; rows 1 and 2 must remain NULL
+    // (proving pre-DROP T1 and Tx did not leak undeclared `y` keys).
+    pg.exec_sql(
+        "ALTER TABLE t_drop_lag ADD COLUMN y text; \
+         UPDATE t_drop_lag SET y = 'fresh' WHERE id = 3;",
+    );
+    wait_until(Duration::from_secs(20), "re-added y replicated", || {
+        h2.is_finished()
+            || db
+                .query("SELECT `y` FROM `t_drop_lag` FINAL WHERE `id` = 3")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row.first()).and_then(|v| v.as_str()).map(|s| s == "fresh"))
+                .unwrap_or(false)
+    });
+    assert!(!h2.is_finished(), "mirror stopped after re-add of dropped column");
+    assert_eq!(
+        query_i64(
+            &db,
+            "SELECT COUNT(*) FROM `t_drop_lag` FINAL WHERE `id` IN (1, 2) AND `y` IS NULL"
+        ),
+        2,
+        "pre-DROP T1 and Tx values must not resurrect after re-add"
+    );
+
+    s2.store(true, Ordering::Release);
+    h2.join().unwrap().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }

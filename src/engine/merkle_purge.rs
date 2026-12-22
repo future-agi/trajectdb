@@ -21,6 +21,149 @@ pub(super) enum MerklePurgeTarget<'a> {
     Trace(TraceId),
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MerkleReplayPositions<'a> {
+    pub(super) media_puts: &'a HashMap<String, u64>,
+    pub(super) eval_latest: &'a HashMap<String, u64>,
+    pub(super) cursor: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MerkleExtraLinks<'a> {
+    pub(super) exclusive_traces: &'a HashSet<TraceId>,
+    pub(super) erased_spans: &'a HashSet<(TraceId, SpanId)>,
+}
+
+/// Plan composite `4:<lsm_key>` checkpoint tombstones matching `target` (including remote-only
+/// stateless spans passed via `extra_links`). Called before logging the durable `V3\0` GDPR
+/// WAL record so crash replay and followers erase the exact same checkpoints as the live leader.
+pub(super) fn plan_checkpoint_tombstones(
+    lsm: &EvalLsmStore,
+    target: MerklePurgeTarget<'_>,
+    ver: u64,
+    snapshot_keys: Option<&HashSet<String>>,
+    include_trace_linked: bool,
+    extra_links: Option<MerkleExtraLinks<'_>>,
+) -> Result<Vec<(String, u64)>> {
+    let erased_spans: Option<&HashSet<(TraceId, SpanId)>> = extra_links.map(|e| e.erased_spans);
+    let has_trace = matches!(target, MerklePurgeTarget::Trace(_));
+    let has_spans = erased_spans.is_some_and(|s| !s.is_empty());
+    if !has_trace && !has_spans {
+        return Ok(Vec::new());
+    }
+    let erase_future_checkpoints = include_trace_linked && snapshot_keys.is_none();
+    let mut out = Vec::new();
+    for cp in lsm.all_checkpoints()? {
+        let cp_ck = format!("4:{}", cp.lsm_key());
+        if snapshot_keys.is_some_and(|keep| keep.contains(&cp_ck)) {
+            continue;
+        }
+        let version_eligible = if erase_future_checkpoints {
+            true
+        } else {
+            cp.created_ns <= ver
+        };
+        let matched = matches!(target, MerklePurgeTarget::Trace(t) if t == cp.trace_id)
+            || erased_spans.is_some_and(|s| s.contains(&(cp.trace_id, cp.span_id)));
+        if version_eligible && matched {
+            out.push((cp_ck, ver.max(cp.created_ns.saturating_add(1))));
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn queue_extended_blobs_for_keys(
+    lsm: &EvalLsmStore,
+    merkle: &mut MerkleDagStore,
+    keys: &[(String, u64)],
+    recovery: Option<(&HashMap<String, u64>, u64)>,
+) -> Result<()> {
+    let mut roots = MerkleRoots::default();
+    for (key, _) in keys {
+        if recovery.is_some_and(|(eval_writes, cursor)| {
+            eval_writes.get(key).is_some_and(|&lsn| lsn > cursor)
+        }) {
+            continue;
+        }
+        if let Some(raw_key) = key.strip_prefix("8:") {
+            if let Some(frame) = lsm.get_sensor_frame(raw_key)? {
+                roots.chunks.extend(frame.modal_blob_refs.values().copied());
+            }
+        } else if let Some(raw_key) = key.strip_prefix("4:")
+            && let Some(cp) = lsm.get_checkpoint(raw_key)?
+        {
+            mark_checkpoint(&mut roots, &cp);
+        }
+    }
+    if !roots.chunks.is_empty() || !roots.heads.is_empty() {
+        merkle.queue_purge(roots, &HashSet::new(), HashMap::new(), HashMap::new())?;
+    }
+    Ok(())
+}
+
+/// Capture and queue Merkle roots (plus media ACL revocations) for any live rows in
+/// `SensorFrame`, `Checkpoint`, `MediaAsset`, or `MediaTrack` that are about to be deleted by
+/// keyed snapshot import tombstones. Must run before `EvalLsmStore::apply_snapshot_keys` deletes
+/// those rows so erased modal, checkpoint, and media blobs become unreadable immediately and are
+/// physically reclaimed on `VACUUM`.
+pub(super) fn queue_snapshot_delete_blobs<'a>(
+    lsm: &EvalLsmStore,
+    merkle: &mut MerkleDagStore,
+    acl: &MediaAclStore,
+    deleted: impl Iterator<Item = (LsmNamespace, &'a str)>,
+) -> Result<()> {
+    let mut roots = MerkleRoots::default();
+    let mut deleted_asset_keys: HashSet<String> = HashSet::new();
+    let mut removed_assets: Vec<MediaAsset> = Vec::new();
+    let mut removed_tracks: Vec<MediaTrack> = Vec::new();
+    for (ns, key) in deleted {
+        match ns {
+            LsmNamespace::SensorFrame => {
+                if let Some(frame) = lsm.get_sensor_frame(key)? {
+                    roots.chunks.extend(frame.modal_blob_refs.values().copied());
+                }
+            }
+            LsmNamespace::Checkpoint => {
+                if let Some(cp) = lsm.get_checkpoint(key)? {
+                    mark_checkpoint(&mut roots, &cp);
+                }
+            }
+            LsmNamespace::MediaAsset => {
+                if let Some(asset) = lsm.get_media_asset(key)? {
+                    roots.chunks.insert(asset.blob_hash);
+                    deleted_asset_keys.insert(key.to_owned());
+                    removed_assets.push(asset);
+                }
+            }
+            LsmNamespace::MediaTrack => {
+                if let Some(track) = lsm.get_media_track(key)? {
+                    mark_track(&mut roots, &track);
+                    removed_tracks.push(track);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !roots.chunks.is_empty() || !roots.heads.is_empty() {
+        merkle.queue_purge(roots, &HashSet::new(), HashMap::new(), HashMap::new())?;
+    }
+    if !removed_assets.is_empty() || !removed_tracks.is_empty() {
+        let mut kept = HashSet::new();
+        if !removed_assets.is_empty() {
+            for asset in lsm.all_media_assets()? {
+                if !deleted_asset_keys.contains(&asset.lsm_key()) {
+                    kept.insert(asset.blob_hash);
+                }
+            }
+        }
+        let asset_refs: Vec<(&MediaAsset, u64)> =
+            removed_assets.iter().map(|a| (a, a.timestamp_ns)).collect();
+        let track_refs: Vec<&MediaTrack> = removed_tracks.iter().collect();
+        acl.revoke_assets(&asset_refs, &kept, &track_refs)?;
+    }
+    Ok(())
+}
+
 fn attribute_manifests(span: &Span) -> impl Iterator<Item = Result<Hash256>> + '_ {
     span.attributes.values().filter_map(|value| {
         let s = value.as_str()?;
@@ -329,13 +472,19 @@ impl MerklePurgeTarget<'_> {
         merkle: &mut MerkleDagStore,
         acl: &MediaAclStore,
         ver: u64,
-        recovery: Option<(&HashMap<String, u64>, u64)>,
+        recovery: Option<MerkleReplayPositions<'_>>,
         snapshot_keys: Option<&HashSet<String>>,
+        include_trace_linked: bool,
+        extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
         let mut purge = match spans {
             Some((columnar, memtable)) => self.capture(columnar, memtable)?,
             None => PayloadPurge::default(),
         };
+        if let Some(extra) = extra_links {
+            purge.traces.extend(extra.exclusive_traces.iter().copied());
+            purge.spans.extend(extra.erased_spans.iter().copied());
+        }
         let assets = lsm.media_assets_for_purge()?;
         let tracks = lsm.all_media_tracks()?;
         let mut removed = Vec::new();
@@ -346,11 +495,11 @@ impl MerklePurgeTarget<'_> {
             });
             if !kept_by_snapshot
                 && self.matches(&a.user_id, a.trace_id)
-                && !recovery.is_some_and(|(puts, cursor)| {
-                    !puts.is_empty()
-                        && puts
+                && !recovery.is_some_and(|r| {
+                    !r.media_puts.is_empty()
+                        && r.media_puts
                             .get(&MediaAclStore::asset_key(a))
-                            .is_some_and(|&lsn| lsn > cursor)
+                            .is_some_and(|&lsn| lsn > r.cursor)
                 })
             {
                 purge.roots.chunks.insert(a.blob_hash);
@@ -371,11 +520,102 @@ impl MerklePurgeTarget<'_> {
         for track in &tracks {
             mark_track(&mut purge.roots, track);
         }
+        if include_trace_linked {
+            let frames: Vec<_> = lsm
+                .all_sensor_frames()?
+                .into_iter()
+                .filter(|f| !f.modal_blob_refs.is_empty())
+                .collect();
+            if !frames.is_empty() {
+                let exclusive_traces: HashSet<TraceId> = match self {
+                    Self::Trace(_) => purge.traces.clone(),
+                    Self::User(uid) => {
+                        if let Some(extra) = extra_links {
+                            extra.exclusive_traces.clone()
+                        } else {
+                            let mut shared = HashSet::new();
+                            if let Some((columnar, memtable)) = spans {
+                                let target = SpanUserMatch::purge(uid);
+                                for sp in memtable {
+                                    if purge.traces.contains(&sp.trace_id)
+                                        && !target.matches(sp)
+                                        && !span_is_deleted(sp)
+                                    {
+                                        shared.insert(sp.trace_id);
+                                    }
+                                }
+                                for seg in &columnar.segments {
+                                    if purge.traces.iter().any(|t| seg.zonemap.may_match_trace(t)) {
+                                        for sp in seg.read_all_spans()? {
+                                            if purge.traces.contains(&sp.trace_id)
+                                                && !target.matches(&sp)
+                                                && !span_is_deleted(&sp)
+                                            {
+                                                shared.insert(sp.trace_id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            purge
+                                .traces
+                                .iter()
+                                .copied()
+                                .filter(|t| !shared.contains(t))
+                                .collect()
+                        }
+                    }
+                };
+                for frame in &frames {
+                    let frame_ck = format!("8:{}", frame.lsm_key());
+                    let kept_by_snapshot =
+                        snapshot_keys.is_some_and(|keep| keep.contains(&frame_ck));
+                    let written_after = recovery.is_some_and(|r| {
+                        r.eval_latest.get(&frame_ck).is_some_and(|&lsn| lsn > r.cursor)
+                    });
+                    let matches_frame = match self {
+                        Self::Trace(tid) => !tid.is_zero() && frame.trace_id == tid,
+                        Self::User(uid) => {
+                            if let Some(owner) =
+                                frame.attributes.get("user_id").and_then(JsonValue::as_str)
+                                && !owner.is_empty()
+                            {
+                                owner == uid
+                            } else {
+                                !frame.trace_id.is_zero()
+                                    && exclusive_traces.contains(&frame.trace_id)
+                            }
+                        }
+                    };
+                    if !kept_by_snapshot && !written_after && matches_frame {
+                        purge
+                            .roots
+                            .chunks
+                            .extend(frame.modal_blob_refs.values().copied());
+                    }
+                }
+            }
+        }
         let mut checkpoints = Vec::new();
-        if !purge.traces.is_empty() {
+        if !purge.traces.is_empty() || !purge.spans.is_empty() {
+            let erase_future_checkpoints = include_trace_linked && snapshot_keys.is_none();
             for cp in lsm.all_checkpoints()? {
-                if cp.created_ns <= ver && (matches!(self, Self::Trace(t) if t == cp.trace_id)
-                    || purge.spans.contains(&(cp.trace_id, cp.span_id)))
+                let cp_ck = format!("4:{}", cp.lsm_key());
+                let kept_by_snapshot = snapshot_keys.is_some_and(|keep| keep.contains(&cp_ck));
+                if kept_by_snapshot {
+                    continue;
+                }
+                let written_after = recovery.is_some_and(|r| {
+                    r.eval_latest.get(&cp_ck).is_some_and(|&lsn| lsn > r.cursor)
+                });
+                let version_eligible = if erase_future_checkpoints {
+                    !written_after
+                } else {
+                    cp.created_ns <= ver
+                };
+                if version_eligible
+                    && (matches!(self, Self::Trace(t) if t == cp.trace_id)
+                        || purge.spans.contains(&(cp.trace_id, cp.span_id)))
                 {
                     mark_checkpoint(&mut purge.roots, &cp);
                     checkpoints.push((cp.lsm_key(), ver.max(cp.created_ns.saturating_add(1))));
@@ -427,7 +667,7 @@ impl MerklePurgeTarget<'_> {
             Self::User(uid) => Some(MerkleDagStore::edge_owner_digest(uid)),
             Self::Trace(_) => None,
         };
-        let edge_before = recovery.map(|(_, cursor)| cursor);
+        let edge_before = recovery.map(|r| r.cursor);
         if let Some(owner) = &edge_owner {
             purge.roots.chunks.extend(merkle.edge_owner_hashes(owner, edge_before));
         }
@@ -456,7 +696,57 @@ impl MerklePurgeTarget<'_> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RemoteUserLinks {
+    pub(super) exclusive_traces: HashSet<TraceId>,
+    pub(super) other_user_traces: HashSet<TraceId>,
+    pub(super) erased_spans: HashSet<(TraceId, SpanId)>,
+    pub(super) other_user_spans: HashSet<(TraceId, SpanId)>,
+}
+
 impl TrajectDb {
+    /// Read-only scan of remote stateless S3 segments to resolve the erased user's exclusive
+    /// traces and `(trace_id, span_id)` pairs BEFORE planning or writing the atomic GDPR WAL
+    /// batch (so planning or WAL failures never leave remote S3 spans mutated).
+    pub(super) fn scan_remote_user_links(&self, uid: &str) -> Result<RemoteUserLinks> {
+        let Some(s3) = self.stateless_s3() else {
+            return Ok(RemoteUserLinks::default());
+        };
+        let target = SpanUserMatch::purge(uid);
+        let mut matching_traces: HashSet<TraceId> = HashSet::new();
+        let mut other_user_traces: HashSet<TraceId> = HashSet::new();
+        let mut erased_spans: HashSet<(TraceId, SpanId)> = HashSet::new();
+        let mut other_user_spans: HashSet<(TraceId, SpanId)> = HashSet::new();
+        s3.scan_all_spans_read_only(|sp| {
+            let erase = target.matches(sp);
+            if !sp.trace_id.is_zero() {
+                if erase {
+                    matching_traces.insert(sp.trace_id);
+                    if !sp.span_id.is_zero() {
+                        erased_spans.insert((sp.trace_id, sp.span_id));
+                    }
+                } else if !span_is_deleted(sp) {
+                    other_user_traces.insert(sp.trace_id);
+                    if !sp.span_id.is_zero() {
+                        other_user_spans.insert((sp.trace_id, sp.span_id));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let exclusive_traces: HashSet<TraceId> = matching_traces
+            .difference(&other_user_traces)
+            .copied()
+            .collect();
+        erased_spans.retain(|k| !other_user_spans.contains(k));
+        Ok(RemoteUserLinks {
+            exclusive_traces,
+            other_user_traces,
+            erased_spans,
+            other_user_spans,
+        })
+    }
+
     pub(super) fn begin_user_erasure(
         &self,
         db: &mut DbInner,
@@ -601,8 +891,10 @@ impl TrajectDb {
         db: &mut DbInner,
         target: MerklePurgeTarget<'_>,
         ver: u64,
+        include_trace_linked: bool,
+        extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
-        self.purge_payloads_except(db, target, ver, None)
+        self.purge_payloads_except(db, target, ver, None, include_trace_linked, extra_links)
     }
 
     pub(super) fn purge_payloads_except(
@@ -611,6 +903,8 @@ impl TrajectDb {
         target: MerklePurgeTarget<'_>,
         ver: u64,
         snapshot_keys: Option<&HashSet<String>>,
+        include_trace_linked: bool,
+        extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
         db.wal.sync()?;
         let memtable = match target {
@@ -625,6 +919,8 @@ impl TrajectDb {
             ver,
             None,
             snapshot_keys,
+            include_trace_linked,
+            extra_links,
         )?;
         self.dag_node_owners.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?.clear();
         self.dag_node_owners_hydrated.store(false, Ordering::Release);
