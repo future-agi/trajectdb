@@ -541,7 +541,7 @@ fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
         let exports = dir.join("exports");
         std::fs::create_dir_all(&exports).unwrap();
         let mut f = std::fs::File::create(exports.join("big60k.jsonl")).unwrap();
-        for i in 0..60_000usize {
+        for i in 0..180_000usize {
             writeln!(
                 f,
                 "{{\"id\":\"cp-{i}\",\"n\":{i},\"payload\":\"{}\"}}",
@@ -554,13 +554,16 @@ fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
         let pg_addr = free_addr();
         let pg_handle = spawn_pgwire_server(db.clone(), &pg_addr).unwrap();
         let pg_addr_clone = pg_addr.clone();
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
         let copy_thread = std::thread::spawn(move || {
             let mut s = pg_connect(&pg_addr_clone);
+            let _ = tx_ready.send(());
             pg_query(&mut s, "COPY rel FROM 'big60k.jsonl' FORMAT JSONL")
         });
 
-        // Wait until the COPY has connected and entered file parsing / row insertion.
-        std::thread::sleep(Duration::from_millis(200));
+        // Wait until the PGwire client has connected and sent COPY, then trigger shutdown mid-flight.
+        rx_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
         let t0 = Instant::now();
         db.begin_shutdown();
 
@@ -598,7 +601,7 @@ fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
         let exports = dir.join("exports");
         std::fs::create_dir_all(&exports).unwrap();
         let mut f = std::fs::File::create(exports.join("big60k.jsonl")).unwrap();
-        for i in 0..60_000usize {
+        for i in 0..180_000usize {
             writeln!(
                 f,
                 "{{\"id\":\"hc-{i}\",\"n\":{i},\"payload\":\"{}\"}}",
@@ -620,7 +623,7 @@ fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
                 br#"{"query":"COPY rel_http FROM 'big60k.jsonl' FORMAT JSONL"}"#,
             )
         });
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(25));
         let t0 = Instant::now();
         db.begin_shutdown();
         let (st, body) = http_copy_thread.join().unwrap();
