@@ -324,6 +324,21 @@ impl ScopedWorkerPool {
         let cap = crate::storage::custom_tables::ct_worker_cap_to_pin();
         let apply_ctx = crate::cluster::apply_level::capture_apply_context();
         let qcheck_opt = crate::query::executor::active_query_check_to_pin();
+        let regex_hook = crate::query::regex::current_abort_hook();
+        if cap.is_none() && !apply_ctx.is_active() && qcheck_opt.is_none() && regex_hook.is_none() {
+            return self.dispatch_to_helpers(eff_workers, num_tasks, f);
+        }
+        let wrapped = |task_idx: usize| {
+            let _regex_guard = regex_hook.as_ref().map(|(dl, cancel, tripped)| {
+                crate::query::regex::install_abort_shared(
+                    *dl,
+                    Arc::clone(cancel),
+                    Arc::clone(tripped),
+                )
+            });
+            f(task_idx)
+        };
+        let f = &wrapped;
         match (cap, apply_ctx.is_active(), qcheck_opt) {
             (None, false, None) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
             (Some(cap), false, None) => {
@@ -478,6 +493,7 @@ where
     // compatibility flags (without forwarding the full apply context) and any active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
+    let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
@@ -494,9 +510,14 @@ where
                             crate::query::lexer::with_backtick_quoted_ident_legacy(
                                 backtick_legacy,
                                 || {
-                                    crate::query::executor::with_trajectory_prefilter_legacy(
-                                        traj_legacy,
-                                        || f(idx),
+                                    crate::query::executor::with_join_exact_int_agg_legacy(
+                                        join_legacy,
+                                        || {
+                                            crate::query::executor::with_trajectory_prefilter_legacy(
+                                                traj_legacy,
+                                                || f(idx),
+                                            )
+                                        },
                                     )
                                 },
                             )
@@ -520,6 +541,7 @@ where
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
+    let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
@@ -536,9 +558,14 @@ where
                             crate::query::lexer::with_backtick_quoted_ident_legacy(
                                 backtick_legacy,
                                 || {
-                                    crate::query::executor::with_trajectory_prefilter_legacy(
-                                        traj_legacy,
-                                        || f(idx),
+                                    crate::query::executor::with_join_exact_int_agg_legacy(
+                                        join_legacy,
+                                        || {
+                                            crate::query::executor::with_trajectory_prefilter_legacy(
+                                                traj_legacy,
+                                                || f(idx),
+                                            )
+                                        },
                                     )
                                 },
                             )
