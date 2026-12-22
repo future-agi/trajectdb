@@ -1001,3 +1001,216 @@ fn test_tra199_reset_chunk_without_schemas_keeps_local_tables() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "linux")]
+fn read_proc_rss_anon_kib() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("RssAnon:") {
+            let num = rest.split_whitespace().next()?;
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Streaming Snapshot v2 follower replay must keep incremental anonymous RSS bounded (`<= 64 MiB`)
+/// across multi-megabyte custom-table chunks and bulk span chunks while preserving exact counts
+/// and streaming text-search fidelity on the restored follower.
+#[test]
+fn test_streaming_snapshot_v2_follower_bounded_rss_and_full_fidelity() {
+    let dir = make_temp_dir("stream_rss_bound");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let follower_idx = (0..3).find(|&i| i != leader_idx).unwrap();
+    let follower_node_id = nodes[follower_idx].node_id();
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    let (ddl_idx, ddl_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE t_rss (id UInt64, payload String) ENGINE = MergeTree ORDER BY id"
+                    .to_string(),
+                None,
+            ),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    leader_group
+        .wait_for_commit(ddl_idx, ddl_term, 1, Duration::from_secs(5))
+        .unwrap();
+
+    // Stop follower before bulk load + snapshot compaction so it catches up via Snapshot v2.
+    let follower_addr = nodes[follower_idx].addr().to_string();
+    nodes[follower_idx].stop();
+
+    // Load 2,400 incompressible custom-table rows (~24 MiB) across 24 batches.
+    let total_rows = 2_400usize;
+    let batch_size = 100usize;
+    for b in 0..(total_rows / batch_size) {
+        let mut arr = String::with_capacity(batch_size * 10_500);
+        arr.push('[');
+        for j in 0..batch_size {
+            if j > 0 {
+                arr.push(',');
+            }
+            let id = b * batch_size + j + 1;
+            let payload = incompressible_hex(id as u64 + 77_000, 10_240);
+            arr.push_str(&format!("{{\"id\":{id},\"payload\":\"{payload}\"}}"));
+        }
+        arr.push(']');
+        let (idx, term, _) = leader_group
+            .propose_cmd_local(
+                MultiRaftCmd::insert_custom_rows(0, "t_rss".to_string(), arr, None),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        leader_group
+            .wait_for_commit(idx, term, batch_size, Duration::from_secs(15))
+            .unwrap();
+    }
+
+    // Load 12,000 spans (crossing the bulk streaming snapshot replay threshold) including a
+    // needle span to verify streaming full-text search fallback after bulk replay.
+    let total_spans = 12_000usize;
+    let span_batch = 500usize;
+    let shared_tids: Vec<TraceId> = (0..120).map(|_| TraceId::new_random()).collect();
+    for b in 0..(total_spans / span_batch) {
+        let mut spans = Vec::with_capacity(span_batch);
+        for j in 0..span_batch {
+            let ordinal = b * span_batch + j;
+            let tid = shared_tids[ordinal % shared_tids.len()];
+            let output_text = if ordinal == 7_777 {
+                "unique_snapshot_needle_token_xyz".to_string()
+            } else {
+                format!("bulk_span_body_{ordinal}")
+            };
+            spans.push(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "snap_rss_span".into(),
+                kind: SpanKind::Llm,
+                output_text,
+                ..Span::default()
+            });
+        }
+        let (idx, term, _) = leader_group
+            .propose_cmd_local(MultiRaftCmd::from_spans(0, &spans), None)
+            .unwrap()
+            .unwrap();
+        leader_group
+            .wait_for_commit(idx, term, span_batch, Duration::from_secs(15))
+            .unwrap();
+    }
+
+    let snap_idx = leader_group
+        .force_compact_snapshot()
+        .expect("force_compact_snapshot");
+
+    // Wipe follower and establish a pre-transfer baseline before re-attaching it.
+    let wiped_node_dir = dir.join(format!("node_{follower_node_id}"));
+    let wiped_db_dir = dir.join(format!("db_n{follower_node_id}_s0"));
+    drop(dbs.remove(follower_idx));
+    let _ = fs::remove_dir_all(&wiped_node_dir);
+    let _ = fs::remove_dir_all(&wiped_db_dir);
+
+    #[cfg(target_os = "linux")]
+    let baseline_anon_kib = read_proc_rss_anon_kib().unwrap_or(0);
+
+    let mut f_cfg = MultiRaftNodeConfig::new(follower_node_id, &follower_addr, &wiped_node_dir);
+    f_cfg.heartbeat_ms = 35;
+    f_cfg.election_timeout_ms = 260;
+    let restarted_follower = MultiRaftClusterNode::spawn(f_cfg).expect("respawn follower");
+    let f_db = Arc::new(TrajectDb::open(DbConfig::new(&wiped_db_dir)).expect("reopen follower db"));
+    let f_peers: HashMap<u64, String> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != follower_idx)
+        .map(|(_, n)| (n.node_id(), n.addr().to_string()))
+        .collect();
+    restarted_follower
+        .add_shard(0, f_peers, f_db.clone(), None)
+        .expect("re-attach shard 0");
+
+    #[cfg(target_os = "linux")]
+    let mut peak_anon_kib = baseline_anon_kib;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        #[cfg(target_os = "linux")]
+        if let Some(cur) = read_proc_rss_anon_kib() {
+            peak_anon_kib = peak_anon_kib.max(cur);
+        }
+        let st = restarted_follower.shard_status(0).unwrap();
+        if st.last_applied >= snap_idx {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "wiped follower did not catch up to snap_idx={snap_idx} (last_applied={})",
+            st.last_applied
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let growth_kib = peak_anon_kib.saturating_sub(baseline_anon_kib);
+        println!("streaming snapshot v2 follower anonymous RSS growth: {growth_kib} KiB");
+        assert!(
+            growth_kib <= 64 * 1024,
+            "streaming snapshot follower anonymous RSS grew by {growth_kib} KiB (>{} KiB bound)",
+            64 * 1024
+        );
+    }
+
+    assert_eq!(
+        query_single_u64(&f_db, "SELECT count() FROM t_rss"),
+        total_rows as u64
+    );
+    assert_eq!(
+        query_single_u64(&f_db, "SELECT count() FROM spans"),
+        total_spans as u64
+    );
+    assert_eq!(
+        query_single_u64(
+            &f_db,
+            "SELECT count() FROM spans WHERE MATCHES 'unique_snapshot_needle_token_xyz'"
+        ),
+        1,
+        "streaming text-search fallback must find restored spans after bulk snapshot replay"
+    );
+
+    restarted_follower.stop();
+    for (i, n) in nodes.iter().enumerate() {
+        if i != follower_idx {
+            n.stop();
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
