@@ -17714,7 +17714,7 @@ fn push_ct_cmp_pred(
                     }
                     return is_declared;
                 }
-                if let Some(ns) = epoch_i64_to_signed_ns(*i)
+                if let Some(ns) = crate::model::span::epoch_i64_to_ns(*i)
                     && ns >= 10_000_000_000_000_000
                 {
                     push_str(col, op, ns.to_string(), out);
@@ -17728,7 +17728,7 @@ fn push_ct_cmp_pred(
                     push_num(col, op, *f, out);
                     return is_declared;
                 }
-                if let Some(ns) = epoch_f64_to_signed_ns(*f)
+                if let Some(ns) = crate::model::span::epoch_f64_to_ns(*f)
                     && ns >= 10_000_000_000_000_000
                 {
                     push_str(col, op, ns.to_string(), out);
@@ -43049,9 +43049,13 @@ fn epoch_json_to_order_i128(v: &JsonValue) -> Option<i128> {
 }
 
 /// Exact epoch-to-ns scaler capped to signed `i64` Unix nanoseconds (`0..=i64::MAX`,
-/// 1970-01-01 .. 2262-04-11) so `CAST(... AS DateTime*)`, `DeclaredTemporal` generic comparisons,
-/// and pushed-down custom-table scans agree identically on negative values (`< 0`) and years
-/// beyond `i64::MAX` (`[9223372037, 1e10)` s, `[9223372036855, 1e13)` ms, `[9223372036854776, 1e16)` µs).
+/// 1970-01-01 .. 2262-04-11) for `JsonValue::Int(i64)` materialization in
+/// `CAST(... AS DateTime*)` and `toDateTime`/`toDateTime64`. Negative inputs (`< 0`) and values
+/// exceeding `i64::MAX` ns (`[9223372037, 1e10)` s, `[9223372036855, 1e13)` ms,
+/// `[9223372036854776, 1e16)` µs) return `None` so callers keep the raw value instead of
+/// saturating; direct predicate comparisons evaluate `CAST`/`toDateTime*` in uncapped `i128`
+/// (`exact_overflow_ns_from_cast` / `exact_overflow_ns_from_todatetime`) so years 2262–2286
+/// agree with uncapped `DeclaredTemporal` columns, pushed-down scans, and ISO strings.
 #[inline]
 fn epoch_i64_to_signed_ns(v: i64) -> Option<i64> {
     crate::model::span::epoch_i64_to_ns(v).and_then(|u| i64::try_from(u).ok())
@@ -43060,6 +43064,50 @@ fn epoch_i64_to_signed_ns(v: i64) -> Option<i64> {
 #[inline]
 fn epoch_f64_to_signed_ns(f: f64) -> Option<i64> {
     crate::model::span::epoch_f64_to_ns(f).and_then(|u| i64::try_from(u).ok())
+}
+
+/// Returns the exact uncapped `i128` nanosecond timestamp when `CAST(v AS DateTime*)` at apply
+/// level 2+ overflows signed `i64` (`u > i64::MAX as u64`, years 2262–2286). Normal dates
+/// (`0..=i64::MAX` ns) and negative inputs return `None` because `JsonValue::Int` already holds
+/// the exact value.
+#[inline]
+pub(crate) fn exact_overflow_ns_from_cast(
+    v: &JsonValue,
+    preserve_raw_ns: bool,
+    inner_exact: Option<i128>,
+) -> Option<i128> {
+    if let Some(ns) = inner_exact {
+        return Some(ns);
+    }
+    if preserve_raw_ns {
+        return None;
+    }
+    let u = match v {
+        JsonValue::Int(i) => crate::model::span::epoch_i64_to_ns(*i),
+        JsonValue::Float(f) if f.is_finite() => crate::model::span::epoch_f64_to_ns(*f),
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if let Ok(i) = t.parse::<i64>() {
+                crate::model::span::epoch_i64_to_ns(i)
+            } else {
+                crate::model::span::parse_timestamp_str_to_ns(t)
+            }
+        }
+        _ => None,
+    }?;
+    (u > i64::MAX as u64).then_some(i128::from(u))
+}
+
+#[inline]
+fn exact_overflow_ns_from_todatetime(
+    v: &JsonValue,
+    prec: u32,
+    inner_exact: Option<i128>,
+) -> Option<i128> {
+    let ns = exact_overflow_ns_from_cast(v, false, inner_exact)?;
+    let step = 10i128.pow(9 - prec.min(9));
+    let trunc = ns.div_euclid(step).saturating_mul(step);
+    (trunc > i64::MAX as i128).then_some(trunc)
 }
 
 #[inline]
@@ -43073,11 +43121,11 @@ fn epoch_json_to_order_i128_with_scale(v: &JsonValue, already_ns: bool) -> Optio
     }
     match v {
         JsonValue::Int(i) => Some(
-            epoch_i64_to_signed_ns(*i)
+            crate::model::span::epoch_i64_to_ns(*i)
                 .map(i128::from)
                 .unwrap_or(i128::from(*i)),
         ),
-        JsonValue::Float(f) => epoch_f64_to_signed_ns(*f).map(i128::from),
+        JsonValue::Float(f) => crate::model::span::epoch_f64_to_ns(*f).map(i128::from),
         _ => None,
     }
 }
@@ -43136,15 +43184,18 @@ pub(crate) fn compare_predicate_values(
 }
 
 #[inline]
-pub(crate) fn compare_predicate_values_with_ns_flags(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compare_predicate_values_with_ns_and_exact(
     lv: &JsonValue,
     rv: &JsonValue,
     is_ts_col: bool,
     lhs_already_ns: bool,
     rhs_already_ns: bool,
+    lhs_exact_ns: Option<i128>,
+    rhs_exact_ns: Option<i128>,
     equality: Option<(&Expr, &Expr, &ComparisonSources)>,
 ) -> Option<Ordering> {
-    compare_predicate_values_with_scales(
+    compare_predicate_values_with_exact_ns(
         lv,
         rv,
         is_ts_col,
@@ -43158,8 +43209,125 @@ pub(crate) fn compare_predicate_values_with_ns_flags(
         } else {
             OperandScale::Plain
         },
+        lhs_exact_ns,
+        rhs_exact_ns,
         equality,
     )
+}
+
+fn compare_exact_i128_with_value(
+    exact_ns: i128,
+    other: &JsonValue,
+    other_scale: OperandScale,
+    is_ts_col: bool,
+) -> Option<Ordering> {
+    match other {
+        JsonValue::Int(i) => {
+            let rhs = if other_scale == OperandScale::DeclaredTemporal {
+                crate::model::span::epoch_i64_to_ns(*i)
+                    .map(i128::from)
+                    .unwrap_or(i128::from(*i))
+            } else {
+                i128::from(*i)
+            };
+            Some(exact_ns.cmp(&rhs))
+        }
+        JsonValue::Float(f) if f.is_finite() => {
+            if other_scale == OperandScale::DeclaredTemporal
+                && let Some(u) = crate::model::span::epoch_f64_to_ns(*f)
+            {
+                return Some(exact_ns.cmp(&i128::from(u)));
+            }
+            if *f < (i64::MAX as f64) {
+                Some(Ordering::Greater)
+            } else if *f >= (u64::MAX as f64) {
+                Some(Ordering::Less)
+            } else {
+                // Every finite f64 in [2^63, 2^64) is an exact integer.
+                Some(exact_ns.cmp(&i128::from(*f as u64)))
+            }
+        }
+        JsonValue::String(s) => {
+            if (is_ts_col || looks_like_iso_datetime(s))
+                && let Some(ns) = crate::model::span::parse_timestamp_str_to_ns(s)
+            {
+                return Some(exact_ns.cmp(&i128::from(ns)));
+            }
+            let t = s.trim();
+            if let Ok(n) = t.parse::<i128>() {
+                return Some(exact_ns.cmp(&n));
+            }
+            if let Some(Literal::Float(f)) = Literal::parse_numeric(t) {
+                return compare_exact_i128_with_value(
+                    exact_ns,
+                    &JsonValue::Float(f),
+                    OperandScale::Plain,
+                    false,
+                );
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compare_predicate_values_with_exact_ns(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    name_ts_col: bool,
+    lhs_scale: OperandScale,
+    rhs_scale: OperandScale,
+    lhs_exact_ns: Option<i128>,
+    rhs_exact_ns: Option<i128>,
+    equality: Option<(&Expr, &Expr, &ComparisonSources)>,
+) -> Option<Ordering> {
+    if lhs_exact_ns.is_none() && rhs_exact_ns.is_none() {
+        return compare_predicate_values_with_scales(
+            lv,
+            rv,
+            name_ts_col,
+            lhs_scale,
+            rhs_scale,
+            equality,
+        );
+    }
+    let any_declared_ts =
+        lhs_scale == OperandScale::DeclaredTemporal || rhs_scale == OperandScale::DeclaredTemporal;
+    let active_declared_ts =
+        any_declared_ts && crate::cluster::apply_level::epoch_datetime_compare_active();
+    let is_ts_col = name_ts_col || active_declared_ts;
+    match (lhs_exact_ns, rhs_exact_ns) {
+        (Some(a), Some(b)) => Some(a.cmp(&b)),
+        (Some(a), None) => {
+            if !matches!(rv, JsonValue::Int(_) | JsonValue::Float(_) | JsonValue::String(_))
+                || matches!(rv, JsonValue::Float(f) if !f.is_finite())
+            {
+                return Some(compare_json_total(lv, rv));
+            }
+            compare_exact_i128_with_value(a, rv, rhs_scale, is_ts_col).or_else(|| {
+                let (left, right, sources) = equality?;
+                (dynamic_operand(left, sources) || dynamic_operand(right, sources))
+                    .then_some(Ordering::Less)
+            })
+        }
+        (None, Some(b)) => {
+            if !matches!(lv, JsonValue::Int(_) | JsonValue::Float(_) | JsonValue::String(_))
+                || matches!(lv, JsonValue::Float(f) if !f.is_finite())
+            {
+                return Some(compare_json_total(lv, rv));
+            }
+            compare_exact_i128_with_value(b, lv, lhs_scale, is_ts_col)
+                .map(Ordering::reverse)
+                .or_else(|| {
+                    let (left, right, sources) = equality?;
+                    (dynamic_operand(left, sources) || dynamic_operand(right, sources))
+                        .then_some(Ordering::Less)
+                })
+        }
+        (None, None) => unreachable!(),
+    }
 }
 
 #[inline]
@@ -43245,16 +43413,44 @@ fn compare_sql(
     equality: Option<(&Expr, &Expr)>,
     ctx: &EvalContext,
 ) -> Option<Ordering> {
-    if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
-        return None;
-    }
-    let equality = equality.map(|(l, r)| (l, r, &ctx.comparison_sources));
-    let ord = compare_predicate_values_with_scales(
+    compare_sql_exact(
         lv,
         rv,
         name_ts_col,
         lhs_scale,
         rhs_scale,
+        None,
+        None,
+        equality,
+        ctx,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compare_sql_exact(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    name_ts_col: bool,
+    lhs_scale: OperandScale,
+    rhs_scale: OperandScale,
+    lhs_exact_ns: Option<i128>,
+    rhs_exact_ns: Option<i128>,
+    equality: Option<(&Expr, &Expr)>,
+    ctx: &EvalContext,
+) -> Option<Ordering> {
+    if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+        return None;
+    }
+    let equality = equality.map(|(l, r)| (l, r, &ctx.comparison_sources));
+    let ord = compare_predicate_values_with_exact_ns(
+        lv,
+        rv,
+        name_ts_col,
+        lhs_scale,
+        rhs_scale,
+        lhs_exact_ns,
+        rhs_exact_ns,
         equality,
     );
     if ord.is_none() {
@@ -43789,9 +43985,10 @@ fn extras_force_numeric(ctx: &EvalContext) -> bool {
         .is_some_and(|extras| extras.force_numeric_in_index)
 }
 
-fn eval_literal_list(
+fn eval_literal_list_exact(
     lhs: &Expr,
     value: &JsonValue,
+    lhs_exact_ns: Option<i128>,
     list: &[Literal],
     negated: bool,
     ctx: &EvalContext,
@@ -43807,6 +44004,30 @@ fn eval_literal_list(
     let is_ts = expr_is_timestamp_col(lhs) || active_declared_ts;
     let rhs_lit_expr = Expr::Literal(Literal::Null);
     let mut has_null = false;
+    if lhs_exact_ns.is_some() {
+        for item in list {
+            if matches!(item, Literal::Null) {
+                has_null = true;
+                continue;
+            }
+            let rv = ast_literal_to_json(item);
+            if compare_sql_exact(
+                value,
+                &rv,
+                is_ts,
+                lhs_scale,
+                OperandScale::Plain,
+                lhs_exact_ns,
+                None,
+                Some((lhs, &rhs_lit_expr)),
+                ctx,
+            ) == Some(Ordering::Equal)
+            {
+                return JsonValue::Bool(!negated);
+            }
+        }
+        return if has_null { JsonValue::Null } else { JsonValue::Bool(negated) };
+    }
     for item in list {
         let hit = match (value, item) {
             (_, Literal::Null) => {
@@ -43879,7 +44100,7 @@ pub(crate) fn outside_attribute_range(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_between(
+fn eval_between_exact(
     value: &JsonValue,
     low: &JsonValue,
     high: &JsonValue,
@@ -43887,18 +44108,135 @@ fn eval_between(
     val_scale: OperandScale,
     lo_scale: OperandScale,
     hi_scale: OperandScale,
+    val_exact: Option<i128>,
+    lo_exact: Option<i128>,
+    hi_exact: Option<i128>,
     negated: bool,
     ctx: &EvalContext,
 ) -> JsonValue {
-    let ge = compare_sql(value, low, name_ts, val_scale, lo_scale, None, ctx)
-        .map(|ord| ord != Ordering::Less);
-    let le = compare_sql(value, high, name_ts, val_scale, hi_scale, None, ctx)
-        .map(|ord| ord != Ordering::Greater);
+    let ge = compare_sql_exact(
+        value, low, name_ts, val_scale, lo_scale, val_exact, lo_exact, None, ctx,
+    )
+    .map(|ord| ord != Ordering::Less);
+    let le = compare_sql_exact(
+        value, high, name_ts, val_scale, hi_scale, val_exact, hi_exact, None, ctx,
+    )
+    .map(|ord| ord != Ordering::Greater);
     match (ge, le) {
         (Some(false), _) | (_, Some(false)) => JsonValue::Bool(negated),
         (Some(true), Some(true)) => JsonValue::Bool(!negated),
         _ => JsonValue::Null,
     }
+}
+
+fn eval_todatetime_val_and_exact(
+    name_upper: &str,
+    v: &JsonValue,
+    prec: u32,
+    inner_exact: Option<i128>,
+) -> (JsonValue, Option<i128>) {
+    let prec = if name_upper == "TODATETIME" {
+        0u32
+    } else {
+        prec.clamp(0, 9)
+    };
+    let step = 10i64.pow(9 - prec);
+    let level2 = crate::cluster::apply_level::epoch_datetime_compare_active();
+    let exact = if level2 {
+        exact_overflow_ns_from_todatetime(v, prec, inner_exact)
+    } else {
+        None
+    };
+    let out = if level2 {
+        match v {
+            JsonValue::Null => JsonValue::Null,
+            JsonValue::Int(i) => match epoch_i64_to_signed_ns(*i) {
+                Some(ns) => JsonValue::Int(ns.div_euclid(step).saturating_mul(step)),
+                None => JsonValue::Int(*i),
+            },
+            JsonValue::Float(f) if f.is_finite() => match epoch_f64_to_signed_ns(*f) {
+                Some(ns) => JsonValue::Int(ns.div_euclid(step).saturating_mul(step)),
+                None => JsonValue::Int(*f as i64),
+            },
+            JsonValue::String(s) => {
+                let t = s.trim();
+                if let Ok(i) = t.parse::<i64>() {
+                    match epoch_i64_to_signed_ns(i) {
+                        Some(ns) => JsonValue::Int(ns.div_euclid(step).saturating_mul(step)),
+                        None => JsonValue::Int(i),
+                    }
+                } else {
+                    match value_to_unix_ns(v).map(normalize_epoch_to_ns) {
+                        Some(ns) => JsonValue::Int(ns.div_euclid(step).saturating_mul(step)),
+                        None => JsonValue::Null,
+                    }
+                }
+            }
+            _ => match value_to_unix_ns(v).map(normalize_epoch_to_ns) {
+                Some(ns) => JsonValue::Int(ns.div_euclid(step).saturating_mul(step)),
+                None => JsonValue::Null,
+            },
+        }
+    } else {
+        let ns_opt = match v {
+            JsonValue::Null => None,
+            JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
+            JsonValue::Float(f) if f.is_finite() => {
+                if f.abs() < 1e11 {
+                    Some((*f * 1e9) as i64)
+                } else {
+                    Some(*f as i64)
+                }
+            }
+            _ => value_to_unix_ns(v).map(normalize_epoch_to_ns),
+        };
+        match ns_opt {
+            Some(ns) => JsonValue::Int(ns.div_euclid(step).saturating_mul(step)),
+            None => JsonValue::Null,
+        }
+    };
+    (out, exact)
+}
+
+fn eval_expr_with_exact_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> (JsonValue, Option<i128>) {
+    if crate::cluster::apply_level::epoch_datetime_compare_active() {
+        match expr {
+            Expr::Cast { expr: inner, target_type } if is_datetime_cast_target(target_type) => {
+                let (iv, i_exact) = eval_expr_with_exact_ns(inner, row, ctx);
+                let preserve_raw_ns = ctx.comparison_sources.already_unix_ns_expr(inner);
+                let exact = exact_overflow_ns_from_cast(&iv, preserve_raw_ns, i_exact);
+                let val = match eval_cast_value_with_preserve(iv, target_type, preserve_raw_ns) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        ctx.record_eval_error(err);
+                        JsonValue::Null
+                    }
+                };
+                return (val, exact);
+            }
+            Expr::Function { name, args }
+                if name.eq_ignore_ascii_case("TODATETIME")
+                    || name.eq_ignore_ascii_case("TODATETIME64") =>
+            {
+                let Some(a) = args.first() else {
+                    return (JsonValue::Null, None);
+                };
+                let (iv, i_exact) = eval_expr_with_exact_ns(a, row, ctx);
+                let upper = name.to_ascii_uppercase();
+                let prec = if upper == "TODATETIME" {
+                    0u32
+                } else {
+                    args.get(1)
+                        .and_then(|p| eval_expr(p, row, ctx).as_i64())
+                        .unwrap_or(9)
+                        .clamp(0, 9) as u32
+                };
+                return eval_todatetime_val_and_exact(&upper, &iv, prec, i_exact);
+            }
+            _ => {}
+        }
+    }
+    (eval_expr(expr, row, ctx), None)
 }
 
 fn declared_subscript_default(ty: &CustomColType) -> Option<JsonValue> {
@@ -44164,7 +44502,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             if list.is_empty() {
                 return JsonValue::Bool(negated);
             }
-            eval_literal_list(lhs, &eval_expr(lhs, row, ctx), list, negated, ctx)
+            let (lv, l_exact) = eval_expr_with_exact_ns(lhs, row, ctx);
+            eval_literal_list_exact(lhs, &lv, l_exact, list, negated, ctx)
         }
         Expr::Matches(q) => {
             let matched = match_row_against_index(row, ctx.fulltext_hits.get(q), ctx.fulltext_traces.get(q));
@@ -44291,8 +44630,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             _ => {
                 // Strict SQL 3-valued NULL semantics: any comparison against NULL yields NULL!
-                let lv = eval_expr(left, row, ctx);
-                let rv = eval_expr(right, row, ctx);
+                let (lv, l_exact) = eval_expr_with_exact_ns(left, row, ctx);
+                let (rv, r_exact) = eval_expr_with_exact_ns(right, row, ctx);
                 if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                     return JsonValue::Null;
                 }
@@ -44339,8 +44678,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let rhs_scale = ctx.comparison_sources.operand_scale(right);
                 let equality = matches!(op, BinOp::Eq | BinOp::Neq)
                     .then_some((left.as_ref(), right.as_ref()));
-                let Some(ord) = compare_sql(&lv, &rv, name_ts, lhs_scale, rhs_scale, equality, ctx)
-                else {
+                let Some(ord) = compare_sql_exact(
+                    &lv, &rv, name_ts, lhs_scale, rhs_scale, l_exact, r_exact, equality, ctx,
+                ) else {
                     return JsonValue::Null;
                 };
                 let b = match op {
@@ -44361,13 +44701,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             high,
             negated,
         } => {
-            let v = eval_expr(expr, row, ctx);
+            let (v, v_exact) = eval_expr_with_exact_ns(expr, row, ctx);
             if outside_attribute_range(expr, &v, low, &ctx.comparison_sources) || outside_attribute_range(expr, &v, high, &ctx.comparison_sources) {
                 return JsonValue::Null;
             }
-            let lo = eval_expr(low, row, ctx);
-            let hi = eval_expr(high, row, ctx);
-            eval_between(
+            let (lo, lo_exact) = eval_expr_with_exact_ns(low, row, ctx);
+            let (hi, hi_exact) = eval_expr_with_exact_ns(high, row, ctx);
+            eval_between_exact(
                 &v,
                 &lo,
                 &hi,
@@ -44375,6 +44715,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 ctx.comparison_sources.operand_scale(expr),
                 ctx.comparison_sources.operand_scale(low),
                 ctx.comparison_sources.operand_scale(high),
+                v_exact,
+                lo_exact,
+                hi_exact,
                 *negated,
                 ctx,
             )
@@ -44385,11 +44728,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             else_expr,
         } => {
             if let Some(op_expr) = operand {
-                let op_val = eval_expr(op_expr, row, ctx);
+                let (op_val, op_exact) = eval_expr_with_exact_ns(op_expr, row, ctx);
                 if !matches!(op_val, JsonValue::Null) {
                     for (when_expr, then_expr) in branches {
-                        let w_val = eval_expr(when_expr, row, ctx);
-                        if !matches!(w_val, JsonValue::Null) && val_eq_sql(&op_val, &w_val, op_expr, when_expr, ctx) {
+                        let (w_val, w_exact) = eval_expr_with_exact_ns(when_expr, row, ctx);
+                        if !matches!(w_val, JsonValue::Null)
+                            && val_eq_sql_exact(
+                                &op_val, &w_val, op_expr, when_expr, op_exact, w_exact, ctx,
+                            )
+                        {
                             return eval_expr(then_expr, row, ctx);
                         }
                     }
@@ -46555,43 +46902,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 };
                 let v = eval_expr(a, row, ctx);
-                let ns_opt = match &v {
-                    JsonValue::Null => None,
-                    JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
-                    JsonValue::Float(f) if f.is_finite() => {
-                        if crate::cluster::apply_level::epoch_datetime_compare_active() {
-                            if f.abs() < 1e10 {
-                                Some((*f * 1e9) as i64)
-                            } else if f.abs() < 1e13 {
-                                Some((*f * 1e6) as i64)
-                            } else if f.abs() < 1e16 {
-                                Some((*f * 1e3) as i64)
-                            } else {
-                                Some(*f as i64)
-                            }
-                        } else if f.abs() < 1e11 {
-                            Some((*f * 1e9) as i64)
-                        } else {
-                            Some(*f as i64)
-                        }
-                    }
-                    _ => value_to_unix_ns(&v).map(normalize_epoch_to_ns),
+                let prec = if name == "TODATETIME" {
+                    0u32
+                } else {
+                    args.get(1)
+                        .and_then(|p| eval_expr(p, row, ctx).as_i64())
+                        .unwrap_or(9)
+                        .clamp(0, 9) as u32
                 };
-                match ns_opt {
-                    Some(ns) => {
-                        let prec = if name == "TODATETIME" {
-                            0u32
-                        } else {
-                            args.get(1)
-                                .and_then(|p| eval_expr(p, row, ctx).as_i64())
-                                .unwrap_or(9)
-                                .clamp(0, 9) as u32
-                        };
-                        let step = 10i64.pow(9 - prec);
-                        JsonValue::Int(ns.div_euclid(step).saturating_mul(step))
-                    }
-                    None => JsonValue::Null,
-                }
+                eval_todatetime_val_and_exact(name, &v, prec, None).0
             }
             "PARSEDATETIME64BESTEFFORT"
             | "PARSEDATETIME64BESTEFFORTORNULL"
@@ -52007,9 +52326,32 @@ fn norm_f64(v: f64) -> f64 {
 
 #[inline]
 fn val_eq_sql(a: &JsonValue, b: &JsonValue, lhs: &Expr, rhs: &Expr, ctx: &EvalContext) -> bool {
+    val_eq_sql_exact(a, b, lhs, rhs, None, None, ctx)
+}
+
+#[inline]
+fn val_eq_sql_exact(
+    a: &JsonValue,
+    b: &JsonValue,
+    lhs: &Expr,
+    rhs: &Expr,
+    lhs_exact_ns: Option<i128>,
+    rhs_exact_ns: Option<i128>,
+    ctx: &EvalContext,
+) -> bool {
     let lhs_scale = ctx.comparison_sources.operand_scale(lhs);
     let rhs_scale = ctx.comparison_sources.operand_scale(rhs);
-    compare_sql(a, b, false, lhs_scale, rhs_scale, Some((lhs, rhs)), ctx) == Some(Ordering::Equal)
+    compare_sql_exact(
+        a,
+        b,
+        false,
+        lhs_scale,
+        rhs_scale,
+        lhs_exact_ns,
+        rhs_exact_ns,
+        Some((lhs, rhs)),
+        ctx,
+    ) == Some(Ordering::Equal)
 }
 
 #[inline]
@@ -56180,6 +56522,56 @@ pub(crate) fn sql_or(left: JsonValue, right: impl FnOnce() -> JsonValue) -> Json
     }
 }
 
+fn eval_agg_expr_with_exact_ns(
+    expr: &Expr,
+    group: &[&RowMap],
+    projected: &RowMap,
+    ctx: &EvalContext,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<(JsonValue, Option<i128>)> {
+    if crate::cluster::apply_level::epoch_datetime_compare_active() {
+        match expr {
+            Expr::Cast { expr: inner, target_type } if is_datetime_cast_target(target_type) => {
+                let (iv, i_exact) = eval_agg_expr_with_exact_ns(inner, group, projected, ctx, qctx)?;
+                let preserve_raw_ns = ctx.comparison_sources.already_unix_ns_expr(inner);
+                let exact = exact_overflow_ns_from_cast(&iv, preserve_raw_ns, i_exact);
+                let val = match eval_cast_value_with_preserve(iv, target_type, preserve_raw_ns) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        ctx.record_eval_error(err);
+                        JsonValue::Null
+                    }
+                };
+                return Ok((val, exact));
+            }
+            Expr::Function { name, args }
+                if name.eq_ignore_ascii_case("TODATETIME")
+                    || name.eq_ignore_ascii_case("TODATETIME64") =>
+            {
+                let Some(a) = args.first() else {
+                    return Ok((JsonValue::Null, None));
+                };
+                let (iv, i_exact) = eval_agg_expr_with_exact_ns(a, group, projected, ctx, qctx)?;
+                let upper = name.to_ascii_uppercase();
+                let prec = if upper == "TODATETIME" {
+                    0u32
+                } else {
+                    match args.get(1) {
+                        Some(p) => eval_agg_expr(p, group, projected, ctx, qctx)?
+                            .as_i64()
+                            .unwrap_or(9)
+                            .clamp(0, 9) as u32,
+                        None => 9u32,
+                    }
+                };
+                return Ok(eval_todatetime_val_and_exact(&upper, &iv, prec, i_exact));
+            }
+            _ => {}
+        }
+    }
+    Ok((eval_agg_expr(expr, group, projected, ctx, qctx)?, None))
+}
+
 fn eval_agg_expr(
     expr: &Expr,
     group: &[&RowMap],
@@ -56199,8 +56591,22 @@ fn eval_agg_expr(
             {
                 return Ok(v);
             }
-            let lv = eval_agg_expr(left, group, projected, ctx, qctx)?;
-            let rv = eval_agg_expr(right, group, projected, ctx, qctx)?;
+            let (lv, l_exact) = if matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                eval_agg_expr_with_exact_ns(left, group, projected, ctx, qctx)?
+            } else {
+                (eval_agg_expr(left, group, projected, ctx, qctx)?, None)
+            };
+            let (rv, r_exact) = if matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                eval_agg_expr_with_exact_ns(right, group, projected, ctx, qctx)?
+            } else {
+                (eval_agg_expr(right, group, projected, ctx, qctx)?, None)
+            };
             Ok(match op {
                 BinOp::And => eval_3vl_and(&lv, &rv),
                 BinOp::Or => sql_or(lv, || rv),
@@ -56276,9 +56682,9 @@ fn eval_agg_expr(
                     {
                         return Ok(JsonValue::Null);
                     }
-                    let Some(ord) =
-                        compare_sql(&lv, &rv, name_ts, lhs_scale, rhs_scale, equality, ctx)
-                    else {
+                    let Some(ord) = compare_sql_exact(
+                        &lv, &rv, name_ts, lhs_scale, rhs_scale, l_exact, r_exact, equality, ctx,
+                    ) else {
                         return Ok(JsonValue::Null);
                     };
                     JsonValue::Bool(match op {
@@ -56315,11 +56721,17 @@ fn eval_agg_expr(
             else_expr,
         } => {
             if let Some(op_expr) = operand {
-                let op_val = eval_agg_expr(op_expr, group, projected, ctx, qctx)?;
+                let (op_val, op_exact) =
+                    eval_agg_expr_with_exact_ns(op_expr, group, projected, ctx, qctx)?;
                 if !matches!(op_val, JsonValue::Null) {
                     for (when_expr, then_expr) in branches {
-                        let w_val = eval_agg_expr(when_expr, group, projected, ctx, qctx)?;
-                        if !matches!(w_val, JsonValue::Null) && val_eq_sql(&op_val, &w_val, op_expr, when_expr, ctx) {
+                        let (w_val, w_exact) =
+                            eval_agg_expr_with_exact_ns(when_expr, group, projected, ctx, qctx)?;
+                        if !matches!(w_val, JsonValue::Null)
+                            && val_eq_sql_exact(
+                                &op_val, &w_val, op_expr, when_expr, op_exact, w_exact, ctx,
+                            )
+                        {
                             return eval_agg_expr(then_expr, group, projected, ctx, qctx);
                         }
                     }
@@ -56339,11 +56751,16 @@ fn eval_agg_expr(
         }
         Expr::Cast { expr: inner, target_type } => {
             let v = eval_agg_expr(inner, group, projected, ctx, qctx)?;
-            let lit_cast = Expr::Cast {
-                expr: Box::new(json_to_literal_expr(v)),
-                target_type: target_type.clone(),
-            };
-            Ok(eval_expr(&lit_cast, projected, ctx))
+            let preserve_raw_ns = crate::cluster::apply_level::epoch_datetime_compare_active()
+                && is_datetime_cast_target(target_type)
+                && ctx.comparison_sources.already_unix_ns_expr(inner);
+            match eval_cast_value_with_preserve(v, target_type, preserve_raw_ns) {
+                Ok(out) => Ok(out),
+                Err(err) => {
+                    ctx.record_eval_error(err);
+                    Ok(JsonValue::Null)
+                }
+            }
         }
         Expr::Between {
             expr: inner,
@@ -56351,13 +56768,13 @@ fn eval_agg_expr(
             high,
             negated,
         } => {
-            let v = eval_agg_expr(inner, group, projected, ctx, qctx)?;
+            let (v, v_exact) = eval_agg_expr_with_exact_ns(inner, group, projected, ctx, qctx)?;
             if outside_attribute_range(inner, &v, low, &ctx.comparison_sources) || outside_attribute_range(inner, &v, high, &ctx.comparison_sources) {
                 return Ok(JsonValue::Null);
             }
-            let lo = eval_agg_expr(low, group, projected, ctx, qctx)?;
-            let hi = eval_agg_expr(high, group, projected, ctx, qctx)?;
-            Ok(eval_between(
+            let (lo, lo_exact) = eval_agg_expr_with_exact_ns(low, group, projected, ctx, qctx)?;
+            let (hi, hi_exact) = eval_agg_expr_with_exact_ns(high, group, projected, ctx, qctx)?;
+            Ok(eval_between_exact(
                 &v,
                 &lo,
                 &hi,
@@ -56365,6 +56782,9 @@ fn eval_agg_expr(
                 ctx.comparison_sources.operand_scale(inner),
                 ctx.comparison_sources.operand_scale(low),
                 ctx.comparison_sources.operand_scale(high),
+                v_exact,
+                lo_exact,
+                hi_exact,
                 *negated,
                 ctx,
             ))
@@ -56374,8 +56794,8 @@ fn eval_agg_expr(
             if list.is_empty() {
                 return Ok(JsonValue::Bool(negated));
             }
-            let v = eval_agg_expr(lhs, group, projected, ctx, qctx)?;
-            Ok(eval_literal_list(lhs, &v, list, negated, ctx))
+            let (v, v_exact) = eval_agg_expr_with_exact_ns(lhs, group, projected, ctx, qctx)?;
+            Ok(eval_literal_list_exact(lhs, &v, v_exact, list, negated, ctx))
         }
         Expr::InSubquery { expr: lhs, subquery } | Expr::NotInSubquery { expr: lhs, subquery }
             if !legacy_tuple_in_apply() =>
@@ -119637,9 +120057,9 @@ mod tests {
             keys("SELECT k FROM t_float_dt WHERE toStartOfQuarter(ts_col) < ts_col ORDER BY k"),
             vec![1, 2, 3]
         );
-        // Negative cells (`< 0`) and seconds in `[9_223_372_037, 1e10)` (years 2262-2286, where
-        // `* 1e9` exceeds `i64::MAX`) use the exact same raw fallback in `eval_cast_value_with_preserve`
-        // and `DeclaredTemporal` comparisons at level 2 (and level 1).
+        // Negative cells (`< 0`) stay raw on both sides, while seconds in `[9_223_372_037, 1e10)`
+        // (years 2262-2286, where `* 1e9` exceeds `i64::MAX`) scale uncapped in `i128` across
+        // `DeclaredTemporal`, `CAST(... AS DateTime*)`, and `toDateTime` predicates at level 2.
         db.query(
             "CREATE TABLE t_cast_edge (k Int64, ts_col DateTime64(3,'UTC')) \
              ENGINE = MergeTree ORDER BY k",
@@ -119668,17 +120088,35 @@ mod tests {
                 ],
             )
             .unwrap();
-        assert_eq!(
-            keys("SELECT k FROM t_cast_edge WHERE CAST(ts_col AS DateTime) = ts_col ORDER BY k"),
-            vec![1, 2, 3, 4],
-            "level-2 CAST(ts_col AS DateTime) = ts_col must agree for negative and year 2262-2286 cells"
-        );
-        {
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("SYSTEM FLUSH LOGS").unwrap();
+            }
+            assert_eq!(
+                keys("SELECT k FROM t_cast_edge WHERE CAST(ts_col AS DateTime) = ts_col ORDER BY k"),
+                vec![1, 2, 3, 4],
+                "level-2 ({phase}) CAST(ts_col AS DateTime) = ts_col must agree for negative and year 2262-2286 cells"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_cast_edge WHERE toDateTime(ts_col) = ts_col ORDER BY k"),
+                vec![1, 2, 3, 4],
+                "level-2 ({phase}) toDateTime(ts_col) = ts_col must agree for negative and year 2262-2286 cells"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_cast_edge WHERE CAST(ts_col AS DateTime) < '2200-01-01 00:00:00' ORDER BY k"),
+                vec![1, 2],
+                "level-2 ({phase}) CAST(9_500_000_000 AS DateTime) must compare as year 2271 (> 2200), not 1970"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_cast_edge WHERE CAST('1970-01-01 00:00:09.5' AS DateTime) = ts_col ORDER BY k"),
+                Vec::<i64>::new(),
+                "level-2 ({phase}) 1970-01-01 00:00:09.5 (9.5e9 ns) must not equal 9_500_000_000 s (year 2271)"
+            );
             let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
             assert_eq!(
                 keys("SELECT k FROM t_cast_edge WHERE CAST(ts_col AS DateTime) = ts_col ORDER BY k"),
                 vec![1, 2, 3, 4],
-                "level-1 parity for negative and year 2262-2286 CAST(ts_col AS DateTime) = ts_col"
+                "level-1 ({phase}) parity for negative and year 2262-2286 CAST(ts_col AS DateTime) = ts_col"
             );
         }
         // Undeclared extra columns on an `allow_extra_columns` table are NOT declared String
@@ -119889,6 +120327,193 @@ mod tests {
                  WHERE u.v > (SELECT max(CAST(x.a AS DateTime)) FROM t_prec x WHERE x.k = u.k)"
             ),
             vec![1]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn year_2262_to_2286_epoch_parity_across_memtable_flush_mixed_tier_asof_and_cast() {
+        let dir = test_temp_dir("y2262_2286_parity");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            let r = db.query(sql).unwrap();
+            r.rows.iter().map(|row| row[0].as_i64().unwrap()).collect()
+        };
+
+        // Single-row year-2264 table: memtable vs single-tier flushed segment must agree 100%
+        // on range filters, CTEs, CAST, and toDateTime.
+        db.query("CREATE TABLE t2264 (k Int64, ts DateTime) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "t2264",
+                vec![BTreeMap::from([
+                    ("k".into(), JsonValue::Int(1)),
+                    ("ts".into(), JsonValue::Int(9_300_000_000)),
+                ])],
+            )
+            .unwrap();
+
+        let assert_single_row = |phase: &str| {
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE ts < '2200-01-01 00:00:00' ORDER BY k"),
+                Vec::<i64>::new(),
+                "{phase}: year-2264 cell must NOT match < 2200-01-01"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE ts > '2200-01-01 00:00:00' ORDER BY k"),
+                vec![1],
+                "{phase}: year-2264 cell must match > 2200-01-01"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE ts > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: direct ts > 1700000000 must return year-2264 row"
+            );
+            assert_eq!(
+                keys("WITH x AS (SELECT * FROM t2264) SELECT k FROM x WHERE ts > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: CTE ts > 1700000000 must return year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST(ts AS DateTime) = ts ORDER BY k"),
+                vec![1],
+                "{phase}: CAST(ts AS DateTime) = ts must match year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST(CAST(ts AS DateTime) AS DateTime64(3)) = ts ORDER BY k"),
+                vec![1],
+                "{phase}: nested CAST(CAST(ts AS DateTime) AS DateTime64(3)) = ts must match year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE toDateTime(ts) = ts ORDER BY k"),
+                vec![1],
+                "{phase}: toDateTime(ts) = ts must match year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST(ts AS DateTime) > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: CAST(ts AS DateTime) > 1700000000 must match year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST(ts AS DateTime) < '2200-01-01 00:00:00' ORDER BY k"),
+                Vec::<i64>::new(),
+                "{phase}: CAST(ts AS DateTime) < '2200-01-01 00:00:00' must exclude year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST('1970-01-01 00:00:09.3' AS DateTime) = ts ORDER BY k"),
+                Vec::<i64>::new(),
+                "{phase}: 1970-01-01 00:00:09.3 must not equal 9_300_000_000 s"
+            );
+        };
+        assert_single_row("memtable");
+        db.query("SYSTEM FLUSH LOGS").unwrap();
+        assert_single_row("single-tier-flushed");
+
+        // Mixed-tier segment (seconds year-2264 + nanoseconds year-2023 + negative row) flushed
+        // into one segment: zone-map tier mismatch disables pruning, so CompiledPredOp must still
+        // exclude row 1 (year 2264) on `< '2200-01-01 00:00:00'` and keep row 2 (2023) & row 3 (-86400).
+        db.query("CREATE TABLE t2264_mix (k Int64, ts DateTime) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "t2264_mix",
+                vec![
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(9_300_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(2)),
+                        ("ts".into(), JsonValue::Int(1_700_000_000_000_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(3)),
+                        ("ts".into(), JsonValue::Int(-86_400)),
+                    ]),
+                ],
+            )
+            .unwrap();
+        for phase in ["mixed-memtable", "mixed-flushed"] {
+            if phase == "mixed-flushed" {
+                db.query("SYSTEM FLUSH LOGS").unwrap();
+            }
+            assert_eq!(
+                keys("SELECT k FROM t2264_mix WHERE ts < '2200-01-01 00:00:00' ORDER BY k"),
+                vec![2, 3],
+                "{phase}: mixed-tier < 2200-01-01 must exclude year-2264 row 1 and keep rows 2 and 3"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264_mix WHERE ts > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: mixed-tier > 1700000000 must return only year-2264 row 1"
+            );
+            assert_eq!(
+                keys("WITH x AS (SELECT * FROM t2264_mix) SELECT k FROM x WHERE ts > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: mixed-tier CTE > 1700000000 must return only year-2264 row 1"
+            );
+        }
+
+        // ASOF JOIN on declared temporal columns must order year-2264 (9_300_000_000 s) AFTER
+        // year-2023 (1_700_000_000 s).
+        db.query("CREATE TABLE asof_l (k Int64, g Int64, ts DateTime) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE asof_r (rk Int64, g Int64, ts DateTime) ENGINE = MergeTree ORDER BY rk")
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "asof_l",
+                vec![
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(1)),
+                        ("g".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(1_800_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(2)),
+                        ("g".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(9_400_000_000)),
+                    ]),
+                ],
+            )
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "asof_r",
+                vec![
+                    BTreeMap::from([
+                        ("rk".into(), JsonValue::Int(10)),
+                        ("g".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(1_700_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("rk".into(), JsonValue::Int(20)),
+                        ("g".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(9_300_000_000)),
+                    ]),
+                ],
+            )
+            .unwrap();
+        let asof = db
+            .query(
+                "SELECT l.k, r.rk FROM asof_l l ASOF JOIN asof_r r \
+                 ON l.g = r.g AND l.ts >= r.ts ORDER BY l.k",
+            )
+            .unwrap();
+        let pairs: Vec<(i64, i64)> = asof
+            .rows
+            .iter()
+            .map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![(1, 10), (2, 20)],
+            "ASOF JOIN must order year-2264 (9_300_000_000) after year-2023 (1_700_000_000)"
         );
 
         drop(db);

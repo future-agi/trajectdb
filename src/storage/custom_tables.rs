@@ -50821,7 +50821,6 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
                             epoch_i64_to_ns(v)
-                                .filter(|&u| u <= i64::MAX as u64)
                                 .map(i128::from)
                                 .unwrap_or(i128::from(v))
                                 == i128::from(*t_ns)
@@ -50857,7 +50856,6 @@ impl<'a> CompiledPredOp<'a> {
                         && let Some(t_ns) = as_ts_ns
                     {
                         epoch_i64_to_ns(v)
-                            .filter(|&u| u <= i64::MAX as u64)
                             .map(i128::from)
                             .unwrap_or(i128::from(v))
                             != i128::from(*t_ns)
@@ -51010,7 +51008,6 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
                             epoch_i64_to_ns(v)
-                                .filter(|&u| u <= i64::MAX as u64)
                                 .map(i128::from)
                                 .unwrap_or(i128::from(v))
                                 >= i128::from(*t_ns)
@@ -51046,7 +51043,6 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
                             epoch_i64_to_ns(v)
-                                .filter(|&u| u <= i64::MAX as u64)
                                 .map(i128::from)
                                 .unwrap_or(i128::from(v))
                                 <= i128::from(*t_ns)
@@ -51082,7 +51078,6 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
                             epoch_i64_to_ns(v)
-                                .filter(|&u| u <= i64::MAX as u64)
                                 .map(i128::from)
                                 .unwrap_or(i128::from(v))
                                 > i128::from(*t_ns)
@@ -51118,7 +51113,6 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
                             epoch_i64_to_ns(v)
-                                .filter(|&u| u <= i64::MAX as u64)
                                 .map(i128::from)
                                 .unwrap_or(i128::from(v))
                                 < i128::from(*t_ns)
