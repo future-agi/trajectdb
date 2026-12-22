@@ -4110,7 +4110,7 @@ impl LoadedMv {
             .as_ref()
             .is_some_and(MvFilter::reads_cost_usd);
         let mv_reads_cost = where_reads_cost || def.reads_cost_usd();
-        let static_non_cost_refs = if where_reads_cost {
+        let static_non_cost_refs = if mv_reads_cost {
             def.static_non_cost_input_refs()
         } else {
             MvStaticInputRefs::default()
@@ -4607,17 +4607,17 @@ impl LoadedMv {
 
     /// Compute a deterministic 64-bit fingerprint for post-level-2 omitted-cost spans that is
     /// strictly independent of node-local `auto_cost_estimation`. Always covers pricing inputs
-    /// (`model` and all token counters); for `cost_usd`-filtered MVs (`self.where_reads_cost`),
-    /// hashes the raw typed span values of every non-cost column and attribute statically
-    /// referenced anywhere in `WHERE`, `GROUP BY`, aggregate conditions, and aggregate argument
-    /// expressions (including every branch of `if(...)`, `multiIf(...)`, `CASE`, `coalesce(...)`,
-    /// etc., with a conservative all-attributes fallback for dynamic attribute lookups), so an
-    /// equal-`_version` rewrite of any referenced field retracts identically on `auto_on` and
-    /// `auto_off` while rewrites of unreferenced fields and restart WAL replays stay strict
-    /// no-ops.
+    /// (`model` and all token counters); for any `cost_usd`-reading MV (`self.mv_reads_cost` —
+    /// whether `cost_usd` appears in `WHERE`, `GROUP BY`, aggregate conditions, or aggregate
+    /// expressions), hashes the raw typed span values of every non-cost column and attribute
+    /// statically referenced anywhere in the view definition (including every branch of `if(...)`,
+    /// `multiIf(...)`, `CASE`, `coalesce(...)`, etc., with a conservative all-attributes fallback
+    /// for dynamic attribute lookups), so an equal-`_version` rewrite of any referenced field
+    /// retracts identically on `auto_on` and `auto_off` while rewrites of unreferenced fields and
+    /// restart WAL replays stay strict no-ops.
     fn omitted_view_input_hash(&self, span: &Span, accessor: &dyn RowAccessor) -> u64 {
         let base_hash = crate::model::span::span_pricing_inputs_hash(span);
-        if !self.where_reads_cost {
+        if !self.mv_reads_cost {
             return base_hash;
         }
         let mut buf = Vec::with_capacity(96);

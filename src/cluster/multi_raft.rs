@@ -41480,6 +41480,153 @@ mod tests {
         Ok(())
     }
 
+    /// Regression test: unfiltered MVs that read `cost_usd` only inside (1) a conditional
+    /// aggregate (`countIfState(cost_usd > 5 AND name = 'op_a')`), (2) a `GROUP BY` expression
+    /// (`GROUP BY if(cost_usd > 5, name, 'z')`), or (3) an aggregate expression
+    /// (`sumState(if(cost_usd > 5, step_index, 0))`) MUST hash their statically referenced
+    /// non-cost columns (`mv_reads_cost`) so equal-`_version` rewrites of `name` / `step_index`
+    /// produce identical `has_retraction == true` on `auto_on` and `auto_off`, while rewrites of
+    /// unreferenced `status_message` stay strict no-ops (`has_retraction == false`) on both.
+    #[test]
+    fn post_level2_unfiltered_cost_reading_mv_non_pricing_rewrite_parity() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE;
+
+        let dir = temp_dir("post_l2_unfiltered_cost_mv_parity");
+        type ReplicaHandle = (Arc<TrajectDb>, Arc<ShardRaftGroup>);
+        let open_pair = |case: &str| -> Result<(ReplicaHandle, ReplicaHandle)> {
+            let open_one = |side: &str, auto_cost: bool| -> Result<ReplicaHandle> {
+                let base = dir.join(format!("{case}_{side}"));
+                let mut cfg = DbConfig::new(base.join("db"));
+                cfg.auto_cost_estimation = auto_cost;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(cfg)?);
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    base.join("raft"),
+                    Arc::clone(&db),
+                );
+                rcfg.preserve_downgrade = true;
+                let grp = ShardRaftGroup::open(rcfg)?;
+                let adopt_l2 = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::AdoptApplyLevel {
+                        level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                    }
+                    .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                };
+                assert!(grp.apply_single_entry(&adopt_l2, false)?.apply_error.is_none());
+
+                // 1. Unfiltered conditional aggregate mixing cost_usd and name.
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_unfilt_cond ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, \
+                     countIfState(cost_usd > 5 AND name = 'op_a') AS c \
+                     FROM spans GROUP BY model",
+                )?;
+                // 2. Unfiltered GROUP BY expression mixing cost_usd and name.
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_unfilt_groupby ENGINE = AggregatingMergeTree() \
+                     ORDER BY g AS SELECT if(cost_usd > 5, name, 'z') AS g, \
+                     countState() AS c FROM spans GROUP BY if(cost_usd > 5, name, 'z')",
+                )?;
+                // 3. Unfiltered aggregate expression mixing cost_usd and step_index.
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_unfilt_aggexpr ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, \
+                     sumState(if(cost_usd > 5, step_index, 0)) AS s \
+                     FROM spans GROUP BY model",
+                )?;
+                Ok((db, grp))
+            };
+            Ok((open_one("auto_on", true)?, open_one("auto_off", false)?))
+        };
+
+        let make_sp = |tid: TraceId, sid: SpanId, name: &str, step_index: u32, msg: &str| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.into(),
+                model: "gpt-4o".into(),
+                user_id: "u1".into(),
+                status_message: msg.into(),
+                step_index,
+                input_tokens: 3_000_000, // 7.5 on auto_on (> 5), 0.0 on auto_off (<= 5)
+                output_tokens: 0,
+                cost_usd: 0.0,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(7));
+            sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+            sp
+        };
+
+        for (case, new_name, new_step, new_msg, exp_cond, exp_gb, exp_agg) in [
+            // Rewrite `name` -> retracts mv_unfilt_cond & mv_unfilt_groupby on BOTH; leaves
+            // mv_unfilt_aggexpr clean on BOTH!
+            ("rewrite_name", "op_b", 1, "m1", true, true, false),
+            // Rewrite `step_index` -> retracts mv_unfilt_aggexpr on BOTH; leaves mv_unfilt_cond
+            // & mv_unfilt_groupby clean on BOTH!
+            ("rewrite_step_index", "op_a", 2, "m1", false, false, true),
+            // Rewrite unreferenced `status_message` -> ALL 3 stay clean no-ops on BOTH!
+            ("rewrite_unreferenced", "op_a", 1, "m2", false, false, false),
+        ] {
+            let ((db_on, grp_on), (db_off, grp_off)) = open_pair(case)?;
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let e2 = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[make_sp(tid, sid, "op_a", 1, "m1")])
+                    .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            };
+            let e3 = RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[make_sp(tid, sid, new_name, new_step, new_msg)],
+                )
+                .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            };
+            for grp in [&grp_on, &grp_off] {
+                assert!(grp.apply_single_entry(&e2, false)?.apply_error.is_none());
+                assert!(grp.apply_single_entry(&e3, false)?.apply_error.is_none());
+            }
+
+            for (mv_name, expected) in [
+                ("mv_unfilt_cond", exp_cond),
+                ("mv_unfilt_groupby", exp_gb),
+                ("mv_unfilt_aggexpr", exp_agg),
+            ] {
+                let on_ret = db_on.mv_catalog().mv_has_retraction(mv_name);
+                let off_ret = db_off.mv_catalog().mv_has_retraction(mv_name);
+                assert_eq!(
+                    on_ret, off_ret,
+                    "{case}/{mv_name}: auto_on ({on_ret}) and auto_off ({off_ret}) must agree on has_retraction"
+                );
+                assert_eq!(
+                    on_ret, expected,
+                    "{case}/{mv_name}: expected has_retraction == {expected}, got {on_ret}"
+                );
+            }
+
+            drop(grp_on);
+            drop(grp_off);
+            drop(db_on);
+            drop(db_off);
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     /// Coordinator SQL and Multi-Raft migrations are logged as `ApplyLocalHttpWrite` entries. A
     /// stamped one is refused at apply on a follower like a stamped `ExecuteDdl`: the replica
     /// records the HTTP 400 answer, records no apply error, does not halt and writes nothing. The
