@@ -60948,30 +60948,6 @@ enum TileAcc {
     },
 }
 
-#[inline(always)]
-fn read_view_f64<'a>(
-    view: &CtBlockView<'a>,
-    cursor: &mut CtTileStrCursor<'a>,
-    row: usize,
-) -> Result<Option<f64>> {
-    match view {
-        CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => {
-            Ok(view.int_at(row).map(|v| v as f64))
-        }
-        CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => Ok(view.f64_at(row)),
-        CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => Ok(view
-            .dict_bytes_at(row)?
-            .and_then(|b| std::str::from_utf8(b).ok()?.parse::<f64>().ok())),
-        CtBlockView::ChunkedStr(_)
-        | CtBlockView::TiledZstdStr(_)
-        | CtBlockView::Hex32Tiled(_)
-        | CtBlockView::PlainStr { .. } => Ok(cursor
-            .bytes_at(row)?
-            .and_then(|b| std::str::from_utf8(b).ok()?.parse::<f64>().ok())),
-        CtBlockView::Bool { .. } => Ok(None),
-    }
-}
-
 fn build_dict_ranks_for_view(view: &CtBlockView<'_>) -> Option<Vec<u32>> {
     match view {
         CtBlockView::DictStrFdbp(d) if d.lex_sorted => Some((0..d.dict.len() as u32).collect()),
@@ -61565,7 +61541,7 @@ impl TileAcc {
             }
             BoundAggOp::MedianCol(vidx) => {
                 if let TileAcc::Median(vals) = self
-                    && let Some(v) = read_view_f64(&views[*vidx], &mut str_cursors[*vidx], row)?
+                    && let Some(v) = f64_at_with_cursor(&views[*vidx], &mut str_cursors[*vidx], row)?
                 {
                     vals.push(v);
                 }
@@ -61573,15 +61549,17 @@ impl TileAcc {
             BoundAggOp::StddevCol { view_idx, .. } => {
                 if let TileAcc::Stddev { acc, .. } = self
                     && let Some(v) =
-                        read_view_f64(&views[*view_idx], &mut str_cursors[*view_idx], row)?
+                        f64_at_with_cursor(&views[*view_idx], &mut str_cursors[*view_idx], row)?
                 {
                     acc.add(v);
                 }
             }
             BoundAggOp::CorrCol { view_x, view_y, .. } => {
                 if let TileAcc::Bivar { acc, .. } = self {
-                    let x_opt = read_view_f64(&views[*view_x], &mut str_cursors[*view_x], row)?;
-                    let y_opt = read_view_f64(&views[*view_y], &mut str_cursors[*view_y], row)?;
+                    let x_opt =
+                        f64_at_with_cursor(&views[*view_x], &mut str_cursors[*view_x], row)?;
+                    let y_opt =
+                        f64_at_with_cursor(&views[*view_y], &mut str_cursors[*view_y], row)?;
                     if let (Some(x), Some(y)) = (x_opt, y_opt) {
                         acc.add(x, y);
                     }

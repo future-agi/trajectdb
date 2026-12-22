@@ -1,13 +1,19 @@
-//! End-to-end parity & regression tests for:
+//! End-to-end strict parity & regression tests for:
 //! 1. Vectorized `MIN`/`MAX`/`SUM`/`AVG` on shredded numeric span attributes (including ungrouped
 //!    SIMD, Dict/DictRle SoA GROUP BY with spilling, mixed string/numeric fallback, and NaN parity).
 //! 2. Vectorized `MEDIAN`, `STDDEV_SAMP`/`STDDEV_POP`/`VAR_SAMP`/`VAR_POP`, and
-//!    `CORR`/`COVAR_POP`/`COVAR_SAMP` in `.ctseg` `CustomFastAgg`.
-//! 3. Vectorized streaming 2-table `LEFT OUTER JOIN` aggregation (unique & duplicate right keys,
-//!    empty right table, NULL keys, String keys, GROUP BY, ON/WHERE residuals, anti-join).
+//!    `CORR`/`COVAR_POP`/`COVAR_SAMP` in `.ctseg` `CustomFastAgg` across 4 flushed segments +
+//!    memtable, including Bool columns, 1-row/constant/all-NULL groups.
+//! 3. Vectorized streaming 2-table `LEFT OUTER JOIN` aggregation across 4 flushed `.ctseg`
+//!    segments + memtable (unique & duplicate right keys, empty right table, NULL keys, String
+//!    keys, GROUP BY, ON/WHERE residuals, anti-join, and exact `Int` fallback for `SUM(int expr)`
+//!    with `> 2^53` integers).
 //! 4. Vectorized streaming partitioned Top-K `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) <= K`
-//!    (Tier-1 Int64/Float64 fast path and Tier-2 general multi-column/payload/residual path).
+//!    across 4 flushed `.ctseg` segments + memtable (Tier-1 Int64/Float64 fast path, Tier-2
+//!    multi-column/payload/residual path, deterministic tie-breaking across repeated runs, and clean
+//!    generic fallback when outer `WHERE` contains a subquery).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,7 +44,9 @@ fn make_temp_dir(tag: &str) -> TempDirGuard {
     TempDirGuard(dir)
 }
 
-fn assert_json_close(actual: &JsonValue, expected: &JsonValue, tol: f64, ctx: &str) {
+/// Strict type-exact comparison: `Int` NEVER matches `Float`, integers must match bit-for-bit,
+/// and floats must match within relative tolerance `tol` (with NaN == NaN).
+fn assert_json_exact(actual: &JsonValue, expected: &JsonValue, tol: f64, ctx: &str) {
     match (actual, expected) {
         (JsonValue::Null, JsonValue::Null) => {}
         (JsonValue::Bool(a), JsonValue::Bool(b)) => assert_eq!(a, b, "{ctx}"),
@@ -48,21 +56,17 @@ fn assert_json_close(actual: &JsonValue, expected: &JsonValue, tol: f64, ctx: &s
             if a.is_nan() && b.is_nan() {
                 return;
             }
+            assert!(
+                !a.is_nan() && !b.is_nan(),
+                "{ctx}: NaN mismatch actual={a:?} expected={b:?}"
+            );
             let scale = a.abs().max(b.abs()).max(1.0);
             assert!(
                 (a - b).abs() <= tol * scale,
                 "{ctx}: float mismatch actual={a:?} expected={b:?}"
             );
         }
-        (JsonValue::Int(a), JsonValue::Float(b)) | (JsonValue::Float(b), JsonValue::Int(a)) => {
-            let af = *a as f64;
-            let scale = af.abs().max(b.abs()).max(1.0);
-            assert!(
-                (af - b).abs() <= tol * scale,
-                "{ctx}: numeric mismatch actual={actual:?} expected={expected:?}"
-            );
-        }
-        _ => panic!("{ctx}: type/value mismatch actual={actual:?} expected={expected:?}"),
+        _ => panic!("{ctx}: strict type/value mismatch actual={actual:?} expected={expected:?}"),
     }
 }
 
@@ -82,7 +86,7 @@ fn assert_rows_parity(
     for (ri, (ar, er)) in actual.iter().zip(expected.iter()).enumerate() {
         assert_eq!(ar.len(), er.len(), "{label} row {ri}: column count mismatch");
         for (ci, (av, ev)) in ar.iter().zip(er.iter()).enumerate() {
-            assert_json_close(av, ev, tol, &format!("{label} row {ri} col {ci}"));
+            assert_json_exact(av, ev, tol, &format!("{label} row {ri} col {ci}"));
         }
     }
 }
@@ -205,7 +209,6 @@ fn test_shredded_numeric_attr_minmax_fast_and_mixed_parity() {
     }
     db.ingest_spans(mem).unwrap();
 
-    // Compare vectorized path against generic row path (via CTE materialization).
     let queries = [
         (
             "ungrouped_all_attrs",
@@ -265,6 +268,11 @@ fn test_shredded_numeric_attr_minmax_fast_and_mixed_parity() {
     for (label, fast_sql, generic_sql) in queries {
         let fast_res = db.query(fast_sql).unwrap();
         let gen_res = db.query(generic_sql).unwrap();
+        assert!(
+            fast_res.segments_scanned >= 2,
+            "{label}: expected vectorized span scan across flushed segments, got {}",
+            fast_res.segments_scanned
+        );
         assert_rows_parity(&fast_res.rows, &gen_res.rows, 1e-9, label);
     }
 }
@@ -278,26 +286,28 @@ fn test_custom_table_vectorized_median_stddev_corr_parity() {
 
     db.query(
         "CREATE TABLE h2o_x (\
-            id2 String, id4 Int64, id5 Int64, v1 Int64, v2 Int64, v3 Float64\
+            id2 String, id4 Int64, id5 Int64, v1 Int64, v2 Int64, v3 Float64, flag Bool\
          ) ENGINE = MergeTree() ORDER BY tuple()",
     )
     .unwrap();
 
-    // Flush 2 distinct `.ctseg` segments + leave live memtable rows to verify cross-segment merge!
-    for seg in 0..3usize {
+    // Flush 4 distinct `.ctseg` segments + leave live memtable rows to exercise multi-segment
+    // columnar scanning, 128-row L1-chunked flat-array GROUP BY, and cross-segment parallel merge!
+    for seg in 0..5usize {
         let mut vals = Vec::new();
-        for i in 0..300usize {
-            let row_id = seg * 300 + i;
+        for i in 0..250usize {
+            let row_id = seg * 250 + i;
             let id2 = format!("id{:03}", (row_id % 7) + 1);
             let id4 = ((row_id / 3) % 5) as i64 + 1;
             let id5 = ((row_id / 5) % 4) as i64 + 1;
             let v1 = ((row_id * 17 + 3) % 11) as i64 - 5;
             let v2 = ((row_id * 29 + 7) % 19) as i64 - 9;
             let v3 = ((row_id * 37 % 1000) as f64) * 0.125 - 25.0;
+            let flag = if row_id % 2 == 0 { "true" } else { "false" };
             if row_id % 13 == 0 {
-                vals.push(format!("('{id2}', {id4}, {id5}, NULL, {v2}, NULL)"));
+                vals.push(format!("('{id2}', {id4}, {id5}, NULL, {v2}, NULL, {flag})"));
             } else {
-                vals.push(format!("('{id2}', {id4}, {id5}, {v1}, {v2}, {v3})"));
+                vals.push(format!("('{id2}', {id4}, {id5}, {v1}, {v2}, {v3}, {flag})"));
             }
         }
         // Edge-case groups:
@@ -305,19 +315,19 @@ fn test_custom_table_vectorized_median_stddev_corr_parity() {
         // - id4=91, id5=91: constant values (CORR => NULL because sxx == 0, STDDEV_SAMP => 0)
         // - id4=92, id5=92: all NULL values (MEDIAN/STDDEV_SAMP/CORR => NULL)
         if seg == 0 {
-            vals.push("('single', 90, 90, 42, 100, 12.5)".into());
-            vals.push("('const', 91, 91, 7, 7, 3.5)".into());
-            vals.push("('const', 91, 91, 7, 7, 3.5)".into());
-            vals.push("('const', 91, 91, 7, 7, 3.5)".into());
-            vals.push("('allnull', 92, 92, NULL, NULL, NULL)".into());
+            vals.push("('single', 90, 90, 42, 100, 12.5, true)".into());
+            vals.push("('const', 91, 91, 7, 7, 3.5, false)".into());
+            vals.push("('const', 91, 91, 7, 7, 3.5, true)".into());
+            vals.push("('const', 91, 91, 7, 7, 3.5, false)".into());
+            vals.push("('allnull', 92, 92, NULL, NULL, NULL, NULL)".into());
         }
         let sql = format!(
-            "INSERT INTO h2o_x (id2, id4, id5, v1, v2, v3) VALUES {}",
+            "INSERT INTO h2o_x (id2, id4, id5, v1, v2, v3, flag) VALUES {}",
             vals.join(",")
         );
         db.query(&sql).unwrap();
-        if seg < 2 {
-            db.flush().unwrap();
+        if seg < 4 {
+            db.custom_tables().flush_table("h2o_x").unwrap();
         }
     }
 
@@ -339,12 +349,14 @@ fn test_custom_table_vectorized_median_stddev_corr_parity() {
              FROM t GROUP BY id2, id4 ORDER BY id2, id4",
         ),
         (
-            "ungrouped_all_stats",
+            "ungrouped_all_stats_and_bool",
             "SELECT MEDIAN(v3), STDDEV_SAMP(v3), STDDEV_POP(v3), VAR_SAMP(v3), VAR_POP(v3), \
-             CORR(v1, v2), COVAR_SAMP(v1, v2), COVAR_POP(v1, v2), CORR(v1, v1) FROM h2o_x",
+             CORR(v1, v2), COVAR_SAMP(v1, v2), COVAR_POP(v1, v2), CORR(v1, v1), \
+             MEDIAN(flag), STDDEV_SAMP(flag), CORR(flag, v1) FROM h2o_x",
             "WITH t AS (SELECT * FROM h2o_x) \
              SELECT MEDIAN(v3), STDDEV_SAMP(v3), STDDEV_POP(v3), VAR_SAMP(v3), VAR_POP(v3), \
-             CORR(v1, v2), COVAR_SAMP(v1, v2), COVAR_POP(v1, v2), CORR(v1, v1) FROM t",
+             CORR(v1, v2), COVAR_SAMP(v1, v2), COVAR_POP(v1, v2), CORR(v1, v1), \
+             MEDIAN(flag), STDDEV_SAMP(flag), CORR(flag, v1) FROM t",
         ),
         (
             "filtered_median_corr",
@@ -359,6 +371,16 @@ fn test_custom_table_vectorized_median_stddev_corr_parity() {
     for (label, fast_sql, gen_sql) in queries {
         let fast_res = db.query(fast_sql).unwrap();
         let gen_res = db.query(gen_sql).unwrap();
+        // Fast path (`try_custom_table_fast_agg`) returns `segments_scanned == 1`, whereas the
+        // generic row path reports `segments_scanned == 0` (confirming the vectorized path ran).
+        assert_eq!(
+            fast_res.segments_scanned, 1,
+            "{label}: expected try_custom_table_fast_agg to engage"
+        );
+        assert_eq!(
+            gen_res.segments_scanned, 0,
+            "{label}: expected CTE comparison query to run on generic row path"
+        );
         assert_rows_parity(&fast_res.rows, &gen_res.rows, 1e-9, label);
     }
 }
@@ -371,7 +393,7 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
     let db = TrajectDb::open(cfg).unwrap();
 
     db.query(
-        "CREATE TABLE jx (id2 Int64, id5 String, grp String, v1 Float64, iv1 Int64) \
+        "CREATE TABLE jx (id2 Int64, id5 String, grp String, v1 Float64, iv1 Int64, big_i Int64) \
          ENGINE = MergeTree() ORDER BY tuple()",
     )
     .unwrap();
@@ -389,45 +411,59 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
     )
     .unwrap();
 
-    // Populate `jx` across 2 flushed segments + memtable, including unmatched keys & NULL keys!
-    for seg in 0..3usize {
+    // Populate `jx` across 4 flushed `.ctseg` segments + live memtable, including unmatched keys,
+    // NULL keys, and >2^53 integers for exact Int64 arithmetic parity.
+    let big_base: i64 = 9_007_199_254_740_993; // 2^53 + 1
+    for seg in 0..5usize {
         let mut vals = Vec::new();
-        for i in 0..200usize {
-            let r = seg * 200 + i;
+        for i in 0..120usize {
+            let r = seg * 120 + i;
             let grp = format!("g{}", r % 4);
             let v1 = (r as f64) * 0.5 + 1.0;
             let iv1 = (r as i64) * 3;
+            let big_i = if r < 4 { big_base + (r as i64) } else { r as i64 };
             if r % 19 == 0 {
-                vals.push(format!("(NULL, NULL, '{grp}', {v1}, {iv1})"));
+                vals.push(format!("(NULL, NULL, '{grp}', {v1}, {iv1}, {big_i})"));
             } else {
                 // Keys 1..=60 where jmedium only has 1..=40 -> 1/3 unmatched!
                 let k = (r % 60) as i64 + 1;
-                vals.push(format!("({k}, 'k{k}', '{grp}', {v1}, {iv1})"));
+                vals.push(format!("({k}, 'k{k}', '{grp}', {v1}, {iv1}, {big_i})"));
             }
         }
         db.query(&format!(
-            "INSERT INTO jx (id2, id5, grp, v1, iv1) VALUES {}",
+            "INSERT INTO jx (id2, id5, grp, v1, iv1, big_i) VALUES {}",
             vals.join(",")
         ))
         .unwrap();
-        if seg < 2 {
-            db.flush().unwrap();
+        if seg < 4 {
+            db.custom_tables().flush_table("jx").unwrap();
         }
     }
 
-    // `jmedium`: unique keys 1..=40 + a NULL key row (must NEVER match NULL left keys!).
+    // `jmedium`: unique keys 1..=40 flushed across 2 segments + a NULL key row.
     {
-        let mut vals = Vec::new();
-        for k in 1..=40i64 {
-            vals.push(format!("({k}, 'k{k}', {:.3}, {})", (k as f64) * 2.5, k * 10));
+        let mut vals1 = Vec::new();
+        for k in 1..=20i64 {
+            vals1.push(format!("({k}, 'k{k}', {:.3}, {})", (k as f64) * 2.5, k * 10));
         }
-        vals.push("(NULL, NULL, 9999.0, 9999)".into());
         db.query(&format!(
             "INSERT INTO jmedium (id2, id5, v2, iv2) VALUES {}",
-            vals.join(",")
+            vals1.join(",")
         ))
         .unwrap();
-        db.flush().unwrap();
+        db.custom_tables().flush_table("jmedium").unwrap();
+
+        let mut vals2 = Vec::new();
+        for k in 21..=40i64 {
+            vals2.push(format!("({k}, 'k{k}', {:.3}, {})", (k as f64) * 2.5, k * 10));
+        }
+        vals2.push("(NULL, NULL, 9999.0, 9999)".into());
+        db.query(&format!(
+            "INSERT INTO jmedium (id2, id5, v2, iv2) VALUES {}",
+            vals2.join(",")
+        ))
+        .unwrap();
+        db.custom_tables().flush_table("jmedium").unwrap();
     }
 
     // `jdup`: duplicate keys (each key in 1..=20 appears 2 or 3 times) + NULL key.
@@ -442,21 +478,24 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
         vals.push("(NULL, 500.0)".into());
         db.query(&format!("INSERT INTO jdup (id2, v2) VALUES {}", vals.join(",")))
             .unwrap();
-        db.flush().unwrap();
+        db.custom_tables().flush_table("jdup").unwrap();
     }
 
-    let queries = [
+    // Vectorized fast-path cases (`segments_scanned == 2`).
+    let fast_queries = [
         (
             "j3_ungrouped_int_left_join",
             "SELECT COUNT(*) AS cnt, COUNT(r.v2) AS matched_cnt, \
              SUM(x.v1) AS sum_v1, SUM(r.v2) AS sum_v2, \
              SUM(x.iv1) AS sum_iv1, SUM(r.iv2) AS sum_iv2, \
+             SUM(x.big_i) AS sum_big_i, \
              MIN(r.v2) AS min_v2, MAX(r.v2) AS max_v2 \
              FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2",
             "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
              SELECT COUNT(*) AS cnt, COUNT(r.v2) AS matched_cnt, \
              SUM(x.v1) AS sum_v1, SUM(r.v2) AS sum_v2, \
              SUM(x.iv1) AS sum_iv1, SUM(r.iv2) AS sum_iv2, \
+             SUM(x.big_i) AS sum_big_i, \
              MIN(r.v2) AS min_v2, MAX(r.v2) AS max_v2 \
              FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2",
         ),
@@ -508,10 +547,46 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
         ),
     ];
 
-    for (label, fast_sql, gen_sql) in queries {
+    for (label, fast_sql, gen_sql) in fast_queries {
         let fast_res = db.query(fast_sql).unwrap();
         let gen_res = db.query(gen_sql).unwrap();
+        assert_eq!(
+            fast_res.segments_scanned, 2,
+            "{label}: expected try_execute_vectorized_ctseg_left_join_agg to engage"
+        );
         assert_rows_parity(&fast_res.rows, &gen_res.rows, 1e-9, label);
+    }
+
+    // Pure integer expressions inside `SUM(...)` must preserve exact `JsonValue::Int` type and
+    // low-bit precision above 2^53 (routing cleanly to the generic `eval_arithmetic` path).
+    let int_expr_queries = [
+        (
+            "left_join_sum_int_add_expr_exact_int",
+            "SELECT SUM(x.iv1 + r.iv2), SUM(x.big_i + r.iv2), SUM(x.iv1 * 2) \
+             FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT SUM(x.iv1 + r.iv2), SUM(x.big_i + r.iv2), SUM(x.iv1 * 2) \
+             FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2",
+        ),
+        (
+            "left_join_avg_int_add_expr",
+            "SELECT AVG(x.iv1 + r.iv2) FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT AVG(x.iv1 + r.iv2) FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2",
+        ),
+    ];
+    for (label, sql, gen_sql) in int_expr_queries {
+        let res = db.query(sql).unwrap();
+        let gen_res = db.query(gen_sql).unwrap();
+        assert_rows_parity(&res.rows, &gen_res.rows, 1e-9, label);
+        if label.contains("sum_int") {
+            for (ci, val) in res.rows[0].iter().enumerate().take(3) {
+                assert!(
+                    matches!(val, JsonValue::Int(_)),
+                    "{label} col {ci}: expected exact JsonValue::Int, got {val:?}",
+                );
+            }
+        }
     }
 }
 
@@ -523,17 +598,22 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
     let db = TrajectDb::open(cfg).unwrap();
 
     db.query(
-        "CREATE TABLE h2o_rn (id1 String, id4 Int64, id6 Int64, v1 Int64, v3 Float64) \
+        "CREATE TABLE h2o_rn (id1 String, id4 Int64, id6 Int64, v1 Int64, v3 Float64, tag String) \
          ENGINE = MergeTree() ORDER BY tuple()",
     )
     .unwrap();
+    db.query("CREATE TABLE aux_ids (id6 Int64) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query("INSERT INTO aux_ids (id6) VALUES (1),(2),(3),(5),(8),(13)")
+        .unwrap();
+    db.custom_tables().flush_table("aux_ids").unwrap();
 
-    // Multi-segment flushed `.ctseg` + live memtable, including NULL partition keys, NULL order
-    // keys, single-row partitions, and exact value ties!
-    for seg in 0..3usize {
+    // Flush 4 distinct `.ctseg` segments + live memtable so EVERY partition key spans multiple
+    // segments/tiles (directly verifying shared-hasher shard routing across tiles!).
+    for seg in 0..5usize {
         let mut vals = Vec::new();
-        for i in 0..250usize {
-            let r = seg * 250 + i;
+        for i in 0..200usize {
+            let r = seg * 200 + i;
             let id1 = format!("s{}", r % 4);
             let id4 = (r % 5) as i64 + 1;
             let id6_s = if r % 31 == 0 {
@@ -545,26 +625,26 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
             let v3_s = if r % 19 == 0 {
                 "NULL".to_string()
             } else {
-                // Include deliberate ties and negative floats
-                format!("{:.3}", ((r * 23) % 100) as f64 * 0.5 - 15.0)
+                // Deliberate ties across segments with distinct `tag` payload values
+                format!("{:.3}", ((r * 23) % 25) as f64 * 0.5 - 5.0)
             };
-            vals.push(format!("('{id1}', {id4}, {id6_s}, {v1}, {v3_s})"));
+            let tag = format!("seg{seg}_r{r:04}");
+            vals.push(format!("('{id1}', {id4}, {id6_s}, {v1}, {v3_s}, '{tag}')"));
         }
         if seg == 0 {
-            // Single-row partition
-            vals.push("('solo', 99, 999, 1, 77.25)".into());
+            vals.push("('solo', 99, 999, 1, 77.25, 'solo_row')".into());
         }
         db.query(&format!(
-            "INSERT INTO h2o_rn (id1, id4, id6, v1, v3) VALUES {}",
+            "INSERT INTO h2o_rn (id1, id4, id6, v1, v3, tag) VALUES {}",
             vals.join(",")
         ))
         .unwrap();
-        if seg < 2 {
-            db.flush().unwrap();
+        if seg < 4 {
+            db.custom_tables().flush_table("h2o_rn").unwrap();
         }
     }
 
-    let queries = [
+    let fast_queries = [
         (
             "g8_tier1_desc_not_null",
             "SELECT id6, v3 AS largest2_v3 FROM \
@@ -576,6 +656,7 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
              (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
               FROM base WHERE v3 IS NOT NULL) t \
              WHERE rn <= 2 ORDER BY id6, largest2_v3 DESC",
+            2usize,
         ),
         (
             "tier1_desc_with_nulls",
@@ -588,6 +669,7 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
              (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
               FROM base) t \
              WHERE rn <= 2 ORDER BY id6, rn",
+            2usize,
         ),
         (
             "tier1_asc_nulls_last",
@@ -600,6 +682,7 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
              (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 ASC NULLS LAST) AS rn \
               FROM base) t \
              WHERE rn = 1 ORDER BY id6",
+            1usize,
         ),
         (
             "tier1_impossible_rn_le_0",
@@ -612,6 +695,7 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
              (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
               FROM base) t \
              WHERE rn <= 0",
+            0usize,
         ),
         (
             "tier2_multi_part_multi_order_payload_and_residual",
@@ -624,6 +708,7 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
              (SELECT id1, id4, v3, v1, ROW_NUMBER() OVER (PARTITION BY id1, id4 ORDER BY v3 DESC, v1 ASC) AS rn \
               FROM base WHERE v3 IS NOT NULL) t \
              WHERE rn <= 3 AND v1 >= 2 ORDER BY id1, id4, rn",
+            3usize,
         ),
         (
             "tier2_exact_rn_eq_2",
@@ -636,12 +721,87 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
              (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
               FROM base WHERE v3 IS NOT NULL) t \
              WHERE rn = 2 ORDER BY id6",
+            1usize,
         ),
     ];
 
-    for (label, fast_sql, gen_sql) in queries {
+    for (label, fast_sql, gen_sql, max_per_part) in fast_queries {
         let fast_res = db.query(fast_sql).unwrap();
         let gen_res = db.query(gen_sql).unwrap();
+        assert_eq!(
+            fast_res.segments_scanned, 1,
+            "{label}: expected try_execute_vectorized_ctseg_row_number_topk to engage"
+        );
         assert_rows_parity(&fast_res.rows, &gen_res.rows, 1e-9, label);
+        // Verify no partition key was ever duplicated across tiles (> max_per_part rows).
+        if max_per_part > 0 && !label.starts_with("tier2_multi") {
+            let mut per_id6: HashMap<String, usize> = HashMap::new();
+            for row in &fast_res.rows {
+                *per_id6.entry(format!("{:?}", row[0])).or_insert(0) += 1;
+            }
+            for (k, cnt) in per_id6 {
+                assert!(
+                    cnt <= max_per_part,
+                    "{label}: partition {k} emitted {cnt} > {max_per_part} rows across multi-segment tiles"
+                );
+            }
+        }
+    }
+
+    // Tier 2 deterministic tie-breaking with tied `ORDER BY v3 DESC` keys and distinct `tag`
+    // payloads: repeated runs must return identical rows and payload tags!
+    let tied_sql = "SELECT id6, v3, tag, rn FROM \
+        (SELECT id6, v3, tag, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+         FROM h2o_rn WHERE v3 IS NOT NULL) t \
+        WHERE rn <= 2 ORDER BY id6, rn";
+    let baseline = db.query(tied_sql).unwrap();
+    assert_eq!(baseline.segments_scanned, 1);
+    for run in 0..5 {
+        let cur = db.query(tied_sql).unwrap();
+        assert_eq!(cur.segments_scanned, 1);
+        assert_rows_parity(
+            &cur.rows,
+            &baseline.rows,
+            1e-9,
+            &format!("tier2_tied_deterministic_run_{run}"),
+        );
+    }
+
+    // Outer `WHERE` with subqueries (`EXISTS`, `IN (SELECT ...)`) must bail cleanly to the
+    // generic path and succeed with exact parity!
+    let subq_queries = [
+        (
+            "topk_outer_where_exists_subquery",
+            "SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM h2o_rn WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 AND EXISTS (SELECT 1 FROM aux_ids) \
+             ORDER BY id6, v3 DESC",
+            "WITH base AS (SELECT * FROM h2o_rn) \
+             SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 AND EXISTS (SELECT 1 FROM aux_ids) \
+             ORDER BY id6, v3 DESC",
+        ),
+        (
+            "topk_outer_where_in_subquery",
+            "SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM h2o_rn WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 AND id6 IN (SELECT id6 FROM aux_ids) \
+             ORDER BY id6, v3 DESC",
+            "WITH base AS (SELECT * FROM h2o_rn) \
+             SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 AND id6 IN (SELECT id6 FROM aux_ids) \
+             ORDER BY id6, v3 DESC",
+        ),
+    ];
+    for (label, sql, gen_sql) in subq_queries {
+        let res = db.query(sql).unwrap();
+        let gen_res = db.query(gen_sql).unwrap();
+        assert_rows_parity(&res.rows, &gen_res.rows, 1e-9, label);
     }
 }

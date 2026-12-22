@@ -60802,12 +60802,14 @@ fn try_custom_table_fast_agg(
                         try_build_ct_agg_expr(arg0, &resolve_num_col).map(CustomFastAgg::MaxExpr)
                     }
                 }
-                "MEDIAN" | "P50" if args.len() == 1 => {
+                "MEDIAN" | "P50"
+                    if args.len() == 1 && !crate::storage::custom_tables::ct_int_expr_legacy() =>
+                {
                     Some(CustomFastAgg::MedianCol(resolve_expr_col(&args[0])?))
                 }
                 "STDDEV" | "STDDEVPOP" | "STDDEV_POP" | "STDDEVSAMP" | "STDDEV_SAMP" | "VAR"
                 | "VARPOP" | "VAR_POP" | "VARSAMP" | "VAR_SAMP" | "VARIANCE"
-                    if args.len() == 1 =>
+                    if args.len() == 1 && !crate::storage::custom_tables::ct_int_expr_legacy() =>
                 {
                     let is_std = matches!(
                         name.to_ascii_uppercase().as_str(),
@@ -60824,7 +60826,7 @@ fn try_custom_table_fast_agg(
                     })
                 }
                 "CORR" | "COVARPOP" | "COVAR_POP" | "COVARSAMP" | "COVAR_SAMP"
-                    if args.len() == 2 =>
+                    if args.len() == 2 && !crate::storage::custom_tables::ct_int_expr_legacy() =>
                 {
                     let kind = match name.to_ascii_uppercase().as_str() {
                         "COVARPOP" | "COVAR_POP" => CtBivarKind::CovarPop,
@@ -78103,6 +78105,10 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     };
     use std::sync::Mutex;
 
+    // Keep replicated log apply on the canonical row path for version-stable semantics.
+    if crate::storage::custom_tables::ct_int_expr_legacy() {
+        return Ok(None);
+    }
     if stmt.joins.len() != 1 {
         return Ok(None);
     }
@@ -78432,35 +78438,38 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         },
     }
 
+    /// Compile a numeric arithmetic expression, returning `(expr, is_float_expr)`.
+    /// Pure integer expressions (`is_float_expr == false`) route back to the generic row path so
+    /// `SUM`/`AVG` preserve exact wrapping Int64 arithmetic and `JsonValue::Int` output types.
     fn compile_lj_num(
         e: &Expr,
         resolve_col: LjResolveColFn<'_>,
         add_col: &mut dyn FnMut(usize, &str, u8) -> VjColRef,
-    ) -> Option<LjNumExpr> {
+    ) -> Option<(LjNumExpr, bool)> {
         match e {
-            Expr::Literal(Literal::Null) => Some(LjNumExpr::Null),
-            Expr::Literal(Literal::Int(i)) => Some(LjNumExpr::Const(*i as f64)),
-            Expr::Literal(Literal::Float(f)) => Some(LjNumExpr::Const(*f)),
+            Expr::Literal(Literal::Null) => Some((LjNumExpr::Null, false)),
+            Expr::Literal(Literal::Int(i)) => Some((LjNumExpr::Const(*i as f64), false)),
+            Expr::Literal(Literal::Float(f)) => Some((LjNumExpr::Const(*f), true)),
             Expr::Column(c) => {
                 let (ri, cn, kind) = resolve_col(c)?;
                 if kind != 1 && kind != 2 {
                     return None;
                 }
-                Some(LjNumExpr::Col(add_col(ri, &cn, kind)))
+                Some((LjNumExpr::Col(add_col(ri, &cn, kind)), kind == 2))
             }
-            Expr::UnaryNeg(inner) => Some(LjNumExpr::Neg(Box::new(compile_lj_num(
-                inner,
-                resolve_col,
-                add_col,
-            )?))),
+            Expr::UnaryNeg(inner) => {
+                let (ne, is_f) = compile_lj_num(inner, resolve_col, add_col)?;
+                Some((LjNumExpr::Neg(Box::new(ne)), is_f))
+            }
             Expr::Binary { left, op, right } => {
-                let l = Box::new(compile_lj_num(left, resolve_col, add_col)?);
-                let r = Box::new(compile_lj_num(right, resolve_col, add_col)?);
+                let (l, lf) = compile_lj_num(left, resolve_col, add_col)?;
+                let (r, rf) = compile_lj_num(right, resolve_col, add_col)?;
+                let (l, r) = (Box::new(l), Box::new(r));
                 match op {
-                    BinOp::Add => Some(LjNumExpr::Add(l, r)),
-                    BinOp::Sub => Some(LjNumExpr::Sub(l, r)),
-                    BinOp::Mul => Some(LjNumExpr::Mul(l, r)),
-                    BinOp::Div => Some(LjNumExpr::Div(l, r)),
+                    BinOp::Add => Some((LjNumExpr::Add(l, r), lf || rf)),
+                    BinOp::Sub => Some((LjNumExpr::Sub(l, r), lf || rf)),
+                    BinOp::Mul => Some((LjNumExpr::Mul(l, r), lf || rf)),
+                    BinOp::Div => Some((LjNumExpr::Div(l, r), true)),
                     _ => None,
                 }
             }
@@ -78590,13 +78599,27 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 }
                 Self::Neg(a) => a.eval(tile, lr, rtbl, rr).map(|x| -x),
-                Self::Add(a, b) => Some(a.eval(tile, lr, rtbl, rr)? + b.eval(tile, lr, rtbl, rr)?),
-                Self::Sub(a, b) => Some(a.eval(tile, lr, rtbl, rr)? - b.eval(tile, lr, rtbl, rr)?),
-                Self::Mul(a, b) => Some(a.eval(tile, lr, rtbl, rr)? * b.eval(tile, lr, rtbl, rr)?),
+                Self::Add(a, b) => {
+                    let r = a.eval(tile, lr, rtbl, rr)? + b.eval(tile, lr, rtbl, rr)?;
+                    r.is_finite().then_some(r)
+                }
+                Self::Sub(a, b) => {
+                    let r = a.eval(tile, lr, rtbl, rr)? - b.eval(tile, lr, rtbl, rr)?;
+                    r.is_finite().then_some(r)
+                }
+                Self::Mul(a, b) => {
+                    let r = a.eval(tile, lr, rtbl, rr)? * b.eval(tile, lr, rtbl, rr)?;
+                    r.is_finite().then_some(r)
+                }
                 Self::Div(a, b) => {
                     let x = a.eval(tile, lr, rtbl, rr)?;
                     let y = b.eval(tile, lr, rtbl, rr)?;
-                    if y == 0.0 { None } else { Some(x / y) }
+                    if y == 0.0 {
+                        None
+                    } else {
+                        let r = x / y;
+                        r.is_finite().then_some(r)
+                    }
                 }
             }
         }
@@ -79330,7 +79353,11 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                                 return None;
                             }
                         } else {
-                            LjAggSpec::SumNumExpr(compile_lj_num(&args[0], resolve_col, add_col)?)
+                            let (ne, is_float) = compile_lj_num(&args[0], resolve_col, add_col)?;
+                            if !is_float {
+                                return None;
+                            }
+                            LjAggSpec::SumNumExpr(ne)
                         }
                     }
                     "AVG" if args.len() == 1 => {
@@ -79344,7 +79371,11 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                                 return None;
                             }
                         } else {
-                            LjAggSpec::AvgNumExpr(compile_lj_num(&args[0], resolve_col, add_col)?)
+                            let (ne, is_float) = compile_lj_num(&args[0], resolve_col, add_col)?;
+                            if !is_float {
+                                return None;
+                            }
+                            LjAggSpec::AvgNumExpr(ne)
                         }
                     }
                     "MIN" if args.len() == 1 => {
@@ -79413,9 +79444,18 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         } else {
             ob.column.clone()
         };
-        let pos = out_names
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(&key_name) || n.eq_ignore_ascii_case(&ob.column));
+        let key_bare = key_name.rsplit_once('.').map_or(key_name.as_str(), |(_, b)| b);
+        let col_bare = ob
+            .column
+            .rsplit_once('.')
+            .map_or(ob.column.as_str(), |(_, b)| b);
+        let pos = out_names.iter().position(|n| {
+            let n_bare = n.rsplit_once('.').map_or(n.as_str(), |(_, b)| b);
+            n.eq_ignore_ascii_case(&key_name)
+                || n.eq_ignore_ascii_case(&ob.column)
+                || n_bare.eq_ignore_ascii_case(key_bare)
+                || n_bare.eq_ignore_ascii_case(col_bare)
+        });
         let Some(pos) = pos else {
             return Ok(None);
         };
@@ -79739,6 +79779,11 @@ fn try_execute_vectorized_ctseg_row_number_topk(
     use std::hash::BuildHasher;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering as AO};
+
+    // Keep replicated log apply on the canonical row path for version-stable semantics.
+    if crate::storage::custom_tables::ct_int_expr_legacy() {
+        return Ok(None);
+    }
 
     let TableRef::Subquery(ref inner) = outer.from else {
         return Ok(None);
@@ -80219,6 +80264,75 @@ fn try_execute_vectorized_ctseg_row_number_topk(
             right: Box::new(b),
         }
     });
+    // Bail out cleanly to the generic path whenever any residual outer predicate contains a
+    // subquery, volatile function, or context-dependent expression (`EvalContext` is not
+    // populated in this pre-leaf hook).
+    fn expr_needs_outer_eval_ctx(e: &Expr) -> bool {
+        if expr_contains_subquery_or_volatile(e) {
+            return true;
+        }
+        match e {
+            Expr::InSubquery { .. }
+            | Expr::NotInSubquery { .. }
+            | Expr::Exists(_)
+            | Expr::ScalarSubquery(_)
+            | Expr::Window { .. }
+            | Expr::Matches(_)
+            | Expr::SimilarTo { .. }
+            | Expr::Trajectory(_)
+            | Expr::QualifiedTrajectory(_) => true,
+            Expr::Binary { left, right, .. } => {
+                expr_needs_outer_eval_ctx(left) || expr_needs_outer_eval_ctx(right)
+            }
+            Expr::Not(x)
+            | Expr::UnaryNeg(x)
+            | Expr::Cast { expr: x, .. }
+            | Expr::IsNull { expr: x, .. }
+            | Expr::CountDistinct(x)
+            | Expr::InList { expr: x, .. }
+            | Expr::NotInList { expr: x, .. }
+            | Expr::Lambda { body: x, .. } => expr_needs_outer_eval_ctx(x),
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                expr_needs_outer_eval_ctx(expr)
+                    || expr_needs_outer_eval_ctx(low)
+                    || expr_needs_outer_eval_ctx(high)
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(expr_needs_outer_eval_ctx)
+                    || branches
+                        .iter()
+                        .any(|(c, v)| expr_needs_outer_eval_ctx(c) || expr_needs_outer_eval_ctx(v))
+                    || else_expr.as_deref().is_some_and(expr_needs_outer_eval_ctx)
+            }
+            Expr::Function { name, args } => {
+                let up = name.to_ascii_uppercase();
+                up.starts_with("__")
+                    || up.starts_with("DICTGET")
+                    || matches!(
+                        up.as_str(),
+                        "CURRENT_USER"
+                            | "SESSION_USER"
+                            | "CURRENT_ROLE"
+                            | "GETSETTING"
+                            | "CURRENT_DATABASE"
+                    )
+                    || args.iter().any(expr_needs_outer_eval_ctx)
+            }
+            Expr::Column(_) | Expr::Literal(_) | Expr::JsonExtract { .. } => false,
+        }
+    }
+    if residual_outer_expr
+        .as_ref()
+        .is_some_and(expr_needs_outer_eval_ctx)
+    {
+        return Ok(None);
+    }
     let apply_final = inner.final_modifier
         || matches!(schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
     let col_refs: Vec<&str> = needed_cols.iter().map(String::as_str).collect();
@@ -80266,8 +80380,8 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         }
     }
 
-    // Tier 1 Fast Path: 1 Int64 partition key + 1 Float64 order key + no extra payload columns +
-    // no outer residual filter + `max_k <= 2` (covers H2O.ai G8 in ~32 MiB RSS for 1M partitions!).
+    // Tier 1 Fast Path: single Int64 partition key + single Float64 order key + no extra payload
+    // columns + no outer residual filter + `max_k <= 2` (inline fixed-size per-partition state).
     let all_out_covered_by_part_ord_rn = out_inner_idxs.iter().all(|&ii| {
         if ii == rn_idx {
             true
@@ -80328,6 +80442,10 @@ fn try_execute_vectorized_ctseg_row_number_topk(
 
         let pcol = part_tile_cols[0];
         let (ocol, odesc, onf) = ord_specs[0];
+        // Share ONE build hasher across all tiles so identical partition keys always route to the
+        // same shard map across segments, tiles, and memtable batches.
+        let bh = FastBuildHasher::new();
+        let bh_ref = &bh;
         let shards: Vec<Mutex<FastHashMap<Option<i64>, Top2F64>>> = (0..RN_SHARDS)
             .map(|_| Mutex::new(HashMap::with_hasher(FastBuildHasher::new())))
             .collect();
@@ -80344,13 +80462,12 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                 if tile.row_count == 0 {
                     return Ok(());
                 }
-                let bh = FastBuildHasher::new();
                 let mut buckets: Vec<Vec<(Option<i64>, Option<f64>)>> =
                     (0..RN_SHARDS).map(|_| Vec::new()).collect();
                 for r in 0..tile.row_count {
                     let pk = tile.cols[pcol].i64_at(r);
                     let ov = tile.cols[ocol].f64_at(r);
-                    let h = bh.hash_one(pk);
+                    let h = bh_ref.hash_one(pk);
                     let b = ((h >> 56) as usize) & RN_SHARD_MASK;
                     buckets[b].push((pk, ov));
                 }
@@ -80414,9 +80531,18 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         let ord_specs_ref = ord_specs.as_slice();
         let inner_proj_ref = inner_proj_to_tile.as_slice();
         type TopKEntry = (Vec<JsonValue>, Vec<JsonValue>);
-        let cmp_ord_keys = |ka: &[JsonValue], kb: &[JsonValue]| -> Ordering {
-            for ((va, vb), &(_, desc, nf)) in ka.iter().zip(kb.iter()).zip(ord_specs_ref.iter()) {
+        // Deterministic total ordering: primary comparison on `ORDER BY` keys via
+        // `compare_json_ordered`, with deterministic tie-breaking on payload column values via
+        // `compare_json_total` so parallel tile execution never depends on thread scheduling.
+        let cmp_entry = |a: &TopKEntry, b: &TopKEntry| -> Ordering {
+            for ((va, vb), &(_, desc, nf)) in a.0.iter().zip(b.0.iter()).zip(ord_specs_ref.iter()) {
                 let o = compare_json_ordered(va, vb, desc, nf);
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            for (pa, pb) in a.1.iter().zip(b.1.iter()) {
+                let o = compare_json_total(pa, pb);
                 if o != Ordering::Equal {
                     return o;
                 }
@@ -80426,20 +80552,24 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         let insert_topk = |list: &mut Vec<TopKEntry>, entry: TopKEntry| {
             if list.len() < max_k {
                 let pos = list
-                    .binary_search_by(|existing| cmp_ord_keys(&existing.0, &entry.0))
+                    .binary_search_by(|existing| cmp_entry(existing, &entry))
                     .unwrap_or_else(|i| i);
                 list.insert(pos, entry);
             } else if let Some(last) = list.last()
-                && cmp_ord_keys(&entry.0, &last.0) == Ordering::Less
+                && cmp_entry(&entry, last) == Ordering::Less
             {
                 let pos = list
-                    .binary_search_by(|existing| cmp_ord_keys(&existing.0, &entry.0))
+                    .binary_search_by(|existing| cmp_entry(existing, &entry))
                     .unwrap_or_else(|i| i);
                 list.pop();
                 list.insert(pos, entry);
             }
         };
 
+        // Share ONE build hasher across all tiles so identical partition keys always route to the
+        // same shard map across segments, tiles, and memtable batches.
+        let bh = FastBuildHasher::new();
+        let bh_ref = &bh;
         let shards: Vec<Mutex<FastHashMap<Vec<VjGroupKey>, Vec<TopKEntry>>>> = (0..RN_SHARDS)
             .map(|_| Mutex::new(HashMap::with_hasher(FastBuildHasher::new())))
             .collect();
@@ -80456,7 +80586,6 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                 if tile.row_count == 0 {
                     return Ok(());
                 }
-                let bh = FastBuildHasher::new();
                 let mut buckets: Vec<Vec<(Vec<VjGroupKey>, TopKEntry)>> =
                     (0..RN_SHARDS).map(|_| Vec::new()).collect();
                 for r in 0..tile.row_count {
@@ -80482,7 +80611,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                             None => JsonValue::Null,
                         })
                         .collect();
-                    let h = bh.hash_one(&pkey);
+                    let h = bh_ref.hash_one(&pkey);
                     let b = ((h >> 56) as usize) & RN_SHARD_MASK;
                     buckets[b].push((pkey, (okeys, payload)));
                 }
