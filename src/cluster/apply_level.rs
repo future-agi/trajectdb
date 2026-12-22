@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The baseline apply semantics used before a shard adopts level 2 (including during a mixed-version rolling upgrade from `v1.12.0` or while `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is set). Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`]). |
-//! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]), no derived-subquery merging or scalar fast paths for a SELECT that contains a row-multiplying function such as `arrayJoin` ([`LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE`]), backtick-quoted SQL text as `Token::QuotedIdent` with backtick stripping on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)` headers ([`LEVEL_BACKTICK_QUOTED_IDENT`]), per-model automatic span cost estimation rates ([`LEVEL_PER_MODEL_PRICING`]), quoted field names in `Tuple(...)` DDL column types ([`LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES`]), IEEE-754 `NaN` and exact `Int64`/`Float64` SQL comparison semantics ([`LEVEL_IEEE_NAN_COMPARISONS`]), numeric-only `users`/`conversations` rollup `avg_score`/`score_count` ([`LEVEL_NUMERIC_ONLY_ROLLUP_SCORES`]), exact distinct `trace_count`/`conversation_count`/`session_count` on `users`/`conversations` rollups ([`LEVEL_EXACT_ROLLUP_DISTINCT_COUNTS`]), step-prefix Merkle divergence detection across mid-trajectory prompt rewrites ([`LEVEL_MERKLE_STEP_PREFIX_DIFF`]), and returning an error when `RELOAD DICTIONARY` targets a table-backed dictionary whose source table does not exist ([`LEVEL_DICT_MISSING_SOURCE_RELOAD`]). |
+//! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]), no derived-subquery merging or scalar fast paths for a SELECT that contains a row-multiplying function such as `arrayJoin` ([`LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE`]), backtick-quoted SQL text as `Token::QuotedIdent` with backtick stripping on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)` headers ([`LEVEL_BACKTICK_QUOTED_IDENT`]), per-model automatic span cost estimation rates ([`LEVEL_PER_MODEL_PRICING`]), quoted field names in `Tuple(...)` DDL column types ([`LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES`]), IEEE-754 `NaN` and exact `Int64`/`Float64` SQL comparison semantics ([`LEVEL_IEEE_NAN_COMPARISONS`]), numeric-only `users`/`conversations` rollup `avg_score`/`score_count` ([`LEVEL_NUMERIC_ONLY_ROLLUP_SCORES`]), exact distinct `trace_count`/`conversation_count`/`session_count` on `users`/`conversations` rollups ([`LEVEL_EXACT_ROLLUP_DISTINCT_COUNTS`]), step-prefix Merkle divergence detection across mid-trajectory prompt rewrites ([`LEVEL_MERKLE_STEP_PREFIX_DIFF`]), returning an error when `RELOAD DICTIONARY` targets a table-backed dictionary whose source table does not exist ([`LEVEL_DICT_MISSING_SOURCE_RELOAD`]), and LWW-deduplicated `attribute_catalog` counts with shared-tail mixed-type widening and NULL/NaN filtering ([`LEVEL_ATTRIBUTE_CATALOG_LWW_AND_TAIL`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -221,6 +221,14 @@ pub const LEVEL_MERKLE_STEP_PREFIX_DIFF: u32 = 2;
 /// identical outcomes during a rolling upgrade.
 pub const LEVEL_DICT_MISSING_SOURCE_RELOAD: u32 = 2;
 
+/// First level at which Multi-Raft apply reads `attribute_catalog` with LWW/tombstone resolution,
+/// shared-tail overflow and mixed-type keys, deterministic type widening (`INT64`+`FLOAT64` ->
+/// `FLOAT64`, other conflicts -> `STRING`), `NULL`/tombstone skipping, `NaN`-excluded numeric
+/// bounds, and per-segment `segment_count`, matching direct queries. Below it, apply keeps the
+/// earlier shredded-only catalog and first-seen type behavior so replicated DML subqueries
+/// produce identical rows during a rolling upgrade.
+pub const LEVEL_ATTRIBUTE_CATALOG_LWW_AND_TAIL: u32 = 2;
+
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
 /// and advances on every replica, as for any other recorded client error. The client gets the
@@ -256,6 +264,7 @@ std::thread_local! {
     static WORKER_LEGACY_NUMERIC_ONLY_ROLLUP_SCORES: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_EXACT_ROLLUP_DISTINCT_COUNTS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MERKLE_STEP_PREFIX_DIFF: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_ATTRIBUTE_CATALOG: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -284,6 +293,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_numeric_only_rollup_scores: bool,
     legacy_exact_rollup_distinct_counts: bool,
     legacy_merkle_step_prefix_diff: bool,
+    legacy_attribute_catalog: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -297,6 +307,7 @@ impl ApplyContextSnapshot {
             || self.legacy_numeric_only_rollup_scores
             || self.legacy_exact_rollup_distinct_counts
             || self.legacy_merkle_step_prefix_diff
+            || self.legacy_attribute_catalog
     }
 }
 
@@ -372,6 +383,15 @@ pub(crate) fn legacy_dict_missing_source_reload_active() -> bool {
     replicated_apply_below(LEVEL_DICT_MISSING_SOURCE_RELOAD)
 }
 
+/// Returns `true` when `attribute_catalog` must use level-1 legacy behavior (shredded-only SA02
+/// reads without tail scanning, first-seen type retention, no unscoped LWW resolution, and legacy
+/// NULL/NaN/segment_count behavior) on this thread or on a scoped worker executing on its behalf.
+#[inline]
+pub(crate) fn legacy_attribute_catalog_active() -> bool {
+    replicated_apply_below(LEVEL_ATTRIBUTE_CATALOG_LWW_AND_TAIL)
+        || WORKER_LEGACY_ATTRIBUTE_CATALOG.with(Cell::get)
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]
@@ -385,6 +405,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_numeric_only_rollup_scores: legacy_numeric_only_rollup_scores_active(),
         legacy_exact_rollup_distinct_counts: legacy_exact_rollup_distinct_counts_active(),
         legacy_merkle_step_prefix_diff: legacy_merkle_step_prefix_diff_active(),
+        legacy_attribute_catalog: legacy_attribute_catalog_active(),
     }
 }
 
@@ -400,6 +421,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_rollup_scores: bool,
         prev_rollup_distinct: bool,
         prev_merkle_step_prefix: bool,
+        prev_attribute_catalog: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -412,6 +434,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_EXACT_ROLLUP_DISTINCT_COUNTS
                 .with(|c| c.set(self.prev_rollup_distinct));
             WORKER_LEGACY_MERKLE_STEP_PREFIX_DIFF.with(|c| c.set(self.prev_merkle_step_prefix));
+            WORKER_LEGACY_ATTRIBUTE_CATALOG.with(|c| c.set(self.prev_attribute_catalog));
         }
     }
     let _restore = Restore {
@@ -429,6 +452,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_exact_rollup_distinct_counts)),
         prev_merkle_step_prefix: WORKER_LEGACY_MERKLE_STEP_PREFIX_DIFF
             .with(|c| c.replace(ctx.legacy_merkle_step_prefix_diff)),
+        prev_attribute_catalog: WORKER_LEGACY_ATTRIBUTE_CATALOG
+            .with(|c| c.replace(ctx.legacy_attribute_catalog)),
     };
     f()
 }

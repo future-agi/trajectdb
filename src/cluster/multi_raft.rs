@@ -10734,12 +10734,42 @@ impl ShardRaftGroup {
                 }
             }
             Statement::CreateDictionary {
+                name,
+                or_replace,
+                if_not_exists,
                 source: crate::query::ast::ClickHouseDictSourceSpec::JsonFile(_),
                 ..
             } => {
-                return Err(DbError::InvalidArgument(
-                    "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
-                ));
+                // Preserve v1.12.0 IF NOT EXISTS short-circuit on existing dictionaries (returning
+                // 200 after scope check) and preserve non-admin 403 PermissionDenied before
+                // refusing FILE dictionary creation in replicated Multi-Raft mode.
+                if *if_not_exists && !*or_replace {
+                    if !self.leader_ready_for_catalog_check()? {
+                        // Follower: defer to append so it answers NotLeader.
+                    } else if let Some(existing) = self.db.dictionaries().get_dictionary(name)? {
+                        existing.check_create_scope(
+                            active_role,
+                            is_admin,
+                            tenant_scope.as_deref(),
+                        )?;
+                    } else if !is_admin {
+                        return Err(DbError::PermissionDenied(
+                            "FILE dictionary source requires admin privileges".into(),
+                        ));
+                    } else {
+                        return Err(DbError::InvalidArgument(
+                            "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
+                        ));
+                    }
+                } else if !is_admin {
+                    return Err(DbError::PermissionDenied(
+                        "FILE dictionary source requires admin privileges".into(),
+                    ));
+                } else {
+                    return Err(DbError::InvalidArgument(
+                        "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
+                    ));
+                }
             }
             Statement::DropDictionary {
                 name,
@@ -10759,6 +10789,17 @@ impl ShardRaftGroup {
                     if let Some(def) = dicts.get_dictionary(name)? {
                         match def.source {
                             crate::storage::dictionaries::DictionarySource::JsonFile(_) => {
+                                def.check_owner_access(
+                                    active_role,
+                                    is_admin,
+                                    tenant_scope.as_deref(),
+                                )?;
+                                if !is_admin {
+                                    return Err(DbError::PermissionDenied(
+                                        "reloading FILE dictionary requires admin privileges"
+                                            .into(),
+                                    ));
+                                }
                                 return Err(DbError::InvalidArgument(
                                     "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
                                 ));
@@ -40033,6 +40074,88 @@ mod tests {
         let _ = fs::remove_dir_all(&fdir);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn file_dict_pre_check_preserves_if_not_exists_and_non_admin_403() {
+        let dir = temp_dir("file_dict_pre_check");
+        let group = purge_test_group(&dir).unwrap();
+        group.trigger_election().unwrap();
+        // Propose and apply a Noop so leader_ready_for_catalog_check() returns Ok(true).
+        let _ = group
+            .propose_cmd_local(MultiRaftCmd::Noop, None)
+            .unwrap()
+            .unwrap();
+        group.apply_committed().unwrap();
+
+        // Seed an existing INLINE dictionary and a non-admin writer role.
+        group.db.query("CREATE ROLE writer_role").unwrap();
+        group.db.query("GRANT ALL ON * TO writer_role").unwrap();
+        group
+            .db
+            .query(
+                "CREATE DICTIONARY existing_d (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+                 SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
+            )
+            .unwrap();
+
+        // 1. Admin CREATE DICTIONARY IF NOT EXISTS <existing> ... SOURCE(FILE(...)) must succeed
+        //    (preserving v1.12.0 200 short-circuit).
+        let if_not_exists_sql = "CREATE DICTIONARY IF NOT EXISTS existing_d \
+            (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+            SOURCE(FILE(PATH '/tmp/nonexistent.json' FORMAT 'JSONEachRow')) \
+            LAYOUT(HASHED()) LIFETIME(0)";
+        let _ = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: if_not_exists_sql.into(),
+                    caller_role: None,
+                },
+                None,
+            )
+            .expect("IF NOT EXISTS on existing dictionary must not be rejected pre-log")
+            .unwrap();
+        group.apply_committed().unwrap();
+
+        // 2. Non-admin CREATE DICTIONARY <new> ... SOURCE(FILE(...)) must return PermissionDenied (403).
+        let new_file_sql = "CREATE DICTIONARY new_file_d \
+            (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+            SOURCE(FILE(PATH '/tmp/nonexistent.json' FORMAT 'JSONEachRow')) \
+            LAYOUT(HASHED()) LIFETIME(0)";
+        let err_non_admin = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: new_file_sql.into(),
+                    caller_role: Some("writer_role".into()),
+                },
+                None,
+            )
+            .expect_err("non-admin FILE dictionary create must return PermissionDenied");
+        assert!(
+            matches!(err_non_admin, DbError::PermissionDenied(_)),
+            "expected PermissionDenied (403) for non-admin, got {err_non_admin:?}"
+        );
+
+        // 3. Admin CREATE DICTIONARY <new> ... SOURCE(FILE(...)) in Multi-Raft returns InvalidArgument (400).
+        let err_admin_new = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: new_file_sql.into(),
+                    caller_role: None,
+                },
+                None,
+            )
+            .expect_err("admin new FILE dictionary create in Multi-Raft must return InvalidArgument");
+        assert!(
+            matches!(err_admin_new, DbError::InvalidArgument(_)),
+            "expected InvalidArgument (400) for admin new FILE dict, got {err_admin_new:?}"
+        );
+
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

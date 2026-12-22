@@ -217,18 +217,19 @@ impl<'a> Snapshot<'a> {
                 tombstones: HashMap::new(),
             });
         }
+        let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
         let (mut local, mem, mut lww, tombstones) = {
             let g = db.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mem = match scope {
                 Scope::Traces(ids) => g.span_memtable.spans_for_traces(ids),
                 _ => g.snapshot_all_memtable(),
             };
-            let tombstones = if g.lww_tombstones.is_empty() {
+            let tombstones = if legacy_attr_cat || g.lww_tombstones.is_empty() {
                 HashMap::new()
             } else {
                 g.lww_tombstones.clone()
             };
-            let lww = !tombstones.is_empty()
+            let lww = (!legacy_attr_cat && !tombstones.is_empty())
                 || g.memtable_has_lww_attrs()
                 || g.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
             (g.columnar.segments.clone(), mem, lww, tombstones)
@@ -837,8 +838,12 @@ impl Catalog {
     }
 
     fn observe(&mut self, order: u64, sp: &Span, snapshot: &Snapshot<'_>) -> Result<()> {
+        let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
         for (k, v) in &sp.attributes {
-            if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
+            if is_internal_raw_id_attr(k)
+                || (matches!(v, JsonValue::Null)
+                    && (!legacy_attr_cat || snapshot.db.is_stateless_s3()))
+            {
                 continue;
             }
             let (ty, num) = match v {
@@ -847,16 +852,21 @@ impl Catalog {
                 JsonValue::Bool(_) => ("BOOL", None),
                 _ => ("STRING", None),
             };
+            let valid_num = if legacy_attr_cat {
+                num
+            } else {
+                num.filter(|n| !n.is_nan())
+            };
             if let Some(e) = self.entries.get_mut(k) {
-                e.ty = merge_attr_type_str(e.ty, ty);
+                if !legacy_attr_cat {
+                    e.ty = merge_attr_type_str(e.ty, ty);
+                }
                 if order != u64::MAX && e.last_seg_order != Some(order) {
                     e.segs += 1;
                     e.last_seg_order = Some(order);
                 }
                 e.non_null += 1;
-                if let Some(n) = num
-                    && !n.is_nan()
-                {
+                if let Some(n) = valid_num {
                     e.min = Some(e.min.map_or(n, |c| c.min(n)));
                     e.max = Some(e.max.map_or(n, |c| c.max(n)));
                 }
@@ -868,7 +878,6 @@ impl Catalog {
                 } else {
                     (0, None)
                 };
-                let valid_num = num.filter(|n| !n.is_nan());
                 self.entries.insert(
                     k.clone(),
                     CatalogEntry {
@@ -907,11 +916,20 @@ pub(super) fn attribute_catalog(
         qctx.release_memory(seen.charged);
         scanned
     };
+    let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
+    let legacy_seg_count = if db.is_stateless_s3() { total as i64 } else { 0 };
     let rows: Vec<RowMap> = catalog.entries.into_iter().map(|(k, e)| {
         BTreeMap::from([
             ("attr_key".into(), JsonValue::String(k)),
             ("value_type".into(), JsonValue::String(e.ty.into())),
-            ("segment_count".into(), JsonValue::Int(e.segs as i64)),
+            (
+                "segment_count".into(),
+                JsonValue::Int(if legacy_attr_cat {
+                    legacy_seg_count
+                } else {
+                    e.segs as i64
+                }),
+            ),
             ("non_null_rows".into(), JsonValue::Int(e.non_null as i64)),
             ("min_num".into(), e.min.map(JsonValue::Float).unwrap_or(JsonValue::Null)),
             ("max_num".into(), e.max.map(JsonValue::Float).unwrap_or(JsonValue::Null)),

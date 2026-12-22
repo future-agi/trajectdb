@@ -398,6 +398,20 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         let cps_after_small = db.stats().unwrap().checkpoints_count;
         assert_eq!(cps_after_small, cps_before + 1);
 
+        // Verify unbounded QueryExecutionContext::new(None, 0, None) allows > 256 MiB reservations
+        // and Multi-Raft replicated apply for REPLAY bypasses node-local query memory budgets.
+        trajectdb::query::executor::QueryExecutionContext::new(None, 0, None)
+            .reserve_memory(512 * 1024 * 1024)
+            .expect("unbounded QueryExecutionContext (max_memory_bytes=0) must allow >256 MiB");
+        db.query_as_role_replicated_apply(&format!("REPLAY '{big_hex}' FROM STEP 3"), None)
+            .expect("REPLAY inside replicated apply must be exempt from node-local query budgets");
+        let cps_after_replicated = db.stats().unwrap().checkpoints_count;
+        assert_eq!(
+            cps_after_replicated,
+            cps_after_small + 1,
+            "replicated apply REPLAY must succeed and persist its checkpoint"
+        );
+
         // REST routes honor the exact same budget and return 429 (200 for small trace).
         let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
         let addr = srv.addr.clone();
@@ -411,7 +425,7 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         assert_eq!(st, 429, "POST /replay must return 429, got {st}: {body}");
         assert_eq!(
             db.stats().unwrap().checkpoints_count,
-            cps_after_small,
+            cps_after_replicated,
             "rejected REST REPLAY must not persist a checkpoint"
         );
 
@@ -1559,6 +1573,152 @@ fn apply_level_2_gates_nan_rollup_scores_and_exact_counts() {
             "level-2 returns positive MERKLE_PREFIX_SHARE"
         );
     }
+
+    // 5. Attribute catalog apply-level gate (level 1 legacy shredded-only / no unscoped LWW /
+    //    first-seen types / NULL counting vs level 2 LWW + shared tail + widening + NULL skip).
+    let cat_dir = TempDir::new("apply_level_attr_cat");
+    let mut cat_cfg = DbConfig::new(&cat_dir.0);
+    cat_cfg.max_query_memory_bytes = 64 * 1024;
+    let cat_db = TrajectDb::open(cat_cfg).unwrap();
+    let tid_c1 = TraceId::new_random();
+    let sid_c1 = SpanId::new_random();
+    let tid_c2 = TraceId::new_random();
+    let sid_c2 = SpanId::new_random();
+    let tid_c3 = TraceId::new_random();
+    let sid_c3 = SpanId::new_random();
+    cat_db
+        .ingest_spans(vec![
+            Span {
+                trace_id: tid_c1,
+                span_id: sid_c1,
+                name: "s1".into(),
+                start_ns: now,
+                end_ns: now + 100,
+                attributes: BTreeMap::from([
+                    ("_version".into(), JsonValue::Int(1)),
+                    ("k.gate_mixed".into(), JsonValue::Int(1)),
+                    ("k.gate_val".into(), JsonValue::Int(10)),
+                ]),
+                ..Span::default()
+            },
+            Span {
+                trace_id: tid_c2,
+                span_id: sid_c2,
+                name: "s2".into(),
+                start_ns: now + 100,
+                end_ns: now + 200,
+                attributes: BTreeMap::from([
+                    ("_version".into(), JsonValue::Int(1)),
+                    ("k.gate_mixed".into(), JsonValue::String("two".into())),
+                    ("k.gate_val".into(), JsonValue::Int(20)),
+                ]),
+                ..Span::default()
+            },
+            Span {
+                trace_id: tid_c3,
+                span_id: sid_c3,
+                name: "s3".into(),
+                start_ns: now + 200,
+                end_ns: now + 300,
+                attributes: BTreeMap::from([
+                    ("_version".into(), JsonValue::Int(1)),
+                    ("k.gate_val".into(), JsonValue::Int(30)),
+                ]),
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+    cat_db.flush().unwrap();
+    // LWW update on c1 + delete tombstone on c3 + memtable NULL attribute.
+    cat_db
+        .ingest_spans(vec![
+            Span {
+                trace_id: tid_c1,
+                span_id: sid_c1,
+                name: "s1".into(),
+                start_ns: now + 400,
+                end_ns: now + 500,
+                attributes: BTreeMap::from([
+                    ("_version".into(), JsonValue::Int(2)),
+                    ("k.gate_mixed".into(), JsonValue::Int(11)),
+                    ("k.gate_val".into(), JsonValue::Int(110)),
+                    ("k.gate_null".into(), JsonValue::Null),
+                ]),
+                ..Span::default()
+            },
+            Span {
+                trace_id: tid_c3,
+                span_id: sid_c3,
+                name: "s3".into(),
+                start_ns: now + 500,
+                end_ns: now + 600,
+                attributes: BTreeMap::from([
+                    ("_version".into(), JsonValue::Int(2)),
+                    ("is_deleted".into(), JsonValue::Bool(true)),
+                ]),
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+
+    let read_cat = |level: u32| -> BTreeMap<String, (String, i64)> {
+        let _lvl = ApplyLevelScope::enter(level);
+        cat_db
+            .query_as_role_replicated_apply(
+                "SELECT attr_key, value_type, non_null_rows FROM attribute_catalog",
+                None,
+            )
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap().to_string(),
+                    (r[1].as_str().unwrap().to_string(), r[2].as_i64().unwrap()),
+                )
+            })
+            .collect()
+    };
+
+    let cat_l1 = read_cat(1);
+    assert_eq!(
+        cat_l1.get("k.gate_val"),
+        Some(&("INT64".to_string(), 4)),
+        "level-1 keeps legacy un-deduplicated count (3 flushed + 1 memtable): {cat_l1:?}"
+    );
+    assert!(
+        cat_l1.contains_key("is_deleted"),
+        "level-1 keeps legacy tombstone attribute visibility: {cat_l1:?}"
+    );
+    assert!(
+        cat_l1.contains_key("k.gate_null"),
+        "level-1 keeps legacy memtable NULL counting: {cat_l1:?}"
+    );
+    assert_eq!(
+        cat_l1.get("k.gate_mixed"),
+        Some(&("INT64".to_string(), 1)),
+        "level-1 omits flushed mixed-type tail key and keeps memtable-only INT64: {cat_l1:?}"
+    );
+
+    let cat_l2 = read_cat(2);
+    assert_eq!(
+        cat_l2.get("k.gate_val"),
+        Some(&("INT64".to_string(), 2)),
+        "level-2 resolves LWW updates and tombstones (2 live spans): {cat_l2:?}"
+    );
+    assert!(
+        !cat_l2.contains_key("is_deleted"),
+        "level-2 excludes delete tombstone attribute: {cat_l2:?}"
+    );
+    assert!(
+        !cat_l2.contains_key("k.gate_null"),
+        "level-2 skips NULL attribute values: {cat_l2:?}"
+    );
+    assert_eq!(
+        cat_l2.get("k.gate_mixed"),
+        Some(&("STRING".to_string(), 2)),
+        "level-2 retains flushed mixed-type tail key widened to STRING: {cat_l2:?}"
+    );
 }
 
 #[test]

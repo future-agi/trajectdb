@@ -2731,6 +2731,16 @@ pub(super) fn attribute_catalog_lww_bounded(
     db: &TrajectDb,
     qctx: &QueryExecutionContext,
 ) -> Result<(Vec<RowMap>, usize, usize)> {
+    // Replicated Multi-Raft apply must never diverge on node-local query deadlines or memory caps.
+    let replicated_apply = crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+    let unbounded_qctx;
+    let qctx = if replicated_apply {
+        unbounded_qctx = QueryExecutionContext::new(None, 0, None);
+        &unbounded_qctx
+    } else {
+        qctx
+    };
     let (segs, memtable, tombstones) = {
         let g = db
             .inner

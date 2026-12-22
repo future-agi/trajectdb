@@ -32591,9 +32591,11 @@ fn execute_select_leaf_inner(
     let deferred_where = ranking
         .as_mut()
         .and_then(|r| r.defer(&mut stmt.where_clause));
+    let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
     let attr_catalog_tenant_scoped = matches!(stmt.from, TableRef::AttributeCatalog)
         && (!span_rls_policies.is_empty() || is_stateless_s3);
     let attr_catalog_unscoped_lww = matches!(stmt.from, TableRef::AttributeCatalog)
+        && !legacy_attr_cat
         && span_rls_policies.is_empty()
         && !is_stateless_s3
         && guard_opt.as_ref().is_some_and(|g| {
@@ -36148,7 +36150,9 @@ fn execute_select_leaf_inner(
                     let mut seg_seen_keys: HashSet<String> = HashSet::new();
                     for sp in &live_spans {
                         for (k, v) in &sp.attributes {
-                            if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
+                            if is_internal_raw_id_attr(k)
+                                || (!legacy_attr_cat && matches!(v, JsonValue::Null))
+                            {
                                 continue;
                             }
                             let (ty, num) = match v {
@@ -36157,11 +36161,17 @@ fn execute_select_leaf_inner(
                                 JsonValue::Bool(_) => ("BOOL", None),
                                 _ => ("STRING", None),
                             };
-                            let valid_num = num.filter(|n| !n.is_nan());
+                            let valid_num = if legacy_attr_cat {
+                                num
+                            } else {
+                                num.filter(|n| !n.is_nan())
+                            };
                             let first_in_seg = seg_seen_keys.insert(k.clone());
                             agg.entry(k.clone())
                                 .and_modify(|e| {
-                                    e.ty = merge_attr_type_str(e.ty, ty);
+                                    if !legacy_attr_cat {
+                                        e.ty = merge_attr_type_str(e.ty, ty);
+                                    }
                                     if first_in_seg {
                                         e.segs += 1;
                                     }
@@ -36190,7 +36200,12 @@ fn execute_select_leaf_inner(
                     scan_live_spans(seg, &mut agg);
                     continue;
                 }
-                if let Ok((zms, truncated)) = seg.read_attribute_catalog_full() {
+                let cat_res = if legacy_attr_cat {
+                    seg.read_attribute_catalog().map(|zms| (zms, false))
+                } else {
+                    seg.read_attribute_catalog_full()
+                };
+                if let Ok((zms, truncated)) = cat_res {
                     if truncated {
                         scan_live_spans(seg, &mut agg);
                         continue;
@@ -36207,7 +36222,9 @@ fn execute_select_leaf_inner(
                         };
                         agg.entry(k)
                             .and_modify(|e| {
-                                e.ty = merge_attr_type_str(e.ty, ty);
+                                if !legacy_attr_cat {
+                                    e.ty = merge_attr_type_str(e.ty, ty);
+                                }
                                 e.segs += 1;
                                 e.non_null += zm.non_null_count as u64;
                                 if let Some(mn) = zm.min_num {
@@ -36229,7 +36246,9 @@ fn execute_select_leaf_inner(
             }
             for sp in guard.flushing_span_memtable.iter().chain(&guard.span_memtable) {
                 for (k, v) in &sp.attributes {
-                    if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
+                    if is_internal_raw_id_attr(k)
+                        || (!legacy_attr_cat && matches!(v, JsonValue::Null))
+                    {
                         continue;
                     }
                     let (ty, num) = match v {
@@ -36238,10 +36257,16 @@ fn execute_select_leaf_inner(
                         JsonValue::Bool(_) => ("BOOL", None),
                         _ => ("STRING", None),
                     };
-                    let valid_num = num.filter(|n| !n.is_nan());
+                    let valid_num = if legacy_attr_cat {
+                        num
+                    } else {
+                        num.filter(|n| !n.is_nan())
+                    };
                     agg.entry(k.clone())
                         .and_modify(|e| {
-                            e.ty = merge_attr_type_str(e.ty, ty);
+                            if !legacy_attr_cat {
+                                e.ty = merge_attr_type_str(e.ty, ty);
+                            }
                             e.non_null += 1;
                             if let Some(n) = valid_num {
                                 e.min_num = Some(e.min_num.map_or(n, |c| c.min(n)));

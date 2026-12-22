@@ -22727,12 +22727,13 @@ impl TrajectDb {
         qctx: &QueryExecutionContext,
     ) -> Result<ReplayPlan> {
         // Replicated Multi-Raft apply (`ApplyLocalHttpWrite` for `REPLAY`) must not diverge
-        // across replicas based on each node's local `max_query_ms` / `max_query_memory_bytes`.
+        // across replicas based on each node's local `max_query_ms` / `max_query_memory_bytes`
+        // (and must have no fixed 256 MiB cap either, matching baseline dev).
         let replicated_apply = in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let unbounded_qctx;
         let qctx = if replicated_apply {
-            unbounded_qctx = QueryExecutionContext::default();
+            unbounded_qctx = QueryExecutionContext::new(None, 0, None);
             &unbounded_qctx
         } else {
             qctx
