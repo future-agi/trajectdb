@@ -38,8 +38,13 @@ def dynamic_routes():
         else:
             yield method[1], path.replace("/replay/{id}/{id}", "/replay/{id}/{step}")
     iceberg = section("fn handle_iceberg_rest_dynamic(", "const MAX_EDGE_SYNC_SPANS")
+    iceberg_prefixes = ["/v1/namespaces/{namespace}"]
+    if 'segs[1] == "trajectdb"' in dispatch:
+        iceberg_prefixes.append("/v1/trajectdb/namespaces/{namespace}")
     for method, count in re.findall(r'\("(\w+)", (\d+)\)', iceberg):
-        yield method, "/v1/namespaces/{namespace}" + {3: "", 4: "/tables", 5: "/tables/{table}"}[int(count)]
+        suffix = {2: "", 3: "/tables", 4: "/tables/{table}"}[int(count)]
+        for prefix in iceberg_prefixes:
+            yield method, prefix + suffix
     refs = "/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs"
     yield "POST", refs
     yield "DELETE", refs
@@ -76,8 +81,10 @@ def privilege(method, path):
         return "Read registered tables, Superuser for URIs"
     if path == "/api/v1/query":
         return "SQL grants"
-    if path.startswith(("/v1/namespaces", "/api/v1/iceberg/v1/namespaces/")):
-        return "Read" if method == "GET" else "Write"
+    if path == "/v1/config":
+        return "Read"
+    if path.startswith(("/v1/namespaces", "/v1/trajectdb/namespaces", "/api/v1/iceberg/v1/namespaces/")):
+        return "Read" if method in ("GET", "HEAD") else "Write"
     if method == "DELETE":
         return "Write" if path.startswith(("/api/v1/traces/", "/api/v1/streaming/rollups/")) else "Admin"
     if path in ("/api/v1/branches/{id}/spans", "/api/v1/branches/{id}/traces/{id}"):

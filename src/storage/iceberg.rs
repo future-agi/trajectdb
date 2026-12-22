@@ -832,7 +832,7 @@ fn encode_iceberg_data(
     )
 }
 
-fn build_uuid_v4_deterministic(seed: &[u8]) -> String {
+pub(crate) fn build_uuid_v4_deterministic(seed: &[u8]) -> String {
     let h = blake3::hash(seed);
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -1203,7 +1203,7 @@ const MAX_ICEBERG_ARTIFACT_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 // The metadata file version can advance without a new snapshot sequence,
 // e.g. a metadata-only change or a branch/tag update.
-fn metadata_file_version(name: &str) -> Option<i64> {
+pub(crate) fn metadata_file_version(name: &str) -> Option<i64> {
     let stem = name.strip_prefix('v')?.strip_suffix(".metadata.json")?;
     let numeric = stem.split_once("-ref-").map_or(stem, |(v, _)| v);
     numeric.parse::<i64>().ok().filter(|v| *v >= 0)
@@ -1464,7 +1464,7 @@ fn current_manifest_list(meta: &JsonValue) -> Result<(i64, &JsonValue, &str)> {
 /// forward slashes. The verbatim prefix that `fs::canonicalize` adds (`\\?\C:\data\t`) is
 /// dropped first. Any other Windows path (a UNC share or a device path) keeps its own form
 /// after `file://`; every reader refuses it, as they accept only a drive after the `/`.
-pub(crate) fn local_file_uri(path: &Path) -> String {
+pub fn local_file_uri(path: &Path) -> String {
     #[cfg(not(windows))]
     {
         format!("file://{}", path.display())
@@ -3065,7 +3065,7 @@ fn commit_local_snapshot(
     // Keep the durability error if directory sync fails after hard_link. The
     // next operation discovers the linked file even without a newer hint.
     create_local(path, bytes)?;
-    if let Err(error) = publish_local(hint, format!("{version}\n").as_bytes(), true) {
+    if let Err(error) = publish_local(hint, version.to_string().as_bytes(), true) {
         eprintln!("[trajectdb] Iceberg v{version} committed but hint update failed: {error}");
     }
     Ok(())
@@ -3100,7 +3100,7 @@ fn commit_object_snapshot(
             }
         }
     }
-    if let Err(error) = store.put(hint, format!("{version}\n").as_bytes()) {
+    if let Err(error) = store.put(hint, version.to_string().as_bytes()) {
         eprintln!("[trajectdb] Iceberg v{version} committed but hint update failed: {error}");
     }
     Ok(())
