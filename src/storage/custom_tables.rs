@@ -5162,7 +5162,10 @@ impl CustomColType {
         // Strip optional PostgreSQL `pg_catalog.` schema qualifier and `T[]` array suffix syntax
         // at level 2+ (level-1 replicated apply preserves the earlier refusal).
         if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active() {
-            if s.len() > 11 && s[..11].eq_ignore_ascii_case("pg_catalog.") {
+            if s.len() > 11
+                && s.is_char_boundary(11)
+                && s[..11].eq_ignore_ascii_case("pg_catalog.")
+            {
                 s = s[11..].trim();
             }
             if let Some(elem) = s.strip_suffix("[]") {

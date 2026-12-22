@@ -7430,7 +7430,7 @@ fn built_in_catalog_tables() -> Vec<BuiltInCatalogTable> {
 /// Canonical PostgreSQL `(data_type, udt_name, oid)` mapping for TrajectDB SQL & ClickHouse types.
 fn ch_or_sql_type_to_pg(raw_dtype: &str) -> (&'static str, &'static str, u32) {
     let mut s = raw_dtype.trim();
-    if s.len() > 11 && s[..11].eq_ignore_ascii_case("pg_catalog.") {
+    if s.len() > 11 && s.is_char_boundary(11) && s[..11].eq_ignore_ascii_case("pg_catalog.") {
         s = s[11..].trim();
     }
     // Unwrap ClickHouse `Nullable(...)` / `LowCardinality(...)` wrappers
