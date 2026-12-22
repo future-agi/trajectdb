@@ -2515,7 +2515,7 @@ export class EmbeddedTrajectDb {
   private readonly targetPath: string;
   private readonly isMemory: boolean;
   private readonly isSingleFile: boolean;
-  private readonly workDir: string;
+  private workDir = "";
   private readonly bin: string;
   private dirty = false;
   private lockFd?: number;
@@ -2530,51 +2530,70 @@ export class EmbeddedTrajectDb {
     this.targetPath = this.isMemory ? ":memory:" : path.resolve(targetPath);
     this.isSingleFile = !this.isMemory && this.targetPath.toLowerCase().endsWith(".tdb");
     this.bin = opts.binaryPath ?? process.env.TRAJECTDB_BIN ?? "trajectdb";
-    if (this.isMemory || this.isSingleFile) {
+    if (this.isMemory) {
       this.workDir = fs.mkdtempSync(path.join(os.tmpdir(), "trajectdb-tdb-"));
-      if (this.isSingleFile) {
-        try {
-          // Canonicalize only for lock identity / directory creation so user-facing errors and
-          // recovery hints preserve the path the caller supplied (important on Windows where
-          // realpath/canonicalize can expand 8.3 short names).
-          const lockTarget = canonicalizeBundleTarget(this.targetPath);
-          const dir = path.dirname(lockTarget);
-          fs.mkdirSync(dir, { recursive: true });
-          if (process.platform === "win32") {
-            // Delegate locking to a persistent `trajectdb embedded-session` process that
-            // holds LockFileEx on the shared sidecar (never unlinked, released on crash).
-            this.sessionControlDir = fs.mkdtempSync(path.join(os.tmpdir(), "trajectdb-sess-"));
-            const child = childProcess.spawn(
-              this.bin,
-              ["embedded-session", this.targetPath, this.workDir, this.sessionControlDir],
-              { stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
-            );
-            // A spawn failure leaves `pid` undefined and also emits 'error' later;
-            // the listener keeps that event from becoming an uncaught exception.
-            child.on("error", () => { /* reported synchronously below */ });
-            child.stdin?.on("error", () => { /* the session may already have exited */ });
-            child.unref();
-            this.sessionChild = child;
-            if (child.pid === undefined) {
-              throw new Error(`trajectdb embedded-open failed: could not start ${this.bin}`);
-            }
-            this.waitForSessionRes(0, "embedded-open");
-            this.sessionReady = true;
-          } else {
-            const base = path.basename(lockTarget);
-            const sidecar = base.toLowerCase().endsWith(".tdb")
-              ? `.${base.slice(0, -4)}.tdb.lock`
-              : `.${base}.lock`;
-            const lockPath = path.join(dir, sidecar);
-            // The CLI validates and locks this open file description before checking for
-            // an existing bundle. Keep our descriptor across child exits and atomic saves.
-            this.lockFd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
-            this.runCli(["embedded-open", this.targetPath, this.workDir], this.lockFd);
+    } else if (this.isSingleFile) {
+      try {
+        // Canonicalize only for lock identity / directory creation so user-facing errors and
+        // recovery hints preserve the path the caller supplied (important on Windows where
+        // realpath/canonicalize can expand 8.3 short names).
+        const lockTarget = canonicalizeBundleTarget(this.targetPath);
+        const dir = path.dirname(lockTarget);
+        fs.mkdirSync(dir, { recursive: true });
+        if (process.platform === "win32") {
+          // Delegate locking and sibling workspace management to a persistent
+          // `trajectdb embedded-session` process that holds LockFileEx on the shared
+          // sidecar (never unlinked, released on crash while leaving the sibling
+          // workspace in place for crash recovery on the next open).
+          this.sessionControlDir = fs.mkdtempSync(path.join(os.tmpdir(), "trajectdb-sess-"));
+          const child = childProcess.spawn(
+            this.bin,
+            ["embedded-session", this.targetPath, this.sessionControlDir],
+            { stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
+          );
+          // A spawn failure leaves `pid` undefined and also emits 'error' later;
+          // the listener keeps that event from becoming an uncaught exception.
+          child.on("error", () => { /* reported synchronously below */ });
+          child.stdin?.on("error", () => { /* the session may already have exited */ });
+          child.unref();
+          this.sessionChild = child;
+          if (child.pid === undefined) {
+            throw new Error(`trajectdb embedded-open failed: could not start ${this.bin}`);
           }
-        } catch (err) {
-          this.cleanup();
-          throw err;
+          const reply = this.waitForSessionRes(0, "embedded-open");
+          if (!reply.startsWith("OK:")) {
+            throw new Error(`trajectdb embedded-open failed: unexpected session reply '${reply}'`);
+          }
+          const parsedWorkDir = JSON.parse(reply.slice(3));
+          if (typeof parsedWorkDir !== "string" || parsedWorkDir.length === 0) {
+            throw new Error("trajectdb embedded-open failed: invalid workspace path from session");
+          }
+          this.workDir = parsedWorkDir;
+          this.sessionReady = true;
+        } else {
+          const base = path.basename(lockTarget);
+          const sidecar = base.toLowerCase().endsWith(".tdb")
+            ? `.${base.slice(0, -4)}.tdb.lock`
+            : `.${base}.lock`;
+          const lockPath = path.join(dir, sidecar);
+          // The CLI validates and locks this open file description before preparing
+          // a recoverable sibling workspace next to the bundle. Keep our descriptor
+          // across child exits and atomic saves.
+          this.lockFd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
+          const out = this.runCli(["embedded-open", this.targetPath], this.lockFd).trim();
+          const parsedWorkDir = JSON.parse(out);
+          if (typeof parsedWorkDir !== "string" || parsedWorkDir.length === 0) {
+            throw new Error("trajectdb embedded-open failed: invalid workspace path");
+          }
+          this.workDir = parsedWorkDir;
         }
+      } catch (err) {
+        try {
+          this.cleanup();
+        } catch {
+          // Preserve the primary open error while still releasing descriptors.
+        }
+        throw err;
       }
     } else {
       this.workDir = this.targetPath;
@@ -2587,14 +2606,14 @@ export class EmbeddedTrajectDb {
     Atomics.wait(new Int32Array(sab), 0, 0, ms);
   }
 
-  private waitForSessionRes(seq: number, label: string): void {
+  private waitForSessionRes(seq: number, label: string): string {
     const resPath = path.join(this.sessionControlDir!, `res.${seq}`);
     const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
       if (fs.existsSync(resPath)) {
         const reply = fs.readFileSync(resPath, "utf8").trim();
         try { fs.unlinkSync(resPath); } catch { /* ignore */ }
-        if (reply === "OK") return;
+        if (reply === "OK" || reply.startsWith("OK:")) return reply;
         const detail = reply.startsWith("ERR:") ? reply.slice(4) : reply;
         throw new Error(`trajectdb ${label} failed: ${detail}`);
       }
@@ -2691,6 +2710,7 @@ export class EmbeddedTrajectDb {
   }
 
   private cleanup(): void {
+    let retireError: unknown;
     try {
       if (this.sessionChild !== undefined) {
         try {
@@ -2701,19 +2721,29 @@ export class EmbeddedTrajectDb {
             // reads no requests, so never wait for a CLOSE reply from it.
             this.sessionChild.kill();
           }
-        } catch {
+        } catch (err) {
+          retireError = err;
           try { this.sessionChild.kill(); } catch { /* ignore */ }
         } finally {
           try { this.sessionChild.stdin?.end(); } catch { /* ignore */ }
           this.sessionChild = undefined;
+          this.sessionReady = false;
         }
       }
       if (this.sessionControlDir !== undefined) {
         fs.rmSync(this.sessionControlDir, { recursive: true, force: true });
         this.sessionControlDir = undefined;
       }
-      if (this.isSingleFile || this.isMemory) {
-        fs.rmSync(this.workDir, { recursive: true, force: true });
+      if (this.isMemory) {
+        if (this.workDir !== "") {
+          fs.rmSync(this.workDir, { recursive: true, force: true });
+        }
+      } else if (this.isSingleFile && this.lockFd !== undefined && this.workDir !== "") {
+        try {
+          this.runCli(["embedded-retire", this.targetPath, this.workDir], this.lockFd);
+        } catch (err) {
+          retireError = err;
+        }
       }
     } finally {
       if (this.lockFd !== undefined) {
@@ -2721,18 +2751,33 @@ export class EmbeddedTrajectDb {
         this.lockFd = undefined;
       }
     }
+    if (retireError !== undefined) {
+      throw retireError;
+    }
   }
 
   close(): void {
     if (this.closed) return;
+    let saveFailed = false;
     try {
       this.save();
+    } catch (err) {
+      saveFailed = true;
+      throw err;
     } finally {
       // Keep a failed dirty handle and its lock retryable. The private working
       // copy may contain the only surviving version of an acknowledged write.
       if (!this.dirty) {
         this.closed = true;
-        this.cleanup();
+        if (saveFailed) {
+          try {
+            this.cleanup();
+          } catch {
+            // Preserve the primary save failure.
+          }
+        } else {
+          this.cleanup();
+        }
       }
     }
   }

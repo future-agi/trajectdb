@@ -32,6 +32,25 @@ struct Session {
 }
 
 impl Session {
+    fn open_managed(target: &Path, ctrl: &Path) -> (Self, String) {
+        let child = Command::new(BIN)
+            .arg("embedded-session")
+            .arg(target)
+            .arg(ctrl)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn trajectdb embedded-session (managed workspace)");
+        let mut session = Self {
+            child,
+            ctrl: ctrl.to_path_buf(),
+            seq: 0,
+        };
+        let reply = session.reply(0);
+        (session, reply)
+    }
+
     fn open(target: &Path, work: &Path, ctrl: &Path) -> (Self, String) {
         let child = Command::new(BIN)
             .arg("embedded-session")
@@ -206,5 +225,59 @@ fn tra293_embedded_session_locks_packs_and_releases_on_close_and_stdin_eof() {
     assert_eq!(bundle_names(&target, &root), ["first_step"]);
 
     drop((first, second, rejected));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn embedded_session_managed_workspace_recovers_unsaved_write_after_stdin_eof() {
+    let root = unique_root("managed_session");
+    let bundle_dir = root.join("bundle");
+    let target = bundle_dir.join("runs.tdb");
+
+    // 2-arg managed mode prepares a sibling `.runs.tdb.work.ready-v1.<hex>` workspace.
+    let (mut first, reply) = Session::open_managed(&target, &root.join("ctrl1"));
+    let encoded = reply
+        .strip_prefix("OK:")
+        .unwrap_or_else(|| panic!("expected OK:<json-work-dir>, got: {reply}"));
+    let parsed = trajectdb::codec::json::parse(encoded).expect("valid JSON workspace path");
+    let work_dir = PathBuf::from(parsed.as_str().expect("workspace path JSON string"));
+    assert!(work_dir.is_dir(), "managed workspace must exist");
+    assert_locked(&target, &work_dir);
+
+    // Ingest without PACK or CLOSE, then drop stdin to simulate a process crash.
+    ingest(&work_dir, "unsaved_session_span", &root);
+    drop(first.child.stdin.take());
+    assert!(first.wait_exit().success());
+
+    // Reopening via a fresh managed session must recover the unsaved span automatically.
+    let (mut second, reply2) = Session::open_managed(&target, &root.join("ctrl2"));
+    let encoded2 = reply2
+        .strip_prefix("OK:")
+        .unwrap_or_else(|| panic!("expected OK:<json-work-dir>, got: {reply2}"));
+    let parsed2 = trajectdb::codec::json::parse(encoded2).expect("valid JSON workspace path");
+    let work_dir2 = PathBuf::from(parsed2.as_str().expect("workspace path JSON string"));
+    assert_eq!(second.send("PACK"), "OK");
+    assert_eq!(bundle_names(&target, &root), ["unsaved_session_span"]);
+
+    // Clean CLOSE must retire the workspace and release the lock before replying.
+    assert_eq!(second.send("CLOSE"), "OK");
+    assert!(second.wait_exit().success());
+    assert!(!work_dir2.exists(), "CLOSE must retire the managed workspace");
+    let leftovers: Vec<String> = fs::read_dir(&bundle_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| n != "runs.tdb" && n != ".runs.tdb.lock")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected only bundle and lock sidecar after CLOSE, got {leftovers:?}"
+    );
+    match LockedBundle::acquire(&target, None) {
+        Ok(reopened) => drop(reopened),
+        Err(err) => panic!("lock must be free once CLOSE replies: {err}"),
+    }
+
+    drop((first, second));
     let _ = fs::remove_dir_all(&root);
 }

@@ -57,7 +57,7 @@ differently from the Unix build.
 - **Stopping the server.** The graceful drain that `SIGTERM` and `SIGINT` start on Unix has no
   Windows trigger yet: Ctrl+C or stopping the process ends it without the drain and the final
   memtable flush. The next start recovers from the WAL as it does after any crash.
-- **Commands that are Unix-only:** `embedded-open` and `embedded-pack` (they take the bundle lock
+- **Commands that are Unix-only:** `embedded-open`, `embedded-pack`, and `embedded-retire` (they take the bundle lock
   over an inherited descriptor).
 
 ## Known differences on Windows

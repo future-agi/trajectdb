@@ -593,7 +593,7 @@ export declare class EmbeddedTrajectDb {
     private readonly targetPath;
     private readonly isMemory;
     private readonly isSingleFile;
-    private readonly workDir;
+    private workDir;
     private readonly bin;
     private dirty;
     private lockFd?;

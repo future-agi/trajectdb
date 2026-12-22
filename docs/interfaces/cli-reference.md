@@ -2,7 +2,7 @@
 
 # Command-line reference
 
-This page describes the development build. Check `trajectdb --version` and `trajectdb --help` on the installed binary. A package with a matching version string can have a different command set. The Unix-only `embedded-open` and `embedded-pack` actions are internal SDK helpers. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) also accepts `help` and `version`. Follow each command link for the parser’s flag table.
+This page describes the development build. Check `trajectdb --version` and `trajectdb --help` on the installed binary. A package with a matching version string can have a different command set. The Unix-only `embedded-open`, `embedded-pack`, and `embedded-retire` actions are internal SDK helpers. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) also accepts `help` and `version`. Follow each command link for the parser’s flag table.
 
 The `trajectdb` single binary serves every runtime role — standalone storage node, stateless read-only replica (`reader`), distributed query coordinator, Raft control-plane peer, stateless S3 compactor, PostgreSQL logical CDC mirror (`pg-mirror`), object-store garbage collector — as well as all operational, schema-migration, backup/restore, health diagnostic, and interactive SQL/ATQL commands.
 

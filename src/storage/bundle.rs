@@ -494,7 +494,7 @@ impl LockedBundle {
         }
     }
 
-    fn display_entry(&self, path: &Path) -> PathBuf {
+    pub fn display_entry(&self, path: &Path) -> PathBuf {
         if self.same_entry
             && let (Some(canon_parent), Some(entry_parent), Some(given_parent), Some(name)) = (
                 self.target.parent(),
@@ -507,6 +507,24 @@ impl LockedBundle {
             return given_parent.join(name);
         }
         strip_verbatim_prefix(path)
+    }
+
+    /// Return `true` only when `path` names a `work.ready-v1.<16hex>` directory
+    /// directly inside this bundle's canonical parent directory.
+    pub fn is_owned_ready_workspace(&self, path: &Path) -> bool {
+        let (Some(canon_parent), Some(path_parent)) = (self.target.parent(), path.parent()) else {
+            return false;
+        };
+        let same_parent = path_parent == canon_parent
+            || fs::canonicalize(path_parent).is_ok_and(|p| p == canon_parent);
+        if !same_parent {
+            return false;
+        }
+        let ready_prefix = self.workspace_prefix("work.ready-v1");
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(&ready_prefix))
+            .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
     }
 
     fn workspace_prefix(&self, state: &str) -> String {
@@ -524,7 +542,7 @@ impl LockedBundle {
 
     /// Publish a workspace only after a complete, verified extraction. The rename
     /// is on the same filesystem. No client can write until the parent is synced.
-    pub(crate) fn prepare_workspace(&self) -> Result<PathBuf> {
+    pub fn prepare_workspace(&self) -> Result<PathBuf> {
         self.recover_orphan()?;
         let staging = self.private_workspace();
         let work = self.target.with_file_name(format!(
@@ -550,7 +568,7 @@ impl LockedBundle {
 
     /// First withdraw the directory from recovery. A crash partway through
     /// recursive deletion must never make a partial tree look like a writer.
-    pub(crate) fn retire_workspace(&self, work: &Path) -> Result<()> {
+    pub fn retire_workspace(&self, work: &Path) -> Result<()> {
         let retired = self.private_workspace();
         fs::rename(work, &retired)?;
         sync_bundle_dir(self.target.parent().expect("absolute bundle path"))?;
@@ -558,7 +576,7 @@ impl LockedBundle {
         Ok(())
     }
 
-    /// Recover a native writer that crashed before its final pack, whichever SDK opens next.
+    /// Recover a writer that crashed before its final pack, whichever SDK opens next.
     fn recover_orphan(&self) -> Result<()> {
         let tdb_path = self.target();
         let parent = tdb_path.parent().expect("absolute bundle path");
