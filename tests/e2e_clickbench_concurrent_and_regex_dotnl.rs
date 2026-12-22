@@ -15,7 +15,7 @@ use trajectdb::model::span::Span;
 use trajectdb::query::morsel::ScopedWorkerPool;
 use trajectdb::server::http::{spawn_server_with_config, HttpServerConfig};
 use trajectdb::storage::custom_tables::{
-    ct_heavy_scan_gate_acquisitions, q28_radix_execution_count,
+    ct_heavy_scan_gate_acquisitions, ct_heavy_scan_gate_waits, q28_radix_execution_count,
 };
 use trajectdb::{DbConfig, SpanId, TrajectDb};
 
@@ -457,6 +457,7 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
             EventTime Int64,
             ResolutionWidth Int64,
             MetricVal Float64,
+            DecVal Decimal(18, 4),
             SearchPhrase String,
             URL String,
             Referer String
@@ -465,16 +466,17 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     )
     .expect("create hits");
 
-    // 6 flushed .ctseg segments x 400 rows = 2,400 rows (multi-segment parallel paths active).
+    // 6 flushed .ctseg segments x 800 rows = 4,800 rows (multi-segment parallel paths active).
     let mut watch_id: i64 = 1;
     for seg in 0..6 {
-        let mut vals = Vec::with_capacity(400);
-        for i in 0..400 {
-            let uid = 10_000 + ((seg * 400 + i) % 97) as i64;
-            let cid = 1 + ((seg * 400 + i) % 12) as i64;
-            let et = 1_372_636_800 + (seg * 400 + i) as i64 * 17;
+        let mut vals = Vec::with_capacity(800);
+        for i in 0..800 {
+            let uid = 10_000 + ((seg * 800 + i) % 97) as i64;
+            let cid = 1 + ((seg * 800 + i) % 12) as i64;
+            let et = 1_372_636_800 + (seg * 800 + i) as i64 * 17;
             let rw = [1024, 1280, 1440, 1920][i % 4];
-            let mv = [0.1_f64, 0.3_f64, 1e-7_f64, 1e6_f64, 0.7_f64][(seg * 400 + i) % 5];
+            let mv = [0.125_f64, 0.25_f64, 0.5_f64, 1.25_f64, 2.75_f64][(seg * 800 + i) % 5];
+            let dv = [0.25_f64, 0.5_f64, 1.5_f64, 2.75_f64, 4.0_f64][(seg * 800 + i) % 5];
             let sp = if i % 3 == 0 {
                 ""
             } else if i % 3 == 1 {
@@ -495,19 +497,19 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
                 format!("http://svpressa.ru/story/{watch_id}")
             };
             vals.push(format!(
-                "({watch_id}, {uid}, {cid}, {et}, {rw}, {mv}, '{sp}', '{url}', '{referer}')"
+                "({watch_id}, {uid}, {cid}, {et}, {rw}, {mv}, {dv}, '{sp}', '{url}', '{referer}')"
             ));
             watch_id += 1;
         }
         db.query(&format!(
-            "INSERT INTO hits (WatchID, UserID, CounterID, EventTime, ResolutionWidth, MetricVal, SearchPhrase, URL, Referer) VALUES {}",
+            "INSERT INTO hits (WatchID, UserID, CounterID, EventTime, ResolutionWidth, MetricVal, DecVal, SearchPhrase, URL, Referer) VALUES {}",
             vals.join(", ")
         ))
         .expect("insert hits batch");
         db.custom_tables().flush_table("hits").expect("flush segment");
     }
 
-    // Lower the per-store heavy-scan threshold to 1,000 rows so the 2,400-row 6-segment table
+    // Lower the per-store heavy-scan threshold to 1,000 rows so the 4,800-row 6-segment table
     // exercises CtHeavyScanGate on every non-metadata multi-segment analytical scan.
     db.custom_tables().set_heavy_scan_min_rows(1_000);
 
@@ -515,10 +517,11 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     http_cfg.workers = 16;
     let srv = spawn_server_with_config(db.clone(), http_cfg).expect("spawn server");
 
-    // Representative analytical workload mix across ClickHouse HTTP and REST SQL.
+    // Representative analytical workload mix across ClickHouse HTTP and REST SQL, including
+    // Float64 and Decimal SUM/AVG queries verified bit-for-bit under 12-connection concurrency.
     let ch_queries: [&str; 6] = [
         "SELECT COUNT(*) FROM hits FORMAT TabSeparated",
-        "SELECT CounterID, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u, AVG(ResolutionWidth) FROM hits GROUP BY CounterID ORDER BY c DESC, CounterID ASC LIMIT 10 FORMAT TabSeparated",
+        "SELECT CounterID, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u, AVG(ResolutionWidth), SUM(MetricVal), AVG(MetricVal), SUM(DecVal), AVG(DecVal) FROM hits GROUP BY CounterID ORDER BY c DESC, CounterID ASC LIMIT 10 FORMAT TabSeparated",
         "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%' FORMAT TabSeparated",
         "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC, SearchPhrase ASC LIMIT 5 FORMAT TabSeparated",
         "SELECT WatchID, EventTime FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime ASC, WatchID ASC LIMIT 5 FORMAT TabSeparated",
@@ -549,9 +552,9 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     }
 
     // Verify Q28 ground truth includes all embedded-newline svpressa.ru rows
-    // (`i % 10 == 5` is empty = 240 rows; remaining 9/10 of 2400 = 2160 rows, incl. 240 with `\n`).
+    // (`i % 10 == 5` is empty = 480 rows; remaining 9/10 of 4800 = 4320 rows, incl. 480 with `\n`).
     assert_eq!(
-        expected_ch[5], "svpressa.ru\t2160\n",
+        expected_ch[5], "svpressa.ru\t4320\n",
         "baseline CH HTTP Q28 must include embedded-newline rows"
     );
 
@@ -575,6 +578,7 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     const CONNS: usize = 12;
     const ITERS_PER_CONN: usize = 18;
     let gate_acq_before_conc = ct_heavy_scan_gate_acquisitions();
+    let gate_waits_before_conc = ct_heavy_scan_gate_waits();
     let barrier = Arc::new(Barrier::new(CONNS));
     let expected_ch = Arc::new(expected_ch);
     let expected_rest = Arc::new(expected_rest);
@@ -648,9 +652,14 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     }
 
     let gate_acq_delta = ct_heavy_scan_gate_acquisitions().saturating_sub(gate_acq_before_conc);
+    let gate_waits_delta = ct_heavy_scan_gate_waits().saturating_sub(gate_waits_before_conc);
     assert!(
         gate_acq_delta >= 150,
         "concurrent workload must actively execute through CtHeavyScanGate (expected >=150 acquisitions, got {gate_acq_delta})"
+    );
+    assert!(
+        gate_waits_delta > 0,
+        "12 concurrent analytical connections must queue and wait in CtHeavyScanGate (got {gate_waits_delta} waits)"
     );
 
     srv.stop();
