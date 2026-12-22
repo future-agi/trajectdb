@@ -57,6 +57,7 @@
 //!    SQL-identifier validation, `MAX_PG_WIRE_FRAME_BYTES` pre-allocation bounds, and `SecretString`
 //!    credential zeroization.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -5303,6 +5304,14 @@ enum BufferedTxOp {
 }
 
 impl BufferedTxOp {
+    fn source_key(&self) -> Option<&str> {
+        match self {
+            BufferedTxOp::Upsert { source_key, .. }
+            | BufferedTxOp::Delete { source_key, .. }
+            | BufferedTxOp::Truncate { source_key, .. } => source_key.as_deref(),
+        }
+    }
+
     fn approx_bytes(&self) -> usize {
         match self {
             BufferedTxOp::Upsert { row, .. } | BufferedTxOp::Delete { row, .. } => row
@@ -5831,6 +5840,18 @@ struct InFlightTx {
     /// Diagnostic counters for O(1) indexed reads vs full streaming scans.
     spill_offset_reads: u64,
     spill_full_scans: u64,
+    /// Mirrored source tables (`schema.table`) touched by Relation or DML while this transaction
+    /// was active, retained across disk spill so `StreamCommit` / `CommitPrepared` can reconcile
+    /// against live `pg_attribute` once the transaction's own DDL becomes visible.
+    touched_sources: BTreeSet<String>,
+    /// `(subxid, relation)` messages deferred during an uncommitted streaming or two-phase
+    /// transaction because their schema changes were not yet visible in live `pg_attribute`.
+    deferred_relations: Vec<(Option<u32>, PgRelation)>,
+    /// Per-transaction relation cache overrides for deferred uncommitted DDL so later tuples in
+    /// the same transaction decode under its new layout without mutating global `relations`.
+    tx_relations: HashMap<u32, (Option<u32>, PgRelation)>,
+    /// Reserved-layout flags corresponding to `tx_relations`.
+    tx_reserved_layouts: HashSet<u32>,
 }
 
 impl Default for InFlightTx {
@@ -5865,6 +5886,10 @@ impl Default for InFlightTx {
             spill_pk_index_limit: MAX_SPILL_PK_INDEX_ENTRIES,
             spill_offset_reads: 0,
             spill_full_scans: 0,
+            touched_sources: BTreeSet::new(),
+            deferred_relations: Vec::new(),
+            tx_relations: HashMap::new(),
+            tx_reserved_layouts: HashSet::new(),
         }
     }
 }
@@ -6096,6 +6121,10 @@ impl InFlightTx {
         self.approx_bytes = 0;
         self.total_ops = 0;
         self.aborted_subxids.clear();
+        self.touched_sources.clear();
+        self.deferred_relations.clear();
+        self.tx_relations.clear();
+        self.tx_reserved_layouts.clear();
     }
 
     fn is_spilled(&self) -> bool {
@@ -6418,6 +6447,11 @@ impl InFlightTx {
 
     fn abort_subxid(&mut self, subxid: u32) {
         self.aborted_subxids.insert(subxid);
+        self.deferred_relations
+            .retain(|(sx, _)| *sx != Some(subxid));
+        self.tx_relations.retain(|_, (sx, _)| *sx != Some(subxid));
+        self.tx_reserved_layouts
+            .retain(|rid| self.tx_relations.contains_key(rid));
         if !self.is_spilled() {
             let mut new_bytes = 0usize;
             self.ops.retain(|(sx, op)| {
@@ -7208,6 +7242,7 @@ impl PerTableRowStager {
     }
 }
 
+#[derive(Clone)]
 struct CachedRelInfo {
     full_key: String,
     target_table: String,
@@ -9751,12 +9786,12 @@ impl PgMirrorRunner {
         Ok(shared)
     }
 
-    fn introspect_and_create_table(
+    fn introspect_table_schema(
         &self,
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<PgMirroredTableMeta> {
+    ) -> Result<(PgMirroredTableMeta, PgTableColumnDdlState)> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
         let publishes_stored_generated = self.ensure_publishes_stored_generated_on_conn(sql_conn);
@@ -9848,11 +9883,6 @@ impl PgMirrorRunner {
             return Err(DbError::InvalidArgument(format!(
                 "PostgreSQL table '{schema}.{pg_table}' has unpublished generated column(s) [{cols_display}] that PostgreSQL logical replication does not publish on this server/publication; exclude them with a PostgreSQL 15+ publication column list (for example, FOR TABLE {schema}.{pg_table} (<regular columns>)), enable publish_generated_columns = stored on PostgreSQL 18+ for stored generated columns, or materialize them as regular columns"
             )));
-        }
-        if !ddl_state.is_empty()
-            && let Ok(mut cache) = self.introspected_ddl_cache.lock()
-        {
-            cache.insert(format!("{schema}.{pg_table}"), ddl_state);
         }
         if columns.is_empty() {
             return Err(DbError::NotFound(format!(
@@ -9953,36 +9983,68 @@ impl PgMirrorRunner {
         }
 
         let target_table = self.cfg.destination_table_name(schema, pg_table);
+        Ok((
+            PgMirroredTableMeta {
+                schema: schema.to_string(),
+                pg_table: pg_table.to_string(),
+                target_table,
+                pk_columns,
+                columns,
+                snapshot_completed: false,
+                snapshot_rows: 0,
+            },
+            ddl_state,
+        ))
+    }
+
+    fn introspect_and_create_table(
+        &self,
+        sql_conn: &mut PgWireClient,
+        schema: &str,
+        pg_table: &str,
+    ) -> Result<PgMirroredTableMeta> {
+        self.introspect_and_create_table_opts(sql_conn, schema, pg_table, true)
+    }
+
+    fn introspect_and_create_table_opts(
+        &self,
+        sql_conn: &mut PgWireClient,
+        schema: &str,
+        pg_table: &str,
+        add_missing_columns: bool,
+    ) -> Result<PgMirroredTableMeta> {
+        let (meta, ddl_state) = self.introspect_table_schema(sql_conn, schema, pg_table)?;
+        if !ddl_state.is_empty()
+            && let Ok(mut cache) = self.introspected_ddl_cache.lock()
+        {
+            cache.insert(format!("{schema}.{pg_table}"), ddl_state);
+        }
         let ddl = build_create_mirror_table_ddl(
-            &target_table,
-            &columns,
-            &pk_columns,
+            &meta.target_table,
+            &meta.columns,
+            &meta.pk_columns,
             self.cfg.compat_columns,
         )?;
         self.sink.execute_ddl(&ddl)?;
-        // When `target_table` already exists (for example after an interrupted initial copy or
-        // warm-restart backfill reset), `CREATE TABLE IF NOT EXISTS` is a no-op; ensure every
-        // currently published non-PK source column exists in the destination table catalog before
-        // copying so `DESCRIBE` and subsequent `RENAME COLUMN` statements match PostgreSQL.
-        for (name, oid, _) in &columns {
-            if pk_columns.contains(name) {
-                continue;
+        if add_missing_columns {
+            // When `target_table` already exists (for example after an interrupted initial copy or
+            // warm-restart backfill reset), `CREATE TABLE IF NOT EXISTS` is a no-op; ensure every
+            // currently published non-PK source column exists in the destination table catalog before
+            // copying so `DESCRIBE` and subsequent `RENAME COLUMN` statements match PostgreSQL.
+            // Callers with spilled in-flight rows pass `add_missing_columns = false` so a retired
+            // column is not prematurely re-added before the snapshot spill guard runs.
+            for (name, oid, _) in &meta.columns {
+                if meta.pk_columns.contains(name) {
+                    continue;
+                }
+                let tdb_ty = pg_oid_to_trajectdb_type(*oid, true);
+                self.sink.execute_ddl(&format!(
+                    "ALTER TABLE `{}` ADD COLUMN IF NOT EXISTS `{name}` {tdb_ty}",
+                    meta.target_table
+                ))?;
             }
-            let tdb_ty = pg_oid_to_trajectdb_type(*oid, true);
-            self.sink.execute_ddl(&format!(
-                "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{name}` {tdb_ty}"
-            ))?;
         }
-
-        Ok(PgMirroredTableMeta {
-            schema: schema.to_string(),
-            pg_table: pg_table.to_string(),
-            target_table,
-            pk_columns,
-            columns,
-            snapshot_completed: false,
-            snapshot_rows: 0,
-        })
+        Ok(meta)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10440,8 +10502,33 @@ impl PgMirrorRunner {
         backfill_version: i64,
         ck: &mut PgMirrorCheckpoint,
         shutdown: &AtomicBool,
-        mut repl_keepalive: Option<(&mut PgWireClient, u64)>,
+        repl_keepalive: Option<(&mut PgWireClient, u64)>,
     ) -> Result<u64> {
+        let (rows, _) = self.backfill_table_consistent_inner(
+            sql_conn,
+            schema,
+            pg_table,
+            backfill_version,
+            ck,
+            shutdown,
+            repl_keepalive,
+            false,
+        )?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn backfill_table_consistent_inner(
+        &self,
+        sql_conn: &mut PgWireClient,
+        schema: &str,
+        pg_table: &str,
+        backfill_version: i64,
+        ck: &mut PgMirrorCheckpoint,
+        shutdown: &AtomicBool,
+        mut repl_keepalive: Option<(&mut PgWireClient, u64)>,
+        inflight_spill_holds_target: bool,
+    ) -> Result<(u64, Vec<(String, u32)>)> {
         let key = format!("{schema}.{pg_table}");
         // A re-copy into a shared destination that this source already wrote to cannot clear its
         // stale rows safely: fail closed (non-retryable, names the table) BEFORE touching the sink or
@@ -10452,12 +10539,14 @@ impl PgMirrorRunner {
             &self.cfg.destination_table_name(schema, pg_table),
         )?;
         let _ = self.fetch_publication_table_filters(sql_conn)?;
-        let prev_cols: Vec<String> = ck
-            .tables
-            .get(&key)
-            .map(|m| m.columns.iter().map(|(c, _, _)| c.clone()).collect())
-            .unwrap_or_default();
-        let mut meta = match self.introspect_and_create_table(sql_conn, schema, pg_table) {
+        let prior_meta = ck.tables.get(&key).cloned();
+        let prior_ddl_state = ck.table_column_ddl.get(&key).cloned().unwrap_or_default();
+        let mut pre_meta = match self.introspect_and_create_table_opts(
+            sql_conn,
+            schema,
+            pg_table,
+            !inflight_spill_holds_target,
+        ) {
             Ok(m) => m,
             Err(DbError::NotFound(msg)) => {
                 return Err(DbError::InvalidArgument(format!(
@@ -10466,27 +10555,40 @@ impl PgMirrorRunner {
             }
             Err(e) => return Err(e),
         };
-        meta.snapshot_completed = false;
-        meta.snapshot_rows = 0;
+        pre_meta.snapshot_completed = false;
+        pre_meta.snapshot_rows = 0;
 
         // Fail closed on accidental destination table name collision or incompatible shared-target
         // schema before inserting into checkpoint!
-        let shared_target = self.check_shared_destination_compat(ck, &key, &meta)?;
+        let shared_target = self.check_shared_destination_compat(ck, &key, &pre_meta)?;
 
         // Persist `snapshot_completed = false` immediately so any crash (`kill -9`) mid-copy
         // triggers a clean truncate-and-recopy backfill on restart (or, for a shared destination,
-        // the fail-closed refusal above)!
-        ck.tables.insert(key.clone(), meta.clone());
+        // the fail-closed refusal above)! Keep `prior_meta`'s existing columns and tracked DDL
+        // attnums/typmods until snapshot reconciliation alters the destination and the copy
+        // succeeds, so a failure before target DDL (e.g. LOCK TABLE, snapshot capture, or crash)
+        // never overwrites prior attnums or hides pending column drops/re-adds on retry.
+        let reused_prior_meta = prior_meta
+            .as_ref()
+            .is_some_and(|m| !m.columns.is_empty() && !m.pk_columns.is_empty());
+        let mut in_progress_meta = prior_meta
+            .clone()
+            .filter(|m| !m.columns.is_empty() && !m.pk_columns.is_empty())
+            .unwrap_or_else(|| pre_meta.clone());
+        in_progress_meta.snapshot_completed = false;
+        in_progress_meta.snapshot_rows = 0;
+        ck.tables.insert(key.clone(), in_progress_meta);
         ck.backfill_snapshots.remove(&key);
-        if let Ok(cache) = self.introspected_ddl_cache.lock()
+        if !reused_prior_meta
+            && let Ok(cache) = self.introspected_ddl_cache.lock()
             && let Some(fresh_ddl) = cache.get(&key)
         {
             let entry = ck.table_column_ddl.entry(key.clone()).or_default();
-            if !fresh_ddl.attnums.is_empty() {
-                entry.attnums = fresh_ddl.attnums.clone();
+            for (n, a) in &fresh_ddl.attnums {
+                entry.attnums.entry(n.clone()).or_insert(*a);
             }
-            if !fresh_ddl.type_mods.is_empty() {
-                entry.type_mods = fresh_ddl.type_mods.clone();
+            for (n, t) in &fresh_ddl.type_mods {
+                entry.type_mods.entry(n.clone()).or_insert(*t);
             }
         }
         // The new entry records where this source writes, superseding any pruned-source token the
@@ -10507,28 +10609,18 @@ impl PgMirrorRunner {
         // pruned-source token routed to it, because `refuse_shared_target_rebackfill` already
         // refused every re-copy that did.
         if !shared_target {
-            validate_pg_ident(&meta.target_table, "target_table")?;
+            validate_pg_ident(&pre_meta.target_table, "target_table")?;
             match self
                 .sink
-                .execute_ddl(&format!("TRUNCATE TABLE IF EXISTS `{}`", meta.target_table))
+                .execute_ddl(&format!("TRUNCATE TABLE IF EXISTS `{}`", pre_meta.target_table))
             {
                 Ok(()) | Err(DbError::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
-            let cur_col_names: BTreeSet<&str> =
-                meta.columns.iter().map(|(c, _, _)| c.as_str()).collect();
-            for old_col in &prev_cols {
-                if !cur_col_names.contains(old_col.as_str()) {
-                    validate_pg_ident(old_col, "column")?;
-                    let _ = self.sink.execute_ddl(&format!(
-                        "ALTER TABLE `{}` DROP COLUMN IF EXISTS `{old_col}`",
-                        meta.target_table
-                    ));
-                }
-            }
             // The destination is empty now, so no pruned source's rows remain in it.
             ck.pub_membership_ids.retain(|_, tok| {
-                tok.strip_prefix(PG_PRUNED_SHARED_TARGET_PREFIX) != Some(meta.target_table.as_str())
+                tok.strip_prefix(PG_PRUNED_SHARED_TARGET_PREFIX)
+                    != Some(pre_meta.target_table.as_str())
             });
         }
 
@@ -10541,27 +10633,20 @@ impl PgMirrorRunner {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0),
         );
-        let col_list: Vec<String> = meta
-            .columns
-            .iter()
-            .map(|(c, _, _)| format!("\"{c}\""))
-            .collect();
-        let row_filter = self
-            .cached_pub_table_filter(&key)
-            .and_then(|f| f.row_filter);
-        let copy_sql = build_pg_snapshot_copy_sql(
-            schema,
-            pg_table,
-            &col_list,
-            None,
-            row_filter.as_deref(),
-        );
 
         // Capture the table's current publication membership token BEFORE starting the REPEATABLE READ
         // copy so that a subsequent DROP+ADD even during the copy is detected (`TRA-248`).
         let pre_copy_membership = self.fetch_table_pub_membership(sql_conn, schema, pg_table)?;
 
         sql_conn.simple_query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
+        // Hold ACCESS SHARE before establishing the snapshot and re-introspecting the catalog so
+        // concurrent DDL cannot commit between txid_current_snapshot(), catalog read, and COPY.
+        if let Err(e) = sql_conn.simple_query(&format!(
+            "LOCK TABLE \"{schema}\".\"{pg_table}\" IN ACCESS SHARE MODE"
+        )) {
+            let _ = sql_conn.simple_query("ROLLBACK");
+            return Err(e);
+        }
         // Capture the exact MVCC snapshot visibility (`txid_current_snapshot()`) and current WAL
         // insert watermark inside the REPEATABLE READ transaction before COPY so WAL replay skips
         // pre-snapshot transactions already reflected in the COPY (even under synchronous_commit=off).
@@ -10598,6 +10683,150 @@ impl PgMirrorRunner {
                 return Err(e);
             }
         };
+
+        // Re-introspect columns inside the locked REPEATABLE READ snapshot so any concurrent
+        // ADD/DROP/ALTER COLUMN that committed before snapshot acquisition is reflected in the
+        // target DDL, COPY column list, checkpoint metadata, and DDL cache.
+        let mut reconciled_drops: Vec<(String, u32)> = Vec::new();
+        let (mut meta, snap_ddl_state) = match (|| -> Result<(PgMirroredTableMeta, PgTableColumnDdlState)> {
+            let (snap_meta, snap_ddl_state) = match self.introspect_table_schema(sql_conn, schema, pg_table) {
+                Ok(res) => res,
+                Err(DbError::NotFound(msg)) => {
+                    return Err(DbError::InvalidArgument(format!(
+                        "cannot backfill PostgreSQL table '{key}': table does not exist in PostgreSQL snapshot ({msg})"
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
+            if snap_meta.pk_columns != pre_meta.pk_columns {
+                return Err(DbError::InvalidArgument(format!(
+                    "primary key / replica identity on PostgreSQL table '{key}' changed concurrently during backfill ({:?} -> {:?}); retry or re-bootstrap required",
+                    pre_meta.pk_columns, snap_meta.pk_columns
+                )));
+            }
+            let snap_shared_target = self.check_shared_destination_compat(ck, &key, &snap_meta)?;
+            if snap_shared_target != shared_target {
+                return Err(DbError::InvalidArgument(format!(
+                    "shared destination status for '{key}' -> '{}' changed concurrently during backfill; retry required",
+                    snap_meta.target_table
+                )));
+            }
+            if !shared_target {
+                // Compare against the prior checkpoint schema (if the destination already existed)
+                // or the pre-snapshot schema passed to CREATE TABLE IF NOT EXISTS (for new tables).
+                let ddl_base_meta = prior_meta.as_ref().unwrap_or(&pre_meta);
+                let target_table = &snap_meta.target_table;
+                let pk_set: BTreeSet<&str> =
+                    snap_meta.pk_columns.iter().map(|s| s.as_str()).collect();
+                let snap_col_names: BTreeSet<&str> =
+                    snap_meta.columns.iter().map(|(c, _, _)| c.as_str()).collect();
+                let base_cols: HashMap<&str, u32> = ddl_base_meta
+                    .columns
+                    .iter()
+                    .map(|(c, oid, _)| (c.as_str(), *oid))
+                    .collect();
+
+                let stale: Vec<(String, u32)> = ddl_base_meta
+                    .columns
+                    .iter()
+                    .filter(|(c, _, _)| !snap_col_names.contains(c.as_str()) && !pk_set.contains(c.as_str()))
+                    .map(|(c, oid, _)| (c.clone(), *oid))
+                    .collect();
+                if !stale.is_empty() && inflight_spill_holds_target {
+                    let names: Vec<&str> = stale.iter().map(|(c, _)| c.as_str()).collect();
+                    return Err(DbError::InvalidArgument(format!(
+                        "DROP COLUMN {names:?} on '{key}' was found in the backfill snapshot, and an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows still carry the dropped column values and cannot be rewritten, so the column(s) were NOT dropped on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint) (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
+                    )));
+                }
+                for (name, _) in &stale {
+                    validate_pg_ident(name, "column")?;
+                    self.sink.execute_ddl(&format!(
+                        "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{name}`"
+                    ))?;
+                }
+                reconciled_drops = stale;
+
+                for (name, live_oid, _) in &snap_meta.columns {
+                    validate_pg_ident(name, "column")?;
+                    if let Some(&prev_oid) = base_cols.get(name.as_str()) {
+                        let attnum_changed = match (
+                            prior_ddl_state.attnums.get(name),
+                            snap_ddl_state.attnums.get(name),
+                        ) {
+                            (Some(&prev_an), Some(&cur_an)) => prev_an != cur_an,
+                            _ => false,
+                        };
+                        if attnum_changed && !pk_set.contains(name.as_str()) {
+                            // A changed `pg_attribute.attnum` means PostgreSQL dropped the old
+                            // column and added a new one under the same name, which may have a
+                            // different destination type. Drop and re-add with the live type
+                            // instead of failing the in-place type-equality check.
+                            let tdb_ty = pg_oid_to_trajectdb_type(*live_oid, true);
+                            self.sink.execute_ddl(&format!(
+                                "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{name}`"
+                            ))?;
+                            self.sink.execute_ddl(&format!(
+                                "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{name}` {tdb_ty}"
+                            ))?;
+                            continue;
+                        }
+                        let prev_tdb = pg_oid_to_trajectdb_type(prev_oid, false);
+                        let new_tdb = pg_oid_to_trajectdb_type(*live_oid, false);
+                        if prev_tdb != new_tdb {
+                            return Err(DbError::InvalidArgument(format!(
+                                "incompatible PostgreSQL column type change on '{key}.{name}': OID {prev_oid} ({prev_tdb}) -> OID {live_oid} ({new_tdb})"
+                            )));
+                        }
+                    } else {
+                        let was_retired = prior_ddl_state.retired_columns.contains_key(name)
+                            || self
+                                .dropped_columns
+                                .lock()
+                                .ok()
+                                .is_some_and(|dg| {
+                                    dg.get(&key).is_some_and(|m| m.contains_key(name))
+                                });
+                        if was_retired {
+                            if inflight_spill_holds_target {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "re-ADD of dropped column '{key}.{name}' arrived in the backfill snapshot while an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows may still carry the column's pre-DROP values and cannot be rewritten, so the column was NOT re-added on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint) (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
+                                )));
+                            }
+                            self.sink.execute_ddl(&format!(
+                                "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{name}`"
+                            ))?;
+                        }
+                        let tdb_ty = pg_oid_to_trajectdb_type(*live_oid, true);
+                        self.sink.execute_ddl(&format!(
+                            "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{name}` {tdb_ty}"
+                        ))?;
+                    }
+                }
+            }
+            Ok((snap_meta, snap_ddl_state))
+        })() {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = sql_conn.simple_query("ROLLBACK");
+                return Err(e);
+            }
+        };
+
+        let col_list: Vec<String> = meta
+            .columns
+            .iter()
+            .map(|(c, _, _)| format!("\"{c}\""))
+            .collect();
+        let row_filter = self
+            .cached_pub_table_filter(&key)
+            .and_then(|f| f.row_filter);
+        let copy_sql = build_pg_snapshot_copy_sql(
+            schema,
+            pg_table,
+            &col_list,
+            None,
+            row_filter.as_deref(),
+        );
 
         let attempt_nonce = now_unix_nanos();
         let mut table_rows = 0u64;
@@ -10763,7 +10992,48 @@ impl PgMirrorRunner {
         sql_conn.finish_copy_tx(&self.cfg, "COMMIT");
 
         if shutdown.load(Ordering::Acquire) {
-            return Ok(table_rows);
+            return Ok((table_rows, Vec::new()));
+        }
+
+        if !snap_ddl_state.is_empty()
+            && let Ok(mut cache) = self.introspected_ddl_cache.lock()
+        {
+            cache.insert(key.clone(), snap_ddl_state.clone());
+        }
+        let live_names: BTreeSet<String> =
+            meta.columns.iter().map(|(c, _, _)| c.clone()).collect();
+        let ddl_entry = ck.table_column_ddl.entry(key.clone()).or_default();
+        if !snap_ddl_state.attnums.is_empty() {
+            for (name, &cur_an) in &snap_ddl_state.attnums {
+                if prior_ddl_state
+                    .attnums
+                    .get(name)
+                    .copied()
+                    .is_some_and(|prev_an| prev_an != cur_an)
+                {
+                    ddl_entry.rename_aliases.remove(name);
+                }
+            }
+            ddl_entry.attnums = snap_ddl_state.attnums;
+        }
+        if !snap_ddl_state.type_mods.is_empty() {
+            ddl_entry.type_mods = snap_ddl_state.type_mods;
+        }
+        ddl_entry
+            .retired_columns
+            .retain(|c, _| !live_names.contains(c));
+        for (name, oid) in &reconciled_drops {
+            if !live_names.contains(name) {
+                ddl_entry.retired_columns.insert(name.clone(), *oid);
+                ddl_entry.type_mods.remove(name);
+                ddl_entry.attnums.remove(name);
+                ddl_entry
+                    .rename_aliases
+                    .retain(|_, v| v.as_str() != name.as_str());
+            }
+        }
+        if ddl_entry.is_empty() {
+            ck.table_column_ddl.remove(&key);
         }
 
         meta.snapshot_completed = true;
@@ -10775,7 +11045,7 @@ impl PgMirrorRunner {
         }
         ck.tables.insert(key, meta);
         self.save_checkpoint_opts(ck, true)?;
-        Ok(table_rows)
+        Ok((table_rows, reconciled_drops))
     }
 
     /// Cache a Relation for decoding. An uncovered Relation of a mirrored table was already
@@ -11082,11 +11352,60 @@ impl PgMirrorRunner {
                             let covered_by_copy = relation_xid.is_some_and(|xid| {
                                 is_covered_by_backfill_snapshot(ck, &full_key, xid, wal_start)
                             });
-                            if !covered_by_copy
-                                && allowed_filter
-                                    .as_ref()
-                                    .is_none_or(|f| f.contains(&full_key))
-                            {
+                            let mirrored = allowed_filter
+                                .as_ref()
+                                .is_none_or(|f| f.contains(&full_key));
+                            let is_uncommitted_tx = active_stream_xid.is_some()
+                                || (cur_tx.active && cur_tx.gid.is_some());
+                            if !covered_by_copy && mirrored {
+                                if is_uncommitted_tx {
+                                    let already_deferred_rel = if let Some(sx) = active_stream_xid {
+                                        streaming_txs
+                                            .get(&sx)
+                                            .is_some_and(|tx| tx.tx_relations.contains_key(&rel.rel_id))
+                                    } else {
+                                        cur_tx.tx_relations.contains_key(&rel.rel_id)
+                                    };
+                                    let defer_uncommitted_ddl = already_deferred_rel
+                                        || self.relation_has_uncommitted_ddl(&rel, ck, &full_key)?;
+                                    if defer_uncommitted_ddl {
+                                        let reserved =
+                                            self.check_cached_relation_layout(&rel).is_err();
+                                        let tx_target = if let Some(sx) = active_stream_xid {
+                                            streaming_txs
+                                                .entry(sx)
+                                                .or_insert_with(|| InFlightTx::new_active(sx))
+                                        } else {
+                                            &mut cur_tx
+                                        };
+                                        if !tx_target.touched_sources.contains(&full_key) {
+                                            tx_target.touched_sources.insert(full_key.clone());
+                                        }
+                                        tx_target
+                                            .deferred_relations
+                                            .push((stream_subxid, rel.clone()));
+                                        let rel_id = rel.rel_id;
+                                        tx_target
+                                            .tx_relations
+                                            .insert(rel_id, (stream_subxid, rel));
+                                        if reserved {
+                                            tx_target.tx_reserved_layouts.insert(rel_id);
+                                        } else {
+                                            tx_target.tx_reserved_layouts.remove(&rel_id);
+                                        }
+                                        continue;
+                                    }
+                                    let tx_target = if let Some(sx) = active_stream_xid {
+                                        streaming_txs
+                                            .entry(sx)
+                                            .or_insert_with(|| InFlightTx::new_active(sx))
+                                    } else {
+                                        &mut cur_tx
+                                    };
+                                    if !tx_target.touched_sources.contains(&full_key) {
+                                        tx_target.touched_sources.insert(full_key.clone());
+                                    }
+                                }
                                 // Flush already-committed buffered batches BEFORE any Relation-path
                                 // schema evolution (RENAME/DROP+ADD/retype) or re-add backfill so
                                 // pre-DDL / pre-DROP ops land under the prior schema and LSN before
@@ -11191,9 +11510,6 @@ impl PgMirrorRunner {
                                     }
                                 }
                             }
-                            let mirrored = allowed_filter
-                                .as_ref()
-                                .is_none_or(|f| f.contains(&full_key));
                             let rel_id = rel.rel_id;
                             let target_table = self
                                 .cfg
@@ -11220,16 +11536,58 @@ impl PgMirrorRunner {
                             if active_stream_xid.is_none() && cur_tx.already_applied {
                                 continue;
                             }
-                            let rel = relations.get(&rel_id).ok_or_else(|| {
-                                DbError::Corruption(format!(
-                                    "received pgoutput INSERT for unknown relation OID {rel_id} without preceding Relation ('R') message"
-                                ))
-                            })?;
-                            let rel_info = rel_infos.get(&rel_id).ok_or_else(|| {
-                                DbError::Corruption(format!(
-                                    "received pgoutput INSERT for uncached relation OID {rel_id}"
-                                ))
-                            })?;
+                            let (rel_cow, rel_info_cow, is_reserved): (
+                                Cow<'_, PgRelation>,
+                                Cow<'_, CachedRelInfo>,
+                                bool,
+                            ) = match (if let Some(sx) = active_stream_xid {
+                                streaming_txs.get(&sx)
+                            } else if cur_tx.active && cur_tx.gid.is_some() {
+                                Some(&cur_tx)
+                            } else {
+                                None
+                            })
+                            .and_then(|tx| {
+                                tx.tx_relations.get(&rel_id).map(|(_, r)| {
+                                    let full_key = format!("{}.{}", r.namespace, r.name);
+                                    let mirrored = allowed_filter
+                                        .as_ref()
+                                        .is_none_or(|f| f.contains(&full_key));
+                                    let target_table = self
+                                        .cfg
+                                        .destination_table_name(&r.namespace, &r.name);
+                                    (
+                                        Cow::Owned(r.clone()),
+                                        Cow::Owned(CachedRelInfo {
+                                            full_key,
+                                            target_table,
+                                            mirrored,
+                                        }),
+                                        tx.tx_reserved_layouts.contains(&rel_id),
+                                    )
+                                })
+                            }) {
+                                Some(triple) => triple,
+                                None => {
+                                    let r = relations.get(&rel_id).ok_or_else(|| {
+                                        DbError::Corruption(format!(
+                                            "received pgoutput INSERT for unknown relation OID {rel_id} without preceding Relation ('R') message"
+                                        ))
+                                    })?;
+                                    let info = rel_infos.get(&rel_id).ok_or_else(|| {
+                                        DbError::Corruption(format!(
+                                            "received pgoutput INSERT for uncached relation OID {rel_id}"
+                                        ))
+                                    })?;
+                                    (
+                                        Cow::Borrowed(r),
+                                        Cow::Borrowed(info),
+                                        reserved_layouts.contains(&rel_id),
+                                    )
+                                }
+                            };
+                            let rel: &PgRelation = rel_cow.as_ref();
+                            let rel_info: &CachedRelInfo = rel_info_cow.as_ref();
                             if !rel_info.mirrored {
                                 continue;
                             }
@@ -11238,7 +11596,7 @@ impl PgMirrorRunner {
                             if is_covered_by_backfill_snapshot(ck, full_key, top_xid, wal_start) {
                                 continue;
                             }
-                            if reserved_layouts.contains(&rel_id) {
+                            if is_reserved {
                                 self.check_cached_relation_layout(rel)?;
                             }
                             let target = rel_info.target_table.as_str();
@@ -11261,6 +11619,11 @@ impl PgMirrorRunner {
                             } else {
                                 &mut cur_tx
                             };
+                            if (active_stream_xid.is_some() || tx_target.gid.is_some())
+                                && !tx_target.touched_sources.contains(full_key)
+                            {
+                                tx_target.touched_sources.insert(full_key.to_string());
+                            }
                             let eff_subxid = stream_subxid.unwrap_or(tx_target.xid);
                             match op_res {
                                 Ok(op) => {
@@ -11285,16 +11648,58 @@ impl PgMirrorRunner {
                             if active_stream_xid.is_none() && cur_tx.already_applied {
                                 continue;
                             }
-                            let rel = relations.get(&rel_id).ok_or_else(|| {
-                                DbError::Corruption(format!(
-                                    "received pgoutput UPDATE for unknown relation OID {rel_id} without preceding Relation ('R') message"
-                                ))
-                            })?;
-                            let rel_info = rel_infos.get(&rel_id).ok_or_else(|| {
-                                DbError::Corruption(format!(
-                                    "received pgoutput UPDATE for uncached relation OID {rel_id}"
-                                ))
-                            })?;
+                            let (rel_cow, rel_info_cow, is_reserved): (
+                                Cow<'_, PgRelation>,
+                                Cow<'_, CachedRelInfo>,
+                                bool,
+                            ) = match (if let Some(sx) = active_stream_xid {
+                                streaming_txs.get(&sx)
+                            } else if cur_tx.active && cur_tx.gid.is_some() {
+                                Some(&cur_tx)
+                            } else {
+                                None
+                            })
+                            .and_then(|tx| {
+                                tx.tx_relations.get(&rel_id).map(|(_, r)| {
+                                    let full_key = format!("{}.{}", r.namespace, r.name);
+                                    let mirrored = allowed_filter
+                                        .as_ref()
+                                        .is_none_or(|f| f.contains(&full_key));
+                                    let target_table = self
+                                        .cfg
+                                        .destination_table_name(&r.namespace, &r.name);
+                                    (
+                                        Cow::Owned(r.clone()),
+                                        Cow::Owned(CachedRelInfo {
+                                            full_key,
+                                            target_table,
+                                            mirrored,
+                                        }),
+                                        tx.tx_reserved_layouts.contains(&rel_id),
+                                    )
+                                })
+                            }) {
+                                Some(triple) => triple,
+                                None => {
+                                    let r = relations.get(&rel_id).ok_or_else(|| {
+                                        DbError::Corruption(format!(
+                                            "received pgoutput UPDATE for unknown relation OID {rel_id} without preceding Relation ('R') message"
+                                        ))
+                                    })?;
+                                    let info = rel_infos.get(&rel_id).ok_or_else(|| {
+                                        DbError::Corruption(format!(
+                                            "received pgoutput UPDATE for uncached relation OID {rel_id}"
+                                        ))
+                                    })?;
+                                    (
+                                        Cow::Borrowed(r),
+                                        Cow::Borrowed(info),
+                                        reserved_layouts.contains(&rel_id),
+                                    )
+                                }
+                            };
+                            let rel: &PgRelation = rel_cow.as_ref();
+                            let rel_info: &CachedRelInfo = rel_info_cow.as_ref();
                             if !rel_info.mirrored {
                                 continue;
                             }
@@ -11303,7 +11708,7 @@ impl PgMirrorRunner {
                             if is_covered_by_backfill_snapshot(ck, full_key, top_xid, wal_start) {
                                 continue;
                             }
-                            if reserved_layouts.contains(&rel_id) {
+                            if is_reserved {
                                 self.check_cached_relation_layout(rel)?;
                             }
                             let target = rel_info.target_table.as_str();
@@ -11314,6 +11719,11 @@ impl PgMirrorRunner {
                             } else {
                                 &mut cur_tx
                             };
+                            if (active_stream_xid.is_some() || tx_target.gid.is_some())
+                                && !tx_target.touched_sources.contains(full_key)
+                            {
+                                tx_target.touched_sources.insert(full_key.to_string());
+                            }
                             let eff_subxid = stream_subxid.unwrap_or(tx_target.xid);
                             let tx_xid = tx_target.xid;
                             let hold = min_prepare_hold(&prepared_txs);
@@ -11411,16 +11821,58 @@ impl PgMirrorRunner {
                             if active_stream_xid.is_none() && cur_tx.already_applied {
                                 continue;
                             }
-                            let rel = relations.get(&rel_id).ok_or_else(|| {
-                                DbError::Corruption(format!(
-                                    "received pgoutput DELETE for unknown relation OID {rel_id} without preceding Relation ('R') message"
-                                ))
-                            })?;
-                            let rel_info = rel_infos.get(&rel_id).ok_or_else(|| {
-                                DbError::Corruption(format!(
-                                    "received pgoutput DELETE for uncached relation OID {rel_id}"
-                                ))
-                            })?;
+                            let (rel_cow, rel_info_cow, is_reserved): (
+                                Cow<'_, PgRelation>,
+                                Cow<'_, CachedRelInfo>,
+                                bool,
+                            ) = match (if let Some(sx) = active_stream_xid {
+                                streaming_txs.get(&sx)
+                            } else if cur_tx.active && cur_tx.gid.is_some() {
+                                Some(&cur_tx)
+                            } else {
+                                None
+                            })
+                            .and_then(|tx| {
+                                tx.tx_relations.get(&rel_id).map(|(_, r)| {
+                                    let full_key = format!("{}.{}", r.namespace, r.name);
+                                    let mirrored = allowed_filter
+                                        .as_ref()
+                                        .is_none_or(|f| f.contains(&full_key));
+                                    let target_table = self
+                                        .cfg
+                                        .destination_table_name(&r.namespace, &r.name);
+                                    (
+                                        Cow::Owned(r.clone()),
+                                        Cow::Owned(CachedRelInfo {
+                                            full_key,
+                                            target_table,
+                                            mirrored,
+                                        }),
+                                        tx.tx_reserved_layouts.contains(&rel_id),
+                                    )
+                                })
+                            }) {
+                                Some(triple) => triple,
+                                None => {
+                                    let r = relations.get(&rel_id).ok_or_else(|| {
+                                        DbError::Corruption(format!(
+                                            "received pgoutput DELETE for unknown relation OID {rel_id} without preceding Relation ('R') message"
+                                        ))
+                                    })?;
+                                    let info = rel_infos.get(&rel_id).ok_or_else(|| {
+                                        DbError::Corruption(format!(
+                                            "received pgoutput DELETE for uncached relation OID {rel_id}"
+                                        ))
+                                    })?;
+                                    (
+                                        Cow::Borrowed(r),
+                                        Cow::Borrowed(info),
+                                        reserved_layouts.contains(&rel_id),
+                                    )
+                                }
+                            };
+                            let rel: &PgRelation = rel_cow.as_ref();
+                            let rel_info: &CachedRelInfo = rel_info_cow.as_ref();
                             if !rel_info.mirrored {
                                 continue;
                             }
@@ -11429,7 +11881,7 @@ impl PgMirrorRunner {
                             if is_covered_by_backfill_snapshot(ck, full_key, top_xid, wal_start) {
                                 continue;
                             }
-                            if reserved_layouts.contains(&rel_id) {
+                            if is_reserved {
                                 self.check_cached_relation_layout(rel)?;
                             }
                             let target = rel_info.target_table.as_str();
@@ -11440,6 +11892,11 @@ impl PgMirrorRunner {
                             } else {
                                 &mut cur_tx
                             };
+                            if (active_stream_xid.is_some() || tx_target.gid.is_some())
+                                && !tx_target.touched_sources.contains(full_key)
+                            {
+                                tx_target.touched_sources.insert(full_key.to_string());
+                            }
                             let eff_subxid = stream_subxid.unwrap_or(tx_target.xid);
                             let tx_xid = tx_target.xid;
                             let del_res = (|| -> Result<BufferedTxOp> {
@@ -11484,16 +11941,36 @@ impl PgMirrorRunner {
                             };
                             let eff_subxid = stream_subxid.unwrap_or(tx_target.xid);
                             for rid in rel_ids {
-                                if !relations.contains_key(&rid) {
-                                    return Err(DbError::Corruption(format!(
-                                        "received pgoutput TRUNCATE for unknown relation OID {rid} without preceding Relation ('R') message"
-                                    )));
-                                }
-                                let rel_info = rel_infos.get(&rid).ok_or_else(|| {
-                                    DbError::Corruption(format!(
-                                        "received pgoutput TRUNCATE for uncached relation OID {rid}"
-                                    ))
-                                })?;
+                                let rel_info_cow: Cow<'_, CachedRelInfo> =
+                                    match tx_target.tx_relations.get(&rid) {
+                                        Some((_, r)) => {
+                                            let full_key = format!("{}.{}", r.namespace, r.name);
+                                            let mirrored = allowed_filter
+                                                .as_ref()
+                                                .is_none_or(|f| f.contains(&full_key));
+                                            let target_table = self
+                                                .cfg
+                                                .destination_table_name(&r.namespace, &r.name);
+                                            Cow::Owned(CachedRelInfo {
+                                                full_key,
+                                                target_table,
+                                                mirrored,
+                                            })
+                                        }
+                                        None => {
+                                            if !relations.contains_key(&rid) {
+                                                return Err(DbError::Corruption(format!(
+                                                    "received pgoutput TRUNCATE for unknown relation OID {rid} without preceding Relation ('R') message"
+                                                )));
+                                            }
+                                            Cow::Borrowed(rel_infos.get(&rid).ok_or_else(|| {
+                                                DbError::Corruption(format!(
+                                                    "received pgoutput TRUNCATE for uncached relation OID {rid}"
+                                                ))
+                                            })?)
+                                        }
+                                    };
+                                let rel_info: &CachedRelInfo = rel_info_cow.as_ref();
                                 if !rel_info.mirrored {
                                     continue;
                                 }
@@ -11502,6 +11979,11 @@ impl PgMirrorRunner {
                                 if is_covered_by_backfill_snapshot(ck, full_key, top_xid, wal_start)
                                 {
                                     continue;
+                                }
+                                if (active_stream_xid.is_some() || tx_target.gid.is_some())
+                                    && !tx_target.touched_sources.contains(full_key)
+                                {
+                                    tx_target.touched_sources.insert(full_key.to_string());
                                 }
                                 self.push_tx_op_sub(
                                     tx_target,
@@ -11628,6 +12110,53 @@ impl PgMirrorRunner {
                                 }
                                 continue;
                             }
+                            // Reconcile any schema changes this streamed transaction made (now
+                            // committed and visible in live pg_attribute) BEFORE applying its ops.
+                            self.reconcile_committed_deferred_tx(
+                                &mut tx,
+                                effective_end,
+                                repl_conn,
+                                ck,
+                                shutdown,
+                                &mut relations,
+                                &mut reserved_layouts,
+                                &mut cur_tx,
+                                &mut streaming_txs,
+                                &mut prepared_txs,
+                                &mut pending_batches,
+                                &mut pending_toast_index,
+                                &mut pending_rows,
+                                &mut toast_cache,
+                                lag_tracker,
+                                &mut highest_applied_lsn,
+                                &mut last_acked_lsn,
+                                &mut last_flush,
+                                &mut last_status_sent,
+                            )?;
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            for (&rid, cached_rel) in &relations {
+                                let full_key =
+                                    format!("{}.{}", cached_rel.namespace, cached_rel.name);
+                                let mirrored = allowed_filter
+                                    .as_ref()
+                                    .is_none_or(|f| f.contains(&full_key));
+                                let target_table = self
+                                    .cfg
+                                    .destination_table_name(&cached_rel.namespace, &cached_rel.name);
+                                if mirrored && rel_has_toastable_cols(cached_rel) {
+                                    toastable_targets.insert(target_table.clone());
+                                }
+                                rel_infos.insert(
+                                    rid,
+                                    CachedRelInfo {
+                                        full_key,
+                                        target_table,
+                                        mirrored,
+                                    },
+                                );
+                            }
                             let commit_ms = pg_ts_us_to_unix_ms(commit_ts_pg_us);
                             self.metrics
                                 .streamed_tx_committed_total
@@ -11729,6 +12258,53 @@ impl PgMirrorRunner {
                                     ));
                                 }
                                 continue;
+                            }
+                            // Reconcile any schema changes this prepared transaction made (now
+                            // committed and visible in live pg_attribute) BEFORE applying its ops.
+                            self.reconcile_committed_deferred_tx(
+                                &mut tx,
+                                effective_end,
+                                repl_conn,
+                                ck,
+                                shutdown,
+                                &mut relations,
+                                &mut reserved_layouts,
+                                &mut cur_tx,
+                                &mut streaming_txs,
+                                &mut prepared_txs,
+                                &mut pending_batches,
+                                &mut pending_toast_index,
+                                &mut pending_rows,
+                                &mut toast_cache,
+                                lag_tracker,
+                                &mut highest_applied_lsn,
+                                &mut last_acked_lsn,
+                                &mut last_flush,
+                                &mut last_status_sent,
+                            )?;
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            for (&rid, cached_rel) in &relations {
+                                let full_key =
+                                    format!("{}.{}", cached_rel.namespace, cached_rel.name);
+                                let mirrored = allowed_filter
+                                    .as_ref()
+                                    .is_none_or(|f| f.contains(&full_key));
+                                let target_table = self
+                                    .cfg
+                                    .destination_table_name(&cached_rel.namespace, &cached_rel.name);
+                                if mirrored && rel_has_toastable_cols(cached_rel) {
+                                    toastable_targets.insert(target_table.clone());
+                                }
+                                rel_infos.insert(
+                                    rid,
+                                    CachedRelInfo {
+                                        full_key,
+                                        target_table,
+                                        mirrored,
+                                    },
+                                );
                             }
                             let commit_ms = pg_ts_us_to_unix_ms(commit_ts_pg_us);
                             self.metrics
@@ -12440,11 +13016,18 @@ impl PgMirrorRunner {
         // transaction are superseded by it and never written (also on a shared destination,
         // where the `TRUNCATE` only tombstones rows from earlier transactions).
         let truncate_barriers = tx.spill_truncate_barriers();
+        let tx_xid = tx.xid;
         let mut suppressed_delete_frames: HashSet<u64> = HashSet::new();
         if tx.has_delete_in_spill {
             let mut active_deletes: HashMap<(String, String), u64> = HashMap::new();
             tx.for_each_spilled_op(self.cfg.key_ring.as_deref(), |frame_idx, _subxid, op| {
                 send_spill_keepalive(frame_idx, repl_conn)?;
+                if op
+                    .source_key()
+                    .is_some_and(|sk| is_covered_by_backfill_snapshot(ck, sk, tx_xid, 0))
+                {
+                    return Ok(());
+                }
                 if spilled_op_superseded_by_truncate(&op, frame_idx, &truncate_barriers) {
                     return Ok(());
                 }
@@ -12573,6 +13156,12 @@ impl PgMirrorRunner {
 
         tx.for_each_spilled_op(self.cfg.key_ring.as_deref(), |frame_idx, _subxid, op| {
             send_spill_keepalive(frame_idx, repl_conn)?;
+            if op
+                .source_key()
+                .is_some_and(|sk| is_covered_by_backfill_snapshot(ck, sk, tx_xid, 0))
+            {
+                return Ok(());
+            }
             if suppressed_delete_frames.contains(&frame_idx)
                 || spilled_op_superseded_by_truncate(&op, frame_idx, &truncate_barriers)
             {
@@ -12970,6 +13559,598 @@ impl PgMirrorRunner {
         let res = self.fetch_live_pg_column_attnums_on_conn(&mut sql_conn, schema, pg_table);
         sql_conn.terminate();
         res
+    }
+
+    /// Query live non-generated column metadata `(attname, atttypid, atttypmod, attnum)` from
+    /// PostgreSQL `pg_attribute` on an existing SQL connection. Reading system catalogs does not
+    /// take any lock on the user table.
+    #[allow(clippy::type_complexity)]
+    fn fetch_live_pg_table_attributes_on_conn(
+        &self,
+        sql_conn: &mut PgWireClient,
+        schema: &str,
+        pg_table: &str,
+    ) -> Result<Vec<(String, u32, Option<i32>, Option<i16>)>> {
+        validate_pg_ident(schema, "schema")?;
+        validate_pg_ident(pg_table, "pg_table")?;
+        let cols_q = pg_cdc_attribute_query(
+            schema,
+            pg_table,
+            "a.attname, a.atttypid::bigint, NOT a.attnotnull, a.atttypmod::bigint, a.attnum::bigint, a.attgenerated",
+        );
+        let cols_res = sql_conn.simple_query(&cols_q)?;
+        let mut out = Vec::new();
+        if let Some(first) = cols_res.first() {
+            for row in &first.rows {
+                let Some(name) = row.first().and_then(|x| x.as_deref()) else {
+                    continue;
+                };
+                let is_generated = row
+                    .get(5)
+                    .and_then(|x| x.as_deref())
+                    .is_some_and(|v| !v.is_empty());
+                if is_generated {
+                    continue;
+                }
+                let oid: u32 = row
+                    .get(1)
+                    .and_then(|x| x.as_deref())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(25);
+                let tm = row
+                    .get(3)
+                    .and_then(|x| x.as_deref())
+                    .and_then(|s| s.parse::<i32>().ok());
+                let an = row
+                    .get(4)
+                    .and_then(|x| x.as_deref())
+                    .and_then(|s| s.parse::<i16>().ok());
+                out.push((name.to_string(), oid, tm, an));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return `true` when a `Relation` received inside an uncommitted streaming or two-phase
+    /// transaction carries DDL not yet visible in PostgreSQL's live `pg_attribute` (meaning the
+    /// uncommitted transaction itself executed the DDL and still holds `ACCESS EXCLUSIVE`).
+    /// Deferring such relations until `StreamCommit` / `CommitPrepared` avoids blocking on the
+    /// transaction's own lock and leaves the destination untouched if the transaction aborts.
+    fn relation_has_uncommitted_ddl(
+        &self,
+        rel: &PgRelation,
+        ck: &PgMirrorCheckpoint,
+        key: &str,
+    ) -> Result<bool> {
+        let Some(existing) = ck.tables.get(key).filter(|m| m.snapshot_completed) else {
+            let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
+            let attrs = self.fetch_live_pg_table_attributes_on_conn(
+                &mut sql_conn,
+                &rel.namespace,
+                &rel.name,
+            );
+            sql_conn.terminate();
+            return Ok(attrs?.is_empty());
+        };
+        let ddl_state = ck.table_column_ddl.get(key);
+        let existing_cols: HashMap<&str, u32> = existing
+            .columns
+            .iter()
+            .map(|(c, oid, _)| (c.as_str(), *oid))
+            .collect();
+        let raw_rel_names: BTreeSet<&str> = rel.columns.iter().map(|c| c.name.as_str()).collect();
+        let mut effective_cols: Vec<(&str, u32, i32)> = Vec::with_capacity(rel.columns.len());
+        for col in &rel.columns {
+            let eff_name = if !existing_cols.contains_key(col.name.as_str()) {
+                ddl_state
+                    .and_then(|d| d.rename_aliases.get(&col.name))
+                    .filter(|mapped| {
+                        existing_cols.contains_key(mapped.as_str())
+                            && !raw_rel_names.contains(mapped.as_str())
+                    })
+                    .map(|s| s.as_str())
+                    .unwrap_or(col.name.as_str())
+            } else {
+                col.name.as_str()
+            };
+            effective_cols.push((eff_name, col.type_oid, col.type_mod));
+        }
+        let rel_name_set: BTreeSet<&str> = effective_cols.iter().map(|(n, _, _)| *n).collect();
+        let added_cols: Vec<&str> = effective_cols
+            .iter()
+            .filter(|(n, _, _)| !existing_cols.contains_key(n))
+            .map(|(n, _, _)| *n)
+            .collect();
+        let dropped_cols: Vec<&str> = existing
+            .columns
+            .iter()
+            .filter(|(c, _, _)| !rel_name_set.contains(c.as_str()))
+            .map(|(c, _, _)| c.as_str())
+            .collect();
+        let changed_type_cols: Vec<(&str, u32, Option<i32>, u32, i32)> = effective_cols
+            .iter()
+            .filter_map(|&(n, oid, tm)| {
+                let &prev_oid = existing_cols.get(n)?;
+                let prev_tm = ddl_state.and_then(|d| d.type_mods.get(n).copied());
+                let oid_changed = prev_oid != oid;
+                let tm_changed = prev_tm.is_some_and(|p| p != tm);
+                if oid_changed || tm_changed {
+                    Some((n, prev_oid, prev_tm, oid, tm))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if added_cols.is_empty() && dropped_cols.is_empty() && changed_type_cols.is_empty() {
+            return Ok(false);
+        }
+
+        let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
+        let live_attrs_res = self.fetch_live_pg_table_attributes_on_conn(
+            &mut sql_conn,
+            &rel.namespace,
+            &rel.name,
+        );
+        sql_conn.terminate();
+        let live_attrs = live_attrs_res?;
+        if live_attrs.is_empty() {
+            return Ok(true);
+        }
+        let live_map: HashMap<&str, (u32, Option<i32>, Option<i16>)> = live_attrs
+            .iter()
+            .map(|(n, oid, tm, an)| (n.as_str(), (*oid, *tm, *an)))
+            .collect();
+
+        if added_cols.iter().any(|c| !live_map.contains_key(c)) {
+            return Ok(true);
+        }
+        for c in &dropped_cols {
+            if let Some(&(_, _, live_an)) = live_map.get(c) {
+                let prev_an = ddl_state.and_then(|d| d.attnums.get(*c).copied());
+                let same_col_still_live = match (prev_an, live_an) {
+                    (Some(p), Some(l)) => p == l,
+                    _ => true,
+                };
+                if same_col_still_live {
+                    return Ok(true);
+                }
+            }
+        }
+        for &(c, prev_oid, prev_tm, rel_oid, rel_tm) in &changed_type_cols {
+            if let Some(&(live_oid, live_tm, _)) = live_map.get(c) {
+                let live_still_old = live_oid == prev_oid
+                    && match (prev_tm, live_tm) {
+                        (Some(p), Some(l)) => p == l,
+                        _ => true,
+                    };
+                let live_differs_from_rel =
+                    live_oid != rel_oid || live_tm.is_some_and(|l| l != rel_tm);
+                if live_still_old && live_differs_from_rel {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reconcile deferred uncommitted `Relation` messages and live `pg_attribute` changes at
+    /// `StreamCommit` or `CommitPrepared`, when the transaction's own DDL has just committed and
+    /// become visible in PostgreSQL catalogs, BEFORE applying any of the transaction's buffered
+    /// operations.
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_committed_deferred_tx(
+        &self,
+        tx: &mut InFlightTx,
+        effective_end: u64,
+        repl_conn: &mut PgWireClient,
+        ck: &mut PgMirrorCheckpoint,
+        shutdown: &AtomicBool,
+        relations: &mut HashMap<u32, PgRelation>,
+        reserved_layouts: &mut HashSet<u32>,
+        cur_tx: &mut InFlightTx,
+        streaming_txs: &mut HashMap<u32, InFlightTx>,
+        prepared_txs: &mut HashMap<String, InFlightTx>,
+        pending_batches: &mut Vec<(u64, i64, Vec<BufferedTxOp>)>,
+        pending_toast_index: &mut PendingToastIndex,
+        pending_rows: &mut usize,
+        toast_cache: &mut ToastRowCache,
+        lag_tracker: &StreamingLagTracker,
+        highest_applied_lsn: &mut u64,
+        last_acked_lsn: &mut u64,
+        last_flush: &mut Instant,
+        last_status_sent: &mut Instant,
+    ) -> Result<()> {
+        let min_hold = |preps: &HashMap<String, InFlightTx>| -> Option<u64> {
+            preps.values().map(|t| t.prepare_hold_lsn.max(1)).min()
+        };
+        let compute_ack = |confirmed: u64, hold: Option<u64>, ack_floor: u64| -> u64 {
+            match hold {
+                Some(h) => confirmed.min(h.saturating_sub(1).max(ack_floor)),
+                None => confirmed,
+            }
+            .max(ack_floor)
+        };
+
+        // Step A: Apply any Relation messages deferred while this transaction was uncommitted.
+        let deferred_rels = std::mem::take(&mut tx.deferred_relations);
+        for (subxid_opt, mut rel) in deferred_rels {
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if subxid_opt.is_some_and(|sx| tx.aborted_subxids.contains(&sx)) {
+                continue;
+            }
+            let full_key = format!("{}.{}", rel.namespace, rel.name);
+            let covered_by_copy =
+                is_covered_by_backfill_snapshot(ck, &full_key, tx.xid, effective_end);
+            if !covered_by_copy {
+                if !pending_batches.is_empty() {
+                    self.flush_committed_batches(
+                        repl_conn,
+                        pending_batches,
+                        ck,
+                        lag_tracker,
+                        min_hold(prepared_txs),
+                        highest_applied_lsn,
+                        last_acked_lsn,
+                    )?;
+                    pending_toast_index.clear();
+                    *pending_rows = 0;
+                    *last_flush = Instant::now();
+                    *last_status_sent = Instant::now();
+                }
+                let target_tbl = self
+                    .cfg
+                    .destination_table_name(&rel.namespace, &rel.name);
+                let inflight_spill_holds_target = tx.spill_may_hold_target(&target_tbl)
+                    || (cur_tx.active && cur_tx.spill_may_hold_target(&target_tbl))
+                    || streaming_txs
+                        .values()
+                        .any(|t| t.spill_may_hold_target(&target_tbl))
+                    || prepared_txs
+                        .values()
+                        .any(|t| t.spill_may_hold_target(&target_tbl));
+                let ack_lsn = compute_ack(
+                    ck.confirmed_flush_lsn,
+                    min_hold(prepared_txs),
+                    *last_acked_lsn,
+                );
+                *last_acked_lsn = (*last_acked_lsn).max(ack_lsn);
+                let (backfilled, renamed, effective_rel, cleared) = self
+                    .ensure_relation_schema_with_shutdown(
+                        &rel,
+                        ck,
+                        shutdown,
+                        Some((repl_conn, ack_lsn)),
+                        inflight_spill_holds_target,
+                    )?;
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                rel = effective_rel;
+                if backfilled {
+                    toast_cache.invalidate_table(&target_tbl);
+                    if is_covered_by_backfill_snapshot(ck, &full_key, tx.xid, effective_end)
+                        && !tx.is_spilled()
+                    {
+                        let _ = tx.drop_ops_for_target(&target_tbl);
+                    }
+                    drop_inflight_ops_covered_by_recopy(
+                        ck,
+                        &full_key,
+                        &target_tbl,
+                        cur_tx,
+                        streaming_txs,
+                        prepared_txs,
+                    )?;
+                } else {
+                    for (old_c, new_c) in &renamed {
+                        toast_cache.rename_column(&target_tbl, old_c, new_c);
+                    }
+                }
+                if !renamed.is_empty() {
+                    rename_buffered_op_columns(&mut tx.ops, &target_tbl, &renamed);
+                    rename_buffered_op_columns(&mut cur_tx.ops, &target_tbl, &renamed);
+                    for other in streaming_txs.values_mut() {
+                        rename_buffered_op_columns(&mut other.ops, &target_tbl, &renamed);
+                    }
+                    for other in prepared_txs.values_mut() {
+                        rename_buffered_op_columns(&mut other.ops, &target_tbl, &renamed);
+                    }
+                }
+                if !cleared.is_empty() {
+                    toast_cache.invalidate_table(&target_tbl);
+                    strip_buffered_op_columns(&mut tx.ops, &target_tbl, &full_key, &cleared);
+                    strip_buffered_op_columns(&mut cur_tx.ops, &target_tbl, &full_key, &cleared);
+                    for other in streaming_txs.values_mut() {
+                        strip_buffered_op_columns(
+                            &mut other.ops,
+                            &target_tbl,
+                            &full_key,
+                            &cleared,
+                        );
+                    }
+                    for other in prepared_txs.values_mut() {
+                        strip_buffered_op_columns(
+                            &mut other.ops,
+                            &target_tbl,
+                            &full_key,
+                            &cleared,
+                        );
+                    }
+                }
+            }
+            self.cache_relation(relations, reserved_layouts, rel, true);
+        }
+
+        // Step B: Check live pg_attribute for every mirrored table this transaction touched.
+        // This catches DDL requiring a full snapshot re-copy (or fail-closed on incompatible
+        // in-place type change) when no deferred Relation ran in Step A: same-type DROP + re-ADD
+        // (whose Relation looked unchanged) or DDL with no post-DDL DML in the transaction.
+        // Do NOT apply in-place RENAME COLUMN, DROP COLUMN, or binary-coercible retypes from
+        // live pg_attribute here: the live catalog can be ahead of the WAL decode position (a
+        // later transaction may have committed the RENAME/DROP after intervening pre-DDL
+        // transactions), so mutating the destination ahead of the WAL Relation would desynchronize
+        // subsequent transactions decoded with the cached global `relations` and falsely fail
+        // closed when the committing transaction spilled. Those evolutions are applied at their
+        // own WAL Relation position (Step A if deferred in this tx, or when the later Relation
+        // arrives on the replication stream).
+        let candidates: Vec<(String, String, String)> = tx
+            .touched_sources
+            .iter()
+            .filter_map(|full_key| {
+                let meta = ck.tables.get(full_key)?;
+                if !meta.snapshot_completed {
+                    return None;
+                }
+                if is_covered_by_backfill_snapshot(ck, full_key, tx.xid, effective_end) {
+                    return None;
+                }
+                let has_attnums = ck
+                    .table_column_ddl
+                    .get(full_key)
+                    .is_some_and(|d| !d.attnums.is_empty());
+                if !has_attnums {
+                    return None;
+                }
+                let (s, t) = full_key.split_once('.')?;
+                Some((full_key.clone(), s.to_string(), t.to_string()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
+        let init_res = sql_conn.simple_query(
+            "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
+        );
+        if let Err(e) = init_res {
+            sql_conn.terminate();
+            return Err(e);
+        }
+
+        let step_b_res: Result<()> = (|| {
+            for (full_key, schema, pg_table) in candidates {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let live_attrs =
+                    self.fetch_live_pg_table_attributes_on_conn(&mut sql_conn, &schema, &pg_table)?;
+                if live_attrs.is_empty() {
+                    continue;
+                }
+                let live_map: HashMap<&str, (u32, Option<i32>, Option<i16>)> = live_attrs
+                    .iter()
+                    .map(|(n, oid, tm, an)| (n.as_str(), (*oid, *tm, *an)))
+                    .collect();
+                let Some(existing_snapshot) = ck.tables.get(&full_key).cloned() else {
+                    continue;
+                };
+                let ddl_snapshot = ck
+                    .table_column_ddl
+                    .get(&full_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let target_tbl = existing_snapshot.target_table.clone();
+
+                let mut readded: Vec<(String, i16, i16)> = Vec::new();
+                let mut non_coercible_retypes: Vec<(String, u32, Option<i32>, u32, i32)> =
+                    Vec::new();
+
+                for (col_name, prev_oid, _) in &existing_snapshot.columns {
+                    let prev_an = ddl_snapshot.attnums.get(col_name).copied();
+                    let prev_tm = ddl_snapshot.type_mods.get(col_name).copied();
+                    if let Some(&(live_oid, live_tm, live_an)) = live_map.get(col_name.as_str()) {
+                        let attnum_changed = match (prev_an, live_an) {
+                            (Some(p), Some(cur)) if p != cur => Some((p, cur)),
+                            _ => None,
+                        };
+                        if let Some((p, cur)) = attnum_changed {
+                            readded.push((col_name.clone(), p, cur));
+                            continue;
+                        }
+                        let oid_changed = *prev_oid != live_oid;
+                        let tm_changed = match (prev_tm, live_tm) {
+                            (Some(p), Some(cur)) => p != cur,
+                            _ => false,
+                        };
+                        if oid_changed || tm_changed {
+                            let prev_tdb = pg_oid_to_trajectdb_type(*prev_oid, false);
+                            let new_tdb = pg_oid_to_trajectdb_type(live_oid, false);
+                            if prev_tdb != new_tdb {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "incompatible PostgreSQL column type change on '{full_key}.{col_name}': OID {prev_oid} ({prev_tdb}) -> OID {live_oid} ({new_tdb})"
+                                )));
+                            }
+                            let eff_live_tm = live_tm.unwrap_or(-1);
+                            if !is_binary_coercible_pg_type_change(
+                                *prev_oid,
+                                prev_tm,
+                                live_oid,
+                                eff_live_tm,
+                            ) {
+                                non_coercible_retypes.push((
+                                    col_name.clone(),
+                                    *prev_oid,
+                                    prev_tm,
+                                    live_oid,
+                                    eff_live_tm,
+                                ));
+                            }
+                        }
+                    } else if let Some(old_an) = prev_an
+                        && let Some((new_name, new_oid, new_tm, _)) = live_attrs
+                            .iter()
+                            .find(|(_, _, _, an)| *an == Some(old_an))
+                    {
+                        // Column was renamed (possibly by a later transaction): do not apply the
+                        // RENAME from live pg_attribute, but still detect incompatible or
+                        // non-coercible type changes that require fail-closed or snapshot re-copy.
+                        let oid_changed = *prev_oid != *new_oid;
+                        let tm_changed = match (prev_tm, *new_tm) {
+                            (Some(p), Some(cur)) => p != cur,
+                            _ => false,
+                        };
+                        if oid_changed || tm_changed {
+                            let prev_tdb = pg_oid_to_trajectdb_type(*prev_oid, false);
+                            let new_tdb = pg_oid_to_trajectdb_type(*new_oid, false);
+                            if prev_tdb != new_tdb {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "incompatible PostgreSQL column type change on '{full_key}.{new_name}': OID {prev_oid} ({prev_tdb}) -> OID {new_oid} ({new_tdb})"
+                                )));
+                            }
+                            let eff_new_tm = new_tm.unwrap_or(-1);
+                            if !is_binary_coercible_pg_type_change(
+                                *prev_oid, prev_tm, *new_oid, eff_new_tm,
+                            ) {
+                                non_coercible_retypes.push((
+                                    new_name.clone(),
+                                    *prev_oid,
+                                    prev_tm,
+                                    *new_oid,
+                                    eff_new_tm,
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if !readded.is_empty() || !non_coercible_retypes.is_empty() {
+                    if self.is_shared_destination(ck, &full_key, &target_tbl) {
+                        if let Some((col, prev_an, cur_an)) = readded.first() {
+                            return Err(DbError::InvalidArgument(format!(
+                                "PostgreSQL column '{full_key}.{col}' was dropped and re-added (attnum {prev_an} -> {cur_an}) on shared destination '{target_tbl}'; refusing the automatic TRUNCATE + re-copy that would wipe sibling source tables — re-bootstrap required"
+                            )));
+                        }
+                        let (col, prev_oid, prev_tm, new_oid, new_tm) = &non_coercible_retypes[0];
+                        return Err(DbError::InvalidArgument(format!(
+                            "PostgreSQL column '{full_key}.{col}' changed type/typmod (OID {prev_oid} typmod {prev_tm:?} -> OID {new_oid} typmod {new_tm}) on shared destination '{target_tbl}'; refusing automatic TRUNCATE+re-snapshot that would wipe sibling source tables — re-bootstrap required"
+                        )));
+                    }
+                    if !pending_batches.is_empty() {
+                        self.flush_committed_batches(
+                            repl_conn,
+                            pending_batches,
+                            ck,
+                            lag_tracker,
+                            min_hold(prepared_txs),
+                            highest_applied_lsn,
+                            last_acked_lsn,
+                        )?;
+                        pending_toast_index.clear();
+                        *pending_rows = 0;
+                        *last_flush = Instant::now();
+                        *last_status_sent = Instant::now();
+                    }
+                    let ack_lsn = compute_ack(
+                        ck.confirmed_flush_lsn,
+                        min_hold(prepared_txs),
+                        *last_acked_lsn,
+                    );
+                    *last_acked_lsn = (*last_acked_lsn).max(ack_lsn);
+                    // Exclude `tx` itself from the spill guard: `tx` is already committed on
+                    // PostgreSQL, so the REPEATABLE READ snapshot covers `tx` and `flush_spilled_tx`
+                    // skips its spilled ops for `full_key` via `is_covered_by_backfill_snapshot`.
+                    let other_inflight_spill_holds_target = (cur_tx.active
+                        && cur_tx.spill_may_hold_target(&target_tbl))
+                        || streaming_txs
+                            .values()
+                            .any(|t| t.spill_may_hold_target(&target_tbl))
+                        || prepared_txs
+                            .values()
+                            .any(|t| t.spill_may_hold_target(&target_tbl));
+                    let (_copied, inner_drops) = self.backfill_table_consistent_inner(
+                        &mut sql_conn,
+                        &schema,
+                        &pg_table,
+                        snapshot_cdc_version(ck.confirmed_flush_lsn),
+                        ck,
+                        shutdown,
+                        Some((repl_conn, ack_lsn)),
+                        other_inflight_spill_holds_target,
+                    )?;
+                    if shutdown.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if let Ok(mut ra) = self.attnum_resets_ahead.lock() {
+                        ra.remove(&full_key);
+                    }
+                    if let Ok(mut dg) = self.dropped_columns.lock() {
+                        dg.remove(&full_key);
+                    }
+                    self.metrics.schema_evolutions_total.fetch_add(
+                        (readded.len() + non_coercible_retypes.len()) as u64,
+                        Ordering::Relaxed,
+                    );
+                    toast_cache.invalidate_table(&target_tbl);
+                    if is_covered_by_backfill_snapshot(ck, &full_key, tx.xid, effective_end)
+                        && !tx.is_spilled()
+                    {
+                        let _ = tx.drop_ops_for_target(&target_tbl);
+                    }
+                    drop_inflight_ops_covered_by_recopy(
+                        ck,
+                        &full_key,
+                        &target_tbl,
+                        cur_tx,
+                        streaming_txs,
+                        prepared_txs,
+                    )?;
+                    let cleared: Vec<String> =
+                        inner_drops.into_iter().map(|(name, _)| name).collect();
+                    if !cleared.is_empty() {
+                        strip_buffered_op_columns(&mut tx.ops, &target_tbl, &full_key, &cleared);
+                        strip_buffered_op_columns(
+                            &mut cur_tx.ops,
+                            &target_tbl,
+                            &full_key,
+                            &cleared,
+                        );
+                        for other in streaming_txs.values_mut() {
+                            strip_buffered_op_columns(
+                                &mut other.ops,
+                                &target_tbl,
+                                &full_key,
+                                &cleared,
+                            );
+                        }
+                        for other in prepared_txs.values_mut() {
+                            strip_buffered_op_columns(
+                                &mut other.ops,
+                                &target_tbl,
+                                &full_key,
+                                &cleared,
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        sql_conn.terminate();
+        step_b_res
     }
 
     /// Ensure destination TrajectDB table exists and apply live schema evolution (`ADD COLUMN`,
@@ -13395,86 +14576,20 @@ impl PgMirrorRunner {
                     for name in &readded_names {
                         validate_pg_ident(name, "column")?;
                     }
-                    // The columns the checkpoint tracks before the copy replaces them with the
-                    // live catalog's.
-                    let tracked_cols: Vec<(String, u32)> = ck
-                        .tables
-                        .get(&key)
-                        .map(|m| m.columns.iter().map(|(c, oid, _)| (c.clone(), *oid)).collect())
-                        .unwrap_or_default();
-                    let mut reconciled_drops: Vec<(String, u32)> = Vec::new();
                     // Keep transient network/IO failures retryable: until the re-copy completes,
                     // the checkpoint still holds the old attnum (or missing-attnum pair), so the
                     // next Relation for this table (sent again after a reconnect) re-copies it.
+                    // Target column reconciliation (adds, drops, and DROP+ADD type changes for
+                    // changed attnums) runs inside `backfill_table_consistent_inner` under the
+                    // locked REPEATABLE READ snapshot so destination columns always match the
+                    // snapshot that is copied.
                     let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
+                    let mut snap_drops: Vec<(String, u32)> = Vec::new();
                     let resnap_res = (|| -> Result<u64> {
                         sql_conn.simple_query(
                             "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
                         )?;
-                        // The target column still holds pre-DROP values and the old type, and
-                        // this Relation can show the old layout: drop the column and add it back
-                        // with its live PostgreSQL type before the copy refills the table.
-                        // Refresh PG 15+ publication column lists and row filters before live
-                        // introspection so online ADD COLUMN changes are never misclassified as
-                        // stale during a DROP+re-ADD re-copy.
-                        let _ = self.fetch_publication_table_filters(&mut sql_conn)?;
-                        let live_meta = self.introspect_and_create_table(
-                            &mut sql_conn,
-                            &effective_rel.namespace,
-                            &effective_rel.name,
-                        )?;
-                        // The copy reads the live column list, which can be ahead of this
-                        // Relation: a column added or dropped in PostgreSQL by a later
-                        // transaction that the copy also covers. That transaction's Relation is
-                        // skipped as covered, so make the destination match the live catalog
-                        // now: drop tracked columns that are no longer live (recorded as
-                        // retired) and add live columns the destination does not have.
-                        let live_col_names: BTreeSet<&str> =
-                            live_meta.columns.iter().map(|(c, _, _)| c.as_str()).collect();
-                        let stale: Vec<(String, u32)> = tracked_cols
-                            .iter()
-                            .filter(|(c, _)| !live_col_names.contains(c.as_str()))
-                            .cloned()
-                            .collect();
-                        if !stale.is_empty() && inflight_spill_holds_target {
-                            let names: Vec<&str> = stale.iter().map(|(c, _)| c.as_str()).collect();
-                            return Err(DbError::InvalidArgument(format!(
-                                "DROP COLUMN {names:?} on '{key}' was found while re-copying the table, and an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows still carry the dropped column values and cannot be rewritten, so the column(s) were NOT dropped on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint) (see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"
-                            )));
-                        }
-                        for (name, _) in &stale {
-                            validate_pg_ident(name, "column")?;
-                            self.sink.execute_ddl(&format!(
-                                "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{name}`"
-                            ))?;
-                        }
-                        reconciled_drops = stale;
-                        for (name, live_oid, _) in &live_meta.columns {
-                            if readded_names.contains(name)
-                                || tracked_cols.iter().any(|(c, _)| c == name)
-                            {
-                                continue;
-                            }
-                            validate_pg_ident(name, "column")?;
-                            let tdb_ty = pg_oid_to_trajectdb_type(*live_oid, true);
-                            self.sink.execute_ddl(&format!(
-                                "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{name}` {tdb_ty}"
-                            ))?;
-                        }
-                        for name in &readded_names {
-                            self.sink.execute_ddl(&format!(
-                                "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{name}`"
-                            ))?;
-                            if let Some((_, live_oid, _)) =
-                                live_meta.columns.iter().find(|(c, _, _)| c == name)
-                            {
-                                let tdb_ty = pg_oid_to_trajectdb_type(*live_oid, true);
-                                self.sink.execute_ddl(&format!(
-                                    "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{name}` {tdb_ty}"
-                                ))?;
-                            }
-                        }
-                        self.backfill_table_consistent(
+                        let (copied, inner_drops) = self.backfill_table_consistent_inner(
                             &mut sql_conn,
                             &effective_rel.namespace,
                             &effective_rel.name,
@@ -13482,39 +14597,20 @@ impl PgMirrorRunner {
                             ck,
                             shutdown,
                             repl_keepalive.as_mut().map(|(c, l)| (&mut **c, *l)),
-                        )
+                            inflight_spill_holds_target,
+                        )?;
+                        snap_drops = inner_drops;
+                        Ok(copied)
                     })();
                     sql_conn.terminate();
                     if shutdown.load(Ordering::Acquire) {
                         return Ok((false, renamed_columns, effective_rel, Vec::new()));
                     }
                     resnap_res?;
-                    // The copy re-read the columns, attnums and typmods from the live catalog;
-                    // track those, so later Relations compare against the state the copy holds.
-                    if let Ok(cache) = self.introspected_ddl_cache.lock()
-                        && let Some(live) = cache.get(&key)
-                    {
-                        ddl_state.attnums = live.attnums.clone();
-                        ddl_state.type_mods = live.type_mods.clone();
-                    }
-                    let live_names: BTreeSet<String> = ck
-                        .tables
-                        .get(&key)
-                        .map(|m| m.columns.iter().map(|(c, _, _)| c.clone()).collect())
-                        .unwrap_or_default();
-                    ddl_state.retired_columns.retain(|c, _| !live_names.contains(c));
-                    // Columns dropped above because PostgreSQL no longer has them are retired, as
-                    // a DROP COLUMN Relation would record them.
-                    for (name, oid) in &reconciled_drops {
-                        if !live_names.contains(name) {
-                            ddl_state.retired_columns.insert(name.clone(), *oid);
-                            ddl_state.type_mods.remove(name);
-                            ddl_state.attnums.remove(name);
-                            ddl_state.rename_aliases.retain(|_, v| v.as_str() != name.as_str());
+                    if let Some(entry) = ck.table_column_ddl.get_mut(&key) {
+                        for name in &readded_names {
+                            entry.rename_aliases.remove(name);
                         }
-                    }
-                    for name in &readded_names {
-                        ddl_state.rename_aliases.remove(name);
                     }
                     if let Ok(mut ra) = self.attnum_resets_ahead.lock() {
                         ra.remove(&key);
@@ -13522,7 +14618,6 @@ impl PgMirrorRunner {
                     if let Ok(mut dg) = self.dropped_columns.lock() {
                         dg.remove(&key);
                     }
-                    ck.table_column_ddl.insert(key.clone(), ddl_state);
                     self.save_checkpoint_opts(ck, true)?;
                     self.metrics
                         .schema_evolutions_total
@@ -13530,7 +14625,7 @@ impl PgMirrorRunner {
                     // Ops that open transactions buffered before this Relation can still carry
                     // the dropped columns; the caller strips them, as for a DROP COLUMN.
                     let cleared: Vec<String> =
-                        reconciled_drops.into_iter().map(|(name, _)| name).collect();
+                        snap_drops.into_iter().map(|(name, _)| name).collect();
                     return Ok((true, renamed_columns, effective_rel, cleared));
                 }
             }
@@ -13716,14 +14811,15 @@ impl PgMirrorRunner {
                         "PostgreSQL column '{key}.{first_col}' changed type/typmod (OID {prev_oid} typmod {prev_tm:?} -> OID {new_oid} typmod {new_tm}); PostgreSQL may have rewritten existing rows via ALTER COLUMN TYPE ... USING, so re-bootstrap or re-snapshot of '{key}' is required (automatic re-snapshot failed: {e})"
                     ))
                 })?;
+                let mut snap_drops: Vec<(String, u32)> = Vec::new();
                 let resnap_res = (|| -> Result<u64> {
                     sql_conn.simple_query(
                         "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
                     )?;
-                    // Defer `TRUNCATE TABLE` to `backfill_table_consistent` (after schema &
+                    // Defer `TRUNCATE TABLE` to `backfill_table_consistent_inner` (after schema &
                     // generated-column introspection succeeds) so a validation refusal never
                     // empties the destination table.
-                    let copied = self.backfill_table_consistent(
+                    let (copied, inner_drops) = self.backfill_table_consistent_inner(
                         &mut sql_conn,
                         &effective_rel.namespace,
                         &effective_rel.name,
@@ -13731,7 +14827,9 @@ impl PgMirrorRunner {
                         ck,
                         shutdown,
                         repl_keepalive.as_mut().map(|(c, l)| (&mut **c, *l)),
+                        inflight_spill_holds_target,
                     )?;
+                    snap_drops = inner_drops;
                     Ok(copied)
                 })();
                 sql_conn.terminate();
@@ -13745,28 +14843,54 @@ impl PgMirrorRunner {
                         )
                     })
                 })?;
-                // Sync checkpoint columns + type_mods with the Relation message after re-snapshot.
-                if let Some(ex) = ck.tables.get_mut(&key) {
-                    for (cname, _, _, new_oid, new_tm) in &non_coercible_retypes {
-                        if let Some(slot) = ex.columns.iter_mut().find(|(c, _, _)| c == cname) {
-                            slot.1 = *new_oid;
-                        }
+                // Keep the checkpoint columns, attnums, and typmods aligned with the snapshot that
+                // the re-copy actually read, rather than overwriting them with an older Relation
+                // layout that may predate later ADD/DROP/ALTER COLUMN commits.
+                let mut refreshed_type_mods = false;
+                if let Ok(cache) = self.introspected_ddl_cache.lock()
+                    && let Some(live) = cache.get(&key)
+                {
+                    if !live.attnums.is_empty() {
+                        ddl_state.attnums = live.attnums.clone();
+                    }
+                    if !live.type_mods.is_empty() {
+                        ddl_state.type_mods = live.type_mods.clone();
+                        refreshed_type_mods = true;
+                    }
+                }
+                if !refreshed_type_mods {
+                    for (cname, _, _, _, new_tm) in &non_coercible_retypes {
                         ddl_state.type_mods.insert(cname.clone(), *new_tm);
                     }
-                    // Ensure any columns added/dropped in this same Relation message are reflected.
                     for col in &effective_rel.columns {
-                        if !ex.columns.iter().any(|(c, _, _)| c == &col.name) {
-                            let tdb_ty = pg_oid_to_trajectdb_type(col.type_oid, true);
-                            let alter_sql = format!(
-                                "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{}` {tdb_ty}",
-                                col.name
-                            );
-                            self.sink.execute_ddl(&alter_sql)?;
-                            ex.columns.push((col.name.clone(), col.type_oid, true));
-                        }
                         ddl_state.type_mods.insert(col.name.clone(), col.type_mod);
                     }
-                    ex.columns.retain(|(c, _, _)| rel_col_names.contains(c));
+                }
+                let live_names: BTreeSet<String> = ck
+                    .tables
+                    .get(&key)
+                    .map(|m| m.columns.iter().map(|(c, _, _)| c.clone()).collect())
+                    .unwrap_or_default();
+                ddl_state.retired_columns.retain(|c, _| !live_names.contains(c));
+                for (name, oid) in &snap_drops {
+                    if !live_names.contains(name) {
+                        ddl_state.retired_columns.insert(name.clone(), *oid);
+                        ddl_state.type_mods.remove(name);
+                        ddl_state.attnums.remove(name);
+                        ddl_state.rename_aliases.retain(|_, v| v.as_str() != name.as_str());
+                        if !cleared_columns.iter().any(|c| c == name) {
+                            cleared_columns.push(name.clone());
+                        }
+                    }
+                }
+                for (cname, _, _, _, _) in &non_coercible_retypes {
+                    ddl_state.rename_aliases.remove(cname);
+                }
+                if let Ok(mut ra) = self.attnum_resets_ahead.lock() {
+                    ra.remove(&key);
+                }
+                if let Ok(mut dg) = self.dropped_columns.lock() {
+                    dg.remove(&key);
                 }
                 self.metrics
                     .schema_evolutions_total
@@ -20269,6 +21393,3084 @@ mod tests {
                 "{label}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_pg_msg(s: &mut std::net::TcpStream, tag: u8, payload: &[u8]) {
+        use std::io::Write;
+        let len = (payload.len() + 4) as u32;
+        s.write_all(&[tag]).unwrap();
+        s.write_all(&len.to_be_bytes()).unwrap();
+        s.write_all(payload).unwrap();
+        s.flush().unwrap();
+    }
+
+    fn send_test_pg_rows(
+        s: &mut std::net::TcpStream,
+        cols: &[&str],
+        rows: &[Vec<Option<&str>>],
+        tag: &str,
+    ) {
+        let mut rd = Vec::new();
+        rd.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+        for c in cols {
+            rd.extend_from_slice(c.as_bytes());
+            rd.push(0);
+            rd.extend_from_slice(&[0u8; 18]);
+        }
+        write_test_pg_msg(s, b'T', &rd);
+        for row in rows {
+            let mut dr = Vec::new();
+            dr.extend_from_slice(&(row.len() as u16).to_be_bytes());
+            for val in row {
+                match val {
+                    None => dr.extend_from_slice(&(-1i32).to_be_bytes()),
+                    Some(t) => {
+                        dr.extend_from_slice(&(t.len() as i32).to_be_bytes());
+                        dr.extend_from_slice(t.as_bytes());
+                    }
+                }
+            }
+            write_test_pg_msg(s, b'D', &dr);
+        }
+        let mut cc = tag.as_bytes().to_vec();
+        cc.push(0);
+        write_test_pg_msg(s, b'C', &cc);
+        write_test_pg_msg(s, b'Z', b"I");
+    }
+
+    type MockPgCol = (&'static str, &'static str, &'static str, &'static str, &'static str);
+
+    fn run_backfill_snapshot_race_mock(
+        pre_cols: Vec<MockPgCol>,
+        snap_cols: Vec<MockPgCol>,
+        expected_copy_substr: &'static str,
+        forbidden_copy_substr: Option<&'static str>,
+        copy_row: &'static [u8],
+    ) -> (u16, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let queries_bg = Arc::clone(&queries);
+
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut len_buf = [0u8; 4];
+            s.read_exact(&mut len_buf).unwrap();
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup_body = vec![0u8; startup_len - 4];
+            s.read_exact(&mut startup_body).unwrap();
+            write_test_pg_msg(&mut s, b'R', &0i32.to_be_bytes());
+            write_test_pg_msg(&mut s, b'Z', b"I");
+
+            let mut in_snapshot = false;
+            let mut pg_attr_calls = 0usize;
+            loop {
+                let mut hdr = [0u8; 5];
+                if s.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let tag = hdr[0];
+                let mlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut payload = vec![0u8; mlen - 4];
+                if !payload.is_empty() && s.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if tag == b'X' {
+                    break;
+                }
+                if tag != b'Q' {
+                    continue;
+                }
+                let sql = std::str::from_utf8(&payload)
+                    .unwrap()
+                    .trim_end_matches('\0')
+                    .to_string();
+                queries_bg.lock().unwrap().push(sql.clone());
+
+                if sql.starts_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ") {
+                    in_snapshot = true;
+                    write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
+                    write_test_pg_msg(&mut s, b'Z', b"T");
+                } else if sql.starts_with("LOCK TABLE ") {
+                    write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                    write_test_pg_msg(&mut s, b'Z', b"T");
+                } else if sql.contains("txid_current_snapshot()") {
+                    send_test_pg_rows(
+                        &mut s,
+                        &["snap", "lsn"],
+                        &[vec![Some("100:100:"), Some("0/200")]],
+                        "SELECT 1",
+                    );
+                } else if sql.contains("FROM pg_attribute") {
+                    pg_attr_calls += 1;
+                    let src = if in_snapshot { &snap_cols } else { &pre_cols };
+                    let rows: Vec<Vec<Option<&str>>> = src
+                        .iter()
+                        .map(|(n, oid, nullable, tm, an)| {
+                            vec![Some(*n), Some(*oid), Some(*nullable), Some(*tm), Some(*an), Some("")]
+                        })
+                        .collect();
+                    send_test_pg_rows(
+                        &mut s,
+                        &[
+                            "attname",
+                            "atttypid",
+                            "nullable",
+                            "atttypmod",
+                            "attnum",
+                            "attgenerated",
+                        ],
+                        &rows,
+                        "SELECT",
+                    );
+                } else if sql.contains("relreplident") {
+                    send_test_pg_rows(&mut s, &["relreplident"], &[vec![Some("d")]], "SELECT 1");
+                } else if sql.contains("FROM pg_index") {
+                    send_test_pg_rows(&mut s, &["attname"], &[vec![Some("id")]], "SELECT 1");
+                } else if sql.contains("FROM pg_publication") {
+                    send_test_pg_rows(&mut s, &["mid"], &[vec![Some("1:2:r:3")]], "SELECT 1");
+                } else if sql.starts_with("COPY ") {
+                    assert!(
+                        sql.contains(expected_copy_substr),
+                        "COPY must contain '{expected_copy_substr}', got: {sql}"
+                    );
+                    if let Some(forbid) = forbidden_copy_substr {
+                        assert!(
+                            !sql.contains(forbid),
+                            "COPY must not contain '{forbid}', got: {sql}"
+                        );
+                    }
+                    write_test_pg_msg(&mut s, b'H', &[0, 0, 0, 0, 0]);
+                    write_test_pg_msg(&mut s, b'd', copy_row);
+                    write_test_pg_msg(&mut s, b'c', &[]);
+                    write_test_pg_msg(&mut s, b'C', b"COPY 1\0");
+                    write_test_pg_msg(&mut s, b'Z', b"T");
+                } else if sql == "COMMIT" || sql == "ROLLBACK" {
+                    in_snapshot = false;
+                    let mut cc = sql.into_bytes();
+                    cc.push(0);
+                    write_test_pg_msg(&mut s, b'C', &cc);
+                    write_test_pg_msg(&mut s, b'Z', b"I");
+                } else {
+                    write_test_pg_msg(&mut s, b'C', b"OK\0");
+                    write_test_pg_msg(&mut s, b'Z', b"I");
+                }
+            }
+            assert!(
+                pg_attr_calls >= 2,
+                "backfill must re-introspect pg_attribute inside the snapshot (saw {pg_attr_calls} calls)"
+            );
+        });
+
+        (port, queries, handle)
+    }
+
+    #[test]
+    fn test_backfill_reintrospects_inside_snapshot_keeps_concurrent_add_column() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pgcdc_backfill_add_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        sink.execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `items` (\
+             `id` Int64, `amount` Int64, `_peerdb_version` Int64, \
+             `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)",
+        )
+        .unwrap();
+
+        let (port, queries, server) = run_backfill_snapshot_race_mock(
+            vec![
+                ("id", "23", "f", "-1", "1"),
+                ("amount", "20", "t", "-1", "2"),
+            ],
+            vec![
+                ("id", "23", "f", "-1", "1"),
+                ("amount", "20", "t", "-1", "2"),
+                ("extra", "25", "t", "-1", "3"),
+            ],
+            "\"extra\"",
+            None,
+            b"1\t200\tconcurrent_val\n",
+        );
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            "u",
+            "p",
+            "slot_add_snap",
+            "pub_add_snap",
+            dir.join("ck.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_add_snap".into(),
+            publication_name: "pub_add_snap".into(),
+            confirmed_flush_lsn: 0x100,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.items".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "items".into(),
+                target_table: "items".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![("id".into(), 23, false), ("amount".into(), 23, true)],
+                snapshot_completed: true,
+                snapshot_rows: 0,
+            },
+        );
+
+        let mut sql_conn = PgWireClient::connect(&runner.cfg, false).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let copied = runner
+            .backfill_table_consistent(&mut sql_conn, "public", "items", 1, &mut ck, &shutdown, None)
+            .unwrap();
+        sql_conn.terminate();
+        server.join().unwrap();
+        assert_eq!(copied, 1);
+
+        let qlog = queries.lock().unwrap();
+        let begin_pos = qlog
+            .iter()
+            .position(|q| q.starts_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            .expect("BEGIN REPEATABLE READ must be issued");
+        let lock_pos = qlog
+            .iter()
+            .position(|q| q.starts_with("LOCK TABLE \"public\".\"items\" IN ACCESS SHARE MODE"))
+            .expect("ACCESS SHARE lock must be acquired");
+        let snap_pos = qlog
+            .iter()
+            .position(|q| q.contains("txid_current_snapshot()"))
+            .expect("snapshot watermark query must be issued");
+        let reintro_pos = qlog
+            .iter()
+            .rposition(|q| q.contains("FROM pg_attribute"))
+            .expect("re-introspection query must be issued");
+        let copy_pos = qlog
+            .iter()
+            .position(|q| q.starts_with("COPY "))
+            .expect("COPY must be issued");
+        assert!(
+            begin_pos < lock_pos && lock_pos < snap_pos && snap_pos < reintro_pos && reintro_pos < copy_pos,
+            "expected BEGIN < LOCK < SNAPSHOT < RE-INTROSPECT < COPY, got positions ({begin_pos}, {lock_pos}, {snap_pos}, {reintro_pos}, {copy_pos})"
+        );
+
+        let cols: Vec<String> = db
+            .custom_tables()
+            .describe_table("items")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(
+            cols.iter().any(|c| c == "extra"),
+            "concurrently added column must exist on target table: {cols:?}"
+        );
+        let cnt = db
+            .query("SELECT COUNT(*) FROM `items` FINAL WHERE `id` = 1 AND `amount` = 200 AND `extra` = 'concurrent_val'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(cnt, 1, "copied row must include concurrently added column value");
+
+        let meta = ck.tables.get("public.items").unwrap();
+        assert!(
+            meta.columns.iter().any(|(c, oid, _)| c == "extra" && *oid == 25),
+            "checkpoint table metadata must include concurrently added column: {:?}",
+            meta.columns
+        );
+        let ddl = ck.table_column_ddl.get("public.items").unwrap();
+        assert_eq!(
+            ddl.attnums.get("extra").copied(),
+            Some(3),
+            "checkpoint DDL attnums must include concurrently added column"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_backfill_reintrospects_inside_snapshot_handles_concurrent_drop_column() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pgcdc_backfill_drop_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        sink.execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `items_drop` (\
+             `id` Int64, `amount` Int64, `gone` Nullable(String), `_peerdb_version` Int64, \
+             `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)",
+        )
+        .unwrap();
+
+        let (port, _queries, server) = run_backfill_snapshot_race_mock(
+            vec![
+                ("id", "23", "f", "-1", "1"),
+                ("amount", "20", "t", "-1", "2"),
+                ("gone", "25", "t", "-1", "3"),
+            ],
+            vec![
+                ("id", "23", "f", "-1", "1"),
+                ("amount", "20", "t", "-1", "2"),
+            ],
+            "\"amount\"",
+            Some("\"gone\""),
+            b"1\t200\n",
+        );
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            "u",
+            "p",
+            "slot_drop_snap",
+            "pub_drop_snap",
+            dir.join("ck.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_drop_snap".into(),
+            publication_name: "pub_drop_snap".into(),
+            confirmed_flush_lsn: 0x100,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.items_drop".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "items_drop".into(),
+                target_table: "items_drop".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![
+                    ("id".into(), 23, false),
+                    ("amount".into(), 23, true),
+                    ("gone".into(), 25, true),
+                ],
+                snapshot_completed: true,
+                snapshot_rows: 0,
+            },
+        );
+
+        let mut sql_conn = PgWireClient::connect(&runner.cfg, false).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let (copied, drops) = runner
+            .backfill_table_consistent_inner(
+                &mut sql_conn,
+                "public",
+                "items_drop",
+                1,
+                &mut ck,
+                &shutdown,
+                None,
+                false,
+            )
+            .unwrap();
+        sql_conn.terminate();
+        server.join().unwrap();
+        assert_eq!(copied, 1);
+        assert_eq!(drops, vec![("gone".to_string(), 25)]);
+
+        let cols: Vec<String> = db
+            .custom_tables()
+            .describe_table("items_drop")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(
+            !cols.iter().any(|c| c == "gone"),
+            "concurrently dropped column must be dropped from target table: {cols:?}"
+        );
+        let ddl = ck.table_column_ddl.get("public.items_drop").unwrap();
+        assert_eq!(
+            ddl.retired_columns.get("gone").copied(),
+            Some(25),
+            "concurrently dropped column must be recorded as retired"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_backfill_reintrospects_inside_snapshot_handles_drop_readd_type_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pgcdc_backfill_readd_type_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        sink.execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `items_readd_type` (\
+             `id` Int64, `status` Nullable(String), `note` Nullable(String), \
+             `_peerdb_version` Int64, `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)",
+        )
+        .unwrap();
+        let mut seed_row = BTreeMap::new();
+        seed_row.insert("id".into(), JsonValue::Int(1));
+        seed_row.insert("status".into(), JsonValue::String("old".into()));
+        seed_row.insert("note".into(), JsonValue::String(String::new()));
+        seed_row.insert("_peerdb_version".into(), JsonValue::Int(1));
+        seed_row.insert("_peerdb_is_deleted".into(), JsonValue::Int(0));
+        sink.insert_rows("items_readd_type", vec![seed_row], "seed-readd-type")
+            .unwrap();
+
+        // Same-transaction DROP COLUMN status (text, attnum 2) + ADD COLUMN status int (int4, attnum 4).
+        let (port, _queries, server) = run_backfill_snapshot_race_mock(
+            vec![
+                ("id", "23", "f", "-1", "1"),
+                ("note", "25", "t", "-1", "3"),
+                ("status", "23", "t", "-1", "4"),
+            ],
+            vec![
+                ("id", "23", "f", "-1", "1"),
+                ("note", "25", "t", "-1", "3"),
+                ("status", "23", "t", "-1", "4"),
+            ],
+            "\"status\"",
+            None,
+            b"1\tpost\t42\n",
+        );
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            "u",
+            "p",
+            "slot_readd_type",
+            "pub_readd_type",
+            dir.join("ck.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        let runner = PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_readd_type".into(),
+            publication_name: "pub_readd_type".into(),
+            confirmed_flush_lsn: 0x100,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.items_readd_type".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "items_readd_type".into(),
+                target_table: "items_readd_type".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![
+                    ("id".into(), 23, false),
+                    ("status".into(), 25, true),
+                    ("note".into(), 25, true),
+                ],
+                snapshot_completed: true,
+                snapshot_rows: 1,
+            },
+        );
+        let mut init_ddl = PgTableColumnDdlState::default();
+        init_ddl.attnums.insert("id".into(), 1);
+        init_ddl.attnums.insert("status".into(), 2);
+        init_ddl.attnums.insert("note".into(), 3);
+        ck.table_column_ddl
+            .insert("public.items_readd_type".into(), init_ddl);
+
+        let mut sql_conn = PgWireClient::connect(&runner.cfg, false).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let (copied, drops) = runner
+            .backfill_table_consistent_inner(
+                &mut sql_conn,
+                "public",
+                "items_readd_type",
+                2,
+                &mut ck,
+                &shutdown,
+                None,
+                false,
+            )
+            .unwrap();
+        sql_conn.terminate();
+        server.join().unwrap();
+        assert_eq!(copied, 1);
+        assert!(drops.is_empty());
+
+        let status_val = db
+            .query("SELECT `status` FROM `items_readd_type` FINAL WHERE `id` = 1")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            status_val, 42,
+            "re-added int4 column must store copied integer value after DROP text + ADD int"
+        );
+        let meta = ck.tables.get("public.items_readd_type").unwrap();
+        assert!(meta.snapshot_completed);
+        assert!(
+            meta.columns.iter().any(|(c, oid, _)| c == "status" && *oid == 23),
+            "checkpoint must record new OID 23 for re-added column: {:?}",
+            meta.columns
+        );
+        let ddl = ck.table_column_ddl.get("public.items_readd_type").unwrap();
+        assert_eq!(ddl.attnums.get("status").copied(), Some(4));
+
+        // Verify an in-place incompatible type change (SAME attnum 4: int4 -> text) still fails closed.
+        let (port2, _q2, server2) = run_backfill_snapshot_race_mock(
+            vec![
+                ("id", "23", "f", "-1", "1"),
+                ("note", "25", "t", "-1", "3"),
+                ("status", "25", "t", "-1", "4"),
+            ],
+            vec![
+                ("id", "23", "f", "-1", "1"),
+                ("note", "25", "t", "-1", "3"),
+                ("status", "25", "t", "-1", "4"),
+            ],
+            "\"status\"",
+            None,
+            b"1\tpost\tbad\n",
+        );
+        let mut cfg2 = PgMirrorConfig::new(
+            "127.0.0.1",
+            port2,
+            "postgres",
+            "u",
+            "p",
+            "slot_readd_type",
+            "pub_readd_type",
+            dir.join("ck.pgcd"),
+        );
+        cfg2.pg_tls_mode = PgTlsMode::Disable;
+        cfg2.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg2.compat_columns = PgCdcCompatColumns::PeerDb;
+        let runner2 = PgMirrorRunner::new(cfg2, sink).unwrap();
+        let mut sql_conn2 = PgWireClient::connect(&runner2.cfg, false).unwrap();
+        let err = runner2
+            .backfill_table_consistent_inner(
+                &mut sql_conn2,
+                "public",
+                "items_readd_type",
+                3,
+                &mut ck,
+                &shutdown,
+                None,
+                false,
+            )
+            .expect_err("in-place destination type change with unchanged attnum must fail closed");
+        sql_conn2.terminate();
+        server2.join().unwrap();
+        assert!(
+            err.to_string().contains("incompatible PostgreSQL column type change")
+                && err.to_string().contains("status"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_pg_xlog(wal_start: u64, wal_end: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(25 + payload.len());
+        out.push(b'w');
+        out.extend_from_slice(&wal_start.to_be_bytes());
+        out.extend_from_slice(&wal_end.to_be_bytes());
+        out.extend_from_slice(&0i64.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn test_pg_keepalive(wal_end: u64, reply: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(18);
+        out.push(b'k');
+        out.extend_from_slice(&wal_end.to_be_bytes());
+        out.extend_from_slice(&0i64.to_be_bytes());
+        out.push(u8::from(reply));
+        out
+    }
+
+    fn test_enc_relation(
+        subxid: Option<u32>,
+        rel_id: u32,
+        ns: &str,
+        name: &str,
+        cols: &[(bool, &str, u32, i32)],
+    ) -> Vec<u8> {
+        let mut b = vec![b'R'];
+        if let Some(sx) = subxid {
+            b.extend_from_slice(&sx.to_be_bytes());
+        }
+        b.extend_from_slice(&rel_id.to_be_bytes());
+        b.extend_from_slice(ns.as_bytes());
+        b.push(0);
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+        b.push(b'd');
+        b.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+        for (is_key, cname, oid, tm) in cols {
+            b.push(u8::from(*is_key));
+            b.extend_from_slice(cname.as_bytes());
+            b.push(0);
+            b.extend_from_slice(&oid.to_be_bytes());
+            b.extend_from_slice(&tm.to_be_bytes());
+        }
+        b
+    }
+
+    fn test_enc_update(subxid: Option<u32>, rel_id: u32, vals: &[Option<&str>]) -> Vec<u8> {
+        let mut b = vec![b'U'];
+        if let Some(sx) = subxid {
+            b.extend_from_slice(&sx.to_be_bytes());
+        }
+        b.extend_from_slice(&rel_id.to_be_bytes());
+        b.push(b'N');
+        b.extend_from_slice(&(vals.len() as u16).to_be_bytes());
+        for v in vals {
+            match v {
+                None => b.push(b'n'),
+                Some(s) => {
+                    b.push(b't');
+                    b.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                    b.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+        b
+    }
+
+    fn test_enc_stream_start(xid: u32, first: bool) -> Vec<u8> {
+        let mut b = vec![b'S'];
+        b.extend_from_slice(&xid.to_be_bytes());
+        b.push(u8::from(first));
+        b
+    }
+
+    fn test_enc_stream_commit(xid: u32, lsn: u64, end_lsn: u64) -> Vec<u8> {
+        let mut b = vec![b'c'];
+        b.extend_from_slice(&xid.to_be_bytes());
+        b.push(0);
+        b.extend_from_slice(&lsn.to_be_bytes());
+        b.extend_from_slice(&end_lsn.to_be_bytes());
+        b.extend_from_slice(&1000i64.to_be_bytes());
+        b
+    }
+
+    fn test_enc_begin_prepare(lsn: u64, end_lsn: u64, xid: u32, gid: &str) -> Vec<u8> {
+        let mut b = vec![b'b'];
+        b.extend_from_slice(&lsn.to_be_bytes());
+        b.extend_from_slice(&end_lsn.to_be_bytes());
+        b.extend_from_slice(&1000i64.to_be_bytes());
+        b.extend_from_slice(&xid.to_be_bytes());
+        b.extend_from_slice(gid.as_bytes());
+        b.push(0);
+        b
+    }
+
+    fn test_enc_prepare(lsn: u64, end_lsn: u64, xid: u32, gid: &str) -> Vec<u8> {
+        let mut b = vec![b'P', 0];
+        b.extend_from_slice(&lsn.to_be_bytes());
+        b.extend_from_slice(&end_lsn.to_be_bytes());
+        b.extend_from_slice(&1000i64.to_be_bytes());
+        b.extend_from_slice(&xid.to_be_bytes());
+        b.extend_from_slice(gid.as_bytes());
+        b.push(0);
+        b
+    }
+
+    fn test_enc_commit_prepared(lsn: u64, end_lsn: u64, xid: u32, gid: &str) -> Vec<u8> {
+        let mut b = vec![b'K', 0];
+        b.extend_from_slice(&lsn.to_be_bytes());
+        b.extend_from_slice(&end_lsn.to_be_bytes());
+        b.extend_from_slice(&2000i64.to_be_bytes());
+        b.extend_from_slice(&xid.to_be_bytes());
+        b.extend_from_slice(gid.as_bytes());
+        b.push(0);
+        b
+    }
+
+    fn test_enc_rollback_prepared(prep_lsn: u64, rb_lsn: u64, xid: u32, gid: &str) -> Vec<u8> {
+        let mut b = vec![b'r', 0];
+        b.extend_from_slice(&prep_lsn.to_be_bytes());
+        b.extend_from_slice(&rb_lsn.to_be_bytes());
+        b.extend_from_slice(&1000i64.to_be_bytes());
+        b.extend_from_slice(&2000i64.to_be_bytes());
+        b.extend_from_slice(&xid.to_be_bytes());
+        b.extend_from_slice(gid.as_bytes());
+        b.push(0);
+        b
+    }
+
+    #[test]
+    fn test_streaming_and_two_phase_drop_readd_reconciles_at_commit() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pgcdc_stream_2pc_b2b_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        for tbl in ["s_stream", "s_2pc"] {
+            sink.execute_ddl(&format!(
+                "CREATE TABLE IF NOT EXISTS `{tbl}` (\
+                 `id` Int64, `status` Nullable(String), `note` Nullable(String), \
+                 `_peerdb_version` Int64, `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+                 ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)"
+            ))
+            .unwrap();
+            let mut r1 = BTreeMap::new();
+            r1.insert("id".into(), JsonValue::Int(1));
+            r1.insert("status".into(), JsonValue::String("old".into()));
+            r1.insert("note".into(), JsonValue::String(String::new()));
+            r1.insert("_peerdb_version".into(), JsonValue::Int(1));
+            r1.insert("_peerdb_is_deleted".into(), JsonValue::Int(0));
+            let mut r5 = BTreeMap::new();
+            r5.insert("id".into(), JsonValue::Int(5));
+            r5.insert("status".into(), JsonValue::String("old".into()));
+            r5.insert("note".into(), JsonValue::String(String::new()));
+            r5.insert("_peerdb_version".into(), JsonValue::Int(1));
+            r5.insert("_peerdb_is_deleted".into(), JsonValue::Int(0));
+            sink.insert_rows(tbl, vec![r1, r5], &format!("seed-{tbl}"))
+                .unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let phase = Arc::new(AtomicUsize::new(0));
+        // Tracks catalog checks performed while transactions are still uncommitted.
+        let s_stream_pre_checks = Arc::new(AtomicUsize::new(0));
+        let s_2pc_pre_checks = Arc::new(AtomicUsize::new(0));
+        let abort_pre_checks = Arc::new(AtomicUsize::new(0));
+        let lock_before_commit = Arc::new(AtomicUsize::new(0));
+
+        let stop_bg = Arc::clone(&stop);
+        let phase_bg = Arc::clone(&phase);
+        let s_stream_pre_bg = Arc::clone(&s_stream_pre_checks);
+        let s_2pc_pre_bg = Arc::clone(&s_2pc_pre_checks);
+        let abort_pre_bg = Arc::clone(&abort_pre_checks);
+        let lock_before_bg = Arc::clone(&lock_before_commit);
+
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                        let phase_w = Arc::clone(&phase_bg);
+                        let s_stream_pre_w = Arc::clone(&s_stream_pre_bg);
+                        let s_2pc_pre_w = Arc::clone(&s_2pc_pre_bg);
+                        let abort_pre_w = Arc::clone(&abort_pre_bg);
+                        let lock_before_w = Arc::clone(&lock_before_bg);
+                        workers.push(std::thread::spawn(move || {
+                            let mut len_buf = [0u8; 4];
+                            if s.read_exact(&mut len_buf).is_err() {
+                                return;
+                            }
+                            let startup_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut startup_body = vec![0u8; startup_len.saturating_sub(4)];
+                            if s.read_exact(&mut startup_body).is_err() {
+                                return;
+                            }
+                            write_test_pg_msg(&mut s, b'R', &0i32.to_be_bytes());
+                            write_test_pg_msg(&mut s, b'Z', b"I");
+
+                            loop {
+                                let mut hdr = [0u8; 5];
+                                if s.read_exact(&mut hdr).is_err() {
+                                    break;
+                                }
+                                let tag = hdr[0];
+                                let mlen =
+                                    u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                                let mut payload = vec![0u8; mlen.saturating_sub(4)];
+                                if !payload.is_empty() && s.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                if tag == b'X' {
+                                    break;
+                                }
+                                if tag != b'Q' {
+                                    continue;
+                                }
+                                let sql = std::str::from_utf8(&payload)
+                                    .unwrap()
+                                    .trim_end_matches('\0')
+                                    .to_string();
+                                let cur_phase = phase_w.load(Ordering::Acquire);
+
+                                if sql.starts_with("START_REPLICATION") {
+                                    write_test_pg_msg(&mut s, b'W', &[0, 0, 0]);
+                                    let cols_text = [
+                                        (true, "id", 23u32, -1i32),
+                                        (false, "status", 25, -1),
+                                        (false, "note", 25, -1),
+                                    ];
+                                    let cols_int = [
+                                        (true, "id", 23u32, -1i32),
+                                        (false, "note", 25, -1),
+                                        (false, "status", 23, -1),
+                                    ];
+                                    let cols_aborted = [
+                                        (true, "id", 23u32, -1i32),
+                                        (false, "note", 25, -1),
+                                        (false, "status", 23, -1),
+                                        (false, "aborted_col", 25, -1),
+                                    ];
+
+                                    // 1. Streamed tx 101: UPDATE status='x' before DROP+ADD status text.
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x1100, 0x1110, &test_enc_stream_start(101, true)),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x1110,
+                                            0x1120,
+                                            &test_enc_relation(Some(101), 2001, "public", "s_stream", &cols_text),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x1120,
+                                            0x1130,
+                                            &test_enc_update(Some(101), 2001, &[Some("5"), Some("x"), Some("")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x1130, 0x1140, b"E"),
+                                    );
+                                    // Wait until Relation(2001) checked live catalog while uncommitted.
+                                    let wait_start = Instant::now();
+                                    while s_stream_pre_w.load(Ordering::Acquire) == 0
+                                        && wait_start.elapsed() < Duration::from_secs(5)
+                                    {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    // Tx 101 commits: live catalog now shows status at attnum 4.
+                                    phase_w.store(1, Ordering::Release);
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x1140, 0x1160, &test_enc_stream_commit(101, 0x1140, 0x1160)),
+                                    );
+
+                                    // 2. 2PC tx 102 ('gid_b2b'): UPDATE status='x', DROP status (text),
+                                    //    ADD status int, UPDATE status=42; PREPARE -> COMMIT PREPARED.
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x1200, 0x1210, &test_enc_begin_prepare(0x1200, 0x1240, 102, "gid_b2b")),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x1210,
+                                            0x1218,
+                                            &test_enc_relation(None, 2002, "public", "s_2pc", &cols_text),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x1218,
+                                            0x1220,
+                                            &test_enc_update(None, 2002, &[Some("5"), Some("x"), Some("")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x1220,
+                                            0x1228,
+                                            &test_enc_relation(None, 2002, "public", "s_2pc", &cols_int),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x1228,
+                                            0x1230,
+                                            &test_enc_update(None, 2002, &[Some("1"), Some("post"), Some("42")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x1230, 0x1240, &test_enc_prepare(0x1200, 0x1240, 102, "gid_b2b")),
+                                    );
+                                    let wait_start = Instant::now();
+                                    while s_2pc_pre_w.load(Ordering::Acquire) < 2
+                                        && wait_start.elapsed() < Duration::from_secs(5)
+                                    {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    // Now COMMIT PREPARED 'gid_b2b': live catalog shows status int4 attnum 4.
+                                    phase_w.store(2, Ordering::Release);
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x1250, 0x1260, &test_enc_commit_prepared(0x1250, 0x1260, 102, "gid_b2b")),
+                                    );
+
+                                    // 3. Aborted 2PC tx 103 ('gid_abort') with uncommitted ADD COLUMN.
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x1300, 0x1310, &test_enc_begin_prepare(0x1300, 0x1330, 103, "gid_abort")),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x1310,
+                                            0x1320,
+                                            &test_enc_relation(None, 2002, "public", "s_2pc", &cols_aborted),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x1320, 0x1330, &test_enc_prepare(0x1300, 0x1330, 103, "gid_abort")),
+                                    );
+                                    let wait_start = Instant::now();
+                                    while abort_pre_w.load(Ordering::Acquire) == 0
+                                        && wait_start.elapsed() < Duration::from_secs(5)
+                                    {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x1340, 0x1350, &test_enc_rollback_prepared(0x1330, 0x1350, 103, "gid_abort")),
+                                    );
+                                    write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x1350, true));
+                                    std::thread::sleep(Duration::from_millis(150));
+                                    write_test_pg_msg(&mut s, b'c', &[]);
+                                    let _ = s.flush();
+                                    let _ = s.shutdown(std::net::Shutdown::Write);
+                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                                    let mut drain = [0u8; 256];
+                                    while let Ok(n) = s.read(&mut drain) {
+                                        if n == 0 {
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                } else if sql.starts_with("LOCK TABLE ") {
+                                    if sql.contains("s_stream") && cur_phase < 1 {
+                                        lock_before_w.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    if sql.contains("s_2pc") && cur_phase < 2 {
+                                        lock_before_w.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                                    write_test_pg_msg(&mut s, b'Z', b"T");
+                                } else if sql.starts_with("BEGIN") {
+                                    write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
+                                    write_test_pg_msg(&mut s, b'Z', b"T");
+                                } else if sql == "COMMIT" || sql == "ROLLBACK" {
+                                    let mut cc = sql.into_bytes();
+                                    cc.push(0);
+                                    write_test_pg_msg(&mut s, b'C', &cc);
+                                    write_test_pg_msg(&mut s, b'Z', b"I");
+                                } else if sql.contains("txid_current_snapshot()") {
+                                    send_test_pg_rows(
+                                        &mut s,
+                                        &["snap", "lsn"],
+                                        &[vec![Some("500:500:"), Some("0/1260")]],
+                                        "SELECT 1",
+                                    );
+                                } else if sql.contains("FROM pg_attribute") {
+                                    let is_s_stream = sql.contains("'s_stream'");
+                                    let is_attnum_only =
+                                        sql.contains("a.attnum::bigint") && !sql.contains("atttypid");
+                                    if is_s_stream {
+                                        if cur_phase < 1 {
+                                            s_stream_pre_w.fetch_add(1, Ordering::AcqRel);
+                                            if is_attnum_only {
+                                                send_test_pg_rows(
+                                                    &mut s,
+                                                    &["attname", "attnum"],
+                                                    &[
+                                                        vec![Some("id"), Some("1")],
+                                                        vec![Some("status"), Some("2")],
+                                                        vec![Some("note"), Some("3")],
+                                                    ],
+                                                    "SELECT",
+                                                );
+                                            } else {
+                                                send_test_pg_rows(
+                                                    &mut s,
+                                                    &["attname", "atttypid", "nullable", "atttypmod", "attnum", "attgenerated"],
+                                                    &[
+                                                        vec![Some("id"), Some("23"), Some("f"), Some("-1"), Some("1"), Some("")],
+                                                        vec![Some("status"), Some("25"), Some("t"), Some("-1"), Some("2"), Some("")],
+                                                        vec![Some("note"), Some("25"), Some("t"), Some("-1"), Some("3"), Some("")],
+                                                    ],
+                                                    "SELECT",
+                                                );
+                                            }
+                                        } else if is_attnum_only {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &["attname", "attnum"],
+                                                &[
+                                                    vec![Some("id"), Some("1")],
+                                                    vec![Some("note"), Some("3")],
+                                                    vec![Some("status"), Some("4")],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        } else {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &["attname", "atttypid", "nullable", "atttypmod", "attnum", "attgenerated"],
+                                                &[
+                                                    vec![Some("id"), Some("23"), Some("f"), Some("-1"), Some("1"), Some("")],
+                                                    vec![Some("note"), Some("25"), Some("t"), Some("-1"), Some("3"), Some("")],
+                                                    vec![Some("status"), Some("25"), Some("t"), Some("-1"), Some("4"), Some("")],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        }
+                                    } else if cur_phase < 2 {
+                                        s_2pc_pre_w.fetch_add(1, Ordering::AcqRel);
+                                        if is_attnum_only {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &["attname", "attnum"],
+                                                &[
+                                                    vec![Some("id"), Some("1")],
+                                                    vec![Some("status"), Some("2")],
+                                                    vec![Some("note"), Some("3")],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        } else {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &["attname", "atttypid", "nullable", "atttypmod", "attnum", "attgenerated"],
+                                                &[
+                                                    vec![Some("id"), Some("23"), Some("f"), Some("-1"), Some("1"), Some("")],
+                                                    vec![Some("status"), Some("25"), Some("t"), Some("-1"), Some("2"), Some("")],
+                                                    vec![Some("note"), Some("25"), Some("t"), Some("-1"), Some("3"), Some("")],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        }
+                                    } else {
+                                        if !is_attnum_only && s_2pc_pre_w.load(Ordering::Acquire) >= 2 {
+                                            abort_pre_w.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                        if is_attnum_only {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &["attname", "attnum"],
+                                                &[
+                                                    vec![Some("id"), Some("1")],
+                                                    vec![Some("note"), Some("3")],
+                                                    vec![Some("status"), Some("4")],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        } else {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &["attname", "atttypid", "nullable", "atttypmod", "attnum", "attgenerated"],
+                                                &[
+                                                    vec![Some("id"), Some("23"), Some("f"), Some("-1"), Some("1"), Some("")],
+                                                    vec![Some("note"), Some("25"), Some("t"), Some("-1"), Some("3"), Some("")],
+                                                    vec![Some("status"), Some("23"), Some("t"), Some("-1"), Some("4"), Some("")],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        }
+                                    }
+                                } else if sql.contains("relreplident") {
+                                    send_test_pg_rows(&mut s, &["relreplident"], &[vec![Some("d")]], "SELECT 1");
+                                } else if sql.contains("FROM pg_index") {
+                                    send_test_pg_rows(&mut s, &["attname"], &[vec![Some("id")]], "SELECT 1");
+                                } else if sql.contains("FROM pg_publication") {
+                                    send_test_pg_rows(&mut s, &["mid"], &[vec![Some("1:2:r:3")]], "SELECT 1");
+                                } else if sql.starts_with("COPY ") {
+                                    write_test_pg_msg(&mut s, b'H', &[0, 0, 0, 0, 0]);
+                                    if sql.contains("\"s_stream\"") {
+                                        write_test_pg_msg(&mut s, b'd', b"1\tpost\t\\N\n5\t\t\\N\n");
+                                    } else {
+                                        write_test_pg_msg(&mut s, b'd', b"1\tpost\t42\n5\t\t\\N\n");
+                                    }
+                                    write_test_pg_msg(&mut s, b'c', &[]);
+                                    write_test_pg_msg(&mut s, b'C', b"COPY 2\0");
+                                    write_test_pg_msg(&mut s, b'Z', b"T");
+                                } else {
+                                    write_test_pg_msg(&mut s, b'C', b"OK\0");
+                                    write_test_pg_msg(&mut s, b'Z', b"I");
+                                }
+                            }
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            "u",
+            "p",
+            "slot_s2pc_b2b",
+            "pub_s2pc_b2b",
+            dir.join("ck.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        cfg.pgoutput_proto_version = 4;
+        cfg.pgoutput_streaming = true;
+        cfg.pgoutput_two_phase = true;
+        cfg.flush_interval = Duration::from_millis(20);
+        let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_s2pc_b2b".into(),
+            publication_name: "pub_s2pc_b2b".into(),
+            snapshot_complete: true,
+            confirmed_flush_lsn: 0x1000,
+            ..PgMirrorCheckpoint::default()
+        };
+        for tbl in ["s_stream", "s_2pc"] {
+            let key = format!("public.{tbl}");
+            ck.tables.insert(
+                key.clone(),
+                PgMirroredTableMeta {
+                    schema: "public".into(),
+                    pg_table: tbl.into(),
+                    target_table: tbl.into(),
+                    pk_columns: vec!["id".into()],
+                    columns: vec![
+                        ("id".into(), 23, false),
+                        ("status".into(), 25, true),
+                        ("note".into(), 25, true),
+                    ],
+                    snapshot_completed: true,
+                    snapshot_rows: 2,
+                },
+            );
+            let mut ddl = PgTableColumnDdlState::default();
+            ddl.attnums.insert("id".into(), 1);
+            ddl.attnums.insert("status".into(), 2);
+            ddl.attnums.insert("note".into(), 3);
+            ck.table_column_ddl.insert(key, ddl);
+        }
+
+        let mut repl_conn = PgWireClient::connect(&runner.cfg, true).unwrap();
+        repl_conn
+            .start_replication_with_options(
+                "slot_s2pc_b2b",
+                0x1000,
+                "pub_s2pc_b2b",
+                4,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+        let shutdown = AtomicBool::new(false);
+        let lag_tracker = StreamingLagTracker::new(ck.confirmed_flush_lsn, ck.confirmed_flush_lsn);
+        let loop_res = runner.run_replication_loop(&mut repl_conn, &mut ck, &lag_tracker, &shutdown);
+        repl_conn.terminate();
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        // Expected clean CopyDone EOF after all 3 transactions completed.
+        assert!(
+            loop_res.as_ref().is_err_and(|e| e.to_string().contains("CopyDone")),
+            "expected clean CopyDone termination, got: {loop_res:?}"
+        );
+        assert_eq!(
+            lock_before_commit.load(Ordering::Acquire),
+            0,
+            "LOCK TABLE must never run while a streaming or prepared tx is still uncommitted"
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM `s_stream` FINAL WHERE `status` = 'x'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap(),
+            0,
+            "streamed pre-DROP update must not survive StreamCommit"
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM `s_stream` FINAL WHERE `status` = 'old'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap(),
+            0,
+            "streamed DROP+ADD must clear old values"
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM `s_stream` FINAL WHERE `note` = 'post'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query("SELECT `status` FROM `s_2pc` FINAL WHERE `id` = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap(),
+            42,
+            "2PC DROP text + ADD int must re-copy with Int64 column on CommitPrepared"
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM `s_2pc` FINAL WHERE `id` = 5 AND `status` IS NULL")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap(),
+            1
+        );
+        let s_2pc_cols: Vec<String> = db
+            .custom_tables()
+            .describe_table("s_2pc")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(
+            !s_2pc_cols.iter().any(|c| c == "aborted_col"),
+            "rolled-back 2PC ADD COLUMN must never mutate the destination: {s_2pc_cols:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_streaming_uncommitted_retype_defers_until_stream_commit() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pgcdc_stream_retype_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        sink.execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `o_stream` (\
+             `id` Int64, `amount` Int64, `note` Nullable(String), \
+             `_peerdb_version` Int64, `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)",
+        )
+        .unwrap();
+        let mut r5 = BTreeMap::new();
+        r5.insert("id".into(), JsonValue::Int(5));
+        r5.insert("amount".into(), JsonValue::Int(10));
+        r5.insert("note".into(), JsonValue::String(String::new()));
+        r5.insert("_peerdb_version".into(), JsonValue::Int(1));
+        r5.insert("_peerdb_is_deleted".into(), JsonValue::Int(0));
+        sink.insert_rows("o_stream", vec![r5], "seed-ostream").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
+        let uncommitted_checks = Arc::new(AtomicUsize::new(0));
+        let lock_before_commit = Arc::new(AtomicUsize::new(0));
+
+        let stop_bg = Arc::clone(&stop);
+        let committed_bg = Arc::clone(&committed);
+        let checks_bg = Arc::clone(&uncommitted_checks);
+        let lock_before_bg = Arc::clone(&lock_before_commit);
+
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                        let committed_w = Arc::clone(&committed_bg);
+                        let checks_w = Arc::clone(&checks_bg);
+                        let lock_before_w = Arc::clone(&lock_before_bg);
+                        workers.push(std::thread::spawn(move || {
+                            let mut len_buf = [0u8; 4];
+                            if s.read_exact(&mut len_buf).is_err() {
+                                return;
+                            }
+                            let startup_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut startup_body = vec![0u8; startup_len.saturating_sub(4)];
+                            if s.read_exact(&mut startup_body).is_err() {
+                                return;
+                            }
+                            write_test_pg_msg(&mut s, b'R', &0i32.to_be_bytes());
+                            write_test_pg_msg(&mut s, b'Z', b"I");
+
+                            loop {
+                                let mut hdr = [0u8; 5];
+                                if s.read_exact(&mut hdr).is_err() {
+                                    break;
+                                }
+                                let tag = hdr[0];
+                                let mlen =
+                                    u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                                let mut payload = vec![0u8; mlen.saturating_sub(4)];
+                                if !payload.is_empty() && s.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                if tag == b'X' {
+                                    break;
+                                }
+                                if tag != b'Q' {
+                                    continue;
+                                }
+                                let sql = std::str::from_utf8(&payload)
+                                    .unwrap()
+                                    .trim_end_matches('\0')
+                                    .to_string();
+                                let is_committed = committed_w.load(Ordering::Acquire);
+
+                                if sql.starts_with("START_REPLICATION") {
+                                    write_test_pg_msg(&mut s, b'W', &[0, 0, 0]);
+                                    let cols_i4 = [
+                                        (true, "id", 23u32, -1i32),
+                                        (false, "amount", 23, -1),
+                                        (false, "note", 25, -1),
+                                    ];
+                                    let cols_i8 = [
+                                        (true, "id", 23u32, -1i32),
+                                        (false, "amount", 20, -1),
+                                        (false, "note", 25, -1),
+                                    ];
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x2100, 0x2110, &test_enc_stream_start(201, true)),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x2110,
+                                            0x2120,
+                                            &test_enc_relation(Some(201), 3001, "public", "o_stream", &cols_i4),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x2120,
+                                            0x2130,
+                                            &test_enc_update(Some(201), 3001, &[Some("5"), Some("77"), Some("")]),
+                                        ),
+                                    );
+                                    // Uncommitted ALTER COLUMN amount TYPE bigint USING amount * 100.
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x2130,
+                                            0x2140,
+                                            &test_enc_relation(Some(201), 3001, "public", "o_stream", &cols_i8),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x2140,
+                                            0x2150,
+                                            &test_enc_update(Some(201), 3001, &[Some("5"), Some("7700"), Some("post")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x2150, 0x2160, b"E"),
+                                    );
+                                    let wait_start = Instant::now();
+                                    while checks_w.load(Ordering::Acquire) < 2
+                                        && wait_start.elapsed() < Duration::from_secs(5)
+                                    {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    committed_w.store(true, Ordering::Release);
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x2160, 0x2180, &test_enc_stream_commit(201, 0x2160, 0x2180)),
+                                    );
+                                    write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x2180, true));
+                                    std::thread::sleep(Duration::from_millis(150));
+                                    write_test_pg_msg(&mut s, b'c', &[]);
+                                    let _ = s.flush();
+                                    let _ = s.shutdown(std::net::Shutdown::Write);
+                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                                    let mut drain = [0u8; 256];
+                                    while let Ok(n) = s.read(&mut drain) {
+                                        if n == 0 {
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                } else if sql.starts_with("LOCK TABLE ") {
+                                    if !is_committed {
+                                        lock_before_w.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                                    write_test_pg_msg(&mut s, b'Z', b"T");
+                                } else if sql.starts_with("BEGIN") {
+                                    write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
+                                    write_test_pg_msg(&mut s, b'Z', b"T");
+                                } else if sql == "COMMIT" || sql == "ROLLBACK" {
+                                    let mut cc = sql.into_bytes();
+                                    cc.push(0);
+                                    write_test_pg_msg(&mut s, b'C', &cc);
+                                    write_test_pg_msg(&mut s, b'Z', b"I");
+                                } else if sql.contains("txid_current_snapshot()") {
+                                    send_test_pg_rows(
+                                        &mut s,
+                                        &["snap", "lsn"],
+                                        &[vec![Some("500:500:"), Some("0/2180")]],
+                                        "SELECT 1",
+                                    );
+                                } else if sql.contains("FROM pg_attribute") {
+                                    let is_attnum_only =
+                                        sql.contains("a.attnum::bigint") && !sql.contains("atttypid");
+                                    if !is_committed {
+                                        checks_w.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    let amt_oid = if is_committed { "20" } else { "23" };
+                                    if is_attnum_only {
+                                        send_test_pg_rows(
+                                            &mut s,
+                                            &["attname", "attnum"],
+                                            &[
+                                                vec![Some("id"), Some("1")],
+                                                vec![Some("amount"), Some("2")],
+                                                vec![Some("note"), Some("3")],
+                                            ],
+                                            "SELECT",
+                                        );
+                                    } else {
+                                        send_test_pg_rows(
+                                            &mut s,
+                                            &["attname", "atttypid", "nullable", "atttypmod", "attnum", "attgenerated"],
+                                            &[
+                                                vec![Some("id"), Some("23"), Some("f"), Some("-1"), Some("1"), Some("")],
+                                                vec![Some("amount"), Some(amt_oid), Some("t"), Some("-1"), Some("2"), Some("")],
+                                                vec![Some("note"), Some("25"), Some("t"), Some("-1"), Some("3"), Some("")],
+                                            ],
+                                            "SELECT",
+                                        );
+                                    }
+                                } else if sql.contains("relreplident") {
+                                    send_test_pg_rows(&mut s, &["relreplident"], &[vec![Some("d")]], "SELECT 1");
+                                } else if sql.contains("FROM pg_index") {
+                                    send_test_pg_rows(&mut s, &["attname"], &[vec![Some("id")]], "SELECT 1");
+                                } else if sql.contains("FROM pg_publication") {
+                                    send_test_pg_rows(&mut s, &["mid"], &[vec![Some("1:2:r:3")]], "SELECT 1");
+                                } else if sql.starts_with("COPY ") {
+                                    write_test_pg_msg(&mut s, b'H', &[0, 0, 0, 0, 0]);
+                                    write_test_pg_msg(&mut s, b'd', b"5\t7700\tpost\n");
+                                    write_test_pg_msg(&mut s, b'c', &[]);
+                                    write_test_pg_msg(&mut s, b'C', b"COPY 1\0");
+                                    write_test_pg_msg(&mut s, b'Z', b"T");
+                                } else {
+                                    write_test_pg_msg(&mut s, b'C', b"OK\0");
+                                    write_test_pg_msg(&mut s, b'Z', b"I");
+                                }
+                            }
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            "u",
+            "p",
+            "slot_stream_retype",
+            "pub_stream_retype",
+            dir.join("ck.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        cfg.pgoutput_proto_version = 4;
+        cfg.pgoutput_streaming = true;
+        cfg.flush_interval = Duration::from_millis(20);
+        let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_stream_retype".into(),
+            publication_name: "pub_stream_retype".into(),
+            snapshot_complete: true,
+            confirmed_flush_lsn: 0x2000,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.o_stream".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "o_stream".into(),
+                target_table: "o_stream".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![
+                    ("id".into(), 23, false),
+                    ("amount".into(), 23, true),
+                    ("note".into(), 25, true),
+                ],
+                snapshot_completed: true,
+                snapshot_rows: 1,
+            },
+        );
+        let mut ddl = PgTableColumnDdlState::default();
+        ddl.attnums.insert("id".into(), 1);
+        ddl.attnums.insert("amount".into(), 2);
+        ddl.attnums.insert("note".into(), 3);
+        ck.table_column_ddl.insert("public.o_stream".into(), ddl);
+
+        let mut repl_conn = PgWireClient::connect(&runner.cfg, true).unwrap();
+        repl_conn
+            .start_replication_with_options(
+                "slot_stream_retype",
+                0x2000,
+                "pub_stream_retype",
+                4,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+        let shutdown = AtomicBool::new(false);
+        let lag_tracker = StreamingLagTracker::new(ck.confirmed_flush_lsn, ck.confirmed_flush_lsn);
+        let loop_res = runner.run_replication_loop(&mut repl_conn, &mut ck, &lag_tracker, &shutdown);
+        repl_conn.terminate();
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(
+            loop_res.as_ref().is_err_and(|e| e.to_string().contains("CopyDone")),
+            "expected clean CopyDone termination, got: {loop_res:?}"
+        );
+        assert_eq!(
+            lock_before_commit.load(Ordering::Acquire),
+            0,
+            "LOCK TABLE must not execute while the streamed retype transaction is uncommitted"
+        );
+        assert_eq!(
+            db.query("SELECT `amount` FROM `o_stream` FINAL WHERE `id` = 5")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap(),
+            7700,
+            "streamed retype must reconcile to 7700 on StreamCommit without applying pre-ALTER 77"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_enc_begin(final_lsn: u64, xid: u32) -> Vec<u8> {
+        let mut b = vec![b'B'];
+        b.extend_from_slice(&final_lsn.to_be_bytes());
+        b.extend_from_slice(&1000i64.to_be_bytes());
+        b.extend_from_slice(&xid.to_be_bytes());
+        b
+    }
+
+    fn test_enc_commit(commit_lsn: u64, end_lsn: u64) -> Vec<u8> {
+        let mut b = vec![b'C', 0];
+        b.extend_from_slice(&commit_lsn.to_be_bytes());
+        b.extend_from_slice(&end_lsn.to_be_bytes());
+        b.extend_from_slice(&1000i64.to_be_bytes());
+        b
+    }
+
+    /// Regression test: when live `pg_attribute` is ahead of the WAL decode position because a
+    /// later transaction committed `RENAME COLUMN` or `DROP COLUMN`, `StreamCommit` Step B must
+    /// NOT apply that RENAME/DROP early. Otherwise (1) a spilled streamed transaction with no DDL
+    /// fails closed, and (2) an intervening pre-DDL transaction decoded with the cached global
+    /// `relations` writes the old column name after the destination was already renamed/dropped.
+    #[test]
+    fn test_stream_commit_ignores_ahead_live_rename_and_drop_for_later_tx_and_spill() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pgcdc_stream_ahead_ddl_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        for tbl in ["t_ren", "t_drop"] {
+            sink.execute_ddl(&format!(
+                "CREATE TABLE IF NOT EXISTS `{tbl}` (\
+                 `id` Int64, `y` Nullable(String), `note` Nullable(String), \
+                 `_peerdb_version` Int64, `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+                 ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)"
+            ))
+            .unwrap();
+            let mut seed_rows = Vec::new();
+            for id in 1..=3 {
+                let mut r = BTreeMap::new();
+                r.insert("id".into(), JsonValue::Int(id));
+                r.insert("y".into(), JsonValue::String(format!("init{id}")));
+                r.insert("note".into(), JsonValue::String(String::new()));
+                r.insert("_peerdb_version".into(), JsonValue::Int(1));
+                r.insert("_peerdb_is_deleted".into(), JsonValue::Int(0));
+                seed_rows.push(r);
+            }
+            sink.insert_rows(tbl, seed_rows, &format!("seed-{tbl}"))
+                .unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                        workers.push(std::thread::spawn(move || {
+                            let mut len_buf = [0u8; 4];
+                            if s.read_exact(&mut len_buf).is_err() {
+                                return;
+                            }
+                            let startup_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut startup_body = vec![0u8; startup_len.saturating_sub(4)];
+                            if s.read_exact(&mut startup_body).is_err() {
+                                return;
+                            }
+                            write_test_pg_msg(&mut s, b'R', &0i32.to_be_bytes());
+                            write_test_pg_msg(&mut s, b'Z', b"I");
+
+                            loop {
+                                let mut hdr = [0u8; 5];
+                                if s.read_exact(&mut hdr).is_err() {
+                                    break;
+                                }
+                                let tag = hdr[0];
+                                let mlen =
+                                    u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                                let mut payload = vec![0u8; mlen.saturating_sub(4)];
+                                if !payload.is_empty() && s.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                if tag == b'X' {
+                                    break;
+                                }
+                                if tag != b'Q' {
+                                    continue;
+                                }
+                                let sql = std::str::from_utf8(&payload)
+                                    .unwrap()
+                                    .trim_end_matches('\0')
+                                    .to_string();
+
+                                if sql.starts_with("START_REPLICATION") {
+                                    write_test_pg_msg(&mut s, b'W', &[0, 0, 0]);
+                                    let cols_old = [
+                                        (true, "id", 23u32, -1i32),
+                                        (false, "y", 25, -1),
+                                        (false, "note", 25, -1),
+                                    ];
+                                    let cols_ren = [
+                                        (true, "id", 23u32, -1i32),
+                                        (false, "z", 25, -1),
+                                        (false, "note", 25, -1),
+                                    ];
+                                    let cols_drop = [
+                                        (true, "id", 23u32, -1i32),
+                                        (false, "note", 25, -1),
+                                    ];
+
+                                    // 1. Streamed T1 (xid 301) touches t_ren and t_drop (DML only,
+                                    //    spills to disk because tx_spill_threshold_bytes = Some(1)).
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x3100, 0x3110, &test_enc_stream_start(301, true)),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x3110,
+                                            0x3120,
+                                            &test_enc_relation(Some(301), 4001, "public", "t_ren", &cols_old),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x3120,
+                                            0x3130,
+                                            &test_enc_update(Some(301), 4001, &[Some("1"), Some("from_t1"), Some("n1")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x3130,
+                                            0x3140,
+                                            &test_enc_relation(Some(301), 4002, "public", "t_drop", &cols_old),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x3140,
+                                            0x3150,
+                                            &test_enc_update(Some(301), 4002, &[Some("1"), Some("stale_t1"), Some("n1")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x3150, 0x3160, b"E"),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x3160, 0x3180, &test_enc_stream_commit(301, 0x3160, 0x3180)),
+                                    );
+
+                                    // 2. Intervening Tx (xid 302) commits DML on t_ren and t_drop
+                                    //    WITHOUT a new Relation message (reuses cached relations
+                                    //    with column `y`).
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x3180, 0x3190, &test_enc_begin(0x31c0, 302)),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x3190,
+                                            0x31a0,
+                                            &test_enc_update(None, 4001, &[Some("2"), Some("from_tx"), Some("n2")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x31a0,
+                                            0x31b0,
+                                            &test_enc_update(None, 4002, &[Some("2"), Some("stale_tx"), Some("n2")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x31b0, 0x31c0, &test_enc_commit(0x31b0, 0x31c0)),
+                                    );
+
+                                    // 3. Later T2 (xid 303) commits RENAME y->z on t_ren and
+                                    //    DROP COLUMN y on t_drop with their post-DDL Relations.
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x31c0, 0x31d0, &test_enc_begin(0x3230, 303)),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x31d0,
+                                            0x31e0,
+                                            &test_enc_relation(None, 4001, "public", "t_ren", &cols_ren),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x31e0,
+                                            0x31f0,
+                                            &test_enc_update(None, 4001, &[Some("3"), Some("from_t2"), Some("n3")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x31f0,
+                                            0x3200,
+                                            &test_enc_relation(None, 4002, "public", "t_drop", &cols_drop),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(
+                                            0x3200,
+                                            0x3210,
+                                            &test_enc_update(None, 4002, &[Some("3"), Some("n3")]),
+                                        ),
+                                    );
+                                    write_test_pg_msg(
+                                        &mut s,
+                                        b'd',
+                                        &test_pg_xlog(0x3210, 0x3230, &test_enc_commit(0x3210, 0x3230)),
+                                    );
+
+                                    write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x3230, true));
+                                    std::thread::sleep(Duration::from_millis(150));
+                                    write_test_pg_msg(&mut s, b'c', &[]);
+                                    let _ = s.flush();
+                                    let _ = s.shutdown(std::net::Shutdown::Write);
+                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                                    let mut drain = [0u8; 256];
+                                    while let Ok(n) = s.read(&mut drain) {
+                                        if n == 0 {
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                } else if sql.contains("FROM pg_attribute") {
+                                    // Live catalog is ALREADY ahead of the WAL decode position:
+                                    // t_ren already has `z` (attnum 2) and t_drop already dropped `y`.
+                                    let is_t_ren = sql.contains("'t_ren'");
+                                    let is_attnum_only =
+                                        sql.contains("a.attnum::bigint") && !sql.contains("atttypid");
+                                    if is_t_ren {
+                                        if is_attnum_only {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &["attname", "attnum"],
+                                                &[
+                                                    vec![Some("id"), Some("1")],
+                                                    vec![Some("z"), Some("2")],
+                                                    vec![Some("note"), Some("3")],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        } else {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &["attname", "atttypid", "nullable", "atttypmod", "attnum", "attgenerated"],
+                                                &[
+                                                    vec![Some("id"), Some("23"), Some("f"), Some("-1"), Some("1"), Some("")],
+                                                    vec![Some("z"), Some("25"), Some("t"), Some("-1"), Some("2"), Some("")],
+                                                    vec![Some("note"), Some("25"), Some("t"), Some("-1"), Some("3"), Some("")],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        }
+                                    } else if is_attnum_only {
+                                        send_test_pg_rows(
+                                            &mut s,
+                                            &["attname", "attnum"],
+                                            &[
+                                                vec![Some("id"), Some("1")],
+                                                vec![Some("note"), Some("3")],
+                                            ],
+                                            "SELECT",
+                                        );
+                                    } else {
+                                        send_test_pg_rows(
+                                            &mut s,
+                                            &["attname", "atttypid", "nullable", "atttypmod", "attnum", "attgenerated"],
+                                            &[
+                                                vec![Some("id"), Some("23"), Some("f"), Some("-1"), Some("1"), Some("")],
+                                                vec![Some("note"), Some("25"), Some("t"), Some("-1"), Some("3"), Some("")],
+                                            ],
+                                            "SELECT",
+                                        );
+                                    }
+                                } else if sql.contains("FROM pg_publication") {
+                                    send_test_pg_rows(&mut s, &["mid"], &[vec![Some("1:2:r:3")]], "SELECT 1");
+                                } else {
+                                    write_test_pg_msg(&mut s, b'C', b"OK\0");
+                                    write_test_pg_msg(&mut s, b'Z', b"I");
+                                }
+                            }
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            "u",
+            "p",
+            "slot_ahead_ddl",
+            "pub_ahead_ddl",
+            dir.join("ck.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        cfg.pgoutput_proto_version = 4;
+        cfg.pgoutput_streaming = true;
+        cfg.tx_spill_threshold_bytes = Some(1);
+        cfg.flush_interval = Duration::from_millis(20);
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_ahead_ddl".into(),
+            publication_name: "pub_ahead_ddl".into(),
+            snapshot_complete: true,
+            confirmed_flush_lsn: 0x3000,
+            ..PgMirrorCheckpoint::default()
+        };
+        for tbl in ["t_ren", "t_drop"] {
+            let key = format!("public.{tbl}");
+            ck.tables.insert(
+                key.clone(),
+                PgMirroredTableMeta {
+                    schema: "public".into(),
+                    pg_table: tbl.into(),
+                    target_table: tbl.into(),
+                    pk_columns: vec!["id".into()],
+                    columns: vec![
+                        ("id".into(), 23, false),
+                        ("y".into(), 25, true),
+                        ("note".into(), 25, true),
+                    ],
+                    snapshot_completed: true,
+                    snapshot_rows: 3,
+                },
+            );
+            let mut ddl = PgTableColumnDdlState::default();
+            ddl.attnums.insert("id".into(), 1);
+            ddl.attnums.insert("y".into(), 2);
+            ddl.attnums.insert("note".into(), 3);
+            ck.table_column_ddl.insert(key, ddl);
+        }
+
+        let mut repl_conn = PgWireClient::connect(&runner.cfg, true).unwrap();
+        repl_conn
+            .start_replication_with_options(
+                "slot_ahead_ddl",
+                0x3000,
+                "pub_ahead_ddl",
+                4,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+        let shutdown = AtomicBool::new(false);
+        let lag_tracker = StreamingLagTracker::new(ck.confirmed_flush_lsn, ck.confirmed_flush_lsn);
+        let loop_res = runner.run_replication_loop(&mut repl_conn, &mut ck, &lag_tracker, &shutdown);
+        repl_conn.terminate();
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(
+            loop_res.as_ref().is_err_and(|e| e.to_string().contains("CopyDone")),
+            "spilled streamed tx followed by ahead-of-WAL RENAME/DROP must complete cleanly, got: {loop_res:?}"
+        );
+        assert!(
+            runner.metrics().tx_spills_total.load(Ordering::Acquire) >= 1,
+            "streamed T1 must have spilled to disk"
+        );
+
+        let ren_cols: Vec<String> = db
+            .custom_tables()
+            .describe_table("t_ren")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(
+            ren_cols.iter().any(|c| c == "z") && !ren_cols.iter().any(|c| c == "y"),
+            "t_ren must have renamed column z and no y: {ren_cols:?}"
+        );
+        assert_eq!(
+            db.query("SELECT `z` FROM `t_ren` FINAL WHERE `id` = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_str(),
+            Some("from_t1"),
+            "spilled T1 row must survive later RENAME y->z"
+        );
+        assert_eq!(
+            db.query("SELECT `z` FROM `t_ren` FINAL WHERE `id` = 2")
+                .unwrap()
+                .rows[0][0]
+                .as_str(),
+            Some("from_tx"),
+            "intervening pre-RENAME Tx update must land under z after T2's Relation renames y->z"
+        );
+        assert_eq!(
+            db.query("SELECT `z` FROM `t_ren` FINAL WHERE `id` = 3")
+                .unwrap()
+                .rows[0][0]
+                .as_str(),
+            Some("from_t2"),
+            "post-RENAME T2 update must land under z"
+        );
+
+        let drop_cols: Vec<String> = db
+            .custom_tables()
+            .describe_table("t_drop")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(
+            !drop_cols.iter().any(|c| c == "y"),
+            "t_drop must have dropped column y at T2's Relation: {drop_cols:?}"
+        );
+        for (id, expected_note) in [(1, "n1"), (2, "n2"), (3, "n3")] {
+            assert_eq!(
+                db.query(&format!("SELECT `note` FROM `t_drop` FINAL WHERE `id` = {id}"))
+                    .unwrap()
+                    .rows[0][0]
+                    .as_str(),
+                Some(expected_note)
+            );
+        }
+        // Re-adding `y` on the destination must reveal zero leaked undeclared `"y"` keys from Tx.
+        sink.execute_ddl("ALTER TABLE `t_drop` ADD COLUMN `y` Nullable(String)")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM `t_drop` FINAL WHERE `y` IS NOT NULL")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap(),
+            0,
+            "intervening pre-DROP Tx must not leak undeclared y keys after T2 drops y"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_backfill_lock_failure_preserves_prior_attnum_for_drop_readd_retry() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pgcdc_lock_retry_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        sink.execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `items_lock_retry` (\
+             `id` Int64, `status` Nullable(String), `note` Nullable(String), \
+             `_peerdb_version` Int64, `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)",
+        )
+        .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut len_buf = [0u8; 4];
+            s.read_exact(&mut len_buf).unwrap();
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup_body = vec![0u8; startup_len - 4];
+            s.read_exact(&mut startup_body).unwrap();
+            write_test_pg_msg(&mut s, b'R', &0i32.to_be_bytes());
+            write_test_pg_msg(&mut s, b'Z', b"I");
+
+            let live_cols: &[MockPgCol] = &[
+                ("id", "23", "f", "-1", "1"),
+                ("note", "25", "t", "-1", "3"),
+                // Same-name DROP COLUMN status (text, attnum 2) + ADD COLUMN status int4 (attnum 4).
+                ("status", "23", "t", "-1", "4"),
+            ];
+            let mut lock_attempts = 0usize;
+            loop {
+                let mut hdr = [0u8; 5];
+                if s.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let tag = hdr[0];
+                let mlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut payload = vec![0u8; mlen - 4];
+                if !payload.is_empty() && s.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if tag == b'X' {
+                    break;
+                }
+                if tag != b'Q' {
+                    continue;
+                }
+                let sql = std::str::from_utf8(&payload)
+                    .unwrap()
+                    .trim_end_matches('\0')
+                    .to_string();
+
+                if sql.starts_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ") {
+                    write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
+                    write_test_pg_msg(&mut s, b'Z', b"T");
+                } else if sql.starts_with("LOCK TABLE ") {
+                    lock_attempts += 1;
+                    if lock_attempts == 1 {
+                        write_test_pg_msg(
+                            &mut s,
+                            b'E',
+                            b"SERROR\0C55P03\0Mcanceling statement due to lock timeout\0\0",
+                        );
+                        write_test_pg_msg(&mut s, b'Z', b"E");
+                    } else {
+                        write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                        write_test_pg_msg(&mut s, b'Z', b"T");
+                    }
+                } else if sql.contains("txid_current_snapshot()") {
+                    send_test_pg_rows(
+                        &mut s,
+                        &["snap", "lsn"],
+                        &[vec![Some("100:100:"), Some("0/200")]],
+                        "SELECT 1",
+                    );
+                } else if sql.contains("FROM pg_attribute") {
+                    let rows: Vec<Vec<Option<&str>>> = live_cols
+                        .iter()
+                        .map(|(n, oid, nullable, tm, an)| {
+                            vec![Some(*n), Some(*oid), Some(*nullable), Some(*tm), Some(*an), Some("")]
+                        })
+                        .collect();
+                    send_test_pg_rows(
+                        &mut s,
+                        &[
+                            "attname",
+                            "atttypid",
+                            "nullable",
+                            "atttypmod",
+                            "attnum",
+                            "attgenerated",
+                        ],
+                        &rows,
+                        "SELECT",
+                    );
+                } else if sql.contains("relreplident") {
+                    send_test_pg_rows(&mut s, &["relreplident"], &[vec![Some("d")]], "SELECT 1");
+                } else if sql.contains("FROM pg_index") {
+                    send_test_pg_rows(&mut s, &["attname"], &[vec![Some("id")]], "SELECT 1");
+                } else if sql.contains("FROM pg_publication") {
+                    send_test_pg_rows(&mut s, &["mid"], &[vec![Some("1:2:r:3")]], "SELECT 1");
+                } else if sql.starts_with("COPY ") {
+                    write_test_pg_msg(&mut s, b'H', &[0, 0, 0, 0, 0]);
+                    write_test_pg_msg(&mut s, b'd', b"1\tafter_retry\t99\n");
+                    write_test_pg_msg(&mut s, b'c', &[]);
+                    write_test_pg_msg(&mut s, b'C', b"COPY 1\0");
+                    write_test_pg_msg(&mut s, b'Z', b"T");
+                } else if sql == "COMMIT" || sql == "ROLLBACK" {
+                    let mut cc = sql.into_bytes();
+                    cc.push(0);
+                    write_test_pg_msg(&mut s, b'C', &cc);
+                    write_test_pg_msg(&mut s, b'Z', b"I");
+                } else {
+                    write_test_pg_msg(&mut s, b'C', b"OK\0");
+                    write_test_pg_msg(&mut s, b'Z', b"I");
+                }
+            }
+            assert_eq!(lock_attempts, 2, "expected initial LOCK failure and clean retry");
+        });
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            "u",
+            "p",
+            "slot_lock_retry",
+            "pub_lock_retry",
+            dir.join("ck.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        let runner = PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_lock_retry".into(),
+            publication_name: "pub_lock_retry".into(),
+            confirmed_flush_lsn: 0x100,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.items_lock_retry".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "items_lock_retry".into(),
+                target_table: "items_lock_retry".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![
+                    ("id".into(), 23, false),
+                    ("status".into(), 25, true),
+                    ("note".into(), 25, true),
+                ],
+                snapshot_completed: true,
+                snapshot_rows: 1,
+            },
+        );
+        let mut init_ddl = PgTableColumnDdlState::default();
+        init_ddl.attnums.insert("id".into(), 1);
+        init_ddl.attnums.insert("status".into(), 2);
+        init_ddl.attnums.insert("note".into(), 3);
+        ck.table_column_ddl
+            .insert("public.items_lock_retry".into(), init_ddl);
+
+        let mut sql_conn = PgWireClient::connect(&runner.cfg, false).unwrap();
+        let shutdown = AtomicBool::new(false);
+
+        let err = runner
+            .backfill_table_consistent_inner(
+                &mut sql_conn,
+                "public",
+                "items_lock_retry",
+                1,
+                &mut ck,
+                &shutdown,
+                None,
+                false,
+            )
+            .expect_err("first attempt must fail on LOCK TABLE timeout");
+        assert!(
+            err.to_string().contains("lock timeout"),
+            "unexpected LOCK failure error: {err}"
+        );
+        assert_eq!(
+            ck.table_column_ddl
+                .get("public.items_lock_retry")
+                .and_then(|d| d.attnums.get("status"))
+                .copied(),
+            Some(2),
+            "pre-copy checkpoint save must NOT overwrite tracked prior attnum before snapshot DDL"
+        );
+
+        let (copied, _) = runner
+            .backfill_table_consistent_inner(
+                &mut sql_conn,
+                "public",
+                "items_lock_retry",
+                2,
+                &mut ck,
+                &shutdown,
+                None,
+                false,
+            )
+            .expect("retry after LOCK failure must drop+readd status (text -> int4) instead of failing with incompatible column type change");
+        sql_conn.terminate();
+        server.join().unwrap();
+
+        assert_eq!(copied, 1);
+        assert_eq!(
+            db.query("SELECT `status` FROM `items_lock_retry` FINAL WHERE `id` = 1")
+                .unwrap()
+                .rows[0][0],
+            JsonValue::Int(99)
+        );
+        assert_eq!(
+            ck.table_column_ddl
+                .get("public.items_lock_retry")
+                .and_then(|d| d.attnums.get("status"))
+                .copied(),
+            Some(4),
+            "post-copy checkpoint update must record the new snapshot attnum"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_backfill_spill_guard_prevents_pre_snapshot_readd_and_preserves_doc_suffix() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pgcdc_spill_readd_guard_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        sink.execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `items_spill_guard` (\
+             `id` Int64, `note` Nullable(String), \
+             `_peerdb_version` Int64, `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)",
+        )
+        .unwrap();
+        sink.execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `items_spill_drop` (\
+             `id` Int64, `gone` Nullable(String), \
+             `_peerdb_version` Int64, `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)",
+        )
+        .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut len_buf = [0u8; 4];
+            s.read_exact(&mut len_buf).unwrap();
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup_body = vec![0u8; startup_len - 4];
+            s.read_exact(&mut startup_body).unwrap();
+            write_test_pg_msg(&mut s, b'R', &0i32.to_be_bytes());
+            write_test_pg_msg(&mut s, b'Z', b"I");
+
+            let readd_cols: &[MockPgCol] = &[
+                ("id", "23", "f", "-1", "1"),
+                ("note", "25", "t", "-1", "2"),
+                ("retired_col", "25", "t", "-1", "3"),
+            ];
+            let drop_cols: &[MockPgCol] = &[("id", "23", "f", "-1", "1")];
+
+            loop {
+                let mut hdr = [0u8; 5];
+                if s.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let tag = hdr[0];
+                let mlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut payload = vec![0u8; mlen - 4];
+                if !payload.is_empty() && s.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if tag == b'X' {
+                    break;
+                }
+                if tag != b'Q' {
+                    continue;
+                }
+                let sql = std::str::from_utf8(&payload)
+                    .unwrap()
+                    .trim_end_matches('\0')
+                    .to_string();
+
+                if sql.starts_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ") {
+                    write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
+                    write_test_pg_msg(&mut s, b'Z', b"T");
+                } else if sql.starts_with("LOCK TABLE ") {
+                    write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                    write_test_pg_msg(&mut s, b'Z', b"T");
+                } else if sql.contains("txid_current_snapshot()") {
+                    send_test_pg_rows(
+                        &mut s,
+                        &["snap", "lsn"],
+                        &[vec![Some("100:100:"), Some("0/200")]],
+                        "SELECT 1",
+                    );
+                } else if sql.contains("FROM pg_attribute") {
+                    let src = if sql.contains("items_spill_drop") {
+                        drop_cols
+                    } else {
+                        readd_cols
+                    };
+                    let rows: Vec<Vec<Option<&str>>> = src
+                        .iter()
+                        .map(|(n, oid, nullable, tm, an)| {
+                            vec![Some(*n), Some(*oid), Some(*nullable), Some(*tm), Some(*an), Some("")]
+                        })
+                        .collect();
+                    send_test_pg_rows(
+                        &mut s,
+                        &[
+                            "attname",
+                            "atttypid",
+                            "nullable",
+                            "atttypmod",
+                            "attnum",
+                            "attgenerated",
+                        ],
+                        &rows,
+                        "SELECT",
+                    );
+                } else if sql.contains("relreplident") {
+                    send_test_pg_rows(&mut s, &["relreplident"], &[vec![Some("d")]], "SELECT 1");
+                } else if sql.contains("FROM pg_index") {
+                    send_test_pg_rows(&mut s, &["attname"], &[vec![Some("id")]], "SELECT 1");
+                } else if sql.contains("FROM pg_publication") {
+                    send_test_pg_rows(&mut s, &["mid"], &[vec![Some("1:2:r:3")]], "SELECT 1");
+                } else if sql == "COMMIT" || sql == "ROLLBACK" {
+                    let mut cc = sql.into_bytes();
+                    cc.push(0);
+                    write_test_pg_msg(&mut s, b'C', &cc);
+                    write_test_pg_msg(&mut s, b'Z', b"I");
+                } else {
+                    write_test_pg_msg(&mut s, b'C', b"OK\0");
+                    write_test_pg_msg(&mut s, b'Z', b"I");
+                }
+            }
+        });
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            "u",
+            "p",
+            "slot_spill_guard",
+            "pub_spill_guard",
+            dir.join("ck.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        let runner = PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_spill_guard".into(),
+            publication_name: "pub_spill_guard".into(),
+            confirmed_flush_lsn: 0x100,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.items_spill_guard".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "items_spill_guard".into(),
+                target_table: "items_spill_guard".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![("id".into(), 23, false), ("note".into(), 25, true)],
+                snapshot_completed: true,
+                snapshot_rows: 1,
+            },
+        );
+        let mut ddl_readd = PgTableColumnDdlState::default();
+        ddl_readd.attnums.insert("id".into(), 1);
+        ddl_readd.attnums.insert("note".into(), 2);
+        ddl_readd.retired_columns.insert("retired_col".into(), 25);
+        ck.table_column_ddl
+            .insert("public.items_spill_guard".into(), ddl_readd);
+
+        ck.tables.insert(
+            "public.items_spill_drop".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "items_spill_drop".into(),
+                target_table: "items_spill_drop".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![("id".into(), 23, false), ("gone".into(), 25, true)],
+                snapshot_completed: true,
+                snapshot_rows: 1,
+            },
+        );
+
+        let mut sql_conn = PgWireClient::connect(&runner.cfg, false).unwrap();
+        let shutdown = AtomicBool::new(false);
+
+        // 1. Re-ADD of retired column under in-flight spill must fail closed WITHOUT adding the column.
+        let err_readd = runner
+            .backfill_table_consistent_inner(
+                &mut sql_conn,
+                "public",
+                "items_spill_guard",
+                1,
+                &mut ck,
+                &shutdown,
+                None,
+                true,
+            )
+            .expect_err("re-ADD of retired column with spilled rows in flight must fail closed");
+        let err_readd_msg = err_readd.to_string();
+        assert!(
+            err_readd_msg.contains("was NOT re-added on the target")
+                && err_readd_msg.contains("(see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"),
+            "unexpected re-ADD spill guard error: {err_readd_msg}"
+        );
+        let cols_readd: Vec<String> = db
+            .custom_tables()
+            .describe_table("items_spill_guard")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(
+            !cols_readd.iter().any(|c| c == "retired_col"),
+            "retired_col must NOT be prematurely re-added on target when spill guard triggers: {cols_readd:?}"
+        );
+
+        // 2. DROP COLUMN under in-flight spill must fail closed WITH doc suffix and WITHOUT dropping the column.
+        let err_drop = runner
+            .backfill_table_consistent_inner(
+                &mut sql_conn,
+                "public",
+                "items_spill_drop",
+                1,
+                &mut ck,
+                &shutdown,
+                None,
+                true,
+            )
+            .expect_err("DROP COLUMN with spilled rows in flight must fail closed");
+        let err_drop_msg = err_drop.to_string();
+        assert!(
+            err_drop_msg.contains("were NOT dropped on the target")
+                && err_drop_msg.contains("(see docs/guides/postgresql-cdc.md#rebuild-with-a-replacement-slot)"),
+            "unexpected DROP spill guard error: {err_drop_msg}"
+        );
+        let cols_drop: Vec<String> = db
+            .custom_tables()
+            .describe_table("items_spill_drop")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(
+            cols_drop.iter().any(|c| c == "gone"),
+            "gone column must remain on target when DROP spill guard triggers: {cols_drop:?}"
+        );
+
+        sql_conn.terminate();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_enc_insert(subxid: Option<u32>, rel_id: u32, vals: &[Option<&str>]) -> Vec<u8> {
+        let mut b = vec![b'I'];
+        if let Some(sx) = subxid {
+            b.extend_from_slice(&sx.to_be_bytes());
+        }
+        b.extend_from_slice(&rel_id.to_be_bytes());
+        b.push(b'N');
+        b.extend_from_slice(&(vals.len() as u16).to_be_bytes());
+        for v in vals {
+            match v {
+                None => b.push(b'n'),
+                Some(s) => {
+                    b.push(b't');
+                    b.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                    b.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+        b
+    }
+
+    fn test_enc_update_with_toast(
+        subxid: Option<u32>,
+        rel_id: u32,
+        vals: &[PgTupleCol],
+    ) -> Vec<u8> {
+        let mut b = vec![b'U'];
+        if let Some(sx) = subxid {
+            b.extend_from_slice(&sx.to_be_bytes());
+        }
+        b.extend_from_slice(&rel_id.to_be_bytes());
+        b.push(b'N');
+        b.extend_from_slice(&(vals.len() as u16).to_be_bytes());
+        for v in vals {
+            match v {
+                PgTupleCol::Null => b.push(b'n'),
+                PgTupleCol::UnchangedToast => b.push(b'u'),
+                PgTupleCol::Text(s) => {
+                    b.push(b't');
+                    b.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                    b.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn test_deferred_first_relation_registers_toastable_target_for_pre_flush_update() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pgcdc_deferred_toast_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        sink.execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `t_toast_def` (\
+             `id` Int64, `body` Nullable(String), \
+             `_peerdb_version` Int64, `_peerdb_is_deleted` Int64, `_peerdb_synced_at` Nullable(String)\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)",
+        )
+        .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let deferred_checked = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
+
+        let srv = {
+            let deferred_checked_bg = Arc::clone(&deferred_checked);
+            let committed_bg = Arc::clone(&committed);
+            std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                            let dc = Arc::clone(&deferred_checked_bg);
+                            let cm = Arc::clone(&committed_bg);
+                            workers.push(std::thread::spawn(move || {
+                                let mut len_buf = [0u8; 4];
+                                if s.read_exact(&mut len_buf).is_err() {
+                                    return;
+                                }
+                                let startup_len = u32::from_be_bytes(len_buf) as usize;
+                                let mut startup_body = vec![0u8; startup_len.saturating_sub(4)];
+                                if s.read_exact(&mut startup_body).is_err() {
+                                    return;
+                                }
+                                write_test_pg_msg(&mut s, b'R', &0i32.to_be_bytes());
+                                write_test_pg_msg(&mut s, b'Z', b"I");
+
+                                loop {
+                                    let mut hdr = [0u8; 5];
+                                    if s.read_exact(&mut hdr).is_err() {
+                                        break;
+                                    }
+                                    let tag = hdr[0];
+                                    let mlen = u32::from_be_bytes([
+                                        hdr[1], hdr[2], hdr[3], hdr[4],
+                                    ]) as usize;
+                                    let mut payload = vec![0u8; mlen.saturating_sub(4)];
+                                    if !payload.is_empty() && s.read_exact(&mut payload).is_err() {
+                                        break;
+                                    }
+                                    if tag == b'X' {
+                                        break;
+                                    }
+                                    if tag != b'Q' {
+                                        continue;
+                                    }
+                                    let sql = std::str::from_utf8(&payload)
+                                        .unwrap()
+                                        .trim_end_matches('\0')
+                                        .to_string();
+
+                                    if sql.starts_with("START_REPLICATION") {
+                                        write_test_pg_msg(&mut s, b'W', &[0, 0, 0]);
+                                        let cols_after_add = [
+                                            (true, "id", 23u32, -1i32),
+                                            (false, "body", 25, -1),
+                                            (false, "extra", 25, -1),
+                                        ];
+                                        // Streamed tx 501 sends the FIRST Relation for rid=5001
+                                        // (with newly added `extra` column so it is deferred),
+                                        // inserts a row with a TOASTable `body` value, and stops.
+                                        write_test_pg_msg(
+                                            &mut s,
+                                            b'd',
+                                            &test_pg_xlog(
+                                                0x5100,
+                                                0x5110,
+                                                &test_enc_stream_start(501, true),
+                                            ),
+                                        );
+                                        write_test_pg_msg(
+                                            &mut s,
+                                            b'd',
+                                            &test_pg_xlog(
+                                                0x5110,
+                                                0x5120,
+                                                &test_enc_relation(
+                                                    Some(501),
+                                                    5001,
+                                                    "public",
+                                                    "t_toast_def",
+                                                    &cols_after_add,
+                                                ),
+                                            ),
+                                        );
+                                        write_test_pg_msg(
+                                            &mut s,
+                                            b'd',
+                                            &test_pg_xlog(
+                                                0x5120,
+                                                0x5130,
+                                                &test_enc_insert(
+                                                    Some(501),
+                                                    5001,
+                                                    &[
+                                                        Some("1"),
+                                                        Some("preserved_toast_payload"),
+                                                        Some("v1"),
+                                                    ],
+                                                ),
+                                            ),
+                                        );
+                                        write_test_pg_msg(
+                                            &mut s,
+                                            b'd',
+                                            &test_pg_xlog(0x5130, 0x5140, b"E"),
+                                        );
+                                        // Wait until relation_has_uncommitted_ddl sees the
+                                        // pre-commit catalog and defers the Relation.
+                                        let deadline = Instant::now() + Duration::from_secs(5);
+                                        while !dc.load(Ordering::Acquire)
+                                            && Instant::now() < deadline
+                                        {
+                                            std::thread::sleep(Duration::from_millis(5));
+                                        }
+                                        // Now tx 501 commits on PostgreSQL: expose `extra` in
+                                        // live pg_attribute, then send StreamCommit(501).
+                                        cm.store(true, Ordering::Release);
+                                        write_test_pg_msg(
+                                            &mut s,
+                                            b'd',
+                                            &test_pg_xlog(
+                                                0x5140,
+                                                0x5150,
+                                                &test_enc_stream_commit(501, 0x5140, 0x5150),
+                                            ),
+                                        );
+                                        // Immediately BEFORE any flush, tx 502 updates row id=1
+                                        // with unchanged-TOAST 'u' for `body` (no second Relation).
+                                        write_test_pg_msg(
+                                            &mut s,
+                                            b'd',
+                                            &test_pg_xlog(
+                                                0x5200,
+                                                0x5210,
+                                                &test_enc_begin(0x5230, 502),
+                                            ),
+                                        );
+                                        write_test_pg_msg(
+                                            &mut s,
+                                            b'd',
+                                            &test_pg_xlog(
+                                                0x5210,
+                                                0x5220,
+                                                &test_enc_update_with_toast(
+                                                    None,
+                                                    5001,
+                                                    &[
+                                                        PgTupleCol::Text("1".into()),
+                                                        PgTupleCol::UnchangedToast,
+                                                        PgTupleCol::Text("v2".into()),
+                                                    ],
+                                                ),
+                                            ),
+                                        );
+                                        write_test_pg_msg(
+                                            &mut s,
+                                            b'd',
+                                            &test_pg_xlog(
+                                                0x5220,
+                                                0x5230,
+                                                &test_enc_commit(0x5220, 0x5230),
+                                            ),
+                                        );
+                                        write_test_pg_msg(&mut s, b'c', &[]);
+                                        let _ = s.shutdown(std::net::Shutdown::Write);
+                                        let mut sink_buf = [0u8; 256];
+                                        while s.read(&mut sink_buf).unwrap_or(0) > 0 {}
+                                        break;
+                                    } else if sql.contains("FROM pg_attribute") {
+                                        let is_full_attrs = sql.contains("atttypid");
+                                        if !cm.load(Ordering::Acquire) {
+                                            dc.store(true, Ordering::Release);
+                                            if is_full_attrs {
+                                                send_test_pg_rows(
+                                                    &mut s,
+                                                    &[
+                                                        "attname",
+                                                        "atttypid",
+                                                        "nullable",
+                                                        "atttypmod",
+                                                        "attnum",
+                                                        "attgenerated",
+                                                    ],
+                                                    &[
+                                                        vec![
+                                                            Some("id"),
+                                                            Some("23"),
+                                                            Some("f"),
+                                                            Some("-1"),
+                                                            Some("1"),
+                                                            Some(""),
+                                                        ],
+                                                        vec![
+                                                            Some("body"),
+                                                            Some("25"),
+                                                            Some("t"),
+                                                            Some("-1"),
+                                                            Some("2"),
+                                                            Some(""),
+                                                        ],
+                                                    ],
+                                                    "SELECT",
+                                                );
+                                            } else {
+                                                send_test_pg_rows(
+                                                    &mut s,
+                                                    &["attname", "attnum", "attgenerated"],
+                                                    &[
+                                                        vec![Some("id"), Some("1"), Some("")],
+                                                        vec![Some("body"), Some("2"), Some("")],
+                                                    ],
+                                                    "SELECT",
+                                                );
+                                            }
+                                        } else if is_full_attrs {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &[
+                                                    "attname",
+                                                    "atttypid",
+                                                    "nullable",
+                                                    "atttypmod",
+                                                    "attnum",
+                                                    "attgenerated",
+                                                ],
+                                                &[
+                                                    vec![
+                                                        Some("id"),
+                                                        Some("23"),
+                                                        Some("f"),
+                                                        Some("-1"),
+                                                        Some("1"),
+                                                        Some(""),
+                                                    ],
+                                                    vec![
+                                                        Some("body"),
+                                                        Some("25"),
+                                                        Some("t"),
+                                                        Some("-1"),
+                                                        Some("2"),
+                                                        Some(""),
+                                                    ],
+                                                    vec![
+                                                        Some("extra"),
+                                                        Some("25"),
+                                                        Some("t"),
+                                                        Some("-1"),
+                                                        Some("3"),
+                                                        Some(""),
+                                                    ],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        } else {
+                                            send_test_pg_rows(
+                                                &mut s,
+                                                &["attname", "attnum", "attgenerated"],
+                                                &[
+                                                    vec![Some("id"), Some("1"), Some("")],
+                                                    vec![Some("body"), Some("2"), Some("")],
+                                                    vec![Some("extra"), Some("3"), Some("")],
+                                                ],
+                                                "SELECT",
+                                            );
+                                        }
+                                    } else {
+                                        write_test_pg_msg(&mut s, b'C', b"OK\0");
+                                        write_test_pg_msg(&mut s, b'Z', b"I");
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            })
+        };
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            "u",
+            "p",
+            "slot_deferred_toast",
+            "pub_deferred_toast",
+            dir.join("ck.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = crate::streaming::NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        cfg.pgoutput_proto_version = 4;
+        cfg.pgoutput_streaming = true;
+        // Keep tx 501 buffered in pending_batches until CopyDone so tx 502's unchanged-TOAST
+        // UPDATE must hydrate from pending_toast_index / toast_cache rather than the sink.
+        cfg.flush_max_rows = 1000;
+        cfg.flush_interval = Duration::from_secs(60);
+        let runner = PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap();
+
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_deferred_toast".into(),
+            publication_name: "pub_deferred_toast".into(),
+            snapshot_complete: true,
+            confirmed_flush_lsn: 0x5000,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.t_toast_def".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "t_toast_def".into(),
+                target_table: "t_toast_def".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![("id".into(), 23, false), ("body".into(), 25, true)],
+                snapshot_completed: true,
+                snapshot_rows: 0,
+            },
+        );
+        let mut init_ddl = PgTableColumnDdlState::default();
+        init_ddl.attnums.insert("id".into(), 1);
+        init_ddl.attnums.insert("body".into(), 2);
+        ck.table_column_ddl
+            .insert("public.t_toast_def".into(), init_ddl);
+
+        let mut repl_conn = PgWireClient::connect(&runner.cfg, true).unwrap();
+        repl_conn
+            .start_replication_with_options(
+                "slot_deferred_toast",
+                0x5000,
+                "pub_deferred_toast",
+                4,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+        let shutdown = AtomicBool::new(false);
+        let lag_tracker = StreamingLagTracker::new(ck.confirmed_flush_lsn, ck.confirmed_flush_lsn);
+        let loop_res = runner.run_replication_loop(&mut repl_conn, &mut ck, &lag_tracker, &shutdown);
+        repl_conn.terminate();
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(
+            loop_res
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("CopyDone")),
+            "expected clean CopyDone termination, got: {loop_res:?}"
+        );
+        assert!(
+            deferred_checked.load(Ordering::Acquire),
+            "test must have exercised the deferred Relation path"
+        );
+        let row = db
+            .query("SELECT `body`, `extra` FROM `t_toast_def` FINAL WHERE `id` = 1")
+            .unwrap();
+        assert_eq!(
+            row.rows.len(),
+            1,
+            "expected committed row id=1 in t_toast_def"
+        );
+        assert_eq!(
+            row.rows[0][0].as_str(),
+            Some("preserved_toast_payload"),
+            "unchanged-TOAST 'u' update after deferred first Relation must hydrate body instead of overwriting with NULL"
+        );
+        assert_eq!(row.rows[0][1].as_str(), Some("v2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2361,3 +2361,288 @@ fn unflushed_lww_update_survives_open_time_local_ivf_compaction_and_detached_rem
         assert_eq!(out.hits.first().map(|h| h.span_id), Some(s_rem));
     }
 }
+
+#[test]
+fn open_ivf_delta_fold_forgets_no_embedding_and_width_mismatch_lww_winners() {
+    let dir = TempDirGuard::new("ivf_delta_forget_no_emb_winner");
+    let t_noemb = TraceId::new_random();
+    let s_noemb = SpanId::new_random();
+    let t_rewidth = TraceId::new_random();
+    let s_rewidth = SpanId::new_random();
+    let t_keep = TraceId::new_random();
+    let s_keep = SpanId::new_random();
+
+    let mut v_orig = vec![0.0f32; 128];
+    v_orig[0] = 1.0;
+    let mut v_upd = vec![0.0f32; 128];
+    v_upd[1] = 1.0;
+    let mut v_keep = vec![0.0f32; 128];
+    v_keep[2] = 1.0;
+
+    let sketch_input_text = "unique_no_embedding_sketch_probe_token_alpha_9911";
+
+    // 1. Ingest sketchable Llm spans with 128D explicit embeddings, flush, and build 128D local IVF.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let mk_llm = |tid, sid, name: &str, ver: i64, emb: Option<Vec<f32>>, ts: u64| {
+            let mut sp = mk_lww_emb_span(tid, sid, name, ver, emb, ts);
+            sp.kind = trajectdb::SpanKind::Llm;
+            sp.model = "gpt-4o".into();
+            sp.output_text = sketch_input_text.to_string();
+            sp
+        };
+        db.ingest_spans_lww(vec![
+            mk_llm(t_noemb, s_noemb, "noemb_v1", 1, Some(v_orig.clone()), 1_000),
+            mk_llm(t_rewidth, s_rewidth, "rewidth_v1", 1, Some(v_orig.clone()), 1_000),
+            mk_llm(t_keep, s_keep, "keep_v1", 1, Some(v_keep.clone()), 1_000),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &[
+                IvfVectorItem {
+                    trace_id: t_noemb,
+                    span_id: s_noemb,
+                    tenant_id: String::new(),
+                    vector: v_orig.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: t_rewidth,
+                    span_id: s_rewidth,
+                    tenant_id: String::new(),
+                    vector: v_orig.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: t_keep,
+                    span_id: s_keep,
+                    tenant_id: String::new(),
+                    vector: v_keep.clone(),
+                },
+            ],
+            &IvfBuildConfig {
+                dim: 128,
+                nlist: 1,
+                metric: trajectdb::storage::vector::DistanceMetric::Cosine,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 2. Explicit 128D LWW updates enter `ivf_delta` and are persisted to `ivf_delta.bin` on flush.
+        db.ingest_spans_lww(vec![
+            mk_llm(t_noemb, s_noemb, "noemb_v2", 2, Some(v_upd.clone()), 2_000),
+            mk_llm(t_rewidth, s_rewidth, "rewidth_v2", 2, Some(v_upd.clone()), 2_000),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        assert!(
+            dir.0.join("indexes").join("ivf_delta.bin").exists(),
+            "explicit 128D LWW updates must persist ivf_delta.bin"
+        );
+
+        // 3. Subsequent LWW updates drop explicit embedding (`None`) or change dimension (`4D`)
+        //    WITHOUT calling `flush()`, simulating a crash/restart before the next flush.
+        db.ingest_spans_lww(vec![
+            mk_llm(t_noemb, s_noemb, "noemb_v3", 3, None, 3_000),
+            mk_llm(
+                t_rewidth,
+                s_rewidth,
+                "rewidth_v3",
+                3,
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                3_000,
+            ),
+        ])
+        .unwrap();
+        // Verify runtime behavior matches: neither `s_noemb` nor `s_rewidth` is returned by 128D IVF.
+        let (rt_hits, _) = db.search_vector_ivf(&v_upd, 10, 4, None).unwrap();
+        assert!(
+            !rt_hits.iter().any(|h| h.span_id == s_noemb || h.span_id == s_rewidth),
+            "runtime IVF must not return spans updated to None or mismatched dim: {rt_hits:?}"
+        );
+    }
+
+    // 4. Reopen (folds WAL winners into persisted `ivf_delta.bin` while auto-sketching `s_noemb`).
+    //    Query with BOTH `v_upd` AND the exact auto-sketch vector for `s_noemb`: `search_vector_ivf`
+    //    MUST NOT return `s_noemb` (scored on its auto-sketch) or `s_rewidth`!
+    let sketch_query = {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        // Find the auto-sketch vector that primary HNSW inserted for `s_noemb` via `search_vector_text`.
+        let text_hits = db.search_vector_text(sketch_input_text, 5).unwrap();
+        assert!(
+            text_hits.iter().any(|h| h.span_id == s_noemb),
+            "auto-sketch must exist in primary HNSW for s_noemb so this test is non-vacuous: {text_hits:?}"
+        );
+        // Probe with `v_upd`, `v_orig`, and `v_keep` plus a vector matching the text sketch.
+        let sketch_vec = trajectdb::storage::vector::embed_text_sketch(sketch_input_text, 128);
+        for probe in [&v_upd, &v_orig, &sketch_vec] {
+            let (hits, _) = db.search_vector_ivf(probe, 10, 4, None).unwrap();
+            assert!(
+                !hits.iter().any(|h| h.span_id == s_noemb),
+                "open-time IVF delta fold must forget no-embedding WAL winner instead of serving its auto-sketch: {hits:?}"
+            );
+            assert!(
+                !hits.iter().any(|h| h.span_id == s_rewidth),
+                "open-time IVF delta fold must forget width-mismatched WAL winner: {hits:?}"
+            );
+        }
+        // Unrelated `s_keep` still resolves via IVF.
+        let (keep_hits, _) = db.search_vector_ivf(&v_keep, 5, 4, None).unwrap();
+        assert_eq!(keep_hits.first().map(|h| h.span_id), Some(s_keep));
+        // Flush and reopen once more to prove `ivf_delta.bin` did not retain stale entries.
+        db.flush().unwrap();
+        sketch_vec
+    };
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let (hits, _) = db.search_vector_ivf(&sketch_query, 10, 4, None).unwrap();
+        assert!(
+            !hits.iter().any(|h| h.span_id == s_noemb || h.span_id == s_rewidth),
+            "second reopen after flush must remain free of forgotten delta entries: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn corrupt_or_mismatched_ivf_delta_marks_stale_and_falls_back_cleanly_across_restart() {
+    let dir = TempDirGuard::new("ivf_delta_corrupt_stale_fallback");
+    let t1 = TraceId::new_random();
+    let s1 = SpanId::new_random();
+    let t_anchor = TraceId::new_random();
+    let s_anchor = SpanId::new_random();
+    let v1 = vec![1.0, 0.0, 0.0, 0.0];
+    let v2 = vec![0.0, 1.0, 0.0, 0.0];
+    let v_anchor = vec![0.0, 0.0, 1.0, 0.0];
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.ingest_spans_lww(vec![
+            mk_lww_emb_span(t1, s1, "s1_v1", 1, Some(v1.clone()), 1_000),
+            mk_lww_emb_span(
+                t_anchor,
+                s_anchor,
+                "anchor_v1",
+                1,
+                Some(v_anchor.clone()),
+                1_000,
+            ),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &[
+                IvfVectorItem {
+                    trace_id: t1,
+                    span_id: s1,
+                    tenant_id: String::new(),
+                    vector: v1.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: t_anchor,
+                    span_id: s_anchor,
+                    tenant_id: String::new(),
+                    vector: v_anchor.clone(),
+                },
+            ],
+            &IvfBuildConfig {
+                dim: 4,
+                nlist: 1,
+                metric: trajectdb::storage::vector::DistanceMetric::Cosine,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.ingest_spans_lww(vec![mk_lww_emb_span(t1, s1, "s1_v2", 2, Some(v2.clone()), 2_000)])
+            .unwrap();
+        db.flush().unwrap();
+    }
+
+    // Save a valid `ivf_delta.bin` bound to the original `.tivf` fingerprint before corrupting it.
+    let delta_path = dir.0.join("indexes").join("ivf_delta.bin");
+    assert!(delta_path.exists());
+    let old_binding_delta_bytes = fs::read(&delta_path).unwrap();
+    fs::write(&delta_path, b"CORRUPT_IVF_DELTA_BYTES").unwrap();
+
+    // 1. Reopen must mark IVF delta stale/overflowed, reject `require_ivf=true`, fall back cleanly
+    //    to HNSW with `ivf_needs_rebuild` and still return the updated `v2` vector, and persist
+    //    the stale flag across another flush + reopen.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert!(
+            db.search_vector_index(&v2, 5, 4, None, true)
+                .unwrap()
+                .is_none(),
+            "corrupt ivf_delta.bin must mark IVF stale so require_ivf=true returns None"
+        );
+        let out = db
+            .search_vector_index(&v2, 5, 4, None, false)
+            .unwrap()
+            .expect("fallback search must succeed");
+        assert_eq!(out.index.as_str(), "hnsw");
+        assert_eq!(out.degraded_reason, Some("ivf_needs_rebuild"));
+        assert_eq!(out.hits.first().map(|h| h.span_id), Some(s1));
+        assert!(out.hits[0].distance < 1e-4);
+        db.flush().unwrap();
+    }
+
+    // 2. Second reopen still stays stale until rebuilt, then rebuilding clears the stale latch.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert!(
+            db.search_vector_index(&v2, 5, 4, None, true)
+                .unwrap()
+                .is_none(),
+            "stale latch from corrupt ivf_delta.bin must persist across restart until rebuild"
+        );
+        db.build_ivf_vector_index(
+            &[
+                IvfVectorItem {
+                    trace_id: t1,
+                    span_id: s1,
+                    tenant_id: String::new(),
+                    vector: v2.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: t_anchor,
+                    span_id: s_anchor,
+                    tenant_id: String::new(),
+                    vector: v_anchor.clone(),
+                },
+            ],
+            &IvfBuildConfig {
+                dim: 4,
+                nlist: 1,
+                metric: trajectdb::storage::vector::DistanceMetric::Cosine,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rebuilt = db
+            .search_vector_index(&v2, 5, 4, None, true)
+            .unwrap()
+            .expect("rebuilding IVF must clear the stale latch");
+        assert_eq!(rebuilt.index.as_str(), "ivf");
+        assert_eq!(rebuilt.hits.first().map(|h| h.span_id), Some(s1));
+    }
+
+    // 3. Replaying an `ivf_delta.bin` bound to a DIFFERENT `.tivf` fingerprint must also mark
+    //    the IVF delta stale (`ivf_needs_rebuild`) rather than silently loading empty & non-stale.
+    fs::write(&delta_path, &old_binding_delta_bytes).unwrap();
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert!(
+            db.search_vector_index(&v2, 5, 4, None, true)
+                .unwrap()
+                .is_none(),
+            "mismatched-binding ivf_delta.bin must mark IVF stale so require_ivf=true returns None"
+        );
+        let out = db
+            .search_vector_index(&v2, 5, 4, None, false)
+            .unwrap()
+            .expect("fallback search must succeed on mismatched binding");
+        assert_eq!(out.index.as_str(), "hnsw");
+        assert_eq!(out.degraded_reason, Some("ivf_needs_rebuild"));
+        assert_eq!(out.hits.first().map(|h| h.span_id), Some(s1));
+    }
+}

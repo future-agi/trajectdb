@@ -546,18 +546,6 @@ impl Slot {
             state: Some((*self.current()?).clone()),
         })
     }
-    /// Mutate and immediately publish the slot's state while the caller already holds
-    /// [`Slot::lock`].
-    pub fn update_locked<T>(
-        &self,
-        _locks: &(MutexGuard<'_, ()>, MutexGuard<'_, ()>),
-        f: impl FnOnce(&mut TableState) -> Result<T>,
-    ) -> Result<T> {
-        let mut staged = (*self.current()?).clone();
-        let value = f(&mut staged)?;
-        self.publish(staged);
-        Ok(value)
-    }
     pub fn rewrite<T>(
         &self,
         name: &str,
