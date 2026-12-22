@@ -2207,22 +2207,27 @@ fn custom_table_mv_http_sql_idempotency_key_survives_sigkill_retry() {
 
 #[test]
 fn custom_table_mv_reconcile_reversed_order_by_segment_no_repeat_inflation() {
-    // Rows inserted with descending ORDER BY keys are stored in `.ctseg` with descending
-    // `write_seq` values (e.g., 6, 5, 4, 3, 2). Startup reconciliation must record every
-    // reconciled sequence regardless of physical row order so subsequent restarts never
-    // re-apply rows and inflate the view.
+    // Partitioned flush sorts each partition's `.ctseg` rows by `ORDER BY k`, so inserting
+    // descending `k = 5..=1` produces strictly descending physical `write_seq` order
+    // (`[6, 5, 4, 3, 2]`). Startup reconciliation must record every reconciled sequence
+    // regardless of physical row order so subsequent restarts never re-apply rows and inflate
+    // the view.
     let dir = temp_dir("mv_reversed_order_by_seq");
     let saved_mv_bin;
     {
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
-        db.query("CREATE TABLE ct_rev (k Int64, g String, v Int64) ENGINE = MergeTree ORDER BY k")
-            .unwrap();
+        db.query(
+            "CREATE TABLE ct_rev (p Int64, k Int64, g String, v Int64) \
+             ENGINE = MergeTree PARTITION BY p ORDER BY k",
+        )
+        .unwrap();
         db.query(
             "CREATE MATERIALIZED VIEW mv_rev ENGINE = AggregatingMergeTree ORDER BY g AS \
              SELECT g, sumState(v) AS s, countState() AS c FROM ct_rev GROUP BY g",
         )
         .unwrap();
         let mut seed = BTreeMap::new();
+        seed.insert("p".into(), JsonValue::Int(0));
         seed.insert("k".into(), JsonValue::Int(100));
         seed.insert("g".into(), JsonValue::String("a".into()));
         seed.insert("v".into(), JsonValue::Int(1));
@@ -2230,16 +2235,35 @@ fn custom_table_mv_reconcile_reversed_order_by_segment_no_repeat_inflation() {
         db.flush().unwrap();
         saved_mv_bin = fs::read(dir.join("mv_states").join("mv_rev.bin")).unwrap();
 
-        // Insert k = 5, 4, 3, 2, 1 so write_seq is 2..=6 while physical ORDER BY k order in the
-        // flushed `.ctseg` is strictly descending write_seq: 6, 5, 4, 3, 2.
+        // Insert k = 5, 4, 3, 2, 1 in partition p = 0 so write_seq is 2..=6 while physical
+        // ORDER BY k order in the flushed/compacted `.ctseg` is strictly descending write_seq:
+        // 6, 5, 4, 3, 2.
         for k in (1..=5i64).rev() {
             let mut r = BTreeMap::new();
+            r.insert("p".into(), JsonValue::Int(0));
             r.insert("k".into(), JsonValue::Int(k));
             r.insert("g".into(), JsonValue::String("a".into()));
             r.insert("v".into(), JsonValue::Int(10));
             db.insert_custom_rows("ct_rev", vec![r]).unwrap();
         }
         db.flush().unwrap();
+        db.custom_tables().flush_table("ct_rev").unwrap();
+        db.custom_tables().compact_table("ct_rev").unwrap();
+
+        // Directly verify that the streaming scanner emits strictly descending `write_seq`
+        // order from disk so this regression test cannot pass vacuously on ascending input.
+        let mut streamed_seqs = Vec::new();
+        db.custom_tables()
+            .scan_rows_after_write_seq_batched("ct_rev", 1, None, 10_000, |batch| {
+                streamed_seqs.extend(batch.iter().map(|(seq, _)| *seq));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            streamed_seqs,
+            vec![6, 5, 4, 3, 2],
+            "expected flushed partitioned `.ctseg` to stream descending write_seq order"
+        );
     }
     // Simulate crash where the 5 rows flushed to `.ctseg` without MV persistence.
     fs::write(dir.join("mv_states").join("mv_rev.bin"), &saved_mv_bin).unwrap();
