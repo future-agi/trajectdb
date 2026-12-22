@@ -1150,6 +1150,35 @@ impl Span {
         out
     }
 
+    /// Replace every non-finite IEEE-754 float (`NaN`, `+inf`, `-inf`) in span attributes,
+    /// events, and message parts with `JsonValue::Null` (and clamp non-finite `cost_usd` to
+    /// `0.0`). Used during level-1 Multi-Raft apply before `non_finite_float_v1` activates so
+    /// replicas, WAL replay, segment flushes, and canonical level-1 snapshots agree identically.
+    pub fn canonicalize_non_finite_floats(&mut self) {
+        if !self.cost_usd.is_finite() {
+            self.cost_usd = 0.0;
+        }
+        for v in self.attributes.values_mut() {
+            v.canonicalize_non_finite_in_place();
+        }
+        for ev in &mut self.events {
+            for v in ev.attributes.values_mut() {
+                v.canonicalize_non_finite_in_place();
+            }
+        }
+        for msg in &mut self.input_messages {
+            if let Some(ref mut parts) = msg.parts
+                && parts.iter().any(JsonValue::needs_internal_encoding)
+            {
+                let mut cloned: Vec<JsonValue> = parts.iter().cloned().collect();
+                for p in &mut cloned {
+                    p.canonicalize_non_finite_in_place();
+                }
+                *parts = std::sync::Arc::from(cloned);
+            }
+        }
+    }
+
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let mut pos = 0usize;
         if data.len() < 25 {

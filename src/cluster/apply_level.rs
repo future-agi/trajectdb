@@ -238,6 +238,10 @@ std::thread_local! {
     /// Worker-side flag forwarding only "skip eval memory budget during replicated apply" onto
     /// scoped morsel workers so node-local `max_query_memory_bytes` never diverges replicas.
     static WORKER_SKIP_EVAL_BUDGET: Cell<bool> = const { Cell::new(false) };
+    /// Active during level-1 Multi-Raft apply before `non_finite_float_v1` activates: span and
+    /// custom-table writes replace non-finite floats with `Null` before persisting so replicas,
+    /// WAL replay, segment flushes, and canonical level-1 snapshots stay identical.
+    static CANONICALIZE_NON_FINITE_FLOATS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Snapshot of the calling thread's dedicated worker-forwarded flags for propagation into scoped
@@ -499,6 +503,31 @@ pub fn with_non_finite_float_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R
     }
     let _restore = Restore(NON_FINITE_FLOAT_LEGACY.with(|c| c.replace(legacy)));
     f()
+}
+
+/// RAII guard active during level-1 Multi-Raft apply before `non_finite_float_v1` activates.
+/// While active, span and custom-table writes canonicalize non-finite IEEE-754 floats to `Null`
+/// before persisting so every replica, WAL replay, flush, and canonical level-1 snapshot agree.
+pub(crate) struct CanonicalizeNonFiniteFloatsScope {
+    prev: bool,
+}
+
+impl CanonicalizeNonFiniteFloatsScope {
+    pub(crate) fn enter(active: bool) -> Self {
+        let prev = CANONICALIZE_NON_FINITE_FLOATS.with(|c| c.replace(active));
+        Self { prev }
+    }
+}
+
+impl Drop for CanonicalizeNonFiniteFloatsScope {
+    fn drop(&mut self) {
+        CANONICALIZE_NON_FINITE_FLOATS.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+pub(crate) fn canonicalize_non_finite_floats_active() -> bool {
+    CANONICALIZE_NON_FINITE_FLOATS.with(Cell::get)
 }
 
 impl Drop for ApplyLevelScope {

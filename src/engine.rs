@@ -11113,6 +11113,8 @@ impl TrajectDb {
         let use_v1_pricing = crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_PER_MODEL_PRICING,
         );
+        let canonicalize_non_finite =
+            crate::cluster::apply_level::canonicalize_non_finite_floats_active();
 
         const MAX_BATCH_JSON_PATHS: usize = 16_384;
         const MAX_SPAN_JSON_PATHS: usize = 32;
@@ -11120,6 +11122,9 @@ impl TrajectDb {
                         jp_budget: usize|
          -> (Span, (TraceId, SpanId), Option<IndexWorkItem>, u64) {
             let mut pii_cnt = 0u64;
+            if canonicalize_non_finite {
+                sp.canonicalize_non_finite_floats();
+            }
             if sp.trace_id.is_zero() {
                 sp.trace_id = TraceId::new_random();
             }
@@ -27981,6 +27986,11 @@ impl TrajectDb {
         // or any LWW mutation, matching `ingest_spans_internal` so geo-residency inspects raw
         // tenant values before redaction.
         self.enforce_geo_residency_for_spans(&spans)?;
+        if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            for sp in &mut spans {
+                sp.canonicalize_non_finite_floats();
+            }
+        }
         // Single-point span PII redaction BEFORE LWW dedup, WAL, stateless S3, memtable,
         // tombstones, MVs, rollups, alerts, or secondary/FST indexing (`TRA-59`).
         if self.ingest_flags.enable_pii_redaction {
@@ -38678,6 +38688,11 @@ impl TrajectDb {
             return Ok(Vec::new());
         }
         self.enforce_geo_residency_for_spans(&spans)?;
+        if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            for sp in &mut spans {
+                sp.canonicalize_non_finite_floats();
+            }
+        }
         if self.ingest_flags.enable_pii_redaction {
             let mut pii = 0u64;
             for sp in &mut spans {

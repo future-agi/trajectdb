@@ -3787,12 +3787,31 @@ impl ShardSnapshotPayload {
     }
 
     fn to_bytes_at_level(&self, apply_level: Option<u32>) -> Vec<u8> {
+        self.to_bytes_at_level_with_features(apply_level, &BTreeMap::new())
+    }
+
+    fn to_bytes_at_level_with_features(
+        &self,
+        apply_level: Option<u32>,
+        active_features: &BTreeMap<String, u64>,
+    ) -> Vec<u8> {
         let mut m = BTreeMap::new();
         m.insert("format".into(), JsonValue::String(SNAPSHOT_FORMAT_TAG.into()));
         if let Some(level) = apply_level {
             m.insert(
                 crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(),
                 JsonValue::Int(i64::from(level)),
+            );
+        }
+        if !active_features.is_empty() {
+            m.insert(
+                "active_features".into(),
+                JsonValue::Object(
+                    active_features
+                        .iter()
+                        .map(|(name, index)| (name.clone(), JsonValue::Int(*index as i64)))
+                        .collect(),
+                ),
             );
         }
         // Earlier decoders ignore unknown keys, so the marker is safe to add.
@@ -3862,8 +3881,7 @@ impl ShardSnapshotPayload {
         let effective_level =
             apply_level.unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED);
         let root = JsonValue::Object(m);
-        let raw = if effective_level >= crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS
-        {
+        let raw = if snapshot_uses_internal_floats(active_features, effective_level) {
             root.to_internal_string().into_bytes()
         } else {
             root.to_canonical_string().into_bytes()
@@ -9359,6 +9377,16 @@ impl ShardRaftGroup {
         // its TTL cutoff and delete-row rule from the entry.
         let _apply_level =
             crate::cluster::apply_level::ApplyLevelScope::enter(envelope.apply_level);
+        // At apply level 1 before `non_finite_float_v1` activates, canonicalize non-finite floats
+        // to `Null` on span/custom-table writes (e.g. `ApplyLocalHttpWrite` OTLP `/v1/traces`) so
+        // every replica, WAL replay, segment flush, and canonical level-1 snapshot stay identical.
+        let canonicalize_non_finite = envelope.apply_level
+            < crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS
+            && !self.non_finite_float_active_for_index(entry.index)?;
+        let _canonicalize_non_finite =
+            crate::cluster::apply_level::CanonicalizeNonFiniteFloatsScope::enter(
+                canonicalize_non_finite,
+            );
         let _semantics_level = ScopedRaftApplySemanticsLevel::enter(envelope.semantics_level);
         // Image and edge-sync owners are recorded only for entries the leader marked.
         let _owner_resolved = ScopedRaftApplyOwnerResolved::enter(envelope.owner_resolved);
@@ -40497,6 +40525,400 @@ mod tests {
         drop(follower_single_db);
         drop(follower_stream);
         drop(follower_stream_db);
+        drop(leader);
+        drop(leader_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_level1_otlp_http_write_canonicalizes_non_finite_and_matches_snapshot_until_activated()
+    {
+        use crate::cluster::apply_level::{APPLY_LEVEL_LOG_KEY, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
+        use crate::codec::protobuf::ProtoWriter;
+
+        let dir = temp_dir("mr_lvl1_otlp_canon_snap");
+        let leader_db = span_parts_db(&dir.join("leader"));
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19985".to_string());
+        peers.insert(3u64, "127.0.0.1:19986".to_string());
+
+        let build_otlp_proto = |tid: TraceId, sid: SpanId, name: &str, nan_val: f64, finite: f64| {
+            let kv_double = |k: &str, v: f64| {
+                let mut av = ProtoWriter::new();
+                av.write_double(4, v);
+                let mut kv = ProtoWriter::new();
+                kv.write_string(1, k);
+                kv.write_message(2, &av.buf);
+                kv.buf
+            };
+            let mut sp = ProtoWriter::new();
+            sp.write_bytes(1, &tid.0);
+            sp.write_bytes(2, &sid.0);
+            sp.write_string(5, name);
+            sp.write_fixed64(7, 1_760_000_000_000_000_000);
+            sp.write_fixed64(8, 1_760_000_000_001_000_000);
+            sp.write_message(9, &kv_double("x", nan_val));
+            sp.write_message(9, &kv_double("pos_inf", f64::INFINITY));
+            sp.write_message(9, &kv_double("neg_inf", f64::NEG_INFINITY));
+            sp.write_message(9, &kv_double("finite", finite));
+            let mut scope = ProtoWriter::new();
+            scope.write_message(2, &sp.buf);
+            let mut resource = ProtoWriter::new();
+            resource.write_message(2, &scope.buf);
+            let mut req = ProtoWriter::new();
+            req.write_message(1, &resource.buf);
+            req.buf
+        };
+
+        let nan_payload = f64::from_bits(0x7ff8_0000_0000_0abc);
+        let tid1 = TraceId::new_random();
+        let sid1 = SpanId::new_random();
+        let body1 = build_otlp_proto(tid1, sid1, "otlp_lvl1_pre_act", nan_payload, 42.5);
+
+        // Phase A: apply level 1 with `preserve_downgrade = true` (`non_finite_float_v1` inactive).
+        let leader = {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers.clone(),
+                dir.join("leader").join("raft"),
+                leader_db.clone(),
+            );
+            cfg.preserve_downgrade = true;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let rv = leader.trigger_election().unwrap().unwrap();
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        let noop_idx = leader.runtime.lock().unwrap().leader_noop_index;
+        commit_through(&leader, noop_idx);
+        let full_caps = PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: APPLY_LEVEL_MIN,
+            apply_level_max: APPLY_LEVEL_MAX,
+        };
+        leader.record_peer_supported_ops(2, full_caps.clone());
+        leader.record_peer_supported_ops(3, full_caps.clone());
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+        assert!(leader.status().unwrap().active_features.is_empty());
+
+        let otlp_cmd1 = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(&body1),
+            headers: BTreeMap::from([("content-type".into(), "application/x-protobuf".into())]),
+            auth_token: None,
+            principal: None,
+        };
+        let (idx1, _, _) = leader.propose_cmd_local(otlp_cmd1, None).unwrap().unwrap();
+        commit_through(&leader, idx1);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+        assert!(leader.status().unwrap().active_features.is_empty());
+
+        // Replicate log to follower B.
+        let (term1, entries1, commit1) = {
+            let rt = leader.runtime.lock().unwrap();
+            (rt.node.current_term, rt.node.log.clone(), rt.node.commit_index)
+        };
+        let follower_b_db = span_parts_db(&dir.join("follower_b"));
+        let mut f_peers = HashMap::new();
+        f_peers.insert(1u64, "127.0.0.1:19984".to_string());
+        f_peers.insert(3u64, "127.0.0.1:19986".to_string());
+        let follower_b = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            f_peers.clone(),
+            dir.join("follower_b").join("raft"),
+            follower_b_db.clone(),
+        ))
+        .unwrap();
+        let (ae_resp, should_apply) = follower_b
+            .handle_append_entries_deferred(&AppendEntriesReq {
+                term: term1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: entries1,
+                leader_commit: commit1,
+            })
+            .unwrap();
+        assert!(ae_resp.success && should_apply);
+        follower_b.apply_committed().unwrap();
+
+        // Flush segments to disk on both leader and follower B.
+        leader_db.flush().unwrap();
+        follower_b_db.flush().unwrap();
+
+        // Compact a level-1 streamed snapshot on leader and install on fresh follower C.
+        let snap1_idx = leader.force_compact_snapshot().unwrap();
+        assert!(snap1_idx >= idx1);
+        let (manifest1, snap1_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("stream snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks1_dir = PathBuf::from(&manifest1.chunks_dir);
+        let follower_c_db = span_parts_db(&dir.join("follower_c"));
+        let follower_c = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            f_peers.clone(),
+            dir.join("follower_c").join("raft"),
+            follower_c_db.clone(),
+        ))
+        .unwrap();
+        for seq in 0..manifest1.chunk_count {
+            let disk = fs::read(chunks1_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest1.applied_index, seq, &disk, None)
+                    .unwrap();
+            let chunk_json = stream_chunk_json(&bytes);
+            assert_eq!(
+                chunk_json.get(APPLY_LEVEL_LOG_KEY).and_then(JsonValue::as_u64),
+                Some(u64::from(APPLY_LEVEL_MIN)),
+                "level-1 chunk {seq} must carry apply_level=1"
+            );
+            assert!(
+                !chunk_json.to_canonical_string().contains("__tdb_f64_bits"),
+                "level-1 pre-activation snapshot chunk {seq} must not emit internal float tags"
+            );
+            let req = InstallSnapshotReq {
+                term: term1,
+                leader_id: 1,
+                last_included_index: snap1_idx,
+                last_included_term: snap1_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest1.chunk_count;
+            assert!(
+                follower_c
+                    .handle_install_snapshot_chunk(&req, seq, manifest1.chunk_count, is_done)
+                    .unwrap()
+                    .success
+            );
+        }
+
+        let assert_tid1_canonical = |label: &str, db: &TrajectDb| {
+            let spans = db.get_trace_spans_hydrated_by_str(&tid1.to_hex()).unwrap();
+            assert_eq!(spans.len(), 1, "{label}: span count for tid1");
+            assert_eq!(spans[0].attributes.get("x"), Some(&JsonValue::Null), "{label}: x must be Null");
+            assert_eq!(
+                spans[0].attributes.get("pos_inf"),
+                Some(&JsonValue::Null),
+                "{label}: pos_inf must be Null"
+            );
+            assert_eq!(
+                spans[0].attributes.get("neg_inf"),
+                Some(&JsonValue::Null),
+                "{label}: neg_inf must be Null"
+            );
+            assert_eq!(
+                spans[0].attributes.get("finite"),
+                Some(&JsonValue::Float(42.5)),
+                "{label}: finite preserved"
+            );
+        };
+        assert_tid1_canonical("leader_flushed", &leader_db);
+        assert_tid1_canonical("follower_b_flushed", &follower_b_db);
+        assert_tid1_canonical("follower_c_snapshot", &follower_c_db);
+
+        // Phase B: Reopen leader with `preserve_downgrade = false` (still at apply level 1),
+        // ingest a second OTLP span with NaN/+inf/-inf so `non_finite_float_v1` activates, and
+        // verify lossless preservation across flush, streamed snapshot, and level-1 single-payload
+        // snapshot with `active_features`.
+        drop(leader);
+        let leader = {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers,
+                dir.join("leader").join("raft"),
+                leader_db.clone(),
+            );
+            cfg.preserve_downgrade = false;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let rv2 = leader.trigger_election().unwrap().unwrap();
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv2.term,
+                vote_granted: true,
+            },
+        ));
+        let noop2 = leader.runtime.lock().unwrap().leader_noop_index;
+        commit_through(&leader, noop2);
+        leader.record_peer_supported_ops(2, full_caps.clone());
+        leader.record_peer_supported_ops(3, full_caps);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+
+        let tid2 = TraceId::new_random();
+        let sid2 = SpanId::new_random();
+        let body2 = build_otlp_proto(tid2, sid2, "otlp_lvl1_post_act", nan_payload, 7.25);
+        let otlp_cmd2 = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(&body2),
+            headers: BTreeMap::from([("content-type".into(), "application/x-protobuf".into())]),
+            auth_token: None,
+            principal: None,
+        };
+        let (idx2, _, _) = leader.propose_cmd_local(otlp_cmd2, None).unwrap().unwrap();
+        assert_eq!(
+            proposed_cmd_at(&leader, idx2 - 1),
+            MultiRaftCmd::ActivateFeature {
+                feature: NON_FINITE_FLOAT_FEATURE.to_string(),
+            }
+        );
+        commit_through(&leader, idx2);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+        assert_eq!(
+            leader.status().unwrap().active_features,
+            vec![NON_FINITE_FLOAT_FEATURE.to_string()]
+        );
+        leader_db.flush().unwrap();
+
+        let snap2_idx = leader.force_compact_snapshot().unwrap();
+        let (term2, manifest2, snap2_term, active_features_map) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                rt.node.current_term,
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("stream snapshot manifest 2"),
+                rt.node.snapshot_term,
+                rt.active_features.clone(),
+            )
+        };
+        let chunks2_dir = PathBuf::from(&manifest2.chunks_dir);
+        let follower_d_db = span_parts_db(&dir.join("follower_d"));
+        let follower_d = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            f_peers.clone(),
+            dir.join("follower_d").join("raft"),
+            follower_d_db.clone(),
+        ))
+        .unwrap();
+        for seq in 0..manifest2.chunk_count {
+            let disk = fs::read(chunks2_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest2.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term: term2,
+                leader_id: 1,
+                last_included_index: snap2_idx,
+                last_included_term: snap2_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest2.chunk_count;
+            assert!(
+                follower_d
+                    .handle_install_snapshot_chunk(&req, seq, manifest2.chunk_count, is_done)
+                    .unwrap()
+                    .success
+            );
+        }
+
+        // Also verify level-1 single-payload snapshot with `active_features` preserves NaN/+inf/-inf.
+        let hydrated_tid2 = leader_db
+            .get_trace_spans_hydrated_by_str(&tid2.to_hex())
+            .unwrap();
+        let single_lvl1_feat = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: snap2_idx,
+            fencing_term: term2,
+            fencing_leader_id: 1,
+            spans: hydrated_tid2,
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+        };
+        let single_bytes =
+            single_lvl1_feat.to_bytes_at_level_with_features(Some(APPLY_LEVEL_MIN), &active_features_map);
+        let follower_e_db = span_parts_db(&dir.join("follower_e"));
+        let follower_e = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            f_peers,
+            dir.join("follower_e").join("raft"),
+            follower_e_db.clone(),
+        ))
+        .unwrap();
+        assert!(
+            follower_e
+                .handle_install_snapshot(&InstallSnapshotReq {
+                    term: term2,
+                    leader_id: 1,
+                    last_included_index: snap2_idx,
+                    last_included_term: snap2_term,
+                    data: single_bytes,
+                })
+                .unwrap()
+                .success
+        );
+
+        let assert_tid2_preserved = |label: &str, db: &TrajectDb| {
+            let spans = db.get_trace_spans_hydrated_by_str(&tid2.to_hex()).unwrap();
+            assert_eq!(spans.len(), 1, "{label}: span count for tid2");
+            assert_eq!(
+                spans[0].attributes["x"].as_f64().unwrap().to_bits(),
+                nan_payload.to_bits(),
+                "{label}: x NaN payload preserved"
+            );
+            assert_eq!(
+                spans[0].attributes["pos_inf"].as_f64().unwrap().to_bits(),
+                f64::INFINITY.to_bits(),
+                "{label}: +inf preserved"
+            );
+            assert_eq!(
+                spans[0].attributes["neg_inf"].as_f64().unwrap().to_bits(),
+                f64::NEG_INFINITY.to_bits(),
+                "{label}: -inf preserved"
+            );
+            assert_eq!(
+                spans[0].attributes.get("finite"),
+                Some(&JsonValue::Float(7.25)),
+                "{label}: finite preserved"
+            );
+        };
+        assert_tid2_preserved("leader_post_act_flushed", &leader_db);
+        assert_tid2_preserved("follower_d_post_act_stream_snap", &follower_d_db);
+        assert_tid2_preserved("follower_e_post_act_single_snap", &follower_e_db);
+        assert_tid1_canonical("leader_tid1_remains_null", &leader_db);
+        assert_tid1_canonical("follower_d_tid1_remains_null", &follower_d_db);
+
+        drop(follower_e);
+        drop(follower_e_db);
+        drop(follower_d);
+        drop(follower_d_db);
+        drop(follower_c);
+        drop(follower_c_db);
+        drop(follower_b);
+        drop(follower_b_db);
         drop(leader);
         drop(leader_db);
         let _ = fs::remove_dir_all(&dir);

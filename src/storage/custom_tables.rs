@@ -13686,10 +13686,17 @@ impl CustomTableStore {
         &self,
         table: &str,
         database: Option<&str>,
-        rows: Vec<CustomRow>,
+        mut rows: Vec<CustomRow>,
         op_id: Option<&str>,
         capture_coerced: bool,
     ) -> Result<(usize, bool, Vec<CustomRow>)> {
+        if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            for row in &mut rows {
+                for v in row.values_mut() {
+                    v.canonicalize_non_finite_in_place();
+                }
+            }
+        }
         if rows.is_empty() {
             if let Some((shard_id, raft_index, step)) =
                 crate::cluster::multi_raft::next_raft_apply_step()
@@ -13815,7 +13822,14 @@ impl CustomTableStore {
 
     /// Ephemeral offline bulk-ingest helper (skips WAL serialization/fsync) for parallel
     /// single-segment builders that immediately compact and publish immutable `.ctseg` files.
-    pub fn insert_rows_bulk_no_wal(&self, table: &str, rows: Vec<CustomRow>) -> Result<usize> {
+    pub fn insert_rows_bulk_no_wal(&self, table: &str, mut rows: Vec<CustomRow>) -> Result<usize> {
+        if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            for row in &mut rows {
+                for v in row.values_mut() {
+                    v.canonicalize_non_finite_in_place();
+                }
+            }
+        }
         if rows.is_empty() {
             return Ok(0);
         }

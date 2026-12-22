@@ -304,6 +304,25 @@ impl JsonValue {
         }
     }
 
+    /// Recursively replace every non-finite IEEE-754 float (`NaN`, `+inf`, `-inf`) with
+    /// `JsonValue::Null`, matching canonical RFC-8259 JSON serialization.
+    pub fn canonicalize_non_finite_in_place(&mut self) {
+        match self {
+            JsonValue::Float(f) if !f.is_finite() => *self = JsonValue::Null,
+            JsonValue::Array(arr) => {
+                for v in arr {
+                    v.canonicalize_non_finite_in_place();
+                }
+            }
+            JsonValue::Object(map) => {
+                for v in map.values_mut() {
+                    v.canonicalize_non_finite_in_place();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Pretty-printed JSON string.
     pub fn to_pretty_string(&self) -> String {
         let mut out = String::new();
