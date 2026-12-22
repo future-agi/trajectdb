@@ -5699,10 +5699,11 @@ impl CustomColType {
             CustomColType::Int32 => coerce_signed_clamped(val, i32::MIN as i64, i32::MAX as i64),
             CustomColType::Int64
             | CustomColType::Date
-            | CustomColType::Date32
-            | CustomColType::DateTime(_)
-            | CustomColType::DateTime64(_)
-            | CustomColType::DateTime64Tz(_, _) => coerce_i64_or_preserve(val),
+            | CustomColType::Date32 => coerce_i64_or_preserve(val),
+            CustomColType::DateTime(_) => coerce_datetime_value(val, 0),
+            CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
+                coerce_datetime_value(val, *p)
+            }
             CustomColType::Int128 => match val {
                 JsonValue::Int(i) => JsonValue::Int(*i),
                 JsonValue::Bool(b) => JsonValue::Int(if *b { 1 } else { 0 }),
@@ -6075,6 +6076,53 @@ fn coerce_to_string(val: &JsonValue) -> JsonValue {
         JsonValue::Float(f) => JsonValue::String(format!("{f}")),
         other => JsonValue::String(other.to_canonical_string()),
     }
+}
+
+fn coerce_datetime_value(val: &JsonValue, prec: u8) -> JsonValue {
+    if crate::cluster::apply_level::epoch_datetime_compare_active()
+        && let JsonValue::String(s) = val
+        && let Ok(u) = s.trim().parse::<u64>()
+        && u > i64::MAX as u64
+        && u < 10_000_000_000_000_000_000
+    {
+        // Preserve exact year 2262–2286 nanosecond decimal strings (e.g. from level-2
+        // `CAST(... AS DateTime/DateTime64)`) instead of saturating to `i64::MAX` via `f64`.
+        // Scale down to a magnitude tier recognized by `epoch_i64_to_ns` matching the column's
+        // precision when lossless (`prec == 0` -> seconds `< 1e10`, `1..=3` -> ms `< 1e13`,
+        // `4..=8` -> µs `< 1e16`), or preserve the exact decimal string when sub-µs or `prec >= 9`.
+        let div = if prec == 0 {
+            if u.is_multiple_of(1_000_000_000) {
+                Some(1_000_000_000u64)
+            } else if u.is_multiple_of(1_000_000) {
+                Some(1_000_000u64)
+            } else if u.is_multiple_of(1_000) {
+                Some(1_000u64)
+            } else {
+                None
+            }
+        } else if prec <= 3 {
+            if u.is_multiple_of(1_000_000) {
+                Some(1_000_000u64)
+            } else if u.is_multiple_of(1_000) {
+                Some(1_000u64)
+            } else {
+                None
+            }
+        } else if prec <= 8 {
+            if u.is_multiple_of(1_000) {
+                Some(1_000u64)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return match div {
+            Some(d) => JsonValue::Int((u / d) as i64),
+            None => JsonValue::String(u.to_string()),
+        };
+    }
+    coerce_i64_or_preserve(val)
 }
 
 fn coerce_i64_or_preserve(val: &JsonValue) -> JsonValue {

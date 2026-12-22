@@ -238,10 +238,11 @@ pub const LEVEL_RETIRED_KEY_MAINTENANCE: u32 = 2;
 /// `CAST(... AS DateTime/DateTime64)` or `toDateTime`/`toDateTime64`; at level 2+, `CAST(... AS
 /// DateTime/DateTime64)` normalizes non-negative Int/Float/integer-string inputs across all four
 /// s/ms/µs/ns tiers—materializing `JsonValue::Int` when `<= i64::MAX`, exact 19-digit decimal
-/// `JsonValue::String` for years 2262–2286 above `i64::MAX` so direct queries, CTEs, subqueries,
-/// `IN`, `ORDER BY`, `ASOF JOIN`, and coordinator paths preserve exact `u64` ns, and raw
-/// `JsonValue::Int` for negative inputs—while `toDateTime`/`toDateTime64` adds 4-tier Float
-/// normalization), `eval_expr_to_unix_ns` for non-`DateTime64(9)` declared temporal columns
+/// `JsonValue::String` in `(i64::MAX, 10^19)` for years 2262–2286 (preserved by direct queries,
+/// CTEs, subqueries, `IN`, `ORDER BY`, `ASOF JOIN`, coordinator paths, `DateTime*` write coercion,
+/// and `value_to_unix_ns` date-function consumers), and raw `JsonValue::Int` for negative
+/// inputs—while `toDateTime`/`toDateTime64` adds 4-tier Float normalization),
+/// `eval_expr_to_unix_ns` for non-`DateTime64(9)` declared temporal columns
 /// (4-tier s/ms/µs/ns scaling), `ASOF JOIN` on declared temporal columns
 /// (`compare_json_with_ts_scales`), `in_subquery_matches`, and vectorized
 /// `AttrNumCmp`/`AttrStrCmp`/`AttrStrIn`. Below it (and on worker threads running under the

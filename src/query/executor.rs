@@ -42993,13 +42993,23 @@ fn compare_number_text(
             JsonValue::Int(i) => Some((*i as i128).cmp(&(ns as i128))),
             // Comparing through `ns as f64` rounds adjacent nanoseconds at
             // modern epoch values. Convert the parsed timestamp to an exact
-            // Int64 when it fits, and compare finite floats directly against
-            // `u64` above `i64::MAX`.
-            JsonValue::Float(f) if f.is_finite() => match i64::try_from(ns) {
-                Ok(n) => Some(crate::query::spill::cmp_json_total(number, &JsonValue::Int(n))),
-                Err(_) => Some(cmp_finite_f64_with_u64_above_i64_max(*f, ns)),
-            },
-            JsonValue::Float(_) => None,
+            // Int64 when it fits; at apply level 2+, compare floats against
+            // `u64` above `i64::MAX` directly (preserving `cmp_json_total` for
+            // non-finite floats). Below level 2, keep the baseline `i64::try_from`
+            // fallback unchanged.
+            JsonValue::Float(f) if crate::cluster::apply_level::epoch_datetime_compare_active() => {
+                match i64::try_from(ns) {
+                    Ok(n) => Some(crate::query::spill::cmp_json_total(number, &JsonValue::Int(n))),
+                    Err(_) if f.is_finite() => Some(cmp_finite_f64_with_u64_above_i64_max(*f, ns)),
+                    Err(_) => Some(crate::query::spill::cmp_json_total(
+                        number,
+                        &JsonValue::Int(i64::MAX),
+                    )),
+                }
+            }
+            JsonValue::Float(_) => i64::try_from(ns)
+                .ok()
+                .map(|n| crate::query::spill::cmp_json_total(number, &JsonValue::Int(n))),
             _ => None,
         };
     }
@@ -43063,14 +43073,17 @@ fn epoch_json_to_order_i128(v: &JsonValue) -> Option<i128> {
     epoch_json_to_order_i128_with_scale(v, false)
 }
 
-/// Parses a decimal unsigned nanosecond string strictly above `i64::MAX` (`u > i64::MAX as u64`),
+/// Parses a 19-digit unsigned decimal nanosecond string in `(i64::MAX, 10^19)` (years 2262–2286),
 /// as emitted by `CAST(... AS DateTime/DateTime64)` at apply level 2+ for year 2262–2286 epoch
 /// inputs (`[9223372037, 1e10)` s, `[9223372036855, 1e13)` ms, `[9223372036854776, 1e16)` µs) so
 /// materialized CTE, subquery, `IN`, `ORDER BY`, `ASOF JOIN`, and coordinator rows preserve exact
 /// `u64` nanoseconds without truncating or saturating `JsonValue::Int(i64)`.
 #[inline]
 fn parse_overflow_unix_ns_str(s: &str) -> Option<u64> {
-    s.trim().parse::<u64>().ok().filter(|&u| u > i64::MAX as u64)
+    s.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&u| u > i64::MAX as u64 && u < 10_000_000_000_000_000_000)
 }
 
 #[inline]
@@ -51781,6 +51794,11 @@ fn value_to_unix_ns(v: &JsonValue) -> Option<i64> {
             let t = s.trim();
             if let Ok(i) = t.parse::<i64>() {
                 return Some(i);
+            }
+            if crate::cluster::apply_level::epoch_datetime_compare_active()
+                && parse_overflow_unix_ns_str(t).is_some()
+            {
+                return Some(i64::MAX);
             }
             // ISO-8601 date / datetime parser: YYYY-MM-DD([T ]HH:MM:SS(.frac)?)?(Z|+-HH:MM)?
             if t.len() < 10 || !t.is_ascii() {
@@ -120251,6 +120269,165 @@ mod tests {
             pairs,
             vec![(1, 10), (2, 20)],
             "ASOF JOIN must order year-2264 (9_300_000_000) after year-2023 (1_700_000_000)"
+        );
+
+        // 1) Level-1 vs level-2 parity for `compare_number_text` Float arms:
+        //    At level 1, Float vs post-2262 timestamp (> i64::MAX ns) fails with SQLSTATE 22P02
+        //    and NaN/Inf keep baseline `cmp_json_total` ordering.
+        assert_eq!(
+            compare_number_text(&JsonValue::Float(1.5), "2300-01-01 00:00:00", true, false),
+            Some(Ordering::Less),
+            "level-2 finite Float vs year-2300 timestamp must compare Less"
+        );
+        assert_eq!(
+            compare_number_text(&JsonValue::Float(f64::NAN), "2023-11-14 22:13:20", true, false),
+            Some(Ordering::Greater),
+            "level-2 NaN Float vs timestamp must keep cmp_json_total ordering (no 22P02)"
+        );
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                compare_number_text(&JsonValue::Float(1.5), "2300-01-01 00:00:00", true, false),
+                None,
+                "level-1 Float vs year-2300 timestamp (> i64::MAX ns) must keep baseline None"
+            );
+            assert_eq!(
+                compare_number_text(
+                    &JsonValue::Float(f64::NAN),
+                    "2023-11-14 22:13:20",
+                    true,
+                    false
+                ),
+                Some(Ordering::Greater),
+                "level-1 NaN Float vs timestamp must keep baseline cmp_json_total ordering"
+            );
+            assert_eq!(
+                compare_number_text(
+                    &JsonValue::Float(f64::NEG_INFINITY),
+                    "2023-11-14 22:13:20",
+                    true,
+                    false
+                ),
+                Some(Ordering::Less),
+                "level-1 -Inf Float vs timestamp must keep baseline cmp_json_total ordering"
+            );
+        }
+
+        // 2) INSERT / UPDATE of overflow `CAST(... AS DateTime*)` into `DateTime`, `DateTime64(3)`,
+        //    `DateTime64(6)`, and `DateTime64(9)` must preserve the exact year-2264 instant
+        //    without clamping to `i64::MAX`, in both memtable and after `FLUSH`.
+        for (tbl, col_ty, expected_val) in [
+            ("dst_dt0", "DateTime", JsonValue::Int(9_300_000_000)),
+            ("dst_dt3", "DateTime64(3)", JsonValue::Int(9_300_000_000_000)),
+            ("dst_dt6", "DateTime64(6)", JsonValue::Int(9_300_000_000_000_000)),
+            (
+                "dst_dt9",
+                "DateTime64(9)",
+                JsonValue::String("9300000000000000000".into()),
+            ),
+        ] {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (k Int64, d {col_ty}) ENGINE = MergeTree ORDER BY k"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, CAST(9300000000 AS DateTime)), \
+                 (2, CAST('9300000000' AS DateTime)), (3, 1700000000)"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "ALTER TABLE {tbl} UPDATE d = CAST(9300000000 AS DateTime) WHERE k = 3"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "ALTER TABLE {tbl} UPDATE d = CAST(d AS DateTime) WHERE k = 1"
+            ))
+            .unwrap();
+            for phase in ["memtable", "flushed"] {
+                if phase == "flushed" {
+                    db.query("FLUSH").unwrap();
+                }
+                let got: Vec<JsonValue> = db
+                    .query(&format!("SELECT d FROM {tbl} ORDER BY k"))
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].clone())
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![expected_val.clone(), expected_val.clone(), expected_val.clone()],
+                    "{tbl} ({phase}): INSERT/UPDATE of CAST(9300000000 AS DateTime) must preserve exact 2264 value"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE d < '2200-01-01 00:00:00' ORDER BY k"
+                    )),
+                    Vec::<i64>::new(),
+                    "{tbl} ({phase}): stored year-2264 value must not match < 2200-01-01"
+                );
+                assert_eq!(
+                    keys(&format!("SELECT k FROM {tbl} WHERE d = 9300000000 ORDER BY k")),
+                    vec![1, 2, 3],
+                    "{tbl} ({phase}): stored year-2264 value must equal 9300000000"
+                );
+            }
+        }
+
+        // 3) Date functions over `CAST(9300000000 AS DateTime)` must not return NULL at level 2
+        //    (matching dev/level-1 saturated 2262 results), and post-2286 numeric strings (> 10^19)
+        //    still return NULL from `CAST(... AS DateTime)`.
+        assert_eq!(
+            db.query(
+                "SELECT \
+                    toYear(CAST(9300000000 AS DateTime)), \
+                    toMonth(CAST(9300000000 AS DateTime)), \
+                    toDayOfMonth(CAST(9300000000 AS DateTime)), \
+                    toHour(CAST(9300000000 AS DateTime)), \
+                    toSecond(CAST(9300000000 AS DateTime)), \
+                    toDateTime(CAST(9300000000 AS DateTime)), \
+                    CAST(CAST(9300000000 AS DateTime) AS Date), \
+                    CAST('18000000000000000000' AS DateTime)"
+            )
+            .unwrap()
+            .rows[0],
+            vec![
+                JsonValue::Int(2262),
+                JsonValue::Int(4),
+                JsonValue::Int(11),
+                JsonValue::Int(23),
+                JsonValue::Int(16),
+                JsonValue::Int(9_223_372_036_000_000_000),
+                JsonValue::String("2262-04-11".into()),
+                JsonValue::Null,
+            ],
+            "date functions over CAST(9300000000 AS DateTime) must match baseline non-NULL results and post-2286 strings must return NULL"
+        );
+        assert!(
+            db.query("SELECT date_trunc('year', CAST(9300000000 AS DateTime))")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .is_some(),
+            "date_trunc over CAST(9300000000 AS DateTime) must not return NULL"
+        );
+        db.query("CREATE TABLE t2264_del (k Int64, ts DateTime) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "t2264_del",
+                vec![BTreeMap::from([
+                    ("k".into(), JsonValue::Int(1)),
+                    ("ts".into(), JsonValue::Int(9_300_000_000)),
+                ])],
+            )
+            .unwrap();
+        db.query("DELETE FROM t2264_del WHERE toYear(CAST(ts AS DateTime)) >= 2262")
+            .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t2264_del ORDER BY k"),
+            Vec::<i64>::new(),
+            "DELETE WHERE toYear(CAST(ts AS DateTime)) >= 2262 must remove year-2264 row at level 2"
         );
 
         drop(db);
