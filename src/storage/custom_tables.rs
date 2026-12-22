@@ -5893,7 +5893,8 @@ impl CustomColType {
     /// `normalize_mutated_row`). Keeps read-time schema-evolution coercion (`coerce_value`, used by
     /// `read_segment_rows_evolved`, local layout-only compaction, and snapshot export) unchanged at
     /// all apply levels, while at apply level 2+ preserving 19-digit year 2262–2286 nanosecond
-    /// decimal strings written into `DateTime`/`DateTime64` columns without clamping to `i64::MAX`.
+    /// decimal strings written into top-level (or `Nullable`/`LowCardinality`) `DateTime` /
+    /// `DateTime64` columns without clamping to `i64::MAX`.
     pub(crate) fn coerce_write_value(&self, val: &JsonValue) -> JsonValue {
         if matches!(val, JsonValue::Null) {
             return self.coerce_value(val);
@@ -5908,6 +5909,39 @@ impl CustomColType {
             }
             _ => self.coerce_value(val),
         }
+    }
+
+    fn is_top_level_datetime_like(&self) -> bool {
+        match self {
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                inner.is_top_level_datetime_like()
+            }
+            CustomColType::DateTime(_)
+            | CustomColType::DateTime64(_)
+            | CustomColType::DateTime64Tz(_, _) => true,
+            _ => false,
+        }
+    }
+
+    /// Read-time materialization coercion for cells already stored in `TableState::memtable` (and
+    /// post-evolution LWW key canonicalization). Because schema-altering DDL (`ADD COLUMN`,
+    /// `MODIFY COLUMN`, `RENAME COLUMN`, `CLEAR COLUMN`) flushes the memtable first, memtable cells
+    /// already passed write coercion for the active schema. At apply level 2+, preserving an
+    /// already-stored exact 19-digit `(i64::MAX, 10^19)` decimal string on top-level (or
+    /// `Nullable`/`LowCardinality`) `DateTime`/`DateTime64` columns keeps projected memtable reads
+    /// (`required_names.is_some()`) identical to unprojected memtable reads and post-flush `.ctseg`
+    /// reads (`needs_coerce == false`), while keeping `coerce_value` identical to baseline for lazy
+    /// read-time schema evolution (`read_segment_rows_evolved`, layout-only compaction, and
+    /// snapshot export).
+    pub(crate) fn coerce_memtable_value(&self, val: &JsonValue) -> JsonValue {
+        if crate::cluster::apply_level::epoch_datetime_compare_active()
+            && self.is_top_level_datetime_like()
+            && let JsonValue::String(s) = val
+            && is_exact_overflow_unix_ns_str(s)
+        {
+            return val.clone();
+        }
+        self.coerce_value(val)
     }
 
     /// TRA-308: an `Array`, `Tuple` or `Map` value (also nested, or wrapped in `Nullable` /
@@ -6096,6 +6130,16 @@ fn coerce_to_string(val: &JsonValue) -> JsonValue {
         JsonValue::Float(f) => JsonValue::String(format!("{f}")),
         other => JsonValue::String(other.to_canonical_string()),
     }
+}
+
+fn is_exact_overflow_unix_ns_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 19
+        && bytes.iter().all(|b| b.is_ascii_digit())
+        && matches!(
+            s.parse::<u64>(),
+            Ok(u) if u > i64::MAX as u64 && u < 10_000_000_000_000_000_000
+        )
 }
 
 fn coerce_datetime_value(val: &JsonValue, prec: u8) -> JsonValue {
@@ -98613,7 +98657,7 @@ fn materialize_memtable_row_owned(
         if cleared {
             row.insert(col.name.clone(), col.materialize_default());
         } else if let Some(val) = mr.data.get(&col.name) {
-            row.insert(col.name.clone(), col.col_type.coerce_value(val));
+            row.insert(col.name.clone(), col.col_type.coerce_memtable_value(val));
         } else {
             row.insert(col.name.clone(), col.materialize_default());
         }
@@ -101098,7 +101142,7 @@ fn materialize_memtable_row_with_extra(
         if cleared {
             row.insert(col.name.clone(), col.materialize_default());
         } else if let Some(val) = mr.data.get(&col.name) {
-            row.insert(col.name.clone(), col.col_type.coerce_value(val));
+            row.insert(col.name.clone(), col.col_type.coerce_memtable_value(val));
         } else {
             row.insert(col.name.clone(), col.materialize_default());
         }
@@ -101416,7 +101460,7 @@ fn order_by_key_canonical(
     for col in order_by {
         let raw = row.get(col).unwrap_or(&JsonValue::Null);
         let normalized = match col_types.get(col) {
-            Some(ct) => ct.coerce_value(raw),
+            Some(ct) => ct.coerce_memtable_value(raw),
             None => raw.clone(),
         };
         parts.push(normalized.to_canonical_string());

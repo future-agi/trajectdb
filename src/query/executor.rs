@@ -120776,9 +120776,13 @@ mod tests {
             );
         }
 
-        // 2) INSERT / UPDATE of overflow `CAST(... AS DateTime*)` into `DateTime`, `DateTime64(3)`,
-        //    `DateTime64(6)`, and `DateTime64(9)` must preserve the exact year-2264 instant
-        //    without clamping to `i64::MAX`, in both memtable and after `FLUSH`.
+        // 2) INSERT / UPDATE of overflow `CAST(... AS DateTime*)` into top-level `DateTime`,
+        //    `DateTime64(3)`, `DateTime64(6)`, and `DateTime64(9)` must preserve the exact
+        //    year-2264 instant without clamping to `i64::MAX`, identically across unprojected and
+        //    projected memtable reads (`ORDER BY`, `LIMIT`, top-k) and after `FLUSH`.
+        //    Include an extra `pad` column so `SELECT d FROM {tbl} ORDER BY k` and
+        //    `SELECT d FROM {tbl} LIMIT 10` both trigger projected memtable materialization
+        //    (`required_names.is_some()`).
         for (tbl, col_ty, expected_val) in [
             ("dst_dt0", "DateTime", JsonValue::Int(9_300_000_000)),
             ("dst_dt3", "DateTime64(3)", JsonValue::Int(9_300_000_000_000)),
@@ -120790,12 +120794,12 @@ mod tests {
             ),
         ] {
             db.query(&format!(
-                "CREATE TABLE {tbl} (k Int64, d {col_ty}) ENGINE = MergeTree ORDER BY k"
+                "CREATE TABLE {tbl} (k Int64, pad Int64, d {col_ty}) ENGINE = MergeTree ORDER BY k"
             ))
             .unwrap();
             db.query(&format!(
-                "INSERT INTO {tbl} VALUES (1, CAST(9300000000 AS DateTime)), \
-                 (2, CAST('9300000000' AS DateTime)), (3, 1700000000)"
+                "INSERT INTO {tbl} VALUES (1, 10, CAST(9300000000 AS DateTime)), \
+                 (2, 20, CAST('9300000000' AS DateTime)), (3, 30, 1700000000)"
             ))
             .unwrap();
             db.query(&format!(
@@ -120806,22 +120810,38 @@ mod tests {
                 "ALTER TABLE {tbl} UPDATE d = CAST(d AS DateTime) WHERE k = 1"
             ))
             .unwrap();
+            let expected3 = vec![
+                expected_val.clone(),
+                expected_val.clone(),
+                expected_val.clone(),
+            ];
+            let expected2 = vec![expected_val.clone(), expected_val.clone()];
             for phase in ["memtable", "flushed"] {
                 if phase == "flushed" {
                     db.query("FLUSH").unwrap();
                 }
-                let got: Vec<JsonValue> = db
-                    .query(&format!("SELECT d FROM {tbl} ORDER BY k"))
-                    .unwrap()
-                    .rows
-                    .into_iter()
-                    .map(|r| r[0].clone())
-                    .collect();
-                assert_eq!(
-                    got,
-                    vec![expected_val.clone(), expected_val.clone(), expected_val.clone()],
-                    "{tbl} ({phase}): INSERT/UPDATE of CAST(9300000000 AS DateTime) must preserve exact 2264 value"
-                );
+                for (q, exp) in [
+                    (format!("SELECT d FROM {tbl} ORDER BY k"), &expected3),
+                    (format!("SELECT d FROM {tbl} LIMIT 10"), &expected3),
+                    (format!("SELECT d FROM {tbl} ORDER BY k LIMIT 2"), &expected2),
+                    (
+                        format!("SELECT d FROM {tbl} ORDER BY k, pad LIMIT 2"),
+                        &expected2,
+                    ),
+                    (format!("SELECT d FROM {tbl}"), &expected3),
+                ] {
+                    let got: Vec<JsonValue> = db
+                        .query(&q)
+                        .unwrap()
+                        .rows
+                        .into_iter()
+                        .map(|r| r[0].clone())
+                        .collect();
+                    assert_eq!(
+                        got, *exp,
+                        "{tbl} ({phase}) `{q}`: INSERT/UPDATE of CAST(9300000000 AS DateTime) must preserve exact 2264 value across projected & unprojected reads"
+                    );
+                }
                 assert_eq!(
                     keys(&format!(
                         "SELECT k FROM {tbl} WHERE d < '2200-01-01 00:00:00' ORDER BY k"
@@ -120837,11 +120857,67 @@ mod tests {
             }
         }
 
+        // Also verify non-rescalable sub-µs year-2264 strings in `DateTime` and `ReplacingMergeTree`
+        // `ORDER BY d` (LWW projected memtable + key canonicalization) stay identical across
+        // memtable and flushed reads at level 2.
+        db.query(
+            "CREATE TABLE dst_dt0_subus (k Int64, pad Int64, d DateTime) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO dst_dt0_subus VALUES (1, 10, '9300000000123456789')")
+            .unwrap();
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            for q in [
+                "SELECT d FROM dst_dt0_subus ORDER BY k",
+                "SELECT d FROM dst_dt0_subus LIMIT 10",
+            ] {
+                assert_eq!(
+                    db.query(q).unwrap().rows,
+                    vec![vec![JsonValue::String("9300000000123456789".into())]],
+                    "dst_dt0_subus ({phase}) `{q}`: non-rescalable 2264 string must match across memtable and flushed projected reads"
+                );
+            }
+        }
+        db.query(
+            "CREATE TABLE dst_dt9_rmt (d DateTime64(9), pad Int64, v Int64) ENGINE = ReplacingMergeTree ORDER BY d",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO dst_dt9_rmt VALUES \
+             (CAST(9300000000 AS DateTime), 10, 1), \
+             (CAST(9400000000 AS DateTime), 20, 2)",
+        )
+        .unwrap();
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            assert_eq!(
+                db.query("SELECT d, v FROM dst_dt9_rmt FINAL ORDER BY v")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![
+                        JsonValue::String("9300000000000000000".into()),
+                        JsonValue::Int(1)
+                    ],
+                    vec![
+                        JsonValue::String("9400000000000000000".into()),
+                        JsonValue::Int(2)
+                    ],
+                ],
+                "dst_dt9_rmt ({phase}): ReplacingMergeTree ORDER BY DateTime64(9) must keep distinct year-2264 and year-2267 rows"
+            );
+        }
+
         // Verify read-time schema-evolution coercion (`CustomColType::coerce_value`, used by
         // `read_segment_rows_evolved`, layout-only compaction, and snapshot export) keeps exact
         // baseline `coerce_i64_or_preserve` behavior at all levels, while write coercion
-        // (`coerce_write_value`, used by `INSERT`/`UPDATE`) preserves year-2264 values only at
-        // apply level 2+ and keeps baseline at apply level 1.
+        // (`coerce_write_value`) and memtable materialization (`coerce_memtable_value`) preserve
+        // year-2264 values only at apply level 2+ and keep baseline at apply level 1.
         let overflow_str = JsonValue::String("9300000000000000000".into());
         assert_eq!(
             CustomColType::DateTime(None).coerce_value(&overflow_str),
@@ -120853,12 +120929,22 @@ mod tests {
             JsonValue::Int(9_300_000_000),
             "level-2 write coercion must preserve year-2264 instant without clamping"
         );
+        assert_eq!(
+            CustomColType::DateTime64(9).coerce_memtable_value(&overflow_str),
+            overflow_str,
+            "level-2 memtable materialization must preserve stored year-2264 DateTime64(9) string"
+        );
         {
             let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
             assert_eq!(
                 CustomColType::DateTime(None).coerce_write_value(&overflow_str),
                 JsonValue::Int(i64::MAX),
                 "level-1 write coercion must keep baseline coerce_i64_or_preserve behavior"
+            );
+            assert_eq!(
+                CustomColType::DateTime64(9).coerce_memtable_value(&overflow_str),
+                JsonValue::Int(i64::MAX),
+                "level-1 memtable materialization must keep baseline coerce_i64_or_preserve behavior"
             );
         }
 
