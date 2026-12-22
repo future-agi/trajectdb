@@ -52674,4 +52674,212 @@ mod tests {
         drop(leader);
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn wan_tenant_provenance_level_1_fst_no_false_negative_for_keyless_and_nested_paths() {
+        use crate::cluster::apply_level::{ApplyLevelScope, APPLY_LEVEL_UNSTAMPED};
+        use crate::model::ids::ATTR_WAN_TENANT_PROVENANCE;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_lvl1_fst_keyless_nested_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let mut nested_map = BTreeMap::new();
+        nested_map.insert(
+            "nested_leaf".to_string(),
+            JsonValue::String("acme_nested_tok".to_string()),
+        );
+
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let mut sp_flat = Span {
+                trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000701").unwrap(),
+                span_id: SpanId::from_hex("5c0e0000000b0001").unwrap(),
+                name: "keyless_span".into(),
+                start_ns: 1_760_000_000_000_000_001,
+                end_ns: 1_760_000_000_000_500_001,
+                ..Span::default()
+            };
+            sp_flat.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String("acme_keyless_tok".to_string()),
+            );
+
+            let mut sp_nested = Span {
+                trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000702").unwrap(),
+                span_id: SpanId::from_hex("5c0e0000000b0002").unwrap(),
+                name: "nested_span".into(),
+                start_ns: 1_760_000_000_000_000_002,
+                end_ns: 1_760_000_000_000_500_002,
+                ..Span::default()
+            };
+            sp_nested.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::Object(nested_map),
+            );
+            db.ingest_spans(vec![sp_flat, sp_nested]).unwrap();
+        }
+
+        // Flush OUTSIDE any apply scope (just like BgFlushJob / compaction / rebuild), so `.tidx`
+        // skips `__trajectdb_wan_tenant` tokens completely.
+        db.flush().unwrap();
+
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            for (label, sql) in [
+                (
+                    "SEARCH_TEXT",
+                    "SELECT count() FROM spans WHERE SEARCH_TEXT('acme_keyless_tok')",
+                ),
+                (
+                    "PHRASE_SEARCH(1-arg)",
+                    "SELECT count() FROM spans WHERE PHRASE_SEARCH('acme_keyless_tok')",
+                ),
+                (
+                    "ANY_ATTR_CONTAINS",
+                    "SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('acme_keyless_tok')",
+                ),
+                (
+                    "nested dotted path",
+                    "SELECT count() FROM spans WHERE attributes.__trajectdb_wan_tenant.nested_leaf LIKE '%acme_nested_tok%'",
+                ),
+                (
+                    "nested JSONExtractString",
+                    "SELECT count() FROM spans WHERE JSONExtractString(attributes, '__trajectdb_wan_tenant.nested_leaf') LIKE '%acme_nested_tok%'",
+                ),
+            ] {
+                let cnt = db.query(sql).unwrap().rows[0][0].as_i64().unwrap();
+                assert_eq!(
+                    cnt, 1,
+                    "level-1 {label} on background-flushed segment must return 1 (got {cnt})"
+                );
+            }
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_direct_pass0_fst_count_never_counts_hidden_attribute() {
+        use crate::cluster::apply_level::{ApplyLevelScope, APPLY_LEVEL_UNSTAMPED};
+        use crate::model::ids::ATTR_WAN_TENANT_PROVENANCE;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_pass0_direct_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // Ingest and flush INSIDE level 1 so `.tidx` indexes `__trajectdb_wan_tenant` and all its
+        // tokens (identical to a pre-upgrade `v1.12.0` or level-1 flushed segment).
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let mut sp_single = Span {
+                trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000801").unwrap(),
+                span_id: SpanId::from_hex("5c0e0000000c0001").unwrap(),
+                name: "legacy_wan_single".into(),
+                start_ns: 1_760_000_000_000_000_001,
+                end_ns: 1_760_000_000_000_500_001,
+                ..Span::default()
+            };
+            sp_single.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String("acme_only_wan".to_string()),
+            );
+
+            let mut sp_multi = Span {
+                trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000802").unwrap(),
+                span_id: SpanId::from_hex("5c0e0000000c0002").unwrap(),
+                name: "legacy_wan_multi".into(),
+                start_ns: 1_760_000_000_000_000_002,
+                end_ns: 1_760_000_000_000_500_002,
+                ..Span::default()
+            };
+            sp_multi.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String("col:_tenant=multi_tok_wan".to_string()),
+            );
+
+            db.ingest_spans(vec![sp_single, sp_multi]).unwrap();
+            db.flush().unwrap();
+        }
+
+        // Positive control in a clean direct/level-2 segment with a visible attribute.
+        let mut sp_vis = Span {
+            trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000803").unwrap(),
+            span_id: SpanId::from_hex("5c0e0000000c0003").unwrap(),
+            name: "visible_span".into(),
+            start_ns: 1_760_000_000_000_000_003,
+            end_ns: 1_760_000_000_000_500_003,
+            ..Span::default()
+        };
+        sp_vis.attributes.insert(
+            "env".to_string(),
+            JsonValue::String("visible_prod_tok".to_string()),
+        );
+        db.ingest_spans(vec![sp_vis]).unwrap();
+        db.flush().unwrap();
+
+        // At direct execution, `__trajectdb_wan_tenant` is hidden. Pass-0 `count()` must agree
+        // with `SELECT *` (0) for single-token values, multi-token values, and key-name substrings!
+        for (label, sql) in [
+            (
+                "ANY_ATTR_CONTAINS(acme_only_wan)",
+                "SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('acme_only_wan')",
+            ),
+            (
+                "SEARCH_TEXT(acme_only_wan)",
+                "SELECT count() FROM spans WHERE SEARCH_TEXT('acme_only_wan')",
+            ),
+            (
+                "ANY_ATTR_CONTAINS(multi_tok_wan)",
+                "SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('multi_tok_wan')",
+            ),
+            (
+                "SEARCH_TEXT(multi_tok_wan)",
+                "SELECT count() FROM spans WHERE SEARCH_TEXT('multi_tok_wan')",
+            ),
+            (
+                "ANY_ATTR_CONTAINS(wan_tenant)",
+                "SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('wan_tenant')",
+            ),
+            (
+                "SEARCH_TEXT(wan_tenant)",
+                "SELECT count() FROM spans WHERE SEARCH_TEXT('wan_tenant')",
+            ),
+        ] {
+            let cnt = db.query(sql).unwrap().rows[0][0].as_i64().unwrap();
+            assert_eq!(
+                cnt, 0,
+                "direct Pass-0 {label} must not count hidden __trajectdb_wan_tenant (got {cnt})"
+            );
+        }
+        assert!(
+            db.query("SELECT * FROM spans WHERE ANY_ATTR_CONTAINS('acme_only_wan')")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('visible_prod_tok')")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap(),
+            1,
+            "visible attribute in clean segment must still return count() == 1"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

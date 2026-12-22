@@ -57513,19 +57513,35 @@ fn fst_target_has_case_mapping(expr: &Expr) -> bool {
     }
 }
 
+/// Returns `true` when an attribute key or nested attribute path targets
+/// `ATTR_WAN_TENANT_PROVENANCE` (`__trajectdb_wan_tenant`, e.g. `__trajectdb_wan_tenant`,
+/// `__trajectdb_wan_tenant.foo`, `$.__trajectdb_wan_tenant[0]`, or `attributes.__trajectdb_wan_tenant.foo`).
+#[inline]
+fn targets_wan_tenant_provenance_attr(key: &str) -> bool {
+    let stripped = key
+        .trim()
+        .trim_start_matches("$.")
+        .trim_start_matches('.')
+        .trim_start_matches("attributes.")
+        .trim_start_matches("attrs_string.")
+        .trim_start_matches("attrs_number.")
+        .trim_start_matches("attrs_bool.");
+    let first_seg = stripped
+        .split(['.', '['])
+        .next()
+        .unwrap_or(stripped)
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    first_seg.eq_ignore_ascii_case(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE)
+}
+
 /// Returns `(scope, split_newlines, via_upper)` for an expression eligible for `.tidx` FST pruning.
 fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQueryScope, bool, bool)> {
     use crate::storage::fst_index::FstQueryScope;
-    let targets_wan_prov = |key: &str| {
-        key.trim_start_matches("$.")
-            .trim_start_matches('.')
-            .eq_ignore_ascii_case(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE)
-    };
     let (inner, via_upper) = unwrap_fst_target(expr);
     match inner {
         Expr::Column(c) => {
             if let Some(attr_key) = extract_dotted_attr_col(c) {
-                if targets_wan_prov(&attr_key) {
+                if targets_wan_tenant_provenance_attr(&attr_key) {
                     return None;
                 }
                 return Some((FstQueryScope::AttributesOnly, false, via_upper));
@@ -57577,7 +57593,7 @@ fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQuer
         Expr::JsonExtract { column, path, .. }
             if is_attr_map_col(column) && is_shredded_path(path) =>
         {
-            if targets_wan_prov(path) {
+            if targets_wan_tenant_provenance_attr(path) {
                 return None;
             }
             Some((FstQueryScope::AttributesOnly, false, via_upper))
@@ -57595,7 +57611,9 @@ fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQuer
                 ) =>
         {
             match &args[1] {
-                Expr::Literal(Literal::Str(k)) if targets_wan_prov(k) => return None,
+                Expr::Literal(Literal::Str(k)) if targets_wan_tenant_provenance_attr(k) => {
+                    return None;
+                }
                 Expr::Literal(Literal::Str(_)) => {}
                 _ if crate::cluster::apply_level::legacy_wan_tenant_provenance_active() => {
                     return None;
@@ -57777,6 +57795,13 @@ fn extract_conjunctive_fst_needles(
         }
         Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
             "SEARCH_TEXT" | "TEXT_SEARCH" => {
+                // Under level-1 replicated apply, `__trajectdb_wan_tenant` is still visible to
+                // queries, whereas segments flushed outside an apply scope (background flush /
+                // compaction / rebuild) omit its tokens from `.tidx`. Skip `AllText` FST pruning
+                // at level 1 so results never depend on which thread flushed a segment.
+                if crate::cluster::apply_level::legacy_wan_tenant_provenance_active() {
+                    return;
+                }
                 if let Some(Expr::Literal(Literal::Str(needle))) = args.first() {
                     let trimmed = needle.trim();
                     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
@@ -57802,11 +57827,26 @@ fn extract_conjunctive_fst_needles(
             }
             "PHRASE_SEARCH" => {
                 // Only push into `.tidx` when 1-arg (all span text) OR when 2-arg haystack is a
-                // direct span column — NEVER push computed expressions (`COALESCE`/`CONCAT`)!
+                // direct span column — NEVER push computed expressions (`COALESCE`/`CONCAT`),
+                // `__trajectdb_wan_tenant` attribute paths, or level-1 all-text/attributes scans!
+                let legacy_wan = crate::cluster::apply_level::legacy_wan_tenant_provenance_active();
                 let (can_push, phrase_arg) = if args.len() >= 2 {
-                    (matches!(args.first(), Some(Expr::Column(_))), args.get(1))
+                    let col_ok = match args.first() {
+                        Some(Expr::Column(c)) => {
+                            let targets_wan = extract_dotted_attr_col(c)
+                                .is_some_and(|k| targets_wan_tenant_provenance_attr(&k));
+                            let is_attrs_map = c
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(c)
+                                .eq_ignore_ascii_case("attributes");
+                            !targets_wan && !(legacy_wan && is_attrs_map)
+                        }
+                        _ => false,
+                    };
+                    (col_ok, args.get(1))
                 } else {
-                    (true, args.first())
+                    (!legacy_wan, args.first())
                 };
                 if can_push
                     && let Some(Expr::Literal(Literal::Str(phrase))) = phrase_arg
@@ -57822,6 +57862,9 @@ fn extract_conjunctive_fst_needles(
                 }
             }
             "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" => {
+                if crate::cluster::apply_level::legacy_wan_tenant_provenance_active() {
+                    return;
+                }
                 if let Some(Expr::Literal(Literal::Str(needle))) = args.first()
                     && crate::storage::fst_index::is_unicode_fold_queryable(needle)
                 {
@@ -58144,6 +58187,7 @@ fn eval_fst_plan_on_segment_partitioned_with_verified(
         let eligible_word = !*via_upper
             && is_eligible_fst_exact_word(&low)
             && !is_rls_scope_pass0_unsafe(seg, &low)
+            && !is_wan_provenance_pass0_unsafe(seg, &low)
             && match scope {
                 crate::storage::fst_index::FstQueryScope::AttributesOnly => {
                     !low.contains("trajectdb_raw") && low.bytes().any(|b| matches!(b, b'g'..=b'z'))
@@ -58201,6 +58245,11 @@ impl FstVerifiedCache {
         if cached_scope != expected_scope || !cached_word.eq_ignore_ascii_case(expected_word) {
             return None;
         }
+        if !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+            && crate::model::ids::ATTR_WAN_TENANT_PROVENANCE.contains(cached_word.as_str())
+        {
+            return None;
+        }
         self.by_seg.get(&seg_id).map(Vec::as_slice)
     }
 }
@@ -58220,9 +58269,12 @@ fn prune_segments_with_fst_verified(
     {
         let (needle, scope, via_upper) = &fst_plan.clauses[0][0][0];
         let low = needle.to_ascii_lowercase();
+        let wan_key_unsafe = !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+            && crate::model::ids::ATTR_WAN_TENANT_PROVENANCE.contains(low.as_str());
         let eligible = !*via_upper
             && is_eligible_fst_exact_word(&low)
             && !crate::model::ids::ATTR_RLS_TENANT_SCOPE.contains(low.as_str())
+            && !wan_key_unsafe
             && match scope {
                 crate::storage::fst_index::FstQueryScope::AttributesOnly => {
                     !low.contains("trajectdb_raw") && low.bytes().any(|b| matches!(b, b'g'..=b'z'))
@@ -58561,6 +58613,37 @@ fn is_rls_scope_pass0_unsafe(seg: &ColumnarSegment, w_low: &str) -> bool {
             .may_match_attr_value(crate::model::ids::ATTR_RLS_TENANT_SCOPE, w_low)
 }
 
+/// Returns `true` when Pass-0 exact-word `.tidx` hits on `seg` could originate from a hidden
+/// `__trajectdb_wan_tenant` attribute indexed by `v1.12.0` or a level-1 flush, so direct /
+/// level-2 reads must fall back to row-level verification instead of trusting Pass-0 counts/rows.
+#[inline]
+fn is_wan_provenance_pass0_unsafe(seg: &ColumnarSegment, w_low: &str) -> bool {
+    if crate::cluster::apply_level::legacy_wan_tenant_provenance_active() {
+        return false;
+    }
+    if crate::model::ids::ATTR_WAN_TENANT_PROVENANCE.contains(w_low)
+        || seg
+            .zonemap
+            .may_match_attr_value(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE, w_low)
+    {
+        return true;
+    }
+    // Every `v1.12.0` or level-1 segment that indexed any token from `__trajectdb_wan_tenant`
+    // (including multi-token strings, nested JSON, or arrays that full-value `attr_val_bloom`
+    // cannot match per token) indexed the key name itself into `NS_ATTR_WORD` first. Clean
+    // level-2 segments skip the key in `TidxBuilder::index_span` and answer empty in O(1).
+    let Some(idx) = seg.fst_index() else {
+        return true;
+    };
+    !matches!(
+        idx.search_exact_word_rows(
+            crate::model::ids::ATTR_WAN_TENANT_PROVENANCE,
+            crate::storage::fst_index::FstQueryScope::AttributesOnly,
+        ),
+        Ok((Some(rows), _)) if rows.is_empty()
+    )
+}
+
 /// Compute 100% mathematically verified Pass-0 `.tidx` row IDs for `pred` on `seg` (zero Merkle I/O!).
 /// Every returned `row_idx: u32` is live (`.tdv`-filtered), sorted ascending, and guaranteed to
 /// satisfy `pred` without reading `.tpak` payloads!
@@ -58571,10 +58654,11 @@ fn seg_pass0_verified_rows_for_streaming_pred(
     use crate::storage::fst_index::FstQueryScope;
     match pred {
         StreamingTextPred::SearchTextAll(needles) => {
-            if !needles
-                .iter()
-                .all(|w| is_eligible_fst_exact_word(w) && !is_rls_scope_pass0_unsafe(seg, w))
-            {
+            if !needles.iter().all(|w| {
+                is_eligible_fst_exact_word(w)
+                    && !is_rls_scope_pass0_unsafe(seg, w)
+                    && !is_wan_provenance_pass0_unsafe(seg, w)
+            }) {
                 return Ok(None);
             }
             let wrefs: Vec<(&str, FstQueryScope)> = needles
@@ -58589,7 +58673,11 @@ fn seg_pass0_verified_rows_for_streaming_pred(
             };
             let wrefs: Vec<(&str, FstQueryScope)> = needles
                 .iter()
-                .filter(|w| is_eligible_fst_exact_word(w) && !is_rls_scope_pass0_unsafe(seg, w))
+                .filter(|w| {
+                    is_eligible_fst_exact_word(w)
+                        && !is_rls_scope_pass0_unsafe(seg, w)
+                        && !is_wan_provenance_pass0_unsafe(seg, w)
+                })
                 .map(|w| (w.as_str(), FstQueryScope::AllText))
                 .collect();
             if wrefs.is_empty() {
@@ -58604,10 +58692,11 @@ fn seg_pass0_verified_rows_for_streaming_pred(
             }))
         }
         StreamingTextPred::AnyAttrContains(needle_low) => {
-            // Ensure Pass-0 `NS_ATTR_WORD` hit cannot come from internal `__trajectdb_raw_*`
-            // or `__trajectdb_rls_scope` keys!
+            // Ensure Pass-0 `NS_ATTR_WORD` hit cannot come from internal `__trajectdb_raw_*`,
+            // `__trajectdb_rls_scope`, or `__trajectdb_wan_tenant` keys!
             if !is_eligible_fst_exact_word(needle_low)
                 || is_rls_scope_pass0_unsafe(seg, needle_low)
+                || is_wan_provenance_pass0_unsafe(seg, needle_low)
                 || needle_low.contains("trajectdb_raw")
                 || !needle_low.bytes().any(|b| matches!(b, b'g'..=b'z'))
             {
