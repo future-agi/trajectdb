@@ -4239,16 +4239,21 @@ fn is_valid_sql_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn principal_caller_tenant(principal: &AuthenticatedPrincipal) -> Option<&str> {
-    principal.tenant_scopes.iter().find_map(|s| {
-        if s == "*" || s.starts_with("scope:") {
-            None
-        } else if let Some((_, v)) = s.split_once('=') {
-            Some(v)
-        } else {
-            Some(s.as_str())
-        }
-    })
+fn principal_caller_tenant_for_db(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> Option<String> {
+    db.effective_media_scopes(principal)
+        .into_iter()
+        .find_map(|s| {
+            if s == "*" || s.starts_with("scope:") {
+                None
+            } else if let Some((_, v)) = s.split_once('=') {
+                Some(v.to_string())
+            } else {
+                Some(s)
+            }
+        })
 }
 
 fn resolve_local_insert_target(
@@ -4394,8 +4399,9 @@ fn resolve_local_insert_target(
     if let Ok(Some(dict_def)) = db.dictionaries().get_dictionary(table) {
         // Enforce write grants and ownership before exposing dictionary column schema.
         db.validate_row_write_scope(table, &mut [], role, Some(&dict_def))?;
-        let caller_tenant = principal_caller_tenant(principal);
-        dict_def.check_owner_access(role, principal.is_admin, caller_tenant)?;
+        let caller_tenant = principal_caller_tenant_for_db(db, principal);
+        let unscoped_admin = db.principal_is_unscoped_admin(principal)?;
+        dict_def.check_owner_access(role, unscoped_admin, caller_tenant.as_deref())?;
         let mut schema_map: BTreeMap<String, ChType> = BTreeMap::new();
         let mut all_cols = Vec::new();
         let pk_default_ty = match dict_def.layout {
@@ -4613,8 +4619,9 @@ fn execute_local_insert_in_session(
             let dict_def = db.dictionaries().get_dictionary(table)?.ok_or_else(|| {
                 DbError::NotFound(format!("dictionary '{table}' not found"))
             })?;
-            let caller_tenant = principal_caller_tenant(principal);
-            dict_def.check_owner_access(role, principal.is_admin, caller_tenant)?;
+            let caller_tenant = principal_caller_tenant_for_db(db, principal);
+            let unscoped_admin = db.principal_is_unscoped_admin(principal)?;
+            dict_def.check_owner_access(role, unscoped_admin, caller_tenant.as_deref())?;
             if rows_json.is_empty() {
                 return Ok(0);
             }
@@ -4625,7 +4632,7 @@ fn execute_local_insert_in_session(
                     check_rows.push(map.clone());
                 }
             }
-            if !principal.is_admin {
+            if !unscoped_admin {
                 db.validate_row_write_scope(table, &mut check_rows, role, Some(&dict_def))?;
             }
             use crate::storage::dictionaries::DictValue;

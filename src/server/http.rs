@@ -4659,9 +4659,12 @@ fn handle_request_auth_then_decompress(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Some(err_resp) =
-        crate::server::routes::enforce_internal_dremel_auth(req, &principal, policy)
-    {
+    if let Some(err_resp) = crate::server::routes::enforce_internal_dremel_auth_with_db(
+        Some(target_db),
+        req,
+        &principal,
+        policy,
+    ) {
         return err_resp;
     }
     if crate::server::routes::is_public_probe_or_ui_request(req) {
