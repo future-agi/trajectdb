@@ -793,6 +793,10 @@ fn looks_like_trajectdb_data_dir(dir: &Path) -> bool {
         "MANIFEST",
         "BACKUP_MANIFEST.json",
         DATA_DIR_LOCK_FILE,
+        RESTORE_PREPARE,
+        RESTORE_MOVE,
+        RESTORE_INSTALL,
+        RESTORE_CLEANUP,
         "databases.json",
         "schema_migrations.json",
         "mv_catalog.json",
@@ -1462,12 +1466,11 @@ pub(crate) fn guard_legacy_restore(dst: &Path) -> Result<()> {
             continue;
         };
         if let Some((pid, ns)) = tag.split_once('_')
-            && pid.parse::<u32>().is_ok()
-            && ns.parse::<u64>().is_ok()
+            && is_decimal::<u32>(pid)
+            && is_decimal::<u64>(ns)
             && entry.file_type()?.is_dir()
-            && parent
-                .join(format!(".trajectdb_restore_staging_{tag}"))
-                .is_dir()
+            && fs::symlink_metadata(parent.join(format!(".trajectdb_restore_staging_{tag}")))
+                .is_ok_and(|m| m.is_dir())
         {
             return Err(DbError::Storage(format!(
                 "missing data directory '{}' with interrupted legacy restore at '{}'. Recover the intended directory before opening",
@@ -1756,10 +1759,12 @@ fn restore_phase(dst: &Path) -> Result<Option<&'static str>> {
         RESTORE_CLEANUP,
     ] {
         let path = dst.join(phase);
-        if !path.try_exists()? {
-            continue;
-        }
-        if found.is_some() || !fs::symlink_metadata(&path)?.is_dir() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if found.is_some() || !meta.is_dir() {
             return Err(DbError::Corruption(format!(
                 "invalid restore state at {}",
                 path.display()
@@ -1776,26 +1781,49 @@ fn advance_restore(dst: &Path, current: &str, next: &str) -> Result<()> {
     Ok(())
 }
 
+fn symlink_meta_optional(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 // Keep the identifying record until the private trees are gone, including
 // during a second crash in cleanup. Never recursively remove an unknown directory.
 fn cleanup_restore_work(work: &Path) -> Result<()> {
     let intent = work.join("intent");
-    let has_state = work.join("old").try_exists()? || work.join("new").try_exists()?;
+    let old_meta = symlink_meta_optional(&work.join("old"))?;
+    let new_meta = symlink_meta_optional(&work.join("new"))?;
+    let has_state = old_meta.is_some() || new_meta.is_some();
     if has_state {
-        if fs::read(&intent)? != RESTORE_TAG {
+        let Some(intent_meta) = symlink_meta_optional(&intent)? else {
+            return Err(DbError::Corruption(
+                "unknown restore working directory".into(),
+            ));
+        };
+        if !intent_meta.is_file() || fs::read(&intent)? != RESTORE_TAG {
             return Err(DbError::Corruption(
                 "unknown restore working directory".into(),
             ));
         }
-        for name in ["old", "new"] {
-            let dir = work.join(name);
-            if dir.try_exists()? {
-                fs::remove_dir_all(dir)?;
+        for (name, meta) in [("old", old_meta), ("new", new_meta)] {
+            let Some(meta) = meta else {
+                continue;
+            };
+            if !meta.is_dir() {
+                return Err(DbError::Corruption(
+                    "unexpected entry in restore working directory".into(),
+                ));
             }
+            fs::remove_dir_all(work.join(name))?;
         }
         crate::storage::kernel_io::sync_dir(work)?;
     }
-    if intent.try_exists()? {
+    if let Some(intent_meta) = symlink_meta_optional(&intent)? {
+        if !intent_meta.is_file() {
+            return Err(DbError::Corruption("unrecognized restore intent".into()));
+        }
         let bytes = fs::read(&intent)?;
         if !RESTORE_TAG.starts_with(&bytes) {
             return Err(DbError::Corruption("unrecognized restore intent".into()));
@@ -1881,6 +1909,13 @@ pub(crate) fn recover_restore(dst: &Path, lock: Option<&DataDirLock>) -> Result<
     crate::storage::kernel_io::sync_dir(&new)?;
     crate::storage::kernel_io::sync_dir(dst)?;
     advance_restore(dst, RESTORE_INSTALL, RESTORE_CLEANUP)?;
+    #[cfg(test)]
+    if INTERRUPT_RESTORE.get() == Some(RESTORE_CLEANUP) {
+        INTERRUPT_RESTORE.set(None);
+        return Err(DbError::Storage(
+            "interrupted while cleaning up retired files".into(),
+        ));
+    }
     cleanup_restore_work(&dst.join(RESTORE_CLEANUP))?;
     crate::storage::kernel_io::sync_dir(dst)?;
     Ok(())
@@ -2016,10 +2051,18 @@ pub(crate) fn restore_backup_with_marker(
     let report = match prepare {
         Ok(report) => report,
         Err(error) => {
-            let _ = fs::remove_dir_all(staging);
+            let _ = cleanup_restore_work(&staging);
+            let _ = crate::storage::kernel_io::sync_dir(dst);
             return Err(error);
         }
     };
+    #[cfg(test)]
+    if INTERRUPT_RESTORE.get() == Some(RESTORE_PREPARE) {
+        INTERRUPT_RESTORE.set(None);
+        return Err(DbError::Storage(
+            "interrupted before committing staged restore".into(),
+        ));
+    }
     advance_restore(dst, RESTORE_PREPARE, RESTORE_MOVE)?;
     recover_restore(dst, Some(&lock))?;
     Ok(report)
@@ -2204,6 +2247,167 @@ mod tests {
                 fs::remove_dir_all(root).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn interrupted_restore_prepare_cleans_staging_without_touching_live_data() {
+        use crate::{DbConfig, Span, TraceId, TrajectDb};
+        for retry in [false, true] {
+            let root = std::env::temp_dir()
+                .join(format!("tdb-restore-prep-{}", SpanId::new_random().to_hex()));
+            let data = root.join("db");
+            let backup = root.join("backup");
+            let db = TrajectDb::open_path(&data).unwrap();
+            let trace_id = TraceId::new_random();
+            let span = || Span {
+                trace_id,
+                span_id: SpanId::new_random(),
+                ..Span::default()
+            };
+            db.ingest_spans(vec![span(), span()]).unwrap();
+            db.query("CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t VALUES (42)").unwrap();
+            db.backup_to(&backup).unwrap();
+            db.ingest_spans(vec![span()]).unwrap();
+            db.query("INSERT INTO t VALUES (99)").unwrap();
+            db.flush().unwrap();
+            drop(db);
+
+            INTERRUPT_RESTORE.set(Some(RESTORE_PREPARE));
+            let error = restore_backup(&backup, &data).unwrap_err();
+            assert!(error.to_string().contains("interrupted"), "{error}");
+            assert!(data.join(RESTORE_PREPARE).is_dir());
+            assert!(TrajectDb::open(DbConfig::new(&data).with_read_only(true)).is_err());
+
+            if retry {
+                restore_backup(&backup, &data).unwrap();
+                let db = TrajectDb::open_path(&data).unwrap();
+                assert_eq!(db.get_trace_spans(&trace_id).unwrap().len(), 2);
+                let result = db.query("SELECT count(), sum(id) FROM t").unwrap();
+                assert_eq!(result.rows[0][0].as_u64(), Some(1));
+                assert_eq!(result.rows[0][1].as_u64(), Some(42));
+                assert!(restore_phase(&data).unwrap().is_none());
+                drop(db);
+            } else {
+                // Opening writable must discard uncommitted staging while leaving all live data intact.
+                let db = TrajectDb::open_path(&data).unwrap();
+                assert_eq!(db.get_trace_spans(&trace_id).unwrap().len(), 3);
+                let result = db.query("SELECT count(), sum(id) FROM t").unwrap();
+                assert_eq!(result.rows[0][0].as_u64(), Some(2));
+                assert_eq!(result.rows[0][1].as_u64(), Some(141));
+                assert!(restore_phase(&data).unwrap().is_none());
+                assert!(!data.join(RESTORE_PREPARE).exists());
+                drop(db);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_restore_cleanup_removes_retired_tree_without_touching_restored_data() {
+        use crate::{DbConfig, Span, TraceId, TrajectDb};
+        let root = std::env::temp_dir().join(format!(
+            "tdb-restore-cleanup-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let data = root.join("db");
+        let backup = root.join("backup");
+        let db = TrajectDb::open_path(&data).unwrap();
+        let trace_id = TraceId::new_random();
+        let span = || Span {
+            trace_id,
+            span_id: SpanId::new_random(),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![span(), span()]).unwrap();
+        db.backup_to(&backup).unwrap();
+        db.ingest_spans(vec![span()]).unwrap();
+        db.flush().unwrap();
+        drop(db);
+
+        INTERRUPT_RESTORE.set(Some(RESTORE_CLEANUP));
+        let error = restore_backup(&backup, &data).unwrap_err();
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        assert!(data.join(RESTORE_CLEANUP).is_dir());
+        assert!(TrajectDb::open(DbConfig::new(&data).with_read_only(true)).is_err());
+
+        let db = TrajectDb::open_path(&data).unwrap();
+        assert_eq!(db.get_trace_spans(&trace_id).unwrap().len(), 2);
+        assert!(restore_phase(&data).unwrap().is_none());
+        assert!(!data.join(RESTORE_CLEANUP).exists());
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retry_restore_recognizes_orphaned_staging_without_lock_file() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb-restore-orphan-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let src = root.join("src");
+        let bkp = root.join("bkp");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("segments")).unwrap();
+        fs::write(src.join("segments/seg_1.tseg"), b"payload").unwrap();
+        fs::write(src.join("MANIFEST"), b"flushed_lsn=1\n").unwrap();
+        create_backup(&src, &bkp).unwrap();
+
+        // Simulate a target directory containing only an orphaned prepare dir (partial intent, no lock file).
+        let orphaned = dst.join(RESTORE_PREPARE);
+        fs::create_dir_all(&orphaned).unwrap();
+        fs::write(orphaned.join("intent"), b"trajectdb_").unwrap();
+
+        let report = restore_backup(&bkp, &dst).unwrap();
+        assert_eq!(report.files_copied, 2);
+        assert!(restore_phase(&dst).unwrap().is_none());
+        assert_eq!(fs::read(dst.join("segments/seg_1.tseg")).unwrap(), b"payload");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn guard_legacy_restore_rejects_non_decimal_and_symlink_staging() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb-legacy-guard-{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("db");
+
+        // Non-decimal signed prefix must not trigger the legacy restore guard.
+        let signed_old = root.join(".trajectdb_restore_old_+1_2");
+        let signed_stage = root.join(".trajectdb_restore_staging_+1_2");
+        fs::create_dir(&signed_old).unwrap();
+        fs::create_dir(&signed_stage).unwrap();
+        guard_legacy_restore(&target).unwrap();
+        fs::remove_dir(&signed_old).unwrap();
+        fs::remove_dir(&signed_stage).unwrap();
+
+        // Symlinked staging sibling must not trigger the legacy restore guard.
+        #[cfg(unix)]
+        {
+            let real_dir = root.join("elsewhere");
+            fs::create_dir(&real_dir).unwrap();
+            let old = root.join(".trajectdb_restore_old_11_22");
+            let stage_link = root.join(".trajectdb_restore_staging_11_22");
+            fs::create_dir(&old).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &stage_link).unwrap();
+            guard_legacy_restore(&target).unwrap();
+            fs::remove_file(&stage_link).unwrap();
+            fs::remove_dir(&old).unwrap();
+            fs::remove_dir(&real_dir).unwrap();
+        }
+
+        // Genuine legacy directory pair must block opening the missing target.
+        let old = root.join(".trajectdb_restore_old_11_22");
+        let stage = root.join(".trajectdb_restore_staging_11_22");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let err = guard_legacy_restore(&target).unwrap_err();
+        assert!(err.to_string().contains(".trajectdb_restore_old_11_22"), "{err}");
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

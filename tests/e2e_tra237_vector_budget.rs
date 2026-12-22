@@ -337,6 +337,30 @@ fn vector_and_rrf_topk_are_budgeted() {
         ))
         .expect_err("tiny budget must also reject NULLS FIRST vector top-k");
     assert!(err_nf.to_string().contains("max_query_memory_bytes"), "{err_nf}");
+    let err_rrf = db
+        .query(&format!(
+            "SELECT span_id FROM spans ORDER BY RRF(BM25_SCORE('needle'), COSINE_DISTANCE(embedding,{vector})) DESC LIMIT 10"
+        ))
+        .expect_err("tiny budget must also reject hybrid RRF top-k");
+    assert!(err_rrf.to_string().contains("max_query_memory_bytes"), "{err_rrf}");
+    let err_bm25 = db
+        .query("SELECT span_id FROM spans ORDER BY BM25_SCORE('needle') DESC LIMIT 10")
+        .expect_err("tiny budget must also reject BM25 top-k");
+    assert!(err_bm25.to_string().contains("max_query_memory_bytes"), "{err_bm25}");
+    drop(db);
+    // A budget that fits the two RRF windows (~41 KiB) but is smaller than the unrelated-leg
+    // second-read distinct-span count map must fail cleanly with a budget error rather than
+    // exceeding max_query_memory_bytes.
+    let db = open(root.as_path(), 48 << 10);
+    let err_rrf_count = db
+        .query(&format!(
+            "SELECT span_id FROM spans ORDER BY RRF(BM25_SCORE('needle'), COSINE_DISTANCE(embedding,{vector})) DESC LIMIT 10"
+        ))
+        .expect_err("budget below unrelated-leg RRF count map must fail cleanly");
+    assert!(
+        err_rrf_count.to_string().contains("max_query_memory_bytes"),
+        "{err_rrf_count}"
+    );
     drop(db);
     fs::remove_dir_all(root).unwrap();
 
