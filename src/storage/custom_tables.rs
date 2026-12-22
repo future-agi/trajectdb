@@ -118315,7 +118315,7 @@ mod scan_perf_tests {
         assert!(!store.is_heavy_multi_seg_scan(
             "fmetrics",
             false,
-            &[CtColPred::Eq("id".into(), JsonValue::Int(1))]
+            &[CtColPred::EqNum("id".into(), 1.0)]
         ));
 
         // Classifier covers Float64, Decimal, Nullable(Decimal), and skips Int64 / CountStar.
