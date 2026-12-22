@@ -8,7 +8,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::codec::base64::hex_encode;
 use crate::crypto::blake3::{hmac_sha256, sha256};
@@ -997,6 +997,12 @@ impl ObjectStore for InMemoryObjectStore {
     }
 }
 
+/// Default per-request S3 HTTP timeout in seconds when not explicitly overridden via
+/// `TRAJECTDB_S3_TIMEOUT_SECS`. Bounded well below the standard 10-second OTLP exporter timeout
+/// so a stalled object-store socket fails fast with a retryable status instead of blocking HTTP
+/// workers.
+pub const DEFAULT_S3_HTTP_TIMEOUT_SECS: u64 = 3;
+
 /// Production S3-compatible HTTP/HTTPS ObjectStore with AWS Signature Version 4 (SigV4),
 /// native TLS 1.3 (`rustls`), conditional `If-None-Match: *` CAS commits, and S3 Multipart Upload (>5 MiB).
 #[derive(Debug, Clone)]
@@ -1014,6 +1020,18 @@ pub struct S3HttpConfig {
     pub use_tls: bool,
     /// Custom TLS client config (CA bundle / optional mTLS client cert) when `use_tls = true`.
     pub tls_config: Option<TlsClientConfig>,
+}
+
+impl S3HttpConfig {
+    /// Resolve the S3 HTTP timeout in seconds from `TRAJECTDB_S3_TIMEOUT_SECS`, falling back to
+    /// [`DEFAULT_S3_HTTP_TIMEOUT_SECS`].
+    pub fn timeout_secs_from_env() -> u64 {
+        std::env::var("TRAJECTDB_S3_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_S3_HTTP_TIMEOUT_SECS)
+    }
 }
 
 /// Resolved short-lived or static AWS S3 SigV4 credentials.
@@ -1066,9 +1084,96 @@ enum RequestFailure {
 }
 
 impl RequestFailure {
+    fn error(&self) -> &DbError {
+        match self {
+            Self::BeforeSend(error) | Self::AfterSend(error) => error,
+        }
+    }
+
     fn into_error(self) -> DbError {
         match self {
             Self::BeforeSend(error) | Self::AfterSend(error) => error,
+        }
+    }
+}
+
+fn is_s3_timeout_error(err: &DbError) -> bool {
+    match err {
+        DbError::Timeout(_) => true,
+        DbError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ),
+        _ => false,
+    }
+}
+
+fn connect_tcp_with_deadline(addr: &str, deadline: Instant) -> std::io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = addr.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("no socket addresses resolved for '{addr}'"),
+        ));
+    }
+    let mut last_err = None;
+    let total = addrs.len();
+    for (idx, sock_addr) in addrs.into_iter().enumerate() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("S3 TCP connect to '{addr}' timed out"),
+            ));
+        }
+        let remaining_addrs = (total - idx) as u32;
+        let step = if remaining_addrs > 1 {
+            (rem / remaining_addrs)
+                .max(Duration::from_millis(250))
+                .min(rem)
+        } else {
+            rem
+        };
+        match TcpStream::connect_timeout(&sock_addr, step) {
+            Ok(tcp) => return Ok(tcp),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("S3 TCP connect to '{addr}' timed out"),
+        )
+    }))
+}
+
+fn read_response_to_end_with_deadline(
+    stream: &mut MaybeTlsStream,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "S3 HTTP response timed out",
+            ));
+        }
+        stream.set_read_timeout(Some(rem))?;
+        match stream.read(&mut buf) {
+            Ok(0) => return Ok(raw),
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("S3 HTTP response timed out: {err}"),
+                ));
+            }
+            Err(err) => return Err(err),
         }
     }
 }
@@ -1272,16 +1377,23 @@ impl S3HttpObjectStore {
             aws_uri_encode(web_identity_token),
         );
         let addr = format!("{sts_host}:{sts_port}");
-        let tcp = TcpStream::connect(&addr)?;
-        let timeout = Some(Duration::from_secs(self.cfg.timeout_secs.max(10)));
-        let _ = tcp.set_read_timeout(timeout);
-        let _ = tcp.set_write_timeout(timeout);
+        let deadline = Instant::now() + Duration::from_secs(self.cfg.timeout_secs.max(1));
+        let tcp = connect_tcp_with_deadline(&addr, deadline)?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("STS request to '{addr}' timed out"),
+            )));
+        }
+        let _ = tcp.set_read_timeout(Some(rem));
+        let _ = tcp.set_write_timeout(Some(rem));
         let mut stream = if use_tls {
             let tls = match self.cfg.tls_config.as_ref() {
                 Some(t) => t.clone(),
                 None => TlsClientConfig::from_pem_files(None, None, None)?,
             };
-            tls.connect(sts_host, tcp)?
+            tls.connect_with_deadline(sts_host, tcp, deadline)?
         } else {
             if !is_loopback_host(sts_host) {
                 return Err(DbError::InvalidArgument(format!(
@@ -1294,10 +1406,17 @@ impl S3HttpObjectStore {
             "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
             form.len()
         );
+        let write_rem = deadline.saturating_duration_since(Instant::now());
+        if write_rem.is_zero() {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("STS request to '{addr}' timed out"),
+            )));
+        }
+        let _ = stream.set_write_timeout(Some(write_rem));
         stream.write_all(req.as_bytes())?;
         stream.flush()?;
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw)?;
+        let raw = read_response_to_end_with_deadline(&mut stream, deadline)?;
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
@@ -1419,6 +1538,10 @@ impl S3HttpObjectStore {
         (auth, payload_hash)
     }
 
+    fn request_deadline(&self) -> Instant {
+        Instant::now() + Duration::from_secs(self.cfg.timeout_secs.max(1))
+    }
+
     fn request_once(
         &self,
         method: &str,
@@ -1428,10 +1551,20 @@ impl S3HttpObjectStore {
         range_hdr: Option<&str>,
         if_none_match: Option<&str>,
     ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
-        self.request_once_with_state(method, key, query, body, range_hdr, if_none_match)
-            .map_err(RequestFailure::into_error)
+        let deadline = self.request_deadline();
+        self.request_once_with_state(
+            method,
+            key,
+            query,
+            body,
+            range_hdr,
+            if_none_match,
+            deadline,
+        )
+        .map_err(RequestFailure::into_error)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn request_once_with_state(
         &self,
         method: &str,
@@ -1440,6 +1573,7 @@ impl S3HttpObjectStore {
         body: &[u8],
         range_hdr: Option<&str>,
         if_none_match: Option<&str>,
+        deadline: Instant,
     ) -> std::result::Result<S3HttpResponse, RequestFailure> {
         let creds = self
             .resolve_credentials()
@@ -1470,12 +1604,20 @@ impl S3HttpObjectStore {
             format!("{uri}?{query}")
         };
         let addr = format!("{}:{}", self.cfg.endpoint_host, self.cfg.endpoint_port);
-        let tcp = TcpStream::connect(&addr)
+        let tcp = connect_tcp_with_deadline(&addr, deadline)
             .map_err(|error| RequestFailure::BeforeSend(DbError::Io(error)))?;
-        let timeout = Some(Duration::from_secs(self.cfg.timeout_secs.max(5)));
-        tcp.set_read_timeout(timeout)
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(RequestFailure::BeforeSend(DbError::Io(
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("S3 request to '{addr}' timed out before send"),
+                ),
+            )));
+        }
+        tcp.set_read_timeout(Some(rem))
             .map_err(|error| RequestFailure::BeforeSend(DbError::Io(error)))?;
-        tcp.set_write_timeout(timeout)
+        tcp.set_write_timeout(Some(rem))
             .map_err(|error| RequestFailure::BeforeSend(DbError::Io(error)))?;
         let mut stream = if self.cfg.use_tls {
             let tls_cfg = self.cfg.tls_config.as_ref().ok_or_else(|| {
@@ -1485,7 +1627,7 @@ impl S3HttpObjectStore {
                 ))
             })?;
             tls_cfg
-                .connect(&self.cfg.endpoint_host, tcp)
+                .connect_with_deadline(&self.cfg.endpoint_host, tcp, deadline)
                 .map_err(RequestFailure::BeforeSend)?
         } else {
             if !is_loopback_host(&self.cfg.endpoint_host) {
@@ -1514,11 +1656,21 @@ impl S3HttpObjectStore {
             "{method} {req_target} HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Date: {amz_date}\r\nX-Amz-Content-Sha256: {payload_hash}\r\n{st_line}Authorization: {auth}\r\n{inm_line}{range_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
+        let write_rem = deadline.saturating_duration_since(Instant::now());
+        if write_rem.is_zero() {
+            return Err(RequestFailure::BeforeSend(DbError::Io(
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("S3 request to '{addr}' timed out before send"),
+                ),
+            )));
+        }
+        stream
+            .set_write_timeout(Some(write_rem))
+            .map_err(|error| RequestFailure::BeforeSend(DbError::Io(error)))?;
         write_request_bytes_tracking_sent(&mut stream, req_head.as_bytes(), body)?;
 
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
+        let raw = read_response_to_end_with_deadline(&mut stream, deadline)
             .map_err(|error| RequestFailure::AfterSend(DbError::Io(error)))?;
         let split = raw
             .windows(4)
@@ -1603,25 +1755,49 @@ impl S3HttpObjectStore {
         if_none_match: Option<&str>,
     ) -> std::result::Result<S3HttpResponse, RequestFailure> {
         let is_create = method.eq_ignore_ascii_case("POST") && query == "uploads=";
+        let deadline = self.request_deadline();
         let mut last_err = DbError::Storage("S3 request failed".into());
         for attempt in 0..3u32 {
-            match self.request_once_with_state(method, key, query, body, range_hdr, if_none_match) {
+            match self.request_once_with_state(
+                method,
+                key,
+                query,
+                body,
+                range_hdr,
+                if_none_match,
+                deadline,
+            ) {
                 Ok((status, _, _))
                     if (!is_create && matches!(status, 429 | 500 | 502 | 503 | 504)
                         || is_create && matches!(status, 429 | 503))
                         && attempt < 2 =>
                 {
                     last_err = DbError::Storage(format!("S3 transient HTTP {status}"));
-                    std::thread::sleep(Duration::from_millis(50 * (1u64 << attempt)));
+                    let backoff = Duration::from_millis(50 * (1u64 << attempt));
+                    if deadline.saturating_duration_since(Instant::now()) <= backoff {
+                        return Err(RequestFailure::AfterSend(last_err));
+                    }
+                    std::thread::sleep(backoff);
                 }
                 Ok(ok) => return Ok(ok),
+                Err(failure) if is_s3_timeout_error(failure.error()) => {
+                    return Err(failure);
+                }
                 Err(failure @ RequestFailure::BeforeSend(_)) if is_create && attempt < 2 => {
+                    let backoff = Duration::from_millis(50 * (1u64 << attempt));
+                    if deadline.saturating_duration_since(Instant::now()) <= backoff {
+                        return Err(failure);
+                    }
                     last_err = failure.into_error();
-                    std::thread::sleep(Duration::from_millis(50 * (1u64 << attempt)));
+                    std::thread::sleep(backoff);
                 }
                 Err(failure) if !is_create && attempt < 2 => {
+                    let backoff = Duration::from_millis(50 * (1u64 << attempt));
+                    if deadline.saturating_duration_since(Instant::now()) <= backoff {
+                        return Err(failure);
+                    }
                     last_err = failure.into_error();
-                    std::thread::sleep(Duration::from_millis(50 * (1u64 << attempt)));
+                    std::thread::sleep(backoff);
                 }
                 Err(failure) => return Err(failure),
             }
@@ -4144,5 +4320,144 @@ mod tests {
         let disabled = HedgeTracker::new(HedgeConfig::disabled());
         let _r = disabled.enter_request();
         assert!(disabled.try_acquire_hedge_budget().is_none());
+    }
+
+    #[test]
+    fn test_s3_http_stalled_and_slow_drip_socket_respects_single_bounded_deadline() {
+        use std::net::TcpListener;
+
+        // Part 1: Stalled listener accepts TCP connections and never replies.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        stalled_listener.set_nonblocking(true).unwrap();
+        let stalled_port = stalled_listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop_srv = Arc::clone(&stop);
+        let accepted_srv = Arc::clone(&accepted);
+        let stalled_srv = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match stalled_listener.accept() {
+                    Ok((sock, _)) => {
+                        accepted_srv.fetch_add(1, Ordering::AcqRel);
+                        held.push(sock);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+
+        let store = S3HttpObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: stalled_port,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        });
+
+        let started = Instant::now();
+        let err = store
+            .put("segments/stalled.tseg", b"hello-stalled-s3")
+            .expect_err("stalled S3 listener must fail with timeout");
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Release);
+        stalled_srv.join().unwrap();
+
+        assert!(
+            is_s3_timeout_error(&err),
+            "expected timeout error from stalled socket, got: {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(800) && elapsed < Duration::from_millis(2_500),
+            "1s timeout must complete in ~1s without 5s floor or 3x retry multiplication, elapsed={elapsed:?}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::Acquire),
+            1,
+            "timed-out request must not retry and multiply latency"
+        );
+
+        // Part 2: Slow-drip listener trickles 1 byte every 250ms; total deadline must still fire.
+        let drip_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        drip_listener.set_nonblocking(true).unwrap();
+        let drip_port = drip_listener.local_addr().unwrap().port();
+        let drip_stop = Arc::new(AtomicBool::new(false));
+        let drip_stop_srv = Arc::clone(&drip_stop);
+        let drip_srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !drip_stop_srv.load(Ordering::Acquire) {
+                match drip_listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let flag = Arc::clone(&drip_stop_srv);
+                        workers.push(std::thread::spawn(move || {
+                            let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut req_buf = [0u8; 4096];
+                            let _ = sock.read(&mut req_buf);
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+                            if sock.write_all(head).is_err() {
+                                return;
+                            }
+                            let _ = sock.flush();
+                            for _ in 0..40 {
+                                if flag.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(250));
+                                if sock.write_all(b"x").is_err() {
+                                    break;
+                                }
+                                let _ = sock.flush();
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let drip_store = S3HttpObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: drip_port,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        });
+
+        let drip_started = Instant::now();
+        let drip_err = drip_store
+            .get("segments/drip.tseg")
+            .expect_err("slow-drip response must hit overall wall-clock deadline");
+        let drip_elapsed = drip_started.elapsed();
+        drip_stop.store(true, Ordering::Release);
+        drip_srv.join().unwrap();
+
+        assert!(
+            is_s3_timeout_error(&drip_err),
+            "expected timeout error from slow-drip socket, got: {drip_err:?}"
+        );
+        assert!(
+            drip_elapsed < Duration::from_millis(2_500),
+            "slow-drip response must not stretch past 1s deadline, elapsed={drip_elapsed:?}"
+        );
     }
 }

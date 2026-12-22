@@ -26,7 +26,9 @@ use trajectdb::cluster::coordinator::{
 use trajectdb::codec::protobuf::{ProtoReader, ProtoWriter, WireType};
 use trajectdb::error::{DbError, Result};
 use trajectdb::server::http::spawn_server;
-use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+use trajectdb::storage::object_store::{
+    DEFAULT_S3_HTTP_TIMEOUT_SECS, InMemoryObjectStore, ObjectStore, S3HttpConfig, S3HttpObjectStore,
+};
 use trajectdb::storage::stateless_ingest::{
     StatelessDurability, StatelessS3Config, StatelessS3ServerEngine,
 };
@@ -591,4 +593,169 @@ fn tra190_coordinator_protobuf_replies_empty_full_and_partial() {
 
     coord.stop();
     s0.stop();
+}
+
+/// Spawn a TCP listener that accepts connections and deliberately holds them open without sending
+/// any response bytes, modeling a paused or unresponsive S3/MinIO server.
+fn spawn_stalled_s3_listener() -> (u16, Arc<AtomicUsize>, Arc<AtomicBool>, std::thread::JoinHandle<()>)
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled s3 listener");
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let accepted_c = Arc::clone(&accepted);
+    let stop_c = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let mut held_sockets = Vec::new();
+        while !stop_c.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((sock, _)) => {
+                    accepted_c.fetch_add(1, Ordering::AcqRel);
+                    held_sockets.push(sock);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held_sockets);
+    });
+    (port, accepted, stop, handle)
+}
+
+#[test]
+fn otlp_traces_stalled_s3_tcp_listener_completes_under_5s_with_retryable_status() {
+    let (stalled_port, accepted, stop, listener_thr) = spawn_stalled_s3_listener();
+    let make_s3 = |timeout_secs: u64| {
+        Arc::new(S3HttpObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: stalled_port,
+            bucket: "telemetry".into(),
+            region: "us-east-1".into(),
+            access_key: "minioadmin".into(),
+            secret_key: "minioadmin".into(),
+            session_token: None,
+            timeout_secs,
+            use_tls: false,
+            tls_config: None,
+        }))
+    };
+
+    // Part 1: Sync durability with default CLI S3 timeout (`DEFAULT_S3_HTTP_TIMEOUT_SECS`) must
+    // fail fast in < 5s with retryable HTTP 503 + Retry-After for both JSON and protobuf instead
+    // of blocking the HTTP worker for 90s (HTTP 000 on a 10s OTLP collector timeout).
+    const {
+        assert!(DEFAULT_S3_HTTP_TIMEOUT_SECS < 5);
+    }
+    let tmp_sync = DirGuard::new("otlp_stalled_s3_sync");
+    let mut scfg_sync = StatelessS3Config::new("stalled-sync", tmp_sync.0.join("cache"));
+    scfg_sync.durability = StatelessDurability::Sync;
+    scfg_sync.flush_interval_ms = 60_000;
+    let s3_sync = Arc::new(
+        StatelessS3ServerEngine::new(make_s3(DEFAULT_S3_HTTP_TIMEOUT_SECS), scfg_sync, None)
+            .expect("init sync stateless engine"),
+    );
+    let mut db_sync = TrajectDb::open(DbConfig::new(tmp_sync.0.join("db"))).expect("open db");
+    db_sync.attach_stateless_s3(s3_sync);
+    let srv_sync = spawn_server(db_sync, "127.0.0.1:0", 2).expect("spawn sync server");
+
+    for (ct, body) in [
+        ("application/json", sample_otlp_json()),
+        ("application/x-protobuf", sample_otlp_protobuf()),
+    ] {
+        let before_conns = accepted.load(Ordering::Acquire);
+        let started = std::time::Instant::now();
+        let (status, hdrs, rbody) = post_otlp(&srv_sync.addr, ct, &body);
+        let elapsed = started.elapsed();
+        let conns_used = accepted.load(Ordering::Acquire) - before_conns;
+        assert_eq!(
+            status, 503,
+            "stalled S3 sync POST /v1/traces ({ct}) must return retryable 503, got {status}: {rbody}"
+        );
+        assert!(
+            hdrs.contains("retry-after:"),
+            "stalled S3 sync POST /v1/traces ({ct}) must include Retry-After header: {hdrs}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stalled S3 sync POST /v1/traces ({ct}) must finish in < 5s, took {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(DEFAULT_S3_HTTP_TIMEOUT_SECS * 1000 - 400),
+            "test must exercise a real stalled socket rather than instant refusal, took {elapsed:?}"
+        );
+        assert_eq!(
+            conns_used, 1,
+            "timed-out S3 PUT ({ct}) must not retry across multiple stalled attempts (used {conns_used})"
+        );
+    }
+    srv_sync.stop();
+
+    // Part 2: Async durability with `max_retry_bytes = 0` must fail fast in < 5s with 429 + Retry-After.
+    let tmp_async_zero = DirGuard::new("otlp_stalled_s3_async_zero");
+    let mut scfg_zero = StatelessS3Config::new("stalled-async-zero", tmp_async_zero.0.join("cache"));
+    scfg_zero.durability = StatelessDurability::Async;
+    scfg_zero.max_retry_bytes = 0;
+    scfg_zero.flush_interval_ms = 60_000;
+    let s3_zero = Arc::new(
+        StatelessS3ServerEngine::new(make_s3(1), scfg_zero, None)
+            .expect("init async zero-cap engine"),
+    );
+    let mut db_zero = TrajectDb::open(DbConfig::new(tmp_async_zero.0.join("db"))).expect("open db");
+    db_zero.attach_stateless_s3(s3_zero);
+    let srv_zero = spawn_server(db_zero, "127.0.0.1:0", 2).expect("spawn async zero-cap server");
+
+    let before_zero = accepted.load(Ordering::Acquire);
+    let started_zero = std::time::Instant::now();
+    let (st_zero, hdrs_zero, body_zero) =
+        post_otlp(&srv_zero.addr, "application/json", &sample_otlp_json());
+    let elapsed_zero = started_zero.elapsed();
+    assert_eq!(
+        st_zero, 429,
+        "stalled S3 async max_retry_bytes=0 must return 429, got {st_zero}: {body_zero}"
+    );
+    assert!(
+        hdrs_zero.contains("retry-after:"),
+        "stalled S3 async max_retry_bytes=0 must include Retry-After: {hdrs_zero}"
+    );
+    assert!(
+        elapsed_zero < Duration::from_secs(5),
+        "stalled S3 async max_retry_bytes=0 must finish in < 5s, took {elapsed_zero:?}"
+    );
+    assert_eq!(accepted.load(Ordering::Acquire) - before_zero, 1);
+    srv_zero.stop();
+
+    // Part 3: Async durability with default retry buffer and `max_batch_spans = 1` must retain
+    // the batch and return HTTP 200 in < 5s instead of hanging 90s.
+    let tmp_async_buf = DirGuard::new("otlp_stalled_s3_async_buf");
+    let mut scfg_buf = StatelessS3Config::new("stalled-async-buf", tmp_async_buf.0.join("cache"));
+    scfg_buf.durability = StatelessDurability::Async;
+    scfg_buf.max_batch_spans = 1;
+    scfg_buf.flush_interval_ms = 60_000;
+    let s3_buf = Arc::new(
+        StatelessS3ServerEngine::new(make_s3(1), scfg_buf, None)
+            .expect("init async buffered engine"),
+    );
+    let mut db_buf = TrajectDb::open(DbConfig::new(tmp_async_buf.0.join("db"))).expect("open db");
+    db_buf.attach_stateless_s3(s3_buf);
+    let srv_buf = spawn_server(db_buf, "127.0.0.1:0", 2).expect("spawn async buffered server");
+
+    let started_buf = std::time::Instant::now();
+    let (st_buf, _, body_buf) =
+        post_otlp(&srv_buf.addr, "application/x-protobuf", &sample_otlp_protobuf());
+    let elapsed_buf = started_buf.elapsed();
+    assert_eq!(
+        st_buf, 200,
+        "stalled S3 async buffered batch must return 200, got {st_buf}: {body_buf}"
+    );
+    assert!(
+        elapsed_buf < Duration::from_secs(5),
+        "stalled S3 async buffered batch must finish in < 5s, took {elapsed_buf:?}"
+    );
+    srv_buf.stop();
+
+    stop.store(true, Ordering::Release);
+    let _ = listener_thr.join();
 }
