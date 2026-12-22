@@ -120177,7 +120177,7 @@ mod tests {
         );
         // `date_trunc` / `toStartOfYear` / `toStartOfQuarter` on a non-DateTime64(9) declared
         // temporal column holding µs-range Int `[1e13, 1e16)` agree with `DeclaredTemporal`
-        // 4-tier scaling at apply level 2+.
+        // Four-scale (s/ms/µs/ns) normalization at apply level 2+.
         assert_eq!(
             keys("SELECT k FROM t_float_dt WHERE date_trunc('second', ts_col) = ts_col ORDER BY k"),
             vec![1, 2, 3]
