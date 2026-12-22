@@ -2736,9 +2736,25 @@ class ReplayCassettePlayer:
         raise KeyError(f"No recorded cassette remaining for tool '{tool_name}'")
 
 
+def _skip_sql_comment(sql: str, i: int) -> int:
+    """Return the index just past a `-- ...` line comment or `/* ... */` block comment that
+    starts at `i`, or `i` itself when no comment starts there."""
+    n = len(sql)
+    if sql.startswith("--", i):
+        end = sql.find("\n", i)
+        return n if end < 0 else end + 1
+    if sql.startswith("/*", i):
+        end = sql.find("*/", i + 2)
+        return n if end < 0 else end + 2
+    return i
+
+
 def _has_top_level_keyword(sql: str, keyword: str) -> bool:
-    """Detect top-level SQL clause keyword while ignoring single-quoted string literals & parens."""
+    """Detect top-level SQL clause keyword while ignoring string literals, quoted identifiers,
+    SQL comments (`-- ...` and `/* ... */`), and nested parens."""
     in_single = False
+    in_double = False
+    in_backtick = False
     depth = 0
     upper = sql.upper()
     kw = keyword.upper()
@@ -2755,8 +2771,32 @@ def _has_top_level_keyword(sql: str, keyword: str) -> bool:
                 in_single = False
             i += 1
             continue
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and upper[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                if i + 1 < n and upper[i + 1] == "`":
+                    i += 2
+                    continue
+                in_backtick = False
+            i += 1
+            continue
+        skipped = _skip_sql_comment(upper, i)
+        if skipped != i:
+            i = skipped
+            continue
         if ch == "'":
             in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
         elif ch == "(":
             depth += 1
         elif ch == ")":
@@ -2774,8 +2814,11 @@ def _has_top_level_keyword(sql: str, keyword: str) -> bool:
 
 def _find_top_level_clause(sql: str, clause: str) -> Optional[int]:
     """Find the byte/char offset of a top-level SQL keyword or multi-word clause (e.g., `ORDER BY`,
-    `GROUP BY`, `WHERE`) ignoring single-quoted string literals and nested parentheses."""
+    `GROUP BY`, `WHERE`) ignoring string literals, quoted identifiers, SQL comments, and nested
+    parentheses."""
     in_single = False
+    in_double = False
+    in_backtick = False
     depth = 0
     upper = sql.upper()
     parts = clause.upper().split()
@@ -2791,8 +2834,32 @@ def _find_top_level_clause(sql: str, clause: str) -> Optional[int]:
                 in_single = False
             i += 1
             continue
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and upper[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                if i + 1 < n and upper[i + 1] == "`":
+                    i += 2
+                    continue
+                in_backtick = False
+            i += 1
+            continue
+        skipped = _skip_sql_comment(upper, i)
+        if skipped != i:
+            i = skipped
+            continue
         if ch == "'":
             in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
         elif ch == "(":
             depth += 1
         elif ch == ")":
@@ -2808,12 +2875,19 @@ def _find_top_level_clause(sql: str, clause: str) -> Optional[int]:
                 if before_ok and after_ok:
                     if len(parts) == 1:
                         return i
-                    # Match remaining words separated by whitespace
+                    # Match remaining words separated by whitespace and/or SQL comments
                     cur = after_pos
                     matched = True
                     for word in parts[1:]:
-                        while cur < n and upper[cur].isspace():
-                            cur += 1
+                        while cur < n:
+                            if upper[cur].isspace():
+                                cur += 1
+                                continue
+                            skipped_w = _skip_sql_comment(upper, cur)
+                            if skipped_w != cur:
+                                cur = skipped_w
+                                continue
+                            break
                         if upper[cur : cur + len(word)] != word:
                             matched = False
                             break
@@ -2911,11 +2985,11 @@ class TorchTrajectoryDataset:
             if where_pos is not None:
                 before = sql[:where_pos].rstrip()
                 existing = sql[where_pos + 5 :].strip()
-                sql = f"{before} WHERE ({existing}) AND {pred}"
+                sql = f"{before}\nWHERE ({existing}\n) AND {pred}"
             else:
-                sql = f"{sql} WHERE {pred}"
+                sql = f"{sql}\nWHERE {pred}"
         order = ", ".join(f"{col} ASC" for col in self.keyset_columns)
-        return f"{sql} ORDER BY {order} LIMIT {self.page_size + 1}"
+        return f"{sql}\nORDER BY {order} LIMIT {self.page_size + 1}"
 
     def __iter__(self):
         if self.use_arrow:
