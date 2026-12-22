@@ -845,4 +845,55 @@ fn custom_table_mv_rename_column_guard_handles_case_only_and_temporal_column_nam
     .unwrap();
     db.query("ALTER TABLE ev_edge_cols RENAME COLUMN `interval` TO interval_renamed")
         .expect("renaming unreferenced `interval` column when MV only uses INTERVAL 5 MINUTE must succeed");
+
+    // 5. Columns literally named `or`, `not`, `is`, and `and` inside MV functions and conditions
+    //    must be guarded when referenced, while SQL `AND` / `IS NOT NULL` syntax must NOT
+    //    false-positive on unreferenced columns with those names.
+    db.query(
+        "CREATE TABLE ev_kw_cols (`and` Int64, `or` String, `not` Float64, `is` Nullable(Int64), a Int64, b Int64) \
+         ENGINE = MergeTree ORDER BY a",
+    )
+    .unwrap();
+    db.query("INSERT INTO ev_kw_cols VALUES (9, 'k1', 2.5, NULL, 1, 2)")
+        .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_kw_mv TO ev_kw_target POPULATE AS \
+         SELECT toString(`or`) AS k, \
+                sumState(toFloat64(`not`)) AS total, \
+                sumState(if(`is` IS NULL, 1, 0)) AS nulls \
+         FROM ev_kw_cols WHERE a = 1 AND b = 2 GROUP BY k",
+    )
+    .unwrap();
+    for (col_sql, new_name) in [("`or`", "or2"), ("`not`", "not2"), ("`is`", "is2")] {
+        let err = db
+            .query(&format!(
+                "ALTER TABLE ev_kw_cols RENAME COLUMN {col_sql} TO {new_name}"
+            ))
+            .expect_err(&format!(
+                "renaming MV-referenced keyword column {col_sql} must fail"
+            ));
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)) && err.to_string().contains("ev_kw_mv"),
+            "unexpected error for {col_sql} rename: {err:?}"
+        );
+    }
+    // Negative control: `WHERE a = 1 AND b = 2` uses SQL `AND`, NOT the unrelated column `and`.
+    db.query("ALTER TABLE ev_kw_cols RENAME COLUMN `and` TO and_renamed")
+        .expect("renaming unreferenced `and` column must not be blocked by WHERE ... AND ...");
+
+    // Negative control: `if(b IS NOT NULL, 1, 0)` uses SQL `IS NOT NULL`, NOT columns `is` / `not`.
+    db.query(
+        "CREATE TABLE ev_kw_neg (`is` Int64, `not` Int64, a Int64, b Nullable(Int64)) \
+         ENGINE = MergeTree ORDER BY a",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_kw_neg_mv TO ev_kw_neg_target POPULATE AS \
+         SELECT a, sumState(if(b IS NOT NULL, 1, 0)) AS present FROM ev_kw_neg GROUP BY a",
+    )
+    .unwrap();
+    db.query("ALTER TABLE ev_kw_neg RENAME COLUMN `is` TO is_renamed")
+        .expect("renaming unreferenced `is` column must not be blocked by IS NOT NULL");
+    db.query("ALTER TABLE ev_kw_neg RENAME COLUMN `not` TO not_renamed")
+        .expect("renaming unreferenced `not` column must not be blocked by IS NOT NULL");
 }

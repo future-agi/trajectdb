@@ -7288,285 +7288,126 @@ fn mv_filter_references_column(flt: &MvFilter, target: &str, ignored: &[&str]) -
     }
 }
 
-fn is_mv_interval_unit(upper: &str) -> bool {
-    matches!(
-        upper,
-        "SECOND"
-            | "SECONDS"
-            | "MINUTE"
-            | "MINUTES"
-            | "HOUR"
-            | "HOURS"
-            | "DAY"
-            | "DAYS"
-            | "WEEK"
-            | "WEEKS"
-            | "MONTH"
-            | "MONTHS"
-            | "QUARTER"
-            | "QUARTERS"
-            | "YEAR"
-            | "YEARS"
-    )
+fn mv_bare_column(raw: &str) -> &str {
+    let clean = raw.trim().trim_matches('`');
+    clean.rsplit('.').next().unwrap_or(clean).trim_matches('`')
 }
 
-/// Return `true` when `expr[after_pos..]` begins with `<ws> <number> <ws> <interval-unit>`,
-/// distinguishing SQL `INTERVAL 5 MINUTE` from a real column named `interval`.
-fn followed_by_interval_literal(expr: &str, after_pos: usize) -> bool {
-    let bytes = expr.as_bytes();
-    let len = bytes.len();
-    let mut k = after_pos;
-    if k >= len || !bytes[k].is_ascii_whitespace() {
-        return false;
-    }
-    while k < len && bytes[k].is_ascii_whitespace() {
-        k += 1;
-    }
-    if k < len && (bytes[k] == b'+' || bytes[k] == b'-') {
-        k += 1;
-    }
-    let num_start = k;
-    while k < len && (bytes[k].is_ascii_digit() || bytes[k] == b'.') {
-        k += 1;
-    }
-    if k == num_start || k >= len || !bytes[k].is_ascii_whitespace() {
-        return false;
-    }
-    while k < len && bytes[k].is_ascii_whitespace() {
-        k += 1;
-    }
-    let unit_start = k;
-    while k < len && bytes[k].is_ascii_alphabetic() {
-        k += 1;
-    }
-    if k == unit_start {
-        return false;
-    }
-    if k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
-        return false;
-    }
-    let unit = expr[unit_start..k].to_ascii_uppercase();
-    is_mv_interval_unit(&unit)
-}
-
+/// Return `true` if MV expression `expr` reads source column `target` (exact case),
+/// mirroring [`eval_mv_expr_depth`] and [`eval_mv_condition`] so SQL keywords/operators
+/// (`AND`, `OR`, `NOT`, `IS`, `INTERVAL N UNIT`) never shadow real columns of the same name
+/// and never false-positive when used purely as SQL syntax.
 fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool {
-    let trimmed = expr.trim();
-    if !trimmed.is_empty() && !ignored.contains(&trimmed) && trimmed == target {
-        return true;
+    mv_expr_references_column_depth(expr, target, ignored, 0)
+}
+
+fn mv_expr_references_column_depth(
+    raw: &str,
+    target: &str,
+    ignored: &[&str],
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
     }
-    let bytes = expr.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    // Track `INTERVAL <number>` so only the immediately following interval unit keyword is
-    // skipped, while real columns named `interval`, `day`, `hour`, `month`, `year`, etc. are
-    // still detected.
-    let mut saw_interval = false;
-    let mut after_interval_num = false;
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        // Skip single- and double-quoted string literals.
-        if b == b'\'' || b == b'"' {
-            saw_interval = false;
-            after_interval_num = false;
-            let q = b;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    if i + 1 < len && bytes[i + 1] == q {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        // Numeric literal (for `INTERVAL <n> <unit>`) OR digit-leading identifier (`1col`, `123`).
-        if b.is_ascii_digit() {
-            let start = i;
-            while i < len && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                let exp_pos = i;
-                let is_sci_literal = (bytes[i] == b'e' || bytes[i] == b'E')
-                    && i + 1 < len
-                    && (bytes[i + 1].is_ascii_digit()
-                        || ((bytes[i + 1] == b'+' || bytes[i + 1] == b'-')
-                            && i + 2 < len
-                            && bytes[i + 2].is_ascii_digit()));
-                if is_sci_literal {
-                    i += 1;
-                    if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
-                        i += 1;
-                    }
-                    while i < len && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    if i >= len || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                        after_interval_num = saw_interval;
-                        saw_interval = false;
-                        continue;
-                    }
-                }
-                i = exp_pos;
-                while i < len
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
-                {
-                    i += 1;
-                }
-                let raw_ident = &expr[start..i];
-                let mut look = i;
-                while look < len && bytes[look].is_ascii_whitespace() {
-                    look += 1;
-                }
-                saw_interval = false;
-                after_interval_num = false;
-                if look < len
-                    && (bytes[look] == b'(' || (raw_ident.ends_with('.') && bytes[look] == b'`'))
-                {
-                    continue;
-                }
-                let col = raw_ident
-                    .trim_end_matches('.')
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(raw_ident);
-                if !col.is_empty() && !ignored.contains(&col) && col == target {
-                    return true;
-                }
-                continue;
-            }
-            if i < len && bytes[i] == b'.' {
-                if i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
-                    // Qualified identifier whose table name starts with digits (`1tbl.col`).
-                    i += 1;
-                    while i < len
-                        && (bytes[i].is_ascii_alphanumeric()
-                            || bytes[i] == b'_'
-                            || bytes[i] == b'.')
-                    {
-                        i += 1;
-                    }
-                    let raw_ident = &expr[start..i];
-                    let col = raw_ident
-                        .trim_end_matches('.')
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or(raw_ident);
-                    saw_interval = false;
-                    after_interval_num = false;
-                    if !col.is_empty() && !ignored.contains(&col) && col == target {
-                        return true;
-                    }
-                    continue;
-                }
-                i += 1;
-                while i < len && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            let raw_num = &expr[start..i];
-            if !saw_interval && !ignored.contains(&raw_num) && raw_num == target {
-                return true;
-            }
-            after_interval_num = saw_interval;
-            saw_interval = false;
-            continue;
-        }
-        // Backtick-quoted identifier (possibly qualified: `tbl`.`col` or tbl.`col`).
-        if b == b'`' {
-            saw_interval = false;
-            after_interval_num = false;
-            let start = i + 1;
-            i += 1;
-            while i < len && bytes[i] != b'`' {
-                i += 1;
-            }
-            let ident = &expr[start..i];
-            if i < len {
-                i += 1;
-            }
-            // If immediately followed by `.`, this was a table qualifier; inspect the next token.
-            let mut look = i;
-            while look < len && bytes[look].is_ascii_whitespace() {
-                look += 1;
-            }
-            if look < len && bytes[look] == b'.' {
-                continue;
-            }
-            let col = ident.rsplit('.').next().unwrap_or(ident);
-            if !ignored.contains(&col) && col == target {
-                return true;
-            }
-            continue;
-        }
-        // Unquoted identifier (including optional `table.col` qualifier).
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
-            {
-                i += 1;
-            }
-            let raw_ident = &expr[start..i];
-            // Skip function names (immediately followed by `(`) and table prefixes before `.` + backtick.
-            let mut look = i;
-            while look < len && bytes[look].is_ascii_whitespace() {
-                look += 1;
-            }
-            if look < len
-                && (bytes[look] == b'(' || (raw_ident.ends_with('.') && bytes[look] == b'`'))
-            {
-                saw_interval = false;
-                after_interval_num = false;
-                continue;
-            }
-            let upper = raw_ident.to_ascii_uppercase();
-            if upper == "INTERVAL" && followed_by_interval_literal(expr, i) {
-                saw_interval = true;
-                after_interval_num = false;
-                continue;
-            }
-            if after_interval_num && is_mv_interval_unit(&upper) {
-                saw_interval = false;
-                after_interval_num = false;
-                continue;
-            }
-            saw_interval = false;
-            after_interval_num = false;
-            if matches!(
-                upper.as_str(),
-                "AND" | "OR" | "NOT" | "IS" | "NULL" | "TRUE" | "FALSE"
-            ) {
-                continue;
-            }
-            let col = raw_ident
-                .trim_end_matches('.')
-                .rsplit('.')
-                .next()
-                .unwrap_or(raw_ident);
-            if !col.is_empty() && !ignored.contains(&col) && col == target {
-                return true;
-            }
-            continue;
-        }
-        saw_interval = false;
-        after_interval_num = false;
-        i += 1;
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return false;
     }
-    false
+
+    // String literal
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return false;
+    }
+    // Single backtick-quoted identifier (e.g. `` `or` `` or `` `a+b` ``; compound
+    // expressions like `` `or` + `not` `` contain inner backticks and fall through to
+    // arithmetic splitting).
+    let is_backticked =
+        s.starts_with('`') && s.ends_with('`') && s.len() >= 2 && !s[1..s.len() - 1].contains('`');
+    if !is_backticked {
+        // Null / bool / numeric literals (matching `eval_mv_expr_depth`)
+        if s.eq_ignore_ascii_case("null")
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("false")
+        {
+            return false;
+        }
+        if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok_and(f64::is_finite) {
+            return false;
+        }
+    }
+
+    // Function call `func(arg1, arg2, ...)`
+    if let Some((func_name, inner)) = split_func_call(s) {
+        let args = split_expr_args(inner);
+        let lower = func_name.to_ascii_lowercase();
+        return match lower.as_str() {
+            "if" if args.len() == 3 => {
+                mv_condition_references_column(args[0], target, ignored, depth + 1)
+                    || mv_expr_references_column_depth(args[1], target, ignored, depth + 1)
+                    || mv_expr_references_column_depth(args[2], target, ignored, depth + 1)
+            }
+            "tostartofinterval" if args.len() == 2 => {
+                // `args[1]` is `INTERVAL N UNIT`, never a column reference.
+                mv_expr_references_column_depth(args[0], target, ignored, depth + 1)
+            }
+            "arrayelement" if args.len() == 2 => {
+                let bare = mv_bare_column(strip_outer_parens(args[0].trim()));
+                (!bare.is_empty() && !ignored.contains(&bare) && bare == target)
+                    || mv_expr_references_column_depth(args[1], target, ignored, depth + 1)
+            }
+            _ => args
+                .iter()
+                .any(|a| mv_expr_references_column_depth(a, target, ignored, depth + 1)),
+        };
+    }
+
+    // Exact bare / table-qualified column match before arithmetic splitting (handles
+    // backticked or hyphenated column names directly).
+    if is_backticked || (!s.contains(' ') && !s.contains('(')) {
+        let bare = mv_bare_column(s);
+        if !bare.is_empty() && !ignored.contains(&bare) && bare == target {
+            return true;
+        }
+    }
+
+    // Binary arithmetic (+, -, *, /) outside quotes & parens
+    if !is_backticked
+        && let Some((lhs, _op, rhs)) = split_top_level_arith(s)
+    {
+        return mv_expr_references_column_depth(lhs, target, ignored, depth + 1)
+            || mv_expr_references_column_depth(rhs, target, ignored, depth + 1);
+    }
+
+    // Fallback: direct column lookup (matching `eval_mv_expr_depth`)
+    let bare = mv_bare_column(s);
+    !bare.is_empty() && !ignored.contains(&bare) && bare == target
+}
+
+fn mv_condition_references_column(
+    raw: &str,
+    target: &str,
+    ignored: &[&str],
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    let upper = s.to_ascii_uppercase();
+    if let Some(pos) = upper.rfind(" IS NOT NULL") {
+        return mv_expr_references_column_depth(&s[..pos], target, ignored, depth + 1);
+    }
+    if let Some(pos) = upper.rfind(" IS NULL") {
+        return mv_expr_references_column_depth(&s[..pos], target, ignored, depth + 1);
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            return mv_expr_references_column_depth(lhs, target, ignored, depth + 1)
+                || mv_expr_references_column_depth(rhs, target, ignored, depth + 1);
+        }
+    }
+    mv_expr_references_column_depth(s, target, ignored, depth + 1)
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`Span`] (P0 #13).
