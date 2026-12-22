@@ -2925,11 +2925,12 @@ pub(crate) fn ct_worker_count() -> usize {
 }
 
 /// Optional environment override for the maximum simultaneous heavy multi-segment custom-table
-/// scans (`0` disables gating; unset defaults to `(cpus / 4).clamp(2, 4)`).
+/// scans (`0` disables gating; unset defaults to `(cpus / 8).clamp(2, 4)`).
 const CT_MAX_CONCURRENT_SCANS_ENV: &str = "TRAJECTDB_CT_MAX_CONCURRENT_SCANS";
 
-/// Optional environment override for the minimum total table row count across `>= 4` segments
-/// before a custom-table scan enters the heavy multi-segment concurrency gate (default 1,000,000).
+/// Optional environment override for the minimum surviving row count across `>= 4` matching
+/// segments before a custom-table scan enters the heavy multi-segment concurrency gate
+/// (default 1,000,000).
 const CT_HEAVY_SCAN_MIN_ROWS_ENV: &str = "TRAJECTDB_CT_HEAVY_SCAN_MIN_ROWS";
 
 const DEFAULT_CT_HEAVY_SCAN_MIN_ROWS: u64 = 1_000_000;
@@ -2938,7 +2939,7 @@ fn ct_default_max_concurrent_heavy_scans() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    (cpus / 4).clamp(2, 4)
+    (cpus / 8).clamp(2, 4)
 }
 
 fn ct_heavy_scan_min_rows() -> u64 {
@@ -2974,6 +2975,7 @@ struct CtHeavyScanGate {
     acquisitions: AtomicU64,
     waits: AtomicU64,
     cancelled_waits: AtomicU64,
+    completions: AtomicU64,
 }
 
 struct HeavyScanDepthGuard;
@@ -3029,6 +3031,7 @@ impl CtHeavyScanGate {
             acquisitions: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             cancelled_waits: AtomicU64::new(0),
+            completions: AtomicU64::new(0),
         }
     }
 
@@ -3105,16 +3108,48 @@ impl CtHeavyScanGate {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> std::ffi::c_int;
+}
+
+/// Periodically return freed glibc arena pages after heavy multi-segment scans so sustained
+/// concurrent analytical workloads on large tables do not accumulate fragmented RSS across
+/// worker-pool arenas. Called outside the gate mutex every 4 completions.
+#[inline]
+fn maybe_trim_heavy_scan_heap(completed: u64) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        if completed.is_multiple_of(4) {
+            // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint that returns free heap pages
+            // to the OS without disturbing any live allocations.
+            unsafe {
+                let _ = malloc_trim(0);
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = completed;
+}
+
 impl Drop for CtHeavyScanGuard<'_> {
     fn drop(&mut self) {
         if !self.active_slot {
             return;
         }
-        let mut st = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.active = st.active.saturating_sub(1);
-        if !st.waiting_tickets.is_empty() {
-            self.gate.cv.notify_all();
+        {
+            let mut st = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.active = st.active.saturating_sub(1);
+            if !st.waiting_tickets.is_empty() {
+                self.gate.cv.notify_all();
+            }
         }
+        let completed = self
+            .gate
+            .completions
+            .fetch_add(1, AtomicOrdering::Relaxed)
+            .saturating_add(1);
+        maybe_trim_heavy_scan_heap(completed);
     }
 }
 
@@ -15918,7 +15953,12 @@ impl CustomTableStore {
             .store(min_rows, AtomicOrdering::Release);
     }
 
-    fn is_heavy_multi_seg_table(&self, table: &str) -> bool {
+    fn is_heavy_multi_seg_scan(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+    ) -> bool {
         if in_heavy_scan_gate() {
             return false;
         }
@@ -15930,8 +15970,32 @@ impl CustomTableStore {
         if guard.segments.len() < 4 {
             return false;
         }
-        let total_rows: u64 = guard.segments.iter().map(|s| s.row_count).sum();
-        total_rows >= min_rows
+        if preds.is_empty() {
+            let total_rows: u64 = guard.segments.iter().map(|s| s.row_count).sum();
+            return total_rows >= min_rows;
+        }
+        let is_final_merge = apply_final
+            && guard.schema.engine.has_final_merge_semantics()
+            && !(guard.clean_deduped && guard.memtable.is_empty());
+        let order_by_low: HashSet<String> = guard
+            .schema
+            .order_by
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let mut active_segs = 0usize;
+        let mut active_rows = 0u64;
+        for seg in &guard.segments {
+            if segment_may_match_ct_preds(seg, &guard.schema, preds, is_final_merge, &order_by_low)
+            {
+                active_segs += 1;
+                active_rows = active_rows.saturating_add(seg.row_count);
+                if active_segs >= 4 && active_rows >= min_rows {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn col_type_is_float(ct: &CustomColType) -> bool {
@@ -15982,18 +16046,22 @@ impl CustomTableStore {
     fn run_with_heavy_scan_gate<R>(
         &self,
         table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
         f: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
-        self.run_with_heavy_scan_gate_opts(table, false, f)
+        self.run_with_heavy_scan_gate_opts(table, apply_final, preds, false, f)
     }
 
     fn run_with_heavy_scan_gate_opts<R>(
         &self,
         table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
         preserve_worker_count: bool,
         f: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
-        if !self.is_heavy_multi_seg_table(table) {
+        if !self.is_heavy_multi_seg_scan(table, apply_final, preds) {
             return f();
         }
         let gate_guard = global_ct_heavy_scan_gate().acquire(ct_worker_count())?;
@@ -16019,7 +16087,7 @@ impl CustomTableStore {
         limit: Option<usize>,
     ) -> Result<Vec<CustomRow>> {
         if limit.is_none() {
-            return self.run_with_heavy_scan_gate(table, || {
+            return self.run_with_heavy_scan_gate(table, apply_final, preds, || {
                 self.read_rows_filtered_with_final_inner(
                     table,
                     apply_final,
@@ -16621,7 +16689,7 @@ impl CustomTableStore {
         desc: bool,
         limit: usize,
     ) -> Result<Vec<CustomRow>> {
-        self.run_with_heavy_scan_gate(table, || {
+        self.run_with_heavy_scan_gate(table, apply_final, preds, || {
             self.read_rows_filtered_topk_inner(
                 table,
                 apply_final,
@@ -18468,7 +18536,7 @@ impl CustomTableStore {
             );
         }
 
-        self.run_with_heavy_scan_gate(table, || {
+        self.run_with_heavy_scan_gate(table, apply_final, preds, || {
             self.read_rows_filtered_topk_multi_inner(
                 table,
                 apply_final,
@@ -20004,7 +20072,7 @@ impl CustomTableStore {
             );
         }
         let preserve_workers = self.aggs_contain_float_merge(table, aggs);
-        self.run_with_heavy_scan_gate_opts(table, preserve_workers, || {
+        self.run_with_heavy_scan_gate_opts(table, apply_final, preds, preserve_workers, || {
             self.aggregate_columnar_fast_multi_topk_with_having_and_span_inner(
                 table,
                 apply_final,
@@ -21852,7 +21920,7 @@ impl CustomTableStore {
         }
 
         let preserve_workers = self.aggs_contain_float_merge(table, aggs);
-        self.run_with_heavy_scan_gate_opts(table, preserve_workers, || {
+        self.run_with_heavy_scan_gate_opts(table, apply_final, preds, preserve_workers, || {
             self.aggregate_columnar_fast_keys_topk_with_having_inner(
                 table,
                 apply_final,
@@ -118058,6 +118126,15 @@ mod scan_perf_tests {
         }
         store.set_heavy_scan_min_rows(100);
 
+        // Zonemap-pruned selective predicate (`id = 1` matches only 1 of 4 segments) bypasses
+        // CtHeavyScanGate so point/range lookups never stall behind multi-segment full scans.
+        assert!(store.is_heavy_multi_seg_scan("fmetrics", false, &[]));
+        assert!(!store.is_heavy_multi_seg_scan(
+            "fmetrics",
+            false,
+            &[CtColPred::Eq("id".into(), JsonValue::Int(1))]
+        ));
+
         // Classifier covers Float64, Decimal, Nullable(Decimal), and skips Int64 / CountStar.
         assert!(store.aggs_contain_float_merge("fmetrics", &[CustomFastAgg::SumCol("val".into())]));
         assert!(store.aggs_contain_float_merge("fmetrics", &[CustomFastAgg::AvgCol("val".into())]));
@@ -118118,7 +118195,8 @@ mod scan_perf_tests {
 
         // Hold 1 slot on global_ct_heavy_scan_gate() from a helper thread so demand >= 2:
         // non-float scans must pin workers below 8, while Float64 and Decimal scans through
-        // BOTH aggregate entry points must preserve ct_worker_count() == 8 and match bit-for-bit.
+        // BOTH aggregate entry points must preserve ct_worker_count() == 8 and agree within
+        // 1e-12 relative tolerance on non-dyadic values spanning 13 orders of magnitude.
         let holder_ready = Arc::new(std::sync::Barrier::new(2));
         let holder_release = Arc::new(std::sync::Barrier::new(2));
         let hr = Arc::clone(&holder_ready);

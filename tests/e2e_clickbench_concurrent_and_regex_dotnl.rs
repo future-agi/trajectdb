@@ -552,7 +552,7 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     let srv = spawn_server_with_config(db.clone(), http_cfg).expect("spawn server");
 
     // Representative analytical workload mix across ClickHouse HTTP and REST SQL, including
-    // Float64 and Decimal SUM/AVG queries verified bit-for-bit under 12-connection concurrency.
+    // non-dyadic Float64 and Decimal SUM/AVG queries verified under 12-connection concurrency.
     let ch_queries: [&str; 6] = [
         "SELECT COUNT(*) FROM hits FORMAT TabSeparated",
         "SELECT CounterID, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u, AVG(ResolutionWidth), SUM(MetricVal), AVG(MetricVal), SUM(DecVal), AVG(DecVal) FROM hits GROUP BY CounterID ORDER BY c DESC, CounterID ASC LIMIT 10 FORMAT TabSeparated",
@@ -607,8 +607,9 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     };
 
     // Launch 12 concurrent connections executing 18 queries each (216 total requests) over
-    // persistent keep-alive and fresh connections, verifying 0 errors, exact parity, and that
-    // CtHeavyScanGate actively gated the concurrent scans.
+    // persistent keep-alive and fresh connections, verifying 0 errors, exact equality on
+    // integer/string/count/distinct/regex columns, <= 1e-12 relative parity on non-dyadic
+    // Float64/Decimal SUM/AVG columns, and that CtHeavyScanGate actively gated the concurrent scans.
     const CONNS: usize = 12;
     const ITERS_PER_CONN: usize = 18;
     let gate_acq_before_conc = ct_heavy_scan_gate_acquisitions();
@@ -673,9 +674,11 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
                         resp.body
                     );
                     if qidx == 1 {
-                        // Columns 0..3 are exact integer/count/distinct aggregates; columns 3..8
-                        // are non-dyadic Float64/Decimal SUM/AVG checked within 1e-12 relative
-                        // tolerance (accounting for 1-2 ULP segment work-stealing associativity).
+                        // Columns 0..4 (CounterID, COUNT(*), COUNT(DISTINCT UserID), and
+                        // integer-input AVG(ResolutionWidth)) are checked for exact string
+                        // equality; columns 4..8 are non-dyadic Float64/Decimal SUM/AVG checked
+                        // within 1e-12 relative tolerance (accounting for 1-2 ULP segment
+                        // work-stealing associativity).
                         let got_lines: Vec<&str> = resp.body.lines().collect();
                         let exp_lines: Vec<&str> = exp_ch[qidx].lines().collect();
                         assert_eq!(
@@ -688,11 +691,11 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
                             let ec: Vec<&str> = el.split('\t').collect();
                             assert_eq!(gc.len(), 8, "conn {tid} iter {iter} q1 col count");
                             assert_eq!(
-                                gc[..3],
-                                ec[..3],
+                                gc[..4],
+                                ec[..4],
                                 "conn {tid} iter {iter} q1 row {row_idx} exact cols mismatch"
                             );
-                            for cidx in 3..8 {
+                            for cidx in 4..8 {
                                 let a: f64 = gc[cidx].parse().expect("parse got float");
                                 let b: f64 = ec[cidx].parse().expect("parse exp float");
                                 let tol = 1e-12 * b.abs().max(1e-12);
