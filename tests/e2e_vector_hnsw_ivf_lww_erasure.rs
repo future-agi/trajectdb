@@ -4729,41 +4729,18 @@ fn purge_trace_spans_only_preserves_surviving_multimodal_bm25_and_hnsw() {
         (traces, hit_span_ids(&j))
     };
 
-    let assert_state = |db: &TrajectDb, phase: &str| {
-        for span_tok in [span_bare_tok, span_linked_tok] {
-            let hits = db.search_fulltext(span_tok, 10).unwrap();
-            assert!(
-                hits.is_empty(),
-                "{phase}: pruned span token {span_tok} must be absent from BM25: {hits:?}"
-            );
-        }
-        let (_, bare_sids) = vec_hits(db, &span_bare_emb);
-        assert!(
-            !bare_sids.contains(&sid_bare_hex),
-            "{phase}: pruned bare span must be absent from HNSW: {bare_sids:?}"
+    let top1_span_id = |db: &TrajectDb, v: &[f32]| -> Option<String> {
+        let q_body = format!(
+            r#"{{"vector":{},"k":1}}"#,
+            JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+                .to_canonical_string()
         );
-
-        for mm_tok in [media_tok, action_tok, voice_tok, chunk_tok] {
-            let hits = db.search_fulltext(mm_tok, 10).unwrap();
-            assert!(
-                hits.iter().any(|h| h.doc_ref.trace_id == tid),
-                "{phase}: surviving multimodal token {mm_tok} must stay searchable in BM25: {hits:?}"
-            );
-        }
-        for (label, qv) in [
-            ("media_sketch", media_sketch.as_slice()),
-            ("action_sketch", action_sketch.as_slice()),
-            ("voice_emb", voice_emb.as_slice()),
-            ("chunk_emb", chunk_emb.as_slice()),
-        ] {
-            let (traces, _) = vec_hits(db, qv);
-            assert!(
-                traces.contains(&tid_hex),
-                "{phase}: surviving {label} must stay searchable in HNSW: {traces:?}"
-            );
-        }
+        let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
+        assert_eq!(st, 200, "{txt}");
+        hit_span_ids(&j).into_iter().next()
     };
 
+    let mut expected_sids: Vec<(&str, Vec<f32>, String)> = Vec::new();
     {
         let db = open_at(tmp.path());
         let mut sp_bare = mk_span(
@@ -4803,14 +4780,81 @@ fn purge_trace_spans_only_preserves_surviving_multimodal_bm25_and_hnsw() {
         .unwrap();
         db.flush().unwrap();
 
+        for (label, qv) in [
+            ("media_sketch", media_sketch.clone()),
+            ("action_sketch", action_sketch.clone()),
+            ("voice_emb", voice_emb.clone()),
+            ("chunk_emb", chunk_emb.clone()),
+        ] {
+            let sid = top1_span_id(&db, &qv)
+                .unwrap_or_else(|| panic!("pre-purge top-1 HNSW missing for {label}"));
+            assert_ne!(sid, sid_bare_hex, "{label} must not collide with bare span");
+            expected_sids.push((label, qv, sid));
+        }
+
         let purged = db.purge_trace_spans_only(&tid).unwrap();
         assert_eq!(purged, 2);
+
+        let assert_state = |db: &TrajectDb, phase: &str| {
+            for span_tok in [span_bare_tok, span_linked_tok] {
+                let hits = db.search_fulltext(span_tok, 10).unwrap();
+                assert!(
+                    hits.is_empty(),
+                    "{phase}: pruned span token {span_tok} must be absent from BM25: {hits:?}"
+                );
+            }
+            let (_, bare_sids) = vec_hits(db, &span_bare_emb);
+            assert!(
+                !bare_sids.contains(&sid_bare_hex),
+                "{phase}: pruned bare span must be absent from HNSW: {bare_sids:?}"
+            );
+
+            for mm_tok in [media_tok, action_tok, voice_tok, chunk_tok] {
+                let hits = db.search_fulltext(mm_tok, 10).unwrap();
+                assert!(
+                    hits.iter().any(|h| h.doc_ref.trace_id == tid),
+                    "{phase}: surviving multimodal token {mm_tok} must stay searchable in BM25: {hits:?}"
+                );
+            }
+            for (label, qv, expect_sid) in &expected_sids {
+                assert_eq!(
+                    top1_span_id(db, qv).as_deref(),
+                    Some(expect_sid.as_str()),
+                    "{phase}: surviving {label} must remain top-1 in HNSW with exact span_id {expect_sid}"
+                );
+            }
+        };
+
         assert_state(&db, "immediately after purge_trace_spans_only");
         db.flush().unwrap();
     }
 
     let db2 = open_at(tmp.path());
-    assert_state(&db2, "after flush and reopen");
+    for span_tok in [span_bare_tok, span_linked_tok] {
+        assert!(
+            db2.search_fulltext(span_tok, 10).unwrap().is_empty(),
+            "after reopen: pruned span token {span_tok} must stay absent from BM25"
+        );
+    }
+    let (_, bare_sids) = vec_hits(&db2, &span_bare_emb);
+    assert!(
+        !bare_sids.contains(&sid_bare_hex),
+        "after reopen: pruned bare span must stay absent from HNSW: {bare_sids:?}"
+    );
+    for mm_tok in [media_tok, action_tok, voice_tok, chunk_tok] {
+        let hits = db2.search_fulltext(mm_tok, 10).unwrap();
+        assert!(
+            hits.iter().any(|h| h.doc_ref.trace_id == tid),
+            "after reopen: surviving multimodal token {mm_tok} must stay searchable in BM25: {hits:?}"
+        );
+    }
+    for (label, qv, expect_sid) in &expected_sids {
+        assert_eq!(
+            top1_span_id(&db2, qv).as_deref(),
+            Some(expect_sid.as_str()),
+            "after reopen: surviving {label} must remain top-1 in HNSW with exact span_id {expect_sid}"
+        );
+    }
 }
 
 /// Regression: `DELETE FROM spans WHERE ...` (both trace-filtered and ID-filtered) removes only
@@ -4839,7 +4883,6 @@ fn delete_from_spans_where_preserves_surviving_multimodal_bm25_and_hnsw() {
 
     // Variant B: ID-filtered `DELETE FROM spans WHERE user_id = ...`
     let t_id = TraceId::new_random();
-    let t_id_hex = t_id.to_hex();
     let s_id_media = SpanId::new_random();
     let s_id_voice = SpanId::new_random();
     let s_id_bare = SpanId::new_random();
@@ -4963,63 +5006,18 @@ fn delete_from_spans_where_preserves_surviving_multimodal_bm25_and_hnsw() {
         (traces, hit_span_ids(&j))
     };
 
-    let assert_state = |db: &TrajectDb, phase: &str| {
-        for gone_tok in [
-            "deltracespanbare99",
-            "deltracespanlinked99",
-            "delidspanmedia99",
-            "delidspanvoice99",
-            "delidspanbare99",
-        ] {
-            let hits = db.search_fulltext(gone_tok, 10).unwrap();
-            assert!(
-                hits.is_empty(),
-                "{phase}: deleted span token {gone_tok} must be absent from BM25: {hits:?}"
-            );
-        }
-        let (_, t_bare_sids) = vec_hits(db, &emb_t_bare);
-        assert!(
-            !t_bare_sids.contains(&s_trace_bare_hex),
-            "{phase}: deleted trace bare span must be absent from HNSW: {t_bare_sids:?}"
+    let top1_span_id = |db: &TrajectDb, v: &[f32]| -> Option<String> {
+        let q_body = format!(
+            r#"{{"vector":{},"k":1}}"#,
+            JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+                .to_canonical_string()
         );
-        let (_, id_bare_sids) = vec_hits(db, &emb_id_bare);
-        assert!(
-            !id_bare_sids.contains(&s_id_bare_hex),
-            "{phase}: deleted id bare span must be absent from HNSW: {id_bare_sids:?}"
-        );
-
-        for (tok, expect_tid) in [
-            ("deltracemediatok99", t_trace),
-            ("deltraceactiontok99", t_trace),
-            ("deltracevoicetok99", t_trace),
-            ("deltracechunktok99", t_trace),
-            ("delidlinkedmediatok99", t_id),
-            ("delidspanlessactiontok99", t_id),
-            ("delidlinkedvoicetok99", t_id),
-        ] {
-            let hits = db.search_fulltext(tok, 10).unwrap();
-            assert!(
-                hits.iter().any(|h| h.doc_ref.trace_id == expect_tid),
-                "{phase}: surviving multimodal token {tok} must stay searchable in BM25: {hits:?}"
-            );
-        }
-        for (label, qv, expect_hex) in [
-            ("t_media_sketch", t_media_sketch.as_slice(), t_trace_hex.as_str()),
-            ("t_action_sketch", t_action_sketch.as_slice(), t_trace_hex.as_str()),
-            ("t_voice_emb", emb_t_voice.as_slice(), t_trace_hex.as_str()),
-            ("t_chunk_emb", emb_t_chunk.as_slice(), t_trace_hex.as_str()),
-            ("id_media_sketch", id_media_sketch.as_slice(), t_id_hex.as_str()),
-            ("id_action_sketch", id_action_sketch.as_slice(), t_id_hex.as_str()),
-            ("id_voice_emb", emb_id_voice.as_slice(), t_id_hex.as_str()),
-        ] {
-            let (traces, _) = vec_hits(db, qv);
-            assert!(
-                traces.iter().any(|t| t == expect_hex),
-                "{phase}: surviving {label} must stay searchable in HNSW: {traces:?}"
-            );
-        }
+        let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
+        assert_eq!(st, 200, "{txt}");
+        hit_span_ids(&j).into_iter().next()
     };
 
+    let mut expected_sids: Vec<(&str, Vec<f32>, String)> = Vec::new();
     {
         let db = open_at(tmp.path());
         let mk_txt_span = |tid, sid, user: &str, tok: &str, emb: Option<Vec<f32>>, ts| {
@@ -5061,15 +5059,386 @@ fn delete_from_spans_where_preserves_surviving_multimodal_bm25_and_hnsw() {
         db.put_voice_turn(id_voice).unwrap();
         db.flush().unwrap();
 
+        for (label, qv) in [
+            ("t_media_sketch", t_media_sketch.clone()),
+            ("t_action_sketch", t_action_sketch.clone()),
+            ("t_voice_emb", emb_t_voice.clone()),
+            ("t_chunk_emb", emb_t_chunk.clone()),
+            ("id_media_sketch", id_media_sketch.clone()),
+            ("id_action_sketch", id_action_sketch.clone()),
+            ("id_voice_emb", emb_id_voice.clone()),
+        ] {
+            let sid = top1_span_id(&db, &qv)
+                .unwrap_or_else(|| panic!("pre-delete top-1 HNSW missing for {label}"));
+            expected_sids.push((label, qv, sid));
+        }
+
         db.query(&format!("DELETE FROM spans WHERE trace_id = '{t_trace_hex}'"))
             .unwrap();
         db.query("DELETE FROM spans WHERE user_id = 'del_spans_user'")
             .unwrap();
+
+        let assert_state = |db: &TrajectDb, phase: &str| {
+            for gone_tok in [
+                "deltracespanbare99",
+                "deltracespanlinked99",
+                "delidspanmedia99",
+                "delidspanvoice99",
+                "delidspanbare99",
+            ] {
+                let hits = db.search_fulltext(gone_tok, 10).unwrap();
+                assert!(
+                    hits.is_empty(),
+                    "{phase}: deleted span token {gone_tok} must be absent from BM25: {hits:?}"
+                );
+            }
+            let (_, t_bare_sids) = vec_hits(db, &emb_t_bare);
+            assert!(
+                !t_bare_sids.contains(&s_trace_bare_hex),
+                "{phase}: deleted trace bare span must be absent from HNSW: {t_bare_sids:?}"
+            );
+            let (_, id_bare_sids) = vec_hits(db, &emb_id_bare);
+            assert!(
+                !id_bare_sids.contains(&s_id_bare_hex),
+                "{phase}: deleted id bare span must be absent from HNSW: {id_bare_sids:?}"
+            );
+
+            for (tok, expect_tid) in [
+                ("deltracemediatok99", t_trace),
+                ("deltraceactiontok99", t_trace),
+                ("deltracevoicetok99", t_trace),
+                ("deltracechunktok99", t_trace),
+                ("delidlinkedmediatok99", t_id),
+                ("delidspanlessactiontok99", t_id),
+                ("delidlinkedvoicetok99", t_id),
+            ] {
+                let hits = db.search_fulltext(tok, 10).unwrap();
+                assert!(
+                    hits.iter().any(|h| h.doc_ref.trace_id == expect_tid),
+                    "{phase}: surviving multimodal token {tok} must stay searchable in BM25: {hits:?}"
+                );
+            }
+            for (label, qv, expect_sid) in &expected_sids {
+                assert_eq!(
+                    top1_span_id(db, qv).as_deref(),
+                    Some(expect_sid.as_str()),
+                    "{phase}: surviving {label} must remain top-1 in HNSW with exact span_id {expect_sid}"
+                );
+            }
+        };
 
         assert_state(&db, "immediately after DELETE FROM spans");
         db.flush().unwrap();
     }
 
     let db2 = open_at(tmp.path());
-    assert_state(&db2, "after flush and reopen");
+    for gone_tok in [
+        "deltracespanbare99",
+        "deltracespanlinked99",
+        "delidspanmedia99",
+        "delidspanvoice99",
+        "delidspanbare99",
+    ] {
+        assert!(
+            db2.search_fulltext(gone_tok, 10).unwrap().is_empty(),
+            "after reopen: deleted span token {gone_tok} must stay absent from BM25"
+        );
+    }
+    let (_, t_bare_sids) = vec_hits(&db2, &emb_t_bare);
+    assert!(!t_bare_sids.contains(&s_trace_bare_hex));
+    let (_, id_bare_sids) = vec_hits(&db2, &emb_id_bare);
+    assert!(!id_bare_sids.contains(&s_id_bare_hex));
+    for (tok, expect_tid) in [
+        ("deltracemediatok99", t_trace),
+        ("deltraceactiontok99", t_trace),
+        ("deltracevoicetok99", t_trace),
+        ("deltracechunktok99", t_trace),
+        ("delidlinkedmediatok99", t_id),
+        ("delidspanlessactiontok99", t_id),
+        ("delidlinkedvoicetok99", t_id),
+    ] {
+        let hits = db2.search_fulltext(tok, 10).unwrap();
+        assert!(
+            hits.iter().any(|h| h.doc_ref.trace_id == expect_tid),
+            "after reopen: surviving multimodal token {tok} must stay searchable in BM25: {hits:?}"
+        );
+    }
+    for (label, qv, expect_sid) in &expected_sids {
+        assert_eq!(
+            top1_span_id(&db2, qv).as_deref(),
+            Some(expect_sid.as_str()),
+            "after reopen: surviving {label} must remain top-1 in HNSW with exact span_id {expect_sid}"
+        );
+    }
+}
+
+/// Regression: In `object_store_primary = true` mode, open-time WAL replay of unflushed span-only
+/// erasures (`RebalancePruneSpans` from `purge_trace_spans_only` and `SpanDelete` from
+/// `DELETE FROM spans WHERE user_id = ...`) must remove the erased spans from loaded BM25/HNSW
+/// indexes while re-indexing all surviving `eval_lsm` `MediaAsset`, `ComputerAction`, `VoiceTurn`,
+/// and `MediaTrack` chunk records (and persisting them cleanly across a subsequent flush + reopen).
+#[test]
+fn object_store_primary_wal_replay_of_span_only_erasure_preserves_multimodal_bm25_and_hnsw() {
+    use trajectdb::multimodal::{ComputerAction, ComputerActionType, MediaTrack, VoiceTurn};
+
+    let live_tmp = TempDirGuard::new("osp_replay_spanonly_live");
+    let crash_tmp = TempDirGuard::new("osp_replay_spanonly_crash");
+    let open_osp = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.object_store_primary = true;
+        cfg.vector_dim = 16;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let t_prune = TraceId::new_random();
+    let t_prune_hex = t_prune.to_hex();
+    let s_prune_bare = SpanId::new_random();
+    let s_prune_bare_hex = s_prune_bare.to_hex();
+    let s_prune_linked = SpanId::new_random();
+
+    let t_del = TraceId::new_random();
+    let s_del_media = SpanId::new_random();
+    let s_del_voice = SpanId::new_random();
+    let s_del_bare = SpanId::new_random();
+    let s_del_bare_hex = s_del_bare.to_hex();
+
+    let mut emb_p_bare = vec![0.0f32; 16];
+    emb_p_bare[0] = 1.0;
+    let mut emb_p_voice = vec![0.0f32; 16];
+    emb_p_voice[1] = 1.0;
+    let mut emb_p_chunk = vec![0.0f32; 16];
+    emb_p_chunk[2] = 1.0;
+    let mut emb_d_bare = vec![0.0f32; 16];
+    emb_d_bare[3] = 1.0;
+    let mut emb_d_voice = vec![0.0f32; 16];
+    emb_d_voice[4] = 1.0;
+
+    let mk_media = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str| MediaAsset {
+        asset_id: id.into(),
+        trace_id: tid,
+        span_id: sid,
+        user_id: "osp_keep".into(),
+        step_index: 0,
+        timestamp_ns: 1_500,
+        modality: MediaModality::Screenshot,
+        mime_type: "image/png".into(),
+        blob_hash: Hash256::ZERO,
+        byte_len: 0,
+        width: Some(16),
+        height: Some(16),
+        duration_ms: None,
+        sample_rate_hz: None,
+        fps: None,
+        codec: "png".into(),
+        transcript: tok.into(),
+        caption: String::new(),
+        storage_tier: "HOT".into(),
+        attributes: BTreeMap::new(),
+    };
+    let mk_action = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str| ComputerAction {
+        action_id: id.into(),
+        trace_id: tid,
+        span_id: sid,
+        user_id: "osp_keep".into(),
+        step_index: 1,
+        timestamp_ns: 1_600,
+        action_type: ComputerActionType::TypeText,
+        x: None,
+        y: None,
+        end_x: None,
+        end_y: None,
+        button: String::new(),
+        text_input: tok.into(),
+        key_combo: String::new(),
+        scroll_dx: 0,
+        scroll_dy: 0,
+        target_selector: String::new(),
+        app_name: "browser".into(),
+        window_title: String::new(),
+        url: String::new(),
+        viewport_w: None,
+        viewport_h: None,
+        before_media_id: None,
+        after_media_id: None,
+        audio_media_id: None,
+        latency_ms: 1.0,
+        succeeded: true,
+        attributes: BTreeMap::new(),
+    };
+    let mk_voice = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str, emb: Vec<f32>| VoiceTurn {
+        turn_id: id.into(),
+        trace_id: tid,
+        span_id: sid,
+        user_id: "osp_keep".into(),
+        turn_index: 0,
+        spoken_text: tok.into(),
+        embedding: Some(emb),
+        ..VoiceTurn::default()
+    };
+
+    let p_media = mk_media("osp_p_media", t_prune, None, "ospprunemediatok99");
+    let p_action = mk_action("osp_p_act", t_prune, Some(s_prune_linked), "osppruneactiontok99");
+    let p_voice = mk_voice("osp_p_vt", t_prune, None, "ospprunevoicetok99", emb_p_voice.clone());
+    let d_media = mk_media("osp_d_media", t_del, Some(s_del_media), "ospdellinkedmediatok99");
+    let d_action = mk_action("osp_d_act", t_del, None, "ospdelspanlessactiontok99");
+    let d_voice = mk_voice(
+        "osp_d_vt",
+        t_del,
+        Some(s_del_voice),
+        "ospdellinkedvoicetok99",
+        emb_d_voice.clone(),
+    );
+
+    let p_media_sketch = embed_text_sketch(&p_media.searchable_text(), 16);
+    let p_action_sketch = embed_text_sketch(&p_action.searchable_text(), 16);
+    let d_media_sketch = embed_text_sketch(&d_media.searchable_text(), 16);
+    let d_action_sketch = embed_text_sketch(&d_action.searchable_text(), 16);
+
+    let top1_span_id = |db: &TrajectDb, v: &[f32]| -> Option<String> {
+        let q_body = format!(
+            r#"{{"vector":{},"k":1}}"#,
+            JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+                .to_canonical_string()
+        );
+        let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
+        assert_eq!(st, 200, "{txt}");
+        hit_span_ids(&j).into_iter().next()
+    };
+    let all_hit_sids = |db: &TrajectDb, v: &[f32]| -> Vec<String> {
+        let q_body = format!(
+            r#"{{"vector":{},"k":10}}"#,
+            JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+                .to_canonical_string()
+        );
+        let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
+        assert_eq!(st, 200, "{txt}");
+        hit_span_ids(&j)
+    };
+
+    let mut expected_sids: Vec<(&str, Vec<f32>, String)> = Vec::new();
+    {
+        let db = open_osp(live_tmp.path());
+        let mk_txt_span = |tid, sid, user: &str, tok: &str, emb: Option<Vec<f32>>, ts| {
+            let mut sp = mk_span(tid, sid, user, tok, emb, ts, None, None);
+            sp.output_text = tok.into();
+            sp
+        };
+        db.ingest_spans(vec![
+            mk_txt_span(t_prune, s_prune_bare, "osp_p_user", "ospprunespanbare99", Some(emb_p_bare.clone()), 1_000),
+            mk_txt_span(t_prune, s_prune_linked, "osp_p_user", "ospprunespanlinked99", None, 1_100),
+            mk_txt_span(t_del, s_del_media, "osp_del_user", "ospdelspanmedia99", None, 1_200),
+            mk_txt_span(t_del, s_del_voice, "osp_del_user", "ospdelspanvoice99", None, 1_300),
+            mk_txt_span(t_del, s_del_bare, "osp_del_user", "ospdelspanbare99", Some(emb_d_bare.clone()), 1_400),
+        ])
+        .unwrap();
+        db.put_media_blob(b"p_png", p_media).unwrap();
+        db.put_computer_action(p_action).unwrap();
+        db.put_voice_turn(p_voice).unwrap();
+        let track = MediaTrack::from_json(
+            &json::parse(&format!(
+                r#"{{"track_id":"trk_osp_prune","user_id":"osp_keep","trace_id":"{}","start_ns":1700}}"#,
+                t_prune_hex
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        db.create_media_track(track).unwrap();
+        db.append_media_chunk(
+            "trk_osp_prune",
+            0,
+            1_000,
+            b"\x09\x0a\x0b\x0c",
+            Some("ospprunechunktok99"),
+            Some(&emb_p_chunk),
+        )
+        .unwrap();
+        db.put_media_blob(b"d_png", d_media).unwrap();
+        db.put_computer_action(d_action).unwrap();
+        db.put_voice_turn(d_voice).unwrap();
+        // Flush so persisted `fulltext.tidx` and `vectors.thnsw` contain all spans + multimodal docs.
+        db.flush().unwrap();
+
+        for (label, qv) in [
+            ("p_media_sketch", p_media_sketch.clone()),
+            ("p_action_sketch", p_action_sketch.clone()),
+            ("p_voice_emb", emb_p_voice.clone()),
+            ("p_chunk_emb", emb_p_chunk.clone()),
+            ("d_media_sketch", d_media_sketch.clone()),
+            ("d_action_sketch", d_action_sketch.clone()),
+            ("d_voice_emb", emb_d_voice.clone()),
+        ] {
+            let sid = top1_span_id(&db, &qv)
+                .unwrap_or_else(|| panic!("pre-erasure top-1 HNSW missing for {label}"));
+            expected_sids.push((label, qv, sid));
+        }
+
+        // Run BOTH span-only erasures with NO flush afterwards so `RebalancePruneSpans` and
+        // `SpanDelete` sit in the WAL above `flushed_lsn` while pre-erasure index files remain on disk.
+        assert_eq!(db.purge_trace_spans_only(&t_prune).unwrap(), 2);
+        db.query("DELETE FROM spans WHERE user_id = 'osp_del_user'")
+            .unwrap();
+
+        // Snapshot directory before drop (simulating crash / kill -9 without flush).
+        copy_dir_recursive(live_tmp.path(), crash_tmp.path());
+    }
+
+    let assert_osp_state = |db: &TrajectDb, phase: &str| {
+        for gone_tok in [
+            "ospprunespanbare99",
+            "ospprunespanlinked99",
+            "ospdelspanmedia99",
+            "ospdelspanvoice99",
+            "ospdelspanbare99",
+        ] {
+            let hits = db.search_fulltext(gone_tok, 10).unwrap();
+            assert!(
+                hits.is_empty(),
+                "{phase}: erased span token {gone_tok} must be absent from BM25: {hits:?}"
+            );
+        }
+        assert!(
+            !all_hit_sids(db, &emb_p_bare).contains(&s_prune_bare_hex),
+            "{phase}: erased prune bare span must be absent from HNSW"
+        );
+        assert!(
+            !all_hit_sids(db, &emb_d_bare).contains(&s_del_bare_hex),
+            "{phase}: erased delete bare span must be absent from HNSW"
+        );
+
+        for (tok, expect_tid) in [
+            ("ospprunemediatok99", t_prune),
+            ("osppruneactiontok99", t_prune),
+            ("ospprunevoicetok99", t_prune),
+            ("ospprunechunktok99", t_prune),
+            ("ospdellinkedmediatok99", t_del),
+            ("ospdelspanlessactiontok99", t_del),
+            ("ospdellinkedvoicetok99", t_del),
+        ] {
+            let hits = db.search_fulltext(tok, 10).unwrap();
+            assert!(
+                hits.iter().any(|h| h.doc_ref.trace_id == expect_tid),
+                "{phase}: surviving multimodal token {tok} must stay searchable in BM25: {hits:?}"
+            );
+        }
+        for (label, qv, expect_sid) in &expected_sids {
+            assert_eq!(
+                top1_span_id(db, qv).as_deref(),
+                Some(expect_sid.as_str()),
+                "{phase}: surviving {label} must remain top-1 in HNSW with exact span_id {expect_sid}"
+            );
+        }
+    };
+
+    // Reopen #1: replays `RebalancePruneSpans` + `SpanDelete` under `object_store_primary = true`.
+    {
+        let db2 = open_osp(crash_tmp.path());
+        assert_osp_state(&db2, "after object_store_primary WAL replay");
+        db2.flush().unwrap();
+    }
+
+    // Reopen #2: verifies the re-indexed surviving multimodal records persisted cleanly to disk.
+    let db3 = open_osp(crash_tmp.path());
+    assert_osp_state(&db3, "after flush and second reopen");
 }

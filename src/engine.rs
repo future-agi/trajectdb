@@ -5668,6 +5668,17 @@ impl TrajectDb {
                     } else if entry.lsn > idx_watermark_lsn {
                         gdpr_replayed = true;
                     }
+                    if config.object_store_primary
+                        && (entry.lsn > flushed_lsn || entry.lsn > idx_watermark_lsn)
+                        && let Some(ref plan) = purge.plan
+                    {
+                        for (tid, sid) in eval_lsm.secondary_ids_for_purge_keys(
+                            &plan.tombstones,
+                            synthetic_multimodal_span_id,
+                        )? {
+                            replayed_ivf_excluded_ids.insert(pack_ivf_id(tid, sid));
+                        }
+                    }
                     let positions = EvalReplayPositions {
                         latest_write_lsn: &eval_latest_writes,
                         purge_lsn: entry.lsn,
@@ -5885,6 +5896,15 @@ impl TrajectDb {
                             &storage_root,
                             key_ring.as_ref(),
                         )?;
+                        match &delete {
+                            SpanDelete::Trace(tid) => {
+                                replayed_ivf_excluded_traces.insert(*tid);
+                            }
+                            SpanDelete::Rows { ids, .. } => {
+                                replayed_ivf_excluded_ids.extend(ids.iter().copied());
+                            }
+                            SpanDelete::All | SpanDelete::User(_) => {}
+                        }
                         if !is_retention {
                             gdpr_replayed = true;
                         }
@@ -6224,18 +6244,100 @@ impl TrajectDb {
             // this touches only local in-memory indexes and WAL-replayed `span_memtable` spans,
             // never remote segments.
             if gdpr_replayed && config.object_store_primary {
+                // Local segments may already have been soft-deleted or dropped before the crash
+                // while `fulltext.tidx` / `vectors.thnsw` still hold the pre-erasure entries; merge
+                // the durable exclusion journal written before segment mutation so selector-based
+                // erasures (e.g. `DELETE FROM spans WHERE user_id = ...` or `DELETE USER`) still
+                // prune every erased span ID and trace from loaded secondary indexes.
+                if let Ok(journal) = load_ivf_exclusions(&storage_root, active_master_kr) {
+                    replayed_ivf_excluded_ids.extend(journal.excluded_ids);
+                    replayed_ivf_excluded_traces.extend(journal.excluded_traces);
+                }
+                let mut removed_pairs: HashSet<(TraceId, SpanId)> =
+                    HashSet::with_capacity(replayed_ivf_excluded_ids.len());
                 for packed in &replayed_ivf_excluded_ids {
                     let mut tid = [0u8; 16];
                     tid.copy_from_slice(&packed[0..16]);
                     let mut sid = [0u8; 8];
                     sid.copy_from_slice(&packed[16..24]);
-                    vector.remove(TraceId(tid), SpanId(sid));
-                    fulltext.remove_document(TraceId(tid), SpanId(sid));
+                    let (tid, sid) = (TraceId(tid), SpanId(sid));
+                    vector.remove(tid, sid);
+                    fulltext.remove_document(tid, sid);
+                    removed_pairs.insert((tid, sid));
                 }
                 if !replayed_ivf_excluded_traces.is_empty() {
                     vector.remove_traces(&replayed_ivf_excluded_traces);
                     fulltext.remove_traces(&replayed_ivf_excluded_traces);
                 }
+                // Re-index any surviving live local (non-cold) segment span whose `(trace_id,
+                // span_id)` or `trace_id` appeared in the exclusion sets (e.g. a cross-tenant
+                // collision or a post-erasure re-insertion flushed to a local segment).
+                if !removed_pairs.is_empty() || !replayed_ivf_excluded_traces.is_empty() {
+                    let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+                    id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+                    id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+                    for seg in &columnar.segments {
+                        if seg.is_cold_remote() || seg.live_row_count() == 0 {
+                            continue;
+                        }
+                        let may_hit = replayed_ivf_excluded_traces
+                            .iter()
+                            .any(|tid| seg.zonemap.may_match_trace(tid))
+                            || removed_pairs.iter().any(|(tid, sid)| {
+                                seg.zonemap.may_match_trace(tid)
+                                    && seg.zonemap.may_match_span(sid)
+                            });
+                        if !may_hit {
+                            continue;
+                        }
+                        let proj = seg.read_projected_columns(id_mask)?;
+                        if let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) {
+                            let mut rows = Vec::new();
+                            for (i, (&tid, &sid)) in tids.iter().zip(sids.iter()).enumerate() {
+                                if !seg.is_row_deleted(i)
+                                    && (replayed_ivf_excluded_traces.contains(&tid)
+                                        || removed_pairs.contains(&(tid, sid)))
+                                {
+                                    rows.push(i);
+                                }
+                            }
+                            if !rows.is_empty() {
+                                let mut surviving_local = Vec::new();
+                                seg.visit_live_span_rows(&rows, |_, sp| {
+                                    if !span_is_deleted(&sp) {
+                                        surviving_local.push(sp);
+                                    }
+                                })?;
+                                for sp in &surviving_local {
+                                    let shadowed = use_durable_lww_at_open
+                                        && !sp.span_id.is_zero()
+                                        && lww_tombstones
+                                            .get(&sp.lww_key(), active_master_kr)?
+                                            .is_some_and(|tv| span_lww_version(sp) <= tv);
+                                    if !shadowed
+                                        && !index_span_into_secondary(
+                                            sp,
+                                            &merkle,
+                                            &mut fulltext,
+                                            &mut vector,
+                                            config.auto_sketch_embeddings,
+                                        )
+                                    {
+                                        fulltext_complete = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                reindex_surviving_multimodal_for_pruned_secondary(
+                    &eval_lsm,
+                    &replayed_ivf_excluded_traces,
+                    &removed_pairs,
+                    &mut fulltext,
+                    &mut vector,
+                    config.auto_sketch_embeddings,
+                )?;
                 indexes_dirty = true;
             }
             let mut live_replayed_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
@@ -18640,13 +18742,13 @@ impl TrajectDb {
             }
             (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext)
         };
-        // Persist `.tivf` purge exclusions durably BEFORE mutating segments/memtable so a crash
-        // before `.tivf` compaction finishes can never resurrect deleted vectors (`TRA-22`).
-        record_ivf_exclusions_durable(
-            &db.config.data_dir,
+        // Persist purge exclusions durably BEFORE mutating segments/memtable so a crash before
+        // `.tivf` compaction (or before secondary index flush in `object_store_primary` mode)
+        // can never resurrect deleted vectors.
+        record_erasure_exclusions_durable_for_config(
+            &db.config,
             &ivf_excluded_ids,
             &HashSet::new(),
-            db.config.resolved_key_ring().as_ref(),
         )?;
         let extra_links = merkle_links
             .as_ref()
@@ -18999,11 +19101,10 @@ impl TrajectDb {
                 wan_feed_on.then_some(&mut wan_targets),
             )?;
             log_span_delete(&mut db, &delete_user_selector(&simple_uid))?;
-            record_ivf_exclusions_durable(
-                &db.config.data_dir,
+            record_erasure_exclusions_durable_for_config(
+                &db.config,
                 &ivf_excluded_ids,
                 &HashSet::new(),
-                db.config.resolved_key_ring().as_ref(),
             )?;
             self.begin_span_view_rebuild(&db)?;
             let cutoff = db.wal.last_lsn();
@@ -19028,11 +19129,10 @@ impl TrajectDb {
             let mut payload = [DELETE_TRACE; 17];
             payload[1..].copy_from_slice(&tid.0);
             log_span_delete(&mut db, &payload)?;
-            record_ivf_exclusions_durable(
-                &db.config.data_dir,
+            record_erasure_exclusions_durable_for_config(
+                &db.config,
                 &HashSet::new(),
                 &set,
-                db.config.resolved_key_ring().as_ref(),
             )?;
             self.begin_span_view_rebuild(&db)?;
             let cutoff = db.wal.last_lsn();
@@ -19301,11 +19401,10 @@ impl TrajectDb {
         let wal_recs: Vec<Vec<u8>> = target_set.iter().map(|tid| tid.0.to_vec()).collect();
         db.wal
             .append_batch(WalRecordType::RebalancePruneSpans, &wal_recs)?;
-        record_ivf_exclusions_durable(
-            &db.config.data_dir,
+        record_erasure_exclusions_durable_for_config(
+            &db.config,
             &HashSet::new(),
             &target_set,
-            db.config.resolved_key_ring().as_ref(),
         )?;
         let mem_removed = db
             .span_memtable
@@ -19657,11 +19756,10 @@ impl TrajectDb {
             }
             collect_wan_targets_for_traces(&db.columnar, &tset, &mut wan_targets)?;
         }
-        record_ivf_exclusions_durable(
-            &db.config.data_dir,
+        record_erasure_exclusions_durable_for_config(
+            &db.config,
             &HashSet::new(),
             &tset,
-            db.config.resolved_key_ring().as_ref(),
         )?;
         let mut lsm_deleted = self.purge_payloads_except(
             &mut db,
@@ -32341,6 +32439,12 @@ fn flush_local_data(
             &wm_final,
             &format!("{}\n", db.columnar.flushed_lsn.max(target_lsn)),
         )?;
+        if db.config.object_store_primary
+            && !idx_dir.join("vectors.tivf").exists()
+            && !remote_ivf_descriptor_path(&db.config.data_dir).exists()
+        {
+            let _ = fs::remove_file(ivf_exclusions_path(&db.config.data_dir));
+        }
         idx.dirty = false;
         idx.has_unpersisted_erasure = false;
     } else if !include_secondary_indexes
@@ -34834,7 +34938,23 @@ fn record_ivf_exclusions_durable(
     add_traces: &HashSet<TraceId>,
     key_ring: Option<&KeyRing>,
 ) -> Result<()> {
-    record_ivf_exclusions_durable_ex(data_dir, add_ids, add_traces, key_ring, false)
+    record_ivf_exclusions_durable_inner(data_dir, add_ids, add_traces, key_ring, false, false)
+}
+
+fn record_erasure_exclusions_durable_for_config(
+    config: &DbConfig,
+    add_ids: &HashSet<[u8; 24]>,
+    add_traces: &HashSet<TraceId>,
+) -> Result<()> {
+    let kr = config.resolved_key_ring();
+    record_ivf_exclusions_durable_inner(
+        &config.data_dir,
+        add_ids,
+        add_traces,
+        kr.as_ref(),
+        false,
+        config.object_store_primary,
+    )
 }
 
 #[cfg(test)]
@@ -34862,6 +34982,24 @@ fn record_ivf_exclusions_durable_ex(
     key_ring: Option<&KeyRing>,
     force_write_for_remote_ivf: bool,
 ) -> Result<()> {
+    record_ivf_exclusions_durable_inner(
+        data_dir,
+        add_ids,
+        add_traces,
+        key_ring,
+        force_write_for_remote_ivf,
+        false,
+    )
+}
+
+fn record_ivf_exclusions_durable_inner(
+    data_dir: &Path,
+    add_ids: &HashSet<[u8; 24]>,
+    add_traces: &HashSet<TraceId>,
+    key_ring: Option<&KeyRing>,
+    force_write_for_remote_ivf: bool,
+    force_local_journal: bool,
+) -> Result<()> {
     #[cfg(test)]
     if FAIL_NEXT_IVF_EXCLUSIONS.replace(false) {
         return Err(DbError::Storage(
@@ -34882,8 +35020,11 @@ fn record_ivf_exclusions_durable_ex(
     let tivf_path = data_dir.join("indexes").join("vectors.tivf");
     // Journal whenever any `.tivf` is configured: a local file, an attached remote index (the
     // caller's `force_write_for_remote_ivf`), or the persisted descriptor of a remote index that
-    // was attached before a restart and is not attached again yet.
+    // was attached before a restart and is not attached again yet. Also journal when
+    // `force_local_journal` is set (`object_store_primary` mode) so crash recovery of selector-
+    // based erasures whose local segments were already dropped can prune loaded BM25/HNSW indexes.
     if !force_write_for_remote_ivf
+        && !force_local_journal
         && !tivf_path.exists()
         && !ivf_exclusions_path(data_dir).exists()
         && !remote_ivf_descriptor_path(data_dir).exists()
@@ -35463,6 +35604,139 @@ fn write_multimodal_synth_id_stamp(tidx: &Path, thnsw: &Path, stamp: &Path) -> R
     write_watermark_atomic(stamp, &multimodal_synth_id_stamp(tidx, thnsw)?)
 }
 
+/// Re-index any surviving `eval_lsm` multimodal records (`MediaAsset`, `ComputerAction`,
+/// `VoiceTurn`, `MediaTrack` chunks) whose trace was removed via `excluded_traces` or whose
+/// effective `(trace_id, span_id)` was removed via `removed_pairs`, matching the deterministic
+/// keying and text/vector rules of [`index_multimodal_docs_into_secondary`].
+fn reindex_surviving_multimodal_for_pruned_secondary(
+    eval_lsm: &EvalLsmStore,
+    excluded_traces: &HashSet<TraceId>,
+    removed_pairs: &HashSet<(TraceId, SpanId)>,
+    fulltext: &mut FullTextIndex,
+    vector: &mut HnswIndex,
+    auto_sketch: bool,
+) -> Result<()> {
+    let mut affected_traces: HashSet<TraceId> = excluded_traces.clone();
+    for &(tid, _) in removed_pairs {
+        affected_traces.insert(tid);
+    }
+    if affected_traces.is_empty() {
+        return Ok(());
+    }
+    let (surviving_media, surviving_actions, surviving_voices, surviving_chunks) =
+        eval_lsm.multimodal_records_for_traces(&affected_traces)?;
+    insert_matching_multimodal_records(
+        &surviving_media,
+        &surviving_actions,
+        &surviving_voices,
+        &surviving_chunks,
+        excluded_traces,
+        removed_pairs,
+        fulltext,
+        vector,
+        auto_sketch,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_matching_multimodal_records(
+    surviving_media: &[MediaAsset],
+    surviving_actions: &[ComputerAction],
+    surviving_voices: &[VoiceTurn],
+    surviving_chunks: &[(TraceId, String, MediaChunkRef)],
+    excluded_traces: &HashSet<TraceId>,
+    removed_pairs: &HashSet<(TraceId, SpanId)>,
+    fulltext: &mut FullTextIndex,
+    vector: &mut HnswIndex,
+    auto_sketch: bool,
+) {
+    let dim = vector.dim();
+    for asset in surviving_media {
+        let sid = asset
+            .span_id
+            .unwrap_or_else(|| synthetic_multimodal_span_id("media", &asset.asset_id));
+        if excluded_traces.contains(&asset.trace_id)
+            || removed_pairs.contains(&(asset.trace_id, sid))
+        {
+            let txt = asset.searchable_text();
+            if !txt.trim().is_empty() {
+                let mut jpaths = Vec::new();
+                for (k, v) in asset.attributes.iter().take(32) {
+                    v.flatten_paths(k, &mut jpaths);
+                }
+                fulltext.append_to_document(asset.trace_id, sid, &[txt.as_str()], &jpaths);
+                if auto_sketch {
+                    let emb = embed_text_sketch(&txt, dim);
+                    vector.insert(asset.trace_id, sid, &emb);
+                }
+            }
+        }
+    }
+    for act in surviving_actions {
+        let sid = act
+            .span_id
+            .unwrap_or_else(|| synthetic_multimodal_span_id("action", &act.action_id));
+        if excluded_traces.contains(&act.trace_id)
+            || removed_pairs.contains(&(act.trace_id, sid))
+        {
+            let txt = act.searchable_text();
+            if !txt.trim().is_empty() {
+                let mut jpaths = Vec::new();
+                for (k, v) in act.attributes.iter().take(32) {
+                    v.flatten_paths(k, &mut jpaths);
+                }
+                fulltext.append_to_document(act.trace_id, sid, &[txt.as_str()], &jpaths);
+                if auto_sketch {
+                    let emb = embed_text_sketch(&txt, dim);
+                    vector.insert(act.trace_id, sid, &emb);
+                }
+            }
+        }
+    }
+    for vt in surviving_voices {
+        let sid = vt
+            .span_id
+            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+        if excluded_traces.contains(&vt.trace_id)
+            || removed_pairs.contains(&(vt.trace_id, sid))
+        {
+            let txt = vt.searchable_text();
+            if !txt.trim().is_empty() {
+                let mut jpaths = Vec::new();
+                for (k, v) in vt.attributes.iter().take(32) {
+                    v.flatten_paths(k, &mut jpaths);
+                }
+                fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
+            }
+            if let Some(ref emb) = vt.embedding {
+                if emb.len() == dim {
+                    vector.insert(vt.trace_id, sid, emb);
+                }
+            } else if auto_sketch && !txt.trim().is_empty() {
+                let emb = embed_text_sketch(&txt, dim);
+                vector.insert(vt.trace_id, sid, &emb);
+            }
+        }
+    }
+    for (trace_id, track_id, chunk) in surviving_chunks {
+        let sid = synthetic_multimodal_span_id(
+            "chunk",
+            &format!("{track_id}:{}", chunk.chunk_index),
+        );
+        if excluded_traces.contains(trace_id) || removed_pairs.contains(&(*trace_id, sid)) {
+            index_media_chunk_into_secondary(
+                *trace_id,
+                track_id,
+                chunk,
+                fulltext,
+                vector,
+                auto_sketch,
+            );
+        }
+    }
+}
+
 /// O(k) targeted erasure of deleted spans/traces from in-memory HNSW & BM25 secondary indexes
 /// without rebuilding the entire HNSW graph under the engine write lock. Re-indexes any rare
 /// surviving cross-tenant span that shares an erased `(trace_id, span_id)` and masks any attached
@@ -35533,17 +35807,11 @@ fn prune_secondary_indexes_for_erasure(
         }
     }
 
-    // Collect surviving `eval_lsm` multimodal records under affected traces so any record whose
-    // trace or `(trace_id, span_id)` was removed from BM25/HNSW (for example span-only
-    // `DELETE FROM spans` / `purge_trace_spans_batch`, or a surviving other-user multimodal record
-    // linked to an erased span ID) is re-indexed identically to `index_multimodal_docs_into_secondary`.
     let mut affected_traces: HashSet<TraceId> = excluded_traces.clone();
     for &(tid, _) in &id_pairs {
         affected_traces.insert(tid);
     }
     let removed_pairs: HashSet<(TraceId, SpanId)> = id_pairs.iter().copied().collect();
-    let (surviving_media, surviving_actions, surviving_voices, surviving_chunks) =
-        db.eval_lsm.multimodal_records_for_traces(&affected_traces)?;
 
     let existing_ivf = db
         .indexes
@@ -35590,101 +35858,6 @@ fn prune_secondary_indexes_for_erasure(
                 *fulltext_complete = false;
             }
         }
-        if !surviving_media.is_empty()
-            || !surviving_actions.is_empty()
-            || !surviving_voices.is_empty()
-            || !surviving_chunks.is_empty()
-        {
-            let dim = idx.vector.dim();
-            let SecondaryIndexes {
-                ref mut fulltext,
-                ref mut vector,
-                ..
-            } = *idx;
-            for asset in &surviving_media {
-                let sid = asset
-                    .span_id
-                    .unwrap_or_else(|| synthetic_multimodal_span_id("media", &asset.asset_id));
-                if excluded_traces.contains(&asset.trace_id)
-                    || removed_pairs.contains(&(asset.trace_id, sid))
-                {
-                    let txt = asset.searchable_text();
-                    if !txt.trim().is_empty() {
-                        let mut jpaths = Vec::new();
-                        for (k, v) in asset.attributes.iter().take(32) {
-                            v.flatten_paths(k, &mut jpaths);
-                        }
-                        fulltext.append_to_document(asset.trace_id, sid, &[txt.as_str()], &jpaths);
-                        if auto_sketch {
-                            let emb = embed_text_sketch(&txt, dim);
-                            vector.insert(asset.trace_id, sid, &emb);
-                        }
-                    }
-                }
-            }
-            for act in &surviving_actions {
-                let sid = act
-                    .span_id
-                    .unwrap_or_else(|| synthetic_multimodal_span_id("action", &act.action_id));
-                if excluded_traces.contains(&act.trace_id)
-                    || removed_pairs.contains(&(act.trace_id, sid))
-                {
-                    let txt = act.searchable_text();
-                    if !txt.trim().is_empty() {
-                        let mut jpaths = Vec::new();
-                        for (k, v) in act.attributes.iter().take(32) {
-                            v.flatten_paths(k, &mut jpaths);
-                        }
-                        fulltext.append_to_document(act.trace_id, sid, &[txt.as_str()], &jpaths);
-                        if auto_sketch {
-                            let emb = embed_text_sketch(&txt, dim);
-                            vector.insert(act.trace_id, sid, &emb);
-                        }
-                    }
-                }
-            }
-            for vt in &surviving_voices {
-                let sid = vt
-                    .span_id
-                    .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
-                if excluded_traces.contains(&vt.trace_id)
-                    || removed_pairs.contains(&(vt.trace_id, sid))
-                {
-                    let txt = vt.searchable_text();
-                    if !txt.trim().is_empty() {
-                        let mut jpaths = Vec::new();
-                        for (k, v) in vt.attributes.iter().take(32) {
-                            v.flatten_paths(k, &mut jpaths);
-                        }
-                        fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
-                    }
-                    if let Some(ref emb) = vt.embedding {
-                        if emb.len() == dim {
-                            vector.insert(vt.trace_id, sid, emb);
-                        }
-                    } else if auto_sketch && !txt.trim().is_empty() {
-                        let emb = embed_text_sketch(&txt, dim);
-                        vector.insert(vt.trace_id, sid, &emb);
-                    }
-                }
-            }
-            for (trace_id, track_id, chunk) in &surviving_chunks {
-                let sid = synthetic_multimodal_span_id(
-                    "chunk",
-                    &format!("{track_id}:{}", chunk.chunk_index),
-                );
-                if excluded_traces.contains(trace_id) || removed_pairs.contains(&(*trace_id, sid)) {
-                    index_media_chunk_into_secondary(
-                        *trace_id,
-                        track_id,
-                        chunk,
-                        fulltext,
-                        vector,
-                        auto_sketch,
-                    );
-                }
-            }
-        }
         if !extra_lsm_ids.is_empty() && !surviving_collisions.is_empty() {
             idx.fulltext_complete = false;
         }
@@ -35700,7 +35873,48 @@ fn prune_secondary_indexes_for_erasure(
         );
     }
 
+    // Re-index surviving `eval_lsm` multimodal records AFTER removals are applied so a failed
+    // `eval_lsm` read never leaves erased span entries in BM25/HNSW or skips the IVF mask below.
+    let mm_res: Result<()> = match db.eval_lsm.multimodal_records_for_traces(&affected_traces) {
+        Ok((surviving_media, surviving_actions, surviving_voices, surviving_chunks)) => {
+            if (!surviving_media.is_empty()
+                || !surviving_actions.is_empty()
+                || !surviving_voices.is_empty()
+                || !surviving_chunks.is_empty())
+                && let Ok(mut idx) = db.indexes.write()
+            {
+                let SecondaryIndexes {
+                    ref mut fulltext,
+                    ref mut vector,
+                    ..
+                } = *idx;
+                insert_matching_multimodal_records(
+                    &surviving_media,
+                    &surviving_actions,
+                    &surviving_voices,
+                    &surviving_chunks,
+                    excluded_traces,
+                    &removed_pairs,
+                    fulltext,
+                    vector,
+                    auto_sketch,
+                );
+                db.indexer.fulltext_full.store(
+                    idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                    Ordering::Relaxed,
+                );
+                db.indexer.vector_full.store(
+                    idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                    Ordering::Relaxed,
+                );
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
+
     let Some(ivf_arc) = existing_ivf else {
+        mm_res?;
         return Ok(false);
     };
 
@@ -35769,6 +35983,7 @@ fn prune_secondary_indexes_for_erasure(
             }
         }
         ivf_res?;
+        mm_res?;
         return Ok(false);
     }
     if let Ok(mut idx) = db.indexes.write() {
@@ -35789,6 +36004,7 @@ fn prune_secondary_indexes_for_erasure(
         idx.ivf_delta_vectors = kept_vectors;
         idx.ivf_delta_tenants = carried_tenants;
     }
+    mm_res?;
     Ok(!ivf_excluded_ids.is_empty()
         || !merged_excluded_traces.is_empty()
         || ivf_arc.deleted_count() > 0)
