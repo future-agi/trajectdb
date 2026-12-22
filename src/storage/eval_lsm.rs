@@ -3281,13 +3281,6 @@ impl EvalLsmStore {
     /// row exists: at least `floor`, and newer than the live row so the tombstone wins. Refuses
     /// while remote Eval SSTs are detached ([`Self::ensure_remote_ssts_attached`]). The result
     /// depends only on the stored rows, so replicas holding the same rows agree on it.
-    pub(crate) fn live_score_retire_version(&self, key: &str, floor: u64) -> Result<Option<u64>> {
-        self.ensure_purge_ready()?;
-        Ok(self
-            .get_exact_entry(LsmNamespace::Score, key)?
-            .map(|e| e.erasure_version(floor)))
-    }
-
     /// Compute tombstones under the engine write lock from live LWW winners, not decoded event times.
     pub(crate) fn plan_score_purge(
         &self,
@@ -3717,6 +3710,12 @@ impl EvalLsmStore {
 
     pub fn has_live_score(&self, lsm_key: &str) -> Result<bool> {
         Ok(self.get_exact(LsmNamespace::Score, lsm_key)?.is_some())
+    }
+
+    pub(crate) fn score_revision_state(&self, lsm_key: &str) -> Result<Option<(u64, bool)>> {
+        Ok(self
+            .get_exact_revision(LsmNamespace::Score, lsm_key)?
+            .map(|e| (e.version_ns, e.deleted)))
     }
 
     pub fn has_any_entries(&self) -> bool {

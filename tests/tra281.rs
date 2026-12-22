@@ -149,6 +149,7 @@ fn populate_over_scores_completes_under_concurrent_score_writers() -> Result {
 
     let f = Fixture::new();
     let mut cfg = DbConfig::new(f.path.join("local"));
+    cfg.wal_sync_mode = trajectdb::SyncMode::Always;
     cfg.max_query_ms = Some(15_000);
     let db = Arc::new(TrajectDb::open(cfg)?);
 

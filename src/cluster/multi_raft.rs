@@ -48518,4 +48518,135 @@ mod routed_replication_tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// A non-empty follower whose local spans are in the immutable `flushing` memtable (with
+    /// `active` empty and zero `.tseg` segments) must still detect those spans during Snapshot v2
+    /// reconciliation so a partially deleted span is purged instead of surviving snapshot install.
+    #[test]
+    fn test_stream_snapshot_reconciles_partial_delete_in_flushing_memtable() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_snap_flushing_partial_del_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let tid = TraceId::new_random();
+        let keep_id = SpanId::new_random();
+        let drop_id = SpanId::new_random();
+        let keep_span = Span {
+            trace_id: tid,
+            span_id: keep_id,
+            name: "keep_span".into(),
+            ..Span::default()
+        };
+        let drop_span = Span {
+            trace_id: tid,
+            span_id: drop_id,
+            name: "drop_span".into(),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![keep_span.clone(), drop_span]).unwrap();
+
+        // Open shard group with empty `owned_traces` and move all local spans into `flushing` so
+        // `active` is empty and no `.tseg` exists yet.
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        assert!(group.owned_traces().is_empty());
+        {
+            let inner = db.inner.read().unwrap();
+            assert!(inner.span_memtable.drain_for_flush().is_some());
+            assert!(inner.span_memtable.active_is_empty());
+            assert!(!inner.span_memtable.is_empty());
+            assert!(inner.columnar.segments.is_empty());
+        }
+
+        let chunk0 = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: 0,
+            total_chunks: 2,
+            applied_index: 10,
+            fencing_term: 2,
+            fencing_leader_id: 1,
+            spans: vec![keep_span],
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+        };
+        let chunk1 = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: 1,
+            total_chunks: 2,
+            applied_index: 10,
+            fencing_term: 2,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+        };
+        let req0 = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 10,
+            last_included_term: 2,
+            data: chunk0.to_bytes(),
+        };
+        let req1 = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 10,
+            last_included_term: 2,
+            data: chunk1.to_bytes(),
+        };
+
+        assert!(
+            group
+                .handle_install_snapshot_chunk(&req0, 0, 2, false)
+                .unwrap()
+                .success
+        );
+        assert!(
+            group
+                .handle_install_snapshot_chunk(&req1, 1, 2, true)
+                .unwrap()
+                .success
+        );
+
+        let spans_after = db.get_trace_spans(&tid).unwrap();
+        assert_eq!(spans_after.len(), 1, "deleted span in flushing memtable must be purged");
+        assert_eq!(spans_after[0].span_id, keep_id);
+        db.flush().unwrap();
+        let spans_after_flush = db.get_trace_spans(&tid).unwrap();
+        assert_eq!(spans_after_flush.len(), 1);
+        assert_eq!(spans_after_flush[0].span_id, keep_id);
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
