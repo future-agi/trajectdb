@@ -20913,6 +20913,28 @@ impl CustomTableStore {
                                 accs[ai].add_int(s.chars().count() as i64);
                             }
                         }
+                        CustomFastAgg::MedianCol(_) | CustomFastAgg::StddevCol { .. } => {
+                            if let Some(cn) = agg_actual_names[ai]
+                                && let Some(v) = row.data.get(cn)
+                                && let Some(num) = v.as_f64()
+                            {
+                                accs[ai].add_num(num);
+                            }
+                        }
+                        CustomFastAgg::CorrCol { col_x, col_y, .. } => {
+                            let nx = state.schema.columns[col_idx_by_low[&col_x.to_ascii_lowercase()]]
+                                .name
+                                .as_str();
+                            let ny = state.schema.columns[col_idx_by_low[&col_y.to_ascii_lowercase()]]
+                                .name
+                                .as_str();
+                            if let (Some(x), Some(y)) = (
+                                row.data.get(nx).and_then(JsonValue::as_f64),
+                                row.data.get(ny).and_then(JsonValue::as_f64),
+                            ) {
+                                accs[ai].add_bivar(x, y);
+                            }
+                        }
                     }
                 }
                 if let Some(lim) = distinct_early_limit
@@ -22240,6 +22262,28 @@ impl CustomTableStore {
                                 && let Some(JsonValue::String(s)) = row.data.get(cn)
                             {
                                 accs[ai].add_int(s.chars().count() as i64);
+                            }
+                        }
+                        CustomFastAgg::MedianCol(_) | CustomFastAgg::StddevCol { .. } => {
+                            if let Some(cn) = agg_actual_names[ai]
+                                && let Some(v) = row.data.get(cn)
+                                && let Some(num) = v.as_f64()
+                            {
+                                accs[ai].add_num(num);
+                            }
+                        }
+                        CustomFastAgg::CorrCol { col_x, col_y, .. } => {
+                            let nx = state.schema.columns[col_idx_by_low[&col_x.to_ascii_lowercase()]]
+                                .name
+                                .as_str();
+                            let ny = state.schema.columns[col_idx_by_low[&col_y.to_ascii_lowercase()]]
+                                .name
+                                .as_str();
+                            if let (Some(x), Some(y)) = (
+                                row.data.get(nx).and_then(JsonValue::as_f64),
+                                row.data.get(ny).and_then(JsonValue::as_f64),
+                            ) {
+                                accs[ai].add_bivar(x, y);
                             }
                         }
                     }
@@ -46141,6 +46185,14 @@ fn visit_segment_surviving_str_col_keys<F: FnMut(CtStrKeyVisit<'_>)>(
     }
 }
 
+/// Bivariate statistical aggregate kind for [`CustomFastAgg::CorrCol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CtBivarKind {
+    Corr,
+    CovarPop,
+    CovarSamp,
+}
+
 /// Supported aggregate operations for zero-`RowMap` direct `.ctseg` columnar aggregation.
 #[derive(Debug, Clone)]
 pub enum CustomFastAgg {
@@ -46164,6 +46216,20 @@ pub enum CustomFastAgg {
     AvgCharLen(String),
     /// `SUM(lengthUTF8(col))` / `SUM(char_length(col))` — exact `i128` Unicode scalar count.
     SumCharLen(String),
+    /// Exact `MEDIAN(col)` / `P50(col)` (R-type-7 linear interpolation matching SQL `percentile(vals, 50.0)`).
+    MedianCol(String),
+    /// Parallel Chan/Welford `STDDEV_SAMP`/`STDDEV_POP`/`VAR_SAMP`/`VAR_POP` on a numeric column.
+    StddevCol {
+        col: String,
+        is_std: bool,
+        is_sample: bool,
+    },
+    /// Parallel Pébay bivariate `CORR(x, y)` / `COVAR_POP(x, y)` / `COVAR_SAMP(x, y)` on two numeric columns.
+    CorrCol {
+        col_x: String,
+        col_y: String,
+        kind: CtBivarKind,
+    },
 }
 
 impl CustomFastAgg {
@@ -46173,7 +46239,8 @@ impl CustomFastAgg {
             | CustomFastAgg::SumExpr(_)
             | CustomFastAgg::AvgExpr(_)
             | CustomFastAgg::MinExpr(_)
-            | CustomFastAgg::MaxExpr(_) => None,
+            | CustomFastAgg::MaxExpr(_)
+            | CustomFastAgg::CorrCol { .. } => None,
             CustomFastAgg::CountCol(c)
             | CustomFastAgg::UniqCol(c)
             | CustomFastAgg::CountDistinctCol(c)
@@ -46184,7 +46251,9 @@ impl CustomFastAgg {
             | CustomFastAgg::AvgByteLen(c)
             | CustomFastAgg::SumByteLen(c)
             | CustomFastAgg::AvgCharLen(c)
-            | CustomFastAgg::SumCharLen(c) => Some(c.as_str()),
+            | CustomFastAgg::SumCharLen(c)
+            | CustomFastAgg::MedianCol(c)
+            | CustomFastAgg::StddevCol { col: c, .. } => Some(c.as_str()),
         }
     }
 
@@ -46195,6 +46264,14 @@ impl CustomFastAgg {
             | CustomFastAgg::AvgExpr(e)
             | CustomFastAgg::MinExpr(e)
             | CustomFastAgg::MaxExpr(e) => e.collect_col_names(out),
+            CustomFastAgg::CorrCol { col_x, col_y, .. } => {
+                if !out.contains(&col_x.as_str()) {
+                    out.push(col_x.as_str());
+                }
+                if !out.contains(&col_y.as_str()) {
+                    out.push(col_y.as_str());
+                }
+            }
             other => {
                 if let Some(c) = other.column_name()
                     && !out.contains(&c)
@@ -58707,6 +58784,150 @@ impl CtDistinctSet {
     }
 }
 
+/// Parallel mergeable Welford/Chan univariate variance accumulator (`STDDEV_*`, `VAR_*`).
+#[derive(Clone, Default)]
+struct CtWelfordAcc {
+    count: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl CtWelfordAcc {
+    #[inline(always)]
+    fn add(&mut self, x: f64) {
+        self.count += 1;
+        let delta = x - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = x - self.mean;
+        self.m2 += delta * delta2;
+    }
+
+    #[inline]
+    fn merge(&mut self, other: &Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other.clone();
+            return;
+        }
+        let n_a = self.count as f64;
+        let n_b = other.count as f64;
+        let n = self.count + other.count;
+        let nf = n as f64;
+        let delta = other.mean - self.mean;
+        self.mean += delta * (n_b / nf);
+        self.m2 += other.m2 + delta * delta * (n_a * n_b / nf);
+        self.count = n;
+    }
+
+    #[inline]
+    fn finalize(&self, is_std: bool, is_sample: bool) -> JsonValue {
+        if self.count == 0 || (is_sample && self.count < 2) {
+            JsonValue::Null
+        } else {
+            let denom = if is_sample {
+                (self.count - 1) as f64
+            } else {
+                self.count as f64
+            };
+            let var = if self.m2 < 0.0 {
+                0.0
+            } else {
+                self.m2 / denom
+            };
+            JsonValue::Float(if is_std { var.sqrt() } else { var })
+        }
+    }
+}
+
+/// Parallel mergeable Pébay bivariate co-moment accumulator (`CORR`, `COVAR_POP`, `COVAR_SAMP`).
+#[derive(Clone, Default)]
+struct CtBivarAcc {
+    n: u64,
+    mean_x: f64,
+    mean_y: f64,
+    m2_x: f64,
+    m2_y: f64,
+    c_xy: f64,
+}
+
+impl CtBivarAcc {
+    #[inline(always)]
+    fn add(&mut self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.n += 1;
+        let nf = self.n as f64;
+        let dx = x - self.mean_x;
+        let dy = y - self.mean_y;
+        self.mean_x += dx / nf;
+        self.mean_y += dy / nf;
+        let dx2 = x - self.mean_x;
+        let dy2 = y - self.mean_y;
+        self.m2_x += dx * dx2;
+        self.m2_y += dy * dy2;
+        self.c_xy += dx * dy2;
+    }
+
+    #[inline]
+    fn merge(&mut self, other: &Self) {
+        if other.n == 0 {
+            return;
+        }
+        if self.n == 0 {
+            *self = other.clone();
+            return;
+        }
+        let n_a = self.n as f64;
+        let n_b = other.n as f64;
+        let n = self.n + other.n;
+        let nf = n as f64;
+        let dx = other.mean_x - self.mean_x;
+        let dy = other.mean_y - self.mean_y;
+        let w = (n_a * n_b) / nf;
+        self.mean_x += dx * (n_b / nf);
+        self.mean_y += dy * (n_b / nf);
+        self.m2_x += other.m2_x + dx * dx * w;
+        self.m2_y += other.m2_y + dy * dy * w;
+        self.c_xy += other.c_xy + dx * dy * w;
+        self.n = n;
+    }
+
+    #[inline]
+    fn finalize(&self, kind: CtBivarKind) -> JsonValue {
+        match kind {
+            CtBivarKind::CovarPop => {
+                if self.n == 0 {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(self.c_xy / (self.n as f64))
+                }
+            }
+            CtBivarKind::CovarSamp => {
+                if self.n < 2 {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(self.c_xy / ((self.n - 1) as f64))
+                }
+            }
+            CtBivarKind::Corr => {
+                if self.n < 2 {
+                    JsonValue::Null
+                } else {
+                    let denom = (self.m2_x.max(0.0) * self.m2_y.max(0.0)).sqrt();
+                    if denom == 0.0 || !denom.is_finite() {
+                        JsonValue::Null
+                    } else {
+                        JsonValue::Float((self.c_xy / denom).clamp(-1.0, 1.0))
+                    }
+                }
+            }
+        }
+    }
+}
+
 enum CtGlobalAcc {
     Count(u64),
     Uniq(crate::cluster::hll::HllSketch),
@@ -58736,6 +58957,16 @@ enum CtGlobalAcc {
         any: bool,
         str_val: Option<String>,
         bool_val: Option<bool>,
+    },
+    Median(Vec<f64>),
+    Stddev {
+        acc: CtWelfordAcc,
+        is_std: bool,
+        is_sample: bool,
+    },
+    Bivar {
+        acc: CtBivarAcc,
+        kind: CtBivarKind,
     },
 }
 
@@ -58793,6 +59024,18 @@ impl CtGlobalAcc {
                 any: false,
                 str_val: None,
                 bool_val: None,
+            },
+            CustomFastAgg::MedianCol(_) => CtGlobalAcc::Median(Vec::new()),
+            CustomFastAgg::StddevCol {
+                is_std, is_sample, ..
+            } => CtGlobalAcc::Stddev {
+                acc: CtWelfordAcc::default(),
+                is_std: *is_std,
+                is_sample: *is_sample,
+            },
+            CustomFastAgg::CorrCol { kind, .. } => CtGlobalAcc::Bivar {
+                acc: CtBivarAcc::default(),
+                kind: *kind,
             },
         }
     }
@@ -58968,7 +59211,20 @@ impl CtGlobalAcc {
                     *any = true;
                 }
             }
+            CtGlobalAcc::Median(vals) => {
+                vals.push(v);
+            }
+            CtGlobalAcc::Stddev { acc, .. } => {
+                acc.add(v);
+            }
             _ => {}
+        }
+    }
+
+    #[inline]
+    fn add_bivar(&mut self, x: f64, y: f64) {
+        if let CtGlobalAcc::Bivar { acc, .. } = self {
+            acc.add(x, y);
         }
     }
 
@@ -59172,7 +59428,27 @@ impl CtGlobalAcc {
                     *ba = Some(bv);
                 }
             }
+            (CtGlobalAcc::Median(a), CtGlobalAcc::Median(mut b)) => {
+                if a.len() < b.len() {
+                    std::mem::swap(a, &mut b);
+                }
+                a.extend(b);
+            }
+            (CtGlobalAcc::Stddev { acc: a, .. }, CtGlobalAcc::Stddev { acc: b, .. }) => {
+                a.merge(&b);
+            }
+            (CtGlobalAcc::Bivar { acc: a, .. }, CtGlobalAcc::Bivar { acc: b, .. }) => {
+                a.merge(&b);
+            }
             _ => {}
+        }
+    }
+
+    #[inline]
+    fn extra_heap_bytes(&self) -> usize {
+        match self {
+            CtGlobalAcc::Median(v) => v.len().saturating_mul(8),
+            _ => 0,
         }
     }
 
@@ -59230,6 +59506,19 @@ impl CtGlobalAcc {
                     JsonValue::Null
                 }
             }
+            CtGlobalAcc::Median(vals) => {
+                if vals.is_empty() {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(crate::eval::stats::percentile(vals, 50.0))
+                }
+            }
+            CtGlobalAcc::Stddev {
+                acc,
+                is_std,
+                is_sample,
+            } => acc.finalize(*is_std, *is_sample),
+            CtGlobalAcc::Bivar { acc, kind } => acc.finalize(*kind),
         }
     }
 }
@@ -60320,6 +60609,17 @@ enum BoundAggOp {
     SumByteLen(usize),
     AvgCharLen(usize),
     SumCharLen(usize),
+    MedianCol(usize),
+    StddevCol {
+        view_idx: usize,
+        is_std: bool,
+        is_sample: bool,
+    },
+    CorrCol {
+        view_x: usize,
+        view_y: usize,
+        kind: CtBivarKind,
+    },
 }
 
 /// Per-tile accumulator supporting lazy `COL_ENC_STRING_TILED_ZSTD` blocks, compact `Vec<u64>`
@@ -60360,6 +60660,40 @@ enum TileAcc {
         dict_best: Option<(u32, usize)>,
         bool_val: Option<bool>,
     },
+    Median(Vec<f64>),
+    Stddev {
+        acc: CtWelfordAcc,
+        is_std: bool,
+        is_sample: bool,
+    },
+    Bivar {
+        acc: CtBivarAcc,
+        kind: CtBivarKind,
+    },
+}
+
+#[inline(always)]
+fn read_view_f64<'a>(
+    view: &CtBlockView<'a>,
+    cursor: &mut CtTileStrCursor<'a>,
+    row: usize,
+) -> Result<Option<f64>> {
+    match view {
+        CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => {
+            Ok(view.int_at(row).map(|v| v as f64))
+        }
+        CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => Ok(view.f64_at(row)),
+        CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => Ok(view
+            .dict_bytes_at(row)?
+            .and_then(|b| std::str::from_utf8(b).ok()?.parse::<f64>().ok())),
+        CtBlockView::ChunkedStr(_)
+        | CtBlockView::TiledZstdStr(_)
+        | CtBlockView::Hex32Tiled(_)
+        | CtBlockView::PlainStr { .. } => Ok(cursor
+            .bytes_at(row)?
+            .and_then(|b| std::str::from_utf8(b).ok()?.parse::<f64>().ok())),
+        CtBlockView::Bool { .. } => Ok(None),
+    }
 }
 
 fn build_dict_ranks_for_view(view: &CtBlockView<'_>) -> Option<Vec<u32>> {
@@ -60445,6 +60779,18 @@ impl TileAcc {
                 str_bytes: None,
                 dict_best: None,
                 bool_val: None,
+            },
+            BoundAggOp::MedianCol(_) => TileAcc::Median(Vec::new()),
+            BoundAggOp::StddevCol {
+                is_std, is_sample, ..
+            } => TileAcc::Stddev {
+                acc: CtWelfordAcc::default(),
+                is_std: *is_std,
+                is_sample: *is_sample,
+            },
+            BoundAggOp::CorrCol { kind, .. } => TileAcc::Bivar {
+                acc: CtBivarAcc::default(),
+                kind: *kind,
             },
         }
     }
@@ -60941,6 +61287,30 @@ impl TileAcc {
                     }
                 }
             }
+            BoundAggOp::MedianCol(vidx) => {
+                if let TileAcc::Median(vals) = self
+                    && let Some(v) = read_view_f64(&views[*vidx], &mut str_cursors[*vidx], row)?
+                {
+                    vals.push(v);
+                }
+            }
+            BoundAggOp::StddevCol { view_idx, .. } => {
+                if let TileAcc::Stddev { acc, .. } = self
+                    && let Some(v) =
+                        read_view_f64(&views[*view_idx], &mut str_cursors[*view_idx], row)?
+                {
+                    acc.add(v);
+                }
+            }
+            BoundAggOp::CorrCol { view_x, view_y, .. } => {
+                if let TileAcc::Bivar { acc, .. } = self {
+                    let x_opt = read_view_f64(&views[*view_x], &mut str_cursors[*view_x], row)?;
+                    let y_opt = read_view_f64(&views[*view_y], &mut str_cursors[*view_y], row)?;
+                    if let (Some(x), Some(y)) = (x_opt, y_opt) {
+                        acc.add(x, y);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -61136,6 +61506,18 @@ impl TileAcc {
                     *bva = Some(bv);
                 }
             }
+            (TileAcc::Median(a), TileAcc::Median(mut b)) => {
+                if a.len() < b.len() {
+                    std::mem::swap(a, &mut b);
+                }
+                a.extend(b);
+            }
+            (TileAcc::Stddev { acc: a, .. }, TileAcc::Stddev { acc: b, .. }) => {
+                a.merge(&b);
+            }
+            (TileAcc::Bivar { acc: a, .. }, TileAcc::Bivar { acc: b, .. }) => {
+                a.merge(&b);
+            }
             _ => {}
         }
     }
@@ -61213,6 +61595,19 @@ impl TileAcc {
                     JsonValue::Null
                 }
             }
+            TileAcc::Median(vals) => {
+                if vals.is_empty() {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(crate::eval::stats::percentile(vals, 50.0))
+                }
+            }
+            TileAcc::Stddev {
+                acc,
+                is_std,
+                is_sample,
+            } => acc.finalize(*is_std, *is_sample),
+            TileAcc::Bivar { acc, kind } => acc.finalize(*kind),
         }
     }
 
@@ -61349,6 +61744,17 @@ impl TileAcc {
                     bool_val,
                 }
             }
+            TileAcc::Median(vals) => CtGlobalAcc::Median(vals),
+            TileAcc::Stddev {
+                acc,
+                is_std,
+                is_sample,
+            } => CtGlobalAcc::Stddev {
+                acc,
+                is_std,
+                is_sample,
+            },
+            TileAcc::Bivar { acc, kind } => CtGlobalAcc::Bivar { acc, kind },
         }
     }
 }
@@ -64363,10 +64769,27 @@ where
                 | BoundAggOp::SumCol(v)
                 | BoundAggOp::AvgCol(v)
                 | BoundAggOp::MinCol { view_idx: v, .. }
-                | BoundAggOp::MaxCol { view_idx: v, .. } => {
+                | BoundAggOp::MaxCol { view_idx: v, .. }
+                | BoundAggOp::MedianCol(v)
+                | BoundAggOp::StddevCol { view_idx: v, .. } => {
                     if view_is_dense_or_compressed_numeric(&views[*v]) {
                         if !chunk_ref_views.contains(v) {
                             chunk_ref_views.push(*v);
+                        }
+                    } else {
+                        all_aggs_numeric_chunkable = false;
+                        break;
+                    }
+                }
+                BoundAggOp::CorrCol { view_x, view_y, .. } => {
+                    if view_is_dense_or_compressed_numeric(&views[*view_x])
+                        && view_is_dense_or_compressed_numeric(&views[*view_y])
+                    {
+                        if !chunk_ref_views.contains(view_x) {
+                            chunk_ref_views.push(*view_x);
+                        }
+                        if !chunk_ref_views.contains(view_y) {
+                            chunk_ref_views.push(*view_y);
                         }
                     } else {
                         all_aggs_numeric_chunkable = false;
@@ -64736,6 +65159,33 @@ where
                                         *any = true;
                                     }
                                 }
+                                BoundAggOp::MedianCol(v) => {
+                                    let ci = v2s_slice[*v] as usize;
+                                    if (chunk_valid[ci] & (1u128 << li)) != 0
+                                        && let TileAcc::Median(ref mut vals) = accs[ai]
+                                    {
+                                        vals.push(chunk_vals[ci][li]);
+                                    }
+                                }
+                                BoundAggOp::StddevCol { view_idx: v, .. } => {
+                                    let ci = v2s_slice[*v] as usize;
+                                    if (chunk_valid[ci] & (1u128 << li)) != 0
+                                        && let TileAcc::Stddev { ref mut acc, .. } = accs[ai]
+                                    {
+                                        acc.add(chunk_vals[ci][li]);
+                                    }
+                                }
+                                BoundAggOp::CorrCol { view_x, view_y, .. } => {
+                                    let cx = v2s_slice[*view_x] as usize;
+                                    let cy = v2s_slice[*view_y] as usize;
+                                    let bit = 1u128 << li;
+                                    if (chunk_valid[cx] & bit) != 0
+                                        && (chunk_valid[cy] & bit) != 0
+                                        && let TileAcc::Bivar { ref mut acc, .. } = accs[ai]
+                                    {
+                                        acc.add(chunk_vals[cx][li], chunk_vals[cy][li]);
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -64858,9 +65308,12 @@ where
         vec![slots]
     };
 
-    let has_heavy_merge = bound_aggs
-        .iter()
-        .any(|a| matches!(a, BoundAggOp::CountDistinctCol { dict_len: None, .. }));
+    let has_heavy_merge = bound_aggs.iter().any(|a| {
+        matches!(
+            a,
+            BoundAggOp::CountDistinctCol { dict_len: None, .. } | BoundAggOp::MedianCol(_)
+        )
+    });
     let merged_slots: Vec<(usize, Vec<TileAcc>)> =
         if workers >= 2 && partials.len() >= 2 && nslots >= 8 && has_heavy_merge {
             let mut per_slot: Vec<Vec<Vec<TileAcc>>> = (0..nslots).map(|_| Vec::new()).collect();
@@ -66016,6 +66469,27 @@ fn execute_segment_ctidx_agg(
             CustomFastAgg::SumCharLen(c) => {
                 BoundAggOp::SumCharLen(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
             }
+            CustomFastAgg::MedianCol(c) => {
+                BoundAggOp::MedianCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+            }
+            CustomFastAgg::StddevCol {
+                col,
+                is_std,
+                is_sample,
+            } => BoundAggOp::StddevCol {
+                view_idx: col_idx_to_view[&col_idx_by_low[&col.to_ascii_lowercase()]],
+                is_std: *is_std,
+                is_sample: *is_sample,
+            },
+            CustomFastAgg::CorrCol {
+                col_x,
+                col_y,
+                kind,
+            } => BoundAggOp::CorrCol {
+                view_x: col_idx_to_view[&col_idx_by_low[&col_x.to_ascii_lowercase()]],
+                view_y: col_idx_to_view[&col_idx_by_low[&col_y.to_ascii_lowercase()]],
+                kind: *kind,
+            },
         };
         bound_aggs.push(op);
     }
@@ -66881,6 +67355,27 @@ fn execute_segment_vectorized_agg(
             CustomFastAgg::SumCharLen(c) => {
                 BoundAggOp::SumCharLen(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
             }
+            CustomFastAgg::MedianCol(c) => {
+                BoundAggOp::MedianCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+            }
+            CustomFastAgg::StddevCol {
+                col,
+                is_std,
+                is_sample,
+            } => BoundAggOp::StddevCol {
+                view_idx: col_idx_to_view[&col_idx_by_low[&col.to_ascii_lowercase()]],
+                is_std: *is_std,
+                is_sample: *is_sample,
+            },
+            CustomFastAgg::CorrCol {
+                col_x,
+                col_y,
+                kind,
+            } => BoundAggOp::CorrCol {
+                view_x: col_idx_to_view[&col_idx_by_low[&col_x.to_ascii_lowercase()]],
+                view_y: col_idx_to_view[&col_idx_by_low[&col_y.to_ascii_lowercase()]],
+                kind: *kind,
+            },
         };
         bound_aggs.push(op);
     }
@@ -73844,6 +74339,27 @@ fn execute_segment_time_bucket_agg(
             CustomFastAgg::SumCharLen(c) => {
                 BoundAggOp::SumCharLen(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
             }
+            CustomFastAgg::MedianCol(c) => {
+                BoundAggOp::MedianCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+            }
+            CustomFastAgg::StddevCol {
+                col,
+                is_std,
+                is_sample,
+            } => BoundAggOp::StddevCol {
+                view_idx: col_idx_to_view[&col_idx_by_low[&col.to_ascii_lowercase()]],
+                is_std: *is_std,
+                is_sample: *is_sample,
+            },
+            CustomFastAgg::CorrCol {
+                col_x,
+                col_y,
+                kind,
+            } => BoundAggOp::CorrCol {
+                view_x: col_idx_to_view[&col_idx_by_low[&col_x.to_ascii_lowercase()]],
+                view_y: col_idx_to_view[&col_idx_by_low[&col_y.to_ascii_lowercase()]],
+                kind: *kind,
+            },
         };
         bound_aggs.push(op);
     }
@@ -75897,6 +76413,28 @@ fn fold_memtable_row_aggs(
                     accs[ai].add_int(s.chars().count() as i64);
                 }
             }
+            CustomFastAgg::MedianCol(_) | CustomFastAgg::StddevCol { .. } => {
+                if let Some(cn) = agg_actual_names[ai]
+                    && let Some(v) = row.data.get(cn)
+                    && let Some(num) = v.as_f64()
+                {
+                    accs[ai].add_num(num);
+                }
+            }
+            CustomFastAgg::CorrCol { col_x, col_y, .. } => {
+                let nx = schema.columns[col_idx_by_low[&col_x.to_ascii_lowercase()]]
+                    .name
+                    .as_str();
+                let ny = schema.columns[col_idx_by_low[&col_y.to_ascii_lowercase()]]
+                    .name
+                    .as_str();
+                if let (Some(x), Some(y)) = (
+                    row.data.get(nx).and_then(JsonValue::as_f64),
+                    row.data.get(ny).and_then(JsonValue::as_f64),
+                ) {
+                    accs[ai].add_bivar(x, y);
+                }
+            }
         }
     }
 }
@@ -75931,14 +76469,20 @@ fn drain_mergeable_into_32_shards(
         {
             let mut dst_map = shards[p].lock().unwrap();
             for (gkey, seg_accs) in bucket {
+                let seg_extra: usize = seg_accs
+                    .iter()
+                    .map(CtGlobalAcc::extra_heap_bytes)
+                    .fold(0usize, usize::saturating_add);
                 if let Some(existing) = dst_map.get_mut(&gkey) {
                     for (dst, src) in existing.iter_mut().zip(seg_accs) {
                         dst.merge(src);
                     }
+                    new_bytes = new_bytes.saturating_add(seg_extra);
                 } else {
                     new_bytes = new_bytes
                         .saturating_add(estimate_canonical_keys_bytes(&gkey))
-                        .saturating_add(seg_accs.len().saturating_mul(32));
+                        .saturating_add(seg_accs.len().saturating_mul(32))
+                        .saturating_add(seg_extra);
                     dst_map.insert(gkey, seg_accs);
                 }
             }

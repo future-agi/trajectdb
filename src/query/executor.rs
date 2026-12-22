@@ -31626,6 +31626,32 @@ fn execute_select_with_ctes_depth(
         {
             return Ok(Box::new(hist_res));
         }
+        // Zero-`RowMap` vectorized `.ctseg` partitioned Top-K `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) <= K`:
+        // streams tiles into bounded per-partition Top-K heaps instead of materializing all rows!
+        if trailing_set_ops.is_empty()
+            && matches!(stmt.from, TableRef::Subquery(_))
+            && stmt.joins.is_empty()
+            && stmt.where_clause.is_some()
+            && stmt.group_by.is_empty()
+            && stmt.having.is_none()
+            && stmt.array_joins.is_empty()
+            && stmt.sample.is_none()
+            && !stmt.distinct
+            && !stmt.with_rollup
+            && !stmt_has_window(&stmt)
+            && stmt.limit_by.is_none()
+            && !stmt.projections.is_empty()
+            && let Some(rn_res) = try_execute_vectorized_ctseg_row_number_topk(
+                db,
+                &stmt,
+                &merged_ctes,
+                active_role,
+                qctx,
+                start,
+            )?
+        {
+            return Ok(Box::new(rn_res));
+        }
         if matches!(stmt.from, TableRef::Subquery(_)) {
             let synth_name = format!("__subq_d{depth}_{}", merged_ctes.len());
             let prev_from = std::mem::replace(
@@ -38142,6 +38168,46 @@ fn execute_select_leaf_inner(
                         start,
                     )?
                 {
+                    return Ok(lj_res);
+                }
+
+                // Zero-`RowMap` vectorized streaming `.ctseg` 2-table `LEFT OUTER JOIN` aggregation
+                // (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, ungrouped or grouped, unique or duplicate right keys)!
+                if stmt.joins.len() == 1
+                    && matches!(stmt.joins[0].kind, JoinKind::Left)
+                    && !stmt.joins[0].any_strictness
+                    && stmt.joins[0].using_cols.is_empty()
+                    && stmt.array_joins.is_empty()
+                    && stmt.sample.is_none()
+                    && !stmt.distinct
+                    && !stmt.with_rollup
+                    && !stmt_has_window(&stmt)
+                    && stmt.limit_by.is_none()
+                    && ctx.exists_flags.is_empty()
+                    && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
+                    && ctx.scalar_subqueries.is_empty()
+                    && !ctx.has_correlated_subqueries
+                    && !stmt.projections.is_empty()
+                    && let Some(lj_res) = try_execute_vectorized_ctseg_left_join_agg(
+                        db,
+                        &stmt,
+                        &actual_name,
+                        ctes,
+                        active_role,
+                        caller_id.is_admin,
+                        caller_id.tenant_scope.as_deref(),
+                        caller_is_admin,
+                        &rls_policies,
+                        &span_rls_policies,
+                        &ctx,
+                        qctx,
+                        start,
+                    )?
+                {
+                    if let Some(err) = ctx.take_eval_error() {
+                        return Err(err);
+                    }
                     return Ok(lj_res);
                 }
 
@@ -60384,7 +60450,7 @@ fn try_custom_table_fast_agg(
     qctx: &QueryExecutionContext,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
-    use crate::storage::custom_tables::{CustomFastAgg, CustomGroupKey};
+    use crate::storage::custom_tables::{CtBivarKind, CustomFastAgg, CustomGroupKey};
 
     let jshred = JshredResolver::new(
         db.custom_tables(),
@@ -60735,6 +60801,41 @@ fn try_custom_table_fast_agg(
                         }
                         try_build_ct_agg_expr(arg0, &resolve_num_col).map(CustomFastAgg::MaxExpr)
                     }
+                }
+                "MEDIAN" | "P50" if args.len() == 1 => {
+                    Some(CustomFastAgg::MedianCol(resolve_expr_col(&args[0])?))
+                }
+                "STDDEV" | "STDDEVPOP" | "STDDEV_POP" | "STDDEVSAMP" | "STDDEV_SAMP" | "VAR"
+                | "VARPOP" | "VAR_POP" | "VARSAMP" | "VAR_SAMP" | "VARIANCE"
+                    if args.len() == 1 =>
+                {
+                    let is_std = matches!(
+                        name.to_ascii_uppercase().as_str(),
+                        "STDDEV" | "STDDEVPOP" | "STDDEV_POP" | "STDDEVSAMP" | "STDDEV_SAMP"
+                    );
+                    let is_sample = matches!(
+                        name.to_ascii_uppercase().as_str(),
+                        "STDDEVSAMP" | "STDDEV_SAMP" | "VARSAMP" | "VAR_SAMP"
+                    );
+                    Some(CustomFastAgg::StddevCol {
+                        col: resolve_expr_col(&args[0])?,
+                        is_std,
+                        is_sample,
+                    })
+                }
+                "CORR" | "COVARPOP" | "COVAR_POP" | "COVARSAMP" | "COVAR_SAMP"
+                    if args.len() == 2 =>
+                {
+                    let kind = match name.to_ascii_uppercase().as_str() {
+                        "COVARPOP" | "COVAR_POP" => CtBivarKind::CovarPop,
+                        "COVARSAMP" | "COVAR_SAMP" => CtBivarKind::CovarSamp,
+                        _ => CtBivarKind::Corr,
+                    };
+                    Some(CustomFastAgg::CorrCol {
+                        col_x: resolve_expr_col(&args[0])?,
+                        col_y: resolve_expr_col(&args[1])?,
+                        kind,
+                    })
                 }
                 _ => None,
             },
@@ -66626,6 +66727,46 @@ impl CtJoinLookup {
             | CtJoinLookup::DensePairUnique { .. }
             | CtJoinLookup::HashPairUnique { .. }
             | CtJoinLookup::HashPairMulti { .. } => None,
+        }
+    }
+
+    #[inline(always)]
+    fn probe_slice_tile_col<'a>(
+        &'a self,
+        col: &crate::storage::custom_tables::CtJoinTileCol<'_>,
+        row: usize,
+        single_buf: &'a mut [u32; 1],
+    ) -> &'a [u32] {
+        match self {
+            CtJoinLookup::DirectBitset { .. }
+            | CtJoinLookup::DirectU8 { .. }
+            | CtJoinLookup::DirectU16 { .. }
+            | CtJoinLookup::DenseUnique { .. }
+            | CtJoinLookup::HashUnique { .. }
+            | CtJoinLookup::HashUniquePartitioned { .. }
+            | CtJoinLookup::Positional { .. }
+            | CtJoinLookup::DenseMulti { .. }
+            | CtJoinLookup::HashMulti { .. } => {
+                let Some(k) = col.i64_at(row) else {
+                    return &[];
+                };
+                self.probe_slice_int(k, single_buf)
+            }
+            CtJoinLookup::StrMulti { map, rows, .. } => {
+                let Some(b) = col.bytes_at(row) else {
+                    return &[];
+                };
+                let Ok(s) = std::str::from_utf8(b) else {
+                    return &[];
+                };
+                let Some(&(start, len)) = map.get(s) else {
+                    return &[];
+                };
+                &rows[start as usize..(start + len) as usize]
+            }
+            CtJoinLookup::DensePairUnique { .. }
+            | CtJoinLookup::HashPairUnique { .. }
+            | CtJoinLookup::HashPairMulti { .. } => &[],
         }
     }
 
@@ -77907,6 +78048,2523 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
     }))
 }
 
+/// Zero-`RowMap` vectorized streaming `.ctseg` 2-table `LEFT OUTER JOIN` aggregation!
+///
+/// Builds a hash/dense lookup on the right table (pushing only right-table RLS + right-only `ON`
+/// predicates), then streams left-table tiles in parallel via `scan_segment_tiles_for_join`:
+/// - Matched right rows emit joined tuples (including 1-to-many duplicate right keys).
+/// - Unmatched left rows (no matching right key, `NULL` left key, empty right table, or failed
+///   `ON` residuals) emit one NULL-padded row (`right = None`).
+/// - Post-join `WHERE` predicates apply after NULL-padding, matching SQL `LEFT JOIN` semantics.
+#[allow(clippy::too_many_arguments)]
+fn try_execute_vectorized_ctseg_left_join_agg(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    left_actual: &str,
+    ctes: &CteMap,
+    active_role: Option<&str>,
+    caller_id_is_admin: bool,
+    caller_id_tenant_scope: Option<&str>,
+    caller_is_admin: bool,
+    left_rls_policies: &[RlsPolicy],
+    span_rls_policies: &[RlsPolicy],
+    ctx: &EvalContext,
+    qctx: &QueryExecutionContext,
+    start: Instant,
+) -> Result<Option<QueryResult>> {
+    use crate::storage::custom_tables::{
+        CtColPred, CtJoinTileBatch, CtTypedColumnarTable, CustomTableEngine, CustomTableSchema,
+    };
+    use std::sync::Mutex;
+
+    if stmt.joins.len() != 1 {
+        return Ok(None);
+    }
+    let jc = &stmt.joins[0];
+    if !matches!(jc.kind, JoinKind::Left) || jc.any_strictness || !jc.using_cols.is_empty() {
+        return Ok(None);
+    }
+    let Some(ref on_expr) = jc.on else {
+        return Ok(None);
+    };
+    if stmt
+        .projections
+        .iter()
+        .any(|p| matches!(p, SelectItem::Wildcard))
+    {
+        return Ok(None);
+    }
+
+    let resolve_phys_custom = |tr: &TableRef, raw: Option<&str>| -> Option<String> {
+        let cand = match tr {
+            TableRef::MaterializedView(n) => raw.unwrap_or(n.as_str()),
+            _ => raw?,
+        };
+        let low = cand.to_ascii_lowercase();
+        if low == "__dual__"
+            || low.starts_with("system.")
+            || low == "traces"
+            || ctes.contains_key(&low)
+        {
+            return None;
+        }
+        if db.mv_catalog().get_mv(cand).ok().flatten().is_some()
+            || db.mv_catalog().get_mv(&low).ok().flatten().is_some()
+        {
+            return None;
+        }
+        resolve_custom_table_name(db, cand)
+    };
+    let Some(right_actual) = resolve_phys_custom(&jc.table, jc.table_raw_name.as_deref()) else {
+        return Ok(None);
+    };
+
+    let left_alias = stmt
+        .from_alias
+        .as_deref()
+        .or(stmt.from_raw_name.as_deref())
+        .unwrap_or(left_actual)
+        .to_string();
+    let right_alias = jc
+        .alias
+        .as_deref()
+        .or(jc.table_raw_name.as_deref())
+        .unwrap_or(&right_actual)
+        .to_string();
+    if left_alias.eq_ignore_ascii_case(&right_alias) {
+        return Ok(None);
+    }
+
+    // Upfront RBAC & RLS collection for right table (left table already checked by caller, but
+    // verify `check_owner_access` on BOTH tables before any fast-path bail-out!).
+    let mut right_rls_policies: Vec<RlsPolicy> = Vec::new();
+    if let Some(role_name) = active_role {
+        let r_guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(role) = r_guard.get_role_effective(role_name)? else {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied: unknown role '{role_name}'"
+            )));
+        };
+        let right_low = right_actual.to_ascii_lowercase();
+        if !role.allows_table(&right_low) {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied for role '{}' on table '{}'",
+                role.role_name, right_low
+            )));
+        }
+        if !role.is_superuser {
+            for p in r_guard.all_policies_effective()? {
+                if p.role_name == role_name
+                    && (p.table_name == right_low || p.table_name == "*")
+                {
+                    right_rls_policies.push(p);
+                }
+            }
+        }
+        drop(r_guard);
+    }
+
+    let left_schema = db.custom_tables().describe_table(left_actual)?;
+    let right_schema = db.custom_tables().describe_table(&right_actual)?;
+    for sc in [&left_schema, &right_schema] {
+        if !caller_id_is_admin && (sc.owner_role.is_some() || sc.tenant_scope.is_some()) {
+            sc.check_owner_access(active_role, caller_id_is_admin, caller_id_tenant_scope)?;
+        }
+    }
+
+    let build_rls_preds = |schema: &CustomTableSchema, pols: &[RlsPolicy]| -> Option<Vec<CtColPred>> {
+        let mut out = Vec::new();
+        let mut all_p: Vec<&RlsPolicy> = Vec::new();
+        if !caller_is_admin {
+            for p in pols {
+                all_p.push(p);
+            }
+        }
+        if !caller_id_is_admin {
+            for p in span_rls_policies {
+                if schema
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+                {
+                    all_p.push(p);
+                } else if schema.allow_extra_columns {
+                    return None;
+                }
+            }
+        }
+        for pol in all_p {
+            let col_def = schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&pol.filter_column))?;
+            if vj_col_type_kind(&col_def.col_type) != Some(4) {
+                return None;
+            }
+            out.push(CtColPred::EqStr(
+                col_def.name.clone(),
+                pol.filter_value.clone(),
+            ));
+        }
+        Some(out)
+    };
+    let Some(mut left_preds) = build_rls_preds(&left_schema, left_rls_policies) else {
+        return Ok(None);
+    };
+    let Some(mut right_preds) = build_rls_preds(&right_schema, &right_rls_policies) else {
+        return Ok(None);
+    };
+
+    let left_apply_final = stmt.final_modifier
+        || matches!(left_schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
+    let right_apply_final = jc.final_modifier
+        || matches!(
+            right_schema.engine,
+            CustomTableEngine::ReplacingMergeTree { .. }
+        );
+
+    let schemas = [&left_schema, &right_schema];
+    let aliases = [left_alias.as_str(), right_alias.as_str()];
+    let raw_names = [
+        stmt.from_raw_name.as_deref().unwrap_or(left_actual),
+        jc.table_raw_name.as_deref().unwrap_or(&right_actual),
+    ];
+
+    let resolve_col = |raw: &str| -> Option<(usize, String, u8)> {
+        if let Some((al, bare)) = raw.split_once('.') {
+            let ri = if al.eq_ignore_ascii_case(aliases[0])
+                || al.eq_ignore_ascii_case(raw_names[0])
+            {
+                0usize
+            } else if al.eq_ignore_ascii_case(aliases[1]) || al.eq_ignore_ascii_case(raw_names[1]) {
+                1usize
+            } else {
+                return None;
+            };
+            let cdef = schemas[ri]
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(bare))?;
+            let kind = vj_col_type_kind(&cdef.col_type)?;
+            Some((ri, cdef.name.clone(), kind))
+        } else {
+            let l_hit = left_schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(raw));
+            let r_hit = right_schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(raw));
+            match (l_hit, r_hit) {
+                (Some(c), None) => Some((0, c.name.clone(), vj_col_type_kind(&c.col_type)?)),
+                (None, Some(c)) => Some((1, c.name.clone(), vj_col_type_kind(&c.col_type)?)),
+                _ => None,
+            }
+        }
+    };
+
+    let mut needed_cols: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    let mut needed_idx: [HashMap<String, usize>; 2] = [HashMap::new(), HashMap::new()];
+    let mut needed_kinds: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    let mut add_col = |ri: usize, col_name: &str, kind: u8| -> VjColRef {
+        if let Some(&ci) = needed_idx[ri].get(col_name) {
+            return VjColRef { rel: ri, col: ci };
+        }
+        let ci = needed_cols[ri].len();
+        needed_cols[ri].push(col_name.to_string());
+        needed_kinds[ri].push(kind);
+        needed_idx[ri].insert(col_name.to_string(), ci);
+        VjColRef { rel: ri, col: ci }
+    };
+
+    // Split ON clause and locate primary equi-join edge `(left_key, right_key)`.
+    let on_conjs = split_and_conjuncts_vec(on_expr);
+    let mut join_edge_idx: Option<usize> = None;
+    let mut left_key_col: Option<(String, u8)> = None;
+    let mut right_key_col: Option<(String, u8)> = None;
+    for (ci, conj) in on_conjs.iter().enumerate() {
+        if let Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } = conj
+            && let (Expr::Column(lc), Expr::Column(rc)) = (left.as_ref(), right.as_ref())
+            && let (Some((r1, c1, k1)), Some((r2, c2, k2))) = (resolve_col(lc), resolve_col(rc))
+            && r1 != r2
+            && k1 == k2
+            && (k1 == 1 || k1 == 4)
+        {
+            join_edge_idx = Some(ci);
+            if r1 == 0 {
+                left_key_col = Some((c1, k1));
+                right_key_col = Some((c2, k2));
+            } else {
+                left_key_col = Some((c2, k2));
+                right_key_col = Some((c1, k1));
+            }
+            break;
+        }
+    }
+    let (Some(edge_ci), Some((lk_name, lk_kind)), Some((rk_name, rk_kind))) =
+        (join_edge_idx, left_key_col, right_key_col)
+    else {
+        return Ok(None);
+    };
+    let lk_ref = add_col(0, &lk_name, lk_kind);
+    let rk_ref = add_col(1, &rk_name, rk_kind);
+
+    type LjResolveColFn<'a> = &'a dyn Fn(&str) -> Option<(usize, String, u8)>;
+
+    let ctx_extras = ctx.extras.as_deref();
+    let collect_rel_mask = |expr: &Expr| -> Option<u8> {
+        fn walk(
+            e: &Expr,
+            resolve_col: LjResolveColFn<'_>,
+            mask: &mut u8,
+        ) -> bool {
+            match e {
+                Expr::Column(c) => {
+                    if let Some((ri, _, _)) = resolve_col(c) {
+                        *mask |= 1u8 << ri;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Expr::Literal(_) => true,
+                Expr::Not(x) | Expr::UnaryNeg(x) | Expr::IsNull { expr: x, .. } => {
+                    walk(x, resolve_col, mask)
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    walk(expr, resolve_col, mask)
+                        && walk(low, resolve_col, mask)
+                        && walk(high, resolve_col, mask)
+                }
+                Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
+                    walk(expr, resolve_col, mask)
+                }
+                Expr::Binary { left, right, .. } => {
+                    walk(left, resolve_col, mask) && walk(right, resolve_col, mask)
+                }
+                Expr::Cast { expr, .. } => walk(expr, resolve_col, mask),
+                Expr::Case {
+                    operand,
+                    branches,
+                    else_expr,
+                } => {
+                    operand.as_ref().is_none_or(|o| walk(o, resolve_col, mask))
+                        && branches
+                            .iter()
+                            .all(|(c, v)| walk(c, resolve_col, mask) && walk(v, resolve_col, mask))
+                        && else_expr.as_ref().is_none_or(|e| walk(e, resolve_col, mask))
+                }
+                Expr::Function { args, .. } => args.iter().all(|a| walk(a, resolve_col, mask)),
+                _ => false,
+            }
+        }
+        let mut m = 0u8;
+        walk(expr, &resolve_col, &mut m).then_some(m)
+    };
+
+    // Minimal 2-table expression compiler supporting `right_row: Option<usize>` (NULL-padding!).
+    #[derive(Clone)]
+    enum LjNumExpr {
+        Const(f64),
+        Null,
+        Col(VjColRef),
+        Neg(Box<LjNumExpr>),
+        Add(Box<LjNumExpr>, Box<LjNumExpr>),
+        Sub(Box<LjNumExpr>, Box<LjNumExpr>),
+        Mul(Box<LjNumExpr>, Box<LjNumExpr>),
+        Div(Box<LjNumExpr>, Box<LjNumExpr>),
+    }
+    #[derive(Clone)]
+    enum LjBoolExpr {
+        Const(Option<bool>),
+        Not(Box<LjBoolExpr>),
+        And(Vec<LjBoolExpr>),
+        Or(Vec<LjBoolExpr>),
+        IsNull {
+            col: VjColRef,
+            negated: bool,
+        },
+        CmpColLit {
+            col: VjColRef,
+            op: VjCmpOp,
+            lit: VjLit,
+        },
+        CmpColCol {
+            left: VjColRef,
+            op: VjCmpOp,
+            right: VjColRef,
+        },
+    }
+
+    fn compile_lj_num(
+        e: &Expr,
+        resolve_col: LjResolveColFn<'_>,
+        add_col: &mut dyn FnMut(usize, &str, u8) -> VjColRef,
+    ) -> Option<LjNumExpr> {
+        match e {
+            Expr::Literal(Literal::Null) => Some(LjNumExpr::Null),
+            Expr::Literal(Literal::Int(i)) => Some(LjNumExpr::Const(*i as f64)),
+            Expr::Literal(Literal::Float(f)) => Some(LjNumExpr::Const(*f)),
+            Expr::Column(c) => {
+                let (ri, cn, kind) = resolve_col(c)?;
+                if kind != 1 && kind != 2 {
+                    return None;
+                }
+                Some(LjNumExpr::Col(add_col(ri, &cn, kind)))
+            }
+            Expr::UnaryNeg(inner) => Some(LjNumExpr::Neg(Box::new(compile_lj_num(
+                inner,
+                resolve_col,
+                add_col,
+            )?))),
+            Expr::Binary { left, op, right } => {
+                let l = Box::new(compile_lj_num(left, resolve_col, add_col)?);
+                let r = Box::new(compile_lj_num(right, resolve_col, add_col)?);
+                match op {
+                    BinOp::Add => Some(LjNumExpr::Add(l, r)),
+                    BinOp::Sub => Some(LjNumExpr::Sub(l, r)),
+                    BinOp::Mul => Some(LjNumExpr::Mul(l, r)),
+                    BinOp::Div => Some(LjNumExpr::Div(l, r)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn compile_lj_bool(
+        e: &Expr,
+        resolve_col: LjResolveColFn<'_>,
+        add_col: &mut dyn FnMut(usize, &str, u8) -> VjColRef,
+    ) -> Option<LjBoolExpr> {
+        match e {
+            Expr::Literal(Literal::Bool(b)) => Some(LjBoolExpr::Const(Some(*b))),
+            Expr::Literal(Literal::Null) => Some(LjBoolExpr::Const(None)),
+            Expr::Not(inner) => Some(LjBoolExpr::Not(Box::new(compile_lj_bool(
+                inner,
+                resolve_col,
+                add_col,
+            )?))),
+            Expr::IsNull { expr, negated } => {
+                let Expr::Column(c) = expr.as_ref() else {
+                    return None;
+                };
+                let (ri, cn, kind) = resolve_col(c)?;
+                Some(LjBoolExpr::IsNull {
+                    col: add_col(ri, &cn, kind),
+                    negated: *negated,
+                })
+            }
+            Expr::Binary { left, op, right } => match op {
+                BinOp::And => {
+                    let mut v = Vec::new();
+                    for sub in [left.as_ref(), right.as_ref()] {
+                        match compile_lj_bool(sub, resolve_col, add_col)? {
+                            LjBoolExpr::And(xs) => v.extend(xs),
+                            other => v.push(other),
+                        }
+                    }
+                    Some(LjBoolExpr::And(v))
+                }
+                BinOp::Or => {
+                    let mut v = Vec::new();
+                    for sub in [left.as_ref(), right.as_ref()] {
+                        match compile_lj_bool(sub, resolve_col, add_col)? {
+                            LjBoolExpr::Or(xs) => v.extend(xs),
+                            other => v.push(other),
+                        }
+                    }
+                    Some(LjBoolExpr::Or(v))
+                }
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    let cmp = match op {
+                        BinOp::Eq => VjCmpOp::Eq,
+                        BinOp::Neq => VjCmpOp::Neq,
+                        BinOp::Lt => VjCmpOp::Lt,
+                        BinOp::Le => VjCmpOp::Le,
+                        BinOp::Gt => VjCmpOp::Gt,
+                        BinOp::Ge => VjCmpOp::Ge,
+                        _ => unreachable!(),
+                    };
+                    match (left.as_ref(), right.as_ref()) {
+                        (Expr::Column(c), Expr::Literal(lit)) => {
+                            let (ri, cn, kind) = resolve_col(c)?;
+                            let vlit = VjLit::for_column(lit, kind, &cn)?;
+                            Some(LjBoolExpr::CmpColLit {
+                                col: add_col(ri, &cn, kind),
+                                op: cmp,
+                                lit: vlit,
+                            })
+                        }
+                        (Expr::Literal(lit), Expr::Column(c)) => {
+                            let (ri, cn, kind) = resolve_col(c)?;
+                            let vlit = VjLit::for_column(lit, kind, &cn)?;
+                            let rev = match cmp {
+                                VjCmpOp::Eq => VjCmpOp::Eq,
+                                VjCmpOp::Neq => VjCmpOp::Neq,
+                                VjCmpOp::Lt => VjCmpOp::Gt,
+                                VjCmpOp::Le => VjCmpOp::Ge,
+                                VjCmpOp::Gt => VjCmpOp::Lt,
+                                VjCmpOp::Ge => VjCmpOp::Le,
+                            };
+                            Some(LjBoolExpr::CmpColLit {
+                                col: add_col(ri, &cn, kind),
+                                op: rev,
+                                lit: vlit,
+                            })
+                        }
+                        (Expr::Column(lc), Expr::Column(rc)) => {
+                            let (r1, c1, k1) = resolve_col(lc)?;
+                            let (r2, c2, k2) = resolve_col(rc)?;
+                            if (k1 == 4) != (k2 == 4) || (k1 == 3) != (k2 == 3) {
+                                return None;
+                            }
+                            Some(LjBoolExpr::CmpColCol {
+                                left: add_col(r1, &c1, k1),
+                                op: cmp,
+                                right: add_col(r2, &c2, k2),
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    impl LjNumExpr {
+        #[inline(always)]
+        fn eval(
+            &self,
+            tile: &CtJoinTileBatch<'_>,
+            lr: usize,
+            rtbl: &CtTypedColumnarTable,
+            rr: Option<usize>,
+        ) -> Option<f64> {
+            match self {
+                Self::Const(c) => Some(*c),
+                Self::Null => None,
+                Self::Col(cr) => {
+                    if cr.rel == 0 {
+                        tile.cols[cr.col].f64_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[cr.col].f64_at(dr))
+                    }
+                }
+                Self::Neg(a) => a.eval(tile, lr, rtbl, rr).map(|x| -x),
+                Self::Add(a, b) => Some(a.eval(tile, lr, rtbl, rr)? + b.eval(tile, lr, rtbl, rr)?),
+                Self::Sub(a, b) => Some(a.eval(tile, lr, rtbl, rr)? - b.eval(tile, lr, rtbl, rr)?),
+                Self::Mul(a, b) => Some(a.eval(tile, lr, rtbl, rr)? * b.eval(tile, lr, rtbl, rr)?),
+                Self::Div(a, b) => {
+                    let x = a.eval(tile, lr, rtbl, rr)?;
+                    let y = b.eval(tile, lr, rtbl, rr)?;
+                    if y == 0.0 { None } else { Some(x / y) }
+                }
+            }
+        }
+    }
+
+    impl LjBoolExpr {
+        fn eval_tri(
+            &self,
+            tile: &CtJoinTileBatch<'_>,
+            lr: usize,
+            rtbl: &CtTypedColumnarTable,
+            rr: Option<usize>,
+        ) -> Option<bool> {
+            match self {
+                Self::Const(b) => *b,
+                Self::Not(x) => x.eval_tri(tile, lr, rtbl, rr).map(|b| !b),
+                Self::And(xs) => {
+                    let mut saw_null = false;
+                    for x in xs {
+                        match x.eval_tri(tile, lr, rtbl, rr) {
+                            Some(false) => return Some(false),
+                            None => saw_null = true,
+                            Some(true) => {}
+                        }
+                    }
+                    if saw_null { None } else { Some(true) }
+                }
+                Self::Or(xs) => {
+                    let mut saw_null = false;
+                    for x in xs {
+                        match x.eval_tri(tile, lr, rtbl, rr) {
+                            Some(true) => return Some(true),
+                            None => saw_null = true,
+                            Some(false) => {}
+                        }
+                    }
+                    if saw_null { None } else { Some(false) }
+                }
+                Self::IsNull { col, negated } => {
+                    let is_null = if col.rel == 0 {
+                        tile.cols[col.col].is_null(lr)
+                    } else {
+                        match rr {
+                            Some(dr) => rtbl.cols[col.col].is_null(dr),
+                            None => true,
+                        }
+                    };
+                    Some(if *negated { !is_null } else { is_null })
+                }
+                Self::CmpColLit { col, op, lit } => match lit {
+                    VjLit::Null => None,
+                    VjLit::Int(rhs) => {
+                        let lhs = if col.rel == 0 {
+                            tile.cols[col.col].i64_at(lr)?
+                        } else {
+                            rtbl.cols[col.col].int_at(rr?)?
+                        };
+                        Some(match op {
+                            VjCmpOp::Eq => lhs == *rhs,
+                            VjCmpOp::Neq => lhs != *rhs,
+                            VjCmpOp::Lt => lhs < *rhs,
+                            VjCmpOp::Le => lhs <= *rhs,
+                            VjCmpOp::Gt => lhs > *rhs,
+                            VjCmpOp::Ge => lhs >= *rhs,
+                        })
+                    }
+                    VjLit::Float(rhs) => {
+                        let lhs = if col.rel == 0 {
+                            tile.cols[col.col].f64_at(lr)?
+                        } else {
+                            rtbl.cols[col.col].f64_at(rr?)?
+                        };
+                        Some(match op {
+                            VjCmpOp::Eq => lhs == *rhs,
+                            VjCmpOp::Neq => lhs != *rhs,
+                            VjCmpOp::Lt => lhs < *rhs,
+                            VjCmpOp::Le => lhs <= *rhs,
+                            VjCmpOp::Gt => lhs > *rhs,
+                            VjCmpOp::Ge => lhs >= *rhs,
+                        })
+                    }
+                    VjLit::Bool(rhs) => {
+                        let lhs = if col.rel == 0 {
+                            tile.cols[col.col].bool_at(lr)?
+                        } else {
+                            rtbl.cols[col.col].bool_at(rr?)?
+                        };
+                        Some(match op {
+                            VjCmpOp::Eq => lhs == *rhs,
+                            VjCmpOp::Neq => lhs != *rhs,
+                            VjCmpOp::Lt => !lhs && *rhs,
+                            VjCmpOp::Le => !lhs || *rhs,
+                            VjCmpOp::Gt => lhs && !*rhs,
+                            VjCmpOp::Ge => lhs || !*rhs,
+                        })
+                    }
+                    VjLit::Str(rhs) => {
+                        let lhs = if col.rel == 0 {
+                            std::str::from_utf8(tile.cols[col.col].bytes_at(lr)?).ok()?
+                        } else {
+                            rtbl.cols[col.col].str_at(rr?)?
+                        };
+                        Some(match op {
+                            VjCmpOp::Eq => lhs == rhs.as_str(),
+                            VjCmpOp::Neq => lhs != rhs.as_str(),
+                            VjCmpOp::Lt => lhs < rhs.as_str(),
+                            VjCmpOp::Le => lhs <= rhs.as_str(),
+                            VjCmpOp::Gt => lhs > rhs.as_str(),
+                            VjCmpOp::Ge => lhs >= rhs.as_str(),
+                        })
+                    }
+                },
+                Self::CmpColCol { left, op, right } => {
+                    let read_json = |cr: VjColRef| -> Option<JsonValue> {
+                        let v = if cr.rel == 0 {
+                            tile.cols[cr.col].json_at(lr)
+                        } else {
+                            match rr {
+                                Some(dr) => rtbl.cols[cr.col].json_at(dr),
+                                None => JsonValue::Null,
+                            }
+                        };
+                        (!matches!(v, JsonValue::Null)).then_some(v)
+                    };
+                    let lv = read_json(*left)?;
+                    let rv = read_json(*right)?;
+                    let ord = compare_json_total(&lv, &rv);
+                    Some(match op {
+                        VjCmpOp::Eq => ord == Ordering::Equal,
+                        VjCmpOp::Neq => ord != Ordering::Equal,
+                        VjCmpOp::Lt => ord == Ordering::Less,
+                        VjCmpOp::Le => ord != Ordering::Greater,
+                        VjCmpOp::Gt => ord == Ordering::Greater,
+                        VjCmpOp::Ge => ord != Ordering::Less,
+                    })
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn is_true(
+            &self,
+            tile: &CtJoinTileBatch<'_>,
+            lr: usize,
+            rtbl: &CtTypedColumnarTable,
+            rr: Option<usize>,
+        ) -> bool {
+            self.eval_tri(tile, lr, rtbl, rr) == Some(true)
+        }
+    }
+
+    // Route remaining ON conjuncts and WHERE conjuncts cleanly without violating LEFT JOIN semantics:
+    // - Right-only ON conjuncts -> push to `right_preds` (or `on_right_residuals` on right build)
+    // - Left-only / cross ON conjuncts -> `on_match_residuals` (evaluated before deciding match vs NULL-pad!)
+    // - Left-only WHERE conjuncts -> push to `left_preds` (or `where_residuals`)
+    // - Right-referencing / cross WHERE conjuncts -> `where_residuals` (evaluated AFTER NULL-padding!)
+    let mut on_right_residuals: Vec<LjBoolExpr> = Vec::new();
+    let mut on_match_residuals: Vec<LjBoolExpr> = Vec::new();
+    for (ci, conj) in on_conjs.iter().enumerate() {
+        if ci == edge_ci {
+            continue;
+        }
+        let Some(mask) = collect_rel_mask(conj) else {
+            return Ok(None);
+        };
+        if mask == 0b10 {
+            let stripped = strip_alias_prefix_expr(conj, &right_alias);
+            let (preds, all_ok) = extract_custom_ct_predicates_with_extras(
+                Some(&stripped),
+                None,
+                &right_schema,
+                ctx_extras,
+            );
+            if all_ok {
+                right_preds.extend(preds);
+                continue;
+            }
+            let Some(b) = compile_lj_bool(conj, &resolve_col, &mut add_col) else {
+                return Ok(None);
+            };
+            on_right_residuals.push(b);
+        } else {
+            let Some(b) = compile_lj_bool(conj, &resolve_col, &mut add_col) else {
+                return Ok(None);
+            };
+            on_match_residuals.push(b);
+        }
+    }
+
+    let mut where_residuals: Vec<LjBoolExpr> = Vec::new();
+    if let Some(ref w) = stmt.where_clause {
+        for conj in split_and_conjuncts_vec(w) {
+            let Some(mask) = collect_rel_mask(&conj) else {
+                return Ok(None);
+            };
+            if mask == 0b01 {
+                let stripped = strip_alias_prefix_expr(&conj, &left_alias);
+                let (preds, all_ok) = extract_custom_ct_predicates_with_extras(
+                    Some(&stripped),
+                    None,
+                    &left_schema,
+                    ctx_extras,
+                );
+                if all_ok {
+                    left_preds.extend(preds);
+                    continue;
+                }
+            }
+            let Some(b) = compile_lj_bool(&conj, &resolve_col, &mut add_col) else {
+                return Ok(None);
+            };
+            where_residuals.push(b);
+        }
+    }
+
+    // Parse GROUP BY columns.
+    let mut group_cols: Vec<VjColRef> = Vec::new();
+    for raw_ge in resolve_group_by_exprs(stmt) {
+        let Expr::Column(ref c) = raw_ge else {
+            return Ok(None);
+        };
+        let Some((ri, cn, kind)) = resolve_col(c) else {
+            return Ok(None);
+        };
+        let cr = add_col(ri, &cn, kind);
+        if !group_cols.contains(&cr) {
+            group_cols.push(cr);
+        }
+    }
+
+    // Parse aggregates & post-agg projection expressions.
+    #[derive(Clone)]
+    enum LjAggSpec {
+        CountStar,
+        CountCol(VjColRef),
+        SumIntCol(VjColRef),
+        SumNumExpr(LjNumExpr),
+        AvgIntCol(VjColRef),
+        AvgNumExpr(LjNumExpr),
+        MinCol(VjColRef, u8),
+        MaxCol(VjColRef, u8),
+    }
+    #[derive(Clone)]
+    enum LjAcc {
+        Count(u64),
+        Sum {
+            int_sum: i128,
+            float_sum: f64,
+            has_float: bool,
+            any: bool,
+        },
+        Avg {
+            int_sum: i128,
+            float_sum: f64,
+            has_float: bool,
+            count: u64,
+        },
+        MinInt(Option<i64>),
+        MaxInt(Option<i64>),
+        MinFloat(Option<f64>),
+        MaxFloat(Option<f64>),
+        MinBool(Option<bool>),
+        MaxBool(Option<bool>),
+        MinStr(Option<String>),
+        MaxStr(Option<String>),
+    }
+
+    impl LjAcc {
+        fn new_for(spec: &LjAggSpec) -> Self {
+            match spec {
+                LjAggSpec::CountStar | LjAggSpec::CountCol(_) => Self::Count(0),
+                LjAggSpec::SumIntCol(_) | LjAggSpec::SumNumExpr(_) => Self::Sum {
+                    int_sum: 0,
+                    float_sum: 0.0,
+                    has_float: false,
+                    any: false,
+                },
+                LjAggSpec::AvgIntCol(_) | LjAggSpec::AvgNumExpr(_) => Self::Avg {
+                    int_sum: 0,
+                    float_sum: 0.0,
+                    has_float: false,
+                    count: 0,
+                },
+                LjAggSpec::MinCol(_, 1) => Self::MinInt(None),
+                LjAggSpec::MaxCol(_, 1) => Self::MaxInt(None),
+                LjAggSpec::MinCol(_, 2) => Self::MinFloat(None),
+                LjAggSpec::MaxCol(_, 2) => Self::MaxFloat(None),
+                LjAggSpec::MinCol(_, 3) => Self::MinBool(None),
+                LjAggSpec::MaxCol(_, 3) => Self::MaxBool(None),
+                LjAggSpec::MinCol(_, _) => Self::MinStr(None),
+                LjAggSpec::MaxCol(_, _) => Self::MaxStr(None),
+            }
+        }
+
+        #[inline(always)]
+        fn add_row(
+            &mut self,
+            spec: &LjAggSpec,
+            tile: &CtJoinTileBatch<'_>,
+            lr: usize,
+            rtbl: &CtTypedColumnarTable,
+            rr: Option<usize>,
+        ) {
+            match (self, spec) {
+                (Self::Count(c), LjAggSpec::CountStar) => *c += 1,
+                (Self::Count(c), LjAggSpec::CountCol(col)) => {
+                    let non_null = if col.rel == 0 {
+                        !tile.cols[col.col].is_null(lr)
+                    } else {
+                        rr.is_some_and(|dr| !rtbl.cols[col.col].is_null(dr))
+                    };
+                    if non_null {
+                        *c += 1;
+                    }
+                }
+                (
+                    Self::Sum {
+                        int_sum,
+                        float_sum,
+                        has_float,
+                        any,
+                    },
+                    LjAggSpec::SumIntCol(col),
+                ) => {
+                    let v_opt = if col.rel == 0 {
+                        tile.cols[col.col].i64_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
+                    };
+                    if let Some(v) = v_opt {
+                        if *has_float {
+                            *float_sum += v as f64;
+                        } else {
+                            *int_sum += v as i128;
+                        }
+                        *any = true;
+                    }
+                }
+                (
+                    Self::Sum {
+                        int_sum,
+                        float_sum,
+                        has_float,
+                        any,
+                    },
+                    LjAggSpec::SumNumExpr(expr),
+                ) => {
+                    if let Some(v) = expr.eval(tile, lr, rtbl, rr) {
+                        if !*has_float {
+                            *float_sum = *int_sum as f64;
+                            *has_float = true;
+                        }
+                        *float_sum += v;
+                        *any = true;
+                    }
+                }
+                (
+                    Self::Avg {
+                        int_sum,
+                        float_sum,
+                        has_float,
+                        count,
+                    },
+                    LjAggSpec::AvgIntCol(col),
+                ) => {
+                    let v_opt = if col.rel == 0 {
+                        tile.cols[col.col].i64_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
+                    };
+                    if let Some(v) = v_opt {
+                        if *has_float {
+                            *float_sum += v as f64;
+                        } else {
+                            *int_sum += v as i128;
+                        }
+                        *count += 1;
+                    }
+                }
+                (
+                    Self::Avg {
+                        int_sum,
+                        float_sum,
+                        has_float,
+                        count,
+                    },
+                    LjAggSpec::AvgNumExpr(expr),
+                ) => {
+                    if let Some(v) = expr.eval(tile, lr, rtbl, rr) {
+                        if !*has_float {
+                            *float_sum = *int_sum as f64;
+                            *has_float = true;
+                        }
+                        *float_sum += v;
+                        *count += 1;
+                    }
+                }
+                (Self::MinInt(cur), LjAggSpec::MinCol(col, _)) => {
+                    let v_opt = if col.rel == 0 {
+                        tile.cols[col.col].i64_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
+                    };
+                    if let Some(v) = v_opt
+                        && cur.is_none_or(|c| v < c)
+                    {
+                        *cur = Some(v);
+                    }
+                }
+                (Self::MaxInt(cur), LjAggSpec::MaxCol(col, _)) => {
+                    let v_opt = if col.rel == 0 {
+                        tile.cols[col.col].i64_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
+                    };
+                    if let Some(v) = v_opt
+                        && cur.is_none_or(|c| v > c)
+                    {
+                        *cur = Some(v);
+                    }
+                }
+                (Self::MinFloat(cur), LjAggSpec::MinCol(col, _)) => {
+                    let v_opt = if col.rel == 0 {
+                        tile.cols[col.col].f64_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
+                    };
+                    if let Some(v) = v_opt
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false))
+                    {
+                        *cur = Some(v);
+                    }
+                }
+                (Self::MaxFloat(cur), LjAggSpec::MaxCol(col, _)) => {
+                    let v_opt = if col.rel == 0 {
+                        tile.cols[col.col].f64_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
+                    };
+                    if let Some(v) = v_opt
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true))
+                    {
+                        *cur = Some(v);
+                    }
+                }
+                (Self::MinBool(cur), LjAggSpec::MinCol(col, _)) => {
+                    let v_opt = if col.rel == 0 {
+                        tile.cols[col.col].bool_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].bool_at(dr))
+                    };
+                    if let Some(v) = v_opt
+                        && cur.is_none_or(|c| !v && c)
+                    {
+                        *cur = Some(v);
+                    }
+                }
+                (Self::MaxBool(cur), LjAggSpec::MaxCol(col, _)) => {
+                    let v_opt = if col.rel == 0 {
+                        tile.cols[col.col].bool_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].bool_at(dr))
+                    };
+                    if let Some(v) = v_opt
+                        && cur.is_none_or(|c| v && !c)
+                    {
+                        *cur = Some(v);
+                    }
+                }
+                (Self::MinStr(cur), LjAggSpec::MinCol(col, _)) => {
+                    let s_opt = if col.rel == 0 {
+                        tile.cols[col.col]
+                            .bytes_at(lr)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].str_at(dr))
+                    };
+                    if let Some(s) = s_opt
+                        && cur.as_deref().is_none_or(|c| s < c)
+                    {
+                        *cur = Some(s.to_string());
+                    }
+                }
+                (Self::MaxStr(cur), LjAggSpec::MaxCol(col, _)) => {
+                    let s_opt = if col.rel == 0 {
+                        tile.cols[col.col]
+                            .bytes_at(lr)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[col.col].str_at(dr))
+                    };
+                    if let Some(s) = s_opt
+                        && cur.as_deref().is_none_or(|c| s > c)
+                    {
+                        *cur = Some(s.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn merge(&mut self, other: Self) {
+            match (self, other) {
+                (Self::Count(a), Self::Count(b)) => *a += b,
+                (
+                    Self::Sum {
+                        int_sum: ia,
+                        float_sum: fa,
+                        has_float: hfa,
+                        any: aa,
+                    },
+                    Self::Sum {
+                        int_sum: ib,
+                        float_sum: fb,
+                        has_float: hfb,
+                        any: ab,
+                    },
+                ) => {
+                    if ab {
+                        if *hfa || hfb {
+                            let av = if *hfa { *fa } else { *ia as f64 };
+                            let bv = if hfb { fb } else { ib as f64 };
+                            *fa = av + bv;
+                            *hfa = true;
+                        } else {
+                            *ia += ib;
+                        }
+                        *aa = true;
+                    }
+                }
+                (
+                    Self::Avg {
+                        int_sum: ia,
+                        float_sum: fa,
+                        has_float: hfa,
+                        count: ca,
+                    },
+                    Self::Avg {
+                        int_sum: ib,
+                        float_sum: fb,
+                        has_float: hfb,
+                        count: cb,
+                    },
+                ) => {
+                    if cb > 0 {
+                        if *hfa || hfb {
+                            let av = if *hfa { *fa } else { *ia as f64 };
+                            let bv = if hfb { fb } else { ib as f64 };
+                            *fa = av + bv;
+                            *hfa = true;
+                        } else {
+                            *ia += ib;
+                        }
+                        *ca += cb;
+                    }
+                }
+                (Self::MinInt(a), Self::MinInt(Some(b))) => {
+                    if a.is_none_or(|c| b < c) {
+                        *a = Some(b);
+                    }
+                }
+                (Self::MaxInt(a), Self::MaxInt(Some(b))) => {
+                    if a.is_none_or(|c| b > c) {
+                        *a = Some(b);
+                    }
+                }
+                (Self::MinFloat(a), Self::MinFloat(Some(b))) => {
+                    if a.is_none_or(|c| f64_replaces_extremum(b, c, false)) {
+                        *a = Some(b);
+                    }
+                }
+                (Self::MaxFloat(a), Self::MaxFloat(Some(b))) => {
+                    if a.is_none_or(|c| f64_replaces_extremum(b, c, true)) {
+                        *a = Some(b);
+                    }
+                }
+                (Self::MinBool(a), Self::MinBool(Some(b))) => {
+                    if a.is_none_or(|c| !b && c) {
+                        *a = Some(b);
+                    }
+                }
+                (Self::MaxBool(a), Self::MaxBool(Some(b))) => {
+                    if a.is_none_or(|c| b && !c) {
+                        *a = Some(b);
+                    }
+                }
+                (Self::MinStr(a), Self::MinStr(Some(b))) => {
+                    if a.as_deref().is_none_or(|c| b.as_str() < c) {
+                        *a = Some(b);
+                    }
+                }
+                (Self::MaxStr(a), Self::MaxStr(Some(b)))
+                    if a.as_deref().is_none_or(|c| b.as_str() > c) =>
+                {
+                    *a = Some(b);
+                }
+                _ => {}
+            }
+        }
+
+        fn finalize(&self) -> JsonValue {
+            match self {
+                Self::Count(c) => JsonValue::Int(*c as i64),
+                Self::Sum {
+                    int_sum,
+                    float_sum,
+                    has_float,
+                    any,
+                } => {
+                    if !*any {
+                        JsonValue::Null
+                    } else if *has_float {
+                        JsonValue::Float(*float_sum)
+                    } else if let Ok(v) = i64::try_from(*int_sum) {
+                        JsonValue::Int(v)
+                    } else {
+                        JsonValue::Float(*int_sum as f64)
+                    }
+                }
+                Self::Avg {
+                    int_sum,
+                    float_sum,
+                    has_float,
+                    count,
+                } => {
+                    if *count == 0 {
+                        JsonValue::Null
+                    } else {
+                        let s = if *has_float {
+                            *float_sum
+                        } else {
+                            *int_sum as f64
+                        };
+                        JsonValue::Float(s / (*count as f64))
+                    }
+                }
+                Self::MinInt(v) | Self::MaxInt(v) => v.map_or(JsonValue::Null, JsonValue::Int),
+                Self::MinFloat(v) | Self::MaxFloat(v) => {
+                    v.map_or(JsonValue::Null, JsonValue::Float)
+                }
+                Self::MinBool(v) | Self::MaxBool(v) => v.map_or(JsonValue::Null, JsonValue::Bool),
+                Self::MinStr(v) | Self::MaxStr(v) => {
+                    v.as_ref().map_or(JsonValue::Null, |s| JsonValue::String(s.clone()))
+                }
+            }
+        }
+    }
+
+    let mut agg_specs: Vec<LjAggSpec> = Vec::new();
+    let mut agg_ast_dedup: Vec<Expr> = Vec::new();
+    let mut saw_agg = false;
+    let mut out_names: Vec<String> = Vec::with_capacity(stmt.projections.len());
+    let mut out_exprs: Vec<VjPostAggExpr> = Vec::with_capacity(stmt.projections.len());
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_lj_post_agg(
+        expr: &Expr,
+        group_cols: &[VjColRef],
+        resolve_col: LjResolveColFn<'_>,
+        add_col: &mut dyn FnMut(usize, &str, u8) -> VjColRef,
+        agg_specs: &mut Vec<LjAggSpec>,
+        agg_ast_dedup: &mut Vec<Expr>,
+        saw_agg: &mut bool,
+    ) -> Option<VjPostAggExpr> {
+        match expr {
+            Expr::Literal(Literal::Int(i)) => Some(VjPostAggExpr::Const(JsonValue::Int(*i))),
+            Expr::Literal(Literal::Float(f)) => Some(VjPostAggExpr::Const(JsonValue::Float(*f))),
+            Expr::Column(c) => {
+                let (ri, cn, kind) = resolve_col(c)?;
+                let cr = add_col(ri, &cn, kind);
+                let gi = group_cols.iter().position(|g| *g == cr)?;
+                Some(VjPostAggExpr::GroupKey(gi))
+            }
+            Expr::UnaryNeg(inner) => Some(VjPostAggExpr::Neg(Box::new(compile_lj_post_agg(
+                inner,
+                group_cols,
+                resolve_col,
+                add_col,
+                agg_specs,
+                agg_ast_dedup,
+                saw_agg,
+            )?))),
+            Expr::Binary { left, op, right } => {
+                if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                    return None;
+                }
+                let l = Box::new(compile_lj_post_agg(
+                    left,
+                    group_cols,
+                    resolve_col,
+                    add_col,
+                    agg_specs,
+                    agg_ast_dedup,
+                    saw_agg,
+                )?);
+                let r = Box::new(compile_lj_post_agg(
+                    right,
+                    group_cols,
+                    resolve_col,
+                    add_col,
+                    agg_specs,
+                    agg_ast_dedup,
+                    saw_agg,
+                )?);
+                Some(VjPostAggExpr::Binary(l, *op, r))
+            }
+            Expr::Function { name, args } => {
+                let up = name.to_ascii_uppercase();
+                let spec = match up.as_str() {
+                    "COUNT" => {
+                        if args.is_empty()
+                            || matches!(args.first(), Some(Expr::Column(c)) if c == "*")
+                            || matches!(args.first(), Some(Expr::Literal(Literal::Int(_))))
+                        {
+                            LjAggSpec::CountStar
+                        } else if let Some(Expr::Column(c)) = args.first() {
+                            let (ri, cn, kind) = resolve_col(c)?;
+                            LjAggSpec::CountCol(add_col(ri, &cn, kind))
+                        } else {
+                            return None;
+                        }
+                    }
+                    "SUM" if args.len() == 1 => {
+                        if let Expr::Column(c) = &args[0] {
+                            let (ri, cn, kind) = resolve_col(c)?;
+                            if kind == 1 {
+                                LjAggSpec::SumIntCol(add_col(ri, &cn, kind))
+                            } else if kind == 2 {
+                                LjAggSpec::SumNumExpr(LjNumExpr::Col(add_col(ri, &cn, kind)))
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            LjAggSpec::SumNumExpr(compile_lj_num(&args[0], resolve_col, add_col)?)
+                        }
+                    }
+                    "AVG" if args.len() == 1 => {
+                        if let Expr::Column(c) = &args[0] {
+                            let (ri, cn, kind) = resolve_col(c)?;
+                            if kind == 1 {
+                                LjAggSpec::AvgIntCol(add_col(ri, &cn, kind))
+                            } else if kind == 2 {
+                                LjAggSpec::AvgNumExpr(LjNumExpr::Col(add_col(ri, &cn, kind)))
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            LjAggSpec::AvgNumExpr(compile_lj_num(&args[0], resolve_col, add_col)?)
+                        }
+                    }
+                    "MIN" if args.len() == 1 => {
+                        let Expr::Column(c) = &args[0] else {
+                            return None;
+                        };
+                        let (ri, cn, kind) = resolve_col(c)?;
+                        LjAggSpec::MinCol(add_col(ri, &cn, kind), kind)
+                    }
+                    "MAX" if args.len() == 1 => {
+                        let Expr::Column(c) = &args[0] else {
+                            return None;
+                        };
+                        let (ri, cn, kind) = resolve_col(c)?;
+                        LjAggSpec::MaxCol(add_col(ri, &cn, kind), kind)
+                    }
+                    _ => return None,
+                };
+                *saw_agg = true;
+                let idx = if let Some(pos) = agg_ast_dedup.iter().position(|e| e == expr) {
+                    pos
+                } else {
+                    let i = agg_specs.len();
+                    agg_specs.push(spec);
+                    agg_ast_dedup.push(expr.clone());
+                    i
+                };
+                Some(VjPostAggExpr::Agg(idx))
+            }
+            _ => None,
+        }
+    }
+
+    for p in &stmt.projections {
+        let SelectItem::Expr { expr, alias } = p else {
+            return Ok(None);
+        };
+        let Some(pe) = compile_lj_post_agg(
+            expr,
+            &group_cols,
+            &resolve_col,
+            &mut add_col,
+            &mut agg_specs,
+            &mut agg_ast_dedup,
+            &mut saw_agg,
+        ) else {
+            return Ok(None);
+        };
+        out_names.push(alias.clone().unwrap_or_else(|| default_expr_name(expr)));
+        out_exprs.push(pe);
+    }
+    if !saw_agg && group_cols.is_empty() {
+        return Ok(None);
+    }
+    if stmt.having.is_some() {
+        return Ok(None);
+    }
+
+    let mut order_specs: Vec<(usize, bool, Option<bool>)> = Vec::with_capacity(stmt.order_by.len());
+    for ob in &stmt.order_by {
+        let key_name = if let Some(ref e) = ob.expr {
+            match e {
+                Expr::Column(c) => c.clone(),
+                other => default_expr_name(other),
+            }
+        } else {
+            ob.column.clone()
+        };
+        let pos = out_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&key_name) || n.eq_ignore_ascii_case(&ob.column));
+        let Some(pos) = pos else {
+            return Ok(None);
+        };
+        order_specs.push((pos, ob.desc, ob.nulls_first));
+    }
+    drop(add_col);
+
+    // Load right table and build `CtJoinLookup`. Note: an empty right table is VALID for LEFT JOIN
+    // (every left row still emits with NULL-padded right columns!).
+    let Some(right_tbl) = db.custom_tables().load_typed_columns_filtered(
+        &right_actual,
+        right_apply_final,
+        &right_preds,
+        &needed_cols[1],
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let right_lookup: Option<CtJoinLookup> = if right_tbl.row_count == 0 {
+        None
+    } else {
+        let mut active_r: Vec<u32> = Vec::with_capacity(right_tbl.row_count);
+        if on_right_residuals.is_empty() {
+            for r in 0..right_tbl.row_count {
+                active_r.push(r as u32);
+            }
+        } else {
+            let dummy_tile = CtJoinTileBatch {
+                row_count: 1,
+                cols: &[],
+            };
+            for r in 0..right_tbl.row_count {
+                if on_right_residuals
+                    .iter()
+                    .all(|p| p.is_true(&dummy_tile, 0, &right_tbl, Some(r)))
+                {
+                    active_r.push(r as u32);
+                }
+            }
+        }
+        if active_r.is_empty() {
+            None
+        } else {
+            let Some(lkp) =
+                CtJoinLookup::build_from_key(&right_tbl, VjJoinKey::Single(rk_ref), &active_r)
+            else {
+                return Ok(None);
+            };
+            Some(lkp)
+        }
+    };
+
+    enum LjWorkerState {
+        Ungrouped(Vec<LjAcc>),
+        Grouped(FastHashMap<Vec<VjGroupKey>, Vec<LjAcc>>),
+    }
+    let is_ungrouped = group_cols.is_empty();
+    let agg_specs_ref = agg_specs.as_slice();
+    let group_cols_ref = group_cols.as_slice();
+    let on_match_ref = on_match_residuals.as_slice();
+    let where_ref = where_residuals.as_slice();
+    let right_tbl_ref = &right_tbl;
+    let right_lkp_ref = right_lookup.as_ref();
+    let pool: Mutex<Vec<LjWorkerState>> = Mutex::new(Vec::new());
+    let left_col_refs: Vec<&str> = needed_cols[0].iter().map(String::as_str).collect();
+
+    let streamed = db.custom_tables().scan_segment_tiles_for_join(
+        left_actual,
+        left_apply_final,
+        &left_preds,
+        &left_col_refs,
+        |tile| {
+            qctx.check()?;
+            if tile.row_count == 0 {
+                return Ok(());
+            }
+            let mut state = {
+                let mut g = pool
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                g.pop().unwrap_or_else(|| {
+                    if is_ungrouped {
+                        LjWorkerState::Ungrouped(
+                            agg_specs_ref.iter().map(LjAcc::new_for).collect(),
+                        )
+                    } else {
+                        LjWorkerState::Grouped(HashMap::with_hasher(FastBuildHasher::new()))
+                    }
+                })
+            };
+
+            let mut single_buf = [0u32; 1];
+            let mut gkey_buf: Vec<VjGroupKey> = Vec::with_capacity(group_cols_ref.len());
+            let mut emit_pair = |lr: usize, rr: Option<usize>| {
+                if !where_ref.is_empty()
+                    && !where_ref
+                        .iter()
+                        .all(|p| p.is_true(&tile, lr, right_tbl_ref, rr))
+                {
+                    return;
+                }
+                match &mut state {
+                    LjWorkerState::Ungrouped(accs) => {
+                        for (acc, spec) in accs.iter_mut().zip(agg_specs_ref) {
+                            acc.add_row(spec, &tile, lr, right_tbl_ref, rr);
+                        }
+                    }
+                    LjWorkerState::Grouped(map) => {
+                        gkey_buf.clear();
+                        for &gc in group_cols_ref {
+                            let gk = if gc.rel == 0 {
+                                match tile.cols[gc.col].json_at(lr) {
+                                    JsonValue::Null => VjGroupKey::Null,
+                                    JsonValue::Int(i) => VjGroupKey::Int(i),
+                                    JsonValue::Bool(b) => VjGroupKey::Bool(b),
+                                    JsonValue::Float(f) => VjGroupKey::FloatBits(norm_f64(f).to_bits()),
+                                    JsonValue::String(s) => VjGroupKey::Bytes(s.into_bytes()),
+                                    other => VjGroupKey::Bytes(other.to_canonical_string().into_bytes()),
+                                }
+                            } else {
+                                match rr {
+                                    None => VjGroupKey::Null,
+                                    Some(dr) => match right_tbl_ref.cols[gc.col].json_at(dr) {
+                                        JsonValue::Null => VjGroupKey::Null,
+                                        JsonValue::Int(i) => VjGroupKey::Int(i),
+                                        JsonValue::Bool(b) => VjGroupKey::Bool(b),
+                                        JsonValue::Float(f) => {
+                                            VjGroupKey::FloatBits(norm_f64(f).to_bits())
+                                        }
+                                        JsonValue::String(s) => VjGroupKey::Bytes(s.into_bytes()),
+                                        other => VjGroupKey::Bytes(
+                                            other.to_canonical_string().into_bytes(),
+                                        ),
+                                    },
+                                }
+                            };
+                            gkey_buf.push(gk);
+                        }
+                        let accs = if let Some(existing) = map.get_mut(&gkey_buf) {
+                            existing
+                        } else {
+                            map.entry(gkey_buf.clone())
+                                .or_insert_with(|| agg_specs_ref.iter().map(LjAcc::new_for).collect())
+                        };
+                        for (acc, spec) in accs.iter_mut().zip(agg_specs_ref) {
+                            acc.add_row(spec, &tile, lr, right_tbl_ref, rr);
+                        }
+                    }
+                }
+            };
+
+            if let Some(lkp) = right_lkp_ref {
+                if lkp.is_unique() && on_match_ref.is_empty() {
+                    for lr in 0..tile.row_count {
+                        let dr = lkp.probe_unique_tile_col(&tile.cols[lk_ref.col], lr);
+                        emit_pair(lr, dr);
+                    }
+                } else {
+                    for lr in 0..tile.row_count {
+                        let matches =
+                            lkp.probe_slice_tile_col(&tile.cols[lk_ref.col], lr, &mut single_buf);
+                        if matches.is_empty() {
+                            emit_pair(lr, None);
+                        } else if on_match_ref.is_empty() {
+                            for &dr_u32 in matches {
+                                emit_pair(lr, Some(dr_u32 as usize));
+                            }
+                        } else {
+                            let mut any_matched = false;
+                            for &dr_u32 in matches {
+                                let dr = dr_u32 as usize;
+                                if on_match_ref
+                                    .iter()
+                                    .all(|p| p.is_true(&tile, lr, right_tbl_ref, Some(dr)))
+                                {
+                                    any_matched = true;
+                                    emit_pair(lr, Some(dr));
+                                }
+                            }
+                            if !any_matched {
+                                emit_pair(lr, None);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for lr in 0..tile.row_count {
+                    emit_pair(lr, None);
+                }
+            }
+
+            pool.lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .push(state);
+            Ok(())
+        },
+    )?;
+    if !streamed {
+        return Ok(None);
+    }
+
+    let states = pool
+        .into_inner()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+    let mut rows: Vec<Vec<JsonValue>> = Vec::new();
+    if is_ungrouped {
+        let mut merged: Vec<LjAcc> = agg_specs.iter().map(LjAcc::new_for).collect();
+        for st in states {
+            if let LjWorkerState::Ungrouped(accs) = st {
+                for (d, s) in merged.iter_mut().zip(accs) {
+                    d.merge(s);
+                }
+            }
+        }
+        let fin_aggs: Vec<JsonValue> = merged.iter().map(LjAcc::finalize).collect();
+        let row: Vec<JsonValue> = out_exprs.iter().map(|e| e.eval(&[], &fin_aggs)).collect();
+        rows.push(row);
+    } else {
+        let mut merged: FastHashMap<Vec<VjGroupKey>, Vec<LjAcc>> =
+            HashMap::with_hasher(FastBuildHasher::new());
+        for st in states {
+            if let LjWorkerState::Grouped(map) = st {
+                for (k, accs) in map {
+                    if let Some(dst) = merged.get_mut(&k) {
+                        for (d, s) in dst.iter_mut().zip(accs) {
+                            d.merge(s);
+                        }
+                    } else {
+                        merged.insert(k, accs);
+                    }
+                }
+            }
+        }
+        rows.reserve(merged.len());
+        for (gk, accs) in merged {
+            let gvals: Vec<JsonValue> = gk
+                .into_iter()
+                .map(|k| match k {
+                    VjGroupKey::Null => JsonValue::Null,
+                    VjGroupKey::Bool(b) => JsonValue::Bool(b),
+                    VjGroupKey::Int(i) => JsonValue::Int(i),
+                    VjGroupKey::FloatBits(bits) => JsonValue::Float(f64::from_bits(bits)),
+                    VjGroupKey::Bytes(b) => {
+                        JsonValue::String(String::from_utf8_lossy(&b).into_owned())
+                    }
+                    VjGroupKey::DictCode(_) => JsonValue::Null,
+                })
+                .collect();
+            let avals: Vec<JsonValue> = accs.iter().map(LjAcc::finalize).collect();
+            let row: Vec<JsonValue> = out_exprs
+                .iter()
+                .map(|e| e.eval(&gvals, &avals))
+                .collect();
+            rows.push(row);
+        }
+    }
+
+    if !order_specs.is_empty() {
+        let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
+            for &(idx, desc, nf) in &order_specs {
+                let cmp = compare_json_ordered(&a[idx], &b[idx], desc, nf);
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+            }
+            Ordering::Equal
+        };
+        if let Some(lim) = stmt.limit {
+            let k = stmt.offset.saturating_add(lim);
+            if k == 0 {
+                rows.clear();
+            } else if rows.len() > k.saturating_mul(2) {
+                rows.select_nth_unstable_by(k - 1, cmp_rows);
+                rows.truncate(k);
+                rows.sort_by(cmp_rows);
+            } else {
+                rows.sort_by(cmp_rows);
+            }
+        } else {
+            rows.sort_by(cmp_rows);
+        }
+    }
+    if stmt.offset > 0 {
+        if stmt.offset >= rows.len() {
+            rows.clear();
+        } else {
+            rows.drain(0..stmt.offset);
+        }
+    }
+    if let Some(lim) = stmt.limit {
+        rows.truncate(lim);
+    }
+
+    Ok(Some(QueryResult {
+        columns: out_names,
+        rows,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        segments_scanned: 2,
+        segments_pruned: 0,
+        text_output: None,
+        extra_json: None,
+    }))
+}
+
+/// Zero-`RowMap` vectorized `.ctseg` partitioned Top-K `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) <= K`.
+///
+/// Streams filtered tiles in parallel into 64 hash-sharded bounded per-partition Top-K accumulators
+/// so queries like `SELECT id6, v3 FROM (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn FROM x WHERE v3 IS NOT NULL) t WHERE rn <= 2`
+/// run in `O(partitions * K)` memory instead of materializing all input rows as `RowMap`s.
+fn try_execute_vectorized_ctseg_row_number_topk(
+    db: &TrajectDb,
+    outer: &SelectStmt,
+    ctes: &CteMap,
+    active_role: Option<&str>,
+    qctx: &QueryExecutionContext,
+    start: Instant,
+) -> Result<Option<QueryResult>> {
+    use crate::storage::custom_tables::{CtColPred, CustomTableEngine};
+    use std::hash::BuildHasher;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AO};
+
+    let TableRef::Subquery(ref inner) = outer.from else {
+        return Ok(None);
+    };
+    if !inner.ctes.is_empty()
+        || !inner.set_ops.is_empty()
+        || !inner.joins.is_empty()
+        || !inner.group_by.is_empty()
+        || inner.having.is_some()
+        || !inner.array_joins.is_empty()
+        || select_has_row_multiplying_func(inner)
+        || inner.sample.is_some()
+        || inner.distinct
+        || inner.with_rollup
+        || inner.limit_by.is_some()
+        || inner.limit.is_some()
+        || inner.offset > 0
+        || inner.projections.is_empty()
+    {
+        return Ok(None);
+    }
+    if outer
+        .projections
+        .iter()
+        .any(|p| matches!(p, SelectItem::Wildcard))
+    {
+        return Ok(None);
+    }
+
+    // Resolve inner physical custom table.
+    let cand = match &inner.from {
+        TableRef::MaterializedView(n) => inner.from_raw_name.as_deref().unwrap_or(n.as_str()),
+        _ => match inner.from_raw_name.as_deref() {
+            Some(r) => r,
+            None => return Ok(None),
+        },
+    };
+    let cand_low = cand.to_ascii_lowercase();
+    if cand_low == "__dual__"
+        || cand_low.starts_with("system.")
+        || cand_low == "traces"
+        || ctes.contains_key(&cand_low)
+        || db.mv_catalog().get_mv(cand).ok().flatten().is_some()
+        || db.mv_catalog().get_mv(&cand_low).ok().flatten().is_some()
+    {
+        return Ok(None);
+    }
+    let Some(actual_table) = resolve_custom_table_name(db, cand) else {
+        return Ok(None);
+    };
+
+    // Determine exposed inner column names (honoring `FROM (...) AS t (c1, c2, ...)`).
+    let inner_names: Vec<String> = if !outer.from_column_aliases.is_empty() {
+        if outer.from_column_aliases.len() != inner.projections.len() {
+            return Ok(None);
+        }
+        outer.from_column_aliases.clone()
+    } else {
+        let mut names = Vec::with_capacity(inner.projections.len());
+        for p in &inner.projections {
+            let SelectItem::Expr { expr, alias } = p else {
+                return Ok(None);
+            };
+            names.push(alias.clone().unwrap_or_else(|| default_expr_name(expr)));
+        }
+        names
+    };
+
+    // Find the single `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)` projection.
+    let mut rn_proj_idx: Option<usize> = None;
+    for (idx, p) in inner.projections.iter().enumerate() {
+        let SelectItem::Expr { expr, .. } = p else {
+            return Ok(None);
+        };
+        if expr_contains_window(expr) {
+            if rn_proj_idx.is_some() {
+                return Ok(None);
+            }
+            if let Expr::Window {
+                func,
+                args,
+                order_by,
+                frame,
+                ..
+            } = expr
+                && func.eq_ignore_ascii_case("ROW_NUMBER")
+                && args.is_empty()
+                && !order_by.is_empty()
+                && frame.is_none()
+            {
+                rn_proj_idx = Some(idx);
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+    let Some(rn_idx) = rn_proj_idx else {
+        return Ok(None);
+    };
+    let rn_name = &inner_names[rn_idx];
+
+    let strip_outer_alias = |raw: &str| -> Option<String> {
+        if let Some((al, bare)) = raw.split_once('.') {
+            let expected = outer.from_alias.as_deref()?;
+            if al.eq_ignore_ascii_case(expected) {
+                Some(bare.to_string())
+            } else {
+                None
+            }
+        } else {
+            Some(raw.to_string())
+        }
+    };
+
+    // Extract top-level conjunctive upper bound on `rn` (`rn <= K`, `rn < K`, `rn = K`, `rn BETWEEN lo AND hi`).
+    let Some(ref outer_where) = outer.where_clause else {
+        return Ok(None);
+    };
+    let outer_conjs = split_and_conjuncts_vec(outer_where);
+    let mut max_k_i64: Option<i64> = None;
+    let mut residual_outer_conjs: Vec<Expr> = Vec::new();
+    let is_rn_col = |e: &Expr| -> bool {
+        if let Expr::Column(c) = e
+            && let Some(bare) = strip_outer_alias(c)
+        {
+            return bare.eq_ignore_ascii_case(rn_name);
+        }
+        false
+    };
+    let extract_int_lit = |e: &Expr| -> Option<i64> {
+        match e {
+            Expr::Literal(Literal::Int(v)) => Some(*v),
+            Expr::UnaryNeg(inner_e) => match inner_e.as_ref() {
+                Expr::Literal(Literal::Int(v)) => v.checked_neg(),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    for conj in outer_conjs {
+        let mut consumed = false;
+        match &conj {
+            Expr::Binary { left, op, right } => {
+                if is_rn_col(left)
+                    && let Some(k) = extract_int_lit(right)
+                {
+                    match op {
+                        BinOp::Le => {
+                            max_k_i64 = Some(max_k_i64.map_or(k, |cur| cur.min(k)));
+                            consumed = true;
+                        }
+                        BinOp::Lt => {
+                            let bound = k.saturating_sub(1);
+                            max_k_i64 = Some(max_k_i64.map_or(bound, |cur| cur.min(bound)));
+                            consumed = true;
+                        }
+                        BinOp::Eq => {
+                            max_k_i64 = Some(max_k_i64.map_or(k, |cur| cur.min(k)));
+                            if k == 1 {
+                                consumed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if is_rn_col(right)
+                    && let Some(k) = extract_int_lit(left)
+                {
+                    match op {
+                        BinOp::Ge => {
+                            max_k_i64 = Some(max_k_i64.map_or(k, |cur| cur.min(k)));
+                            consumed = true;
+                        }
+                        BinOp::Gt => {
+                            let bound = k.saturating_sub(1);
+                            max_k_i64 = Some(max_k_i64.map_or(bound, |cur| cur.min(bound)));
+                            consumed = true;
+                        }
+                        BinOp::Eq => {
+                            max_k_i64 = Some(max_k_i64.map_or(k, |cur| cur.min(k)));
+                            if k == 1 {
+                                consumed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } if is_rn_col(expr) => {
+                if let (Some(lo), Some(hi)) = (extract_int_lit(low), extract_int_lit(high)) {
+                    max_k_i64 = Some(max_k_i64.map_or(hi, |cur| cur.min(hi)));
+                    if lo <= 1 {
+                        consumed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !consumed {
+            residual_outer_conjs.push(conj);
+        }
+    }
+    let Some(max_k_raw) = max_k_i64 else {
+        return Ok(None);
+    };
+    const MAX_TOPK_PER_PARTITION: i64 = 1024;
+    if max_k_raw > MAX_TOPK_PER_PARTITION {
+        return Ok(None);
+    }
+
+    // Upfront RBAC, owner/tenant_scope, and RLS enforcement (fail-closed BEFORE any bail-out!).
+    let caller_id = resolve_caller_identity(db, active_role)?;
+    let mut table_rls: Vec<RlsPolicy> = Vec::new();
+    let mut span_rls: Vec<RlsPolicy> = Vec::new();
+    let mut caller_is_admin = active_role.is_none();
+    if let Some(role_name) = active_role {
+        let r_guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(role) = r_guard.get_role_effective(role_name)? else {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied: unknown role '{role_name}'"
+            )));
+        };
+        caller_is_admin = role.is_superuser;
+        let tbl_low = actual_table.to_ascii_lowercase();
+        if !role.is_superuser {
+            if !role.allows_table(&tbl_low) {
+                return Err(DbError::InvalidArgument(format!(
+                    "permission denied for role '{}' on table '{}'",
+                    role.role_name, tbl_low
+                )));
+            }
+            for p in r_guard.all_policies_effective()? {
+                if p.role_name.eq_ignore_ascii_case(role_name) {
+                    if p.table_name == tbl_low || p.table_name == "*" {
+                        table_rls.push(p);
+                    } else if p.table_name == "spans" {
+                        span_rls.push(p);
+                    }
+                }
+            }
+        }
+        drop(r_guard);
+    }
+    let schema = db.custom_tables().describe_table(&actual_table)?;
+    if !caller_id.is_admin && (schema.owner_role.is_some() || schema.tenant_scope.is_some()) {
+        schema.check_owner_access(
+            active_role,
+            caller_id.is_admin,
+            caller_id.tenant_scope.as_deref(),
+        )?;
+    }
+
+    let mut ct_preds: Vec<CtColPred> = Vec::new();
+    let mut all_pols: Vec<&RlsPolicy> = Vec::new();
+    if !caller_is_admin {
+        for p in &table_rls {
+            all_pols.push(p);
+        }
+    }
+    if !caller_id.is_admin {
+        for p in &span_rls {
+            if schema
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+            {
+                all_pols.push(p);
+            } else if schema.allow_extra_columns {
+                return Ok(None);
+            }
+        }
+    }
+    for pol in all_pols {
+        let Some(col_def) = schema
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&pol.filter_column))
+        else {
+            return Ok(None);
+        };
+        if vj_col_type_kind(&col_def.col_type) != Some(4) {
+            return Ok(None);
+        }
+        ct_preds.push(CtColPred::EqStr(
+            col_def.name.clone(),
+            pol.filter_value.clone(),
+        ));
+    }
+
+    // Parse inner column references (stripping optional inner table alias).
+    let inner_alias = inner
+        .from_alias
+        .as_deref()
+        .or(inner.from_raw_name.as_deref());
+    let resolve_inner_col = |raw: &str| -> Option<(String, u8)> {
+        let bare = if let Some((al, b)) = raw.split_once('.') {
+            if inner_alias.is_some_and(|ia| ia.eq_ignore_ascii_case(al))
+                || actual_table.eq_ignore_ascii_case(al)
+            {
+                b
+            } else {
+                return None;
+            }
+        } else {
+            raw
+        };
+        let cdef = schema
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(bare))?;
+        let kind = vj_col_type_kind(&cdef.col_type)?;
+        Some((cdef.name.clone(), kind))
+    };
+
+    // Push inner WHERE completely into `.ctseg` predicates (bail cleanly if any residual remains).
+    if let Some(ref iw) = inner.where_clause {
+        let stripped = match inner_alias {
+            Some(al) => strip_alias_prefix_expr(iw, al),
+            None => iw.clone(),
+        };
+        let (preds, all_pushed) =
+            extract_custom_ct_predicates_with_extras(Some(&stripped), None, &schema, None);
+        if !all_pushed {
+            return Ok(None);
+        }
+        ct_preds.extend(preds);
+    }
+
+    // Resolve inner projection columns & window PARTITION BY / ORDER BY columns.
+    let mut needed_cols: Vec<String> = Vec::new();
+    let mut needed_kinds: Vec<u8> = Vec::new();
+    let mut needed_map: HashMap<String, usize> = HashMap::new();
+    let mut intern_col = |cname: &str, kind: u8| -> usize {
+        if let Some(&idx) = needed_map.get(cname) {
+            return idx;
+        }
+        let idx = needed_cols.len();
+        needed_cols.push(cname.to_string());
+        needed_kinds.push(kind);
+        needed_map.insert(cname.to_string(), idx);
+        idx
+    };
+
+    // Map each inner projection index (except `rn_idx`) -> tile column index.
+    let mut inner_proj_to_tile: Vec<Option<usize>> = vec![None; inner.projections.len()];
+    for (idx, p) in inner.projections.iter().enumerate() {
+        if idx == rn_idx {
+            continue;
+        }
+        let SelectItem::Expr {
+            expr: Expr::Column(c),
+            ..
+        } = p
+        else {
+            return Ok(None);
+        };
+        let Some((cn, kind)) = resolve_inner_col(c) else {
+            return Ok(None);
+        };
+        inner_proj_to_tile[idx] = Some(intern_col(&cn, kind));
+    }
+
+    let SelectItem::Expr {
+        expr:
+            Expr::Window {
+                partition_by,
+                partition_by_exprs,
+                order_by,
+                ..
+            },
+        ..
+    } = &inner.projections[rn_idx]
+    else {
+        return Ok(None);
+    };
+
+    let mut part_tile_cols: Vec<usize> = Vec::new();
+    if !partition_by_exprs.is_empty() {
+        for pe in partition_by_exprs {
+            let Expr::Column(c) = pe else {
+                return Ok(None);
+            };
+            let Some((cn, kind)) = resolve_inner_col(c) else {
+                return Ok(None);
+            };
+            part_tile_cols.push(intern_col(&cn, kind));
+        }
+    } else {
+        for pc in partition_by {
+            let Some((cn, kind)) = resolve_inner_col(pc) else {
+                return Ok(None);
+            };
+            part_tile_cols.push(intern_col(&cn, kind));
+        }
+    }
+
+    let mut ord_specs: Vec<(usize, bool, Option<bool>)> = Vec::with_capacity(order_by.len());
+    for ob in order_by {
+        let col_str = match &ob.expr {
+            Some(Expr::Column(c)) => c.as_str(),
+            Some(_) => return Ok(None),
+            None => ob.column.as_str(),
+        };
+        let Some((cn, kind)) = resolve_inner_col(col_str) else {
+            return Ok(None);
+        };
+        ord_specs.push((intern_col(&cn, kind), ob.desc, ob.nulls_first));
+    }
+
+    // Resolve outer projections (`inner_idx`: either `rn_idx` or a payload inner column).
+    let mut out_names: Vec<String> = Vec::with_capacity(outer.projections.len());
+    let mut out_inner_idxs: Vec<usize> = Vec::with_capacity(outer.projections.len());
+    for p in &outer.projections {
+        let SelectItem::Expr {
+            expr: Expr::Column(c),
+            alias,
+        } = p
+        else {
+            return Ok(None);
+        };
+        let Some(bare) = strip_outer_alias(c) else {
+            return Ok(None);
+        };
+        let Some(pos) = inner_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&bare))
+        else {
+            return Ok(None);
+        };
+        out_names.push(alias.clone().unwrap_or(bare));
+        out_inner_idxs.push(pos);
+    }
+
+    // Resolve outer ORDER BY.
+    let mut outer_order_specs: Vec<(usize, bool, Option<bool>)> =
+        Vec::with_capacity(outer.order_by.len());
+    for ob in &outer.order_by {
+        let key_name = match &ob.expr {
+            Some(Expr::Column(c)) => c.clone(),
+            Some(other) => default_expr_name(other),
+            None => ob.column.clone(),
+        };
+        let bare = strip_outer_alias(&key_name).unwrap_or(key_name);
+        let Some(pos) = out_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&bare) || n.eq_ignore_ascii_case(&ob.column))
+        else {
+            return Ok(None);
+        };
+        outer_order_specs.push((pos, ob.desc, ob.nulls_first));
+    }
+
+    // Short-circuit impossible `rn <= 0` / `rn < 1` after RBAC/RLS checks.
+    if max_k_raw <= 0 {
+        return Ok(Some(QueryResult {
+            columns: out_names,
+            rows: Vec::new(),
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            segments_scanned: 1,
+            segments_pruned: 0,
+            text_output: None,
+            extra_json: None,
+        }));
+    }
+    let max_k = max_k_raw as usize;
+
+    let residual_outer_expr: Option<Expr> = residual_outer_conjs.into_iter().reduce(|a, b| {
+        Expr::Binary {
+            left: Box::new(a),
+            op: BinOp::And,
+            right: Box::new(b),
+        }
+    });
+    let apply_final = inner.final_modifier
+        || matches!(schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
+    let col_refs: Vec<&str> = needed_cols.iter().map(String::as_str).collect();
+
+    const RN_SHARDS: usize = 64;
+    const RN_SHARD_MASK: usize = RN_SHARDS - 1;
+    let tile_counter = AtomicUsize::new(0);
+
+    // Helper: fast exact Option<f64> comparator matching `compare_json_ordered`.
+    #[inline(always)]
+    fn cmp_opt_f64_ordered(
+        a: Option<f64>,
+        b: Option<f64>,
+        desc: bool,
+        nulls_first: Option<bool>,
+    ) -> Ordering {
+        match (a, b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => match nulls_first {
+                Some(true) => Ordering::Less,
+                Some(false) => Ordering::Greater,
+                None => {
+                    if desc {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+            },
+            (Some(_), None) => match nulls_first {
+                Some(true) => Ordering::Greater,
+                Some(false) => Ordering::Less,
+                None => {
+                    if desc {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+            },
+            (Some(x), Some(y)) => {
+                let ord = norm_f64(x).total_cmp(&norm_f64(y));
+                if desc { ord.reverse() } else { ord }
+            }
+        }
+    }
+
+    // Tier 1 Fast Path: 1 Int64 partition key + 1 Float64 order key + no extra payload columns +
+    // no outer residual filter + `max_k <= 2` (covers H2O.ai G8 in ~32 MiB RSS for 1M partitions!).
+    let all_out_covered_by_part_ord_rn = out_inner_idxs.iter().all(|&ii| {
+        if ii == rn_idx {
+            true
+        } else if let Some(tc) = inner_proj_to_tile[ii] {
+            part_tile_cols.len() == 1
+                && ord_specs.len() == 1
+                && (tc == part_tile_cols[0] || tc == ord_specs[0].0)
+        } else {
+            false
+        }
+    });
+    let mut rows: Vec<Vec<JsonValue>> = Vec::new();
+    if residual_outer_expr.is_none()
+        && part_tile_cols.len() == 1
+        && ord_specs.len() == 1
+        && needed_kinds[part_tile_cols[0]] == 1
+        && needed_kinds[ord_specs[0].0] == 2
+        && max_k <= 2
+        && all_out_covered_by_part_ord_rn
+    {
+        #[derive(Clone, Copy)]
+        struct Top2F64 {
+            vals: [Option<f64>; 2],
+            len: u8,
+        }
+        impl Top2F64 {
+            #[inline(always)]
+            fn insert(&mut self, v: Option<f64>, max_k: usize, desc: bool, nf: Option<bool>) {
+                if self.len == 0 {
+                    self.vals[0] = v;
+                    self.len = 1;
+                    return;
+                }
+                if max_k == 1 {
+                    if cmp_opt_f64_ordered(v, self.vals[0], desc, nf) == Ordering::Less {
+                        self.vals[0] = v;
+                    }
+                    return;
+                }
+                if self.len == 1 {
+                    if cmp_opt_f64_ordered(v, self.vals[0], desc, nf) == Ordering::Less {
+                        self.vals[1] = self.vals[0];
+                        self.vals[0] = v;
+                    } else {
+                        self.vals[1] = v;
+                    }
+                    self.len = 2;
+                } else if cmp_opt_f64_ordered(v, self.vals[1], desc, nf) == Ordering::Less {
+                    if cmp_opt_f64_ordered(v, self.vals[0], desc, nf) == Ordering::Less {
+                        self.vals[1] = self.vals[0];
+                        self.vals[0] = v;
+                    } else {
+                        self.vals[1] = v;
+                    }
+                }
+            }
+        }
+
+        let pcol = part_tile_cols[0];
+        let (ocol, odesc, onf) = ord_specs[0];
+        let shards: Vec<Mutex<FastHashMap<Option<i64>, Top2F64>>> = (0..RN_SHARDS)
+            .map(|_| Mutex::new(HashMap::with_hasher(FastBuildHasher::new())))
+            .collect();
+        let shards_ref = shards.as_slice();
+        let tc_ref = &tile_counter;
+
+        let streamed = db.custom_tables().scan_segment_tiles_for_join(
+            &actual_table,
+            apply_final,
+            &ct_preds,
+            &col_refs,
+            |tile| {
+                qctx.check()?;
+                if tile.row_count == 0 {
+                    return Ok(());
+                }
+                let bh = FastBuildHasher::new();
+                let mut buckets: Vec<Vec<(Option<i64>, Option<f64>)>> =
+                    (0..RN_SHARDS).map(|_| Vec::new()).collect();
+                for r in 0..tile.row_count {
+                    let pk = tile.cols[pcol].i64_at(r);
+                    let ov = tile.cols[ocol].f64_at(r);
+                    let h = bh.hash_one(pk);
+                    let b = ((h >> 56) as usize) & RN_SHARD_MASK;
+                    buckets[b].push((pk, ov));
+                }
+                let rot = tc_ref.fetch_add(1, AO::Relaxed) & RN_SHARD_MASK;
+                for step in 0..RN_SHARDS {
+                    let b = (rot + step) & RN_SHARD_MASK;
+                    if buckets[b].is_empty() {
+                        continue;
+                    }
+                    let mut map = shards_ref[b]
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    for &(pk, ov) in &buckets[b] {
+                        map.entry(pk)
+                            .and_modify(|top| top.insert(ov, max_k, odesc, onf))
+                            .or_insert_with(|| Top2F64 {
+                                vals: [ov, None],
+                                len: 1,
+                            });
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if !streamed {
+            return Ok(None);
+        }
+
+        let total_est: usize = shards
+            .iter()
+            .map(|m| m.lock().map_or(0, |g| g.len() * max_k))
+            .sum();
+        rows.reserve(total_est);
+        for sh in shards {
+            let map = sh
+                .into_inner()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for (pk_opt, top) in map {
+                let pk_json = pk_opt.map_or(JsonValue::Null, JsonValue::Int);
+                for (rank_idx, &ov_opt) in top.vals.iter().enumerate().take(top.len as usize) {
+                    let ov_json = ov_opt.map_or(JsonValue::Null, JsonValue::Float);
+                    let rn_json = JsonValue::Int((rank_idx + 1) as i64);
+                    let mut row = Vec::with_capacity(out_inner_idxs.len());
+                    for &ii in &out_inner_idxs {
+                        if ii == rn_idx {
+                            row.push(rn_json.clone());
+                        } else if inner_proj_to_tile[ii] == Some(pcol) {
+                            row.push(pk_json.clone());
+                        } else {
+                            row.push(ov_json.clone());
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+        }
+    } else {
+        // Tier 2 General Vectorized Path: arbitrary multi-column PARTITION BY / ORDER BY / payload
+        // columns / `max_k <= 1024`, streaming tiles into 64 hash-sharded bounded Top-K vectors!
+        let part_cols_ref = part_tile_cols.as_slice();
+        let ord_specs_ref = ord_specs.as_slice();
+        let inner_proj_ref = inner_proj_to_tile.as_slice();
+        type TopKEntry = (Vec<JsonValue>, Vec<JsonValue>);
+        let cmp_ord_keys = |ka: &[JsonValue], kb: &[JsonValue]| -> Ordering {
+            for ((va, vb), &(_, desc, nf)) in ka.iter().zip(kb.iter()).zip(ord_specs_ref.iter()) {
+                let o = compare_json_ordered(va, vb, desc, nf);
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            Ordering::Equal
+        };
+        let insert_topk = |list: &mut Vec<TopKEntry>, entry: TopKEntry| {
+            if list.len() < max_k {
+                let pos = list
+                    .binary_search_by(|existing| cmp_ord_keys(&existing.0, &entry.0))
+                    .unwrap_or_else(|i| i);
+                list.insert(pos, entry);
+            } else if let Some(last) = list.last()
+                && cmp_ord_keys(&entry.0, &last.0) == Ordering::Less
+            {
+                let pos = list
+                    .binary_search_by(|existing| cmp_ord_keys(&existing.0, &entry.0))
+                    .unwrap_or_else(|i| i);
+                list.pop();
+                list.insert(pos, entry);
+            }
+        };
+
+        let shards: Vec<Mutex<FastHashMap<Vec<VjGroupKey>, Vec<TopKEntry>>>> = (0..RN_SHARDS)
+            .map(|_| Mutex::new(HashMap::with_hasher(FastBuildHasher::new())))
+            .collect();
+        let shards_ref = shards.as_slice();
+        let tc_ref = &tile_counter;
+
+        let streamed = db.custom_tables().scan_segment_tiles_for_join(
+            &actual_table,
+            apply_final,
+            &ct_preds,
+            &col_refs,
+            |tile| {
+                qctx.check()?;
+                if tile.row_count == 0 {
+                    return Ok(());
+                }
+                let bh = FastBuildHasher::new();
+                let mut buckets: Vec<Vec<(Vec<VjGroupKey>, TopKEntry)>> =
+                    (0..RN_SHARDS).map(|_| Vec::new()).collect();
+                for r in 0..tile.row_count {
+                    let pkey: Vec<VjGroupKey> = part_cols_ref
+                        .iter()
+                        .map(|&tc| match tile.cols[tc].json_at(r) {
+                            JsonValue::Null => VjGroupKey::Null,
+                            JsonValue::Int(i) => VjGroupKey::Int(i),
+                            JsonValue::Bool(b) => VjGroupKey::Bool(b),
+                            JsonValue::Float(f) => VjGroupKey::FloatBits(norm_f64(f).to_bits()),
+                            JsonValue::String(s) => VjGroupKey::Bytes(s.into_bytes()),
+                            other => VjGroupKey::Bytes(other.to_canonical_string().into_bytes()),
+                        })
+                        .collect();
+                    let okeys: Vec<JsonValue> = ord_specs_ref
+                        .iter()
+                        .map(|&(tc, _, _)| tile.cols[tc].json_at(r))
+                        .collect();
+                    let payload: Vec<JsonValue> = inner_proj_ref
+                        .iter()
+                        .map(|opt_tc| match opt_tc {
+                            Some(tc) => tile.cols[*tc].json_at(r),
+                            None => JsonValue::Null,
+                        })
+                        .collect();
+                    let h = bh.hash_one(&pkey);
+                    let b = ((h >> 56) as usize) & RN_SHARD_MASK;
+                    buckets[b].push((pkey, (okeys, payload)));
+                }
+                let rot = tc_ref.fetch_add(1, AO::Relaxed) & RN_SHARD_MASK;
+                for step in 0..RN_SHARDS {
+                    let b = (rot + step) & RN_SHARD_MASK;
+                    if buckets[b].is_empty() {
+                        continue;
+                    }
+                    let mut map = shards_ref[b]
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    for (pkey, entry) in buckets[b].drain(..) {
+                        let list = map
+                            .entry(pkey)
+                            .or_insert_with(|| Vec::with_capacity(max_k.min(8)));
+                        insert_topk(list, entry);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if !streamed {
+            return Ok(None);
+        }
+
+        let eval_ctx = EvalContext::default();
+        let outer_alias_prefix = outer.from_alias.as_deref();
+        for sh in shards {
+            let map = sh
+                .into_inner()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for (_, entries) in map {
+                for (rank_idx, (_okeys, mut payload)) in entries.into_iter().enumerate() {
+                    payload[rn_idx] = JsonValue::Int((rank_idx + 1) as i64);
+                    if let Some(ref pred) = residual_outer_expr {
+                        let mut rmap: RowMap = BTreeMap::new();
+                        for (nm, val) in inner_names.iter().zip(payload.iter()) {
+                            rmap.insert(nm.clone(), val.clone());
+                            if let Some(al) = outer_alias_prefix {
+                                rmap.insert(format!("{al}.{nm}"), val.clone());
+                            }
+                        }
+                        let keep = eval_bool(pred, &rmap, &eval_ctx);
+                        if let Some(err) = eval_ctx.take_eval_error() {
+                            return Err(err);
+                        }
+                        if !keep {
+                            continue;
+                        }
+                    }
+                    let row: Vec<JsonValue> = out_inner_idxs
+                        .iter()
+                        .map(|&ii| payload[ii].clone())
+                        .collect();
+                    rows.push(row);
+                }
+            }
+        }
+    }
+
+    if !outer_order_specs.is_empty() {
+        let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
+            for &(idx, desc, nf) in &outer_order_specs {
+                let cmp = compare_json_ordered(&a[idx], &b[idx], desc, nf);
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+            }
+            Ordering::Equal
+        };
+        if let Some(lim) = outer.limit {
+            let k = outer.offset.saturating_add(lim);
+            if k == 0 {
+                rows.clear();
+            } else if rows.len() > k.saturating_mul(2) {
+                rows.select_nth_unstable_by(k - 1, cmp_rows);
+                rows.truncate(k);
+                rows.sort_by(cmp_rows);
+            } else {
+                rows.sort_by(cmp_rows);
+            }
+        } else {
+            rows.sort_by(cmp_rows);
+        }
+    }
+    if outer.offset > 0 {
+        if outer.offset >= rows.len() {
+            rows.clear();
+        } else {
+            rows.drain(0..outer.offset);
+        }
+    }
+    if let Some(lim) = outer.limit {
+        rows.truncate(lim);
+    }
+
+    Ok(Some(QueryResult {
+        columns: out_names,
+        rows,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        segments_scanned: 1,
+        segments_pruned: 0,
+        text_output: None,
+        extra_json: None,
+    }))
+}
+
 fn fst_rows_to_bitmask(rows: &[u32], n: usize) -> Vec<u64> {
     let words = crate::query::simd::bitmask_words(n);
     let mut mask = vec![0u64; words];
@@ -82317,6 +84975,21 @@ fn update_i64_extremum(
     Ok(())
 }
 
+#[inline(always)]
+fn f64_replaces_extremum(cand: f64, cur_val: f64, is_max: bool) -> bool {
+    let ord = match (cand.is_nan(), cur_val.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => cand.partial_cmp(&cur_val).unwrap_or(Ordering::Equal),
+    };
+    if is_max {
+        ord != Ordering::Less
+    } else {
+        ord == Ordering::Less
+    }
+}
+
 #[inline]
 fn update_f64_extremum(
     slot: &mut Option<Box<JsonValue>>,
@@ -82326,19 +84999,7 @@ fn update_f64_extremum(
 ) -> Result<()> {
     if let Some(cur) = slot.as_deref_mut() {
         if let JsonValue::Float(cur_f) = cur {
-            let cur_val = *cur_f;
-            let ord = match (cand.is_nan(), cur_val.is_nan()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => cand.partial_cmp(&cur_val).unwrap_or(Ordering::Equal),
-            };
-            let replace = if is_max {
-                ord != Ordering::Less
-            } else {
-                ord == Ordering::Less
-            };
-            if replace {
+            if f64_replaces_extremum(cand, *cur_f, is_max) {
                 *cur_f = cand;
             }
         } else {
@@ -86173,10 +88834,10 @@ fn try_vectorized_span_aggregation(
                     lf,
                     LeafAggSpec::CountStar
                         | LeafAggSpec::CountIf(_)
-                        | LeafAggSpec::Sum(NumSrc::Core(_))
-                        | LeafAggSpec::Avg(NumSrc::Core(_))
-                        | LeafAggSpec::Min(NumSrc::Core(_))
-                        | LeafAggSpec::Max(NumSrc::Core(_))
+                        | LeafAggSpec::Sum(NumSrc::Core(_) | NumSrc::Attr(_))
+                        | LeafAggSpec::Avg(NumSrc::Core(_) | NumSrc::Attr(_))
+                        | LeafAggSpec::Min(NumSrc::Core(_) | NumSrc::Attr(_))
+                        | LeafAggSpec::Max(NumSrc::Core(_) | NumSrc::Attr(_))
                 )
             });
             if all_fast_simd {
@@ -86620,6 +89281,325 @@ fn try_vectorized_span_aggregation(
                                 *m = Some(v);
                             }
                         }
+                        (Acc::Sum(s, any), LeafAggSpec::Sum(NumSrc::Attr(k))) => {
+                            if let Some(col) = shredded.get(k) {
+                                use crate::storage::attr_store::DecodedAttrColRepr;
+                                match (&col.repr, &mask_opt) {
+                                    (DecodedAttrColRepr::Floats { row_ids, vals }, None) => {
+                                        if row_ids.last().is_none_or(|&r| (r as usize) < n) {
+                                            if !vals.is_empty() {
+                                                *s += simd_sum_f64(vals);
+                                                *any = true;
+                                            }
+                                        } else {
+                                            for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                                if (rid as usize) >= n {
+                                                    break;
+                                                }
+                                                *s += v;
+                                                *any = true;
+                                            }
+                                        }
+                                    }
+                                    (DecodedAttrColRepr::Floats { row_ids, vals }, Some(mask)) => {
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                                *s += v;
+                                                *any = true;
+                                            }
+                                        }
+                                    }
+                                    (DecodedAttrColRepr::Ints { row_ids, vals }, None) => {
+                                        let mut acc = 0.0f64;
+                                        let mut hit = false;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            if (rid as usize) >= n {
+                                                break;
+                                            }
+                                            acc += v as f64;
+                                            hit = true;
+                                        }
+                                        if hit {
+                                            *s += acc;
+                                            *any = true;
+                                        }
+                                    }
+                                    (DecodedAttrColRepr::Ints { row_ids, vals }, Some(mask)) => {
+                                        let mut acc = 0.0f64;
+                                        let mut hit = false;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                                acc += v as f64;
+                                                hit = true;
+                                            }
+                                        }
+                                        if hit {
+                                            *s += acc;
+                                            *any = true;
+                                        }
+                                    }
+                                    (_, None) => {
+                                        for i in 0..n {
+                                            if let Some(v) =
+                                                col.get_row(i as u32).and_then(|j| j.as_f64())
+                                            {
+                                                *s += v;
+                                                *any = true;
+                                            }
+                                        }
+                                    }
+                                    (_, Some(mask)) => {
+                                        for (wi, &word) in mask.iter().enumerate() {
+                                            let mut w = word;
+                                            while w != 0 {
+                                                let i = wi * 64 + w.trailing_zeros() as usize;
+                                                w &= w - 1;
+                                                if i >= n {
+                                                    break;
+                                                }
+                                                if let Some(v) =
+                                                    col.get_row(i as u32).and_then(|j| j.as_f64())
+                                                {
+                                                    *s += v;
+                                                    *any = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        (Acc::Avg(s, c), LeafAggSpec::Avg(NumSrc::Attr(k))) => {
+                            if let Some(col) = shredded.get(k) {
+                                use crate::storage::attr_store::DecodedAttrColRepr;
+                                match (&col.repr, &mask_opt) {
+                                    (DecodedAttrColRepr::Floats { row_ids, vals }, None) => {
+                                        if row_ids.last().is_none_or(|&r| (r as usize) < n) {
+                                            *s += simd_sum_f64(vals);
+                                            *c += vals.len() as u64;
+                                        } else {
+                                            for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                                if (rid as usize) >= n {
+                                                    break;
+                                                }
+                                                *s += v;
+                                                *c += 1;
+                                            }
+                                        }
+                                    }
+                                    (DecodedAttrColRepr::Floats { row_ids, vals }, Some(mask)) => {
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                                *s += v;
+                                                *c += 1;
+                                            }
+                                        }
+                                    }
+                                    (DecodedAttrColRepr::Ints { row_ids, vals }, None) => {
+                                        let mut acc = 0.0f64;
+                                        let mut cnt = 0u64;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            if (rid as usize) >= n {
+                                                break;
+                                            }
+                                            acc += v as f64;
+                                            cnt += 1;
+                                        }
+                                        *s += acc;
+                                        *c += cnt;
+                                    }
+                                    (DecodedAttrColRepr::Ints { row_ids, vals }, Some(mask)) => {
+                                        let mut acc = 0.0f64;
+                                        let mut cnt = 0u64;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                                acc += v as f64;
+                                                cnt += 1;
+                                            }
+                                        }
+                                        *s += acc;
+                                        *c += cnt;
+                                    }
+                                    (_, None) => {
+                                        for i in 0..n {
+                                            if let Some(v) =
+                                                col.get_row(i as u32).and_then(|j| j.as_f64())
+                                            {
+                                                *s += v;
+                                                *c += 1;
+                                            }
+                                        }
+                                    }
+                                    (_, Some(mask)) => {
+                                        for (wi, &word) in mask.iter().enumerate() {
+                                            let mut w = word;
+                                            while w != 0 {
+                                                let i = wi * 64 + w.trailing_zeros() as usize;
+                                                w &= w - 1;
+                                                if i >= n {
+                                                    break;
+                                                }
+                                                if let Some(v) =
+                                                    col.get_row(i as u32).and_then(|j| j.as_f64())
+                                                {
+                                                    *s += v;
+                                                    *c += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k)))
+                        | (Acc::MaxJson(slot), LeafAggSpec::Max(NumSrc::Attr(k))) => {
+                            let is_max = matches!(spec, LeafAggSpec::Max(_));
+                            if let Some(col) = shredded.get(k) {
+                                use crate::storage::attr_store::DecodedAttrColRepr;
+                                match (&col.repr, &mask_opt) {
+                                    (DecodedAttrColRepr::Floats { row_ids, vals }, None) => {
+                                        let mut best: Option<f64> = None;
+                                        if row_ids.last().is_none_or(|&r| (r as usize) < n) {
+                                            for &v in vals {
+                                                if best.is_none_or(|cur| {
+                                                    f64_replaces_extremum(v, cur, is_max)
+                                                }) {
+                                                    best = Some(v);
+                                                }
+                                            }
+                                        } else {
+                                            for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                                if (rid as usize) >= n {
+                                                    break;
+                                                }
+                                                if best.is_none_or(|cur| {
+                                                    f64_replaces_extremum(v, cur, is_max)
+                                                }) {
+                                                    best = Some(v);
+                                                }
+                                            }
+                                        }
+                                        if let Some(v) = best {
+                                            update_f64_extremum(slot, v, is_max, qctx)?;
+                                        }
+                                    }
+                                    (DecodedAttrColRepr::Floats { row_ids, vals }, Some(mask)) => {
+                                        let mut best: Option<f64> = None;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0
+                                                && best.is_none_or(|cur| {
+                                                    f64_replaces_extremum(v, cur, is_max)
+                                                })
+                                            {
+                                                best = Some(v);
+                                            }
+                                        }
+                                        if let Some(v) = best {
+                                            update_f64_extremum(slot, v, is_max, qctx)?;
+                                        }
+                                    }
+                                    (DecodedAttrColRepr::Ints { row_ids, vals }, None) => {
+                                        let mut best: Option<i64> = None;
+                                        if row_ids.last().is_none_or(|&r| (r as usize) < n) {
+                                            for &v in vals {
+                                                if best.is_none_or(|cur| {
+                                                    if is_max { v > cur } else { v < cur }
+                                                }) {
+                                                    best = Some(v);
+                                                }
+                                            }
+                                        } else {
+                                            for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                                if (rid as usize) >= n {
+                                                    break;
+                                                }
+                                                if best.is_none_or(|cur| {
+                                                    if is_max { v > cur } else { v < cur }
+                                                }) {
+                                                    best = Some(v);
+                                                }
+                                            }
+                                        }
+                                        if let Some(v) = best {
+                                            update_i64_extremum(slot, v, is_max, qctx)?;
+                                        }
+                                    }
+                                    (DecodedAttrColRepr::Ints { row_ids, vals }, Some(mask)) => {
+                                        let mut best: Option<i64> = None;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0
+                                                && best.is_none_or(|cur| {
+                                                    if is_max { v > cur } else { v < cur }
+                                                })
+                                            {
+                                                best = Some(v);
+                                            }
+                                        }
+                                        if let Some(v) = best {
+                                            update_i64_extremum(slot, v, is_max, qctx)?;
+                                        }
+                                    }
+                                    (_, None) => {
+                                        for i in 0..n {
+                                            if let Some(v) = col.get_row(i as u32) {
+                                                update_json_extremum(
+                                                    slot,
+                                                    v,
+                                                    is_max,
+                                                    merkle_handle,
+                                                    qctx,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    (_, Some(mask)) => {
+                                        for (wi, &word) in mask.iter().enumerate() {
+                                            let mut w = word;
+                                            while w != 0 {
+                                                let i = wi * 64 + w.trailing_zeros() as usize;
+                                                w &= w - 1;
+                                                if i >= n {
+                                                    break;
+                                                }
+                                                if let Some(v) = col.get_row(i as u32) {
+                                                    update_json_extremum(
+                                                        slot,
+                                                        v,
+                                                        is_max,
+                                                        merkle_handle,
+                                                        qctx,
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -86757,28 +89737,55 @@ fn try_vectorized_span_aggregation(
             return Ok(());
         }
 
+        // Strictly numeric (or absent) shredded attributes have zero variable-length heap bytes
+        // in `MinJson`/`MaxJson`, so they keep Path 4 Dict/DictRle/FSST/Direct fast GROUP BY active
+        // even when spilling is enabled.
+        let seg_has_varlen_json_extremum = has_json_extremum
+            && leaves.iter().any(|lf| match lf {
+                LeafAggSpec::Min(NumSrc::Attr(k)) | LeafAggSpec::Max(NumSrc::Attr(k)) => {
+                    shredded.get(k).is_some_and(|col| {
+                        !matches!(
+                            col.repr,
+                            crate::storage::attr_store::DecodedAttrColRepr::Floats { .. }
+                                | crate::storage::attr_store::DecodedAttrColRepr::Ints { .. }
+                        )
+                    })
+                }
+                _ => false,
+            });
+
         // 4. L1-CACHE DIRECT DICTIONARY-ID COLUMN-OF-ARRAYS / LAZY FLAT-ARRAY `GROUP BY`
         //    for single core string/enum key!
         if group_specs.len() == 1
             && let VecGroupKeySpec::CoreStr(ref gc) = group_specs[0]
             && gc != "trace_id"
         {
-            let all_simple_core = leaves.iter().all(|lf| {
-                matches!(
-                    lf,
-                    LeafAggSpec::CountStar
-                        | LeafAggSpec::Sum(NumSrc::Core(_))
-                        | LeafAggSpec::Avg(NumSrc::Core(_))
-                        | LeafAggSpec::Min(NumSrc::Core(_))
-                        | LeafAggSpec::Max(NumSrc::Core(_))
-                )
+            let attr_is_strictly_numeric_in_seg = |k: &str| {
+                shredded.get(k).is_none_or(|col| {
+                    matches!(
+                        col.repr,
+                        crate::storage::attr_store::DecodedAttrColRepr::Floats { .. }
+                            | crate::storage::attr_store::DecodedAttrColRepr::Ints { .. }
+                    )
+                })
+            };
+            let all_simple_core = leaves.iter().all(|lf| match lf {
+                LeafAggSpec::CountStar
+                | LeafAggSpec::Sum(NumSrc::Core(_))
+                | LeafAggSpec::Avg(NumSrc::Core(_))
+                | LeafAggSpec::Min(NumSrc::Core(_))
+                | LeafAggSpec::Max(NumSrc::Core(_)) => true,
+                LeafAggSpec::Min(NumSrc::Attr(k)) | LeafAggSpec::Max(NumSrc::Attr(k)) => {
+                    attr_is_strictly_numeric_in_seg(k)
+                }
+                _ => false,
             });
 
             if let Some(DecodedStringCol::Dict { dict, ids }) = proj.str_col(gc)
                 && dict.len() <= 262_144
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
-                        || has_json_extremum
+                        || seg_has_varlen_json_extremum
                         || dict.len().saturating_mul(per_group_acc_bytes) >= t
                         || dict
                             .iter()
@@ -86832,6 +89839,12 @@ fn try_vectorized_span_aggregation(
                         Max { vals: Vec<f64>, div_1e6: bool },
                         MinInt { vals: Vec<i64> },
                         MaxInt { vals: Vec<i64> },
+                        AttrMinFloat { vals: Vec<f64>, seen: Vec<u8> },
+                        AttrMaxFloat { vals: Vec<f64>, seen: Vec<u8> },
+                        AttrMinInt { vals: Vec<i64>, seen: Vec<u8> },
+                        AttrMaxInt { vals: Vec<i64>, seen: Vec<u8> },
+                        AttrMinNone,
+                        AttrMaxNone,
                     }
                     let mut soa_bufs: Vec<SoaLeafBuf> = Vec::with_capacity(leaves.len());
                     for (li, lf) in leaves.iter().enumerate() {
@@ -87225,6 +90238,124 @@ fn try_vectorized_span_aggregation(
                                     });
                                 }
                             }
+                            LeafAggSpec::Min(NumSrc::Attr(k))
+                            | LeafAggSpec::Max(NumSrc::Attr(k)) => {
+                                let is_max = matches!(lf, LeafAggSpec::Max(_));
+                                use crate::storage::attr_store::DecodedAttrColRepr;
+                                match shredded.get(k).map(|c| &c.repr) {
+                                    Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
+                                        let mut vals = vec![0.0f64; dlen];
+                                        let mut seen = vec![0u8; dlen];
+                                        match &mask_opt {
+                                            None => {
+                                                for (&rid, &v) in row_ids.iter().zip(col_vals.iter()) {
+                                                    let i = rid as usize;
+                                                    if i >= n {
+                                                        break;
+                                                    }
+                                                    let gid = ids[i] as usize;
+                                                    if seen[gid] == 0
+                                                        || f64_replaces_extremum(
+                                                            v,
+                                                            vals[gid],
+                                                            is_max,
+                                                        )
+                                                    {
+                                                        vals[gid] = v;
+                                                        seen[gid] = 1;
+                                                    }
+                                                }
+                                            }
+                                            Some(mask) => {
+                                                for (&rid, &v) in row_ids.iter().zip(col_vals.iter()) {
+                                                    let i = rid as usize;
+                                                    if i >= n {
+                                                        break;
+                                                    }
+                                                    if (mask[i >> 6] & (1u64 << (i & 63))) == 0 {
+                                                        continue;
+                                                    }
+                                                    let gid = ids[i] as usize;
+                                                    if seen[gid] == 0
+                                                        || f64_replaces_extremum(
+                                                            v,
+                                                            vals[gid],
+                                                            is_max,
+                                                        )
+                                                    {
+                                                        vals[gid] = v;
+                                                        seen[gid] = 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        soa_bufs.push(if is_max {
+                                            SoaLeafBuf::AttrMaxFloat { vals, seen }
+                                        } else {
+                                            SoaLeafBuf::AttrMinFloat { vals, seen }
+                                        });
+                                    }
+                                    Some(DecodedAttrColRepr::Ints { row_ids, vals: col_vals }) => {
+                                        let mut vals = vec![0i64; dlen];
+                                        let mut seen = vec![0u8; dlen];
+                                        match &mask_opt {
+                                            None => {
+                                                for (&rid, &v) in row_ids.iter().zip(col_vals.iter()) {
+                                                    let i = rid as usize;
+                                                    if i >= n {
+                                                        break;
+                                                    }
+                                                    let gid = ids[i] as usize;
+                                                    if seen[gid] == 0
+                                                        || if is_max {
+                                                            v > vals[gid]
+                                                        } else {
+                                                            v < vals[gid]
+                                                        }
+                                                    {
+                                                        vals[gid] = v;
+                                                        seen[gid] = 1;
+                                                    }
+                                                }
+                                            }
+                                            Some(mask) => {
+                                                for (&rid, &v) in row_ids.iter().zip(col_vals.iter()) {
+                                                    let i = rid as usize;
+                                                    if i >= n {
+                                                        break;
+                                                    }
+                                                    if (mask[i >> 6] & (1u64 << (i & 63))) == 0 {
+                                                        continue;
+                                                    }
+                                                    let gid = ids[i] as usize;
+                                                    if seen[gid] == 0
+                                                        || if is_max {
+                                                            v > vals[gid]
+                                                        } else {
+                                                            v < vals[gid]
+                                                        }
+                                                    {
+                                                        vals[gid] = v;
+                                                        seen[gid] = 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        soa_bufs.push(if is_max {
+                                            SoaLeafBuf::AttrMaxInt { vals, seen }
+                                        } else {
+                                            SoaLeafBuf::AttrMinInt { vals, seen }
+                                        });
+                                    }
+                                    _ => {
+                                        soa_bufs.push(if is_max {
+                                            SoaLeafBuf::AttrMaxNone
+                                        } else {
+                                            SoaLeafBuf::AttrMinNone
+                                        });
+                                    }
+                                }
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -87255,6 +90386,22 @@ fn try_vectorized_span_aggregation(
                                 }
                                 SoaLeafBuf::MinInt { vals } => Acc::MinInt(Some(vals[gid])),
                                 SoaLeafBuf::MaxInt { vals } => Acc::MaxInt(Some(vals[gid])),
+                                SoaLeafBuf::AttrMinFloat { vals, seen } => Acc::MinJson(
+                                    (seen[gid] != 0)
+                                        .then(|| Box::new(JsonValue::Float(vals[gid]))),
+                                ),
+                                SoaLeafBuf::AttrMaxFloat { vals, seen } => Acc::MaxJson(
+                                    (seen[gid] != 0)
+                                        .then(|| Box::new(JsonValue::Float(vals[gid]))),
+                                ),
+                                SoaLeafBuf::AttrMinInt { vals, seen } => Acc::MinJson(
+                                    (seen[gid] != 0).then(|| Box::new(JsonValue::Int(vals[gid]))),
+                                ),
+                                SoaLeafBuf::AttrMaxInt { vals, seen } => Acc::MaxJson(
+                                    (seen[gid] != 0).then(|| Box::new(JsonValue::Int(vals[gid]))),
+                                ),
+                                SoaLeafBuf::AttrMinNone => Acc::MinJson(None),
+                                SoaLeafBuf::AttrMaxNone => Acc::MaxJson(None),
                             })
                             .collect();
                         let key = vec![TypedGroupKey::Str(dict[gid].clone())];
@@ -87332,7 +90479,7 @@ fn try_vectorized_span_aggregation(
                 && dict.len() <= 262_144
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
-                        || has_json_extremum
+                        || seg_has_varlen_json_extremum
                         || dict.len().saturating_mul(per_group_acc_bytes) >= t
                         || dict
                             .iter()
@@ -87373,6 +90520,12 @@ fn try_vectorized_span_aggregation(
                         Max { vals: Vec<f64> },
                         MinInt { vals: Vec<i64> },
                         MaxInt { vals: Vec<i64> },
+                        AttrMinFloat { vals: Vec<f64>, seen: Vec<u8> },
+                        AttrMaxFloat { vals: Vec<f64>, seen: Vec<u8> },
+                        AttrMinInt { vals: Vec<i64>, seen: Vec<u8> },
+                        AttrMaxInt { vals: Vec<i64>, seen: Vec<u8> },
+                        AttrMinNone,
+                        AttrMaxNone,
                     }
                     let mut soa_bufs: Vec<SoaRleBuf> = Vec::with_capacity(leaves.len());
                     for (li, lf) in leaves.iter().enumerate() {
@@ -87678,6 +90831,98 @@ fn try_vectorized_span_aggregation(
                                     SoaRleBuf::Max { vals }
                                 });
                             }
+                            LeafAggSpec::Min(NumSrc::Attr(k))
+                            | LeafAggSpec::Max(NumSrc::Attr(k)) => {
+                                let is_max = matches!(lf, LeafAggSpec::Max(_));
+                                use crate::storage::attr_store::DecodedAttrColRepr;
+                                match shredded.get(k).map(|c| &c.repr) {
+                                    Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
+                                        let mut vals = vec![0.0f64; dlen];
+                                        let mut seen = vec![0u8; dlen];
+                                        let mut run_idx = 0usize;
+                                        let num_runs = run_ends.len();
+                                        for (&rid, &v) in row_ids.iter().zip(col_vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if let Some(ref mask) = mask_opt
+                                                && (mask[i >> 6] & (1u64 << (i & 63))) == 0
+                                            {
+                                                continue;
+                                            }
+                                            while run_idx < num_runs
+                                                && (run_ends[run_idx] as usize) <= i
+                                            {
+                                                run_idx += 1;
+                                            }
+                                            if run_idx >= num_runs {
+                                                break;
+                                            }
+                                            let gid = run_ids[run_idx] as usize;
+                                            if seen[gid] == 0
+                                                || f64_replaces_extremum(v, vals[gid], is_max)
+                                            {
+                                                vals[gid] = v;
+                                                seen[gid] = 1;
+                                            }
+                                        }
+                                        soa_bufs.push(if is_max {
+                                            SoaRleBuf::AttrMaxFloat { vals, seen }
+                                        } else {
+                                            SoaRleBuf::AttrMinFloat { vals, seen }
+                                        });
+                                    }
+                                    Some(DecodedAttrColRepr::Ints { row_ids, vals: col_vals }) => {
+                                        let mut vals = vec![0i64; dlen];
+                                        let mut seen = vec![0u8; dlen];
+                                        let mut run_idx = 0usize;
+                                        let num_runs = run_ends.len();
+                                        for (&rid, &v) in row_ids.iter().zip(col_vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if let Some(ref mask) = mask_opt
+                                                && (mask[i >> 6] & (1u64 << (i & 63))) == 0
+                                            {
+                                                continue;
+                                            }
+                                            while run_idx < num_runs
+                                                && (run_ends[run_idx] as usize) <= i
+                                            {
+                                                run_idx += 1;
+                                            }
+                                            if run_idx >= num_runs {
+                                                break;
+                                            }
+                                            let gid = run_ids[run_idx] as usize;
+                                            if seen[gid] == 0
+                                                || if is_max {
+                                                    v > vals[gid]
+                                                } else {
+                                                    v < vals[gid]
+                                                }
+                                            {
+                                                vals[gid] = v;
+                                                seen[gid] = 1;
+                                            }
+                                        }
+                                        soa_bufs.push(if is_max {
+                                            SoaRleBuf::AttrMaxInt { vals, seen }
+                                        } else {
+                                            SoaRleBuf::AttrMinInt { vals, seen }
+                                        });
+                                    }
+                                    _ => {
+                                        soa_bufs.push(if is_max {
+                                            SoaRleBuf::AttrMaxNone
+                                        } else {
+                                            SoaRleBuf::AttrMinNone
+                                        });
+                                    }
+                                }
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -87702,6 +90947,22 @@ fn try_vectorized_span_aggregation(
                                 SoaRleBuf::Max { vals } => Acc::Max(vals[gid]),
                                 SoaRleBuf::MinInt { vals } => Acc::MinInt(Some(vals[gid])),
                                 SoaRleBuf::MaxInt { vals } => Acc::MaxInt(Some(vals[gid])),
+                                SoaRleBuf::AttrMinFloat { vals, seen } => Acc::MinJson(
+                                    (seen[gid] != 0)
+                                        .then(|| Box::new(JsonValue::Float(vals[gid]))),
+                                ),
+                                SoaRleBuf::AttrMaxFloat { vals, seen } => Acc::MaxJson(
+                                    (seen[gid] != 0)
+                                        .then(|| Box::new(JsonValue::Float(vals[gid]))),
+                                ),
+                                SoaRleBuf::AttrMinInt { vals, seen } => Acc::MinJson(
+                                    (seen[gid] != 0).then(|| Box::new(JsonValue::Int(vals[gid]))),
+                                ),
+                                SoaRleBuf::AttrMaxInt { vals, seen } => Acc::MaxJson(
+                                    (seen[gid] != 0).then(|| Box::new(JsonValue::Int(vals[gid]))),
+                                ),
+                                SoaRleBuf::AttrMinNone => Acc::MinJson(None),
+                                SoaRleBuf::AttrMaxNone => Acc::MaxJson(None),
                             })
                             .collect();
                         let key = vec![TypedGroupKey::Str(dict[gid].clone())];
@@ -87818,7 +91079,7 @@ fn try_vectorized_span_aggregation(
             if let Some(DecodedStringCol::Fsst(fcol)) = proj.str_col(gc)
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
-                        || has_json_extremum
+                        || seg_has_varlen_json_extremum
                         || (selected_cnt as usize).saturating_mul(per_group_acc_bytes) >= t
                 })
             {
@@ -87895,7 +91156,7 @@ fn try_vectorized_span_aggregation(
             if let Some(DecodedStringCol::Direct(vals)) = proj.str_col(gc)
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
-                        || has_json_extremum
+                        || seg_has_varlen_json_extremum
                         || (selected_cnt as usize).saturating_mul(per_group_acc_bytes) >= t
                 })
             {
