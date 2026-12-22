@@ -3728,6 +3728,11 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         || mr_node_id_raw.is_some()
         || mr_bind_opt.is_some()
         || mr_peers_raw.is_some();
+    if stateless_s3 && multi_raft_enabled {
+        return Err(DbError::InvalidArgument(
+            "--stateless-s3 cannot be combined with Multi-Raft (--multi-raft-*): Multi-Raft replicas require durable local storage".into(),
+        ));
+    }
     let exit_on_storage_fault = resolve_exit_on_storage_fault(
         parsed.bools.contains("--exit-on-storage-fault"),
         env::var("TRAJECTDB_EXIT_ON_STORAGE_FAULT").ok().as_deref(),

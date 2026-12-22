@@ -3576,10 +3576,16 @@ fn edge_sync_accepts_high_count_45k_merkle_nodes_page() {
 /// - A small coordinator push referencing stored 4 MiB high-entropy chunks across 6 shards
 ///   exceeding the 256 MiB aggregate cross-shard copy budget fails atomically with 413 (zero
 ///   spans committed on any shard).
-/// - A 17,000-recipe FastCDC-sized page (~595 MiB logical > 512 MiB, <= 8 KiB chunks) and a
-///   10,000-span page sharing a 27 KiB `attrs_blob` (~270 MiB > 256 MiB) both succeed with 200.
+/// - A push referencing > 512 MiB of distinct stored > 64 KiB single-chunk `output_blob` blobs
+///   fails atomically with 413 on both single nodes and coordinators (zero spans committed).
+/// - A 17,000-recipe FastCDC-sized page (~595 MiB logical, <= 8 KiB chunks) and a 10,000-span
+///   page sharing a 55 KiB FastCDC `attrs_blob` (~550 MiB expanded) both succeed with 200 (and
+///   an RLS-violating `attrs_blob` is still rejected atomically with 403).
 /// - A standalone stateless-S3 server rejects a 135 × 4 MiB `output_blob` amplification push
-///   atomically with 413 while accepting normal stateless-S3 span blob pushes with 200.
+///   atomically with 413 while accepting both normal stateless-S3 pushes and a 640-turn growing
+///   conversation (205,120 total materialized turns) with 200 + full hydration.
+/// - Combining `--stateless-s3` with Multi-Raft is refused by both `ShardRaftGroup::open` and
+///   `trajectdb serve`.
 #[test]
 fn edge_sync_coordinator_copy_budget_stateless_guard_and_high_volume_sdk_pages() {
     use std::sync::Arc;
@@ -3677,8 +3683,8 @@ fn edge_sync_coordinator_copy_budget_stateless_guard_and_high_volume_sdk_pages()
     }
 
     // 2. High-volume valid v1.12.0 SDK pages:
-    //    (a) 17,000 FastCDC-sized multi-chunk recipes (~595 MiB logical > 512 MiB, <= 8 KiB chunks)
-    //    (b) 10,000 spans sharing one 27 KiB `attrs_blob` (~270 MiB > 256 MiB)
+    //    (a) 17,000 FastCDC-sized multi-chunk recipes (~595 MiB logical, <= 8 KiB chunks)
+    //    (b) 10,000 spans sharing one 55 KiB FastCDC multi-chunk `attrs_blob` (~550 MiB expanded)
     let single = TempDb::open("high_vol_sdk_single");
     let h_single = spawn_server(single.db.clone(), "127.0.0.1:0", 2).expect("spawn single");
 
@@ -3709,7 +3715,7 @@ fn edge_sync_coordinator_copy_budget_stateless_guard_and_high_volume_sdk_pages()
     );
     assert_eq!(st_sc, 200, "FastCDC base chunks upload failed: {resp_sc}");
 
-    // 17,000 distinct 5-part recipes (each 35 KiB -> 595 MiB total > 512 MiB).
+    // 17,000 distinct 5-part recipes (each 35 KiB -> ~595 MiB total, within the 3 GiB SDK cap).
     let mut recipe_objs = Vec::with_capacity(17_000);
     for idx in 0..17_000usize {
         let p0 = idx % 18;
@@ -3744,45 +3750,169 @@ fn edge_sync_coordinator_copy_budget_stateless_guard_and_high_volume_sdk_pages()
         "17,000 FastCDC-sized multi-chunk recipes (~595 MiB) must succeed with 200: {resp_rec}"
     );
 
-    // 10,000 spans sharing one 27 KiB `attrs_blob` (~270 MiB > 256 MiB).
-    let mut attrs_27k = Vec::with_capacity(27 * 1024);
-    attrs_27k.extend_from_slice(br#"{"env":"prod","blob":""#);
-    attrs_27k.resize(27 * 1024 - 2, b'k');
-    attrs_27k.extend_from_slice(br#""}"#);
-    let attrs_27k_hex =
-        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&attrs_27k)).to_hex();
-    let attrs_27k_comp = trajectdb::codec::lz4::compress(&attrs_27k);
-    let attrs_27k_b64 = trajectdb::codec::base64::base64_encode(&attrs_27k_comp);
-    let tid_27k = "e7000000000000000000000000027000";
-    let spans_27k: Vec<String> = (0..10_000u64)
+    // 10,000 spans sharing one 55 KiB FastCDC multi-chunk `attrs_blob` (~550 MiB expanded,
+    // streamed in bounded 16 MiB batches without returning 413).
+    let mut attrs_55k = Vec::with_capacity(55 * 1024);
+    attrs_55k.extend_from_slice(br#"{"env":"prod","blob":""#);
+    attrs_55k.resize(55 * 1024 - 2, b'k');
+    attrs_55k.extend_from_slice(br#""}"#);
+    let attrs_55k_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&attrs_55k)).to_hex();
+    let mut attrs_parts_json = Vec::new();
+    let mut attrs_part_hexes = Vec::new();
+    for part in attrs_55k.chunks(7 * 1024) {
+        let ph = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(part)).to_hex();
+        let pcomp = trajectdb::codec::lz4::compress(part);
+        let pb64 = trajectdb::codec::base64::base64_encode(&pcomp);
+        attrs_parts_json.push(format!(
+            r#"{{"hash":"{ph}","encoding":"lz4","lz4_b64":"{pb64}","raw_len":{}}}"#,
+            part.len()
+        ));
+        attrs_part_hexes.push(format!(r#""{ph}""#));
+    }
+    let tid_55k = "e7000000000000000000000000055000";
+    let spans_55k: Vec<String> = (0..10_000u64)
         .map(|i| {
             format!(
-                r#"{{"trace_id":"{tid_27k}","span_id":"{:016x}","name":"a{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"attrs_blob":"{attrs_27k_hex}"}}"#,
+                r#"{{"trace_id":"{tid_55k}","span_id":"{:016x}","name":"a{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"attrs_blob":"{attrs_55k_hex}"}}"#,
                 0xe700_0000_0000_0000u64 + i
             )
         })
         .collect();
-    let body_27k = format!(
-        r#"{{"mode":"push","chunks":[{{"hash":"{attrs_27k_hex}","encoding":"lz4","lz4_b64":"{attrs_27k_b64}","raw_len":{}}}],"spans":[{}],"memories":[]}}"#,
-        attrs_27k.len(),
-        spans_27k.join(",")
+    let body_55k = format!(
+        r#"{{"mode":"push","chunks":[{}],"blobs":[{{"hash":"{attrs_55k_hex}","chunk_hashes":[{}]}}],"spans":[{}],"memories":[]}}"#,
+        attrs_parts_json.join(","),
+        attrs_part_hexes.join(","),
+        spans_55k.join(",")
     );
-    let (st_27k, resp_27k) = http_post_json(&h_single.addr, "/api/v1/edge/sync", &body_27k);
+    let (st_55k, resp_55k) = http_post_json(&h_single.addr, "/api/v1/edge/sync", &body_55k);
     assert_eq!(
-        st_27k, 200,
-        "10,000 spans sharing one 27 KiB attrs_blob (~270 MiB) must succeed with 200: {resp_27k}"
+        st_55k, 200,
+        "10,000 spans sharing one 55 KiB FastCDC attrs_blob (~550 MiB) must succeed with 200: {resp_55k}"
     );
-    let tid_27k_id = TraceId::parse_flexible(tid_27k).unwrap();
-    let got_27k = single.db.get_trace_spans(&tid_27k_id).unwrap();
-    assert_eq!(got_27k.len(), 10_000);
+    let tid_55k_id = TraceId::parse_flexible(tid_55k).unwrap();
+    let got_55k = single.db.get_trace_spans(&tid_55k_id).unwrap();
+    assert_eq!(got_55k.len(), 10_000);
     assert_eq!(
-        got_27k[0].attributes.get("env").and_then(|v| v.as_str()),
+        got_55k[0].attributes.get("env").and_then(|v| v.as_str()),
         Some("prod")
     );
+    assert_eq!(
+        got_55k[9_999].attributes.get("env").and_then(|v| v.as_str()),
+        Some("prod")
+    );
+
+    // 2b-rls. An RLS-violating `attrs_blob` must still be rejected atomically with 403 in Phase 2
+    //         before committing any span (even though full `attrs_blob` hydration streams in Phase 4).
+    let rls_db = TempDb::open("attrs_blob_rls_preview");
+    rls_db
+        .db
+        .query("CREATE ROLE tenant_a WRITE API_KEY 'sk_tenant_a_edge'")
+        .unwrap();
+    rls_db.db.query("GRANT ALL ON spans TO tenant_a").unwrap();
+    rls_db.db.query("GRANT ALL ON blobs TO tenant_a").unwrap();
+    rls_db
+        .db
+        .query("CREATE POLICY p_ta ON spans FOR tenant_a USING (project_id = 'proj_a')")
+        .unwrap();
+    let rls_srv = spawn_server(rls_db.db.clone(), "127.0.0.1:0", 2).expect("spawn rls srv");
+    let bad_attrs = br#"{"project_id":"proj_b","payload":"secret"}"#;
+    let bad_attrs_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(bad_attrs)).to_hex();
+    let bad_attrs_b64 = trajectdb::codec::base64::base64_encode(bad_attrs);
+    let bad_rls_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{bad_attrs_hex}","data_b64":"{bad_attrs_b64}"}}],"spans":[{{"trace_id":"e7000000000000000000000000099999","span_id":"e700000000099999","name":"rls_bad","kind":"llm","status":"ok","start_ns":1765000000000000000,"attrs_blob":"{bad_attrs_hex}"}}],"memories":[]}}"#
+    );
+    let (st_rls, resp_rls) = http_post_json_auth(
+        &rls_srv.addr,
+        "/api/v1/edge/sync",
+        &bad_rls_body,
+        "sk_tenant_a_edge",
+    );
+    assert_eq!(
+        st_rls, 403,
+        "RLS-violating attrs_blob must be rejected atomically with 403: {resp_rls}"
+    );
+    assert_eq!(
+        rls_db
+            .db
+            .query("SELECT count() FROM spans")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(0),
+        "RLS-violating attrs_blob must commit zero spans"
+    );
+    rls_srv.stop();
+
+    // 2c. Stored single-chunk `output_blob` read/hash budget (unconditional on local nodes &
+    //     coordinators): 135 distinct 4 MiB stored chunks (540 MiB > 512 MiB large-chunk cap)
+    //     referenced via `output_blob` must fail atomically with 413 (zero spans committed).
+    let mut c_ring = ConsistentHashRing::new(128);
+    c_ring.add_shard(0, vec![format!("http://{}", h_single.addr)]);
+    let single_coord = spawn_coordinator(c_ring, "127.0.0.1:0").expect("spawn 1-shard coord");
+    let mut big_out_hexes = Vec::with_capacity(135);
+    let mut up_batch = Vec::new();
+    for idx in 0..135u32 {
+        let mut raw = vec![b'B'; 4 * 1024 * 1024];
+        raw[0..4].copy_from_slice(&idx.to_le_bytes());
+        let hhex = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&raw)).to_hex();
+        let b64 = trajectdb::codec::base64::base64_encode(&trajectdb::codec::lz4::compress(&raw));
+        up_batch.push(format!(
+            r#"{{"hash":"{hhex}","encoding":"lz4","lz4_b64":"{b64}","raw_len":{}}}"#,
+            raw.len()
+        ));
+        big_out_hexes.push(hhex);
+        if up_batch.len() == 8 || idx == 134 {
+            let (st_u, resp_u) = http_post_json(
+                &h_single.addr,
+                "/api/v1/edge/sync",
+                &format!(
+                    r#"{{"mode":"push","chunks":[{}],"spans":[],"memories":[]}}"#,
+                    up_batch.join(",")
+                ),
+            );
+            assert_eq!(st_u, 200, "uploading 4 MiB stored output chunk batch failed: {resp_u}");
+            up_batch.clear();
+        }
+    }
+    let tid_big_out = "e7000000000000000000000000054000";
+    let big_out_spans: Vec<String> = big_out_hexes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            format!(
+                r#"{{"trace_id":"{tid_big_out}","span_id":"{:016x}","name":"bo{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{h}"}}"#,
+                0xe710_0000_0000_0000u64 + i as u64
+            )
+        })
+        .collect();
+    let big_out_body = format!(
+        r#"{{"mode":"push","chunks":[],"spans":[{}],"memories":[]}}"#,
+        big_out_spans.join(",")
+    );
+    for target in [&h_single.addr, &single_coord.addr] {
+        let (st_bo, resp_bo) = http_post_json(target, "/api/v1/edge/sync", &big_out_body);
+        assert_eq!(
+            st_bo, 413,
+            "135 distinct stored 4 MiB output_blobs (540 MiB > 512 MiB) must fail atomically with 413 on {target}: {resp_bo}"
+        );
+    }
+    assert_eq!(
+        single
+            .db
+            .get_trace_spans(&TraceId::parse_flexible(tid_big_out).unwrap())
+            .unwrap()
+            .len(),
+        0,
+        "atomic 413 on stored single-chunk output_blob read cap must commit zero spans"
+    );
+    single_coord.stop();
     h_single.stop();
 
-    // 3. Standalone stateless-S3 server rejects 135 × 4 MiB output_blob bomb atomically with 413
-    //    and accepts normal stateless-S3 edge sync with 200 + hydrated payload.
+    // 3. Standalone stateless-S3 server rejects 135 × 4 MiB output_blob bomb atomically with 413,
+    //    accepts normal stateless-S3 edge sync with 200 + hydrated payload, AND accepts a
+    //    640-turn growing conversation (205,120 total materialized turns) via bounded streaming.
     let s3_root = make_temp_dir("stateless_s3_edge_guard");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let s3_cfg = StatelessS3Config::new("edge-sync-stateless", s3_root.join("scratch"))
@@ -3829,6 +3959,106 @@ fn edge_sync_coordinator_copy_budget_stateless_guard_and_high_volume_sdk_pages()
         .unwrap();
     assert_eq!(qr.rows.len(), 1);
     assert_eq!(qr.rows[0][0].as_str(), Some("stateless-hydrated-output"));
+
+    // 640-turn growing conversation (640 * 641 / 2 = 205,120 total materialized turns across
+    // 640 spans) on standalone stateless-S3 must succeed with 200 via bounded streaming batches.
+    let turn_raw = b"turn-body";
+    let turn_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(turn_raw)).to_hex();
+    let turn_b64 = trajectdb::codec::base64::base64_encode(turn_raw);
+    let mut conv_nodes = Vec::with_capacity(640);
+    let mut conv_spans = Vec::with_capacity(640);
+    let mut prev: Option<[u8; 32]> = None;
+    let conv_tid = "e8000000000000000000000000000640";
+    for i in 0..640usize {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        let nh = make_merkle_node_hash(prev, role, turn_raw);
+        let nhex = trajectdb::model::ids::Hash256(nh).to_hex();
+        let pjson = prev
+            .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+            .unwrap_or_default();
+        conv_nodes.push(format!(
+            r#"{{"hash":"{nhex}","role":"{role}","content_blob":"{turn_hex}"{pjson}}}"#
+        ));
+        conv_spans.push(format!(
+            r#"{{"trace_id":"{conv_tid}","span_id":"{:016x}","name":"turn_{i}","kind":"llm","status":"ok","start_ns":{},"prompt_head_hash":"{nhex}","output_text":"reply_{i}"}}"#,
+            0xe864_0000_0000_0000u64 + i as u64,
+            1_765_000_000_000_000_000u64 + i as u64 * 1_000_000
+        ));
+        prev = Some(nh);
+    }
+    let conv_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{turn_hex}","data_b64":"{turn_b64}"}}],"merkle_nodes":[{}],"spans":[{}],"memories":[]}}"#,
+        conv_nodes.join(","),
+        conv_spans.join(",")
+    );
+    let (st_conv, resp_conv) = http_post_json(&s3_srv.addr, "/api/v1/edge/sync", &conv_body);
+    assert_eq!(
+        st_conv, 200,
+        "640-turn growing conversation (205,120 turns) on standalone stateless-S3 must 200: {resp_conv}"
+    );
+    let conv_got = s3_db
+        .get_trace_spans(&TraceId::parse_flexible(conv_tid).unwrap())
+        .unwrap();
+    assert_eq!(conv_got.len(), 640);
+    let tip_span = conv_got
+        .iter()
+        .find(|s| s.name == "turn_639")
+        .expect("tip span turn_639 present");
+    assert_eq!(
+        tip_span.input_messages.len(),
+        640,
+        "tip span on standalone stateless-S3 must hydrate all 640 prompt turns"
+    );
+
+    // 4. Combining stateless-S3 with Multi-Raft must fail closed in ShardRaftGroup::open
+    //    AND in `trajectdb serve --stateless-s3 --multi-raft-*`.
+    let mr_err = trajectdb::cluster::multi_raft::ShardRaftGroup::open(
+        trajectdb::cluster::multi_raft::ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            std::collections::HashMap::new(),
+            s3_root.join("mr_reject"),
+            Arc::new(s3_db.clone()),
+        ),
+    )
+    .err()
+    .expect("ShardRaftGroup::open must reject stateless-S3 TrajectDb");
+    assert!(
+        matches!(mr_err, trajectdb::DbError::InvalidArgument(_)),
+        "expected InvalidArgument rejecting stateless-S3 Multi-Raft replica, got {mr_err:?}"
+    );
+
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let obj_dir = s3_root.join("obj_store");
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    let cli_out = std::process::Command::new(bin)
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--stateless-s3",
+            "--object-store-dir",
+            obj_dir.to_str().unwrap(),
+            "--multi-raft-shard-id",
+            "0",
+            "--multi-raft-node-id",
+            "1",
+            "--multi-raft-bind",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .expect("run trajectdb serve --stateless-s3 --multi-raft-*");
+    assert!(
+        !cli_out.status.success(),
+        "trajectdb serve must refuse combining --stateless-s3 with --multi-raft-*"
+    );
+    let cli_stderr = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        cli_stderr.contains("--stateless-s3") && cli_stderr.contains("Multi-Raft"),
+        "expected clear --stateless-s3 + Multi-Raft refusal, got: {cli_stderr}"
+    );
 
     s3_srv.stop();
     drop(s3_db);

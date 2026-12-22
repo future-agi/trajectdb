@@ -6501,6 +6501,11 @@ impl Drop for ShardRaftGroup {
 impl ShardRaftGroup {
     /// Open (or recover from disk) a shard Raft group under `<data_dir>/multi_raft/shard_<id>/`.
     pub fn open(cfg: ShardRaftConfig) -> Result<Arc<Self>> {
+        if cfg.db.is_stateless_s3() {
+            return Err(DbError::InvalidArgument(
+                "Multi-Raft shard replicas do not support stateless-S3 mode: replicas require durable local storage".into(),
+            ));
+        }
         let persist_dir = cfg
             .data_dir
             .join("multi_raft")
@@ -12055,14 +12060,19 @@ impl ShardRaftGroup {
                 // A push whose chunks have an owner is marked in the log envelope and held back
                 // like an owned image upload.
                 if method.eq_ignore_ascii_case("POST") && path == "/api/v1/edge/sync" {
-                    edge_owner = crate::server::routes::check_replicated_edge_sync_owner(
+                    let edge_level = self.effective_apply_level_snapshot();
+                    let resolve_blobs = edge_level
+                        >= crate::cluster::apply_level::LEVEL_EDGE_SYNC_BLOB_RESOLUTION;
+                    edge_owner = crate::server::routes::check_replicated_edge_sync_owner_for_level(
                         &auth_req.body,
                         &verified,
+                        resolve_blobs,
                     )
                     .map_err(|(code, msg)| match code {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
                     })?;
+                    pre_check_apply_level = Some(edge_level);
                 }
                 // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
                 // apply path keeps the legacy coercion for every replica.
@@ -32905,18 +32915,54 @@ mod tests {
             m.insert("spans".into(), JsonValue::Array(Vec::new()));
             m.insert("memories".into(), JsonValue::Array(Vec::new()));
         }
-        // Page 1b (merkle_nodes-only without `chunks`): leader check must still mark owner!
+        // Page 1b (merkle_nodes-only without `chunks`): level-1 leader ignores blobs/merkle_nodes
+        // (matching single-node compat & earlier releases), while level-2 leader marks owner and
+        // validates `user_id`.
         let mut nodes_only = page1.clone();
         if let JsonValue::Object(ref mut m) = nodes_only {
             m.insert("chunks".into(), JsonValue::Array(Vec::new()));
         }
         assert!(
-            crate::server::routes::check_replicated_edge_sync_owner(
+            !crate::server::routes::check_replicated_edge_sync_owner_for_level(
                 nodes_only.to_canonical_string().as_bytes(),
                 &admin.clone().into_principal(),
+                false,
             )
             .unwrap(),
-            "leader must mark owner when a push carries blobs/merkle_nodes even with empty chunks"
+            "level-1 leader must not count blobs/merkle_nodes as chunk uploads when chunks is empty"
+        );
+        let mut nodes_only_bad_uid = nodes_only.clone();
+        if let JsonValue::Object(ref mut m) = nodes_only_bad_uid {
+            m.insert("user_id".into(), JsonValue::Int(7));
+        }
+        assert!(
+            !crate::server::routes::check_replicated_edge_sync_owner_for_level(
+                nodes_only_bad_uid.to_canonical_string().as_bytes(),
+                &admin.clone().into_principal(),
+                false,
+            )
+            .unwrap(),
+            "level-1 leader must accept non-string user_id when chunks is empty"
+        );
+        assert_eq!(
+            crate::server::routes::check_replicated_edge_sync_owner_for_level(
+                nodes_only_bad_uid.to_canonical_string().as_bytes(),
+                &admin.clone().into_principal(),
+                true,
+            )
+            .unwrap_err()
+            .0,
+            400,
+            "level-2 leader must reject non-string user_id when blobs/merkle_nodes are pushed"
+        );
+        assert!(
+            crate::server::routes::check_replicated_edge_sync_owner_for_level(
+                nodes_only.to_canonical_string().as_bytes(),
+                &admin.clone().into_principal(),
+                true,
+            )
+            .unwrap(),
+            "level-2 leader must mark owner when a push carries blobs/merkle_nodes even with empty chunks"
         );
 
         // Page 2: spans + memories only (unresolved until Page 1 is applied).

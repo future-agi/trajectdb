@@ -28669,7 +28669,7 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
-    fn resolve_span_write_rls_policies(&self, role: Option<&str>) -> Result<Vec<RlsPolicy>> {
+    pub(crate) fn resolve_span_write_rls_policies(&self, role: Option<&str>) -> Result<Vec<RlsPolicy>> {
         let Some(role_name) = role else {
             return Ok(Vec::new());
         };

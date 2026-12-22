@@ -16613,38 +16613,38 @@ const EDGE_SYNC_SPAN_BLOB_FIELDS: [(&str, &str); 4] = [
 /// Shared Merkle prompt turns are cached up to this limit while unique span/memory blobs are
 /// streamed without growing the cache.
 const MAX_EDGE_SYNC_TEXT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Cap on cached stored raw chunks kept in `EdgeSyncBlobRefs::raw_chunk_cache` during one push
+/// so repeated references to the same stored chunk in recipes fetch from shards at most once.
+const MAX_EDGE_SYNC_RAW_CHUNK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum logical bytes of a single resolved edge-sync blob (matches `MAX_EDGE_SNAPSHOT_BYTES`
 /// in `src/edge.rs`, 256 MiB). Individual chunks remain capped at 4 MiB and chunk batches at 32 MiB.
 pub(crate) const MAX_EDGE_SYNC_BLOB_BYTES: usize = crate::edge::MAX_EDGE_SNAPSHOT_BYTES;
 /// Maximum raw chunk size emitted by `TrajectEdgeDb` (`MAX_STORED_CHUNK_RAW_BYTES`, 64 KiB;
 /// FastCDC multi-chunk parts are <= 8 KiB). Used to apply tighter anti-amplification caps to
-/// non-SDK >64 KiB chunks without ever rejecting valid v1.12.0 or current edge SDK pages.
+/// non-SDK >64 KiB single chunks without ever rejecting valid v1.12.0 or current edge SDK pages.
 const MAX_EDGE_SYNC_SDK_CHUNK_BYTES: usize = 64 * 1024;
-/// Maximum total bytes stream-verified across multi-chunk blob recipes in a single edge-sync push
-/// (3 GiB, O(1) RAM). Mathematically above the worst-case 24 MiB v1.12.0 FastCDC recipe page
-/// (~2.865 GiB = 24 MiB / 67 B * 8 KiB) while bounding synthetic repeated-chunk recipe verification.
+/// Maximum total bytes read/verified across unique stored blobs and multi-chunk blob recipes in
+/// a single edge-sync push (3 GiB, O(1) RAM). Mathematically above the worst-case 24 MiB v1.12.0
+/// FastCDC recipe page (~2.866 GiB = 24 MiB / 67 B * 8 KiB) while bounding stored-blob reads and
+/// synthetic repeated-chunk recipe verification across nodes, coordinators, and level-2 replicas.
 const MAX_EDGE_SYNC_TOTAL_RECIPE_BYTES: usize = 3 * 1024 * 1024 * 1024;
-/// Tighter total verification cap (512 MiB) for multi-chunk recipe parts exceeding
-/// `MAX_EDGE_SYNC_SDK_CHUNK_BYTES` (64 KiB), stopping 4 MiB-chunk recipe CPU bombs immediately
-/// without affecting any edge SDK page.
+/// Tighter total verification cap (512 MiB) for stored single-chunk reads and recipe parts
+/// exceeding `MAX_EDGE_SYNC_SDK_CHUNK_BYTES` (64 KiB), stopping 4 MiB-chunk and 32 MiB media-blob
+/// read/hash bombs immediately without affecting any edge SDK page.
 const MAX_EDGE_SYNC_LARGE_CHUNK_RECIPE_BYTES: usize = 512 * 1024 * 1024;
-/// Maximum total bytes materialized inline across span `error_blob`, span `attrs_blob`, and memory
-/// `content_blob` fields (and, on standalone stateless-S3 nodes only, expanded `output_blob`,
-/// `tool_args_blob`, `tool_result_blob`, and `prompt_head_hash` payloads) in a single push
-/// (512 MiB), accepting large shared-attribute pages while preventing RAM exhaustion on nodes and
-/// level-2 Multi-Raft replicas.
-const MAX_EDGE_SYNC_INLINE_MATERIALIZED_BYTES: usize = 512 * 1024 * 1024;
-/// Maximum total Merkle node content bytes hashed across unverified nodes in a single push
-/// (2 GiB, O(1) RAM), accepting high-count SDK pages while bounding CPU amplification.
-const MAX_EDGE_SYNC_TOTAL_MERKLE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Maximum total inline materialized bytes allowed for non-SDK single chunks exceeding
+/// `MAX_EDGE_SYNC_SDK_CHUNK_BYTES` (64 KiB) across span `error_blob`, span `attrs_blob`, memory
+/// `content_blob`, and standalone stateless-S3 span payloads in a single push (512 MiB).
+const MAX_EDGE_SYNC_LARGE_CHUNK_INLINE_BYTES: usize = 512 * 1024 * 1024;
 /// Tighter total Merkle verification cap (256 MiB) for unverified nodes referencing single chunks
 /// larger than `MAX_EDGE_SYNC_SDK_CHUNK_BYTES` (64 KiB), stopping multi-megabyte chunk Merkle
 /// bombs immediately without affecting any edge SDK page.
 const MAX_EDGE_SYNC_LARGE_CHUNK_MERKLE_BYTES: usize = MAX_EDGE_SYNC_BLOB_BYTES;
-/// Maximum total materialized prompt turns across all spans in a single standalone stateless-S3
-/// push, preventing O(spans * depth) `ChatMessage` clone exhaustion where local Merkle DAG
-/// interning is bypassed.
-const MAX_EDGE_SYNC_STATELESS_MATERIALIZED_TURNS: usize = 200_000;
+/// Bounded streaming batch budget (16 MiB / 16,384 turns) for Phase 4 inline span hydration
+/// (`error_blob`, `attrs_blob`, and standalone stateless-S3 span payloads), keeping peak request
+/// memory bounded even on high-volume v1.12.0 pages without rejecting valid SDK pages.
+const MAX_EDGE_SYNC_STREAM_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EDGE_SYNC_STREAM_BATCH_TURNS: usize = 16_384;
 /// Maximum bytes fetched in a single shard `GET /api/v1/media/<hash>` read during coordinator
 /// resolution (every edge chunk, recipe, and Merkle node metadata entry is <= 4 MiB).
 pub(crate) const MAX_EDGE_SYNC_MEDIA_FETCH_BYTES: usize = 64 * 1024 * 1024;
@@ -17183,6 +17183,10 @@ struct EdgeSyncSpanDeferredRefs {
     error_blob: Option<Hash256>,
     attrs_blob: Option<Hash256>,
     prompt_head: Option<Hash256>,
+    /// Estimated bytes materialized inline for this span during Phase 4 streaming batching.
+    estimated_inline_bytes: usize,
+    /// Estimated prompt turns materialized inline for this span on standalone stateless-S3.
+    estimated_stateless_turns: usize,
 }
 
 struct EdgeSyncBlobResolution {
@@ -17202,10 +17206,16 @@ struct EdgeSyncBlobResolution {
     span_refs: Vec<EdgeSyncSpanDeferredRefs>,
     /// Per-memory deferred `content_blob` refs (indexed identically to `val["memories"]`).
     memory_content_blobs: Vec<Option<Hash256>>,
-    /// Deduplicated inline texts (`error_blob` / memory `content_blob`) collected on node apply.
+    /// Bounded cache (`<= MAX_EDGE_SYNC_TEXT_CACHE_BYTES`) of deduplicated inline texts
+    /// (`error_blob` / memory `content_blob`) collected on node apply.
     inline_texts: std::collections::HashMap<Hash256, std::sync::Arc<str>>,
-    /// Deduplicated parsed `attrs_blob` objects collected on node apply.
+    /// Bounded cache (`<= MAX_EDGE_SYNC_TEXT_CACHE_BYTES`) of deduplicated parsed `attrs_blob`
+    /// objects collected on node apply.
     inline_attrs: std::collections::HashMap<Hash256, BTreeMap<String, JsonValue>>,
+    /// Compact per-unique-`attrs_blob` subset containing ONLY caller RLS policy / builtin
+    /// extension columns so Phase 2 validates every span atomically in O(unique blobs) RAM even
+    /// when `inline_attrs` evicts/skips caching full attribute maps.
+    inline_attrs_preview: std::collections::HashMap<Hash256, BTreeMap<String, JsonValue>>,
 }
 
 /// The blob sources of an edge-sync push: its chunks, blob recipes and Merkle nodes, plus, on a
@@ -17217,20 +17227,22 @@ struct EdgeSyncBlobRefs<'a> {
     nodes: std::collections::HashMap<Hash256, EdgeSyncNodeMeta>,
     text_cache: std::collections::HashMap<Hash256, std::sync::Arc<str>>,
     text_cache_bytes: usize,
+    raw_chunk_cache: std::collections::HashMap<Hash256, std::sync::Arc<[u8]>>,
+    raw_chunk_cache_bytes: usize,
     verified_recipes: std::collections::HashSet<Hash256>,
+    verified_recipe_lens: std::collections::HashMap<Hash256, usize>,
     charged_multi_recipes: std::collections::HashSet<Hash256>,
+    charged_stored_blobs: std::collections::HashSet<Hash256>,
+    large_single_chunk_blobs: std::collections::HashSet<Hash256>,
     verified_utf8_blobs: std::collections::HashSet<Hash256>,
     verified_blob_lens: std::collections::HashMap<Hash256, usize>,
     verified_attrs_costs: std::collections::HashMap<Hash256, usize>,
     verified_nodes: std::collections::HashSet<Hash256>,
-    /// Memoized verified depth and total turn byte cost of a Merkle node chain
-    /// (`node_hash -> (depth >= 1, total_bytes)`).
-    verified_chain_depth: std::collections::HashMap<Hash256, (u32, usize)>,
+    /// Memoized verified `(depth >= 1, total_bytes, large_single_chunk_bytes)` of a Merkle chain.
+    verified_chain_depth: std::collections::HashMap<Hash256, (u32, usize, usize)>,
     total_recipe_verify_bytes: usize,
     total_large_chunk_recipe_bytes: usize,
-    total_inline_materialized_bytes: usize,
-    total_stateless_turns: usize,
-    total_merkle_hash_bytes: usize,
+    total_large_chunk_inline_bytes: usize,
     total_large_chunk_merkle_bytes: usize,
     stored: Option<EdgeSyncStoredChunk<'a>>,
 }
@@ -17242,14 +17254,25 @@ impl<'a> EdgeSyncBlobRefs<'a> {
         nodes: std::collections::HashMap<Hash256, EdgeSyncNodeMeta>,
         stored: Option<EdgeSyncStoredChunk<'a>>,
     ) -> Self {
+        let mut large_single_chunk_blobs = std::collections::HashSet::new();
+        for (&h, b) in &chunks {
+            if b.len() > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
+                large_single_chunk_blobs.insert(h);
+            }
+        }
         Self {
             chunks,
             recipes,
             nodes,
             text_cache: std::collections::HashMap::new(),
             text_cache_bytes: 0,
+            raw_chunk_cache: std::collections::HashMap::new(),
+            raw_chunk_cache_bytes: 0,
             verified_recipes: std::collections::HashSet::new(),
+            verified_recipe_lens: std::collections::HashMap::new(),
             charged_multi_recipes: std::collections::HashSet::new(),
+            charged_stored_blobs: std::collections::HashSet::new(),
+            large_single_chunk_blobs,
             verified_utf8_blobs: std::collections::HashSet::new(),
             verified_blob_lens: std::collections::HashMap::new(),
             verified_attrs_costs: std::collections::HashMap::new(),
@@ -17257,12 +17280,15 @@ impl<'a> EdgeSyncBlobRefs<'a> {
             verified_chain_depth: std::collections::HashMap::new(),
             total_recipe_verify_bytes: 0,
             total_large_chunk_recipe_bytes: 0,
-            total_inline_materialized_bytes: 0,
-            total_stateless_turns: 0,
-            total_merkle_hash_bytes: 0,
+            total_large_chunk_inline_bytes: 0,
             total_large_chunk_merkle_bytes: 0,
             stored,
         }
+    }
+
+    fn is_large_single_chunk(&self, h: &Hash256) -> bool {
+        self.large_single_chunk_blobs.contains(h)
+            && !self.recipes.get(h).is_some_and(|p| p.len() > 1)
     }
 
     fn charge_recipe_part(&mut self, part_bytes: usize) -> EdgeSyncResult<()> {
@@ -17270,7 +17296,7 @@ impl<'a> EdgeSyncBlobRefs<'a> {
         if next_total > MAX_EDGE_SYNC_TOTAL_RECIPE_BYTES {
             return Err((
                 413,
-                "edge sync blob recipes exceed 3 GiB total verification cap".into(),
+                "edge sync stored blob and recipe reads exceed 3 GiB total verification cap".into(),
             ));
         }
         if part_bytes > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
@@ -17278,7 +17304,8 @@ impl<'a> EdgeSyncBlobRefs<'a> {
             if next_large > MAX_EDGE_SYNC_LARGE_CHUNK_RECIPE_BYTES {
                 return Err((
                     413,
-                    "edge sync large-chunk blob recipes exceed 512 MiB verification cap".into(),
+                    "edge sync large-chunk blob reads and recipes exceed 512 MiB verification cap"
+                        .into(),
                 ));
             }
             self.total_large_chunk_recipe_bytes = next_large;
@@ -17287,50 +17314,26 @@ impl<'a> EdgeSyncBlobRefs<'a> {
         Ok(())
     }
 
-    fn charge_inline_materialized(&mut self, bytes: usize) -> EdgeSyncResult<()> {
-        let next = self.total_inline_materialized_bytes.saturating_add(bytes);
-        if next > MAX_EDGE_SYNC_INLINE_MATERIALIZED_BYTES {
+    fn charge_large_chunk_inline(&mut self, bytes: usize) -> EdgeSyncResult<()> {
+        let next = self.total_large_chunk_inline_bytes.saturating_add(bytes);
+        if next > MAX_EDGE_SYNC_LARGE_CHUNK_INLINE_BYTES {
             return Err((
                 413,
-                "edge sync inline materialized blobs exceed 512 MiB safety cap".into(),
+                "edge sync large-chunk inline materialized blobs exceed 512 MiB safety cap".into(),
             ));
         }
-        self.total_inline_materialized_bytes = next;
+        self.total_large_chunk_inline_bytes = next;
         Ok(())
     }
 
-    fn charge_stateless_turns(&mut self, turns: usize) -> EdgeSyncResult<()> {
-        let next = self.total_stateless_turns.saturating_add(turns);
-        if next > MAX_EDGE_SYNC_STATELESS_MATERIALIZED_TURNS {
-            return Err((
-                413,
-                "edge sync stateless-S3 materialized prompt turns exceed 200,000 safety cap"
-                    .into(),
-            ));
-        }
-        self.total_stateless_turns = next;
-        Ok(())
-    }
-
-    fn charge_merkle_hash(
+    fn charge_large_chunk_merkle(
         &mut self,
         content_blob: &Hash256,
         role_len: usize,
         content_len: usize,
     ) -> EdgeSyncResult<()> {
-        let bytes = role_len.saturating_add(content_len);
-        let next_total = self.total_merkle_hash_bytes.saturating_add(bytes);
-        if next_total > MAX_EDGE_SYNC_TOTAL_MERKLE_BYTES {
-            return Err((
-                413,
-                "edge sync Merkle node verification exceeds 2 GiB safety cap".into(),
-            ));
-        }
-        let is_multi_recipe = self
-            .recipes
-            .get(content_blob)
-            .is_some_and(|parts| parts.len() > 1);
-        if !is_multi_recipe && content_len > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
+        if self.is_large_single_chunk(content_blob) {
+            let bytes = role_len.saturating_add(content_len);
             let next_large = self.total_large_chunk_merkle_bytes.saturating_add(bytes);
             if next_large > MAX_EDGE_SYNC_LARGE_CHUNK_MERKLE_BYTES {
                 return Err((
@@ -17341,7 +17344,6 @@ impl<'a> EdgeSyncBlobRefs<'a> {
             }
             self.total_large_chunk_merkle_bytes = next_large;
         }
-        self.total_merkle_hash_bytes = next_total;
         Ok(())
     }
 }
@@ -17366,20 +17368,107 @@ fn edge_sync_hash_field(obj: &JsonValue, key: &str) -> EdgeSyncResult<Option<Has
     edge_sync_hash_from_map(map, key)
 }
 
+/// Incremental UTF-8 validator across chunk boundaries (O(1) RAM) so streaming Merkle verification
+/// validates UTF-8 without allocating a contiguous buffer for multi-chunk blobs.
+struct StreamingUtf8Validator {
+    tail: [u8; 4],
+    tail_len: usize,
+}
+
+impl StreamingUtf8Validator {
+    fn new() -> Self {
+        Self {
+            tail: [0u8; 4],
+            tail_len: 0,
+        }
+    }
+
+    fn push(&mut self, mut chunk: &[u8]) -> bool {
+        if self.tail_len > 0 {
+            while !chunk.is_empty() && self.tail_len < 4 {
+                self.tail[self.tail_len] = chunk[0];
+                self.tail_len += 1;
+                chunk = &chunk[1..];
+                match std::str::from_utf8(&self.tail[..self.tail_len]) {
+                    Ok(_) => {
+                        self.tail_len = 0;
+                        break;
+                    }
+                    Err(e) if e.error_len().is_none() => {}
+                    Err(e) => {
+                        let valid = e.valid_up_to();
+                        if valid > 0 {
+                            let rem = self.tail_len - valid;
+                            self.tail.copy_within(valid..self.tail_len, 0);
+                            self.tail_len = rem;
+                            if std::str::from_utf8(&self.tail[..self.tail_len])
+                                .err()
+                                .and_then(|e2| e2.error_len())
+                                .is_some()
+                            {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if self.tail_len > 0 && chunk.is_empty() {
+                return std::str::from_utf8(&self.tail[..self.tail_len])
+                    .err()
+                    .is_none_or(|e| e.error_len().is_none());
+            }
+        }
+        match std::str::from_utf8(chunk) {
+            Ok(_) => true,
+            Err(e) if e.error_len().is_none() => {
+                let rem = &chunk[e.valid_up_to()..];
+                if rem.len() > 4 {
+                    return false;
+                }
+                self.tail[..rem.len()].copy_from_slice(rem);
+                self.tail_len = rem.len();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn finish(self) -> bool {
+        self.tail_len == 0
+    }
+}
+
 impl EdgeSyncBlobRefs<'_> {
-    fn load_chunk_bytes(&self, ch: &Hash256) -> EdgeSyncResult<Option<Vec<u8>>> {
-        if let Some(b) = self.chunks.get(ch) {
-            return Ok(Some(b.to_vec()));
+    fn load_stored_chunk_cached(
+        &mut self,
+        ch: &Hash256,
+    ) -> EdgeSyncResult<Option<std::sync::Arc<[u8]>>> {
+        if let Some(cached) = self.raw_chunk_cache.get(ch) {
+            return Ok(Some(std::sync::Arc::clone(cached)));
         }
         if let Some(read) = self.stored {
-            return read(ch);
+            let Some(raw) = read(ch)? else {
+                return Ok(None);
+            };
+            let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(raw);
+            if self.raw_chunk_cache_bytes.saturating_add(arc.len())
+                <= MAX_EDGE_SYNC_RAW_CHUNK_CACHE_BYTES
+            {
+                self.raw_chunk_cache_bytes += arc.len();
+                self.raw_chunk_cache
+                    .insert(*ch, std::sync::Arc::clone(&arc));
+            }
+            return Ok(Some(arc));
         }
         Ok(None)
     }
 
     /// Stream-verify a multi-chunk blob recipe without allocating the full reassembled payload.
     /// Each unique recipe is stream-hashed at most once per push and charged against
-    /// `MAX_EDGE_SYNC_TOTAL_RECIPE_BYTES`.
+    /// `MAX_EDGE_SYNC_TOTAL_RECIPE_BYTES` (and `MAX_EDGE_SYNC_LARGE_CHUNK_RECIPE_BYTES` for
+    /// non-SDK > 64 KiB parts).
     fn verify_recipe_stream(&mut self, h: &Hash256, parts: &[Hash256]) -> EdgeSyncResult<bool> {
         if self.verified_recipes.contains(h) {
             return Ok(true);
@@ -17388,7 +17477,13 @@ impl EdgeSyncBlobRefs<'_> {
         let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
         let mut total_len = 0usize;
         for ch in parts {
-            let Some(b) = self.load_chunk_bytes(ch)? else {
+            let stored_arc;
+            let b: &[u8] = if let Some(&pushed) = self.chunks.get(ch) {
+                pushed
+            } else if let Some(arc) = self.load_stored_chunk_cached(ch)? {
+                stored_arc = arc;
+                &stored_arc
+            } else {
                 return Ok(false);
             };
             total_len = total_len.saturating_add(b.len());
@@ -17401,7 +17496,7 @@ impl EdgeSyncBlobRefs<'_> {
             if charge_recipe {
                 self.charge_recipe_part(b.len())?;
             }
-            hasher.update(&b);
+            hasher.update(b);
         }
         if hasher.finalize() != h.0 {
             return Err((
@@ -17410,11 +17505,14 @@ impl EdgeSyncBlobRefs<'_> {
             ));
         }
         self.verified_recipes.insert(*h);
+        self.verified_recipe_lens.insert(*h, total_len);
         self.charged_multi_recipes.insert(*h);
         Ok(true)
     }
 
     /// Reassemble and BLAKE3-verify a blob up to `MAX_EDGE_SYNC_BLOB_BYTES` (256 MiB).
+    /// Charges EVERY unique stored single-chunk blob read unconditionally before hashing
+    /// (`MAX_EDGE_SYNC_TOTAL_RECIPE_BYTES` / `MAX_EDGE_SYNC_LARGE_CHUNK_RECIPE_BYTES`).
     fn read_blob_uncached(&mut self, h: &Hash256) -> EdgeSyncResult<Option<Vec<u8>>> {
         let parts = if let Some(p) = self.recipes.get(h) {
             p.clone()
@@ -17427,6 +17525,12 @@ impl EdgeSyncBlobRefs<'_> {
                         413,
                         "single edge sync blob exceeds 256 MiB safety cap".into(),
                     ));
+                }
+                if raw.len() > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
+                    self.large_single_chunk_blobs.insert(*h);
+                }
+                if self.charged_stored_blobs.insert(*h) {
+                    self.charge_recipe_part(raw.len())?;
                 }
                 if crate::crypto::blake3::hash(&raw) != h.0 {
                     return Err((
@@ -17462,7 +17566,16 @@ impl EdgeSyncBlobRefs<'_> {
         let charge_recipe = is_multi && !self.charged_multi_recipes.contains(h);
         let mut out = Vec::new();
         for ch in &parts {
-            let Some(b) = self.load_chunk_bytes(ch)? else {
+            let stored_arc;
+            let from_stored;
+            let b: &[u8] = if let Some(&pushed) = self.chunks.get(ch) {
+                from_stored = false;
+                pushed
+            } else if let Some(arc) = self.load_stored_chunk_cached(ch)? {
+                from_stored = true;
+                stored_arc = arc;
+                &stored_arc
+            } else {
                 return Ok(None);
             };
             if out.len().saturating_add(b.len()) > MAX_EDGE_SYNC_BLOB_BYTES {
@@ -17471,10 +17584,17 @@ impl EdgeSyncBlobRefs<'_> {
                     "single edge sync blob exceeds 256 MiB safety cap".into(),
                 ));
             }
-            if charge_recipe {
+            if !is_multi {
+                if b.len() > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
+                    self.large_single_chunk_blobs.insert(*h);
+                }
+                if from_stored && self.charged_stored_blobs.insert(*h) {
+                    self.charge_recipe_part(b.len())?;
+                }
+            } else if charge_recipe {
                 self.charge_recipe_part(b.len())?;
             }
-            out.extend_from_slice(&b);
+            out.extend_from_slice(b);
         }
         if !self.verified_recipes.contains(h) && crate::crypto::blake3::hash(&out) != h.0 {
             return Err((
@@ -17484,6 +17604,7 @@ impl EdgeSyncBlobRefs<'_> {
         }
         if is_multi {
             self.verified_recipes.insert(*h);
+            self.verified_recipe_lens.insert(*h, out.len());
             self.charged_multi_recipes.insert(*h);
         }
         Ok(Some(out))
@@ -17546,6 +17667,195 @@ impl EdgeSyncBlobRefs<'_> {
         Ok(self.get_text(h, false)?.map(|t| t.len()))
     }
 
+    /// Verify a Merkle node's hash and UTF-8 content in O(1) RAM:
+    /// - Reuses an already-verified stored `TEDG-META\0` entry when it matches `(parent, role,
+    ///   content_blob)` (still enforcing caller access and UTF-8 on `content_blob`), preventing
+    ///   replay CPU amplification.
+    /// - Streams multi-chunk recipes directly into `Blake3Hasher` + `StreamingUtf8Validator` when
+    ///   not in `text_cache`, avoiding full-blob heap allocation.
+    /// - Enforces `MAX_EDGE_SYNC_LARGE_CHUNK_MERKLE_BYTES` (256 MiB) on non-SDK > 64 KiB single
+    ///   chunks without rejecting valid v1.12.0 SDK Merkle pages.
+    fn verify_merkle_node(
+        &mut self,
+        node_hash: Hash256,
+        parent: Option<Hash256>,
+        role: &str,
+        content_blob: Hash256,
+    ) -> EdgeSyncResult<Option<usize>> {
+        if self.verified_nodes.contains(&node_hash) {
+            return if let Some(&known_len) = self.verified_blob_lens.get(&content_blob) {
+                Ok(Some(known_len))
+            } else {
+                self.verify_utf8_blob(&content_blob)
+            };
+        }
+
+        // Fast path: if the node metadata is already stored and matches identically, verify caller
+        // access & UTF-8 on `content_blob` without re-hashing the content bytes.
+        if let Some(read) = self.stored
+            && let Some(meta_bytes) = read(&edge_merkle_node_key(node_hash))?
+            && let Some((dh, dp, dcb, drole)) = decode_edge_merkle_node_meta(&meta_bytes)
+            && dh == node_hash
+            && dp == parent
+            && dcb == content_blob
+            && drole == role
+        {
+            let Some(len) = self.verify_utf8_blob(&content_blob)? else {
+                return Ok(None);
+            };
+            self.verified_nodes.insert(node_hash);
+            return Ok(Some(len));
+        }
+
+        let known_before = self.verified_blob_lens.contains_key(&content_blob);
+        if known_before
+            && let Some(&known_len) = self.verified_blob_lens.get(&content_blob)
+        {
+            self.charge_large_chunk_merkle(&content_blob, role.len(), known_len)?;
+        }
+
+        // Cached in `text_cache`: hash directly in RAM.
+        if let Some(cached) = self.text_cache.get(&content_blob).cloned() {
+            if !known_before {
+                self.charge_large_chunk_merkle(&content_blob, role.len(), cached.len())?;
+            }
+            if crate::edge::compute_merkle_node_hash(parent.map(|p| p.0), role, cached.as_bytes())
+                != node_hash.0
+            {
+                return Err((
+                    400,
+                    format!(
+                        "edge sync Merkle node '{}' hash does not match parent/role/content",
+                        node_hash.to_hex()
+                    ),
+                ));
+            }
+            self.verified_blob_lens
+                .entry(content_blob)
+                .or_insert(cached.len());
+            self.verified_nodes.insert(node_hash);
+            return Ok(Some(cached.len()));
+        }
+
+        // Multi-chunk recipe not in `text_cache`: stream chunks directly into BLAKE3 + UTF-8
+        // validator in O(1) RAM (zero full-blob allocation).
+        let recipe_parts_opt = self
+            .recipes
+            .get(&content_blob)
+            .filter(|parts| parts.len() > 1)
+            .cloned();
+        if let Some(parts) = recipe_parts_opt {
+            if !self.verify_recipe_stream(&content_blob, &parts)? {
+                if self.stored.is_some() {
+                    return Err((
+                        400,
+                        format!(
+                            "edge sync Merkle node '{}' references missing content_blob '{}'",
+                            node_hash.to_hex(),
+                            content_blob.to_hex()
+                        ),
+                    ));
+                }
+                return Ok(None);
+            }
+            let total_len = *self
+                .verified_recipe_lens
+                .get(&content_blob)
+                .unwrap_or(&0usize);
+            let mut h = crate::crypto::blake3::Blake3Hasher::new();
+            h.update(b"TEDG-NODE\0");
+            if let Some(p) = parent {
+                h.update(&[1u8]);
+                h.update(&p.0);
+            } else {
+                h.update(&[0u8]);
+            }
+            h.update(&(role.len() as u32).to_le_bytes());
+            h.update(role.as_bytes());
+            h.update(&(total_len as u32).to_le_bytes());
+            let mut utf8 = StreamingUtf8Validator::new();
+            let cache_text = self.text_cache_bytes.saturating_add(total_len)
+                <= MAX_EDGE_SYNC_TEXT_CACHE_BYTES;
+            let mut assembled = if cache_text {
+                Vec::with_capacity(total_len)
+            } else {
+                Vec::new()
+            };
+            for ch in &parts {
+                let stored_arc;
+                let b: &[u8] = if let Some(&pushed) = self.chunks.get(ch) {
+                    pushed
+                } else if let Some(arc) = self.load_stored_chunk_cached(ch)? {
+                    stored_arc = arc;
+                    &stored_arc
+                } else {
+                    return Ok(None);
+                };
+                if !utf8.push(b) {
+                    return Err((
+                        400,
+                        format!(
+                            "edge sync blob '{}' is not UTF-8 text",
+                            content_blob.to_hex()
+                        ),
+                    ));
+                }
+                h.update(b);
+                if cache_text {
+                    assembled.extend_from_slice(b);
+                }
+            }
+            if !utf8.finish() {
+                return Err((
+                    400,
+                    format!(
+                        "edge sync blob '{}' is not UTF-8 text",
+                        content_blob.to_hex()
+                    ),
+                ));
+            }
+            if h.finalize() != node_hash.0 {
+                return Err((
+                    400,
+                    format!(
+                        "edge sync Merkle node '{}' hash does not match parent/role/content",
+                        node_hash.to_hex()
+                    ),
+                ));
+            }
+            self.verified_utf8_blobs.insert(content_blob);
+            self.verified_blob_lens.insert(content_blob, total_len);
+            if cache_text && let Ok(s) = String::from_utf8(assembled) {
+                let arc: std::sync::Arc<str> = std::sync::Arc::from(s);
+                self.text_cache_bytes += arc.len();
+                self.text_cache.insert(content_blob, arc);
+            }
+            self.verified_nodes.insert(node_hash);
+            return Ok(Some(total_len));
+        }
+
+        // Single-chunk or stored-recipe fallback: load via `get_text` and verify.
+        let Some(content) = self.get_text(&content_blob, true)? else {
+            return Ok(None);
+        };
+        if !known_before {
+            self.charge_large_chunk_merkle(&content_blob, role.len(), content.len())?;
+        }
+        if crate::edge::compute_merkle_node_hash(parent.map(|p| p.0), role, content.as_bytes())
+            != node_hash.0
+        {
+            return Err((
+                400,
+                format!(
+                    "edge sync Merkle node '{}' hash does not match parent/role/content",
+                    node_hash.to_hex()
+                ),
+            ));
+        }
+        self.verified_nodes.insert(node_hash);
+        Ok(Some(content.len()))
+    }
+
     /// Load or fetch node metadata for `h` (into `self.nodes`).
     fn load_node_meta(&mut self, h: Hash256) -> EdgeSyncResult<Option<EdgeSyncNodeMeta>> {
         if let Some(n) = self.nodes.get(&h).cloned() {
@@ -17581,22 +17891,26 @@ impl EdgeSyncBlobRefs<'_> {
     /// Verify a span's `prompt_head_hash` in O(unique unverified nodes) using an iterative walk
     /// and memoized verified chain depths & byte sizes (`<= 100_000`), verifying every unverified
     /// node's cryptographic hash and UTF-8 content once, or verifying a raw UTF-8 prompt blob when
-    /// not a Merkle node. Returns `(turns, estimated_materialized_bytes)`.
-    fn verify_prompt_head(&mut self, head: Hash256) -> EdgeSyncResult<(u32, usize)> {
+    /// not a Merkle node. Returns `(turns, estimated_materialized_bytes, large_single_chunk_bytes)`.
+    fn verify_prompt_head(&mut self, head: Hash256) -> EdgeSyncResult<(u32, usize, usize)> {
         if let Some(&cached) = self.verified_chain_depth.get(&head) {
             return Ok(cached);
         }
-        let mut stack: Vec<(Hash256, usize)> = Vec::new();
+        let mut stack: Vec<(Hash256, usize, usize)> = Vec::new();
         let mut visiting: std::collections::HashSet<Hash256> = std::collections::HashSet::new();
         let mut cur = Some(head);
         let mut is_merkle_chain = false;
         let mut base_depth: u32 = 0;
         let mut base_bytes: usize = 0;
+        let mut base_large_bytes: usize = 0;
 
         while let Some(h) = cur {
-            if let Some(&(cached_depth, cached_bytes)) = self.verified_chain_depth.get(&h) {
+            if let Some(&(cached_depth, cached_bytes, cached_large)) =
+                self.verified_chain_depth.get(&h)
+            {
                 base_depth = cached_depth;
                 base_bytes = cached_bytes;
+                base_large_bytes = cached_large;
                 break;
             }
             if !visiting.insert(h) || stack.len() >= 100_000 {
@@ -17607,45 +17921,33 @@ impl EdgeSyncBlobRefs<'_> {
             }
             if let Some((role, content_blob, parent)) = self.load_node_meta(h)? {
                 is_merkle_chain = true;
-                let content_len = if self.verified_nodes.insert(h) {
-                    if let Some(&known_len) = self.verified_blob_lens.get(&content_blob) {
-                        self.charge_merkle_hash(&content_blob, role.len(), known_len)?;
-                    }
-                    let known_before = self.verified_blob_lens.contains_key(&content_blob);
-                    let Some(content) = self.get_text(&content_blob, true)? else {
-                        return Ok((0, 0));
-                    };
-                    if !known_before {
-                        self.charge_merkle_hash(&content_blob, role.len(), content.len())?;
-                    }
-                    if crate::edge::compute_merkle_node_hash(
-                        parent.map(|p| p.0),
-                        &role,
-                        content.as_bytes(),
-                    ) != h.0
-                    {
-                        return Err((
-                            400,
-                            format!("edge sync Merkle node '{}' hash mismatch", h.to_hex()),
-                        ));
-                    }
-                    content.len()
-                } else if let Some(&known_len) = self.verified_blob_lens.get(&content_blob) {
-                    known_len
-                } else {
-                    self.verify_utf8_blob(&content_blob)?.unwrap_or(0)
+                let Some(content_len) =
+                    self.verify_merkle_node(h, parent, &role, content_blob)?
+                else {
+                    return Ok((0, 0, 0));
                 };
                 let turn_cost = role.len().saturating_add(content_len).saturating_add(128);
-                stack.push((h, turn_cost));
+                let turn_large = if self.is_large_single_chunk(&content_blob) {
+                    turn_cost
+                } else {
+                    0
+                };
+                stack.push((h, turn_cost, turn_large));
                 cur = parent;
                 continue;
             }
             if !is_merkle_chain {
                 if let Some(len) = self.verify_utf8_blob(&h)? {
-                    return Ok((1, len.saturating_add(132)));
+                    let cost = len.saturating_add(132);
+                    let large = if self.is_large_single_chunk(&h) {
+                        cost
+                    } else {
+                        0
+                    };
+                    return Ok((1, cost, large));
                 }
                 if self.stored.is_none() {
-                    return Ok((0, 0));
+                    return Ok((0, 0, 0));
                 }
             }
             if self.stored.is_some() {
@@ -17657,7 +17959,7 @@ impl EdgeSyncBlobRefs<'_> {
                     ),
                 ));
             }
-            return Ok((0, 0));
+            return Ok((0, 0, 0));
         }
 
         let total_depth = (base_depth as usize).saturating_add(stack.len());
@@ -17669,12 +17971,15 @@ impl EdgeSyncBlobRefs<'_> {
         }
         let mut depth = base_depth;
         let mut bytes = base_bytes;
-        for (h, turn_cost) in stack.into_iter().rev() {
+        let mut large_bytes = base_large_bytes;
+        for (h, turn_cost, turn_large) in stack.into_iter().rev() {
             depth += 1;
             bytes = bytes.saturating_add(turn_cost);
-            self.verified_chain_depth.insert(h, (depth, bytes));
+            large_bytes = large_bytes.saturating_add(turn_large);
+            self.verified_chain_depth
+                .insert(h, (depth, bytes, large_bytes));
         }
-        Ok((depth, bytes))
+        Ok((depth, bytes, large_bytes))
     }
 
     /// Materialize a span's `prompt_head_hash` as `Vec<ChatMessage>` under strict turn and byte
@@ -17788,19 +18093,19 @@ impl EdgeSyncBlobRefs<'_> {
 }
 
 /// Validate and verify all blob recipes, Merkle nodes, span blob/Merkle references, and memory
-/// `content_blob` references in O(unique items) memory and time. Enforces recipe verification
-/// (`MAX_EDGE_SYNC_TOTAL_RECIPE_BYTES` / `MAX_EDGE_SYNC_LARGE_CHUNK_RECIPE_BYTES`), Merkle node
-/// hashing (`MAX_EDGE_SYNC_TOTAL_MERKLE_BYTES` / `MAX_EDGE_SYNC_LARGE_CHUNK_MERKLE_BYTES`), and
-/// inline materialized (`MAX_EDGE_SYNC_INLINE_MATERIALIZED_BYTES`) budgets on both coordinators
-/// and nodes. When `budget_stateless_spans` is true (standalone stateless-S3 node only, never
-/// Multi-Raft replicated apply), also atomically charges expanded `output_blob`, `tool_args_blob`,
-/// `tool_result_blob`, and `prompt_head_hash` payloads/turns before any commit.
+/// `content_blob` references in O(unique items) memory and time. Enforces stored-blob / recipe
+/// verification budgets (`MAX_EDGE_SYNC_TOTAL_RECIPE_BYTES` / `MAX_EDGE_SYNC_LARGE_CHUNK_RECIPE_BYTES`)
+/// unconditionally across coordinators, local nodes, and level-2 replicas, plus tighter
+/// non-SDK `> 64 KiB` single-chunk caps (`MAX_EDGE_SYNC_LARGE_CHUNK_MERKLE_BYTES` /
+/// `MAX_EDGE_SYNC_LARGE_CHUNK_INLINE_BYTES`). SDK-sized (`<= 64 KiB` / FastCDC) inline payloads
+/// are never artificially refused and are streamed in bounded-RAM batches on node apply.
 fn verify_edge_sync_blob_refs(
     val: &JsonValue,
     chunks: &[(Hash256, Vec<u8>)],
     stored: Option<EdgeSyncStoredChunk<'_>>,
     collect_inline: bool,
     budget_stateless_spans: bool,
+    rls_preview_keys: &[String],
 ) -> EdgeSyncResult<EdgeSyncBlobResolution> {
     let mut refs = EdgeSyncBlobRefs::new(
         chunks.iter().map(|(h, b)| (*h, b.as_slice())).collect(),
@@ -17888,12 +18193,10 @@ fn verify_edge_sync_blob_refs(
         let node_entries: Vec<(Hash256, EdgeSyncNodeMeta)> =
             refs.nodes.iter().map(|(h, v)| (*h, v.clone())).collect();
         for (node_hash, (role, content_blob, parent)) in node_entries {
-            let is_new_node = refs.verified_nodes.insert(node_hash);
-            if is_new_node && let Some(&known_len) = refs.verified_blob_lens.get(&content_blob) {
-                refs.charge_merkle_hash(&content_blob, role.len(), known_len)?;
-            }
-            let known_before = refs.verified_blob_lens.contains_key(&content_blob);
-            let Some(content) = refs.get_text(&content_blob, true)? else {
+            if refs
+                .verify_merkle_node(node_hash, parent, &role, content_blob)?
+                .is_none()
+            {
                 return Err((
                     400,
                     format!(
@@ -17902,25 +18205,6 @@ fn verify_edge_sync_blob_refs(
                         content_blob.to_hex()
                     ),
                 ));
-            };
-            if is_new_node {
-                if !known_before {
-                    refs.charge_merkle_hash(&content_blob, role.len(), content.len())?;
-                }
-                if crate::edge::compute_merkle_node_hash(
-                    parent.map(|p| p.0),
-                    &role,
-                    content.as_bytes(),
-                ) != node_hash.0
-                {
-                    return Err((
-                        400,
-                        format!(
-                            "edge sync Merkle node '{}' hash does not match parent/role/content",
-                            node_hash.to_hex()
-                        ),
-                    ));
-                }
             }
             let Some(meta) = encode_edge_merkle_node_meta(node_hash, parent, content_blob, &role)
             else {
@@ -17941,7 +18225,11 @@ fn verify_edge_sync_blob_refs(
     let mut memory_content_blobs = Vec::new();
     let mut inline_texts: std::collections::HashMap<Hash256, std::sync::Arc<str>> =
         std::collections::HashMap::new();
+    let mut inline_texts_bytes: usize = 0;
     let mut inline_attrs: std::collections::HashMap<Hash256, BTreeMap<String, JsonValue>> =
+        std::collections::HashMap::new();
+    let mut inline_attrs_bytes: usize = 0;
+    let mut inline_attrs_preview: std::collections::HashMap<Hash256, BTreeMap<String, JsonValue>> =
         std::collections::HashMap::new();
     let JsonValue::Object(root) = val else {
         return Ok(EdgeSyncBlobResolution {
@@ -17954,6 +18242,7 @@ fn verify_edge_sync_blob_refs(
             memory_content_blobs,
             inline_texts,
             inline_attrs,
+            inline_attrs_preview,
         });
     };
     if let Some(JsonValue::Array(spans)) = root.get("spans") {
@@ -17976,30 +18265,44 @@ fn verify_edge_sync_blob_refs(
                 }
                 if let Some(h) = edge_sync_hash_from_map(m, ref_key)? {
                     if ref_key == "error_blob" {
-                        if collect_inline {
-                            if let Some(existing) = inline_texts.get(&h) {
-                                refs.charge_inline_materialized(existing.len())?;
-                                sref.error_blob = Some(h);
-                            } else if let Some(&known_len) = refs.verified_blob_lens.get(&h) {
-                                refs.charge_inline_materialized(known_len)?;
-                                if let Some(t) = refs.get_text(&h, true)? {
+                        let len_opt = if let Some(existing) = inline_texts.get(&h) {
+                            Some(existing.len())
+                        } else if collect_inline {
+                            if let Some(t) = refs.get_text(&h, false)? {
+                                let len = t.len();
+                                if inline_texts_bytes.saturating_add(len)
+                                    <= MAX_EDGE_SYNC_TEXT_CACHE_BYTES
+                                {
+                                    inline_texts_bytes += len;
                                     inline_texts.insert(h, t);
-                                    sref.error_blob = Some(h);
                                 }
-                            } else if let Some(t) = refs.get_text(&h, true)? {
-                                refs.charge_inline_materialized(t.len())?;
-                                inline_texts.insert(h, t);
-                                sref.error_blob = Some(h);
+                                Some(len)
+                            } else {
+                                None
                             }
-                        } else if let Some(len) = refs.verify_utf8_blob(&h)? {
-                            refs.charge_inline_materialized(len)?;
+                        } else {
+                            refs.verify_utf8_blob(&h)?
+                        };
+                        if let Some(len) = len_opt {
+                            if refs.is_large_single_chunk(&h) {
+                                refs.charge_large_chunk_inline(len)?;
+                            }
+                            if collect_inline {
+                                sref.error_blob = Some(h);
+                                sref.estimated_inline_bytes =
+                                    sref.estimated_inline_bytes.saturating_add(len);
+                            }
                         }
                     } else {
                         let verified_len = refs.verify_utf8_blob(&h)?;
                         if budget_stateless_spans
                             && let Some(len) = verified_len
                         {
-                            refs.charge_inline_materialized(len)?;
+                            if refs.is_large_single_chunk(&h) {
+                                refs.charge_large_chunk_inline(len)?;
+                            }
+                            sref.estimated_inline_bytes =
+                                sref.estimated_inline_bytes.saturating_add(len);
                         }
                         match ref_key {
                             "output_blob" => sref.output_blob = Some(h),
@@ -18017,44 +18320,59 @@ fn verify_edge_sync_blob_refs(
                 && let Some(h) = edge_sync_hash_from_map(m, "attrs_blob")?
             {
                 if let Some(&cost) = refs.verified_attrs_costs.get(&h) {
-                    refs.charge_inline_materialized(cost)?;
+                    if refs.is_large_single_chunk(&h) {
+                        refs.charge_large_chunk_inline(cost)?;
+                    }
                     if collect_inline {
                         sref.attrs_blob = Some(h);
+                        sref.estimated_inline_bytes =
+                            sref.estimated_inline_bytes.saturating_add(cost);
                     }
-                } else {
-                    if let Some(&known_len) = refs.verified_blob_lens.get(&h)
-                        && refs
-                            .total_inline_materialized_bytes
-                            .saturating_add(known_len)
-                            > MAX_EDGE_SYNC_INLINE_MATERIALIZED_BYTES
-                    {
-                        return Err((
-                            413,
-                            "edge sync inline materialized blobs exceed 512 MiB safety cap".into(),
-                        ));
-                    }
-                    if let Some(t) = refs.get_text(&h, true)? {
-                        match json::parse(&t) {
-                            Ok(attrs_val @ JsonValue::Object(_)) => {
-                                let cost = t.len().max(json::estimate_json_value_bytes(&attrs_val));
-                                refs.verified_attrs_costs.insert(h, cost);
-                                refs.charge_inline_materialized(cost)?;
-                                if collect_inline
-                                    && let JsonValue::Object(obj) = attrs_val
-                                {
-                                    inline_attrs.insert(h, obj);
-                                    sref.attrs_blob = Some(h);
+                } else if let Some(t) = refs.get_text(&h, false)? {
+                    match json::parse(&t) {
+                        Ok(attrs_val @ JsonValue::Object(_)) => {
+                            let cost = t.len().max(json::estimate_json_value_bytes(&attrs_val));
+                            refs.verified_attrs_costs.insert(h, cost);
+                            if refs.is_large_single_chunk(&h) {
+                                refs.charge_large_chunk_inline(cost)?;
+                            }
+                            if collect_inline
+                                && let JsonValue::Object(obj) = attrs_val
+                            {
+                                if !rls_preview_keys.is_empty() {
+                                    let mut preview = BTreeMap::new();
+                                    for (k, v) in &obj {
+                                        if k == crate::model::ids::ATTR_RLS_TENANT_SCOPE
+                                            || rls_preview_keys
+                                                .iter()
+                                                .any(|pk| k.eq_ignore_ascii_case(pk))
+                                        {
+                                            preview.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                    if !preview.is_empty() {
+                                        inline_attrs_preview.insert(h, preview);
+                                    }
                                 }
+                                if inline_attrs_bytes.saturating_add(cost)
+                                    <= MAX_EDGE_SYNC_TEXT_CACHE_BYTES
+                                {
+                                    inline_attrs_bytes += cost;
+                                    inline_attrs.insert(h, obj);
+                                }
+                                sref.attrs_blob = Some(h);
+                                sref.estimated_inline_bytes =
+                                    sref.estimated_inline_bytes.saturating_add(cost);
                             }
-                            _ => {
-                                return Err((
-                                    400,
-                                    format!(
-                                        "edge sync attrs_blob '{}' must contain a JSON object",
-                                        h.to_hex()
-                                    ),
-                                ));
-                            }
+                        }
+                        _ => {
+                            return Err((
+                                400,
+                                format!(
+                                    "edge sync attrs_blob '{}' must contain a JSON object",
+                                    h.to_hex()
+                                ),
+                            ));
                         }
                     }
                 }
@@ -18072,10 +18390,17 @@ fn verify_edge_sync_blob_refs(
                 && !has_inline_input
                 && let Some(head) = edge_sync_hash_from_map(m, "prompt_head_hash")?
             {
-                let (chain_turns, chain_bytes) = refs.verify_prompt_head(head)?;
+                let (chain_turns, chain_bytes, chain_large_bytes) =
+                    refs.verify_prompt_head(head)?;
                 if budget_stateless_spans {
-                    refs.charge_stateless_turns(chain_turns as usize)?;
-                    refs.charge_inline_materialized(chain_bytes)?;
+                    if chain_large_bytes > 0 {
+                        refs.charge_large_chunk_inline(chain_large_bytes)?;
+                    }
+                    sref.estimated_inline_bytes =
+                        sref.estimated_inline_bytes.saturating_add(chain_bytes);
+                    sref.estimated_stateless_turns = sref
+                        .estimated_stateless_turns
+                        .saturating_add(chain_turns as usize);
                 }
                 sref.prompt_head = Some(head);
             }
@@ -18092,23 +18417,30 @@ fn verify_edge_sync_blob_refs(
                     .is_some_and(|c| !matches!(c, JsonValue::Null))
                 && let Some(h) = edge_sync_hash_from_map(m, "content_blob")?
             {
-                if collect_inline {
-                    if let Some(existing) = inline_texts.get(&h) {
-                        refs.charge_inline_materialized(existing.len())?;
-                        mref = Some(h);
-                    } else if let Some(&known_len) = refs.verified_blob_lens.get(&h) {
-                        refs.charge_inline_materialized(known_len)?;
-                        if let Some(t) = refs.get_text(&h, true)? {
+                let len_opt = if let Some(existing) = inline_texts.get(&h) {
+                    Some(existing.len())
+                } else if collect_inline {
+                    if let Some(t) = refs.get_text(&h, false)? {
+                        let len = t.len();
+                        if inline_texts_bytes.saturating_add(len) <= MAX_EDGE_SYNC_TEXT_CACHE_BYTES
+                        {
+                            inline_texts_bytes += len;
                             inline_texts.insert(h, t);
-                            mref = Some(h);
                         }
-                    } else if let Some(t) = refs.get_text(&h, true)? {
-                        refs.charge_inline_materialized(t.len())?;
-                        inline_texts.insert(h, t);
+                        Some(len)
+                    } else {
+                        None
+                    }
+                } else {
+                    refs.verify_utf8_blob(&h)?
+                };
+                if let Some(len) = len_opt {
+                    if refs.is_large_single_chunk(&h) {
+                        refs.charge_large_chunk_inline(len)?;
+                    }
+                    if collect_inline {
                         mref = Some(h);
                     }
-                } else if let Some(len) = refs.verify_utf8_blob(&h)? {
-                    refs.charge_inline_materialized(len)?;
                 }
             }
             memory_content_blobs.push(mref);
@@ -18124,6 +18456,7 @@ fn verify_edge_sync_blob_refs(
         memory_content_blobs,
         inline_texts,
         inline_attrs,
+        inline_attrs_preview,
     })
 }
 
@@ -18405,7 +18738,7 @@ pub(crate) fn resolve_edge_sync_push_for_coordinator(
         None => Vec::new(),
     };
     let resolution =
-        verify_edge_sync_blob_refs(val, &verified_chunks, Some(read_stored), false, false)?;
+        verify_edge_sync_blob_refs(val, &verified_chunks, Some(read_stored), false, false, &[])?;
     if let JsonValue::Object(map) = val {
         map.remove("blobs");
         map.remove("merkle_nodes");
@@ -18722,7 +19055,7 @@ pub(crate) fn validate_edge_sync_push_body_for_level(
         None => Vec::new(),
     };
     if resolve_blobs {
-        verify_edge_sync_blob_refs(val, &verified_chunks, None, false, false)?;
+        verify_edge_sync_blob_refs(val, &verified_chunks, None, false, false, &[])?;
     }
 
     if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
@@ -18827,19 +19160,34 @@ fn edge_sync_chunk_owner(
 /// different rows. A body that is not JSON is left to apply, which rejects it on every replica.
 /// Returns whether the push's chunks have an owner; the caller then marks the entry in the Raft
 /// log envelope, and apply records the chunks under that user only for a marked entry.
-pub(crate) fn check_replicated_edge_sync_owner(
+pub(crate) fn check_replicated_edge_sync_owner_for_level(
     body: &[u8],
     principal: &AuthenticatedPrincipal,
+    resolve_blobs: bool,
 ) -> std::result::Result<bool, (u16, String)> {
     let Some(val) = std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok()) else {
         return Ok(false);
     };
     let pushes_chunks = val.get("mode").and_then(|v| v.as_str()) == Some("push")
-        && edge_sync_body_pushes_chunk_data(&val);
+        && if resolve_blobs {
+            edge_sync_body_pushes_chunk_data(&val)
+        } else {
+            val.get("chunks")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| !arr.is_empty())
+        };
     if !pushes_chunks {
         return Ok(false);
     }
     Ok(edge_sync_chunk_owner(&val, principal)?.is_some())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn check_replicated_edge_sync_owner(
+    body: &[u8],
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<bool, (u16, String)> {
+    check_replicated_edge_sync_owner_for_level(body, principal, true)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -18857,6 +19205,12 @@ fn handle_edge_sync_push_with_compat(
     principal: &AuthenticatedPrincipal,
     legacy_coord_compat: bool,
 ) -> HttpResponse {
+    if applying_replicated_write() && db.stateless_s3().is_some() {
+        return HttpResponse::error_json(
+            500,
+            "stateless-S3 mode is not supported on Multi-Raft replicas",
+        );
+    }
     // Replicated Multi-Raft apply below `LEVEL_EDGE_SYNC_BLOB_RESOLUTION`, and forwarded pushes
     // from an earlier Raft-control-plane coordinator (`legacy_coord_compat`), preserve earlier
     // release behaviour so mixed-version clusters never diverge or return cross-shard 400s.
@@ -18948,16 +19302,44 @@ fn handle_edge_sync_push_with_compat(
         guard.merkle.read_handle()
     };
 
+    // Collect the small set of span RLS policy column names and builtin extension column names
+    // so Phase 2 can validate EVERY span atomically in O(unique blobs) RAM without cloning large
+    // `attrs_blob` objects onto all 10,000 spans at once.
+    let mut rls_preview_keys: Vec<String> = Vec::new();
+    if resolve_blobs {
+        if !principal.is_superuser
+            && let Ok(policies) =
+                db.resolve_span_write_rls_policies(principal.resolved_role.as_deref())
+        {
+            for pol in policies {
+                let c = pol.filter_column.trim().to_ascii_lowercase();
+                if !c.is_empty() && !rls_preview_keys.contains(&c) {
+                    rls_preview_keys.push(c);
+                }
+            }
+        }
+        for ext in db.builtin_table_extensions("spans") {
+            let c = ext.name.to_ascii_lowercase();
+            if !c.is_empty() && !rls_preview_keys.contains(&c) {
+                rls_preview_keys.push(c);
+            }
+        }
+    }
+
     // Phase 1b: Atomically verify ALL `*_blob`, `prompt_head_hash`, and `content_blob` references
     // from pushed chunks or caller-readable stored chunks in O(unique items) BEFORE acknowledging
     // or persisting any chunks, spans, or memories!
-    let standalone_stateless_s3 = db.stateless_s3().is_some() && !applying_replicated_write();
+    let standalone_stateless_s3 = db.stateless_s3().is_some();
     let mut deferred_span_refs: Vec<EdgeSyncSpanDeferredRefs> = Vec::new();
     let mut deferred_memory_content_blobs: Vec<Option<Hash256>> = Vec::new();
     let mut resolved_inline_texts: std::collections::HashMap<Hash256, std::sync::Arc<str>> =
         std::collections::HashMap::new();
     let mut resolved_inline_attrs: std::collections::HashMap<Hash256, BTreeMap<String, JsonValue>> =
         std::collections::HashMap::new();
+    let mut resolved_inline_attrs_preview: std::collections::HashMap<
+        Hash256,
+        BTreeMap<String, JsonValue>,
+    > = std::collections::HashMap::new();
     let mut resolved_recipes: std::collections::HashMap<Hash256, Vec<Hash256>> =
         std::collections::HashMap::new();
     let mut resolved_nodes: std::collections::HashMap<Hash256, EdgeSyncNodeMeta> =
@@ -18981,6 +19363,7 @@ fn handle_edge_sync_push_with_compat(
             Some(stored_ref),
             true,
             standalone_stateless_s3,
+            &rls_preview_keys,
         ) {
             Ok(res) => {
                 derived_chunks.extend(res.derived_chunks);
@@ -18988,6 +19371,7 @@ fn handle_edge_sync_push_with_compat(
                 deferred_memory_content_blobs = res.memory_content_blobs;
                 resolved_inline_texts = res.inline_texts;
                 resolved_inline_attrs = res.inline_attrs;
+                resolved_inline_attrs_preview = res.inline_attrs_preview;
                 resolved_recipes = res.all_recipes;
                 resolved_nodes = res.all_nodes;
             }
@@ -18996,36 +19380,32 @@ fn handle_edge_sync_push_with_compat(
     }
 
     // Phase 2: Parse & strictly enforce tenant RLS scope on ALL spans BEFORE committing!
+    // Only RLS policy / builtin-extension preview keys from `attrs_blob` are attached here so
+    // peak Phase 2 RAM stays O(unique blobs), while full `error_blob` / `attrs_blob` hydration
+    // streams in bounded 16 MiB batches in Phase 4.
     let mut spans: Vec<Span> = Vec::new();
-    let mut repair_candidate_indices: Vec<usize> = Vec::new();
+    let mut repair_candidate_flags: Vec<bool> = Vec::new();
     if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
         spans.reserve(arr.len());
+        repair_candidate_flags.reserve(arr.len());
         for (idx, item) in arr.iter().enumerate() {
             let norm = normalize_edge_sync_span_json(item);
             match Span::from_json(&norm) {
                 Ok(mut sp) => {
-                    if let Some(sref) = deferred_span_refs.get(idx) {
-                        if let Some(h) = sref.error_blob
-                            && let Some(t) = resolved_inline_texts.get(&h)
-                        {
-                            sp.status_message = t.to_string();
-                        }
-                        if let Some(h) = sref.attrs_blob
-                            && let Some(edge_attrs) = resolved_inline_attrs.get(&h)
-                        {
-                            for (k, v) in edge_attrs {
-                                if !crate::model::ids::is_internal_raw_id_attr(k) {
-                                    sp.attributes
-                                        .entry(k.clone())
-                                        .or_insert_with(|| v.clone());
-                                }
+                    if let Some(sref) = deferred_span_refs.get(idx)
+                        && let Some(h) = sref.attrs_blob
+                        && let Some(preview) = resolved_inline_attrs_preview.get(&h)
+                    {
+                        for (k, v) in preview {
+                            if !crate::model::ids::is_internal_raw_id_attr(k) {
+                                sp.attributes
+                                    .entry(k.clone())
+                                    .or_insert_with(|| v.clone());
                             }
                         }
                     }
                     apply_span_builtin_extensions(db, &norm, &mut sp);
-                    if resolve_blobs && span_has_any_blob_ref(item) {
-                        repair_candidate_indices.push(idx);
-                    }
+                    repair_candidate_flags.push(resolve_blobs && span_has_any_blob_ref(item));
                     spans.push(sp);
                 }
                 Err(e) => return HttpResponse::error_json(400, &format!("invalid span: {e}")),
@@ -19035,9 +19415,10 @@ fn handle_edge_sync_push_with_compat(
             return HttpResponse::error_json(403, &msg);
         }
     }
-    drop(resolved_inline_attrs);
+    drop(resolved_inline_attrs_preview);
 
     // Phase 3: Parse & strictly enforce tenant RLS scope on ALL memories BEFORE committing!
+    // Keep `content_blob` hydration deferred to the Phase 4 per-memory commit loop (O(1) RAM).
     let mut memories: Vec<MemoryRecord> = Vec::new();
     if let Some(arr) = val.get("memories").and_then(|v| v.as_array()) {
         if !resolve_blobs {
@@ -19076,14 +19457,7 @@ fn handle_edge_sync_push_with_compat(
                 m.insert("content".into(), JsonValue::String(String::new()));
             }
             match MemoryRecord::from_json(&norm) {
-                Ok(mut mem) => {
-                    if let Some(h) = deferred_content_hash
-                        && let Some(t) = resolved_inline_texts.get(&h)
-                    {
-                        mem.content = t.to_string();
-                    }
-                    memories.push(mem);
-                }
+                Ok(mem) => memories.push(mem),
                 Err(e) => return HttpResponse::error_json(400, &format!("invalid memory: {e}")),
             }
         }
@@ -19115,16 +19489,13 @@ fn handle_edge_sync_push_with_compat(
         }
     }
 
-    // Free deduplicated inline texts before committing.
-    drop(resolved_inline_texts);
-
     let can_store_derived =
         resolve_blobs && !derived_chunks.is_empty() && principal_can_upload(db, principal, "blobs");
     let has_chunks_to_store = !verified_chunks.is_empty() || can_store_derived;
     let chunk_owner = if !has_chunks_to_store {
         None
     } else if applying_replicated_write() {
-        // The shard leader ran this check before the log (`check_replicated_edge_sync_owner`).
+        // The shard leader ran this check before the log (`check_replicated_edge_sync_owner_for_level`).
         // Apply never refuses over the owner: an earlier release stores the push without the
         // check. The chunks (including derived blob/Merkle metadata) are recorded under a user
         // only for an entry the leader marked in the Raft log envelope, which an earlier leader
@@ -19145,14 +19516,16 @@ fn handle_edge_sync_push_with_compat(
     // Phase 4: Commit verified chunks (deduped against MerkleDagStore), spans, and memories!
     let mut deduped_chunks: usize = 0;
     let mut ingested_chunks: usize = 0;
-    let pushed_chunk_map: std::collections::HashMap<Hash256, Vec<u8>> = if resolve_blobs
-        && deferred_span_refs.iter().any(|r| {
+    let needs_phase4_reader = resolve_blobs
+        && (deferred_span_refs.iter().any(|r| {
             r.output_blob.is_some()
                 || r.tool_args_blob.is_some()
                 || r.tool_result_blob.is_some()
                 || r.prompt_head.is_some()
-        })
-    {
+                || r.error_blob.is_some()
+                || r.attrs_blob.is_some()
+        }) || deferred_memory_content_blobs.iter().any(|m| m.is_some()));
+    let pushed_chunk_map: std::collections::HashMap<Hash256, Vec<u8>> = if needs_phase4_reader {
         verified_chunks.iter().cloned().collect()
     } else {
         std::collections::HashMap::new()
@@ -19248,11 +19621,28 @@ fn handle_edge_sync_push_with_compat(
         }
     }
 
-    // Phase 4b: Attach resolved span blobs & Merkle prompt chains in O(unique items) memory and
-    // time. On local storage (`stateless_s3().is_none()`), intern each unique blob and each unique
-    // Merkle node directly into `db.merkle` once so 10,000 spans sharing deep chains or 586 MiB of
-    // distinct blobs never materialize quadratic copies in RAM.
-    let has_deferred_span_refs = resolve_blobs
+    let read_after_commit = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+        if let Some(b) = pushed_chunk_map.get(h) {
+            return Ok(Some(b.clone()));
+        }
+        match merkle_handle.read_blob_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(crate::error::DbError::NotFound(_)) => Ok(None),
+            Err(e) => Err((e.http_status(), e.to_string())),
+        }
+    };
+    let stored_after_commit_ref: EdgeSyncStoredChunk<'_> = &read_after_commit;
+    let mut phase4_reader = EdgeSyncBlobRefs::new(
+        std::collections::HashMap::new(),
+        resolved_recipes,
+        resolved_nodes,
+        Some(stored_after_commit_ref),
+    );
+
+    // Phase 4b (local storage): Intern each unique output/tool blob and Merkle prompt node ONCE
+    // into `db.merkle` in O(unique items) memory and time before streaming span batches.
+    let has_deferred_merkle_span_refs = resolve_blobs
+        && !standalone_stateless_s3
         && !spans.is_empty()
         && deferred_span_refs.iter().any(|r| {
             r.output_blob.is_some()
@@ -19260,131 +19650,217 @@ fn handle_edge_sync_push_with_compat(
                 || r.tool_result_blob.is_some()
                 || r.prompt_head.is_some()
         });
-    if has_deferred_span_refs {
+    if has_deferred_merkle_span_refs {
         let pii_enabled = db.is_pii_redaction_enabled();
-        let read_after_commit = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
-            if let Some(b) = pushed_chunk_map.get(h) {
-                return Ok(Some(b.clone()));
-            }
-            match merkle_handle.read_blob_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(crate::error::DbError::NotFound(_)) => Ok(None),
-                Err(e) => Err((e.http_status(), e.to_string())),
-            }
+        let mut guard = match db.merkle_write_lock() {
+            Ok(guard) => guard,
+            Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
         };
-        let stored_ref: EdgeSyncStoredChunk<'_> = &read_after_commit;
-        let mut reader = EdgeSyncBlobRefs::new(
-            std::collections::HashMap::new(),
-            resolved_recipes,
-            resolved_nodes,
-            Some(stored_ref),
-        );
-
-        if standalone_stateless_s3 {
-            // Standalone stateless-S3 mode materializes span payloads inline for S3 micro-segments
-            // under strict byte and turn budgets (already checked atomically in Phase 1b).
-            // Replicated Multi-Raft apply NEVER enters this branch, ensuring identical O(unique)
-            // Merkle interning and outcomes across all level-2 replicas regardless of local flags.
-            if let Err((code, msg)) = apply_deferred_span_refs_stateless(
-                &mut reader,
-                &deferred_span_refs,
-                &mut spans,
-                MAX_EDGE_SYNC_INLINE_MATERIALIZED_BYTES,
-                MAX_EDGE_SYNC_STATELESS_MATERIALIZED_TURNS,
-            ) {
-                return HttpResponse::error_json(code, &msg);
-            }
-        } else {
-            let mut guard = match db.merkle_write_lock() {
-                Ok(guard) => guard,
-                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
-            };
-            let pii_redactions_added = match apply_deferred_span_refs_local(
-                &mut reader,
-                &deferred_span_refs,
-                &mut spans,
-                &mut guard.merkle,
-                pii_enabled,
-            ) {
-                Ok(added) => added,
-                Err((code, msg)) => return HttpResponse::error_json(code, &msg),
-            };
-            if let Err(e) = guard.merkle.flush_batch(false) {
-                return HttpResponse::error_json(500, &e.to_string());
-            }
-            if guard.config.wal_sync_mode == crate::storage::wal::SyncMode::Always
-                && let Err(e) = guard.merkle.sync()
-            {
-                return HttpResponse::error_json(500, &e.to_string());
-            }
-            if pii_redactions_added > 0 {
-                guard.pii_redactions_total += pii_redactions_added;
-            }
+        let pii_redactions_added = match apply_deferred_span_refs_local(
+            &mut phase4_reader,
+            &deferred_span_refs,
+            &mut spans,
+            &mut guard.merkle,
+            pii_enabled,
+        ) {
+            Ok(added) => added,
+            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        };
+        if let Err(e) = guard.merkle.flush_batch(false) {
+            return HttpResponse::error_json(500, &e.to_string());
+        }
+        if guard.config.wal_sync_mode == crate::storage::wal::SyncMode::Always
+            && let Err(e) = guard.merkle.sync()
+        {
+            return HttpResponse::error_json(500, &e.to_string());
+        }
+        if pii_redactions_added > 0 {
+            guard.pii_redactions_total += pii_redactions_added;
         }
     }
 
-    // Identify earlier equal-version empty-payload spans that can be repaired in place WITHOUT
-    // synthesizing a higher `_version` (so a stale edge re-push can never overwrite a newer
-    // server version or non-empty server content).
-    let mut repair_keys: std::collections::HashSet<crate::model::span::SpanLwwKey> =
-        std::collections::HashSet::new();
-    if resolve_blobs && !repair_candidate_indices.is_empty() {
-        let mut trace_cache: std::collections::HashMap<
-            TraceId,
-            std::collections::HashMap<crate::model::span::SpanLwwKey, Span>,
-        > = std::collections::HashMap::new();
-        for &idx in &repair_candidate_indices {
-            if spans[idx].span_id.is_zero() || spans[idx].is_lww_deleted() {
-                continue;
-            }
-            let trace_id = spans[idx].trace_id;
-            let key = spans[idx].lww_key();
-            let existing_by_key = trace_cache.entry(trace_id).or_insert_with(|| {
-                let mut by_key: std::collections::HashMap<crate::model::span::SpanLwwKey, Span> =
-                    std::collections::HashMap::new();
-                for sp in db.get_trace_spans(&trace_id).unwrap_or_default() {
-                    let k = sp.lww_key();
-                    let replace = by_key
-                        .get(&k)
-                        .is_none_or(|cur| sp.lww_version() >= cur.lww_version());
-                    if replace {
-                        by_key.insert(k, sp);
-                    }
-                }
-                by_key
-            });
-            if let Some(ex) = existing_by_key.get(&key)
-                && existing_span_is_empty_payload_repair_target(ex, &spans[idx])
-            {
-                merge_empty_payload_repair_fields(ex, &mut spans[idx]);
-                repair_keys.insert(key);
-            }
-        }
-    }
-
+    // Phase 4c: Stream span hydration (`error_blob`, `attrs_blob`, and on standalone stateless-S3
+    // `output_blob`/`tool_*`/`prompt_head_hash`) in bounded-RAM batches (`<= 16 MiB` and
+    // `<= 16,384` materialized turns per batch), ingesting and dropping each batch immediately.
     let edge_role = if principal.is_superuser {
         None
     } else {
         principal.resolved_role.as_deref()
     };
-    let ingested_spans = if spans.is_empty() {
-        0
-    } else if repair_keys.is_empty() {
-        match db.ingest_spans_dedup_as_role(spans, edge_role) {
-            Ok(ids) => ids.len(),
-            Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+    let mut ingested_spans: usize = 0;
+    if !spans.is_empty() {
+        let total_spans = spans.len();
+        let mut span_iter = spans.into_iter();
+        let mut cursor = 0usize;
+        while cursor < total_spans {
+            let mut batch_end = cursor;
+            let mut batch_bytes = 0usize;
+            let mut batch_turns = 0usize;
+            while batch_end < total_spans {
+                let (sb, st) = deferred_span_refs
+                    .get(batch_end)
+                    .map(|r| (r.estimated_inline_bytes, r.estimated_stateless_turns))
+                    .unwrap_or((0, 0));
+                if batch_end > cursor
+                    && (batch_bytes.saturating_add(sb) > MAX_EDGE_SYNC_STREAM_BATCH_BYTES
+                        || batch_turns.saturating_add(st) > MAX_EDGE_SYNC_STREAM_BATCH_TURNS)
+                {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(sb);
+                batch_turns = batch_turns.saturating_add(st);
+                batch_end += 1;
+            }
+            let batch_len = batch_end - cursor;
+            let mut batch_spans: Vec<Span> = span_iter.by_ref().take(batch_len).collect();
+            let batch_refs = if resolve_blobs && cursor < deferred_span_refs.len() {
+                &deferred_span_refs[cursor..batch_end.min(deferred_span_refs.len())]
+            } else {
+                &[]
+            };
+
+            if resolve_blobs && !batch_refs.is_empty() {
+                for (sp, sref) in batch_spans.iter_mut().zip(batch_refs.iter()) {
+                    if let Some(h) = sref.error_blob {
+                        if let Some(t) = resolved_inline_texts.get(&h) {
+                            sp.status_message = t.to_string();
+                        } else {
+                            match phase4_reader.get_text(&h, true) {
+                                Ok(Some(t)) => sp.status_message = t.to_string(),
+                                Ok(None) => {}
+                                Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+                            }
+                        }
+                    }
+                    if let Some(h) = sref.attrs_blob {
+                        if let Some(edge_attrs) = resolved_inline_attrs.get(&h) {
+                            for (k, v) in edge_attrs {
+                                if !crate::model::ids::is_internal_raw_id_attr(k)
+                                    && k != crate::model::ids::ATTR_RLS_TENANT_SCOPE
+                                {
+                                    sp.attributes
+                                        .entry(k.clone())
+                                        .or_insert_with(|| v.clone());
+                                }
+                            }
+                        } else {
+                            match phase4_reader.get_text(&h, true) {
+                                Ok(Some(t)) => {
+                                    if let Ok(JsonValue::Object(edge_attrs)) = json::parse(&t) {
+                                        for (k, v) in edge_attrs {
+                                            if !crate::model::ids::is_internal_raw_id_attr(&k)
+                                                && k != crate::model::ids::ATTR_RLS_TENANT_SCOPE
+                                            {
+                                                sp.attributes.entry(k).or_insert(v);
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+                            }
+                        }
+                    }
+                }
+                if standalone_stateless_s3
+                    && batch_refs.iter().any(|r| {
+                        r.output_blob.is_some()
+                            || r.tool_args_blob.is_some()
+                            || r.tool_result_blob.is_some()
+                            || r.prompt_head.is_some()
+                    })
+                    && let Err((code, msg)) = apply_deferred_span_refs_stateless(
+                        &mut phase4_reader,
+                        batch_refs,
+                        &mut batch_spans,
+                        usize::MAX,
+                        usize::MAX,
+                    )
+                {
+                    return HttpResponse::error_json(code, &msg);
+                }
+            }
+
+            // Identify earlier equal-version empty-payload spans in this batch that can be
+            // repaired in place WITHOUT synthesizing a higher `_version`.
+            let mut repair_keys: std::collections::HashSet<crate::model::span::SpanLwwKey> =
+                std::collections::HashSet::new();
+            if resolve_blobs {
+                let mut trace_cache: std::collections::HashMap<
+                    TraceId,
+                    std::collections::HashMap<crate::model::span::SpanLwwKey, Span>,
+                > = std::collections::HashMap::new();
+                for (local_idx, sp) in batch_spans.iter_mut().enumerate() {
+                    if !repair_candidate_flags
+                        .get(cursor + local_idx)
+                        .copied()
+                        .unwrap_or(false)
+                        || sp.span_id.is_zero()
+                        || sp.is_lww_deleted()
+                    {
+                        continue;
+                    }
+                    let trace_id = sp.trace_id;
+                    let key = sp.lww_key();
+                    let existing_by_key = trace_cache.entry(trace_id).or_insert_with(|| {
+                        let mut by_key: std::collections::HashMap<
+                            crate::model::span::SpanLwwKey,
+                            Span,
+                        > = std::collections::HashMap::new();
+                        for ex_sp in db.get_trace_spans(&trace_id).unwrap_or_default() {
+                            let k = ex_sp.lww_key();
+                            let replace = by_key
+                                .get(&k)
+                                .is_none_or(|cur| ex_sp.lww_version() >= cur.lww_version());
+                            if replace {
+                                by_key.insert(k, ex_sp);
+                            }
+                        }
+                        by_key
+                    });
+                    if let Some(ex) = existing_by_key.get(&key)
+                        && existing_span_is_empty_payload_repair_target(ex, sp)
+                    {
+                        merge_empty_payload_repair_fields(ex, sp);
+                        repair_keys.insert(key);
+                    }
+                }
+            }
+
+            let batch_ingested = if repair_keys.is_empty() {
+                match db.ingest_spans_dedup_as_role(batch_spans, edge_role) {
+                    Ok(ids) => ids.len(),
+                    Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+                }
+            } else {
+                match db.ingest_spans_edge_sync_as_role(batch_spans, &repair_keys, edge_role) {
+                    Ok(ids) => ids.len(),
+                    Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+                }
+            };
+            ingested_spans += batch_ingested;
+            cursor = batch_end;
         }
-    } else {
-        match db.ingest_spans_edge_sync_as_role(spans, &repair_keys, edge_role) {
-            Ok(ids) => ids.len(),
-            Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
-        }
-    };
+    }
+    drop(resolved_inline_attrs);
 
     let mut ingested_memories: usize = 0;
     if !memories.is_empty() {
+        let mut resolve_mem_content = |idx: usize, mem: &mut MemoryRecord| -> EdgeSyncResult<()> {
+            if let Some(h) = deferred_memory_content_blobs.get(idx).copied().flatten() {
+                if let Some(t) = resolved_inline_texts.get(&h) {
+                    mem.content = t.to_string();
+                } else if let Some(t) = phase4_reader.get_text(&h, true)? {
+                    mem.content = t.to_string();
+                }
+            }
+            Ok(())
+        };
         if principal.is_admin {
-            for mem in memories {
+            for (idx, mut mem) in memories.into_iter().enumerate() {
+                if let Err((code, msg)) = resolve_mem_content(idx, &mut mem) {
+                    return HttpResponse::error_json(code, &msg);
+                }
                 if let Err(e) = db.put_memory(mem) {
                     return HttpResponse::error_json(e.http_status(), &e.to_string());
                 }
@@ -19413,7 +19889,10 @@ fn handle_edge_sync_push_with_compat(
                 }
             }
             guard.data_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            for mem in memories {
+            for (idx, mut mem) in memories.into_iter().enumerate() {
+                if let Err((code, msg)) = resolve_mem_content(idx, &mut mem) {
+                    return HttpResponse::error_json(code, &msg);
+                }
                 if let Err(e) = guard
                     .wal
                     .append(crate::storage::wal::WalRecordType::Memory, &mem.encode_bin())
@@ -29663,8 +30142,8 @@ mod route_fence_http_tests {
                     &mut reader_stateless,
                     std::slice::from_ref(sref),
                     &mut spans_stateless,
-                    MAX_EDGE_SYNC_INLINE_MATERIALIZED_BYTES,
-                    MAX_EDGE_SYNC_STATELESS_MATERIALIZED_TURNS,
+                    MAX_EDGE_SYNC_LARGE_CHUNK_INLINE_BYTES,
+                    200_000,
                 );
 
                 let mut reader_local = EdgeSyncBlobRefs::new(
@@ -29766,7 +30245,7 @@ mod route_fence_http_tests {
             &mut reader2,
             &refs2,
             &mut spans2,
-            MAX_EDGE_SYNC_INLINE_MATERIALIZED_BYTES,
+            MAX_EDGE_SYNC_LARGE_CHUNK_INLINE_BYTES,
             1_200, // 500 turns * 3 spans = 1,500 > 1,200 -> 413
         )
         .unwrap_err();
