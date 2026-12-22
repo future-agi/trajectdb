@@ -1,6 +1,6 @@
 # WAL or flush errors
 
-The [chart rule](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/prometheusrule.yaml) uses `trajectdb_wal_errors_total` and `trajectdb_flush_errors_total`. Check that the target is still being scraped before interpreting a missing series.
+The [chart rule](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/prometheusrule.yaml) uses `trajectdb_wal_errors_total` and `trajectdb_flush_errors_total`. `trajectdb_wal_errors_total` counts both local WAL write/fsync errors and pre-WAL Merkle storage or I/O failures (including during LWW tombstone flushes). Check that the target is still being scraped before interpreting a missing series.
 
 ## Diagnose
 
