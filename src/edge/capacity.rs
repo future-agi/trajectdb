@@ -194,27 +194,18 @@ impl TrajectEdgeDb {
             && self.wal_bytes_since_checkpoint >= (threshold as u64).max(self.capacity.retry_at)
     }
 
-    #[inline(never)]
-    pub(super) fn admit_wal(&self, payload_len: usize) -> Result<()> {
-        let envelope = if self.is_encrypted() {
-            EDGE_WAL_ENC_FRAME_HEADER_BYTES + xchacha20::TAG_LEN
+    #[inline]
+    pub(super) fn wal_file_header_len(&self) -> usize {
+        if self.is_encrypted() || self.edge_format_level < EDGE_FORMAT_LEVEL_WAL_PAIRING {
+            5
         } else {
-            0
-        };
-        let added = payload_len
-            + EDGE_WAL_FRAME_HEADER_BYTES
-            + envelope
-            + if self.wal_bytes_since_checkpoint == 0 {
-                5
-            } else {
-                0
-            };
-        if self.wal_bytes_since_checkpoint.saturating_add(added as u64) > WAL_LIMIT as u64 {
-            return Err(too_large(
-                "edge store full: WAL limit reached, checkpoint before writing",
-            ));
+            5 + EDGE_WAL_PAIR_HEADER_BYTES
         }
-        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn admit_wal(&self, payload_len: usize) -> Result<()> {
+        self.admit_wal_batch(payload_len, 1)
     }
 
     /// [`Self::admit_wal`] for `frames` frames carrying `payload_bytes` in total, so a
@@ -230,7 +221,11 @@ impl TrajectEdgeDb {
             .saturating_add(
                 (frames as u64).saturating_mul((EDGE_WAL_FRAME_HEADER_BYTES + envelope) as u64),
             )
-            .saturating_add(if self.wal_bytes_since_checkpoint == 0 { 5 } else { 0 });
+            .saturating_add(if self.wal_bytes_since_checkpoint == 0 {
+                self.wal_file_header_len() as u64
+            } else {
+                0
+            });
         if self.wal_bytes_since_checkpoint.saturating_add(added) > WAL_LIMIT as u64 {
             return Err(too_large(
                 "edge store full: WAL limit reached, checkpoint before writing",
@@ -255,7 +250,7 @@ mod tests {
             db.set_wal_checkpoint_threshold(0);
             let mut control = db.clone();
             control.put_blob(b"small sample").unwrap();
-            let frame_len = control.export_wal_bytes().len() - 5;
+            let frame_len = control.export_wal_bytes().len() - control.wal_file_header_len();
             db.wal_bytes_since_checkpoint = (WAL_LIMIT - frame_len + 1) as u64;
             let err = db.put_blob(b"small sample").unwrap_err();
             assert!(err.to_string().contains("WAL limit"));
@@ -326,7 +321,7 @@ mod tests {
             );
             // 2 REMEMBER + 1 ADD_MEMORY_EDGE + 2 SYNC_MERKLE_NODE (TRA-45) + 1 INGEST_SPAN.
             assert_eq!(control.wal_stats().wal_seq, 6);
-            let batch_len = control.export_wal_bytes().len() - 5;
+            let batch_len = control.export_wal_bytes().len() - control.wal_file_header_len();
 
             // Room for the first frames but not for the whole batch.
             target.wal_bytes_since_checkpoint = (WAL_LIMIT - batch_len + 1) as u64;

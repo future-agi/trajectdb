@@ -2034,7 +2034,8 @@ impl CompiledRollupView {
                         st.buckets.remove(&prev.bucket_start_ns);
                     }
                 }
-            } else if in_ver == prev.version
+            } else if allow_equal_ver_replace
+                && in_ver == prev.version
                 && !prev.is_deleted
                 && where_reads_cost
                 && self.has_non_retractable_metric()
@@ -2047,7 +2048,9 @@ impl CompiledRollupView {
             {
                 // On a peer with the opposite `auto_cost_estimation` setting, `prev` may have
                 // matched the `cost_usd` WHERE filter and been retracted here; keep
-                // `stale_non_retractable` identical across replicas.
+                // `stale_non_retractable` identical across replicas. Gated on
+                // `allow_equal_ver_replace` so level-1 apply and level-1 open-time replay preserve
+                // exact v1.12.0/dev behavior.
                 st.stale_non_retractable = true;
             }
         }

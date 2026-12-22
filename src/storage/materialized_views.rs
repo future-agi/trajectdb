@@ -490,35 +490,381 @@ impl MvFilter {
         }
     }
 
-    /// Static non-short-circuiting check of whether any predicate in this `WHERE` filter reads
-    /// `cost_usd` (or `cost`). Evaluates every leaf expression against a default `SpanAccessor`
-    /// wrapped in [`CostReadProbeRowAccessor`] so short-circuiting and row values never affect
-    /// the result across replicas.
-    fn reads_cost_usd(&self) -> bool {
-        let dummy = Span::default();
-        let base = SpanAccessor(&dummy);
-        fn visit(filter: &MvFilter, base: &SpanAccessor<'_>) -> bool {
-            let probe = CostReadProbeRowAccessor::new(base);
-            match filter {
-                MvFilter::IsNotNull(f)
-                | MvFilter::IsNotEmpty(f)
-                | MvFilter::Equals { field: f, .. }
-                | MvFilter::NotEquals { field: f, .. }
-                | MvFilter::GreaterThan { field: f, .. }
-                | MvFilter::GreaterOrEqual { field: f, .. }
-                | MvFilter::LessThan { field: f, .. }
-                | MvFilter::LessOrEqual { field: f, .. } => {
-                    let _ = eval_mv_expr(f, &probe);
-                    probe.read_cost()
+    /// True static recursive AST check of whether any predicate or nested expression in this
+    /// filter references `cost_usd` (or `cost`). Inspects every branch of `if(...)`, `CASE`,
+    /// `coalesce(...)`/`ifNull(...)`, `CAST(...)`, `IN`, `BETWEEN`, binary/unary operators, and
+    /// function arguments without short-circuiting or evaluating against a dummy span.
+    pub(crate) fn reads_cost_usd(&self) -> bool {
+        match self {
+            MvFilter::IsNotNull(f)
+            | MvFilter::IsNotEmpty(f)
+            | MvFilter::Equals { field: f, .. }
+            | MvFilter::NotEquals { field: f, .. }
+            | MvFilter::GreaterThan { field: f, .. }
+            | MvFilter::GreaterOrEqual { field: f, .. }
+            | MvFilter::LessThan { field: f, .. }
+            | MvFilter::LessOrEqual { field: f, .. } => mv_expr_reads_cost_usd(f),
+            MvFilter::And(items) | MvFilter::Or(items) => {
+                items.iter().any(MvFilter::reads_cost_usd)
+            }
+            MvFilter::Not(inner) => inner.reads_cost_usd(),
+        }
+    }
+}
+
+fn is_single_quoted_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\'' || bytes[bytes.len() - 1] != b'\'' {
+        return false;
+    }
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn is_mv_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_cost_column_ident(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(trimmed)
+        .trim();
+    let col = if let Some((prefix, rest)) = stripped.split_once('.') {
+        let p = prefix.trim().trim_matches('`');
+        if p.eq_ignore_ascii_case("spans") {
+            rest.trim().trim_matches('`')
+        } else {
+            return false;
+        }
+    } else {
+        stripped
+    };
+    col.eq_ignore_ascii_case("cost_usd") || col.eq_ignore_ascii_case("cost")
+}
+
+fn split_top_level_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() < kw_bytes.len() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut in_backtick = false;
+    let mut i = 0usize;
+    while i + kw_bytes.len() <= bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
                 }
-                MvFilter::And(items) | MvFilter::Or(items) => {
-                    items.iter().any(|item| visit(item, base))
-                }
-                MvFilter::Not(inner) => visit(inner, base),
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_quote = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+                continue;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && bytes[i..i + kw_bytes.len()].eq_ignore_ascii_case(kw_bytes) {
+            let left_ok = i == 0 || !is_mv_ident_byte(bytes[i - 1]);
+            let right_ok =
+                i + kw_bytes.len() == bytes.len() || !is_mv_ident_byte(bytes[i + kw_bytes.len()]);
+            if left_ok && right_ok {
+                return Some((s[..i].trim(), s[i + kw_bytes.len()..].trim()));
             }
         }
-        visit(self, &base)
+        i += 1;
     }
+    None
+}
+
+fn strip_leading_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() <= kw_bytes.len() || !bytes[..kw_bytes.len()].eq_ignore_ascii_case(kw_bytes) {
+        return None;
+    }
+    if is_mv_ident_byte(bytes[kw_bytes.len()]) {
+        return None;
+    }
+    Some(s[kw_bytes.len()..].trim())
+}
+
+fn strip_trailing_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() <= kw_bytes.len()
+        || !bytes[bytes.len() - kw_bytes.len()..].eq_ignore_ascii_case(kw_bytes)
+    {
+        return None;
+    }
+    if is_mv_ident_byte(bytes[bytes.len() - kw_bytes.len() - 1]) {
+        return None;
+    }
+    Some(s[..bytes.len() - kw_bytes.len()].trim())
+}
+
+/// Extract subexpressions of a top-level `CASE [x] WHEN ... THEN ... [ELSE ...] END` expression.
+fn split_case_subexprs(s: &str) -> Option<Vec<&str>> {
+    let after_case = strip_leading_keyword_ci(s, "CASE")?;
+    let body = strip_trailing_keyword_ci(after_case, "END")?;
+    let bytes = body.as_bytes();
+    let mut parts = Vec::new();
+    let mut seg_start = 0usize;
+    let mut depth = 0usize;
+    let mut case_depth = 0usize;
+    let mut in_quote = false;
+    let mut in_backtick = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_quote = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+                continue;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            let match_kw = |pos: usize, kw: &[u8]| -> bool {
+                pos + kw.len() <= bytes.len()
+                    && bytes[pos..pos + kw.len()].eq_ignore_ascii_case(kw)
+                    && (pos == 0 || !is_mv_ident_byte(bytes[pos - 1]))
+                    && (pos + kw.len() == bytes.len() || !is_mv_ident_byte(bytes[pos + kw.len()]))
+            };
+            if match_kw(i, b"CASE") {
+                case_depth += 1;
+                i += 4;
+                continue;
+            }
+            if match_kw(i, b"END") {
+                case_depth = case_depth.saturating_sub(1);
+                i += 3;
+                continue;
+            }
+            if case_depth == 0 {
+                let matched_len = if match_kw(i, b"WHEN") || match_kw(i, b"THEN") || match_kw(i, b"ELSE") {
+                    4
+                } else {
+                    0
+                };
+                if matched_len > 0 {
+                    let seg = body[seg_start..i].trim();
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    i += matched_len;
+                    seg_start = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    let tail = body[seg_start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    Some(parts)
+}
+
+pub(crate) fn mv_expr_reads_cost_usd(raw: &str) -> bool {
+    mv_expr_reads_cost_usd_depth(raw, 0)
+}
+
+fn mv_expr_reads_cost_usd_depth(raw: &str, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty()
+        || is_single_quoted_literal(s)
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return false;
+    }
+
+    // `CASE [expr] WHEN cond THEN val [ELSE val] END`
+    if let Some(parts) = split_case_subexprs(s) {
+        return parts
+            .into_iter()
+            .any(|p| mv_condition_reads_cost_usd(p, depth + 1));
+    }
+
+    // Function calls `func(arg1, arg2, ...)` including `if(...)`, `coalesce(...)`,
+    // `ifNull(...)`, `multiIf(...)`, `CAST(expr AS type)`, `arrayElement(...)`, etc.
+    if let Some((func_name, inner)) = split_func_call(s) {
+        if func_name.eq_ignore_ascii_case("cast")
+            && let Some((expr_part, _type_part)) = split_top_level_keyword_ci(inner, "AS")
+        {
+            return mv_expr_reads_cost_usd_depth(expr_part, depth + 1);
+        }
+        let args = split_expr_args(inner);
+        return args
+            .into_iter()
+            .any(|a| mv_condition_reads_cost_usd(a, depth + 1));
+    }
+
+    // Binary arithmetic (+, -, *, /) outside quotes & parens — inspect BOTH operands.
+    if let Some((lhs, _op, rhs)) = split_top_level_arith(s) {
+        return mv_expr_reads_cost_usd_depth(lhs, depth + 1)
+            || mv_expr_reads_cost_usd_depth(rhs, depth + 1);
+    }
+
+    // Unary `+` / `-`
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+        return mv_expr_reads_cost_usd_depth(rest, depth + 1);
+    }
+
+    is_cost_column_ident(s)
+}
+
+fn mv_condition_reads_cost_usd(raw: &str, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return false;
+    }
+    // Check `CASE` before top-level boolean/comparison keywords so `WHEN`/`AND` inside CASE
+    // stay scoped to the CASE expression.
+    if let Some(parts) = split_case_subexprs(s) {
+        return parts
+            .into_iter()
+            .any(|p| mv_condition_reads_cost_usd(p, depth + 1));
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "OR") {
+        return mv_condition_reads_cost_usd(lhs, depth + 1)
+            || mv_condition_reads_cost_usd(rhs, depth + 1);
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "BETWEEN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        if mv_expr_reads_cost_usd_depth(lhs_clean, depth + 1) {
+            return true;
+        }
+        if let Some((low, high)) = split_top_level_keyword_ci(rhs, "AND") {
+            return mv_expr_reads_cost_usd_depth(low, depth + 1)
+                || mv_condition_reads_cost_usd(high, depth + 1);
+        }
+        return mv_condition_reads_cost_usd(rhs, depth + 1);
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "AND") {
+        return mv_condition_reads_cost_usd(lhs, depth + 1)
+            || mv_condition_reads_cost_usd(rhs, depth + 1);
+    }
+    if let Some(rest) = strip_leading_keyword_ci(s, "NOT") {
+        return mv_condition_reads_cost_usd(rest, depth + 1);
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "IN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        if mv_expr_reads_cost_usd_depth(lhs_clean, depth + 1) {
+            return true;
+        }
+        let rhs_inner = strip_outer_parens(rhs);
+        return split_expr_args(rhs_inner)
+            .into_iter()
+            .any(|item| mv_expr_reads_cost_usd_depth(item, depth + 1));
+    }
+    if let Some(lhs) = strip_trailing_keyword_ci(s, "NULL") {
+        if let Some(before_not) = strip_trailing_keyword_ci(lhs, "NOT")
+            && let Some(expr_lhs) = strip_trailing_keyword_ci(before_not, "IS")
+        {
+            return mv_expr_reads_cost_usd_depth(expr_lhs, depth + 1);
+        }
+        if let Some(expr_lhs) = strip_trailing_keyword_ci(lhs, "IS") {
+            return mv_expr_reads_cost_usd_depth(expr_lhs, depth + 1);
+        }
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            return mv_expr_reads_cost_usd_depth(lhs, depth + 1)
+                || mv_expr_reads_cost_usd_depth(rhs, depth + 1);
+        }
+    }
+    mv_expr_reads_cost_usd_depth(s, depth + 1)
 }
 
 fn json_scalar_equals(v: &JsonValue, target: &str) -> bool {
@@ -841,6 +1187,32 @@ impl MaterializedViewDef {
     pub fn with_rls_filters(mut self, rls_filters: Vec<(String, String)>) -> Self {
         self.rls_filters = rls_filters;
         self
+    }
+
+    /// True static recursive AST check of whether any clause of this materialized view
+    /// (`WHERE`, `GROUP BY`, aggregate expressions, `argMax`/`argMin` arguments, or `*IfState`
+    /// combinator conditions) references `cost_usd` (or `cost`).
+    pub(crate) fn reads_cost_usd(&self) -> bool {
+        if self.where_filter.as_ref().is_some_and(MvFilter::reads_cost_usd) {
+            return true;
+        }
+        if self.group_by_keys.iter().any(|k| match k {
+            MvGroupKey::Column(c)
+            | MvGroupKey::TimeBucket { column: c, .. }
+            | MvGroupKey::Expr { expr: c, .. } => mv_expr_reads_cost_usd(c),
+            MvGroupKey::Attribute { .. } => false,
+        }) {
+            return true;
+        }
+        self.aggregates.iter().any(|a| {
+            mv_expr_reads_cost_usd(&a.expr)
+                || a.condition.as_ref().is_some_and(MvFilter::reads_cost_usd)
+                || match &a.func {
+                    MvAggregateFunc::ArgMax { arg_expr }
+                    | MvAggregateFunc::ArgMin { arg_expr } => mv_expr_reads_cost_usd(arg_expr),
+                    _ => false,
+                }
+        })
     }
 
     /// Enforce multi-tenant owner/admin access check (P0 #6).
@@ -3655,6 +4027,7 @@ impl LoadedMv {
             .where_filter
             .as_ref()
             .is_some_and(MvFilter::reads_cost_usd);
+        let mv_reads_cost = where_reads_cost || self.def.reads_cost_usd();
         if let Some(ref key_bytes) = lww_key_bytes
             && let Some(prev) = self
                 .seen_store
@@ -3685,7 +4058,7 @@ impl LoadedMv {
                 && !incoming_del
                 && !prev.is_deleted
                 && self.preview_matches_seen(&probe, &prev)
-                && (!(probe.read_cost() || where_reads_cost)
+                && (!(probe.read_cost() || mv_reads_cost)
                     || !crate::model::span::view_cost_provenance_needs_independence_check(
                         prev.cost_provenance,
                         prev.pricing_hash,
@@ -3706,7 +4079,8 @@ impl LoadedMv {
             // Winning higher version, equal-version rewrite, or tombstone: retract prior
             // reversible contributions first!
             self.retract_seen_record(&prev, touched_groups);
-            if incoming_ver == prev.version
+            if allow_equal_ver_replace
+                && incoming_ver == prev.version
                 && !prev.is_deleted
                 && where_reads_cost
                 && (matches!(
@@ -3718,7 +4092,9 @@ impl LoadedMv {
             {
                 // On a peer with the opposite `auto_cost_estimation` setting, `prev` may have
                 // matched the `cost_usd` WHERE filter and been retracted here; keep
-                // `has_retraction` identical across replicas.
+                // `has_retraction` identical across replicas. Gated on `allow_equal_ver_replace`
+                // so level-1 apply and level-1 open-time replay preserve exact v1.12.0/dev
+                // behavior on global (no GROUP BY) cost-filtered MVs.
                 self.has_retraction = true;
             }
             retracted_prior = true;
@@ -3727,12 +4103,13 @@ impl LoadedMv {
             && allow_equal_ver_replace
             && span.replaced_eqver_ambiguous_cost
             && where_reads_cost
-            && (!incoming_del || self.def.span_matches_live_scope(span))
         {
             // Pre-level-2 omitted row that failed this replica's `cost_usd` WHERE filter (leaving
             // no prior seen record here) while passing on a peer with the opposite
             // `auto_cost_estimation` setting: keep `has_retraction` and empty seen-record
-            // promotion identical across replicas.
+            // promotion identical across replicas. Tombstones omit a scope gate here to match
+            // `retract_seen_record` above (which never scope-checks tombstones because
+            // `compact_tombstone_copy` does not retain all RLS/tenant columns).
             self.has_retraction = true;
             retracted_prior = true;
         }
