@@ -42064,6 +42064,220 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn apply_level_2_can_admin_recreate_own_snapshot_mv_via_leader() -> Result<()> {
+        use std::collections::HashSet;
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, ApplyLevelScope};
+        use crate::model::ids::now_unix_nanos;
+        use crate::security::RoleDef;
+
+        let dir = temp_dir("can_admin_recreate_own_snapshot_mv_l2");
+        let _ = fs::remove_dir_all(&dir);
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19982".to_string());
+        peers.insert(3u64, "127.0.0.1:19983".to_string());
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:19981",
+            peers,
+            dir.join("raft"),
+            Arc::clone(&db),
+        );
+        cfg.preserve_downgrade = false;
+        let leader = ShardRaftGroup::open(cfg)?;
+
+        let rv = leader.trigger_election()?.expect("3-voter RequestVote");
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.leader_noop_index;
+        }
+        leader.apply_committed()?;
+
+        let caps = PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: APPLY_LEVEL_MIN,
+            apply_level_max: APPLY_LEVEL_MAX,
+        };
+        leader.record_peer_supported_ops(2, caps.clone());
+        leader.record_peer_supported_ops(3, caps);
+        assert!(leader.maybe_propose_apply_level_adoption()?);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+        }
+        leader.apply_committed()?;
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
+
+        // Seed two tenants' spans and create non-superuser `can_admin` roles (`ops`, `ops2`) plus
+        // a non-admin role (`tenant_user`), each confined by `spans` RLS.
+        let mut sp_a = apply_level_test_span("span_a");
+        sp_a.attributes
+            .insert("project_id".into(), JsonValue::String("tenantA".into()));
+        let mut sp_b = apply_level_test_span("span_b");
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("tenantB".into()));
+        db.ingest_spans(vec![sp_a, sp_b])?;
+
+        for (role_name, can_admin, api_key) in [
+            ("ops", true, "ops_key_l2"),
+            ("ops2", true, "ops2_key_l2"),
+            ("tenant_user", false, "user_key_l2"),
+        ] {
+            db.create_role(RoleDef {
+                role_name: role_name.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(api_key.into()),
+                created_ns: now_unix_nanos(),
+            })?;
+        }
+        db.query("CREATE POLICY ops_rls ON spans FOR ops USING (project_id = 'tenantA')")?;
+        db.query("CREATE POLICY ops2_rls ON spans FOR ops2 USING (project_id = 'tenantB')")?;
+        db.query("CREATE POLICY user_rls ON spans FOR tenant_user USING (project_id = 'tenantA')")?;
+
+        let exec_via_leader = |sql: &str, role: Option<&str>| -> Result<()> {
+            let (idx, _, _) = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, sql.to_string(), role.map(str::to_string)),
+                    None,
+                )?
+                .expect("leader");
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.commit_index = idx;
+            }
+            leader.apply_committed()?;
+            Ok(())
+        };
+
+        // 1. Initial CREATE MATERIALIZED VIEW by non-superuser `can_admin` role `ops` at level 2.
+        exec_via_leader(
+            "CREATE MATERIALIZED VIEW ops_snap AS SELECT name FROM spans",
+            Some("ops"),
+        )?;
+        {
+            let guard = db.inner.read().unwrap();
+            let mv = guard
+                .eval_lsm
+                .get_materialized_view("ops_snap")?
+                .expect("ops_snap must exist");
+            assert_eq!(mv.owner_role.as_deref(), Some("ops"));
+        }
+        assert_eq!(
+            db.query_as_role("SELECT name FROM ops_snap ORDER BY name", Some("ops"))?
+                .rows,
+            vec![vec![JsonValue::String("span_a".into())]]
+        );
+        assert!(matches!(
+            db.query_as_role("SELECT name FROM ops_snap", Some("ops2")),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        // 2. Re-run CREATE MATERIALIZED VIEW over its own snapshot MV through the level-2 leader.
+        let mut sp_a2 = apply_level_test_span("span_a2");
+        sp_a2
+            .attributes
+            .insert("project_id".into(), JsonValue::String("tenantA".into()));
+        db.ingest_spans(vec![sp_a2])?;
+        exec_via_leader(
+            "CREATE MATERIALIZED VIEW ops_snap AS SELECT name FROM spans",
+            Some("ops"),
+        )?;
+        {
+            let guard = db.inner.read().unwrap();
+            let mv = guard
+                .eval_lsm
+                .get_materialized_view("ops_snap")?
+                .expect("ops_snap must still exist");
+            assert_eq!(mv.owner_role.as_deref(), Some("ops"));
+        }
+        assert_eq!(
+            db.query_as_role("SELECT name FROM ops_snap ORDER BY name", Some("ops"))?
+                .rows,
+            vec![
+                vec![JsonValue::String("span_a".into())],
+                vec![JsonValue::String("span_a2".into())],
+            ]
+        );
+
+        // 3. Another `can_admin` role (`ops2`) and a non-admin role (`tenant_user`) must be
+        //    refused at leader pre-check without appending to the Raft log.
+        let log_len_before = leader.runtime.lock().unwrap().node.last_log_index();
+        for intruder in ["ops2", "tenant_user"] {
+            let err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "CREATE MATERIALIZED VIEW ops_snap AS SELECT name FROM spans".into(),
+                        Some(intruder.into()),
+                    ),
+                    None,
+                )
+                .expect_err("other role must not overwrite ops's snapshot MV");
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "intruder {intruder}: expected PermissionDenied, got {err:?}"
+            );
+        }
+        assert_eq!(
+            leader.runtime.lock().unwrap().node.last_log_index(),
+            log_len_before,
+            "refused pre-checks must not append to the Raft log"
+        );
+
+        // 4. Pre-upgrade level-1 MV (`owner_role == None`) remains re-creatable by `ops` at level 2.
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            db.create_materialized_view_as_role(
+                "legacy_ops_snap",
+                "SELECT name FROM spans",
+                Some("ops"),
+            )?;
+            let guard = db.inner.read().unwrap();
+            let mv = guard
+                .eval_lsm
+                .get_materialized_view("legacy_ops_snap")?
+                .expect("legacy_ops_snap must exist");
+            assert_eq!(mv.owner_role, None);
+        }
+        exec_via_leader(
+            "CREATE MATERIALIZED VIEW legacy_ops_snap AS SELECT name FROM spans",
+            Some("ops"),
+        )?;
+        {
+            let guard = db.inner.read().unwrap();
+            let mv = guard
+                .eval_lsm
+                .get_materialized_view("legacy_ops_snap")?
+                .expect("legacy_ops_snap must exist after level-2 recreate");
+            assert_eq!(mv.owner_role.as_deref(), Some("ops"));
+        }
+        assert_eq!(
+            db.query_as_role("SELECT name FROM legacy_ops_snap ORDER BY name", Some("ops"))?
+                .rows,
+            vec![
+                vec![JsonValue::String("span_a".into())],
+                vec![JsonValue::String("span_a2".into())],
+            ]
+        );
+
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
 
 /// Routed replication of non-legacy Raft ops, and how the router reads propose refusals.

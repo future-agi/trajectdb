@@ -4392,11 +4392,25 @@ pub(crate) fn pre_check_ddl_authorization(
                 .eval_lsm
                 .get_materialized_view(&name.to_ascii_lowercase())?
             {
+                // At apply level 2+, a non-superuser `can_admin` role owns the snapshot MV it
+                // creates (`owner_role = Some(role)`) so its own RLS-filtered snapshot remains
+                // readable and refreshable under DEFINER semantics. Match its own role name when
+                // re-creating that MV, while also accepting unowned (`None`) MVs created prior to
+                // level-2 adoption and refusing MVs owned by any other role.
+                let effective_requested_role = if caller.is_admin && !caller.is_superuser {
+                    if existing.owner_role.is_none() {
+                        None
+                    } else {
+                        caller.role_name.as_deref()
+                    }
+                } else {
+                    requested_role
+                };
                 crate::storage::custom_tables::check_create_owner(
                     name,
                     existing.owner_role.as_deref(),
                     None,
-                    requested_role,
+                    effective_requested_role,
                     None,
                 )?;
             }
