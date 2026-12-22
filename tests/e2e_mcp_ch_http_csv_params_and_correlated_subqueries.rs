@@ -1947,3 +1947,158 @@ fn clickhouse_http_param_binding_respects_apply_level_gate() {
     assert_eq!(dec_rows.rows[1][0], JsonValue::Int(20));
     assert_eq!(dec_rows.rows[1][1].as_f64(), Some(1000.0));
 }
+
+#[test]
+fn custom_table_fast_agg_preserves_decorrelated_having_and_projections() {
+    let tmp = TempDirGuard::new("fast_agg_decorr_having");
+    let mut cfg = DbConfig::new(&tmp.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE outer_g (k Int64, v Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("CREATE TABLE inner_g (k Int64, tag Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query(
+        "INSERT INTO outer_g VALUES \
+         (1, 10), (1, 20), (1, 30), \
+         (2, 40), (2, 50), \
+         (3, 60), \
+         (4, 70), (4, 80)",
+    )
+    .unwrap();
+    // k=1: 2 inner rows (tag 1, 9); k=2: 2 inner rows (tag 20, 21); k=3: 0 inner rows; k=4: 1 inner row (tag 4).
+    db.query(
+        "INSERT INTO inner_g VALUES \
+         (1, 1), (1, 9), \
+         (2, 20), (2, 21), \
+         (4, 4)",
+    )
+    .unwrap();
+
+    for stage in ["memtable", "flushed"] {
+        if stage == "flushed" {
+            db.custom_tables().flush_table("outer_g").unwrap();
+            db.custom_tables().flush_table("inner_g").unwrap();
+        }
+
+        // 1. Decorrelated HAVING EXISTS through custom-table fast-aggregate path.
+        let exists_res = db
+            .query(
+                "SELECT k, count(*) AS cnt FROM outer_g \
+                 GROUP BY k \
+                 HAVING EXISTS (SELECT 1 FROM inner_g s WHERE s.k = outer_g.k) \
+                 ORDER BY k ASC",
+            )
+            .unwrap();
+        assert_eq!(
+            exists_res.rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(3)],
+                vec![JsonValue::Int(2), JsonValue::Int(2)],
+                vec![JsonValue::Int(4), JsonValue::Int(2)],
+            ],
+            "HAVING EXISTS mismatch ({stage})"
+        );
+
+        // 2. Decorrelated HAVING NOT EXISTS through custom-table fast-aggregate path.
+        let not_exists_res = db
+            .query(
+                "SELECT k, count(*) AS cnt FROM outer_g \
+                 GROUP BY k \
+                 HAVING NOT EXISTS (SELECT 1 FROM inner_g s WHERE s.k = outer_g.k) \
+                 ORDER BY k ASC",
+            )
+            .unwrap();
+        assert_eq!(
+            not_exists_res.rows,
+            vec![vec![JsonValue::Int(3), JsonValue::Int(1)]],
+            "HAVING NOT EXISTS mismatch ({stage})"
+        );
+
+        // 3. Decorrelated scalar aggregate comparison in HAVING.
+        let scalar_having_res = db
+            .query(
+                "SELECT k, count(*) AS cnt FROM outer_g \
+                 GROUP BY k \
+                 HAVING count(*) > (SELECT count(*) FROM inner_g s WHERE s.k = outer_g.k) \
+                 ORDER BY k ASC",
+            )
+            .unwrap();
+        assert_eq!(
+            scalar_having_res.rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(3)],
+                vec![JsonValue::Int(3), JsonValue::Int(1)],
+                vec![JsonValue::Int(4), JsonValue::Int(2)],
+            ],
+            "HAVING scalar agg mismatch ({stage})"
+        );
+
+        // 4. Decorrelated IN subquery in HAVING.
+        let in_having_res = db
+            .query(
+                "SELECT k, count(*) AS cnt FROM outer_g \
+                 GROUP BY k \
+                 HAVING k IN (SELECT s.tag FROM inner_g s WHERE s.k = outer_g.k) \
+                 ORDER BY k ASC",
+            )
+            .unwrap();
+        assert_eq!(
+            in_having_res.rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(3)],
+                vec![JsonValue::Int(4), JsonValue::Int(2)],
+            ],
+            "HAVING IN mismatch ({stage})"
+        );
+
+        // 5. Decorrelated scalar aggregate in SELECT derived projection.
+        let proj_res = db
+            .query(
+                "SELECT k, count(*) AS cnt, \
+                        (SELECT count(*) FROM inner_g s WHERE s.k = outer_g.k) AS sc \
+                 FROM outer_g \
+                 GROUP BY k \
+                 ORDER BY k ASC",
+            )
+            .unwrap();
+        assert_eq!(
+            proj_res.rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(3), JsonValue::Int(2)],
+                vec![JsonValue::Int(2), JsonValue::Int(2), JsonValue::Int(2)],
+                vec![JsonValue::Int(3), JsonValue::Int(1), JsonValue::Int(0)],
+                vec![JsonValue::Int(4), JsonValue::Int(2), JsonValue::Int(1)],
+            ],
+            "derived projection scalar subquery mismatch ({stage})"
+        );
+
+        // 6. Non-aggregate scalar subquery returning >1 row must surface error cleanly
+        //    through BOTH HAVING and derived projection contexts.
+        let err_having = db.query(
+            "SELECT k, count(*) AS cnt FROM outer_g \
+             GROUP BY k \
+             HAVING (SELECT s.tag FROM inner_g s WHERE s.k = outer_g.k) > 0",
+        );
+        assert!(
+            err_having
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("more than one row")),
+            "expected multi-row scalar error in HAVING ({stage}), got {err_having:?}"
+        );
+
+        let err_proj = db.query(
+            "SELECT k, count(*) AS cnt, \
+                    (SELECT s.tag FROM inner_g s WHERE s.k = outer_g.k) AS sc \
+             FROM outer_g \
+             GROUP BY k",
+        );
+        assert!(
+            err_proj
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("more than one row")),
+            "expected multi-row scalar error in projection ({stage}), got {err_proj:?}"
+        );
+    }
+}
