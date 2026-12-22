@@ -131,7 +131,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--cors-allowed-origins` | value | `TRAJECTDB_CORS_ALLOWED_ORIGINS` | Unset |
 | `--data` | value | `TRAJECTDB_DATA_DIR` | ./trajectdb_data |
 | `--data-dir` | value | `TRAJECTDB_DATA_DIR` | Unset |
-| `--dictionary-allowed-file-dirs` | repeatable | `TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS` | Unset (FILE dictionary sources disabled) |
+| `--dictionary-allowed-file-dirs` | repeatable | `TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS` | Unset (standalone servers only; refused with Multi-Raft; new FILE dictionary creation disabled when unset) |
 | `--disable-query-cache` | switch | `TRAJECTDB_DISABLE_QUERY_CACHE` | Off |
 | `--drain-secs` | value | `TRAJECTDB_DRAIN_SECS` | 2 s |
 | `--exit-on-storage-fault` | switch | `TRAJECTDB_EXIT_ON_STORAGE_FAULT` | On for Multi-Raft replicas, otherwise off. `TRAJECTDB_EXIT_ON_STORAGE_FAULT=0` turns it off |

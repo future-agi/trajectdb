@@ -94503,14 +94503,40 @@ fn try_vectorized_entity_rollup(
     let (need_trace_count, need_conv_count) = {
         let mut need_tc = false;
         let mut need_cc = false;
-        if stmt
-            .projections
-            .iter()
-            .any(|p| matches!(p, SelectItem::Wildcard))
-        {
-            need_tc = true;
-            need_cc = true;
-        } else {
+        for p in &stmt.projections {
+            match p {
+                SelectItem::Wildcard => {
+                    need_tc = true;
+                    need_cc = true;
+                }
+                SelectItem::Expr { expr, .. } => match expr {
+                    Expr::Column(c) if c == "*" || c.ends_with(".*") => {
+                        need_tc = true;
+                        need_cc = true;
+                    }
+                    Expr::Function { name, args } if name == "__WILDCARD_EXCEPT__" => {
+                        let excluded: Vec<String> = args
+                            .iter()
+                            .skip(1)
+                            .filter_map(|a| match a {
+                                Expr::Literal(Literal::Str(s)) => Some(s.to_ascii_lowercase()),
+                                _ => None,
+                            })
+                            .collect();
+                        if !excluded.iter().any(|e| e == "trace_count") {
+                            need_tc = true;
+                        }
+                        if !excluded.iter().any(|e| e == "conversation_count")
+                            || !excluded.iter().any(|e| e == "session_count")
+                        {
+                            need_cc = true;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        if !need_tc || !need_cc {
             let mut col_refs = Vec::new();
             collect_col_refs_deep_select(stmt, &mut col_refs);
             for gb in &stmt.group_by {

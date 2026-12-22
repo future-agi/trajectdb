@@ -25641,6 +25641,14 @@ impl TrajectDb {
         Ok(matched)
     }
 
+    /// Returns `true` when this database was opened with non-empty
+    /// `DbConfig::dictionary_allowed_file_dirs`.
+    pub fn has_config_dictionary_allowed_file_dirs(&self) -> bool {
+        self.inner
+            .read()
+            .is_ok_and(|db| !db.config.dictionary_allowed_file_dirs.is_empty())
+    }
+
     /// Construct a `QueryExecutionContext` inheriting `max_query_ms` and `max_query_memory_bytes`
     /// from `DbConfig` plus an optional external cancellation flag (e.g., PGwire `CancelRequest`).
     pub fn default_query_ctx(&self, cancel: Option<Arc<AtomicBool>>) -> QueryExecutionContext {

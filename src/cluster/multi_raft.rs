@@ -6501,6 +6501,12 @@ impl Drop for ShardRaftGroup {
 impl ShardRaftGroup {
     /// Open (or recover from disk) a shard Raft group under `<data_dir>/multi_raft/shard_<id>/`.
     pub fn open(cfg: ShardRaftConfig) -> Result<Arc<Self>> {
+        if cfg.db.has_config_dictionary_allowed_file_dirs() {
+            return Err(DbError::InvalidArgument(
+                "DbConfig::dictionary_allowed_file_dirs is only supported on standalone (non-Multi-Raft) nodes because FILE dictionary paths are node-local"
+                    .into(),
+            ));
+        }
         let persist_dir = cfg
             .data_dir
             .join("multi_raft")
@@ -11270,44 +11276,6 @@ impl ShardRaftGroup {
                     return Err(DbError::NotFound(format!("database '{clean}' not found")));
                 }
             }
-            Statement::CreateDictionary {
-                name,
-                or_replace,
-                if_not_exists,
-                source: crate::query::ast::ClickHouseDictSourceSpec::JsonFile(_),
-                ..
-            } => {
-                // Preserve v1.12.0 IF NOT EXISTS short-circuit on existing dictionaries (returning
-                // 200 after scope check) and preserve non-admin 403 PermissionDenied before
-                // refusing FILE dictionary creation in replicated Multi-Raft mode.
-                if *if_not_exists && !*or_replace {
-                    if !self.leader_ready_for_catalog_check()? {
-                        // Follower: defer to append so it answers NotLeader.
-                    } else if let Some(existing) = self.db.dictionaries().get_dictionary(name)? {
-                        existing.check_create_scope(
-                            active_role,
-                            is_admin,
-                            tenant_scope.as_deref(),
-                        )?;
-                    } else if !is_admin {
-                        return Err(DbError::PermissionDenied(
-                            "FILE dictionary source requires admin privileges".into(),
-                        ));
-                    } else {
-                        return Err(DbError::InvalidArgument(
-                            "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
-                        ));
-                    }
-                } else if !is_admin {
-                    return Err(DbError::PermissionDenied(
-                        "FILE dictionary source requires admin privileges".into(),
-                    ));
-                } else {
-                    return Err(DbError::InvalidArgument(
-                        "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
-                    ));
-                }
-            }
             Statement::DropDictionary { name, if_exists } => {
                 let dicts = self.db.dictionaries();
                 let lookup = || -> Result<Option<crate::storage::dictionaries::DictionaryDef>> {
@@ -11362,35 +11330,22 @@ impl ShardRaftGroup {
                                 active_role.unwrap_or("")
                             )));
                         }
-                        match def.source {
-                            crate::storage::dictionaries::DictionarySource::JsonFile(_) => {
-                                if !is_admin {
-                                    return Err(DbError::PermissionDenied(
-                                        "reloading FILE dictionary requires admin privileges"
-                                            .into(),
-                                    ));
-                                }
-                                return Err(DbError::InvalidArgument(
-                                    "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
-                                ));
-                            }
-                            crate::storage::dictionaries::DictionarySource::Table(ref tbl)
-                                if self.apply_level()
-                                    >= crate::cluster::apply_level::LEVEL_DICT_MISSING_SOURCE_RELOAD
-                                    && self
-                                        .db
-                                        .custom_tables()
-                                        .sql_table_name_checked(tbl)?
-                                        .is_none() =>
-                            {
-                                self.db
-                                    .custom_tables()
-                                    .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
-                                return Err(DbError::NotFound(format!(
-                                    "source table '{tbl}' for dictionary '{name}' does not exist"
-                                )));
-                            }
-                            _ => {}
+                        if let crate::storage::dictionaries::DictionarySource::Table(ref tbl) =
+                            def.source
+                            && self.apply_level()
+                                >= crate::cluster::apply_level::LEVEL_DICT_MISSING_SOURCE_RELOAD
+                            && self
+                                .db
+                                .custom_tables()
+                                .sql_table_name_checked(tbl)?
+                                .is_none()
+                        {
+                            self.db
+                                .custom_tables()
+                                .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
+                            return Err(DbError::NotFound(format!(
+                                "source table '{tbl}' for dictionary '{name}' does not exist"
+                            )));
                         }
                     }
                 }
@@ -41847,6 +41802,28 @@ mod tests {
 
     #[test]
     fn file_dict_pre_check_preserves_if_not_exists_and_non_admin_403() {
+        // 1. ShardRaftGroup::open refuses DbConfig::dictionary_allowed_file_dirs on Multi-Raft nodes.
+        let dir_reject = temp_dir("file_dict_cfg_reject");
+        fs::create_dir_all(&dir_reject).unwrap();
+        let mut bad_cfg = DbConfig::new(dir_reject.join("db"));
+        bad_cfg.dictionary_allowed_file_dirs = vec![dir_reject.clone()];
+        let bad_db = Arc::new(TrajectDb::open(bad_cfg).unwrap());
+        let open_err = ShardRaftGroup::open(ShardRaftConfig::new(
+            7,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &dir_reject,
+            bad_db,
+        ))
+        .err()
+        .expect("Multi-Raft ShardRaftGroup::open must reject DbConfig::dictionary_allowed_file_dirs");
+        assert!(
+            matches!(open_err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for Multi-Raft dictionary_allowed_file_dirs, got {open_err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir_reject);
+
         let dir = temp_dir("file_dict_pre_check");
         let group = purge_test_group(&dir).unwrap();
         group.trigger_election().unwrap();
@@ -41868,7 +41845,7 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Admin CREATE DICTIONARY IF NOT EXISTS <existing> ... SOURCE(FILE(...)) must succeed
+        // 2. Admin CREATE DICTIONARY IF NOT EXISTS <existing> ... SOURCE(FILE(...)) must succeed
         //    (preserving v1.12.0 200 short-circuit).
         let if_not_exists_sql = "CREATE DICTIONARY IF NOT EXISTS existing_d \
             (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
@@ -41887,43 +41864,7 @@ mod tests {
             .unwrap();
         group.apply_committed().unwrap();
 
-        // 2. Non-admin CREATE DICTIONARY <new> ... SOURCE(FILE(...)) must return PermissionDenied (403).
-        let new_file_sql = "CREATE DICTIONARY new_file_d \
-            (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
-            SOURCE(FILE(PATH '/tmp/nonexistent.json' FORMAT 'JSONEachRow')) \
-            LAYOUT(HASHED()) LIFETIME(0)";
-        let err_non_admin = group
-            .propose_cmd_local(
-                MultiRaftCmd::ExecuteDdl {
-                    fencing_term: 0,
-                    sql: new_file_sql.into(),
-                    caller_role: Some("writer_role".into()),
-                },
-                None,
-            )
-            .expect_err("non-admin FILE dictionary create must return PermissionDenied");
-        assert!(
-            matches!(err_non_admin, DbError::PermissionDenied(_)),
-            "expected PermissionDenied (403) for non-admin, got {err_non_admin:?}"
-        );
-
-        // 3. Admin CREATE DICTIONARY <new> ... SOURCE(FILE(...)) in Multi-Raft returns InvalidArgument (400).
-        let err_admin_new = group
-            .propose_cmd_local(
-                MultiRaftCmd::ExecuteDdl {
-                    fencing_term: 0,
-                    sql: new_file_sql.into(),
-                    caller_role: None,
-                },
-                None,
-            )
-            .expect_err("admin new FILE dictionary create in Multi-Raft must return InvalidArgument");
-        assert!(
-            matches!(err_admin_new, DbError::InvalidArgument(_)),
-            "expected InvalidArgument (400) for admin new FILE dict, got {err_admin_new:?}"
-        );
-
-        // 4. At apply level 2, RELOAD DICTIONARY on another tenant's table-backed dictionary whose
+        // 3. At apply level 2, RELOAD DICTIONARY on another tenant's table-backed dictionary whose
         //    source table does not exist must return PermissionDenied (403) to a non-owner rather
         //    than leaking the missing source table name via NotFound (404).
         assert!(group.maybe_propose_apply_level_adoption().unwrap());
@@ -41968,7 +41909,7 @@ mod tests {
             "expected NotFound naming secret_missing_tbl for owner, got {err_owner_reload:?}"
         );
 
-        // 5. Applying a level-2 RELOAD DICTIONARY whose source table is missing at apply time
+        // 4. Applying a level-2 RELOAD DICTIONARY whose source table is missing at apply time
         //    must record a deterministic error and keep applying rather than halting the replica.
         let missing_reload_idx = {
             let mut rt = group.runtime.lock().unwrap();

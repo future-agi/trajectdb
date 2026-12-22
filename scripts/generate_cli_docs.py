@@ -92,7 +92,7 @@ OVERRIDES = {
     "serve": {"gc-grace-secs": "3,600 s (minimum 60 s)",
               "pii-redact": "Off. Filters [span fields and SQL previews](../operations/production-deployment.md#span-redaction).",
               "copy-allowed-dir": "`backups/`, `exports/` and `dlpack/` under the data directory",
-              "dictionary-allowed-file-dirs": "Unset (FILE dictionary sources disabled)",
+              "dictionary-allowed-file-dirs": "Unset (standalone servers only; refused with Multi-Raft; new FILE dictionary creation disabled when unset)",
               "stateless-s3-max-cas-retries": "32 attempts", "stateless-s3-durability": "sync",
               "stateless-s3-snapshot-every": "64 commits",
               "exit-on-storage-fault": "On for Multi-Raft replicas, otherwise off. `TRAJECTDB_EXIT_ON_STORAGE_FAULT=0` turns it off",

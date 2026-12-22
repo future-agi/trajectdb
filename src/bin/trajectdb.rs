@@ -1607,7 +1607,7 @@ fn print_serve_usage() {
            --wan-poll-ms N                      Background WAN replicator poll interval in ms (default: 100, env: TRAJECTDB_WAN_POLL_MS)\n\
            --wan-max-retained-bytes N           Outbound WAN log bytes kept for one peer; a peer further behind is marked needs_resync and must be rebuilt from a full copy (default: 1073741824, 0 = no cap; env: TRAJECTDB_WAN_MAX_RETAINED_BYTES)\n\
            --copy-allowed-dir DIR               Server root for backup/tape/PITR (default: <data_dir>/backups), COPY/Iceberg (default: <data_dir>/exports) and DLPack rings (default: <data_dir>/dlpack; e.g. /dev/shm for shared-memory rings). Overrides TRAJECTDB_COPY_ALLOWED_DIR on this start.\n\
-           --dictionary-allowed-file-dirs DIRS  Allowlist directories for admin FILE(...) dictionaries on standalone (non-Multi-Raft) servers (repeatable or comma-separated; unset disables new FILE dictionary creation; Multi-Raft clusters reject FILE sources because file paths are node-local; env: TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS)\n\
+           --dictionary-allowed-file-dirs DIRS  Allowlist directories for admin FILE(...) dictionaries on standalone (non-Multi-Raft) servers (repeatable or comma-separated; unset disables new FILE dictionary creation; refused when Multi-Raft is enabled because file paths are node-local; env: TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS)\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
            --run-crypto-post                    Run FIPS 140-3 style 11-engine Crypto POST on startup (env: TRAJECTDB_RUN_CRYPTO_POST)\n\
            --disable-query-cache                Disable the SQL query result cache (env: TRAJECTDB_DISABLE_QUERY_CACHE)\n\
@@ -4164,6 +4164,14 @@ fn cmd_serve(args: &[String]) -> Result<()> {
                 cfg.dictionary_allowed_file_dirs.push(PathBuf::from(trimmed));
             }
         }
+    }
+    if !cfg.dictionary_allowed_file_dirs.is_empty()
+        && (multi_raft_enabled || data_dir_is_multi_raft_member(&data_dir))
+    {
+        return Err(DbError::InvalidArgument(
+            "--dictionary-allowed-file-dirs (and TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS) is only supported on standalone (non-Multi-Raft) servers because FILE dictionary paths are node-local"
+                .into(),
+        ));
     }
     if parsed.bool_or_env("--run-crypto-post", "TRAJECTDB_RUN_CRYPTO_POST") {
         cfg = cfg.with_run_crypto_post_on_open(true);

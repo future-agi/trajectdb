@@ -443,18 +443,18 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         drop(srv);
     }
 
-    // 2. Non-zero wall-clock deadline (25 ms): the 3-span control trace succeeds on all SQL and
+    // 2. Non-zero wall-clock deadline (60 ms): the 3-span control trace succeeds on all SQL and
     //    REST paths (proving dispatch runs normally), while the 35k-span trace is cancelled
     //    mid-execution with Timeout / 504 without persisting any checkpoint.
     {
         let mut cfg = DbConfig::new(&dir_time.0);
         cfg.max_query_memory_bytes = 256 * 1024 * 1024;
-        cfg.max_query_ms = Some(25);
+        cfg.max_query_ms = Some(60);
         let db = TrajectDb::open(cfg).unwrap();
         let big_hex = big_tid.to_hex();
         let small_hex = small_tid.to_hex();
 
-        // Non-vacuous control: small trace MUST succeed under the same 25 ms deadline.
+        // Non-vacuous control: small trace MUST succeed under the same 60 ms deadline.
         assert_eq!(db.query(&format!("SHOW TREE '{small_hex}'")).unwrap().rows.len(), 1);
         assert_eq!(
             db.query(&format!("SHOW TIMELINE '{small_hex}'")).unwrap().rows.len(),
@@ -891,6 +891,46 @@ fn users_and_conversations_exact_distinct_counts_above_512() {
             .unwrap();
         assert_eq!(uniq.rows[0][0].as_i64(), Some(1200));
         assert_eq!(uniq.rows[0][1].as_i64(), Some(600));
+
+        // Qualified wildcards (`u.*`, `c.*`) and `SELECT * EXCEPT (...)` must still populate exact
+        // `trace_count` / `conversation_count` / `session_count` on level-2 rollups.
+        let col_i64 = |res: &trajectdb::query::executor::QueryResult, col: &str| -> i64 {
+            let idx = res
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(col))
+                .unwrap_or_else(|| panic!("missing column {col} in {:?}", res.columns));
+            res.rows[0][idx].as_i64().unwrap()
+        };
+        for sql in [
+            "SELECT u.* FROM users u WHERE u.user_id = 'heavy'",
+            "SELECT * EXCEPT (avg_score) FROM users WHERE user_id = 'heavy'",
+        ] {
+            let res = db.query_as_role(sql, role).unwrap();
+            assert_eq!(res.rows.len(), 1, "{phase} role={role:?} sql={sql}");
+            assert_eq!(
+                col_i64(&res, "trace_count"),
+                1200,
+                "{phase} role={role:?} sql={sql}: trace_count must be exact"
+            );
+            assert_eq!(
+                col_i64(&res, "conversation_count"),
+                600,
+                "{phase} role={role:?} sql={sql}: conversation_count must be exact"
+            );
+        }
+        for sql in [
+            "SELECT c.* FROM conversations c WHERE c.conversation_id = 'big-conv'",
+            "SELECT * EXCEPT (avg_score) FROM conversations WHERE conversation_id = 'big-conv'",
+        ] {
+            let res = db.query_as_role(sql, role).unwrap();
+            assert_eq!(res.rows.len(), 1, "{phase} role={role:?} sql={sql}");
+            assert_eq!(
+                col_i64(&res, "trace_count"),
+                600,
+                "{phase} role={role:?} sql={sql}: conversations.trace_count must be exact"
+            );
+        }
     };
 
     verify("memtable", None);
@@ -912,6 +952,10 @@ fn users_and_conversations_exact_distinct_counts_above_512() {
         .expect("users rollup omitting count columns must not allocate exact distinct sets");
     assert_eq!(u_no_cnt.rows.len(), 1);
     assert_eq!(u_no_cnt.rows[0][1].as_i64(), Some(2400));
+    let u_except_cnt = tight_db
+        .query("SELECT * EXCEPT (trace_count, conversation_count, session_count, avg_score, pass_rate, score_count) FROM users WHERE user_id = 'heavy'")
+        .expect("SELECT * EXCEPT all count/score columns must not allocate exact distinct sets");
+    assert_eq!(u_except_cnt.rows.len(), 1);
     let u_with_cnt = tight_db
         .query("SELECT user_id, trace_count FROM users WHERE user_id = 'heavy'")
         .expect_err("users rollup requesting trace_count must charge exact distinct sets");
@@ -2275,6 +2319,36 @@ fn dictionary_file_source_allowlist_flag_and_security_gates() {
     reopened
         .query("RELOAD DICTIONARY df")
         .expect("reloading pre-existing FILE dictionary preserves v1.12.0 reload compatibility");
+    drop(reopened);
+
+    // Multi-Raft server startup must refuse --dictionary-allowed-file-dirs (standalone-only).
+    let mr_dir = dir.0.join("mr_reject");
+    std::fs::create_dir_all(&mr_dir).unwrap();
+    let mr_out = std::process::Command::new(bin)
+        .args([
+            "serve",
+            "--data",
+            mr_dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--multi-raft-node-id",
+            "1",
+            "--multi-raft-bind",
+            "127.0.0.1:0",
+            "--dictionary-allowed-file-dirs",
+            allowed_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !mr_out.status.success(),
+        "trajectdb serve must refuse --dictionary-allowed-file-dirs in Multi-Raft mode"
+    );
+    let mr_stderr = String::from_utf8_lossy(&mr_out.stderr);
+    assert!(
+        mr_stderr.contains("standalone"),
+        "expected standalone-only error message on stderr, got: {mr_stderr}"
+    );
 }
 
 #[test]

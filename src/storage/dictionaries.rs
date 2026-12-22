@@ -1739,13 +1739,6 @@ impl DictionaryStore {
                     "FILE dictionary source requires admin privileges".into(),
                 ));
             }
-            if crate::engine::in_replicated_apply()
-                || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-            {
-                return Err(DbError::PermissionDenied(
-                    "FILE dictionary source rejected: no allowed_file_dirs configured".into(),
-                ));
-            }
             let allowed = self.allowed_file_dirs()?;
             if allowed.is_empty() {
                 return Err(DbError::PermissionDenied(
@@ -1895,10 +1888,7 @@ impl DictionaryStore {
     /// dictionaries so local reads never silently change level-2 Multi-Raft row-policy
     /// eligibility on one replica ahead of unrefreshed followers.
     fn maybe_auto_refresh_file(&self, dict_name: &str) {
-        if self.is_read_only()
-            || crate::engine::in_replicated_apply()
-            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-        {
+        if self.is_read_only() {
             return;
         }
         let needs_refresh = {
@@ -2285,13 +2275,6 @@ impl DictionaryStore {
         };
 
         if let DictionarySource::JsonFile(ref path) = def_snapshot.source {
-            if crate::engine::in_replicated_apply()
-                || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-            {
-                return Err(DbError::PermissionDenied(
-                    "FILE dictionary source rejected: no allowed_file_dirs configured".into(),
-                ));
-            }
             let allowed = self.allowed_file_dirs()?;
             let canon = validate_dict_file_path(path, &allowed, !allowed.is_empty())?;
             let mut fresh = LoadedDictionary::new(def_snapshot);
