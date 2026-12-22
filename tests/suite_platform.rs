@@ -24,6 +24,9 @@ mod e2e_http_scale_admission;
 mod e2e_branch_writes_lake_refresh_retention;
 #[path = "e2e_mcap_robotics_pgwire_experiments_geo.rs"]
 mod e2e_mcap_robotics_pgwire_experiments_geo;
+#[cfg(feature = "full")]
+#[path = "e2e_wire_flight_otlp_sdk_compat.rs"]
+mod e2e_wire_flight_otlp_sdk_compat;
 #[path = "e2e_streaming_kafka_compressed_and_nats_checkpoints.rs"]
 mod e2e_streaming_kafka_compressed_and_nats_checkpoints;
 #[path = "e2e_sdk_idempotency_routes.rs"]

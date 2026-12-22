@@ -1789,7 +1789,7 @@ impl ShardSplitTransport for InProcessTrajectDbTransport {
             return Ok(0);
         }
         let db = self.get_shard(shard_id)?;
-        let ids = db.ingest_spans_dedup(spans)?;
+        let ids = db.ingest_spans_dedup_trusted(spans)?;
         Ok(ids.len())
     }
 

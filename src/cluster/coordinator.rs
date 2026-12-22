@@ -39,7 +39,8 @@ use crate::cluster::shuffle::{
     RelationStats, ShuffleExchange, ShuffleJoinKind, DEFAULT_BROADCAST_THRESHOLD_BYTES,
 };
 use crate::codec::arrow_parquet::{
-    stream_arrow_ipc_chunks, stream_merged_arrow_ipc, stream_zstd_parquet_chunks,
+    stream_arrow_ipc_chunks_with_types, stream_merged_arrow_ipc,
+    stream_zstd_parquet_chunks_with_types,
 };
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::aead::KeyRing;
@@ -9964,6 +9965,7 @@ fn route_span_write(
         .collect();
 
     let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
+    let spans_already_validated = enforce_policy || lww_scope.is_some();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shard_jobs
@@ -10013,7 +10015,12 @@ fn route_span_write(
                         if allow_direct_multiraft {
                             let mut parsed = Vec::with_capacity(batch.len());
                             for (item, _) in batch {
-                                match Span::from_internal_json(item) {
+                                let res_sp = if spans_already_validated {
+                                    Span::from_internal_json(item)
+                                } else {
+                                    Span::from_json(item)
+                                };
+                                match res_sp {
                                     Ok(sp) => parsed.push(sp),
                                     Err(e) => {
                                         return (
@@ -10024,6 +10031,14 @@ fn route_span_write(
                                         );
                                     }
                                 }
+                            }
+                            if let Err(e) = crate::engine::validate_spans_i64_timestamps(&parsed) {
+                                return (
+                                    sid,
+                                    is_dual,
+                                    cnt,
+                                    Ok((400, format!("invalid span JSON: {e}").into_bytes())),
+                                );
                             }
                             let res = match router.propose_span_batch_quorum_with_omitted_starts(
                                 sid,
@@ -17998,8 +18013,11 @@ fn scatter_gather_flight_query(
             Ok(m) => m,
             Err((code, msg)) => return HttpResponse::error_json(code, &msg),
         };
+        let type_hints =
+            resolve_coordinator_arrow_type_hints(state, &merged.columns, &sql_text, fwd_hdrs);
         let rows_pos = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
-        return match stream_arrow_ipc_chunks(merged.columns, rows_pos, 4096) {
+        return match stream_arrow_ipc_chunks_with_types(merged.columns, type_hints, rows_pos, 4096)
+        {
             Ok(stream) => {
                 HttpResponse::chunked(200, "application/vnd.apache.arrow.stream", stream)
             }
@@ -18161,11 +18179,31 @@ fn scatter_gather_parquet_export(
         Ok(m) => m,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
+    let type_hints =
+        resolve_coordinator_arrow_type_hints(state, &merged.columns, &sql_text, fwd_hdrs);
     let rows_pos = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
-    match stream_zstd_parquet_chunks(merged.columns, rows_pos) {
+    match stream_zstd_parquet_chunks_with_types(merged.columns, type_hints, rows_pos) {
         Ok(stream) => HttpResponse::chunked(200, "application/vnd.apache.parquet", stream),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
+}
+
+fn resolve_coordinator_arrow_type_hints(
+    state: &CoordinatorState,
+    columns: &[String],
+    sql_text: &str,
+    fwd_hdrs: &[(String, String)],
+) -> Vec<Option<String>> {
+    let (table_hint, _) =
+        crate::query::executor::extract_sql_column_type_hints_pub(Some(sql_text));
+    let schema_cols = table_hint
+        .as_deref()
+        .and_then(|tbl| describe_custom_table_schema(state, tbl, fwd_hdrs));
+    crate::query::executor::declared_arrow_type_hints_for_columns(
+        columns,
+        Some(sql_text),
+        table_hint.as_deref().zip(schema_cols.as_deref()),
+    )
 }
 
 fn is_cdc_delete_tombstone(row: &JsonValue) -> bool {
@@ -18227,13 +18265,80 @@ fn route_clickhouse_jsoneachrow_insert(
         "eval_results" | "tracer_eval_logger" | "tracer_eval_logger_v2" | "model_hub_score"
     );
 
+    // Only fetch the target custom table's declared UInt64/UInt128/Int128 columns when the
+    // NDJSON payload actually contains a bare 19+ digit integer (possible value > i64::MAX), so
+    // normal inserts pay zero extra RPC overhead and sibling Json/Dynamic/Variant columns are
+    // never rewritten into strings.
+    let ndjson_has_large_int_candidate = |s: &str| -> bool {
+        let mut run = 0usize;
+        for b in s.bytes() {
+            if b.is_ascii_digit() {
+                run += 1;
+                if run >= 19 {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
+    };
+    let preserve_u64_cols: HashSet<String> = if !is_span_target
+        && !is_core_score_target
+        && !is_legacy_score_alias
+        && ndjson_has_large_int_candidate(ndjson_part)
+        && let Ok(desc_sql) = describe_insert_sql(&raw_target)
+    {
+        execute_scatter_gather_sql(state, &desc_sql, None, fwd_hdrs)
+            .ok()
+            .map(|desc_res| {
+                let desc_rows =
+                    MergedQueryResult::take_positional_rows(&desc_res.columns, desc_res.rows);
+                desc_rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let cname = r.first()?.as_str()?.to_ascii_lowercase();
+                        let ctype = r.get(1)?.as_str()?;
+                        let parsed_ty =
+                            crate::storage::custom_tables::CustomColType::parse_ch_type(ctype)
+                                .ok()?;
+                        let mut ty = &parsed_ty;
+                        while let crate::storage::custom_tables::CustomColType::Nullable(inner)
+                            | crate::storage::custom_tables::CustomColType::LowCardinality(inner)
+                            | crate::storage::custom_tables::CustomColType::Array(inner) = ty
+                        {
+                            ty = inner;
+                        }
+                        if matches!(
+                            ty,
+                            crate::storage::custom_tables::CustomColType::UInt64
+                                | crate::storage::custom_tables::CustomColType::UInt128
+                                | crate::storage::custom_tables::CustomColType::Int128
+                        ) {
+                            Some(cname)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+
     let mut rows_json = Vec::new();
     for (lineno, line) in ndjson_part.lines().enumerate() {
         let l = line.trim();
         if l.is_empty() {
             continue;
         }
-        match json::parse(l) {
+        let parsed = if !preserve_u64_cols.is_empty() {
+            json::parse_preserving_large_u64_for_columns(l, &preserve_u64_cols)
+        } else {
+            json::parse(l)
+        };
+        match parsed {
             Ok(v) => rows_json.push(v),
             Err(e) => {
                 return HttpResponse::bytes(
@@ -19807,7 +19912,15 @@ fn scatter_gather_clickhouse(
             }
         }
         _ => {
+            let native_rev = parse_query_param(&req.query, "client_protocol_version")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let native_compress = canon_fmt == "Native"
+                && parse_query_param(&req.query, "compress").is_some_and(|v| {
+                    v.trim() == "1" || v.trim().eq_ignore_ascii_case("true")
+                });
             if canon_fmt != "Pretty"
+                && !(canon_fmt == "Native" && (native_rev != 0 || native_compress))
                 && crate::server::ch_http_format::should_stream_rows(&rows_pos)
                 && matches!(
                     canon_fmt,
@@ -19830,14 +19943,23 @@ fn scatter_gather_clickhouse(
                     ch_col_types,
                 )
                 .unwrap_or_else(|| HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new()))
-            } else if let Some((ct, body)) =
-                crate::server::ch_http_format::encode_positional_rows(
+            } else if let Some((ct, mut body)) =
+                crate::server::ch_http_format::encode_positional_rows_with_native_rev(
                     canon_fmt,
                     &merged.columns,
                     &rows_pos,
                     &ch_col_types,
+                    native_rev,
                 )
             {
+                if native_compress {
+                    let method = parse_query_param(&req.query, "network_compression_method")
+                        .or_else(|| parse_query_param(&req.query, "compression"))
+                        .unwrap_or_else(|| "lz4".into());
+                    body = crate::server::clickhouse_tcp::encode_http_native_compressed_frames(
+                        &body, &method,
+                    );
+                }
                 HttpResponse::bytes(200, ct, body)
             } else {
                 let msg = crate::server::ch_http_format::unknown_format_message(&format);

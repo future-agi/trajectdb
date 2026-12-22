@@ -37,7 +37,7 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | Iceberg refresh seen fingerprints | 65,536 entries | Fails incremental ticks cleanly before export once 65,536 unpruned entries are reached (~64 B RAM / 16 B disk per row); narrow the query or use a plain FROM spans incremental query so flushed entries prune below the WAL watermark. | [storage/iceberg.rs:3198](https://github.com/future-agi/trajectdb/blob/main/src/storage/iceberg.rs#L3198) |
 | Query deadline | 30,000 ms | Cooperative cancellation at a deadline check. | [engine.rs:373](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L373) |
 | Query memory budget | 256 MiB | Accounted operators can fail. This is not an RSS cap. | [engine.rs:374](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L374) |
-| Coordinator fan-in | 64 MiB | Reduce the gathered result or review --max-fanin-mb. | [cluster/coordinator.rs:779](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs#L779) |
+| Coordinator fan-in | 64 MiB | Reduce the gathered result or review --max-fanin-mb. | [cluster/coordinator.rs:780](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs#L780) |
 | WAL archive count | 4,096 segments | The oldest history is pruned. | [storage/wal.rs:1024](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs#L1024) |
 | WAL archive size | 512 MiB | Byte pressure also prunes history. | [storage/wal.rs:1025](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs#L1025) |
 | pg-mirror without spill | 64 MiB | Buffered transaction exceeding the budget fails. | [streaming/pg_cdc.rs:448](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L448) |

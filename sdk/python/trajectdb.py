@@ -2618,13 +2618,20 @@ class TrajectClient:
         input_messages: Optional[List[Dict[str, Any]]] = None,
         attributes: Optional[Dict[str, Any]] = None,
     ):
-        tid = _current_trace_id.get() or new_trace_id()
+        existing_tid = _current_trace_id.get()
+        is_root_trace = not existing_tid
+        tid = existing_tid or new_trace_id()
         parent = _current_span_id.get()
         sid = new_span_id()
-        step = _current_step.get()
+        step_tok: Optional[contextvars.Token[int]] = None
+        if is_root_trace:
+            step = 0
+            step_tok = _current_step.set(1)
+        else:
+            step = _current_step.get()
+            _current_step.set(step + 1)
         t_tok = _current_trace_id.set(tid)
         s_tok = _current_span_id.set(sid)
-        _current_step.set(step + 1)
 
         rec: Dict[str, Any] = {
             "trace_id": tid,
@@ -2674,8 +2681,11 @@ class TrajectClient:
                         self._on_export_error([rec], export_exc)
                     except Exception as cb_exc:
                         logger.warning("TrajectDB on_export_error callback error: %s", cb_exc)
-            _current_trace_id.reset(t_tok)
-            _current_span_id.reset(s_tok)
+            finally:
+                _current_trace_id.reset(t_tok)
+                _current_span_id.reset(s_tok)
+                if step_tok is not None:
+                    _current_step.reset(step_tok)
 
     def trace_agent(self, agent_name: str, experiment_id: str = ""):
         def decorator(fn: Callable):

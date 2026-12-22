@@ -482,20 +482,25 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             .ok_or_else(|| DbError::InvalidArgument("build_ivf requires 'items' array".into()))?;
         let mut items = Vec::with_capacity(items_arr.len());
         let mut inferred_dim = 0usize;
+        let mut raw_ids: Vec<(Option<String>, Option<String>)> =
+            Vec::with_capacity(items_arr.len());
+        let mut has_any_raw_id = false;
         for it in items_arr {
             let m = it
                 .as_object()
                 .ok_or_else(|| DbError::InvalidArgument("each IVF item must be JSON object".into()))?;
-            let tid = m
-                .get("trace_id")
-                .and_then(|v| v.as_str())
-                .map(|s| TraceId::parse_lossless(s).0)
-                .unwrap_or_else(TraceId::new_random);
-            let sid = m
-                .get("span_id")
-                .and_then(|v| v.as_str())
-                .map(|s| SpanId::parse_lossless(s).0)
-                .unwrap_or_else(SpanId::new_random);
+            let (tid, raw_tid) = match m.get("trace_id").and_then(|v| v.as_str()).map(str::trim) {
+                Some(s) => TraceId::parse_lossless(s),
+                None => (TraceId::new_random(), None),
+            };
+            let (sid, raw_sid) = match m.get("span_id").and_then(|v| v.as_str()).map(str::trim) {
+                Some(s) => SpanId::parse_lossless(s),
+                None => (SpanId::new_random(), None),
+            };
+            if raw_tid.is_some() || raw_sid.is_some() {
+                has_any_raw_id = true;
+            }
+            raw_ids.push((raw_tid, raw_sid));
             let tenant_id = m
                 .get("tenant_id")
                 .and_then(|v| v.as_str())
@@ -554,7 +559,8 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             store_exact_f32,
             ..IvfBuildConfig::default()
         };
-        let sum = h.db_ref()?.build_ivf_vector_index(&items, &cfg)?;
+        let raw_slice = has_any_raw_id.then_some(raw_ids.as_slice());
+        let sum = h.db_ref()?.build_ivf_vector_index_with_raw_ids(&items, raw_slice, &cfg)?;
         let mut out = BTreeMap::new();
         out.insert("dim".into(), JsonValue::Int(sum.dim as i64));
         out.insert("total_vectors".into(), JsonValue::Int(sum.total_vectors as i64));
@@ -671,8 +677,8 @@ pub unsafe extern "C" fn trajectdb_vector_search_json(
             .into_iter()
             .map(|hit| {
                 let mut m = BTreeMap::new();
-                m.insert("trace_id".into(), JsonValue::String(hit.trace_id.to_hex()));
-                m.insert("span_id".into(), JsonValue::String(hit.span_id.to_hex()));
+                m.insert("trace_id".into(), JsonValue::String(hit.display_trace_id()));
+                m.insert("span_id".into(), JsonValue::String(hit.display_span_id()));
                 m.insert("distance".into(), JsonValue::Float(hit.distance as f64));
                 m.insert("similarity".into(), JsonValue::Float(hit.similarity as f64));
                 JsonValue::Object(m)
@@ -806,5 +812,61 @@ pub unsafe extern "C" fn trajectdb_unpack_tdb(
             set_last_error("panic inside trajectdb_unpack_tdb");
             -1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn test_ffi_build_ivf_empty_string_ids_produce_deterministic_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ffi_ivf_zero_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let handle = unsafe { trajectdb_open(path_c.as_ptr()) };
+        assert!(!handle.is_null(), "trajectdb_open failed");
+
+        let req = CString::new(
+            r#"{"items":[{"trace_id":"","span_id":"   ","vector":[1.0,0.0,0.0,0.0]}],"nlist":1,"nprobe":1}"#,
+        )
+        .unwrap();
+        let build_ptr = unsafe { trajectdb_build_ivf_json(handle, req.as_ptr()) };
+        assert!(!build_ptr.is_null(), "trajectdb_build_ivf_json must succeed");
+        unsafe { trajectdb_free_string(build_ptr) };
+
+        let search_req = CString::new(r#"{"vector":[1.0,0.0,0.0,0.0],"k":1}"#).unwrap();
+        let search_ptr = unsafe { trajectdb_vector_search_json(handle, search_req.as_ptr()) };
+        assert!(!search_ptr.is_null(), "trajectdb_vector_search_json must succeed");
+        let search_str = unsafe { std::ffi::CStr::from_ptr(search_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        unsafe { trajectdb_free_string(search_ptr) };
+
+        let parsed = json::parse(&search_str).unwrap();
+        let hits = parsed.get("hits").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].get("trace_id").and_then(|v| v.as_str()),
+            Some(TraceId::ZERO.to_hex().as_str()),
+            "empty string trace_id in FFI build_ivf must map deterministically to TraceId::ZERO"
+        );
+        assert_eq!(
+            hits[0].get("span_id").and_then(|v| v.as_str()),
+            Some(SpanId::ZERO.to_hex().as_str()),
+            "whitespace span_id in FFI build_ivf must map deterministically to SpanId::ZERO"
+        );
+
+        unsafe { trajectdb_close(handle) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

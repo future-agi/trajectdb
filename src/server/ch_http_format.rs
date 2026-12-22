@@ -422,11 +422,22 @@ pub(crate) fn stream_positional_rows(
 
 /// Encode a merged (positional-row) result in one of the formats the cluster coordinator does not
 /// render itself. Returns `(content_type, body)`, or `None` when `canon` is not handled here.
+#[allow(dead_code)]
 pub(crate) fn encode_positional_rows(
     canon: &str,
     columns: &[String],
     rows: &[Vec<JsonValue>],
     types: &[String],
+) -> Option<(&'static str, Vec<u8>)> {
+    encode_positional_rows_with_native_rev(canon, columns, rows, types, 0)
+}
+
+pub(crate) fn encode_positional_rows_with_native_rev(
+    canon: &str,
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+    types: &[String],
+    native_rev: u64,
 ) -> Option<(&'static str, Vec<u8>)> {
     let tsv_ct = "text/tab-separated-values; charset=utf-8";
     let ndjson_ct = "application/x-ndjson; charset=utf-8";
@@ -530,8 +541,8 @@ pub(crate) fn encode_positional_rows(
         }
         "Native" => Some((
             "application/octet-stream",
-            crate::server::clickhouse_tcp::encode_http_native_block_rows_with_hints(
-                columns, rows, types,
+            crate::server::clickhouse_tcp::encode_http_native_block_rows_with_hints_and_rev(
+                columns, rows, types, native_rev,
             ),
         )),
         _ => None,

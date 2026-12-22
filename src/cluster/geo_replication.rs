@@ -7099,7 +7099,7 @@ impl WanReplicationStream {
         if let Some(sp_to_ingest) = db_span {
             // This record is queued below; the engine must not queue it a second time.
             let _no_feed = WanFeedSuppressGuard::new();
-            self.db.ingest_spans_lww(vec![sp_to_ingest])?;
+            self.db.ingest_spans_lww_trusted(vec![sp_to_ingest])?;
         }
         append_local_record_after_commit(&mut st, &record, committed)?;
         st.next_local_lsn = st.next_local_lsn.saturating_add(1);
@@ -7183,7 +7183,7 @@ impl WanReplicationStream {
         )? {
             // This record is queued below; the engine must not queue it a second time.
             let _no_feed = WanFeedSuppressGuard::new();
-            self.db.ingest_spans_lww(vec![tombstone])?;
+            self.db.ingest_spans_lww_trusted(vec![tombstone])?;
             committed = true;
         }
         append_local_record_after_commit(&mut st, &record, committed)?;

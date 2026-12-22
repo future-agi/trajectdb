@@ -6159,11 +6159,14 @@ fn parse_and_validate_content_encodings(
     }
     // Validate every encoding token upfront so unknown encodings ALWAYS return 415 (even on empty bodies!)
     for enc in &encodings {
-        if !matches!(enc.as_str(), "identity" | "gzip" | "x-gzip" | "deflate" | "zstd") {
+        if !matches!(
+            enc.as_str(),
+            "identity" | "gzip" | "x-gzip" | "deflate" | "zstd" | "lz4"
+        ) {
             return Err((
                 415,
                 format!(
-                    "unsupported Content-Encoding '{enc}'; supported encodings: gzip, deflate, zstd, identity"
+                    "unsupported Content-Encoding '{enc}'; supported encodings: gzip, deflate, zstd, lz4, identity"
                 ),
             ));
         }
@@ -6241,10 +6244,187 @@ pub(crate) fn decompress_http_request_body_owned(
                     .map_err(|e| (400, format!("failed to configure zstd window limit: {e}")))?;
                 read_decompressed_bounded(dec, &mut remaining_budget, max_bytes)?
             }
+            "lz4" => decompress_http_lz4_frames_bounded(&cur, &mut remaining_budget, max_bytes)?,
             _ => unreachable!("validated above"),
         };
     }
     Ok(cur)
+}
+
+/// Bounds-checked standard LZ4 Frame Format (`0x184D2204`) HTTP `Content-Encoding: lz4`
+/// decompressor (used by `clickhouse-connect` and other ClickHouse HTTP clients). Supports single
+/// and concatenated frames, independent and dependent blocks, and enforces the cumulative
+/// `remaining_budget` / `max_bytes` zip-bomb limit (returning 413 on overflow, 400 on corruption).
+fn decompress_http_lz4_frames_bounded(
+    src: &[u8],
+    remaining_budget: &mut usize,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, (u16, String)> {
+    const LZ4_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
+    let too_large = || {
+        (
+            413u16,
+            format!(
+                "decompressed HTTP request body exceeds {} MiB limit",
+                max_bytes / (1024 * 1024)
+            ),
+        )
+    };
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < src.len() {
+        if pos + 7 > src.len() || src[pos..pos + 4] != LZ4_MAGIC {
+            return Err((400, "corrupt lz4 HTTP request body: invalid LZ4 frame magic".into()));
+        }
+        let flg = src[pos + 4];
+        let version = (flg >> 6) & 0x03;
+        if version != 1 {
+            return Err((
+                400,
+                format!("corrupt lz4 HTTP request body: unsupported LZ4 frame version {version}"),
+            ));
+        }
+        if (flg & 0x02) != 0 {
+            return Err((400, "corrupt lz4 HTTP request body: reserved FLG bit set".into()));
+        }
+        let has_block_checksum = (flg & 0x10) != 0;
+        let has_content_size = (flg & 0x08) != 0;
+        let has_content_checksum = (flg & 0x04) != 0;
+        let has_dict_id = (flg & 0x01) != 0;
+        pos += 6; // magic(4) + FLG(1) + BD(1)
+        if has_content_size {
+            if pos + 8 > src.len() {
+                return Err((400, "corrupt lz4 HTTP request body: truncated content size".into()));
+            }
+            let csize = u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap());
+            if csize > *remaining_budget as u64 {
+                return Err(too_large());
+            }
+            pos += 8;
+        }
+        if has_dict_id {
+            if pos + 4 > src.len() {
+                return Err((400, "corrupt lz4 HTTP request body: truncated dict id".into()));
+            }
+            pos += 4;
+        }
+        if pos >= src.len() {
+            return Err((400, "corrupt lz4 HTTP request body: missing header checksum".into()));
+        }
+        pos += 1; // HC byte
+
+        loop {
+            if pos + 4 > src.len() {
+                return Err((400, "corrupt lz4 HTTP request body: truncated block header".into()));
+            }
+            let raw_blk = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if raw_blk == 0 {
+                if has_content_checksum {
+                    if pos + 4 > src.len() {
+                        return Err((
+                            400,
+                            "corrupt lz4 HTTP request body: truncated content checksum".into(),
+                        ));
+                    }
+                    pos += 4;
+                }
+                break;
+            }
+            let uncompressed = (raw_blk & 0x8000_0000) != 0;
+            let blk_len = (raw_blk & 0x7FFF_FFFF) as usize;
+            if pos.checked_add(blk_len).is_none_or(|e| e > src.len()) {
+                return Err((400, "corrupt lz4 HTTP request body: truncated block payload".into()));
+            }
+            let blk = &src[pos..pos + blk_len];
+            pos += blk_len;
+            if has_block_checksum {
+                if pos + 4 > src.len() {
+                    return Err((
+                        400,
+                        "corrupt lz4 HTTP request body: truncated block checksum".into(),
+                    ));
+                }
+                pos += 4;
+            }
+            let before = out.len();
+            if uncompressed {
+                if blk.len() > *remaining_budget {
+                    return Err(too_large());
+                }
+                out.extend_from_slice(blk);
+            } else {
+                let cap_total = before.saturating_add(*remaining_budget);
+                let mut bp = 0usize;
+                while bp < blk.len() {
+                    let token = blk[bp];
+                    bp += 1;
+                    let mut lit_len = (token >> 4) as usize;
+                    if lit_len == 15 {
+                        loop {
+                            let b = *blk.get(bp).ok_or_else(|| {
+                                (400u16, "corrupt lz4 HTTP request body: truncated literal length".into())
+                            })?;
+                            bp += 1;
+                            lit_len = lit_len.saturating_add(b as usize);
+                            if lit_len > cap_total {
+                                return Err(too_large());
+                            }
+                            if b != 255 {
+                                break;
+                            }
+                        }
+                    }
+                    if bp.checked_add(lit_len).is_none_or(|e| e > blk.len()) {
+                        return Err((400, "corrupt lz4 HTTP request body: truncated literals".into()));
+                    }
+                    if out.len().saturating_add(lit_len) > cap_total {
+                        return Err(too_large());
+                    }
+                    out.extend_from_slice(&blk[bp..bp + lit_len]);
+                    bp += lit_len;
+                    if bp >= blk.len() {
+                        break;
+                    }
+                    if bp + 2 > blk.len() {
+                        return Err((400, "corrupt lz4 HTTP request body: truncated match offset".into()));
+                    }
+                    let offset = u16::from_le_bytes([blk[bp], blk[bp + 1]]) as usize;
+                    bp += 2;
+                    if offset == 0 || offset > out.len() {
+                        return Err((400, "corrupt lz4 HTTP request body: invalid match offset".into()));
+                    }
+                    let mut match_len = ((token & 0x0F) as usize) + 4;
+                    if (token & 0x0F) == 15 {
+                        loop {
+                            let b = *blk.get(bp).ok_or_else(|| {
+                                (400u16, "corrupt lz4 HTTP request body: truncated match length".into())
+                            })?;
+                            bp += 1;
+                            match_len = match_len.saturating_add(b as usize);
+                            if match_len > cap_total {
+                                return Err(too_large());
+                            }
+                            if b != 255 {
+                                break;
+                            }
+                        }
+                    }
+                    if out.len().saturating_add(match_len) > cap_total {
+                        return Err(too_large());
+                    }
+                    let start_idx = out.len() - offset;
+                    for j in 0..match_len {
+                        let byte = out[start_idx + j];
+                        out.push(byte);
+                    }
+                }
+            }
+            let produced = out.len() - before;
+            *remaining_budget = remaining_budget.saturating_sub(produced);
+        }
+    }
+    Ok(out)
 }
 
 /// Borrowed wrapper for direct in-process `handle_request` callers (validates header tokens before cloning).
@@ -7907,5 +8087,54 @@ mod internal_dremel_auth_tests {
                 .is_none(),
             "matching cluster peer token must authorize internal dremel request"
         );
+    }
+
+    #[test]
+    fn test_decompress_http_lz4_frames_bounded_single_concat_dependent_overflow_and_corrupt() {
+        let make_frame = |blocks: &[(bool, &[u8])]| -> Vec<u8> {
+            let mut out = vec![0x04, 0x22, 0x4D, 0x18, 0x40, 0x40, 0x00];
+            for &(uncompressed, data) in blocks {
+                let len = (data.len() as u32) | if uncompressed { 0x8000_0000 } else { 0 };
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out
+        };
+
+        // 1. Single frame with compressed block: literal "abcd" + match offset=4 len=8 ("abcdabcd")
+        let blk1 = [0x44u8, b'a', b'b', b'c', b'd', 0x04, 0x00];
+        let single = make_frame(&[(false, &blk1)]);
+        let mut budget = 1024;
+        let dec = decompress_http_lz4_frames_bounded(&single, &mut budget, 1024).unwrap();
+        assert_eq!(dec, b"abcdabcdabcd");
+
+        // 2. Concatenated frames (frame1 + uncompressed frame2 "XYZ")
+        let mut concat = single.clone();
+        concat.extend_from_slice(&make_frame(&[(true, b"XYZ")]));
+        let mut budget2 = 1024;
+        let dec2 = decompress_http_lz4_frames_bounded(&concat, &mut budget2, 1024).unwrap();
+        assert_eq!(dec2, b"abcdabcdabcdXYZ");
+
+        // 3. Dependent blocks: block 1 emits "hello", block 2 back-references offset=5 len=5 ("hello")
+        let blk_dep = [0x01u8, 0x05, 0x00]; // 0 literals, match_len = 1+4 = 5, offset = 5
+        let dep_frame = make_frame(&[(true, b"hello"), (false, &blk_dep)]);
+        let mut budget3 = 1024;
+        let dec3 = decompress_http_lz4_frames_bounded(&dep_frame, &mut budget3, 1024).unwrap();
+        assert_eq!(dec3, b"hellohello");
+
+        // 4. Budget overflow returns 413
+        let mut small_budget = 8;
+        let err_413 = decompress_http_lz4_frames_bounded(&single, &mut small_budget, 1024)
+            .expect_err("exceeding decompression budget must return 413");
+        assert_eq!(err_413.0, 413);
+
+        // 5. Corrupt back-reference offset (> out.len()) returns 400
+        let bad_blk = [0x10u8, b'a', 0x09, 0x00]; // literal 'a', offset=9 > 1
+        let corrupt = make_frame(&[(false, &bad_blk)]);
+        let mut budget5 = 1024;
+        let err_400 = decompress_http_lz4_frames_bounded(&corrupt, &mut budget5, 1024)
+            .expect_err("corrupt match offset must return 400");
+        assert_eq!(err_400.0, 400);
     }
 }

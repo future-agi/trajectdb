@@ -10311,7 +10311,7 @@ impl ShardRaftGroup {
                 if !spans.is_empty() {
                     // Apply the already authorized, tenant-stamped batch identically on every
                     // replica. A coordinator policy name is not a replica-local SQL identity.
-                    self.db.ingest_spans_lww(spans)?;
+                    self.db.ingest_spans_lww_trusted(spans)?;
                 }
                 Ok(ApplyEntryOutcome {
                     applied_count: count,

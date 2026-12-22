@@ -6837,7 +6837,13 @@ fn handle_flight_query(
     let stream_res = if exclude_migrated.is_some() {
         db.execute_sql_with_database_role_and_rebalance_filter(sql, None, principal, exclude_migrated)
             .and_then(|res| {
-                crate::codec::arrow_parquet::stream_arrow_ipc_chunks(res.columns, res.rows, 4096)
+                let hints = res.declared_arrow_type_hints_with_db(db, Some(sql));
+                crate::codec::arrow_parquet::stream_arrow_ipc_chunks_with_types(
+                    res.columns,
+                    hints,
+                    res.rows,
+                    4096,
+                )
             })
     } else {
         db.stream_query_to_arrow_ipc_as_role(sql, role)
@@ -12627,6 +12633,8 @@ fn handle_clickhouse_http(
                                 let parse_ref = &parse_one;
                                 let apply_ctx =
                                     crate::cluster::apply_level::capture_apply_context();
+                                let worker_apply_ctx =
+                                    crate::cluster::apply_level::capture_worker_apply_context();
                                 std::thread::scope(|scope| {
                                     let mut handles = Vec::with_capacity(workers);
                                     for _ in 0..workers {
@@ -12635,33 +12643,41 @@ fn handle_clickhouse_http(
                                                 Vec<(usize, Span)>,
                                                 (u16, i32, String),
                                             > {
-                                                crate::cluster::apply_level::with_apply_context(
-                                                    apply_ctx,
+                                                crate::cluster::apply_level::with_worker_apply_context(
+                                                    worker_apply_ctx,
                                                     || {
-                                                        let mut local = Vec::new();
-                                                        while !failed_ref.load(
-                                                            std::sync::atomic::Ordering::Relaxed,
-                                                        ) {
-                                                            let idx = next_ref.fetch_add(
-                                                                1,
-                                                                std::sync::atomic::Ordering::Relaxed,
-                                                            );
-                                                            if idx >= lines_ref.len() {
-                                                                break;
-                                                            }
-                                                            let (lineno, l) = lines_ref[idx];
-                                                            match parse_ref(lineno, l) {
-                                                                Ok(sp) => local.push((idx, sp)),
-                                                                Err(e) => {
-                                                                    failed_ref.store(
-                                                                        true,
+                                                        crate::cluster::apply_level::with_apply_context(
+                                                            apply_ctx,
+                                                            || {
+                                                                let mut local = Vec::new();
+                                                                while !failed_ref.load(
+                                                                    std::sync::atomic::Ordering::Relaxed,
+                                                                ) {
+                                                                    let idx = next_ref.fetch_add(
+                                                                        1,
                                                                         std::sync::atomic::Ordering::Relaxed,
                                                                     );
-                                                                    return Err(e);
+                                                                    if idx >= lines_ref.len() {
+                                                                        break;
+                                                                    }
+                                                                    let (lineno, l) =
+                                                                        lines_ref[idx];
+                                                                    match parse_ref(lineno, l) {
+                                                                        Ok(sp) => {
+                                                                            local.push((idx, sp))
+                                                                        }
+                                                                        Err(e) => {
+                                                                            failed_ref.store(
+                                                                                true,
+                                                                                std::sync::atomic::Ordering::Relaxed,
+                                                                            );
+                                                                            return Err(e);
+                                                                        }
+                                                                    }
                                                                 }
-                                                            }
-                                                        }
-                                                        Ok(local)
+                                                                Ok(local)
+                                                            },
+                                                        )
                                                     },
                                                 )
                                             },
@@ -12803,6 +12819,39 @@ fn handle_clickhouse_http(
                             }
                         }
 
+                        let preserve_u64_cols: std::collections::HashSet<String> =
+                            if !crate::cluster::apply_level::replicated_apply_below(
+                                crate::cluster::apply_level::LEVEL_STRICT_JSON_EACH_ROW_UINT64,
+                            ) {
+                                db.custom_tables()
+                                    .describe_table(&target)
+                                    .ok()
+                                    .map(|schema| {
+                                        schema
+                                            .columns
+                                            .iter()
+                                            .filter(|c| {
+                                                let mut ty = &c.col_type;
+                                                while let crate::storage::custom_tables::CustomColType::Nullable(inner)
+                                                    | crate::storage::custom_tables::CustomColType::LowCardinality(inner)
+                                                    | crate::storage::custom_tables::CustomColType::Array(inner) = ty
+                                                {
+                                                    ty = inner;
+                                                }
+                                                matches!(
+                                                    ty,
+                                                    crate::storage::custom_tables::CustomColType::UInt64
+                                                        | crate::storage::custom_tables::CustomColType::UInt128
+                                                        | crate::storage::custom_tables::CustomColType::Int128
+                                                )
+                                            })
+                                            .map(|c| c.name.to_ascii_lowercase())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                std::collections::HashSet::new()
+                            };
                         drop(cut);
                         let parse_custom_slice = |slice: &[(usize, &str)]| -> std::result::Result<
                             Vec<BTreeMap<String, JsonValue>>,
@@ -12810,7 +12859,15 @@ fn handle_clickhouse_http(
                         > {
                             let mut out = Vec::with_capacity(slice.len());
                             for &(lineno, l) in slice {
-                                let mut v = json::parse(l).map_err(|e| {
+                                let mut v = if !preserve_u64_cols.is_empty() {
+                                    json::parse_preserving_large_u64_for_columns(
+                                        l,
+                                        &preserve_u64_cols,
+                                    )
+                                } else {
+                                    json::parse(l)
+                                }
+                                .map_err(|e| {
                                     (
                                         400u16,
                                         CH_HTTP_ERR_CANNOT_PARSE,
@@ -12842,13 +12899,20 @@ fn handle_clickhouse_http(
                                 .min(count / 2);
                             let chunk_sz = count.div_ceil(workers);
                             let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+                            let worker_apply_ctx =
+                                crate::cluster::apply_level::capture_worker_apply_context();
                             std::thread::scope(|scope| {
                                 let mut handles = Vec::with_capacity(workers);
                                 for ch in non_empty_lines.chunks(chunk_sz) {
                                     handles.push(scope.spawn(move || {
-                                        crate::cluster::apply_level::with_apply_context(
-                                            apply_ctx,
-                                            || parse_custom_slice(ch),
+                                        crate::cluster::apply_level::with_worker_apply_context(
+                                            worker_apply_ctx,
+                                            || {
+                                                crate::cluster::apply_level::with_apply_context(
+                                                    apply_ctx,
+                                                    || parse_custom_slice(ch),
+                                                )
+                                            },
                                         )
                                     }));
                                 }
@@ -13577,12 +13641,28 @@ fn handle_clickhouse_http(
                     }
                 }
             }
-            let native_bytes =
-                crate::server::clickhouse_tcp::encode_http_native_block_rows_with_hints(
+            let native_rev = parse_query_param(&req.query, "client_protocol_version")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let mut native_bytes =
+                crate::server::clickhouse_tcp::encode_http_native_block_rows_with_hints_and_rev(
                     &cols,
                     &row_vecs,
                     &ch_col_types,
+                    native_rev,
                 );
+            let ch_compress = parse_query_param(&req.query, "compress")
+                .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+            if ch_compress {
+                let method = parse_query_param(&req.query, "network_compression_method")
+                    .or_else(|| parse_query_param(&req.query, "compression"))
+                    .unwrap_or_else(|| "lz4".into());
+                native_bytes =
+                    crate::server::clickhouse_tcp::encode_http_native_compressed_frames(
+                        &native_bytes,
+                        &method,
+                    );
+            }
             HttpResponse::bytes(200, "application/octet-stream", native_bytes)
         }
         "JSON" => {
@@ -14210,8 +14290,8 @@ fn handle_hybrid_search(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
                 hits.into_iter()
                     .map(|h| {
                         let mut m = BTreeMap::new();
-                        m.insert("trace_id".into(), JsonValue::String(h.trace_id.to_hex()));
-                        m.insert("span_id".into(), JsonValue::String(h.span_id.to_hex()));
+                        m.insert("trace_id".into(), JsonValue::String(h.display_trace_id()));
+                        m.insert("span_id".into(), JsonValue::String(h.display_span_id()));
                         m.insert("rrf_score".into(), JsonValue::Float(h.rrf_score));
                         if let Some(r) = h.bm25_rank {
                             m.insert("bm25_rank".into(), JsonValue::Int(r as i64));
@@ -14244,19 +14324,46 @@ fn handle_vectors_build(db: &TrajectDb, req: &HttpRequest, is_admin: bool) -> Ht
     let Some(items_arr) = val.get("items").and_then(|v| v.as_array()) else {
         return HttpResponse::error_json(400, "expected JSON 'items' array");
     };
+    let allow_raw_ids = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_ARBITRARY_RAW_IDS,
+    );
     let mut items = Vec::with_capacity(items_arr.len());
+    let mut raw_ids: Vec<(Option<String>, Option<String>)> = Vec::with_capacity(items_arr.len());
+    let mut has_any_raw_id = false;
     let mut inferred_dim = 0usize;
     for (idx, it) in items_arr.iter().enumerate() {
-        let tid = it
-            .get("trace_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| TraceId::parse_flexible(s).ok())
-            .unwrap_or_else(TraceId::new_random);
-        let sid = it
-            .get("span_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| SpanId::parse_flexible(s).ok())
-            .unwrap_or_else(SpanId::new_random);
+        let (tid, raw_tid) = if allow_raw_ids {
+            match it.get("trace_id").and_then(|v| v.as_str()) {
+                Some(s) if s.trim().is_empty() => (TraceId::ZERO, None),
+                Some(s) => TraceId::parse_lossless(s.trim()),
+                None => (TraceId::new_random(), None),
+            }
+        } else {
+            let t = it
+                .get("trace_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| TraceId::parse_flexible(s).ok())
+                .unwrap_or_else(TraceId::new_random);
+            (t, None)
+        };
+        let (sid, raw_sid) = if allow_raw_ids {
+            match it.get("span_id").and_then(|v| v.as_str()) {
+                Some(s) if s.trim().is_empty() => (SpanId::ZERO, None),
+                Some(s) => SpanId::parse_lossless(s.trim()),
+                None => (SpanId::new_random(), None),
+            }
+        } else {
+            let s = it
+                .get("span_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| SpanId::parse_flexible(s).ok())
+                .unwrap_or_else(SpanId::new_random);
+            (s, None)
+        };
+        if raw_tid.is_some() || raw_sid.is_some() {
+            has_any_raw_id = true;
+        }
+        raw_ids.push((raw_tid, raw_sid));
         let tenant_id = it
             .get("tenant_id")
             .and_then(|v| v.as_str())
@@ -14310,7 +14417,13 @@ fn handle_vectors_build(db: &TrajectDb, req: &HttpRequest, is_admin: bool) -> Ht
         store_exact_f32,
         ..crate::storage::ivf_vector::IvfBuildConfig::default()
     };
-    match db.build_ivf_vector_index(&items, &cfg) {
+    let raw_slice = (allow_raw_ids && has_any_raw_id).then_some(raw_ids.as_slice());
+    let build_res = if let Some(slice) = raw_slice {
+        db.build_ivf_vector_index_with_raw_ids(&items, Some(slice), &cfg)
+    } else {
+        db.build_ivf_vector_index(&items, &cfg)
+    };
+    match build_res {
         Ok(sum) => {
             let mut m = BTreeMap::new();
             m.insert("dim".into(), JsonValue::Int(sum.dim as i64));
@@ -14512,8 +14625,8 @@ fn handle_vectors_search(
                 hits.into_iter()
                     .map(|h| {
                         let mut hm = BTreeMap::new();
-                        hm.insert("trace_id".into(), JsonValue::String(h.trace_id.to_hex()));
-                        hm.insert("span_id".into(), JsonValue::String(h.span_id.to_hex()));
+                        hm.insert("trace_id".into(), JsonValue::String(h.display_trace_id()));
+                        hm.insert("span_id".into(), JsonValue::String(h.display_span_id()));
                         hm.insert("distance".into(), JsonValue::Float(h.distance as f64));
                         hm.insert("similarity".into(), JsonValue::Float(h.similarity as f64));
                         JsonValue::Object(hm)
@@ -14721,20 +14834,47 @@ fn handle_post_annotation(
     let Ok(val) = json::parse(s) else {
         return HttpResponse::error_json(400, "invalid json");
     };
-    let Some(tid_s) = val.get("trace_id").and_then(|v| v.as_str()) else {
-        return HttpResponse::error_json(400, "missing trace_id");
+    let allow_raw_ids = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_ARBITRARY_RAW_IDS,
+    );
+    let (tid, raw_tid) = if allow_raw_ids {
+        let Some(tid_s) = val
+            .get("trace_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return HttpResponse::error_json(400, "missing trace_id");
+        };
+        TraceId::parse_lossless(tid_s)
+    } else {
+        let Some(tid_s) = val.get("trace_id").and_then(|v| v.as_str()) else {
+            return HttpResponse::error_json(400, "missing trace_id");
+        };
+        let Ok(tid) = TraceId::parse_flexible(tid_s) else {
+            return HttpResponse::error_json(400, "invalid trace_id");
+        };
+        (tid, None)
     };
-    let Ok(tid) = TraceId::parse_flexible(tid_s) else {
-        return HttpResponse::error_json(400, "invalid trace_id");
-    };
-    let span_id = match val.get("span_id") {
-        None | Some(JsonValue::Null) => None,
+    let (span_id, raw_sid): (Option<SpanId>, Option<String>) = match val.get("span_id") {
+        None | Some(JsonValue::Null) => (None, None),
         Some(v) => match v.as_str().map(str::trim) {
-            Some("") => None,
-            Some(sid_s) => match SpanId::parse_flexible(sid_s) {
-                Ok(sid) => Some(sid),
-                Err(_) => return HttpResponse::error_json(400, "invalid span_id"),
-            },
+            Some("") => (None, None),
+            Some(sid_s) => {
+                if allow_raw_ids {
+                    if crate::model::span::is_nil_uuid_or_zero_hex(sid_s) {
+                        (None, None)
+                    } else {
+                        let (sid, raw) = SpanId::parse_lossless(sid_s);
+                        (Some(sid), raw)
+                    }
+                } else {
+                    match SpanId::parse_flexible(sid_s) {
+                        Ok(sid) => (Some(sid), None),
+                        Err(_) => return HttpResponse::error_json(400, "invalid span_id"),
+                    }
+                }
+            }
             None => return HttpResponse::error_json(400, "invalid span_id"),
         },
     };
@@ -14772,31 +14912,67 @@ fn handle_post_annotation(
         .get("timestamp_ns")
         .or_else(|| val.get("created_ns"))
         .and_then(|v| v.as_u64());
-    match db.add_annotation_with_id(
-        tid,
-        span_id,
-        name,
-        label,
-        score,
-        comment,
-        annotator,
-        explicit_id,
-        explicit_ts,
-    ) {
+    let add_res = if allow_raw_ids {
+        db.add_annotation_with_raw_ids(
+            tid,
+            span_id,
+            raw_tid.as_deref(),
+            raw_sid.as_deref(),
+            name,
+            label,
+            score,
+            comment,
+            annotator,
+            explicit_id,
+            explicit_ts,
+        )
+    } else {
+        db.add_annotation_with_id(
+            tid,
+            span_id,
+            name,
+            label,
+            score,
+            comment,
+            annotator,
+            explicit_id,
+            explicit_ts,
+        )
+    };
+    match add_res {
         Ok(ev) => {
             let mut m = BTreeMap::new();
             m.insert("status".into(), JsonValue::String("ok".into()));
-            m.insert("annotation_id".into(), JsonValue::String(ev.score_id));
-            m.insert("trace_id".into(), JsonValue::String(ev.trace_id.to_hex()));
-            m.insert("name".into(), JsonValue::String(ev.name));
-            if let Some(l) = ev.value_cat {
-                m.insert("label".into(), JsonValue::String(l));
+            m.insert("annotation_id".into(), JsonValue::String(ev.score_id.clone()));
+            if allow_raw_ids {
+                let display_tid = ev.display_trace_id();
+                let display_sid = ev.display_span_id();
+                let display_comment = ev.display_rationale();
+                m.insert("trace_id".into(), JsonValue::String(display_tid));
+                if let Some(sid) = display_sid {
+                    m.insert("span_id".into(), JsonValue::String(sid));
+                }
+                m.insert("name".into(), JsonValue::String(ev.name));
+                if let Some(l) = ev.value_cat {
+                    m.insert("label".into(), JsonValue::String(l));
+                }
+                if let Some(sc) = ev.value_num {
+                    m.insert("score".into(), JsonValue::Float(sc));
+                }
+                m.insert("annotator".into(), JsonValue::String(ev.evaluator_version));
+                m.insert("comment".into(), JsonValue::String(display_comment));
+            } else {
+                m.insert("trace_id".into(), JsonValue::String(ev.trace_id.to_hex()));
+                m.insert("name".into(), JsonValue::String(ev.name));
+                if let Some(l) = ev.value_cat {
+                    m.insert("label".into(), JsonValue::String(l));
+                }
+                if let Some(sc) = ev.value_num {
+                    m.insert("score".into(), JsonValue::Float(sc));
+                }
+                m.insert("annotator".into(), JsonValue::String(ev.evaluator_version));
+                m.insert("comment".into(), JsonValue::String(ev.rationale));
             }
-            if let Some(sc) = ev.value_num {
-                m.insert("score".into(), JsonValue::Float(sc));
-            }
-            m.insert("annotator".into(), JsonValue::String(ev.evaluator_version));
-            m.insert("comment".into(), JsonValue::String(ev.rationale));
             HttpResponse::json(201, JsonValue::Object(m).to_canonical_string())
         }
         Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
@@ -14808,8 +14984,7 @@ fn handle_get_annotations(
     req: &HttpRequest,
     resolved_role: Option<&str>,
 ) -> HttpResponse {
-    let tid = parse_query_param(&req.query, "trace_id")
-        .and_then(|s| TraceId::parse_flexible(&s).ok());
+    let tid_raw = parse_query_param(&req.query, "trace_id");
     let annotator = parse_query_param(&req.query, "annotator");
     let limit = parse_query_param(&req.query, "limit")
         .and_then(|s| s.parse::<usize>().ok())
@@ -14820,17 +14995,25 @@ fn handle_get_annotations(
         .get("x-trajectdb-exclude-migrated-to")
         .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v))
         .map(std::sync::Arc::new);
-    match db.list_annotations_with_filter(tid, annotator.as_deref(), limit, resolved_role, exclude) {
+    match db.list_annotations_by_str_with_filter(
+        tid_raw.as_deref(),
+        annotator.as_deref(),
+        limit,
+        resolved_role,
+        exclude,
+    ) {
         Ok(list) => {
             let arr = JsonValue::Array(
                 list.into_iter()
                     .map(|ev| {
+                        let display_tid = ev.display_trace_id();
+                        let display_sid = ev.display_span_id();
                         let display_comment = ev.display_rationale();
                         let mut m = BTreeMap::new();
                         m.insert("annotation_id".into(), JsonValue::String(ev.score_id));
-                        m.insert("trace_id".into(), JsonValue::String(ev.trace_id.to_hex()));
-                        if let Some(sid) = ev.span_id {
-                            m.insert("span_id".into(), JsonValue::String(sid.to_hex()));
+                        m.insert("trace_id".into(), JsonValue::String(display_tid));
+                        if let Some(sid) = display_sid {
+                            m.insert("span_id".into(), JsonValue::String(sid));
                         }
                         m.insert("name".into(), JsonValue::String(ev.name));
                         m.insert(

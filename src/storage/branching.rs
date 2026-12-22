@@ -462,7 +462,31 @@ fn parse_opt_hash256(v: &JsonValue, key: &str) -> Result<Option<Hash256>> {
 }
 
 fn span_from_catalog_json(v: &JsonValue) -> Result<SpanRecord> {
-    let mut span = Span::from_json(v)?;
+    let mut span = Span::from_internal_json(v)?;
+    // Preserve legacy stored branch-catalog event timestamps that were serialized as wrapped
+    // negative `i64` (`timestamp_ns as i64`) before lossless decimal-string encoding.
+    if let Some(raw_events) = v.get("events").and_then(|x| x.as_array()) {
+        let mut parsed_idx = 0usize;
+        for raw_ev in raw_events {
+            if raw_ev.get("name").and_then(|x| x.as_str()).is_none() {
+                continue;
+            }
+            if let Some(ev) = span.events.get_mut(parsed_idx) {
+                match raw_ev.get("timestamp_ns") {
+                    Some(JsonValue::Int(i)) if *i < 0 => {
+                        ev.timestamp_ns = *i as u64;
+                    }
+                    Some(JsonValue::String(s)) => {
+                        if let Ok(u) = s.trim().parse::<u64>() {
+                            ev.timestamp_ns = u;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            parsed_idx += 1;
+        }
+    }
     span.rls_alert_tenant_override = Span::parse_rls_alert_tenant_override_json(v);
     span.context_dag_head = parse_opt_hash256(v, "context_dag_head")?;
     if let Some(depth) = v.get("context_depth").and_then(|x| x.as_u64()) {

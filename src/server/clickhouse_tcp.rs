@@ -5941,7 +5941,7 @@ fn write_block_uncompressed<W: Write>(
 /// Encode `(cols, rows)` as a ClickHouse HTTP `FORMAT Native` (`rev = 0`, no BlockInfo /
 /// custom-serialization header) binary columnar block for `clickhouse-connect` & `dbt-clickhouse`.
 pub fn encode_http_native_block(cols: &[String], rows: &[RowMap]) -> Vec<u8> {
-    encode_http_native_block_with_hints(cols, rows, &[])
+    encode_http_native_block_with_hints_and_rev(cols, rows, &[], 0)
 }
 
 /// Resolve ClickHouse Native wire column specs once for a positional row set so multi-block
@@ -5987,16 +5987,42 @@ pub(crate) fn encode_http_native_block_rows_with_hints(
     rows: &[Vec<JsonValue>],
     type_hints: &[String],
 ) -> Vec<u8> {
+    encode_http_native_block_rows_with_hints_and_rev(cols, rows, type_hints, 0)
+}
+
+pub(crate) fn encode_http_native_block_rows_with_hints_and_rev(
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+    type_hints: &[String],
+    rev: u64,
+) -> Vec<u8> {
     let col_specs = resolve_http_native_col_specs(cols, rows, type_hints);
-    encode_http_native_chunk(&col_specs, rows)
+    if rev == 0 {
+        return encode_http_native_chunk(&col_specs, rows);
+    }
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(cols.len()).saturating_mul(16) + 64);
+    let _ = write_block_uncompressed(&mut out, rev, &col_specs, rows);
+    out
 }
 
 /// Schema-aware ClickHouse HTTP `FORMAT Native` encoder using declared column type hints when
-/// available (`TRA-36`), matching Native TCP `:9000` wire types identically.
+/// available (`rev = 0`), matching Native TCP `:9000` wire types identically.
 pub fn encode_http_native_block_with_hints(
     cols: &[String],
     rows: &[RowMap],
     type_hints: &[String],
+) -> Vec<u8> {
+    encode_http_native_block_with_hints_and_rev(cols, rows, type_hints, 0)
+}
+
+/// Schema-aware ClickHouse HTTP `FORMAT Native` encoder respecting a client-negotiated
+/// `?client_protocol_version=<rev>` parameter (`BlockInfo` for `rev >= REV_BLOCK_INFO`,
+/// custom-serialization flag byte for `rev >= REV_CUSTOM_SERIALIZATION`).
+pub fn encode_http_native_block_with_hints_and_rev(
+    cols: &[String],
+    rows: &[RowMap],
+    type_hints: &[String],
+    rev: u64,
 ) -> Vec<u8> {
     let row_vecs: Vec<Vec<JsonValue>> = rows
         .iter()
@@ -6006,7 +6032,27 @@ pub fn encode_http_native_block_with_hints(
                 .collect()
         })
         .collect();
-    encode_http_native_block_rows_with_hints(cols, &row_vecs, type_hints)
+    encode_http_native_block_rows_with_hints_and_rev(cols, &row_vecs, type_hints, rev)
+}
+
+/// Wrap raw ClickHouse HTTP `FORMAT Native` bytes in ClickHouse compressed block frames
+/// (`CityHash128` + LZ4 or ZSTD) when the client requests `?compress=1`.
+pub fn encode_http_native_compressed_frames(raw: &[u8], method: &str) -> Vec<u8> {
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let use_zstd = method.eq_ignore_ascii_case("zstd");
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    for chunk in raw.chunks(CHUNK_BYTES) {
+        let frame = if use_zstd {
+            encode_clickhouse_zstd_frame(chunk)
+        } else {
+            encode_clickhouse_lz4_frame(chunk)
+        };
+        out.extend_from_slice(&frame);
+    }
+    out
 }
 
 /// Decode one or more concatenated ClickHouse HTTP `FORMAT Native` (`rev = 0`) binary columnar
@@ -7421,7 +7467,7 @@ fn parse_iso8601_to_ns(s: &str) -> Option<i64> {
         let doy = (153 * mp + 2) / 5 + day - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let days = era * 146_097 + doe - 719_468;
-        return Some(days.saturating_mul(86_400_000_000_000));
+        return i64::try_from((days as i128) * 86_400_000_000_000).ok();
     }
     if t.len() < 19 || !t.as_bytes()[..19].is_ascii() {
         return None;
@@ -7463,8 +7509,9 @@ fn parse_iso8601_to_ns(s: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
-    Some(secs.saturating_mul(1_000_000_000).saturating_add(frac_ns))
+    let secs = (days as i128) * 86_400 + (hour * 3600 + min * 60 + sec) as i128;
+    let total_ns = secs.checked_mul(1_000_000_000)?.checked_add(frac_ns as i128)?;
+    i64::try_from(total_ns).ok()
 }
 
 fn format_uuid_bytes(b: &[u8; 16]) -> String {

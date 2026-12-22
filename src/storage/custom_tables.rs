@@ -5155,9 +5155,31 @@ impl CustomColType {
                 "ClickHouse type nesting exceeds max depth ({MAX_CUSTOM_TYPE_DEPTH}): '{raw}'"
             )));
         }
-        let s = raw.trim();
+        let mut s = raw.trim();
         if s.is_empty() {
             return Err(DbError::InvalidArgument("empty column type".into()));
+        }
+        // Strip optional PostgreSQL `pg_catalog.` schema qualifier and `T[]` array suffix syntax
+        // at level 2+ (level-1 replicated apply preserves the earlier refusal).
+        if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active() {
+            if s.len() > 11
+                && s.is_char_boundary(11)
+                && s[..11].eq_ignore_ascii_case("pg_catalog.")
+            {
+                s = s[11..].trim();
+            }
+            if let Some(elem) = s.strip_suffix("[]") {
+                let inner = elem.trim();
+                if inner.is_empty() {
+                    return Err(DbError::InvalidArgument(format!(
+                        "empty element type in array type '{raw}'"
+                    )));
+                }
+                return Ok(CustomColType::Array(Box::new(Self::parse_ch_type_depth(
+                    inner,
+                    depth + 1,
+                )?)));
+            }
         }
         let lower = s.to_ascii_lowercase();
 
@@ -8757,12 +8779,58 @@ impl CustomColDef {
         while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = ty {
             ty = inner;
         }
-        let CustomColType::Vector(dim) = ty else {
-            return Ok(self.col_type.coerce_value(value));
-        };
         if matches!(value, JsonValue::Null) {
             return Ok(JsonValue::Null);
         }
+        match ty {
+            CustomColType::DateTime64(prec) | CustomColType::DateTime64Tz(prec, _) => {
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_DATETIME64_RANGE,
+                ) {
+                    validate_datetime64_value(&self.name, *prec, value)?;
+                }
+                return Ok(self.col_type.coerce_value(value));
+            }
+            CustomColType::UInt64 => {
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_JSON_EACH_ROW_UINT64,
+                ) {
+                    match value {
+                        JsonValue::Float(f)
+                            if !f.is_finite() || *f < 0.0 || *f >= 9223372036854775808.0 =>
+                        {
+                            return Err(DbError::InvalidArgument(format!(
+                                "column '{}' UInt64 value out of exact integer range",
+                                self.name
+                            )));
+                        }
+                        JsonValue::String(s) => {
+                            let t = s.trim();
+                            if !t.is_empty()
+                                && (t.starts_with('-')
+                                    || t.bytes().all(|b| b.is_ascii_digit()))
+                                && let Ok(v) = t.parse::<i128>()
+                                && (v < 0 || v > u64::MAX as i128)
+                            {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "column '{}' UInt64 value '{}' out of range (0..={})",
+                                    self.name,
+                                    t,
+                                    u64::MAX
+                                )));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(self.col_type.coerce_value(value));
+            }
+            CustomColType::Vector(_) => {}
+            _ => return Ok(self.col_type.coerce_value(value)),
+        }
+        let CustomColType::Vector(dim) = ty else {
+            return Ok(self.col_type.coerce_value(value));
+        };
         let parsed;
         let value = if let JsonValue::String(text) = value {
             parsed = json::parse(text.trim()).map_err(|_| {
@@ -8798,6 +8866,189 @@ impl CustomColDef {
     pub(crate) fn check_insert_value(&self, value: &JsonValue) -> Result<()> {
         self.prepare_insert_value(value).map(|_| ())
     }
+}
+
+/// Validate a `DateTime64(prec)` value at write time so timestamps exceeding signed 64-bit tick
+/// range (e.g. `2262-04-11 23:47:16.854775808` for `DateTime64(9)`) are rejected instead of
+/// silently clamping on numeric projection.
+fn validate_datetime64_value(col_name: &str, prec: u8, value: &JsonValue) -> Result<()> {
+    match value {
+        JsonValue::Float(f) => {
+            if !f.is_finite() || *f < (i64::MIN as f64) || *f >= 9223372036854775808.0 {
+                return Err(DbError::InvalidArgument(format!(
+                    "column '{col_name}' DateTime64({prec}) numeric value is outside signed 64-bit range"
+                )));
+            }
+            Ok(())
+        }
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(());
+            }
+            // Pure integer string: verify signed 64-bit range without changing in-range semantics.
+            let is_int_str = if let Some(rest) = t.strip_prefix('-').or_else(|| t.strip_prefix('+'))
+            {
+                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+            } else {
+                t.bytes().all(|b| b.is_ascii_digit())
+            };
+            if is_int_str {
+                if t.parse::<i64>().is_err() {
+                    return Err(DbError::InvalidArgument(format!(
+                        "column '{col_name}' DateTime64({prec}) value exceeds signed 64-bit range"
+                    )));
+                }
+                return Ok(());
+            }
+            // ISO-8601 / ClickHouse calendar datetime string (`YYYY-MM-DD...`).
+            let bytes = t.as_bytes();
+            if t.len() >= 10 && t.is_ascii() && bytes[4] == b'-' && bytes[7] == b'-' {
+                validate_datetime64_iso_range(col_name, prec, t)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_datetime64_iso_range(col_name: &str, prec: u8, t: &str) -> Result<()> {
+    let err = || {
+        DbError::InvalidArgument(format!(
+            "column '{col_name}' DateTime64({prec}) timestamp is out of signed 64-bit representable range"
+        ))
+    };
+    let tz_err = || {
+        DbError::InvalidArgument(format!(
+            "column '{col_name}' DateTime64({prec}) timestamp has invalid timezone offset"
+        ))
+    };
+    let Ok(y) = t[0..4].parse::<i64>() else {
+        return Ok(());
+    };
+    let Ok(mo) = t[5..7].parse::<u32>() else {
+        return Ok(());
+    };
+    let Ok(d) = t[8..10].parse::<u32>() else {
+        return Ok(());
+    };
+    let max_day = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return Ok(()),
+    };
+    if d < 1 || d > max_day {
+        return Ok(());
+    }
+    let mut h: i64 = 0;
+    let mut mi: i64 = 0;
+    let mut sec: i64 = 0;
+    let mut frac_ticks: i128 = 0;
+    let mut tz_offset_sec: i64 = 0;
+    let prec_u32 = (prec as u32).min(9);
+    let scale = 10_i128.pow(prec_u32);
+    if t.len() > 10 {
+        let bytes = t.as_bytes();
+        if bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ' {
+            return Ok(());
+        }
+        let rest = &t[11..];
+        if rest.len() < 8 || rest.as_bytes()[2] != b':' || rest.as_bytes()[5] != b':' {
+            return Ok(());
+        }
+        let Ok(ph) = rest[0..2].parse::<i64>() else {
+            return Ok(());
+        };
+        let Ok(pmi) = rest[3..5].parse::<i64>() else {
+            return Ok(());
+        };
+        let Ok(psec) = rest[6..8].parse::<i64>() else {
+            return Ok(());
+        };
+        if !(0..=23).contains(&ph) || !(0..=59).contains(&pmi) || !(0..=59).contains(&psec) {
+            return Ok(());
+        }
+        h = ph;
+        mi = pmi;
+        sec = psec;
+        let mut tail = &rest[8..];
+        if let Some(after_dot) = tail.strip_prefix('.') {
+            let frac_len = after_dot
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if frac_len == 0 {
+                return Err(err());
+            }
+            let frac_str = &after_dot[..frac_len];
+            if prec_u32 > 0 {
+                let mut mult = scale / 10;
+                for b in frac_str.bytes().take(prec_u32 as usize) {
+                    frac_ticks += ((b - b'0') as i128) * mult;
+                    mult /= 10;
+                }
+            }
+            tail = &after_dot[frac_len..];
+        }
+        if !tail.is_empty() && !tail.eq_ignore_ascii_case("Z") {
+            let sign = if let Some(s) = tail.strip_prefix('+') {
+                tail = s;
+                1i64
+            } else if let Some(s) = tail.strip_prefix('-') {
+                tail = s;
+                -1i64
+            } else {
+                return Ok(());
+            };
+            let (hh, mm) = if let Some((hh, mm)) = tail.split_once(':') {
+                (hh, mm)
+            } else if tail.len() == 4 {
+                (&tail[0..2], &tail[2..4])
+            } else {
+                return Ok(());
+            };
+            if hh.len() == 2 && mm.len() == 2 {
+                let tzh: i64 = hh.parse().map_err(|_| tz_err())?;
+                let tzm: i64 = mm.parse().map_err(|_| tz_err())?;
+                if !(0..=23).contains(&tzh) || !(0..=59).contains(&tzm) {
+                    return Err(tz_err());
+                }
+                tz_offset_sec = sign * (tzh * 3600 + tzm * 60);
+            } else {
+                return Err(tz_err());
+            }
+        }
+    }
+    let y_adj = y - if mo <= 2 { 1 } else { 0 };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400) as u64;
+    let m_adj = if mo > 2 { mo - 3 } else { mo + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = (era as i128) * 146_097 + (doe as i128) - 719_468;
+    let total_secs = days
+        .checked_mul(86_400)
+        .and_then(|v| v.checked_add((h * 3600 + mi * 60 + sec) as i128))
+        .and_then(|v| v.checked_sub(tz_offset_sec as i128))
+        .ok_or_else(err)?;
+    let total_ticks = total_secs
+        .checked_mul(scale)
+        .and_then(|v| v.checked_add(frac_ticks))
+        .ok_or_else(err)?;
+    if i64::try_from(total_ticks).is_err() {
+        return Err(err());
+    }
+    Ok(())
+}
+
+impl CustomColDef {
 
     /// TRA-308: refuse a caller-supplied string that an `Array`, `Tuple` or `Map` column would
     /// otherwise store as a plain string (anything that is not JSON text of the column's shape).
