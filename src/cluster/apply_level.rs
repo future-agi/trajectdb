@@ -285,8 +285,9 @@ std::thread_local! {
     /// scoped morsel workers so node-local `max_query_memory_bytes` never diverges replicas.
     static WORKER_SKIP_EVAL_BUDGET: Cell<bool> = const { Cell::new(false) };
     /// Active during level-1 Multi-Raft apply before `non_finite_float_v1` activates: span and
-    /// custom-table writes replace non-finite floats with `Null` before persisting so replicas,
-    /// WAL replay, segment flushes, and canonical level-1 snapshots stay identical.
+    /// custom-table writes replace non-finite floats in JSON-serialized span fields and
+    /// custom-table rows with `Null` before persisting (leaving binary `cost_usd` untouched) so
+    /// replicas, WAL replay, segment flushes, and canonical level-1 snapshots agree on those fields.
     static CANONICALIZE_NON_FINITE_FLOATS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -552,8 +553,10 @@ pub fn with_non_finite_float_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R
 }
 
 /// RAII guard active during level-1 Multi-Raft apply before `non_finite_float_v1` activates.
-/// While active, span and custom-table writes canonicalize non-finite IEEE-754 floats to `Null`
-/// before persisting so every replica, WAL replay, flush, and canonical level-1 snapshot agree.
+/// While active, span and custom-table writes canonicalize non-finite IEEE-754 floats in
+/// JSON-serialized span fields and custom-table rows to `Null` before persisting (leaving binary
+/// `cost_usd` untouched) so every replica, WAL replay, flush, and canonical level-1 snapshot agree
+/// on those fields.
 pub(crate) struct CanonicalizeNonFiniteFloatsScope {
     prev: bool,
 }

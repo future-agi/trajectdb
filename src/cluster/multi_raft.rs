@@ -9738,8 +9738,9 @@ impl ShardRaftGroup {
         let _apply_level =
             crate::cluster::apply_level::ApplyLevelScope::enter(envelope.apply_level);
         // At apply level 1 before `non_finite_float_v1` activates, canonicalize non-finite floats
-        // to `Null` on span/custom-table writes (e.g. `ApplyLocalHttpWrite` OTLP `/v1/traces`) so
-        // every replica, WAL replay, segment flush, and canonical level-1 snapshot stay identical.
+        // in JSON-serialized span fields and custom-table rows to `Null` on replicated writes
+        // (e.g. `ApplyLocalHttpWrite` OTLP `/v1/traces`), leaving binary `cost_usd` untouched, so
+        // every replica, WAL replay, segment flush, and canonical level-1 snapshot agree on them.
         let canonicalize_non_finite = envelope.apply_level
             < crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS
             && !self.non_finite_float_active_for_index(entry.index)?;

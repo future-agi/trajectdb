@@ -6558,7 +6558,7 @@ fn load_mv_catalog_defs(
             };
         }
     };
-    let parsed = match json::parse(&text) {
+    let parsed = match json::parse_tagged_internal(&text) {
         Ok(v) => v,
         Err(e) => {
             return if is_env {

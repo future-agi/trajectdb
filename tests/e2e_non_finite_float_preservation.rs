@@ -13,8 +13,10 @@ use std::time::Duration;
 
 use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::codec::protobuf::ProtoWriter;
+use trajectdb::crypto::aead::KeyRing;
 use trajectdb::server::http::spawn_server;
 use trajectdb::storage::custom_tables::CustomRow;
+use trajectdb::storage::materialized_views::MvFilter;
 use trajectdb::{DbConfig, SpanId, SyncMode, TraceId, TrajectDb};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1114,5 +1116,97 @@ fn pre_upgrade_canonical_reserved_keys_are_not_reinterpreted_on_read() {
     {
         let db = open_db(dir.path());
         verify_ct(&db, true, "after_restart");
+    }
+}
+
+#[test]
+fn mv_catalog_checkpoint_with_non_finite_filter_reopens_cleanly() {
+    let open_with_key = |path: &Path, encrypted: bool| -> TrajectDb {
+        let mut cfg = DbConfig::new(path);
+        cfg.wal_sync_mode = SyncMode::Always;
+        cfg.span_memtable_flush_rows = 10_000;
+        cfg.enable_query_cache = false;
+        if encrypted {
+            cfg.key_ring = Some(KeyRing::new(1, [0x42; 32]));
+        }
+        TrajectDb::open(cfg).expect("open TrajectDb")
+    };
+
+    for (label, encrypted) in [("unencrypted", false), ("encrypted", true)] {
+        let dir = TempDirGuard::new(&format!("mv_catalog_nf_{label}"));
+        {
+            let db = open_with_key(dir.path(), encrypted);
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_nf_inf \
+                 ENGINE = AggregatingMergeTree() ORDER BY model \
+                 AS SELECT model, countState() AS c \
+                 FROM spans WHERE latency_ms > 1e400 GROUP BY model",
+            )
+            .unwrap_or_else(|e| panic!("{label}: create mv_nf_inf failed: {e}"));
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_normal \
+                 ENGINE = AggregatingMergeTree() ORDER BY model \
+                 AS SELECT model, countState() AS c \
+                 FROM spans GROUP BY model",
+            )
+            .unwrap_or_else(|e| panic!("{label}: create mv_normal failed: {e}"));
+            db.mv_catalog()
+                .flush()
+                .unwrap_or_else(|e| panic!("{label}: mv_catalog flush failed: {e}"));
+        }
+
+        let catalog_path = dir.path().join("mv_catalog.json");
+        assert!(catalog_path.exists(), "{label}: mv_catalog.json must exist");
+        if !encrypted {
+            let raw = fs::read_to_string(&catalog_path).expect("read plaintext mv_catalog.json");
+            assert!(
+                raw.starts_with(json::INTERNAL_STORAGE_PREFIX),
+                "{label}: mv_catalog.json checkpoint with non-finite MV filter must carry tagged internal prefix"
+            );
+        }
+
+        // Reopen must load both MVs cleanly without quarantining (unencrypted) or failing closed (encrypted).
+        let reopened = open_with_key(dir.path(), encrypted);
+        let inf_def = reopened
+            .mv_catalog()
+            .get_mv("mv_nf_inf")
+            .unwrap_or_else(|e| panic!("{label}: get_mv(mv_nf_inf) failed: {e}"))
+            .unwrap_or_else(|| panic!("{label}: mv_nf_inf missing after reopen"));
+        match inf_def.where_filter.as_ref() {
+            Some(MvFilter::GreaterThan { field, value }) => {
+                assert_eq!(field, "latency_ms", "{label}: unexpected filter field");
+                assert!(
+                    value.is_infinite() && value.is_sign_positive(),
+                    "{label}: expected +inf filter value after reopen, got {value}"
+                );
+            }
+            other => panic!("{label}: expected GreaterThan(+inf) filter, got {other:?}"),
+        }
+        assert!(
+            reopened
+                .mv_catalog()
+                .get_mv("mv_normal")
+                .unwrap_or_else(|e| panic!("{label}: get_mv(mv_normal) failed: {e}"))
+                .is_some(),
+            "{label}: sibling mv_normal missing after reopen"
+        );
+        // Verify no quarantine file was emitted in the data dir.
+        let quarantined: Vec<_> = fs::read_dir(dir.path())
+            .expect("read data dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("corrupt") || name.contains("quarantine"))
+            .collect();
+        assert!(
+            quarantined.is_empty(),
+            "{label}: unexpected quarantine files after reopen: {quarantined:?}"
+        );
+        // Verify both views remain queryable.
+        reopened
+            .query("SELECT model, countMerge(c) FROM mv_nf_inf GROUP BY model")
+            .unwrap_or_else(|e| panic!("{label}: query mv_nf_inf failed: {e}"));
+        reopened
+            .query("SELECT model, countMerge(c) FROM mv_normal GROUP BY model")
+            .unwrap_or_else(|e| panic!("{label}: query mv_normal failed: {e}"));
     }
 }
