@@ -10419,9 +10419,29 @@ impl TrajectDb {
         Ok(chunks_emitted)
     }
 
+    /// Clear volatile level-1 in-memory LWW tombstones for `traces` before replaying snapshot
+    /// span chunks so stale local level-1 fences never reject live rows carried by the snapshot.
+    pub(crate) fn clear_legacy_lww_tombstones_for_traces(
+        &self,
+        traces: &HashSet<TraceId>,
+    ) -> Result<()> {
+        if traces.is_empty() {
+            return Ok(());
+        }
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.legacy_lww_tombstones
+            .retain(|k, _| !traces.contains(&k.trace_id));
+        Ok(())
+    }
+
     /// Reconcile and durably checkpoint this shard's durable LWW tombstone store from a
-    /// Multi-Raft snapshot at `snap_apply_level`. Entries for traces outside `shard_traces` are
-    /// left untouched.
+    /// Multi-Raft snapshot at `snap_apply_level`. Called AFTER snapshot span import completes and
+    /// BEFORE Raft persists snapshot metadata so the checkpointed floor LSN covers all imported
+    /// snapshot span WAL frames and `manifest.tlwt` is durable before the legacy marker is
+    /// removed. Entries for traces outside `shard_traces` are left untouched.
     pub(crate) fn replace_shard_lww_tombstones_from_snapshot(
         &self,
         shard_traces: &HashSet<TraceId>,
@@ -10451,8 +10471,10 @@ impl TrajectDb {
             lsn,
             tomb_kr.as_ref(),
         )?;
-        // Remove the legacy marker strictly AFTER `reconcile_shard_snapshot` has checkpointed
-        // the floor LSN and transferred tombstones to disk.
+        db.lww_tombstones.ensure_manifest(tomb_kr.as_ref())?;
+        db.legacy_lww_tombstones.clear();
+        // Remove the legacy marker strictly AFTER `reconcile_shard_snapshot` and `ensure_manifest`
+        // have durably checkpointed the post-import floor LSN and transferred tombstones to disk.
         let marker = self.storage_root.join(LWW_TOMBSTONES_LEGACY_LEVEL_MARKER);
         if !self.read_only && db.config.stateless_s3.is_none() && marker.exists() {
             fs::remove_file(&marker)?;
@@ -28950,12 +28972,12 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
-    /// Import materialized shard rows without re-estimating historical costs or mutating the
-    /// durable level-2 LWW tombstone store (which snapshot install already reconciled
-    /// authoritatively before importing data chunks). Running below `LEVEL_DURABLE_LWW_TOMBSTONES`
-    /// ensures pre-adoption level-1 tombstone rows present in a snapshot never seed the durable
-    /// store on receivers already at level 2 while advancing the durable floor LSN before WAL
-    /// append.
+    /// Import materialized shard rows without re-estimating historical costs, running at the
+    /// caller's current apply level. Standalone, rebalancer, and level-2
+    /// `/api/v1/internal/shard/import` callers therefore consult and update the durable LWW
+    /// tombstone store normally, while the two Multi-Raft snapshot install call sites enter a
+    /// level-1 `ApplyLevelScope` so pre-adoption level-1 tombstone rows in a snapshot never seed
+    /// the durable store (durable tombstones are reconciled explicitly from snapshot metadata).
     pub(crate) fn import_stored_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
         let (live_ids, _) = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow)?;
         Ok(live_ids)

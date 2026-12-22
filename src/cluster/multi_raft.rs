@@ -8478,29 +8478,14 @@ impl ShardRaftGroup {
                 self.db.purge_trace_except(tid, Some(&session.seen_eval_keys))?;
             }
 
-            // Reconcile durable LWW tombstones for this shard BEFORE replaying data chunks so
-            // stale local tombstones never reject live snapshot rows and snapshot tombstones are
-            // checkpointed to disk before Raft commits snapshot metadata.
+            let mut tomb_traces: HashSet<TraceId> = rt.owned_traces.clone();
+            tomb_traces.extend(rt.tombstone_traces.iter().copied());
+            tomb_traces.extend(session.seen_traces.iter().copied());
+            tomb_traces.extend(session.seen_tombstone_traces.iter().copied());
             if session.apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
-                let mut snap_tombs: HashMap<SpanLwwKey, u64> = HashMap::new();
-                for &seq in &session.tombstone_chunks {
-                    let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                    for (k, v) in part.lww_tombstones {
-                        snap_tombs
-                            .entry(k)
-                            .and_modify(|cur| *cur = (*cur).max(v))
-                            .or_insert(v);
-                    }
-                }
-                let mut tomb_traces: HashSet<TraceId> = rt.owned_traces.clone();
-                tomb_traces.extend(rt.tombstone_traces.iter().copied());
-                tomb_traces.extend(session.seen_traces.iter().copied());
-                tomb_traces.extend(session.seen_tombstone_traces.iter().copied());
-                self.db.replace_shard_lww_tombstones_from_snapshot(
-                    &tomb_traces,
-                    &snap_tombs,
-                    session.apply_level,
-                )?;
+                // Clear stale local level-1 fences for this shard's traces before importing data
+                // chunks under level-1 scope so stale fences never reject live snapshot rows.
+                self.db.clear_legacy_lww_tombstones_for_traces(&tomb_traces)?;
             }
 
             // Spans and scores replay after the purge, so the surviving spans of a partially
@@ -8519,6 +8504,28 @@ impl ShardRaftGroup {
                 if !part.scores.is_empty() {
                     self.db.put_scores(part.scores)?;
                 }
+            }
+
+            // Reconcile and checkpoint durable LWW tombstones AFTER importing data chunks and
+            // BEFORE Raft persists snapshot metadata: the checkpointed floor LSN then covers all
+            // imported span WAL frames and `manifest.tlwt` is durable before the legacy marker is
+            // removed, closing the crash window on a level-1 receiver upgrading via snapshot.
+            if session.apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+                let mut snap_tombs: HashMap<SpanLwwKey, u64> = HashMap::new();
+                for &seq in &session.tombstone_chunks {
+                    let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                    for (k, v) in part.lww_tombstones {
+                        snap_tombs
+                            .entry(k)
+                            .and_modify(|cur| *cur = (*cur).max(v))
+                            .or_insert(v);
+                    }
+                }
+                self.db.replace_shard_lww_tombstones_from_snapshot(
+                    &tomb_traces,
+                    &snap_tombs,
+                    session.apply_level,
+                )?;
             }
 
             // The catalog replays last, in chunk order (`TRA-199`). MV and dictionary parts
@@ -8866,22 +8873,11 @@ impl ShardRaftGroup {
             }
         }
 
+        let mut tomb_traces: HashSet<TraceId> = owned_traces.clone();
+        tomb_traces.extend(prev_tombstone_traces.iter().copied());
+        tomb_traces.extend(snap_tombstone_traces.iter().copied());
         if snap_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
-            let mut snap_tombs: HashMap<SpanLwwKey, u64> = HashMap::new();
-            for (k, v) in &snap.lww_tombstones {
-                snap_tombs
-                    .entry(k.clone())
-                    .and_modify(|cur| *cur = (*cur).max(*v))
-                    .or_insert(*v);
-            }
-            let mut tomb_traces: HashSet<TraceId> = owned_traces.clone();
-            tomb_traces.extend(prev_tombstone_traces.iter().copied());
-            tomb_traces.extend(snap_tombstone_traces.iter().copied());
-            self.db.replace_shard_lww_tombstones_from_snapshot(
-                &tomb_traces,
-                &snap_tombs,
-                snap_apply_level,
-            )?;
+            self.db.clear_legacy_lww_tombstones_for_traces(&tomb_traces)?;
         }
 
         // Insert spans missing locally PLUS surviving spans from any purged partial-delete trace!
@@ -8897,11 +8893,30 @@ impl ShardRaftGroup {
         if !to_insert.is_empty() {
             // Snapshot span import runs below `LEVEL_DURABLE_LWW_TOMBSTONES` so pre-adoption
             // level-1 tombstone rows in `snap.spans` never seed the durable store (durable
-            // tombstones are reconciled via `snap.lww_tombstones` above).
+            // tombstones are reconciled via `snap.lww_tombstones` immediately below).
             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
             );
             self.db.import_stored_spans(to_insert)?;
+        }
+
+        // Reconcile and checkpoint durable LWW tombstones AFTER `import_stored_spans` completes
+        // and BEFORE Raft persists snapshot metadata so the checkpointed floor LSN covers all
+        // imported span WAL frames and `manifest.tlwt` is durable before the legacy marker is
+        // removed.
+        if snap_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+            let mut snap_tombs: HashMap<SpanLwwKey, u64> = HashMap::new();
+            for (k, v) in &snap.lww_tombstones {
+                snap_tombs
+                    .entry(k.clone())
+                    .and_modify(|cur| *cur = (*cur).max(*v))
+                    .or_insert(*v);
+            }
+            self.db.replace_shard_lww_tombstones_from_snapshot(
+                &tomb_traces,
+                &snap_tombs,
+                snap_apply_level,
+            )?;
         }
         // Restore shard-local eval scores (idempotent upsert by `EvalScore::lsm_key`)!
         if !snap.scores.is_empty() {
@@ -42939,6 +42954,126 @@ mod routed_replication_tests {
 
         drop(group);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_level_2_single_payload_snapshot_crash_before_set_apply_level_does_not_seed_preadopt_tombstones()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_STATE_FILE, LEVEL_DURABLE_LWW_TOMBSTONES, encode_apply_level_state,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_lvl2_snap_crash_window_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let tid_purged = TraceId::new_random();
+        let sid_purged = SpanId::new_random();
+        let tid_preadopt = TraceId::new_random();
+        let sid_preadopt = SpanId::new_random();
+
+        let mut preadopt_tomb = Span {
+            trace_id: tid_preadopt,
+            span_id: sid_preadopt,
+            name: "preadopt_del".into(),
+            start_ns: 1_500,
+            end_ns: 1_500,
+            ..Span::default()
+        };
+        preadopt_tomb
+            .attributes
+            .insert("_version".into(), JsonValue::Int(7));
+        preadopt_tomb
+            .attributes
+            .insert("is_deleted".into(), JsonValue::Int(1));
+        let preadopt_key = preadopt_tomb.lww_key();
+        let purged_key = SpanLwwKey {
+            tenant_scope: String::new(),
+            trace_id: tid_purged,
+            span_id: sid_purged,
+            raw_span_id: None,
+        };
+
+        {
+            // Co-located Multi-Raft data dir starting at apply level 1 (durable flag false,
+            // legacy marker present on disk).
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&dir))?);
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.clone(),
+                db.clone(),
+            ))?;
+            assert!(
+                !db.use_durable_lww_tombstones_for_test(),
+                "fresh level-1 receiver must start in legacy mode"
+            );
+
+            // Step (a) of level-2 snapshot install persists `apply_level.state = 2` before DB
+            // install.
+            let shard_dir = dir.join("multi_raft").join("shard_0");
+            fs::write(
+                shard_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_DURABLE_LWW_TOMBSTONES),
+            )?;
+
+            let snap = ShardSnapshotPayload {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 0,
+                applied_index: 5,
+                fencing_term: 1,
+                fencing_leader_id: 1,
+                spans: vec![preadopt_tomb],
+                scores: Vec::new(),
+                custom_tables_json: None,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                lww_tombstones: vec![(purged_key.clone(), 4)],
+            };
+            let owned = HashSet::new();
+            let _ = group.install_snapshot_into_db_at_level(
+                &snap,
+                &owned,
+                &owned,
+                LEVEL_DURABLE_LWW_TOMBSTONES,
+            )?;
+
+            // Simulate crash right after snapshot DB install / Raft snapshot persistence and
+            // BEFORE `set_multi_raft_apply_level(2)` runs!
+            drop(group);
+            drop(db);
+        }
+
+        // Reopen: open-time WAL replay must see `manifest.tlwt` checkpointed at the post-import
+        // floor LSN and MUST NOT seed `preadopt_key` from the imported level-1 tombstone WAL
+        // frame, while preserving `purged_key` (v4).
+        let db2 = TrajectDb::open(DbConfig::new(&dir))?;
+        assert!(db2.use_durable_lww_tombstones_for_test());
+        {
+            let inner = db2.inner.read().unwrap();
+            let kr = inner.config.resolved_key_ring();
+            assert_eq!(
+                inner.lww_tombstones.get(&purged_key, kr.as_ref())?,
+                Some(4),
+                "reconciled durable tombstone must survive crash before set_multi_raft_apply_level"
+            );
+            assert_eq!(
+                inner.lww_tombstones.get(&preadopt_key, kr.as_ref())?,
+                None,
+                "imported pre-adoption level-1 tombstone WAL frame must not seed durable store on crash reopen"
+            );
+        }
+        drop(db2);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

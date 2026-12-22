@@ -3837,7 +3837,7 @@ fn level1_delete_and_live_writes_advance_durable_floor_before_wal_append() {
 }
 
 /// Regression: Upgrading an existing Multi-Raft store that already has `apply_level.state = 2`
-/// (from a pre-durable-tombstone build with no `lww_tombstones/MANIFEST`) must NOT seed the
+/// (from a pre-durable-tombstone build with no `lww_tombstones/manifest.tlwt`) must NOT seed the
 /// durable tombstone store from node-local retained WAL frames, so replicas with different WAL
 /// retention histories converge identically.
 #[test]
@@ -3933,18 +3933,12 @@ fn multiraft_level2_reopen_replays_uncheckpointed_tombstones_and_empty_wal_adopt
     let data_dir = tmp.path().join("colocated");
     fs::create_dir_all(&data_dir).unwrap();
 
-    let pick_port = || {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
-        l.local_addr().unwrap().port()
-    };
-    let addr = format!("127.0.0.1:{}", pick_port());
-
-    let spawn_single = |bind_addr: &str| {
+    let spawn_single = || {
         let mut dcfg = DbConfig::new(&data_dir);
         dcfg.async_secondary_indexing = false;
         dcfg.auto_sketch_embeddings = false;
         let db = Arc::new(TrajectDb::open(dcfg).expect("open colocated db"));
-        let mut ncfg = MultiRaftNodeConfig::new(1, bind_addr, data_dir.clone());
+        let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", data_dir.clone());
         ncfg.heartbeat_ms = 25;
         ncfg.election_timeout_ms = 140;
         let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn node");
@@ -3968,7 +3962,7 @@ fn multiraft_level2_reopen_replays_uncheckpointed_tombstones_and_empty_wal_adopt
     let sid_hex = sid.to_hex();
 
     {
-        let (node, db) = spawn_single(&addr);
+        let (node, db) = spawn_single();
         // 1. Wait for level-2 adoption while DB WAL is completely empty (`last_lsn == 0`).
         let dl = Instant::now() + Duration::from_secs(10);
         while node
@@ -4012,7 +4006,7 @@ fn multiraft_level2_reopen_replays_uncheckpointed_tombstones_and_empty_wal_adopt
     // 3. Reopen the co-located Multi-Raft data dir: open MUST see `manifest.tlwt`, replay the
     //    uncheckpointed level-2 delete from WAL into the durable store, and reject stale v1 even
     //    after flushing & compacting away the tombstone row!
-    let (node2, db2) = spawn_single(&addr);
+    let (node2, db2) = spawn_single();
     let dl2 = Instant::now() + Duration::from_secs(10);
     while node2
         .shard_status(0)
@@ -4052,7 +4046,7 @@ fn multiraft_level2_reopen_replays_uncheckpointed_tombstones_and_empty_wal_adopt
 /// Regression: `/api/v1/internal/shard/import` (`import_stored_spans`) must (a) consult existing
 /// durable LWW tombstones so a stale imported row cannot resurrect a deleted key after compaction,
 /// and (b) persist imported delete tombstones into the durable store so they survive compaction
-/// and restart on both standalone and level-2 Multi-Raft stores.
+/// and restart on a standalone durable store.
 #[test]
 fn shard_import_honors_and_persists_durable_lww_tombstones() {
     let tmp = TempDirGuard::new("shard_import_durable_lww");
