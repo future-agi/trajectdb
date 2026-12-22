@@ -3197,17 +3197,45 @@ fn idle_multi_raft_leader_change_publishes_noop_checkpoint_for_bounded_readers()
         "idle writers must not publish extra manifests once the new commit index is published"
     );
 
+    // While the real Multi-Raft reader is caught up, mounted-shard application 404/400 replies
+    // carry `X-TrajectDB-Served-Shard` + `X-TrajectDB-Raft-Index` and pass through under
+    // `readers_only` once they satisfy the staleness bound.
+    let (code_fresh_404, body_fresh_404) = http_req(
+        &coord_ro.addr,
+        "GET",
+        &format!("/api/v1/traces/{}", TraceId::new_random().to_hex()),
+        &[],
+        "",
+    );
+    assert_eq!(
+        code_fresh_404, 404,
+        "caught-up Multi-Raft reader 404 must pass through under readers_only: {body_fresh_404}"
+    );
+    let (code_fresh_400, body_fresh_400) = http_req(
+        &coord_ro.addr,
+        "GET",
+        "/api/v1/traces/00000000000000000000000000000000",
+        &[],
+        "",
+    );
+    assert_eq!(
+        code_fresh_400, 400,
+        "caught-up Multi-Raft reader 400 must pass through under readers_only: {body_fresh_400}"
+    );
+
     // 7. Staleness bound must NOT be weakened: stop the publishers, commit a real data write so
     //    the leader's commit index moves ahead of the reader, wait past the 400 ms bound (and
-    //    commit-index cache TTL of 200 ms), and verify readers_only returns 503 while
-    //    prefer_readers falls back to the writers with the fresh count (13).
+    //    commit-index cache TTL of 200 ms), and verify readers_only returns 503 (for both SQL
+    //    scans and a key-routed `GET /api/v1/traces/<extra_tid>` whose reader reply is a stale
+    //    404!) while prefer_readers falls back to the writers with the fresh count (13).
     for s in &publisher_shutdowns {
         s.store(true, Ordering::Release);
     }
     for h in publisher_handles {
         let _ = h.join();
     }
-    let extra_span = make_span(TraceId::new_random(), SpanId::new_random(), "gpt-4o", 99);
+    let extra_tid = TraceId::new_random();
+    let extra_span = make_span(extra_tid, SpanId::new_random(), "gpt-4o", 99);
     let new_leader_grp = nodes[target_idx].shard_group(0).expect("new leader group");
     let (commit_data, commit_data_term, _) = new_leader_grp
         .propose_cmd_local(MultiRaftCmd::from_spans(2, &[extra_span]), None)
@@ -3223,6 +3251,26 @@ fn idle_multi_raft_leader_change_publishes_noop_checkpoint_for_bounded_readers()
     assert_eq!(
         code_stale, 503,
         "readers_only must still refuse a stale reader behind a real data commit: {body_stale}"
+    );
+    let stale_404_before = coord_ro.state().reader_stale_replies.load(Ordering::Relaxed);
+    let (code_stale_trace, body_stale_trace) = http_req(
+        &coord_ro.addr,
+        "GET",
+        &format!("/api/v1/traces/{}", extra_tid.to_hex()),
+        &[],
+        "",
+    );
+    assert_eq!(
+        code_stale_trace, 503,
+        "readers_only must discard a stale reader's 404 for a freshly committed trace and return 503: {body_stale_trace}"
+    );
+    assert!(
+        body_stale_trace.contains("staleness bound"),
+        "stale 404 refusal must report staleness bound: {body_stale_trace}"
+    );
+    assert!(
+        coord_ro.state().reader_stale_replies.load(Ordering::Relaxed) > stale_404_before,
+        "discarded stale reader 404 must increment reader_stale_replies_total"
     );
     let fb_before_data = coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed);
     let (code_fb, cnt_fb, body_fb) = query_cnt(&coord_pref.addr);
@@ -3539,7 +3587,9 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
             ),
         ]);
         let shuffle_age_ms = Arc::new(AtomicU64::new(60_000));
+        let shuffle_raft_idx = Arc::new(AtomicU64::new(5));
         let shuffle_age_c = Arc::clone(&shuffle_age_ms);
+        let shuffle_idx_c = Arc::clone(&shuffle_raft_idx);
         let stale_reader = MockHttpServer::spawn(move |_method, path, hdrs, _body| {
             if path == "/readyz" {
                 return (200, vec![], r#"{"ready":true}"#.into());
@@ -3548,18 +3598,27 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
                 .get("x-trajectdb-target-shard")
                 .cloned()
                 .unwrap_or_else(|| "0".into());
-            (
-                200,
-                vec![
-                    ("X-TrajectDB-Served-Shard".into(), target),
-                    ("X-TrajectDB-Raft-Index".into(), "5".into()),
-                    (
-                        "X-TrajectDB-Checkpoint-Age-Ms".into(),
-                        shuffle_age_c.load(Ordering::Relaxed).to_string(),
-                    ),
-                ],
-                String::new(),
-            )
+            let common_hdrs = vec![
+                ("X-TrajectDB-Served-Shard".into(), target),
+                (
+                    "X-TrajectDB-Raft-Index".into(),
+                    shuffle_idx_c.load(Ordering::Relaxed).to_string(),
+                ),
+                (
+                    "X-TrajectDB-Checkpoint-Age-Ms".into(),
+                    shuffle_age_c.load(Ordering::Relaxed).to_string(),
+                ),
+            ];
+            if path.starts_with("/api/v1/traces/00000000000000000000000000000000") {
+                return (400, common_hdrs, r#"{"error":"invalid trace_id"}"#.into());
+            }
+            if path.starts_with("/api/v1/traces/") {
+                return (404, common_hdrs, r#"{"error":"trace not found"}"#.into());
+            }
+            if path.starts_with("/api/v1/datasets/") {
+                return (404, common_hdrs, r#"{"error":"dataset not found"}"#.into());
+            }
+            (200, common_hdrs, String::new())
         });
         let mr_cfg = CoordinatorConfig::new("127.0.0.1:0")
             .with_read_routing_policy(ReadRoutingPolicy::ReadersOnly)
@@ -3594,6 +3653,54 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
                 "stale shuffle reply must increment reader_stale_replies_total"
             );
         }
+
+        // Stale reader (age 60s > 1s bound) returning 404 must be discarded with 503.
+        let stale_before = coord_mr.state().reader_stale_replies.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_mr.addr,
+            "GET",
+            &format!("/api/v1/traces/{absent_trace_hex}"),
+            &[],
+            "",
+        );
+        assert_eq!(code, 503, "stale Multi-Raft reader 404 must fail closed 503: {body}");
+        assert!(body.contains("staleness bound"), "{body}");
+        assert!(coord_mr.state().reader_stale_replies.load(Ordering::Relaxed) > stale_before);
+
+        // Reader at raft index 0 returning 404 must also be refused with 503 even when age is fresh.
+        shuffle_age_ms.store(10, Ordering::Relaxed);
+        shuffle_raft_idx.store(0, Ordering::Relaxed);
+        let stale_before = coord_mr.state().reader_stale_replies.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_mr.addr,
+            "GET",
+            "/api/v1/datasets/does-not-exist",
+            &[],
+            "",
+        );
+        assert_eq!(code, 503, "raft-index-0 Multi-Raft reader 404 must fail closed 503: {body}");
+        assert!(body.contains("raft index 0"), "{body}");
+        assert!(coord_mr.state().reader_stale_replies.load(Ordering::Relaxed) > stale_before);
+
+        // Fresh reader (age 50ms <= 1s bound, raft index 5) returning 404/400 passes through!
+        shuffle_age_ms.store(50, Ordering::Relaxed);
+        shuffle_raft_idx.store(5, Ordering::Relaxed);
+        for (req_path, want_code) in [
+            (format!("/api/v1/traces/{absent_trace_hex}"), 404u16),
+            ("/api/v1/datasets/does-not-exist".to_string(), 404u16),
+            ("/api/v1/traces/00000000000000000000000000000000".to_string(), 400u16),
+        ] {
+            let stale_before = coord_mr.state().reader_stale_replies.load(Ordering::Relaxed);
+            let routed_before = coord_mr.state().reader_routed_queries.load(Ordering::Relaxed);
+            let (code, body) = http_req(&coord_mr.addr, "GET", &req_path, &[], "");
+            assert_eq!(
+                code, want_code,
+                "fresh Multi-Raft reader {want_code} on {req_path} must pass through under readers_only: {body}"
+            );
+            assert_eq!(coord_mr.state().reader_stale_replies.load(Ordering::Relaxed), stale_before);
+            assert!(coord_mr.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before);
+        }
+
         coord_mr.stop();
         stale_reader.stop();
     }

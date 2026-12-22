@@ -13718,6 +13718,89 @@ fn dispatch_shard_read_with_policy(
         }
     };
 
+    let validate_reader_reply =
+        |resp_hdrs: &HashMap<String, String>| -> std::result::Result<Option<u64>, (u16, String)> {
+            // Legacy readers can echo the logical target while serving a physical
+            // ordinal. Require the mounted writer's group and a numeric checkpoint.
+            // This checks ownership, not freshness: even index zero can be published.
+            let served = resp_hdrs.get("x-trajectdb-served-shard");
+            if state.multi_raft_router.is_some()
+                && (served.is_none()
+                    || resp_hdrs
+                        .get("x-trajectdb-raft-index")
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .is_none())
+            {
+                return Err((
+                    503,
+                    format!("reader has no published Raft checkpoint for shard {shard_id}"),
+                ));
+            }
+            if let Some(served_raw) = served
+                && served_raw.trim().parse::<u32>().ok() != Some(shard_id)
+            {
+                return Err((
+                    503,
+                    format!(
+                        "reader pod misrouted target shard {shard_id} (served '{served_raw}')"
+                    ),
+                ));
+            }
+            // Checkpoint age the reader reports for a Multi-Raft writer, observed in
+            // `trajectdb_reader_checkpoint_age_seconds` whether or not a bound is set.
+            let age_ms = if state.multi_raft_router.is_some() {
+                resp_hdrs
+                    .get("x-trajectdb-checkpoint-age-ms")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            } else {
+                None
+            };
+            // Bounded staleness: a reply older than the bound is discarded unless
+            // the reader has caught up with the shard leader's commit index.
+            if reader_staleness_bound_ms > 0 {
+                let reader_index = resp_hdrs
+                    .get("x-trajectdb-raft-index")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                // A checkpoint at index 0 was published before its writer applied any
+                // entry, so neither its age nor the leader's commit index shows that
+                // the reply holds the shard's committed writes.
+                let index_zero = reader_index == 0;
+                if index_zero
+                    || !reader_reply_within_staleness(
+                        reader_staleness_bound_ms,
+                        age_ms,
+                        reader_index,
+                        || {
+                            reader_leader_commit_index(
+                                state,
+                                shard_id,
+                                reader_staleness_bound_ms,
+                            )
+                        },
+                    )
+                {
+                    state.reader_stale_replies.fetch_add(1, Ordering::Relaxed);
+                    if let Some(age) = age_ms {
+                        state.reader_checkpoint_age_discarded.observe_ms(age);
+                    }
+                    let age = age_ms
+                        .map_or_else(|| "unknown".to_string(), |a| format!("{a} ms"));
+                    let msg = if index_zero {
+                        format!(
+                            "reader reply for shard {shard_id} is at raft index 0, which cannot meet the {reader_staleness_bound_ms} ms staleness bound (checkpoint age {age})"
+                        )
+                    } else {
+                        format!(
+                            "reader reply for shard {shard_id} exceeds the {reader_staleness_bound_ms} ms staleness bound (raft index {reader_index}, checkpoint age {age})"
+                        )
+                    };
+                    return Err((503, msg));
+                }
+            }
+            Ok(age_ms)
+        };
+
     for rep in &reader_cands {
         if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err((499, "Query was cancelled".into()));
@@ -13738,92 +13821,16 @@ fn dispatch_shard_read_with_policy(
             state.effective_client_tls(),
         ) {
             Ok((c, resp_hdrs, rb)) if (200..300).contains(&c) => {
-                // Legacy readers can echo the logical target while serving a physical
-                // ordinal. Require the mounted writer's group and a numeric checkpoint.
-                // This checks ownership, not freshness: even index zero can be published.
-                let served = resp_hdrs.get("x-trajectdb-served-shard");
-                if state.multi_raft_router.is_some()
-                    && (served.is_none()
-                        || resp_hdrs
-                            .get("x-trajectdb-raft-index")
-                            .and_then(|s| s.trim().parse::<u64>().ok())
-                            .is_none())
-                {
-                    last_reader_err = Some((
-                        503,
-                        format!("reader has no published Raft checkpoint for shard {shard_id}"),
-                    ));
-                    // A discarded reply must not keep its bytes in the shared fan-in
-                    // budget, or the next reader or the writer fallback can hit 413.
-                    release(rb);
-                    continue;
-                }
-                if let Some(served_raw) = served
-                    && served_raw.trim().parse::<u32>().ok() != Some(shard_id)
-                {
-                    last_reader_err = Some((
-                        503,
-                        format!(
-                            "reader pod misrouted target shard {shard_id} (served '{served_raw}')"
-                        ),
-                    ));
-                    release(rb);
-                    continue;
-                }
-                // Checkpoint age the reader reports for a Multi-Raft writer, observed in
-                // `trajectdb_reader_checkpoint_age_seconds` whether or not a bound is set.
-                let age_ms = if state.multi_raft_router.is_some() {
-                    resp_hdrs
-                        .get("x-trajectdb-checkpoint-age-ms")
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                } else {
-                    None
-                };
-                // Bounded staleness: a reply older than the bound is discarded unless
-                // the reader has caught up with the shard leader's commit index.
-                if reader_staleness_bound_ms > 0 {
-                    let reader_index = resp_hdrs
-                        .get("x-trajectdb-raft-index")
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .unwrap_or(0);
-                    // A checkpoint at index 0 was published before its writer applied any
-                    // entry, so neither its age nor the leader's commit index shows that
-                    // the reply holds the shard's committed writes.
-                    let index_zero = reader_index == 0;
-                    if index_zero
-                        || !reader_reply_within_staleness(
-                            reader_staleness_bound_ms,
-                            age_ms,
-                            reader_index,
-                            || {
-                                reader_leader_commit_index(
-                                    state,
-                                    shard_id,
-                                    reader_staleness_bound_ms,
-                                )
-                            },
-                        )
-                    {
-                        state.reader_stale_replies.fetch_add(1, Ordering::Relaxed);
-                        if let Some(age) = age_ms {
-                            state.reader_checkpoint_age_discarded.observe_ms(age);
-                        }
-                        let age = age_ms
-                            .map_or_else(|| "unknown".to_string(), |a| format!("{a} ms"));
-                        let msg = if index_zero {
-                            format!(
-                                "reader reply for shard {shard_id} is at raft index 0, which cannot meet the {reader_staleness_bound_ms} ms staleness bound (checkpoint age {age})"
-                            )
-                        } else {
-                            format!(
-                                "reader reply for shard {shard_id} exceeds the {reader_staleness_bound_ms} ms staleness bound (raft index {reader_index}, checkpoint age {age})"
-                            )
-                        };
-                        last_reader_err = Some((503, msg));
+                let age_ms = match validate_reader_reply(&resp_hdrs) {
+                    Ok(age) => age,
+                    Err(err) => {
+                        last_reader_err = Some(err);
+                        // A discarded reply must not keep its bytes in the shared fan-in
+                        // budget, or the next reader or the writer fallback can hit 413.
                         release(rb);
                         continue;
                     }
-                }
+                };
                 if let Some(age) = age_ms {
                     state.reader_checkpoint_age_served.observe_ms(age);
                 }
@@ -13835,14 +13842,15 @@ fn dispatch_shard_read_with_policy(
                 reader_hit = Some((c, rb));
                 break;
             }
-            Ok((c @ (400 | 404), _resp_hdrs, rb)) => {
+            Ok((c @ (400 | 404), resp_hdrs, rb)) => {
                 // Under `PreferReaders` (`allow_writer_fallback`), any reader 400/404 is treated
                 // as a miss so untailed objects/tables fall back cleanly to the owning writer.
-                // Under `ReadersOnly`, only actual reader shard-routing / route misses fail
-                // closed with 503 (or preserve 404 on `/api/v1/internal/dremel/query` for
-                // mixed-version fallback); application-level 400/404 answers from a healthy
-                // reader serving the target shard (e.g. missing trace/dataset or invalid ID)
-                // are propagated directly to the caller.
+                // Under `ReadersOnly`, actual reader shard-routing / route misses fail closed
+                // with 503 (or preserve 404 on `/api/v1/internal/dremel/query` for mixed-version
+                // fallback); application-level 400/404 answers from a healthy reader serving the
+                // target shard (e.g. missing trace/dataset or invalid ID) must still satisfy the
+                // same Multi-Raft served-shard / checkpoint / staleness verification before being
+                // propagated to the caller so a stale reader never answers definitive 404.
                 let is_dremel_404 = path == "/api/v1/internal/dremel/query" && c == 404;
                 if allow_writer_fallback || is_dremel_404 || is_reader_shard_routing_error(c, &rb) {
                     let err_code = if is_dremel_404 { 404 } else { 503 };
@@ -13855,6 +13863,17 @@ fn dispatch_shard_read_with_policy(
                     ));
                     release(rb);
                 } else {
+                    let age_ms = match validate_reader_reply(&resp_hdrs) {
+                        Ok(age) => age,
+                        Err(err) => {
+                            last_reader_err = Some(err);
+                            release(rb);
+                            continue;
+                        }
+                    };
+                    if let Some(age) = age_ms {
+                        state.reader_checkpoint_age_served.observe_ms(age);
+                    }
                     state.health.record_success(rep);
                     state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
                     if let Some(flag) = used_cold_reader {
