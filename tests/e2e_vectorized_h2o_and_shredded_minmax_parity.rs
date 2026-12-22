@@ -22,7 +22,11 @@ use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{AuthenticatedPrincipal, DbConfig, TrajectDb};
 use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
-use trajectdb::query::executor::{vectorized_perf_path_hits, with_replicated_apply_legacy_for_test};
+use trajectdb::query::executor::{
+    execute_statement_with_ctx, vectorized_perf_path_hits, with_replicated_apply_legacy_for_test,
+    QueryExecutionContext,
+};
+use trajectdb::query::parser::parse_query;
 use trajectdb::security::RoleDef;
 
 static TEST_CTR: AtomicU64 = AtomicU64::new(1);
@@ -909,6 +913,113 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
             }
             (r, g) => panic!("left_join_right_as_of mismatch: fast={r:?} generic={g:?}"),
         }
+    }
+
+    // Wide UInt64 `SUM` (> i64::MAX, <= u64::MAX), numeric wide-sum `ORDER BY`, and exact
+    // `AVG(2^53+1, 2^53+2)` rounding MUST preserve full integer precision on the LEFT JOIN fast
+    // path (matching generic SQL bit-for-bit).
+    db.query("CREATE TABLE jw_l (g String) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query("CREATE TABLE jw_r (g String, u UInt64) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    let mid_lo = 4_749_999_999_999_999_999u64;
+    let mid_hi = 4_750_000_000_000_000_001u64;
+    let big_lo = 5_000_000_000_000_000_002u64;
+    let big_hi = 5_000_000_000_000_000_004u64;
+    let two53 = 1u64 << 53;
+    db.query("INSERT INTO jw_l (g) VALUES ('mid'), ('huge'), ('rnd'), ('none')")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO jw_r (g, u) VALUES \
+         ('mid', {mid_lo}), ('mid', {mid_hi}), \
+         ('huge', {big_lo}), ('huge', {big_hi}), \
+         ('rnd', {}), ('rnd', {})",
+        two53 + 1,
+        two53 + 2
+    ))
+    .unwrap();
+    db.custom_tables().flush_table("jw_l").unwrap();
+    db.custom_tables().flush_table("jw_r").unwrap();
+
+    for (label, fast_sql, gen_sql) in [
+        (
+            "left_join_wide_uint64_sum_order_by_and_exact_avg",
+            "SELECT l.g, SUM(r.u) AS s, AVG(r.u) AS a \
+             FROM jw_l AS l LEFT JOIN jw_r AS r ON l.g = r.g \
+             GROUP BY l.g ORDER BY s DESC",
+            "WITH ll AS (SELECT * FROM jw_l), lr AS (SELECT * FROM jw_r) \
+             SELECT l.g, SUM(r.u) AS s, AVG(r.u) AS a \
+             FROM ll AS l LEFT JOIN lr AS r ON l.g = r.g \
+             GROUP BY l.g ORDER BY s DESC",
+        ),
+        (
+            "left_join_wide_uint64_sum_subquery_coalesce_order_by",
+            "SELECT * FROM (SELECT l.g, SUM(r.u) AS s FROM jw_l AS l LEFT JOIN jw_r AS r ON l.g = r.g GROUP BY l.g) sub \
+             ORDER BY COALESCE(s, 5) DESC LIMIT 1",
+            "WITH ll AS (SELECT * FROM jw_l), lr AS (SELECT * FROM jw_r) \
+             SELECT * FROM (SELECT l.g, SUM(r.u) AS s FROM ll AS l LEFT JOIN lr AS r ON l.g = r.g GROUP BY l.g) sub \
+             ORDER BY COALESCE(s, 5) DESC LIMIT 1",
+        ),
+    ] {
+        let before = vectorized_perf_path_hits();
+        let fast_res = db.query(fast_sql).unwrap();
+        let after = vectorized_perf_path_hits();
+        let gen_res = db.query(gen_sql).unwrap();
+        let after_gen = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_left_join_agg_hits,
+            before.ct_left_join_agg_hits + 1,
+            "{label}: expected LEFT JOIN fast path to engage on wide UInt64 sum"
+        );
+        assert_eq!(
+            after_gen.ct_left_join_agg_hits, after.ct_left_join_agg_hits,
+            "{label}: expected CTE control to stay on generic path"
+        );
+        assert_rows_parity(&fast_res.rows, &gen_res.rows, 0.0, label);
+        assert_eq!(
+            fast_res.rows[0][0],
+            JsonValue::String("huge".into()),
+            "{label}: wide UInt64 sum must sort numerically above 'mid'"
+        );
+        assert_eq!(
+            fast_res.rows[0][1],
+            JsonValue::String("10000000000000000006".into()),
+            "{label}: wide UInt64 sum must stay exact decimal String"
+        );
+    }
+
+    // Grouped LEFT JOIN under an explicit low spill threshold must stand down from the in-memory
+    // fast path once the group working set crosses the spill threshold so external spill runs.
+    {
+        let spill_dir = g.0.join("lj_spill_work");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let qctx = QueryExecutionContext::new(None, 16 * 1024 * 1024, None)
+            .with_spill(spill_dir, 4096);
+        let sql = "SELECT x.id2, COUNT(*) AS cnt, SUM(x.v1) AS sv1 \
+                   FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2 \
+                   GROUP BY x.id2 ORDER BY x.id2 ASC";
+        let before = vectorized_perf_path_hits();
+        let sp_res =
+            execute_statement_with_ctx(&db, parse_query(sql).unwrap(), None, "", &qctx).unwrap();
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_left_join_agg_hits, before.ct_left_join_agg_hits,
+            "left_join_low_spill_threshold: grouped LEFT JOIN must bail to spilled aggregation"
+        );
+        assert!(
+            qctx.exec_stats.agg_spill_flushes() >= 1,
+            "left_join_low_spill_threshold: expected external GROUP BY spill flushes >= 1, got {}",
+            qctx.exec_stats.agg_spill_flushes()
+        );
+        let gen_res = db
+            .query(
+                "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+                 SELECT x.id2, COUNT(*) AS cnt, SUM(x.v1) AS sv1 \
+                 FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
+                 GROUP BY x.id2 ORDER BY x.id2 ASC",
+            )
+            .unwrap();
+        assert_rows_parity(&sp_res.rows, &gen_res.rows, 1e-9, "left_join_low_spill_parity");
     }
 }
 

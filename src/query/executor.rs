@@ -81808,6 +81808,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     if crate::storage::custom_tables::ct_int_expr_legacy() {
         return Ok(None);
     }
+    let exact_int_agg = !join_exact_int_agg_legacy();
     if stmt.joins.len() != 1
         || stmt.time_travel.is_some()
         || stmt.branch.is_some()
@@ -82640,7 +82641,10 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     enum LjAggSpec {
         CountStar,
         CountCol(VjColRef),
-        SumIntCol(VjColRef),
+        SumIntCol {
+            col: VjColRef,
+            wide_mode: VjSumWideMode,
+        },
         SumNumExpr(LjNumExpr),
         AvgIntCol(VjColRef),
         AvgNumExpr(LjNumExpr),
@@ -82654,12 +82658,15 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             int_sum: i128,
             float_sum: f64,
             has_float: bool,
+            overflowed: bool,
+            wide_mode: VjSumWideMode,
             any: bool,
         },
         Avg {
             int_sum: i128,
             float_sum: f64,
             has_float: bool,
+            overflowed: bool,
             count: u64,
         },
         MinInt(Option<i64>),
@@ -82676,16 +82683,27 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         fn new_for(spec: &LjAggSpec) -> Self {
             match spec {
                 LjAggSpec::CountStar | LjAggSpec::CountCol(_) => Self::Count(0),
-                LjAggSpec::SumIntCol(_) | LjAggSpec::SumNumExpr(_) => Self::Sum {
+                LjAggSpec::SumIntCol { wide_mode, .. } => Self::Sum {
                     int_sum: 0,
                     float_sum: 0.0,
                     has_float: false,
+                    overflowed: false,
+                    wide_mode: *wide_mode,
+                    any: false,
+                },
+                LjAggSpec::SumNumExpr(_) => Self::Sum {
+                    int_sum: 0,
+                    float_sum: 0.0,
+                    has_float: false,
+                    overflowed: false,
+                    wide_mode: VjSumWideMode::None,
                     any: false,
                 },
                 LjAggSpec::AvgIntCol(_) | LjAggSpec::AvgNumExpr(_) => Self::Avg {
                     int_sum: 0,
                     float_sum: 0.0,
                     has_float: false,
+                    overflowed: false,
                     count: 0,
                 },
                 LjAggSpec::MinCol(_, 1) => Self::MinInt(None),
@@ -82725,9 +82743,11 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         int_sum,
                         float_sum,
                         has_float,
+                        overflowed,
                         any,
+                        ..
                     },
-                    LjAggSpec::SumIntCol(col),
+                    LjAggSpec::SumIntCol { col, .. },
                 ) => {
                     let v_opt = if col.rel == 0 {
                         tile.cols[col.col].i64_at(lr)
@@ -82735,10 +82755,13 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
                     };
                     if let Some(v) = v_opt {
-                        if *has_float {
+                        if *has_float || *overflowed {
                             *float_sum += v as f64;
+                        } else if let Some(s) = int_sum.checked_add(i128::from(v)) {
+                            *int_sum = s;
                         } else {
-                            *int_sum += v as i128;
+                            *float_sum = (*int_sum as f64) + (v as f64);
+                            *overflowed = true;
                         }
                         *any = true;
                     }
@@ -82748,13 +82771,17 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         int_sum,
                         float_sum,
                         has_float,
+                        overflowed,
                         any,
+                        ..
                     },
                     LjAggSpec::SumNumExpr(expr),
                 ) => {
                     if let Some(v) = expr.eval(tile, lr, rtbl, rr) {
                         if !*has_float {
-                            *float_sum = *int_sum as f64;
+                            if !*overflowed {
+                                *float_sum = *int_sum as f64;
+                            }
                             *has_float = true;
                         }
                         *float_sum += v;
@@ -82766,6 +82793,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         int_sum,
                         float_sum,
                         has_float,
+                        overflowed,
                         count,
                     },
                     LjAggSpec::AvgIntCol(col),
@@ -82776,10 +82804,13 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
                     };
                     if let Some(v) = v_opt {
-                        if *has_float {
+                        if *has_float || *overflowed {
                             *float_sum += v as f64;
+                        } else if let Some(s) = int_sum.checked_add(i128::from(v)) {
+                            *int_sum = s;
                         } else {
-                            *int_sum += v as i128;
+                            *float_sum = (*int_sum as f64) + (v as f64);
+                            *overflowed = true;
                         }
                         *count += 1;
                     }
@@ -82789,13 +82820,16 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         int_sum,
                         float_sum,
                         has_float,
+                        overflowed,
                         count,
                     },
                     LjAggSpec::AvgNumExpr(expr),
                 ) => {
                     if let Some(v) = expr.eval(tile, lr, rtbl, rr) {
                         if !*has_float {
-                            *float_sum = *int_sum as f64;
+                            if !*overflowed {
+                                *float_sum = *int_sum as f64;
+                            }
                             *has_float = true;
                         }
                         *float_sum += v;
@@ -82914,23 +82948,31 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         int_sum: ia,
                         float_sum: fa,
                         has_float: hfa,
+                        overflowed: oa,
                         any: aa,
+                        ..
                     },
                     Self::Sum {
                         int_sum: ib,
                         float_sum: fb,
                         has_float: hfb,
+                        overflowed: ob,
                         any: ab,
+                        ..
                     },
                 ) => {
                     if ab {
-                        if *hfa || hfb {
-                            let av = if *hfa { *fa } else { *ia as f64 };
-                            let bv = if hfb { fb } else { ib as f64 };
+                        if *hfa || hfb || *oa || ob {
+                            let av = if *hfa || *oa { *fa } else { *ia as f64 };
+                            let bv = if hfb || ob { fb } else { ib as f64 };
                             *fa = av + bv;
-                            *hfa = true;
+                            *hfa |= hfb;
+                            *oa |= ob;
+                        } else if let Some(s) = ia.checked_add(ib) {
+                            *ia = s;
                         } else {
-                            *ia += ib;
+                            *fa = (*ia as f64) + (ib as f64);
+                            *oa = true;
                         }
                         *aa = true;
                     }
@@ -82940,23 +82982,29 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         int_sum: ia,
                         float_sum: fa,
                         has_float: hfa,
+                        overflowed: oa,
                         count: ca,
                     },
                     Self::Avg {
                         int_sum: ib,
                         float_sum: fb,
                         has_float: hfb,
+                        overflowed: ob,
                         count: cb,
                     },
                 ) => {
                     if cb > 0 {
-                        if *hfa || hfb {
-                            let av = if *hfa { *fa } else { *ia as f64 };
-                            let bv = if hfb { fb } else { ib as f64 };
+                        if *hfa || hfb || *oa || ob {
+                            let av = if *hfa || *oa { *fa } else { *ia as f64 };
+                            let bv = if hfb || ob { fb } else { ib as f64 };
                             *fa = av + bv;
-                            *hfa = true;
+                            *hfa |= hfb;
+                            *oa |= ob;
+                        } else if let Some(s) = ia.checked_add(ib) {
+                            *ia = s;
                         } else {
-                            *ia += ib;
+                            *fa = (*ia as f64) + (ib as f64);
+                            *oa = true;
                         }
                         *ca += cb;
                     }
@@ -83005,21 +83053,30 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             }
         }
 
-        fn finalize(&self) -> JsonValue {
+        fn finalize(&self, exact_int_agg: bool) -> JsonValue {
             match self {
                 Self::Count(c) => JsonValue::Int(*c as i64),
                 Self::Sum {
                     int_sum,
                     float_sum,
                     has_float,
+                    overflowed,
+                    wide_mode,
                     any,
                 } => {
                     if !*any {
                         JsonValue::Null
-                    } else if *has_float {
+                    } else if *has_float || *overflowed {
                         JsonValue::Float(*float_sum)
                     } else if let Ok(v) = i64::try_from(*int_sum) {
                         JsonValue::Int(v)
+                    } else if exact_int_agg
+                        && (matches!(wide_mode, VjSumWideMode::Int128 | VjSumWideMode::UInt128)
+                            || (matches!(wide_mode, VjSumWideMode::UInt64)
+                                && *int_sum >= 0
+                                && *int_sum <= u64::MAX as i128))
+                    {
+                        JsonValue::String(int_sum.to_string())
                     } else {
                         JsonValue::Float(*int_sum as f64)
                     }
@@ -83028,17 +83085,17 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     int_sum,
                     float_sum,
                     has_float,
+                    overflowed,
                     count,
                 } => {
                     if *count == 0 {
                         JsonValue::Null
+                    } else if *has_float || *overflowed {
+                        JsonValue::Float(*float_sum / (*count as f64))
+                    } else if exact_int_agg {
+                        JsonValue::Float(exact_i128_div_to_f64(*int_sum, *count))
                     } else {
-                        let s = if *has_float {
-                            *float_sum
-                        } else {
-                            *int_sum as f64
-                        };
-                        JsonValue::Float(s / (*count as f64))
+                        JsonValue::Float((*int_sum as f64) / (*count as f64))
                     }
                 }
                 Self::MinInt(v) | Self::MaxInt(v) => v.map_or(JsonValue::Null, JsonValue::Int),
@@ -83063,6 +83120,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     fn compile_lj_post_agg(
         expr: &Expr,
         group_cols: &[VjColRef],
+        schemas: &[&CustomTableSchema; 2],
+        exact_int_agg: bool,
         resolve_col: LjResolveColFn<'_>,
         add_col: &mut dyn FnMut(usize, &str, u8) -> VjColRef,
         agg_specs: &mut Vec<LjAggSpec>,
@@ -83081,6 +83140,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             Expr::UnaryNeg(inner) => Some(VjPostAggExpr::Neg(Box::new(compile_lj_post_agg(
                 inner,
                 group_cols,
+                schemas,
+                exact_int_agg,
                 resolve_col,
                 add_col,
                 agg_specs,
@@ -83094,6 +83155,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 let l = Box::new(compile_lj_post_agg(
                     left,
                     group_cols,
+                    schemas,
+                    exact_int_agg,
                     resolve_col,
                     add_col,
                     agg_specs,
@@ -83103,6 +83166,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 let r = Box::new(compile_lj_post_agg(
                     right,
                     group_cols,
+                    schemas,
+                    exact_int_agg,
                     resolve_col,
                     add_col,
                     agg_specs,
@@ -83131,7 +83196,25 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         if let Expr::Column(c) = &args[0] {
                             let (ri, cn, kind) = resolve_col(c)?;
                             if kind == 1 {
-                                LjAggSpec::SumIntCol(add_col(ri, &cn, kind))
+                                let wide_mode = if exact_int_agg {
+                                    let decl = schemas[ri]
+                                        .columns
+                                        .iter()
+                                        .find(|cdef| cdef.name.eq_ignore_ascii_case(&cn))
+                                        .map(|cdef| unwrap_custom_col_type(&cdef.col_type));
+                                    match decl {
+                                        Some(CustomColType::UInt64) => VjSumWideMode::UInt64,
+                                        Some(CustomColType::Int128) => VjSumWideMode::Int128,
+                                        Some(CustomColType::UInt128) => VjSumWideMode::UInt128,
+                                        _ => VjSumWideMode::None,
+                                    }
+                                } else {
+                                    VjSumWideMode::None
+                                };
+                                LjAggSpec::SumIntCol {
+                                    col: add_col(ri, &cn, kind),
+                                    wide_mode,
+                                }
                             } else if kind == 2 {
                                 LjAggSpec::SumNumExpr(LjNumExpr::ColFloat(add_col(ri, &cn, kind)))
                             } else {
@@ -83204,6 +83287,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         let Some(pe) = compile_lj_post_agg(
             expr,
             &group_cols,
+            &schemas,
+            exact_int_agg,
             &resolve_col,
             &mut add_col,
             &mut agg_specs,
@@ -83396,6 +83481,15 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         Grouped(FastHashMap<Vec<VjGroupKey>, Vec<LjAcc>>),
     }
     let is_ungrouped = group_cols.is_empty();
+    let spill_thresh_opt: Option<usize> = if is_ungrouped {
+        None
+    } else {
+        qctx.spill_dir
+            .as_ref()
+            .and_then(|_| qctx.effective_spill_threshold_bytes())
+    };
+    let exceeded_spill = std::sync::atomic::AtomicBool::new(false);
+    let exceeded_spill_ref = &exceeded_spill;
     let agg_specs_ref = agg_specs.as_slice();
     let group_cols_ref = group_cols.as_slice();
     let on_match_ref = on_match_residuals.as_slice();
@@ -83412,7 +83506,9 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         &left_col_refs,
         |tile| {
             qctx.check()?;
-            if tile.row_count == 0 {
+            if tile.row_count == 0
+                || exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return Ok(());
             }
             let mut state = {
@@ -83433,6 +83529,9 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             let mut single_buf = [0u32; 1];
             let mut gkey_buf: Vec<VjGroupKey> = Vec::with_capacity(group_cols_ref.len());
             let mut emit_pair = |lr: usize, rr: Option<usize>| {
+                if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 if !where_ref.is_empty()
                     && !where_ref
                         .iter()
@@ -83480,6 +83579,13 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         let accs = if let Some(existing) = map.get_mut(&gkey_buf) {
                             existing
                         } else {
+                            if let Some(st) = spill_thresh_opt
+                                && map.len().saturating_add(1).saturating_mul(128) >= st
+                            {
+                                exceeded_spill_ref
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            }
                             map.entry(gkey_buf.clone())
                                 .or_insert_with(|| agg_specs_ref.iter().map(LjAcc::new_for).collect())
                         };
@@ -83493,11 +83599,17 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             if let Some(lkp) = right_lkp_ref {
                 if lkp.is_unique() && on_match_ref.is_empty() {
                     for lr in 0..tile.row_count {
+                        if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let dr = lkp.probe_unique_tile_col(&tile.cols[lk_ref.col], lr);
                         emit_pair(lr, dr);
                     }
                 } else {
                     for lr in 0..tile.row_count {
+                        if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let matches =
                             lkp.probe_slice_tile_col(&tile.cols[lk_ref.col], lr, &mut single_buf);
                         if matches.is_empty() {
@@ -83526,6 +83638,9 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 }
             } else {
                 for lr in 0..tile.row_count {
+                    if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     emit_pair(lr, None);
                 }
             }
@@ -83536,7 +83651,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             Ok(())
         },
     )?;
-    if !streamed {
+    if !streamed || exceeded_spill.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(None);
     }
 
@@ -83554,7 +83669,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 }
             }
         }
-        let fin_aggs: Vec<JsonValue> = merged.iter().map(LjAcc::finalize).collect();
+        let fin_aggs: Vec<JsonValue> = merged.iter().map(|a| a.finalize(exact_int_agg)).collect();
         let row: Vec<JsonValue> = out_exprs.iter().map(|e| e.eval(&[], &fin_aggs)).collect();
         rows.push(row);
     } else {
@@ -83568,6 +83683,11 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             d.merge(s);
                         }
                     } else {
+                        if let Some(st_lim) = spill_thresh_opt
+                            && merged.len().saturating_add(1).saturating_mul(128) >= st_lim
+                        {
+                            return Ok(None);
+                        }
                         merged.insert(k, accs);
                     }
                 }
@@ -83594,7 +83714,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 })
                 .collect();
             let tkey: Vec<TypedGroupKey> = gvals.iter().map(to_group_key).collect();
-            let avals: Vec<JsonValue> = accs.iter().map(LjAcc::finalize).collect();
+            let avals: Vec<JsonValue> = accs.iter().map(|a| a.finalize(exact_int_agg)).collect();
             let row: Vec<JsonValue> = out_exprs
                 .iter()
                 .map(|e| e.eval(&gvals, &avals))
@@ -83605,10 +83725,37 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         if order_specs.is_empty() {
             grouped.sort_by(|a, b| a.0.cmp(&b.0));
         } else {
+            let order_col_wide: Vec<Option<bool>> = order_specs
+                .iter()
+                .map(|&(idx, _, _)| {
+                    if !exact_int_agg {
+                        return None;
+                    }
+                    match out_exprs.get(idx) {
+                        Some(VjPostAggExpr::Agg(ai)) => match agg_specs.get(*ai) {
+                            Some(LjAggSpec::SumIntCol { wide_mode, .. }) => match wide_mode {
+                                VjSumWideMode::UInt64 | VjSumWideMode::UInt128 => Some(true),
+                                VjSumWideMode::Int128 => Some(false),
+                                VjSumWideMode::None => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                })
+                .collect();
             let cmp_grouped = |a: &(Vec<TypedGroupKey>, Vec<JsonValue>),
                                b: &(Vec<TypedGroupKey>, Vec<JsonValue>)| {
-                for &(idx, desc, nf) in &order_specs {
-                    let cmp = compare_json_ordered(&a.1[idx], &b.1[idx], desc, nf);
+                for (&(idx, desc, nf), &wide_unsigned) in
+                    order_specs.iter().zip(&order_col_wide)
+                {
+                    let cmp = compare_json_ordered_maybe_wide(
+                        &a.1[idx],
+                        &b.1[idx],
+                        desc,
+                        nf,
+                        wide_unsigned,
+                    );
                     if cmp != Ordering::Equal {
                         return cmp;
                     }
