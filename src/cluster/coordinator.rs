@@ -9468,8 +9468,10 @@ fn route_edge_sync_push(
 
 /// `POST /api/v1/edge/sync` with `mode: manifest`: every shard reports which requested chunks it
 /// holds, and a chunk is present when any shard holds it. Without `--multi-raft-shards` the shards
-/// are read directly. Multi-Raft replicas refuse a direct `edge/sync` request in either mode, so
-/// with `--multi-raft-shards` each group still answers through its log.
+/// are read directly. With `--multi-raft-shards`, client manifest requests still go through each
+/// group's log for rolling-upgrade compatibility with earlier replicas that refuse all direct
+/// `edge/sync` requests (upgraded Multi-Raft replicas refuse direct `edge/sync` push requests with
+/// 503 while accepting read-only `mode: "manifest"` probes directly over HTTP).
 fn scatter_edge_sync_manifest(
     state: &CoordinatorState,
     req: &HttpRequest,
