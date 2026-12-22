@@ -28503,6 +28503,186 @@ mod web_ui_tests {
             "all endpoint fetches must use apiFetch"
         );
     }
+
+    #[test]
+    fn embedded_ui_api_auth_enforces_401_403_and_200() {
+        use super::{HttpRequest, handle_request};
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::model::ids::SpanId;
+        use std::collections::HashMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_web_ui_auth_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["k_ui_admin_test".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE ROLE ui_reader API_KEY 'k_ui_reader_test'")
+            .unwrap();
+        db.query("GRANT SELECT ON spans TO ui_reader").unwrap();
+
+        let make_req = |method: &str, path: &str, query: &str, key: Option<&str>, body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("host".into(), "127.0.0.1:4318".into());
+            if !body.is_empty() {
+                headers.insert("content-type".into(), "application/json".into());
+            }
+            if let Some(k) = key {
+                headers.insert("x-api-key".into(), k.into());
+            }
+            HttpRequest {
+                method: method.into(),
+                path: path.into(),
+                query: query.into(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            }
+        };
+
+        // Static UI shell remains reachable without a key so the user can enter credentials.
+        let ui_resp = handle_request(&db, &make_req("GET", "/ui", "", None, ""));
+        assert_eq!(ui_resp.status, 200);
+        assert!(String::from_utf8_lossy(&ui_resp.body).contains("apiKeyInput"));
+
+        // Unauthenticated and invalid-key API requests fail with 401.
+        for bad_key in [None, Some("k_wrong")] {
+            assert_eq!(
+                handle_request(&db, &make_req("GET", "/api/v1/stats", "", bad_key, "")).status,
+                401
+            );
+            assert_eq!(
+                handle_request(
+                    &db,
+                    &make_req(
+                        "POST",
+                        "/api/v1/query",
+                        "",
+                        bad_key,
+                        r#"{"query":"SELECT COUNT(*) FROM spans"}"#,
+                    ),
+                )
+                .status,
+                401
+            );
+            assert_eq!(
+                handle_request(
+                    &db,
+                    &make_req("GET", "/api/v1/autocomplete", "prefix=sp&limit=5", bad_key, ""),
+                )
+                .status,
+                401
+            );
+            assert_eq!(
+                handle_request(
+                    &db,
+                    &make_req("POST", "/api/v1/admin/compact", "", bad_key, "{}"),
+                )
+                .status,
+                401
+            );
+        }
+
+        // Valid non-admin key can query granted tables (200) and autocomplete (200),
+        // while admin compaction and ungranted tables fail closed with 403.
+        assert_eq!(
+            handle_request(
+                &db,
+                &make_req(
+                    "POST",
+                    "/api/v1/query",
+                    "",
+                    Some("k_ui_reader_test"),
+                    r#"{"query":"SELECT COUNT(*) FROM spans"}"#,
+                ),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_request(
+                &db,
+                &make_req(
+                    "GET",
+                    "/api/v1/autocomplete",
+                    "prefix=sp&limit=5",
+                    Some("k_ui_reader_test"),
+                    "",
+                ),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_request(
+                &db,
+                &make_req(
+                    "POST",
+                    "/api/v1/admin/compact",
+                    "",
+                    Some("k_ui_reader_test"),
+                    "{}",
+                ),
+            )
+            .status,
+            403
+        );
+
+        // Valid admin key succeeds across stats, query, autocomplete, and admin compaction.
+        assert_eq!(
+            handle_request(
+                &db,
+                &make_req("GET", "/api/v1/stats", "", Some("k_ui_admin_test"), ""),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_request(
+                &db,
+                &make_req(
+                    "POST",
+                    "/api/v1/query",
+                    "",
+                    Some("k_ui_admin_test"),
+                    r#"{"query":"SELECT COUNT(*) FROM spans"}"#,
+                ),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_request(
+                &db,
+                &make_req(
+                    "GET",
+                    "/api/v1/autocomplete",
+                    "prefix=sp&limit=5",
+                    Some("k_ui_admin_test"),
+                    "",
+                ),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_request(
+                &db,
+                &make_req(
+                    "POST",
+                    "/api/v1/admin/compact",
+                    "",
+                    Some("k_ui_admin_test"),
+                    "{}",
+                ),
+            )
+            .status,
+            200
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

@@ -217,10 +217,11 @@ async function executeQuery(q, { readOnly = false, recordExplicit = false } = {}
   const headers = {'Content-Type':'application/json'};
   if (readOnly) headers['X-TrajectDB-Read-Only'] = '1';
   const r = await apiFetch('/api/v1/query', { method: 'POST', headers, body: JSON.stringify({query: q}) });
-  const d = await r.json();
-  if (d.error) {
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || d.error) {
     if (recordExplicit && !readOnly) lastExplicitReadQuery = null;
-    document.getElementById('queryMeta').innerHTML = `<span class="err">Error: ${escapeHtml(d.error)}</span>`;
+    const msg = (d && d.error) ? d.error : `HTTP ${r.status}`;
+    document.getElementById('queryMeta').innerHTML = `<span class="err">Error: ${escapeHtml(msg)}</span>`;
     document.getElementById('queryResult').innerHTML = '';
     return;
   }
@@ -268,10 +269,19 @@ async function inspectTrace() {
   const enc = encodeURIComponent(tid);
   const view = document.getElementById('traceView');
   try {
-    const [tr, ca] = await Promise.all([
-      apiFetch(`/api/v1/traces/${enc}/tree`).then(r => r.json()),
-      apiFetch(`/api/v1/traces/${enc}/cache`).then(r => r.json()),
+    const [trRes, caRes] = await Promise.all([
+      apiFetch(`/api/v1/traces/${enc}/tree`),
+      apiFetch(`/api/v1/traces/${enc}/cache`),
     ]);
+    const [tr, ca] = await Promise.all([
+      trRes.json().catch(() => null),
+      caRes.json().catch(() => null),
+    ]);
+    if (!trRes.ok || !caRes.ok) {
+      const msg = (tr && tr.error) || (ca && ca.error) || `HTTP ${!trRes.ok ? trRes.status : caRes.status}`;
+      view.innerHTML = `<span class="err">Trace view failed: ${escapeHtml(msg)}</span>`;
+      return;
+    }
     view.innerHTML =
       `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(traceTreeText(tr))}</pre>` +
       `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(JSON.stringify(ca, null, 2))}</pre>`;
@@ -323,7 +333,13 @@ async function createReplay() {
   const tid = document.getElementById('traceIdInput').value.trim();
   const step = document.getElementById('replayStepInput').value || 1;
   if (!tid) return;
-  const r = await apiFetch(`/api/v1/replay/${encodeURIComponent(tid)}/${encodeURIComponent(step)}`, { method: 'POST', headers: {'Content-Type':'application/json'} }).then(r => r.json());
+  const resp = await apiFetch(`/api/v1/replay/${encodeURIComponent(tid)}/${encodeURIComponent(step)}`, { method: 'POST', headers: {'Content-Type':'application/json'} });
+  const r = await resp.json().catch(() => null);
+  if (!resp.ok || !r) {
+    const msg = (r && r.error) ? r.error : `HTTP ${resp.status}`;
+    document.getElementById('traceView').innerHTML = `<span class="err">Replay failed: ${escapeHtml(msg)}</span>`;
+    return;
+  }
   document.getElementById('traceView').innerHTML = `<h3>Forkable Replay Plan (Step ${escapeHtml(step)})</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
 }
 
@@ -331,27 +347,45 @@ async function runDiff() {
   const exp_a = document.getElementById('expA').value.trim();
   const exp_b = document.getElementById('expB').value.trim();
   const metric = document.getElementById('diffMetric').value.trim() || 'correctness';
-  const r = await apiFetch('/api/v1/experiments/diff', {
+  const resp = await apiFetch('/api/v1/experiments/diff', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({exp_a, exp_b, metric})
-  }).then(r => r.json());
+  });
+  const r = await resp.json().catch(() => null);
+  if (!resp.ok || !r) {
+    const msg = (r && r.error) ? r.error : `HTTP ${resp.status}`;
+    document.getElementById('diffView').innerHTML = `<span class="err">Diff failed: ${escapeHtml(msg)}</span>`;
+    return;
+  }
   document.getElementById('diffView').innerHTML = `<pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
 }
 
 async function runHybrid() {
   const query = document.getElementById('hybridQuery').value.trim();
-  const r = await apiFetch('/api/v1/search/hybrid', {
+  const resp = await apiFetch('/api/v1/search/hybrid', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({query, limit: 15})
-  }).then(r => r.json());
+  });
+  const r = await resp.json().catch(() => null);
+  if (!resp.ok || !r) {
+    const msg = (r && r.error) ? r.error : `HTTP ${resp.status}`;
+    document.getElementById('clusterView').innerHTML = `<span class="err">Hybrid search failed: ${escapeHtml(msg)}</span>`;
+    return;
+  }
   document.getElementById('clusterView').innerHTML = `<h3>Hybrid BM25 + HNSW RRF Results</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
 }
 
 async function runClusters() {
-  const r = await apiFetch('/api/v1/failures/cluster', {
+  const resp = await apiFetch('/api/v1/failures/cluster', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({k: 3})
-  }).then(r => r.json());
+  });
+  const r = await resp.json().catch(() => null);
+  if (!resp.ok || !r) {
+    const msg = (r && r.error) ? r.error : `HTTP ${resp.status}`;
+    document.getElementById('clusterView').innerHTML = `<span class="err">Failure clustering failed: ${escapeHtml(msg)}</span>`;
+    return;
+  }
   document.getElementById('clusterView').innerHTML = `<h3>Semantic Failure Clusters (k-means++ over HNSW/Sketch Embeddings)</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
 }
 
@@ -399,8 +433,13 @@ document.getElementById('acBar').addEventListener('click', (e) => {
 
 async function runAutocomplete() {
   const q = document.getElementById('acInput').value.trim();
-  const r = await apiFetch(`/api/v1/autocomplete?prefix=${encodeURIComponent(q)}&limit=8`).then(x => x.json()).catch(() => null);
-  if (!r) return;
+  const r = await apiFetch(`/api/v1/autocomplete?prefix=${encodeURIComponent(q)}&limit=8`)
+    .then(x => (x.ok ? x.json() : null))
+    .catch(() => null);
+  if (!r) {
+    document.getElementById('acBar').innerHTML = '';
+    return;
+  }
   const chips = [];
   for (const t of (r.tables || []).slice(0, 4)) chips.push(`<span class="pill" style="cursor:pointer" data-ac-token="${escapeHtml(t)}">table: <b>${escapeHtml(t)}</b></span>`);
   for (const c of (r.columns || []).slice(0, 5)) chips.push(`<span class="pill" style="cursor:pointer" data-ac-token="${escapeHtml(c.name)}">col: <b>${escapeHtml(c.name)}</b> <span style="color:var(--muted)">${escapeHtml(c.type)}</span></span>`);
@@ -502,7 +541,14 @@ async function refreshAll() {
   }
   await runAutocomplete();
 }
-document.getElementById('apiKeyInput').value = readStoredApiKey();
+const apiKeyInputEl = document.getElementById('apiKeyInput');
+apiKeyInputEl.value = readStoredApiKey();
+apiKeyInputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    persistApiKey();
+    refreshAll();
+  }
+});
 refreshAll();
 </script>
 <div id="tab-connect" class="content hidden">
