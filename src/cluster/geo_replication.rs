@@ -11008,4 +11008,231 @@ mod tests {
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
     }
+
+    #[test]
+    fn wan_peer_preserves_empty_column_rls_alert_tenant_override_and_skip() {
+        use crate::model::ids::now_unix_nanos;
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig,
+        };
+        use crate::security::RoleDef;
+        use std::collections::HashSet;
+
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let dir_a = tra85_dir("wan_rls_alert_override_a");
+        let dir_b = tra85_dir("wan_rls_alert_override_b");
+
+        let db_a = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir_a)).unwrap());
+        let db_b = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir_b)).unwrap());
+
+        let make_reg = || {
+            let reg = Arc::new(GeoResidencyRegistry::new());
+            reg.upsert_policy(
+                GeoResidencyPolicy::active_active("b", us.clone(), vec![eu.clone()]).unwrap(),
+            )
+            .unwrap();
+            reg
+        };
+
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                make_reg(),
+                WanStreamConfig::new(us.clone())
+                    .with_outbound_log_dir(dir_a.join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                make_reg(),
+                WanStreamConfig::new(eu.clone())
+                    .with_outbound_log_dir(dir_b.join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        // Origin role with sole empty-column policy `'' = 'Y'` (no persisted __trajectdb_rls_scope).
+        db_a.create_role(RoleDef {
+            role_name: "writer_empty_col".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db_a.query("CREATE POLICY p_empty_y ON spans FOR writer_empty_col USING ('' = 'Y')")
+            .unwrap();
+
+        let mk_rule = |name: &str, tenant: &str| {
+            AlertRule::new(
+                name,
+                tenant,
+                "latency_ms",
+                AlertCondition::CusumDrift {
+                    target_mean: 10.0,
+                    slack_k: 0.0,
+                    threshold_h: 5.0,
+                    reset_on_fire: false,
+                },
+                AlertSeverity::Warning,
+                0,
+                AlertSinkConfig::SseBroadcast,
+            )
+        };
+        for db in [&db_a, &db_b] {
+            for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y"), ("rule_x", "X")] {
+                db.streaming_alerts
+                    .create_rule(mk_rule(rname, tenant), true)
+                    .unwrap();
+            }
+        }
+
+        // 1. Plain role-scoped ingest with client-supplied tenant_id = 'B' replicates over WAN.
+        let tid_plain = TraceId::new_random();
+        let mut sp_plain = Span {
+            trace_id: tid_plain,
+            span_id: SpanId::new_random(),
+            name: "wan_empty_col_plain".into(),
+            start_ns: 1_000,
+            end_ns: 101_000_000,
+            ..Span::default()
+        };
+        sp_plain
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db_a.ingest_spans_as_role(vec![sp_plain], Some("writer_empty_col"))
+            .unwrap();
+
+        // 2. LWW role-scoped ingest with client-supplied tenant_id = 'B' replicates over WAN.
+        let tid_lww = TraceId::new_random();
+        let mut sp_lww = Span {
+            trace_id: tid_lww,
+            span_id: SpanId::new_random(),
+            name: "wan_empty_col_lww".into(),
+            start_ns: 1_000,
+            end_ns: 101_000_000,
+            ..Span::default()
+        };
+        sp_lww
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        sp_lww
+            .attributes
+            .insert("_version".into(), JsonValue::Int(1));
+        db_a.ingest_spans_lww_as_role(vec![sp_lww], Some("writer_empty_col"))
+            .unwrap();
+
+        mesh_a.sync_peer(&eu).unwrap();
+
+        // Origin and WAN peer must both route alerts strictly to Y and never fire B.
+        for (label, db) in [("origin", &db_a), ("wan_peer", &db_b)] {
+            assert!(
+                db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
+                "{label}: tenant B must receive zero alerts"
+            );
+            assert_eq!(
+                db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(),
+                2,
+                "{label}: tenant Y must receive both alerts"
+            );
+        }
+
+        // Persisted span bytes/LWW scope remain unchanged (no __trajectdb_rls_scope stamp).
+        for tid in [tid_plain, tid_lww] {
+            let peer_spans = db_b.get_trace_spans(&tid).unwrap();
+            assert_eq!(peer_spans.len(), 1);
+            assert_eq!(peer_spans[0].rls_tenant_scope(), None);
+            assert!(!peer_spans[0]
+                .attributes
+                .contains_key("__tdb_rls_alert_tenant_override"));
+        }
+
+        // 3. Skip override (`Some(None)`) survives WAN wire serialization and suppresses peer alerts.
+        let tid_skip = TraceId::new_random();
+        let mut sp_skip = Span {
+            trace_id: tid_skip,
+            span_id: SpanId::new_random(),
+            name: "wan_skip_override".into(),
+            start_ns: 1_000,
+            end_ns: 101_000_000,
+            rls_alert_tenant_override: Some(None),
+            ..Span::default()
+        };
+        sp_skip
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        mesh_a.write_span(sp_skip).unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+
+        assert_eq!(db_b.get_trace_spans(&tid_skip).unwrap().len(), 1);
+        assert!(
+            db_b.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
+            "peer must skip B alerts when override is Some(None)"
+        );
+        assert!(
+            db_b.streaming_alerts.alert_history(Some("X"), 0, 10).is_empty(),
+            "peer must skip X alerts when override is Some(None)"
+        );
+        assert_eq!(
+            db_b.streaming_alerts.alert_history(Some("Y"), 0, 10).len(),
+            2,
+            "peer must not fire Y when override is Some(None)"
+        );
+
+        // 4. WanWalRecord JSON round-trip preserves both Some(Some(..)) and Some(None).
+        for ov in [None, Some(Some("Y".to_string())), Some(None)] {
+            let mut sp_rt = tra85_span(1, false);
+            sp_rt
+                .attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            sp_rt.rls_alert_tenant_override = ov.clone();
+            let rec = WanWalRecord {
+                lsn: 1,
+                tenant_id: "b".into(),
+                stamp: LwwStamp {
+                    hlc_ts_ns: 1_000,
+                    hlc_logical: 0,
+                    region_id: us.clone(),
+                    lsn: 1,
+                    is_deleted: false,
+                },
+                vector_clock: RegionVectorClock::new(),
+                op: WanRecordOp::SpanUpsert {
+                    span: Box::new(sp_rt),
+                },
+            };
+            let decoded = WanWalRecord::from_json(&rec.to_json()).unwrap();
+            let WanRecordOp::SpanUpsert { span } = decoded.op else {
+                panic!("expected SpanUpsert");
+            };
+            assert_eq!(span.rls_alert_tenant_override, ov);
+        }
+
+        db_a.detach_wan_mesh();
+        db_b.detach_wan_mesh();
+        drop(mesh_a);
+        drop(mesh_b);
+        drop(db_a);
+        drop(db_b);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
 }

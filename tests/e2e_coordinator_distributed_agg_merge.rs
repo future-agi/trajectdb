@@ -1572,3 +1572,133 @@ fn coordinator_internal_dremel_auth_and_header_stripping() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn coordinator_sum_if_mixed_empty_and_all_empty_shards_match_single_node() {
+    let dir = make_temp_dir("coord_sum_if_mixed_empty_parity");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    let ddl = "CREATE TABLE t (\
+        trace_id String, \
+        id Int64, \
+        k Int64, \
+        x Float64, \
+        g String\
+    ) ENGINE = MergeTree() ORDER BY id";
+    run_sql_ok(&coord, ddl);
+    run_sql_ok(&single, ddl);
+
+    // Insert 18 rows across 18 distinct trace_ids so all 3 shards receive rows,
+    // while narrow predicates (e.g. `id = 1`, `id < 3`, `k > 5`) match rows on only a strict
+    // subset of shards (leaving at least one shard empty for the filtered aggregate).
+    let mut values_sql = Vec::new();
+    let groups = ["g1", "g2", "g3"];
+    for i in 0..18i64 {
+        let tid = format!("{:032x}", 0x20000 + i * 7919);
+        let id = i + 1;
+        // Only id == 1 has k == 10 (k > 5), guaranteeing 2 shards match 0 rows for `k > 5` and `id = 1`.
+        let k = if id == 1 { 10 } else { (i % 5) + 1 };
+        let x = ((i % 4) as f64) + 0.5;
+        let g = groups[(i as usize) % groups.len()];
+        values_sql.push(format!("('{tid}', {id}, {k}, {x}, '{g}')"));
+    }
+    let insert_sql = format!(
+        "INSERT INTO t (trace_id, id, k, x, g) VALUES {}",
+        values_sql.join(", ")
+    );
+    run_sql_ok(&coord, &insert_sql);
+    run_sql_ok(&single, &insert_sql);
+
+    // Confirm all 3 shards hold rows and at least 1 shard has 0 matches for the mixed predicates.
+    let mut non_empty_shards = 0usize;
+    let mut zero_match_k_gt_5 = 0usize;
+    let mut zero_match_id_lt_3 = 0usize;
+    for shard_addr in [&a0, &a1, &a2] {
+        let total = extract_rows(&run_sql_ok(shard_addr, "SELECT count(*) FROM t"), "total")[0][0]
+            .as_i64()
+            .unwrap_or(0);
+        if total > 0 {
+            non_empty_shards += 1;
+        }
+        let m1 = extract_rows(
+            &run_sql_ok(shard_addr, "SELECT count(*) FROM t WHERE k > 5"),
+            "m1",
+        )[0][0]
+            .as_i64()
+            .unwrap_or(0);
+        if m1 == 0 {
+            zero_match_k_gt_5 += 1;
+        }
+        let m2 = extract_rows(
+            &run_sql_ok(shard_addr, "SELECT count(*) FROM t WHERE id < 3"),
+            "m2",
+        )[0][0]
+            .as_i64()
+            .unwrap_or(0);
+        if m2 == 0 {
+            zero_match_id_lt_3 += 1;
+        }
+    }
+    assert_eq!(non_empty_shards, 3, "all 3 shards must hold rows");
+    assert!(
+        zero_match_k_gt_5 >= 1 && zero_match_id_lt_3 >= 1,
+        "at least 1 shard must have 0 matches for mixed-empty predicates"
+    );
+
+    // 1. All-empty shards: bare declared Int64 column -> Int(0); non-column expression or Float64 -> Float(0.0).
+    let all_empty_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT sum(k) FILTER (WHERE k > 999) AS szf, \
+                sumIf(k, k > 999) AS sif, \
+                sumIf(k * 2, k > 999) AS sife, \
+                sumIf(x, k > 999) AS siff \
+         FROM t",
+        1e-9,
+        "all_empty_sum_if",
+    );
+    assert_eq!(all_empty_rows[0][0], JsonValue::Int(0));
+    assert_eq!(all_empty_rows[0][1], JsonValue::Int(0));
+    assert_eq!(all_empty_rows[0][2], JsonValue::Float(0.0));
+    assert_eq!(all_empty_rows[0][3], JsonValue::Float(0.0));
+
+    // 2. Mixed empty + non-empty shards with computed integer expressions: must stay Int(N), never Float(N).
+    let mixed_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT sumIf(k * 2, k > 5) AS s_mul, \
+                sum(k + 0) FILTER (WHERE id < 3) AS s_add, \
+                sumIf(k, k > 5) AS s_col \
+         FROM t",
+        1e-9,
+        "mixed_empty_sum_if_expr",
+    );
+    assert_eq!(mixed_rows[0][0], JsonValue::Int(20));
+    assert_eq!(mixed_rows[0][1], JsonValue::Int(12));
+    assert_eq!(mixed_rows[0][2], JsonValue::Int(10));
+
+    // 3. Grouped mixed empty/non-empty + all-empty shards + PostExpr on empty SUM_IF.
+    for (label, sql) in [
+        (
+            "grouped_sum_if_mixed_and_empty",
+            "SELECT g, \
+                    sum(k) FILTER (WHERE k > 999) AS szf, \
+                    sumIf(k * 2, k > 5) AS s_mul, \
+                    sum(k + 0) FILTER (WHERE id < 3) AS s_add, \
+                    sumIf(k * 2, k > 999) AS s_empty_expr \
+             FROM t GROUP BY g ORDER BY g",
+        ),
+        (
+            "post_expr_empty_sum_if",
+            "SELECT sumIf(k, k > 999) + 1 AS p1 FROM t",
+        ),
+    ] {
+        assert_rows_parity(&coord, &single, sql, 1e-9, label);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

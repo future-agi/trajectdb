@@ -471,16 +471,22 @@ fn test_custom_table_vectorized_median_stddev_corr_parity() {
         let fast_res = db.query(fast_sql).unwrap();
         let after = vectorized_perf_path_hits();
         let gen_res = db.query(gen_sql).unwrap();
-        // Fast path (`try_custom_table_fast_agg`) returns `segments_scanned == 1` and increments
-        // `ct_fast_stats_hits`, whereas the CTE query runs on the generic row path.
-        assert_eq!(
-            fast_res.segments_scanned, 1,
-            "{label}: expected try_custom_table_fast_agg to engage"
+        let after_gen = vectorized_perf_path_hits();
+        // Fast path (`try_custom_table_fast_agg`) scans flushed `.ctseg` segments (`>= 1`) and
+        // increments `ct_fast_stats_hits`, whereas the CTE query runs on the generic row path.
+        assert!(
+            fast_res.segments_scanned >= 1,
+            "{label}: expected try_custom_table_fast_agg to scan flushed segments, got {}",
+            fast_res.segments_scanned
         );
         assert_eq!(
             after.ct_fast_stats_hits,
             before.ct_fast_stats_hits + 1,
             "{label}: expected vectorized MEDIAN/STDDEV/CORR fast-agg path to engage"
+        );
+        assert_eq!(
+            after_gen.ct_fast_stats_hits, after.ct_fast_stats_hits,
+            "{label}: expected CTE comparison query to run on generic row path"
         );
         assert_eq!(
             gen_res.segments_scanned, 0,
