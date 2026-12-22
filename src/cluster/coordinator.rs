@@ -25629,7 +25629,11 @@ impl DremelMemBudget {
 fn dremel_json_value_mem_bytes(v: &JsonValue) -> usize {
     const SLOT: usize = std::mem::size_of::<JsonValue>();
     match v {
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => SLOT,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => SLOT,
         JsonValue::String(s) => SLOT.saturating_add(s.len()),
         JsonValue::Array(_) | JsonValue::Object(_) => {
             let mut total = 0usize;
@@ -25640,6 +25644,7 @@ fn dremel_json_value_mem_bytes(v: &JsonValue) -> usize {
                     JsonValue::Null
                     | JsonValue::Bool(_)
                     | JsonValue::Int(_)
+                    | JsonValue::UInt(_)
                     | JsonValue::Float(_) => {}
                     JsonValue::String(s) => total = total.saturating_add(s.len()),
                     JsonValue::Array(items) => {
