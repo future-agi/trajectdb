@@ -67,6 +67,11 @@ thread_local! {
     static IN_SCOPED_POOL_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(test)]
+pub(crate) fn in_scoped_pool_worker() -> bool {
+    IN_SCOPED_POOL_WORKER.with(Cell::get)
+}
+
 struct JobInner {
     num_tasks: usize,
     max_helpers: usize,
@@ -468,11 +473,13 @@ pub fn run_scoped<F>(num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    // Pool workers evaluate custom-table aggregates, query tasks, and dictionary lookups for the
-    // caller, so they inherit whether the caller applies a replicated log entry (see
-    // `ct_int_expr_legacy`), the caller's dedicated replicated-apply compatibility flags, the
-    // dictionary apply context, and any active query budget.
+    // Pool workers evaluate custom-table aggregates, trajectory subqueries, query tasks, and
+    // dictionary lookups for the caller, so they inherit whether the caller applies a replicated
+    // log entry (see `ct_int_expr_legacy`), the caller's dedicated replicated-apply compatibility
+    // flags (without forwarding the full apply context), the dictionary apply context, and any
+    // active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
     let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
@@ -490,7 +497,12 @@ where
                             || {
                                 crate::cluster::apply_level::with_dict_worker_apply_context(
                                     dict_apply,
-                                    || f(idx),
+                                    || {
+                                        crate::query::executor::with_trajectory_prefilter_legacy(
+                                            traj_legacy,
+                                            || f(idx),
+                                        )
+                                    },
                                 )
                             },
                         )
@@ -512,6 +524,7 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
     let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
@@ -529,7 +542,12 @@ where
                             || {
                                 crate::cluster::apply_level::with_dict_worker_apply_context(
                                     dict_apply,
-                                    || f(idx),
+                                    || {
+                                        crate::query::executor::with_trajectory_prefilter_legacy(
+                                            traj_legacy,
+                                            || f(idx),
+                                        )
+                                    },
                                 )
                             },
                         )
