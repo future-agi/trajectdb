@@ -795,9 +795,7 @@ impl TrajectoryPattern {
         if self.steps.is_empty() {
             return true;
         }
-        let legacy_repeat_clamp = crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_TRAJECTORY_WHOLE_TRACE_AND_QUANTIFIERS,
-        );
+        let legacy_repeat_clamp = crate::query::executor::trajectory_prefilter_legacy();
         let n = items.len();
         if legacy_repeat_clamp && n == 0 {
             return false;

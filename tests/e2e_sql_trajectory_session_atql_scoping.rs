@@ -2581,8 +2581,16 @@ fn http_shard_rebalance_export_import_handles_level1_target_and_skewed_clear_epo
         assert_eq!(
             handle_request(&db_mixed_l1, &l2_to_l1_req).status,
             409,
-            "L2->L1 mismatched CLEAR COLUMN modes must be refused with 409 Conflict"
+            "L2->L1 mismatched CLEAR COLUMN modes must be refused with 409 Conflict directly"
         );
+        {
+            let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+            assert_eq!(
+                handle_request(&db_mixed_l1, &l2_to_l1_req).status,
+                409,
+                "L2->L1 mismatched CLEAR COLUMN modes must be refused with 409 Conflict at level 2"
+            );
+        }
         {
             let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
             assert_eq!(
@@ -2606,8 +2614,16 @@ fn http_shard_rebalance_export_import_handles_level1_target_and_skewed_clear_epo
         assert_eq!(
             handle_request(&db_high, &l1_to_l2_req).status,
             409,
-            "L1->L2 mismatched CLEAR COLUMN modes must be refused with 409 Conflict"
+            "L1->L2 mismatched CLEAR COLUMN modes must be refused with 409 Conflict directly"
         );
+        {
+            let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+            assert_eq!(
+                handle_request(&db_high, &l1_to_l2_req).status,
+                409,
+                "L1->L2 mismatched CLEAR COLUMN modes must be refused with 409 Conflict at level 2"
+            );
+        }
         // (3) Legacy source omitting `spans_clear_modes` (`__legacy_unknown__`) -> L2 target refused 409.
         let legacy_to_l2_req = HttpRequest {
             method: "POST".into(),

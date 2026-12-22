@@ -74663,26 +74663,44 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if parallel_leaves.len() >= 2 {
-            // Spawned loaders resolve the custom-table worker cap and apply-level context like this thread does.
+            // Spawned loaders resolve the custom-table worker cap and apply-level context like
+            // this thread does, and also propagate named-key encrypted column read tracking so
+            // cache-bypass headers are never lost on parallel star-join dimension loads.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
             let apply_ctx = crate::cluster::apply_level::capture_apply_context();
-            let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>)> =
+            let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
+            let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>, bool)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = parallel_leaves
                         .into_iter()
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
                             s.spawn(move || {
-                                let loaded = crate::cluster::apply_level::with_apply_context(
-                                    apply_ctx,
-                                    || {
-                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                            cap_pin,
-                                            || load_fn(u, &u_preds),
-                                        )
-                                    },
-                                );
-                                (u, loaded)
+                                let (loaded, saw_enc) =
+                                    crate::cluster::apply_level::with_apply_context(
+                                        apply_ctx,
+                                        || {
+                                            if track_enc {
+                                                crate::storage::custom_tables::track_named_encrypted_col_reads(
+                                                    || {
+                                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                            cap_pin,
+                                                            || load_fn(u, &u_preds),
+                                                        )
+                                                    },
+                                                )
+                                            } else {
+                                                (
+                                                    crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                        cap_pin,
+                                                        || load_fn(u, &u_preds),
+                                                    ),
+                                                    false,
+                                                )
+                                            }
+                                        },
+                                    );
+                                (u, loaded, saw_enc)
                             })
                         })
                         .collect();
@@ -74691,11 +74709,19 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|h| h.join().expect("parallel leaf dim loader panicked"))
                         .collect()
                 });
-            for (u, res) in loaded_res {
+            let mut any_saw_enc = false;
+            for (u, res, saw_enc) in loaded_res {
+                any_saw_enc |= saw_enc;
                 let Some(tbl) = res? else {
+                    if any_saw_enc {
+                        crate::storage::custom_tables::mark_named_encrypted_col_read();
+                    }
                     return Ok(None);
                 };
                 tables_opt[u] = Some(tbl);
+            }
+            if any_saw_enc {
+                crate::storage::custom_tables::mark_named_encrypted_col_read();
             }
         }
     }
@@ -79093,7 +79119,7 @@ fn collect_candidate_trace_ids(
 }
 
 /// Level-1 legacy trajectory prefilter preserved strictly for replicated Multi-Raft apply below
-/// [`crate::cluster::apply_level::LEVEL_TRAJECTORY_WHOLE_TRACE_AND_QUANTIFIERS`].
+/// [`crate::cluster::apply_level::LEVEL_TRAJECTORY_PREFILTER_ORDER`].
 fn build_trajectory_prefilter_legacy(
     where_clause: Option<&Expr>,
     hints: &PushdownHints,
@@ -111049,8 +111075,12 @@ mod tests {
             "SELECT trace_id FROM traces WHERE TRAJECTORY 'TOOL(payroll)'";
         let sql_rls_hidden_spans =
             "SELECT span_id FROM spans WHERE TRAJECTORY 'TOOL(payroll)'";
+        // (5) Repeat quantifier `{==0}` (trace has 0 AGENT spans): at level 1 `{==0}` clamps to
+        // `{==1}` -> 0 rows; directly and at level 2 `{==0}` matches all 3 spans (including on
+        // scoped pool helper threads via the forwarded trajectory worker flag).
+        let sql_zero_repeat = "SELECT count() FROM spans WHERE TRAJECTORY 'AGENT{==0}'";
 
-        type TrajSuiteResult = (usize, usize, i64, usize, usize);
+        type TrajSuiteResult = (usize, usize, i64, usize, usize, i64);
         let eval_suite = || -> TrajSuiteResult {
             let r1 = db.query(sql_fast_seg).unwrap().rows.len();
             let r2 = db.query(sql_std_fst).unwrap().rows.len();
@@ -111067,7 +111097,10 @@ mod tests {
                 .unwrap()
                 .rows
                 .len();
-            (r1, r2, r3, r4_ta, r5_tt)
+            let r6_zero = db.query(sql_zero_repeat).unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            (r1, r2, r3, r4_ta, r5_tt, r6_zero)
         };
         // Unrelated level-2 gate check (regex adjacent-empty-match skip): pool helper threads must
         // keep their baseline `dev` behaviour (`["aaa", "", ""]`), proving only the dedicated
@@ -111104,8 +111137,8 @@ mod tests {
             helper_result.into_inner().unwrap().unwrap()
         };
 
-        let modern = (0usize, 1usize, 3i64, 0usize, 0usize);
-        let legacy = (2usize, 0usize, 0i64, 1usize, 2usize);
+        let modern = (0usize, 1usize, 3i64, 0usize, 0usize, 3i64);
+        let legacy = (2usize, 0usize, 0i64, 1usize, 2usize, 0i64);
 
         // Outside any entry: updated semantics on main thread and real pool helper thread.
         assert_eq!(eval_suite(), modern, "direct read");
