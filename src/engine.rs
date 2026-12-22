@@ -21611,6 +21611,25 @@ impl TrajectDb {
                                     pii_redacted = true;
                                 }
                             }
+                            let original_row = if !pii_redacted
+                                && let Some(encoded) = jv.get(REPLICATED_SPAN_ROW)
+                            {
+                                let row = crate::codec::base64::base64_decode(
+                                    encoded.as_str().ok_or_else(|| {
+                                        DbError::Corruption("invalid replicated span row".into())
+                                    })?,
+                                )?;
+                                let original = Span::decode_bin(&row)?;
+                                Some((original, row))
+                            } else {
+                                None
+                            };
+                            let leader_offloaded_wan_prov =
+                                original_row.as_ref().is_some_and(|(orig, _)| {
+                                    orig.attributes
+                                        .get(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE)
+                                        .is_some_and(attr_contains_forged_cdc_prefix)
+                                });
                             sp.context_dag_head = None;
                             sp.context_depth = 0;
                             sp.output_blob_ref = None;
@@ -21640,7 +21659,14 @@ impl TrajectDb {
                                 merkle_touched = true;
                             }
                             for (ak, av) in sp.attributes.iter_mut() {
-                                if inline_identity_attr(ak) {
+                                // Match the leader's Merkle offload decision for
+                                // `ATTR_WAN_TENANT_PROVENANCE` so v1.12.0/level-1 offloaded
+                                // values re-intern to the exact leader CDC ref while level-2
+                                // inline values stay inline.
+                                if inline_identity_attr(ak)
+                                    && !(ak == crate::model::ids::ATTR_WAN_TENANT_PROVENANCE
+                                        && leader_offloaded_wan_prov)
+                                {
                                     continue;
                                 }
                                 match av {
@@ -21675,15 +21701,7 @@ impl TrajectDb {
                             if merkle_touched {
                                 db.merkle.flush_local_batch(true)?;
                             }
-                            if !pii_redacted
-                                && let Some(encoded) = jv.get(REPLICATED_SPAN_ROW)
-                            {
-                                let row = crate::codec::base64::base64_decode(
-                                    encoded.as_str().ok_or_else(|| {
-                                        DbError::Corruption("invalid replicated span row".into())
-                                    })?,
-                                )?;
-                                let original = Span::decode_bin(&row)?;
+                            if let Some((original, row)) = original_row {
                                 verify_replicated_refs(&original, &sp)?;
                                 Some((original, row))
                             } else {
@@ -52473,5 +52491,187 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_wal_follower_replication_and_fst_query_safety() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::model::ids::ATTR_WAN_TENANT_PROVENANCE;
+
+        let base = std::env::temp_dir().join(format!(
+            "wan_prov_wal_repl_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let leader_dir = base.join("leader");
+        let follower_dir = base.join("follower");
+        fs::create_dir_all(&leader_dir).unwrap();
+        fs::create_dir_all(&follower_dir).unwrap();
+
+        let leader = TrajectDb::open(DbConfig::new(&leader_dir)).unwrap();
+        let follower = TrajectDb::open(DbConfig::new(&follower_dir)).unwrap();
+
+        let big_str = format!("prefix_unique_needle_xyz_{}", "w".repeat(3000));
+        let mut big_obj_map = BTreeMap::new();
+        big_obj_map.insert("blob".to_string(), JsonValue::String("j".repeat(3000)));
+        let big_obj = JsonValue::Object(big_obj_map);
+
+        // 1. Level-1 / v1.12.0 leader rows with >=2048B string and JSON object in
+        //    `__trajectdb_wan_tenant` (offloaded to `__tdb_cdc__:` / `__tdb_cdc_json__:`).
+        let tid_l1_str = TraceId::parse_flexible("5c0e0000000000000000000000000601").unwrap();
+        let tid_l1_json = TraceId::parse_flexible("5c0e0000000000000000000000000602").unwrap();
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let mut sp_str = Span {
+                trace_id: tid_l1_str,
+                span_id: SpanId::from_hex("5c0e0000000a0001").unwrap(),
+                name: "wal_repl_l1_str".into(),
+                start_ns: 1_760_000_000_000_000_001,
+                end_ns: 1_760_000_000_000_500_001,
+                ..Span::default()
+            };
+            sp_str.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String(big_str.clone()),
+            );
+            let mut sp_json = Span {
+                trace_id: tid_l1_json,
+                span_id: SpanId::from_hex("5c0e0000000a0002").unwrap(),
+                name: "wal_repl_l1_json".into(),
+                start_ns: 1_760_000_000_000_000_002,
+                end_ns: 1_760_000_000_000_500_002,
+                ..Span::default()
+            };
+            sp_json
+                .attributes
+                .insert(ATTR_WAN_TENANT_PROVENANCE.to_string(), big_obj.clone());
+            leader.ingest_spans(vec![sp_str, sp_json]).unwrap();
+        }
+
+        // 2. Level-2 leader row keeping a >=2048B `__trajectdb_wan_tenant` inline alongside an
+        //    offloaded `output_text` so `hydrated_wal_page` emits a `TDBHSPAN` frame with
+        //    `REPLICATED_SPAN_ROW`.
+        let tid_l2_inline = TraceId::parse_flexible("5c0e0000000000000000000000000603").unwrap();
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+            let mut sp_l2 = Span {
+                trace_id: tid_l2_inline,
+                span_id: SpanId::from_hex("5c0e0000000a0003").unwrap(),
+                name: "wal_repl_l2_inline".into(),
+                start_ns: 1_760_000_000_000_000_003,
+                end_ns: 1_760_000_000_000_500_003,
+                output_text: "o".repeat(3000),
+                ..Span::default()
+            };
+            sp_l2.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String(big_str.clone()),
+            );
+            leader.ingest_spans(vec![sp_l2]).unwrap();
+        }
+
+        let wal_entries = leader.wal_entries_since(0, 1000).unwrap();
+        assert_eq!(wal_entries.len(), 3);
+        assert!(
+            wal_entries
+                .iter()
+                .all(|e| e.payload.starts_with(REPLICATED_HYDRATED_SPAN_MAGIC)),
+            "all 3 leader WAL entries must be TDBHSPAN hydrated frames"
+        );
+
+        // 3. Apply on an unscoped follower (no ApplyLevelScope, no ReplicatedApplyGuard):
+        //    must succeed with zero Corruption for both v1.12.0/level-1 offloaded and level-2
+        //    inline rows!
+        let applied = follower.apply_replicated_wal_entries(wal_entries).unwrap();
+        assert_eq!(applied, 3);
+
+        let f_l1_str = &follower.get_trace_spans(&tid_l1_str).unwrap()[0];
+        let l_l1_str = &leader.get_trace_spans(&tid_l1_str).unwrap()[0];
+        assert_eq!(
+            f_l1_str.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+            l_l1_str.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+            "follower must store exact leader CDC ref for v1.12.0/level-1 offloaded string"
+        );
+        assert!(
+            f_l1_str
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with(ATTR_CDC_STR_PREFIX))
+        );
+        let f_l1_str_hydrated = &follower.get_trace_spans_hydrated(&tid_l1_str).unwrap()[0];
+        assert_eq!(
+            f_l1_str_hydrated
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str()),
+            Some(big_str.as_str()),
+            "follower Merkle store must hydrate the re-interned __trajectdb_wan_tenant string"
+        );
+
+        let f_l1_json = &follower.get_trace_spans(&tid_l1_json).unwrap()[0];
+        let l_l1_json = &leader.get_trace_spans(&tid_l1_json).unwrap()[0];
+        assert_eq!(
+            f_l1_json.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+            l_l1_json.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+            "follower must store exact leader CDC JSON ref for v1.12.0/level-1 offloaded object"
+        );
+        assert!(
+            f_l1_json
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with(ATTR_CDC_JSON_PREFIX))
+        );
+
+        let f_l2_inline = &follower.get_trace_spans(&tid_l2_inline).unwrap()[0];
+        assert_eq!(
+            f_l2_inline
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str()),
+            Some(big_str.as_str()),
+            "follower must preserve level-2 inline __trajectdb_wan_tenant inline"
+        );
+
+        // 4. Flush follower outside any apply scope (just like background `BgFlushJob` /
+        //    compaction, where `.tidx` skips `__trajectdb_wan_tenant`), then run a level-1 SQL
+        //    LIKE filter on `attributes.__trajectdb_wan_tenant` and `JSONExtractString`: FST
+        //    must NOT false-negative prune the flushed segment!
+        follower.flush().unwrap();
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let cnt_dotted = follower
+                .query(
+                    "SELECT count() FROM spans WHERE attributes.__trajectdb_wan_tenant LIKE '%prefix_unique_needle_xyz%'",
+                )
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                cnt_dotted, 2,
+                "level-1 dotted-attr LIKE on background-flushed segment must not be pruned by FST"
+            );
+            let cnt_json_extract = follower
+                .query(
+                    "SELECT count() FROM spans WHERE JSONExtractString(attributes, '__trajectdb_wan_tenant') LIKE '%prefix_unique_needle_xyz%'",
+                )
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                cnt_json_extract, 2,
+                "level-1 JSONExtractString LIKE on background-flushed segment must not be pruned by FST"
+            );
+        }
+
+        drop(follower);
+        drop(leader);
+        let _ = fs::remove_dir_all(&base);
     }
 }

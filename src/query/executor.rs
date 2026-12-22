@@ -57516,10 +57516,18 @@ fn fst_target_has_case_mapping(expr: &Expr) -> bool {
 /// Returns `(scope, split_newlines, via_upper)` for an expression eligible for `.tidx` FST pruning.
 fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQueryScope, bool, bool)> {
     use crate::storage::fst_index::FstQueryScope;
+    let targets_wan_prov = |key: &str| {
+        key.trim_start_matches("$.")
+            .trim_start_matches('.')
+            .eq_ignore_ascii_case(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE)
+    };
     let (inner, via_upper) = unwrap_fst_target(expr);
     match inner {
         Expr::Column(c) => {
-            if extract_dotted_attr_col(c).is_some() {
+            if let Some(attr_key) = extract_dotted_attr_col(c) {
+                if targets_wan_prov(&attr_key) {
+                    return None;
+                }
                 return Some((FstQueryScope::AttributesOnly, false, via_upper));
             }
             let cl = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
@@ -57569,6 +57577,9 @@ fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQuer
         Expr::JsonExtract { column, path, .. }
             if is_attr_map_col(column) && is_shredded_path(path) =>
         {
+            if targets_wan_prov(path) {
+                return None;
+            }
             Some((FstQueryScope::AttributesOnly, false, via_upper))
         }
         Expr::Function { name, args }
@@ -57583,6 +57594,14 @@ fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQuer
                             .eq_ignore_ascii_case("attributes")
                 ) =>
         {
+            match &args[1] {
+                Expr::Literal(Literal::Str(k)) if targets_wan_prov(k) => return None,
+                Expr::Literal(Literal::Str(_)) => {}
+                _ if crate::cluster::apply_level::legacy_wan_tenant_provenance_active() => {
+                    return None;
+                }
+                _ => {}
+            }
             Some((FstQueryScope::AttributesOnly, false, via_upper))
         }
         _ => None,
