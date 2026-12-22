@@ -109,11 +109,6 @@ impl RaBitQCode {
         Self { bits }
     }
 
-    fn from_sq8(sq8: &Sq8Vec) -> Self {
-        let decoded = sq8.decode();
-        Self::encode(&decoded)
-    }
-
     /// Exact RaBitQ / Charikar angular cosine distance estimator via hardware `XOR + POPCNT`:
     /// `est_cos = cos(pi * hamming / rotated_dim)` -> `dist = 1 - est_cos`.
     #[inline(always)]
@@ -160,6 +155,8 @@ struct HnswNode {
     span_id: SpanId,
     vector: Sq8Vec,
     rabitq: RaBitQCode,
+    /// True when the stored vector has zero (or non-finite) L2 norm, so its cosine distance is undefined.
+    is_zero_norm: bool,
     /// neighbors[layer] = list of neighbor node_ids
     neighbors: Vec<Vec<u32>>,
 }
@@ -335,7 +332,49 @@ impl HnswIndex {
         let Some(id) = self.lookup.remove(&(trace_id, span_id)) else {
             return false;
         };
+        let idx = id as usize;
+        if idx >= self.exact_start_node && idx < self.nodes.len() {
+            let rel = idx - self.exact_start_node;
+            if let Some(start) = rel.checked_mul(self.dim)
+                && let Some(end) = start.checked_add(self.dim)
+                && end <= self.exact_vectors.len()
+            {
+                self.exact_vectors[start..end].fill(0.0);
+                self.exact_stats_cache.set(0, 0);
+            }
+        }
         self.deleted_nodes.insert(id)
+    }
+
+    /// Logical tombstone removal of every node belonging to any trace in `traces`.
+    pub fn remove_traces(&mut self, traces: &HashSet<TraceId>) -> usize {
+        if traces.is_empty() || self.lookup.is_empty() {
+            return 0;
+        }
+        let matching: Vec<(TraceId, SpanId)> = self
+            .lookup
+            .keys()
+            .filter(|(tid, _)| traces.contains(tid))
+            .copied()
+            .collect();
+        let mut removed = 0usize;
+        for (tid, sid) in matching {
+            if self.remove(tid, sid) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Returns `true` if a live (non-deleted) node exists for `(trace_id, span_id)`.
+    pub fn contains(&self, trace_id: TraceId, span_id: SpanId) -> bool {
+        self.lookup.contains_key(&(trace_id, span_id))
+    }
+
+    #[inline]
+    fn is_excluded_from_search(&self, id: u32) -> bool {
+        self.deleted_nodes.contains(&id)
+            || (self.metric == DistanceMetric::Cosine && self.nodes[id as usize].is_zero_norm)
     }
 
     pub fn dim(&self) -> usize {
@@ -399,11 +438,13 @@ impl HnswIndex {
         let level = ((-u.ln()) * self.level_mult).floor() as usize;
         let level = level.min(12);
 
+        let is_zero_norm = vec_is_zero_norm(&vec);
         self.nodes.push(HnswNode {
             trace_id,
             span_id,
             vector: Sq8Vec::encode(&vec),
             rabitq: RaBitQCode::encode(&vec),
+            is_zero_norm,
             neighbors: vec![Vec::new(); level + 1],
         });
         if raw_vec.len() == self.dim {
@@ -448,14 +489,24 @@ impl HnswIndex {
         // Phase 2: Bidirectional connection on layers min(level, max_level)..=0
         let top_connect = level.min(self.max_level);
         for lc in (0..=top_connect).rev() {
-            let candidates = self.search_layer(&vec, curr_ep, self.ef_construction, lc);
+            let candidates = self.search_layer(&vec, curr_ep, self.ef_construction, lc, false);
             let m_limit = if lc == 0 { self.m_max0 } else { self.m };
-            let selected: Vec<u32> = candidates
+            // Prefer live neighbors so newly inserted / re-embedded vectors stay connected to
+            // live regions instead of wasting edge budget on tombstoned nodes.
+            let mut selected: Vec<u32> = candidates
                 .iter()
-                .filter(|c| c.id != id)
+                .filter(|c| c.id != id && !self.deleted_nodes.contains(&c.id))
                 .take(m_limit)
                 .map(|c| c.id)
                 .collect();
+            if selected.is_empty() {
+                selected = candidates
+                    .iter()
+                    .filter(|c| c.id != id)
+                    .take(m_limit)
+                    .map(|c| c.id)
+                    .collect();
+            }
 
             if let Some(first) = candidates.first() {
                 curr_ep = first.id;
@@ -492,6 +543,9 @@ impl HnswIndex {
             return Vec::new();
         }
         let query = adapt_to_dim(query_raw, self.dim, self.metric == DistanceMetric::Cosine);
+        if self.metric == DistanceMetric::Cosine && vec_is_zero_norm(&query) {
+            return Vec::new();
+        }
         let q_rabitq = (self.metric == DistanceMetric::Cosine && self.dim >= 32)
             .then(|| RaBitQCode::encode(&query));
 
@@ -502,46 +556,7 @@ impl HnswIndex {
         if let Some(ref qr) = q_rabitq
             && self.nodes.len() <= 32_768
         {
-            let rerank_k = (k.saturating_mul(12)).max(96).min(live_len);
-            // Max-heap by (hamming_dist, id) keeps the `rerank_k` SMALLEST Hamming distances
-            let mut shortlist: BinaryHeap<(u32, u32)> = BinaryHeap::with_capacity(rerank_k + 1);
-            for (idx, node) in self.nodes.iter().enumerate() {
-                if self.deleted_nodes.contains(&(idx as u32)) {
-                    continue;
-                }
-                let ham = crate::query::simd::simd_rabitq_hamming_u64(&qr.bits, &node.rabitq.bits);
-                if shortlist.len() < rerank_k {
-                    shortlist.push((ham, idx as u32));
-                } else if let Some(&(worst_ham, _)) = shortlist.peek()
-                    && ham < worst_ham
-                {
-                    shortlist.pop();
-                    shortlist.push((ham, idx as u32));
-                }
-            }
-            let mut reranked: Vec<Candidate> = shortlist
-                .into_iter()
-                .map(|(_, id)| Candidate {
-                    dist: OrdF32(self.dist_to_node(&query, id)),
-                    id,
-                })
-                .collect();
-            reranked.sort_by_key(|c| c.dist);
-            return reranked
-                .into_iter()
-                .take(k)
-                .map(|c| {
-                    let node = &self.nodes[c.id as usize];
-                    let similarity = (1.0 - c.dist.0).clamp(-1.0, 1.0);
-                    VectorHit {
-                        node_id: c.id,
-                        trace_id: node.trace_id,
-                        span_id: node.span_id,
-                        distance: c.dist.0,
-                        similarity,
-                    }
-                })
-                .collect();
+            return self.search_rabitq_full_scan(&query, qr, k, live_len);
         }
 
         let mut curr_dist = self.dist_to_node(&query, curr_ep);
@@ -570,40 +585,116 @@ impl HnswIndex {
             }
         }
 
-        let ef = self
-            .ef_search
-            .max(k * 2)
-            .saturating_add(self.deleted_nodes.len().min(64));
+        let ef = self.ef_search.max(k * 2);
         let results = if let Some(ref qr) = q_rabitq
             && self.nodes.len() > 512
         {
             self.search_layer_rabitq(&query, qr, curr_ep, ef, 0)
         } else {
-            self.search_layer(&query, curr_ep, ef, 0)
+            self.search_layer(&query, curr_ep, ef, 0, true)
         };
-        results
+        let mut hits: Vec<VectorHit> = results
             .into_iter()
-            .filter(|c| !self.deleted_nodes.contains(&c.id))
+            .filter(|c| !self.is_excluded_from_search(c.id))
             .take(k)
-            .map(|c| {
-                let node = &self.nodes[c.id as usize];
-                let similarity = match self.metric {
-                    DistanceMetric::Cosine => (1.0 - c.dist.0).clamp(-1.0, 1.0),
-                    DistanceMetric::L2 => 1.0 / (1.0 + c.dist.0),
-                    DistanceMetric::Dot => -c.dist.0,
-                };
-                VectorHit {
-                    node_id: c.id,
-                    trace_id: node.trace_id,
-                    span_id: node.span_id,
-                    distance: c.dist.0,
-                    similarity,
-                }
+            .map(|c| self.candidate_to_hit(c))
+            .collect();
+        // If heavy deletions left the entry component unable to reach `k` live valid nodes,
+        // fall back to a fast live-only scan so callers still receive up to `min(k, live_valid)` hits.
+        if hits.len() < k && live_len > hits.len() {
+            hits = if let Some(ref qr) = q_rabitq {
+                self.search_rabitq_full_scan(&query, qr, k, live_len)
+            } else {
+                self.search_linear_full_scan(&query, k)
+            };
+        }
+        hits
+    }
+
+    fn candidate_to_hit(&self, c: Candidate) -> VectorHit {
+        let node = &self.nodes[c.id as usize];
+        let similarity = match self.metric {
+            DistanceMetric::Cosine => (1.0 - c.dist.0).clamp(-1.0, 1.0),
+            DistanceMetric::L2 => 1.0 / (1.0 + c.dist.0),
+            DistanceMetric::Dot => -c.dist.0,
+        };
+        VectorHit {
+            node_id: c.id,
+            trace_id: node.trace_id,
+            span_id: node.span_id,
+            distance: c.dist.0,
+            similarity,
+        }
+    }
+
+    fn search_rabitq_full_scan(
+        &self,
+        query: &[f32],
+        qr: &RaBitQCode,
+        k: usize,
+        live_len: usize,
+    ) -> Vec<VectorHit> {
+        let rerank_k = (k.saturating_mul(12)).max(96).min(live_len);
+        // Max-heap by (hamming_dist, id) keeps the `rerank_k` SMALLEST Hamming distances
+        let mut shortlist: BinaryHeap<(u32, u32)> = BinaryHeap::with_capacity(rerank_k + 1);
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let id = idx as u32;
+            if self.is_excluded_from_search(id) {
+                continue;
+            }
+            let ham = crate::query::simd::simd_rabitq_hamming_u64(&qr.bits, &node.rabitq.bits);
+            if shortlist.len() < rerank_k {
+                shortlist.push((ham, id));
+            } else if let Some(&(worst_ham, _)) = shortlist.peek()
+                && ham < worst_ham
+            {
+                shortlist.pop();
+                shortlist.push((ham, id));
+            }
+        }
+        let mut reranked: Vec<Candidate> = shortlist
+            .into_iter()
+            .map(|(_, id)| Candidate {
+                dist: OrdF32(self.dist_to_node(query, id)),
+                id,
             })
+            .collect();
+        reranked.sort_by_key(|c| c.dist);
+        reranked
+            .into_iter()
+            .take(k)
+            .map(|c| self.candidate_to_hit(c))
+            .collect()
+    }
+
+    fn search_linear_full_scan(&self, query: &[f32], k: usize) -> Vec<VectorHit> {
+        let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k.saturating_add(1));
+        for idx in 0..self.nodes.len() {
+            let id = idx as u32;
+            if self.is_excluded_from_search(id) {
+                continue;
+            }
+            let d = self.dist_to_node(query, id);
+            if best.len() < k {
+                best.push(Candidate { dist: OrdF32(d), id });
+            } else if let Some(worst) = best.peek()
+                && d < worst.dist.0
+            {
+                best.pop();
+                best.push(Candidate { dist: OrdF32(d), id });
+            }
+        }
+        let mut sorted: Vec<Candidate> = best.into_vec();
+        sorted.sort_by_key(|c| c.dist);
+        sorted
+            .into_iter()
+            .map(|c| self.candidate_to_hit(c))
             .collect()
     }
 
     /// Ultra-fast 1-bit RaBitQ hardware `XOR + POPCNT` beam search + exact SIMD SQ8 rerank.
+    /// Excluded (deleted or zero-norm cosine) nodes are traversed for connectivity but never
+    /// consume `ef` result slots, preventing clusters of tombstones from starving live hits.
     fn search_layer_rabitq(
         &self,
         query: &[f32],
@@ -620,7 +711,9 @@ impl HnswIndex {
         let d0 = self.dist_to_node(query, ep);
         visited.insert(ep);
         candidates.push(MinCandidate { dist: OrdF32(d0), id: ep });
-        results.push(Candidate { dist: OrdF32(d0), id: ep });
+        if !self.is_excluded_from_search(ep) {
+            results.push(Candidate { dist: OrdF32(d0), id: ep });
+        }
 
         while let Some(curr) = candidates.pop() {
             let worst = results.peek().map(|r| r.dist.0).unwrap_or(f32::INFINITY);
@@ -644,9 +737,11 @@ impl HnswIndex {
                     let d = self.dist_to_node(query, nbr);
                     if d < worst_now || results.len() < ef {
                         candidates.push(MinCandidate { dist: OrdF32(d), id: nbr });
-                        results.push(Candidate { dist: OrdF32(d), id: nbr });
-                        if results.len() > ef {
-                            results.pop();
+                        if !self.is_excluded_from_search(nbr) {
+                            results.push(Candidate { dist: OrdF32(d), id: nbr });
+                            if results.len() > ef {
+                                results.pop();
+                            }
                         }
                     }
                 }
@@ -667,7 +762,14 @@ impl HnswIndex {
         }
     }
 
-    fn search_layer(&self, query: &[f32], ep: u32, ef: usize, layer: usize) -> Vec<Candidate> {
+    fn search_layer(
+        &self,
+        query: &[f32],
+        ep: u32,
+        ef: usize,
+        layer: usize,
+        skip_excluded: bool,
+    ) -> Vec<Candidate> {
         let mut visited: HashSet<u32> = HashSet::with_capacity((ef.saturating_mul(2)).min(self.nodes.len()));
         let mut candidates: BinaryHeap<MinCandidate> = BinaryHeap::new();
         let mut results: BinaryHeap<Candidate> = BinaryHeap::new();
@@ -675,7 +777,9 @@ impl HnswIndex {
         let d0 = self.dist_to_node(query, ep);
         visited.insert(ep);
         candidates.push(MinCandidate { dist: OrdF32(d0), id: ep });
-        results.push(Candidate { dist: OrdF32(d0), id: ep });
+        if !skip_excluded || !self.is_excluded_from_search(ep) {
+            results.push(Candidate { dist: OrdF32(d0), id: ep });
+        }
 
         while let Some(curr) = candidates.pop() {
             let worst = results.peek().map(|r| r.dist.0).unwrap_or(f32::INFINITY);
@@ -691,9 +795,11 @@ impl HnswIndex {
                     let worst_now = results.peek().map(|r| r.dist.0).unwrap_or(f32::INFINITY);
                     if d < worst_now || results.len() < ef {
                         candidates.push(MinCandidate { dist: OrdF32(d), id: nbr });
-                        results.push(Candidate { dist: OrdF32(d), id: nbr });
-                        if results.len() > ef {
-                            results.pop();
+                        if !skip_excluded || !self.is_excluded_from_search(nbr) {
+                            results.push(Candidate { dist: OrdF32(d), id: nbr });
+                            if results.len() > ef {
+                                results.pop();
+                            }
                         }
                     }
                 }
@@ -932,12 +1038,15 @@ impl HnswIndex {
                 let s = SpanId(sid);
                 lookup.insert((t, s), id as u32);
                 let sq8 = Sq8Vec { min, scale, codes };
-                let rabitq = RaBitQCode::from_sq8(&sq8);
+                let decoded_for_flags = sq8.decode();
+                let is_zero_norm = vec_is_zero_norm(&decoded_for_flags);
+                let rabitq = RaBitQCode::encode(&decoded_for_flags);
                 nodes.push(HnswNode {
                     trace_id: t,
                     span_id: s,
                     vector: sq8,
                     rabitq,
+                    is_zero_norm,
                     neighbors,
                 });
             }
@@ -1079,6 +1188,19 @@ fn accumulate_feature(feat: &[u8], weight: f32, vec: &mut [f32]) {
     let idx2 = (u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize) % vec.len();
     let sign2 = if (h[12] & 1) == 0 { 1.0 } else { -1.0 };
     vec[idx2] += sign2 * (weight * 0.5);
+}
+
+#[inline]
+fn vec_is_zero_norm(v: &[f32]) -> bool {
+    let mut norm_sq = 0.0f64;
+    for &x in v {
+        if !x.is_finite() {
+            return true;
+        }
+        let xf = x as f64;
+        norm_sq += xf * xf;
+    }
+    !norm_sq.is_finite() || norm_sq <= 1e-24
 }
 
 pub fn l2_normalize(v: &mut [f32]) {

@@ -809,6 +809,73 @@ impl<V: StoreRecord> KeyedRecordStore<V> {
         self.mem.insert(key, value);
     }
 
+    /// Remove a key from the in-memory hot map only. Only safe to hide a key completely when
+    /// `!self.has_runs()` (otherwise insert a tombstone/inactive record instead).
+    pub fn remove_hot(&mut self, key: &[u8]) -> Option<V> {
+        self.mem.remove(key)
+    }
+
+    /// Stream every merged `(key, value)` across in-memory hot records and on-disk runs,
+    /// newest record winning per key.
+    pub fn for_each_merged(
+        &self,
+        kr: Option<&KeyRing>,
+        mut f: impl FnMut(&[u8], &V),
+    ) -> Result<()> {
+        if self.runs.is_empty() {
+            for (k, v) in self.hot_iter() {
+                f(k, v);
+            }
+            return Ok(());
+        }
+        let mut mem_sorted: Vec<(&Vec<u8>, &V)> = self.hot_iter().collect();
+        mem_sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut mem_it = mem_sorted.into_iter().peekable();
+        let mut readers = self
+            .runs
+            .iter()
+            .map(|r| RunIter::new(r, kr))
+            .collect::<Result<Vec<_>>>()?;
+        let mut heads = readers
+            .iter_mut()
+            .map(RunIter::next_entry)
+            .collect::<Result<Vec<_>>>()?;
+        loop {
+            let next_key = heads
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_slice())
+                .chain(mem_it.peek().map(|(k, _)| k.as_slice()))
+                .min()
+                .map(|k: &[u8]| k.to_vec());
+            let Some(key) = next_key else {
+                break;
+            };
+            let mut from_runs: Option<Vec<u8>> = None;
+            for (head, reader) in heads.iter_mut().zip(readers.iter_mut()) {
+                if head.as_ref().is_some_and(|(k, _)| k.as_slice() == key.as_slice()) {
+                    from_runs = head.take().map(|(_, v)| v);
+                    *head = reader.next_entry()?;
+                }
+            }
+            let from_mem = if mem_it
+                .peek()
+                .is_some_and(|(k, _)| k.as_slice() == key.as_slice())
+            {
+                mem_it.next().map(|(_, v)| v)
+            } else {
+                None
+            };
+            if let Some(rec) = from_mem {
+                f(&key, rec);
+            } else if let Some(raw) = from_runs {
+                let rec = V::decode(&raw)?;
+                f(&key, &rec);
+            }
+        }
+        Ok(())
+    }
+
     /// Number of records held only in memory.
     pub fn hot_len(&self) -> usize {
         self.mem.len() + self.frozen.as_ref().map_or(0, |f| f.len())

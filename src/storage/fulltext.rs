@@ -130,6 +130,26 @@ impl FullTextIndex {
         removed_any
     }
 
+    /// Logical tombstone removal of all documents belonging to any trace in `traces`.
+    pub fn remove_traces(&mut self, traces: &HashSet<TraceId>) -> usize {
+        if traces.is_empty() || self.id_to_docs.is_empty() {
+            return 0;
+        }
+        let matching: Vec<(TraceId, SpanId)> = self
+            .id_to_docs
+            .keys()
+            .filter(|(tid, _)| traces.contains(tid))
+            .copied()
+            .collect();
+        let mut removed = 0usize;
+        for (tid, sid) in matching {
+            if self.remove_document(tid, sid) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// O(1) logical tombstone removal of a single tenant-scoped `(tenant_scope, trace_id, span_id)`.
     pub fn remove_document_scoped(
         &mut self,

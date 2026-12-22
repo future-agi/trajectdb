@@ -3571,6 +3571,145 @@ impl EvalLsmStore {
         Ok(out)
     }
 
+    /// Resolve the `(trace_id, span_id)` secondary-index keys for any MediaAsset, ComputerAction,
+    /// VoiceTurn, or MediaChunk entries listed in `keys` (before `apply_purge` tombstones them).
+    pub(crate) fn secondary_ids_for_purge_keys(
+        &self,
+        keys: &[(String, u64)],
+        synth: impl Fn(&str, &str) -> SpanId,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let media_prefix = Self::composite_key(LsmNamespace::MediaAsset, "");
+        let action_prefix = Self::composite_key(LsmNamespace::ComputerAction, "");
+        let voice_prefix = Self::composite_key(LsmNamespace::VoiceTurn, "");
+        let mut track_traces: HashMap<String, Option<TraceId>> = HashMap::new();
+        let mut out = Vec::new();
+        for (ck, _) in keys {
+            if let Some(raw) = ck.strip_prefix(&media_prefix) {
+                if let Some(bytes) = self.get_exact(LsmNamespace::MediaAsset, raw)? {
+                    let a = MediaAsset::decode_bin(&bytes)?;
+                    let sid = a.span_id.unwrap_or_else(|| synth("media", &a.asset_id));
+                    out.push((a.trace_id, sid));
+                }
+            } else if let Some(raw) = ck.strip_prefix(&action_prefix) {
+                if let Some(bytes) = self.get_exact(LsmNamespace::ComputerAction, raw)? {
+                    let c = ComputerAction::decode_bin(&bytes)?;
+                    let sid = c.span_id.unwrap_or_else(|| synth("action", &c.action_id));
+                    out.push((c.trace_id, sid));
+                }
+            } else if let Some(raw) = ck.strip_prefix(&voice_prefix) {
+                if let Some(bytes) = self.get_exact(LsmNamespace::VoiceTurn, raw)? {
+                    let vt = VoiceTurn::decode_bin(&bytes)?;
+                    let sid = vt.span_id.unwrap_or_else(|| synth("voice", &vt.turn_id));
+                    out.push((vt.trace_id, sid));
+                }
+            } else if let Some(raw) = ck.strip_prefix(CHUNK_NS_PREFIX)
+                && let Some((track_id, chunk_idx)) = raw.rsplit_once(':')
+            {
+                let tid_opt = if let Some(&cached) = track_traces.get(track_id) {
+                    cached
+                } else {
+                    let found = self.get_media_track_meta(track_id)?.map(|t| t.trace_id);
+                    track_traces.insert(track_id.to_string(), found);
+                    found
+                };
+                if let Some(tid) = tid_opt {
+                    let sid = match chunk_idx.parse::<u32>() {
+                        Ok(idx) => synth("chunk", &format!("{track_id}:{idx}")),
+                        Err(_) => synth("chunk", &format!("{track_id}:{chunk_idx}")),
+                    };
+                    out.push((tid, sid));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return surviving `MediaAsset`, `ComputerAction`, `VoiceTurn`, and
+    /// `(trace_id, track_id, MediaChunkRef)` entries whose `trace_id` is in `traces`.
+    /// Uses per-trace prefix scans when `traces` is small so targeted span erasures do not
+    /// scan unrelated `eval_lsm` history.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn multimodal_records_for_traces(
+        &self,
+        traces: &HashSet<TraceId>,
+    ) -> Result<(
+        Vec<MediaAsset>,
+        Vec<ComputerAction>,
+        Vec<VoiceTurn>,
+        Vec<(TraceId, String, MediaChunkRef)>,
+    )> {
+        if traces.is_empty() {
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        }
+        let mut media = Vec::new();
+        let mut actions = Vec::new();
+        let mut voices = Vec::new();
+        let mut chunks = Vec::new();
+
+        if traces.len() <= 64 {
+            for tid in traces {
+                let prefix = format!("{}:", tid.to_hex());
+                for (_, b) in self.scan_prefix(LsmNamespace::MediaAsset, &prefix)? {
+                    let a = MediaAsset::decode_bin(&b)?;
+                    if traces.contains(&a.trace_id) {
+                        media.push(a);
+                    }
+                }
+                for (_, b) in self.scan_prefix(LsmNamespace::ComputerAction, &prefix)? {
+                    let a = ComputerAction::decode_bin(&b)?;
+                    if traces.contains(&a.trace_id) {
+                        actions.push(a);
+                    }
+                }
+                for (_, b) in self.scan_prefix(LsmNamespace::VoiceTurn, &prefix)? {
+                    let v = VoiceTurn::decode_bin(&b)?;
+                    if traces.contains(&v.trace_id) {
+                        voices.push(v);
+                    }
+                }
+            }
+        } else {
+            for (_, b) in self.scan_prefix(LsmNamespace::MediaAsset, "")? {
+                let a = MediaAsset::decode_bin(&b)?;
+                if traces.contains(&a.trace_id) {
+                    media.push(a);
+                }
+            }
+            for (_, b) in self.scan_prefix(LsmNamespace::ComputerAction, "")? {
+                let a = ComputerAction::decode_bin(&b)?;
+                if traces.contains(&a.trace_id) {
+                    actions.push(a);
+                }
+            }
+            for (_, b) in self.scan_prefix(LsmNamespace::VoiceTurn, "")? {
+                let v = VoiceTurn::decode_bin(&b)?;
+                if traces.contains(&v.trace_id) {
+                    voices.push(v);
+                }
+            }
+        }
+
+        for (_, b) in self.scan_prefix(LsmNamespace::MediaTrack, "")? {
+            let t = MediaTrack::decode_bin(&b)?;
+            if traces.contains(&t.trace_id) {
+                let crows = self.scan_media_chunk_rows(&t.track_id)?;
+                let mut track_chunks = Vec::with_capacity(crows.len());
+                for (_, cb) in crows {
+                    track_chunks.push(MediaChunkRef::decode_bin(&cb)?);
+                }
+                track_chunks.sort_by_key(|c| (c.start_ms, c.end_ms, c.chunk_index));
+                for c in track_chunks {
+                    chunks.push((t.trace_id, t.track_id.clone(), c));
+                }
+            }
+        }
+
+        Ok((media, actions, voices, chunks))
+    }
+
     pub(crate) fn apply_purge(&mut self, keys: Vec<(String, u64)>) -> Result<usize> {
         let mut deleted = 0;
         for (key, version) in keys {

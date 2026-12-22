@@ -615,18 +615,32 @@ pub unsafe extern "C" fn trajectdb_vector_search_json(
             let f = x
                 .as_f64()
                 .ok_or_else(|| DbError::InvalidArgument("vector element must be number".into()))?;
-            q.push(f as f32);
+            let xf = f as f32;
+            if !xf.is_finite() {
+                return Err(DbError::InvalidArgument(
+                    "vector element must be finite".into(),
+                ));
+            }
+            q.push(xf);
         }
-        let k = obj
-            .get("k")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(10)
-            .clamp(1, 10_000) as usize;
-        let nprobe = obj
-            .get("nprobe")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0) as usize;
+        let k = match obj.get("k") {
+            None | Some(JsonValue::Null) => 10usize,
+            Some(JsonValue::Int(i)) if (1..=10_000).contains(i) => *i as usize,
+            Some(_) => {
+                return Err(DbError::InvalidArgument(
+                    "'k' must be an integer in 1..=10000".into(),
+                ));
+            }
+        };
+        let nprobe = match obj.get("nprobe") {
+            None | Some(JsonValue::Null) => 0usize,
+            Some(JsonValue::Int(i)) if *i >= 0 => (*i as u64).min(65_536) as usize,
+            Some(_) => {
+                return Err(DbError::InvalidArgument(
+                    "'nprobe' must be a non-negative integer".into(),
+                ));
+            }
+        };
         let tenant_id = obj.get("tenant_id").and_then(|v| v.as_str());
         // `"ivf"` refuses an answer from the HNSW fallback when no IVF index is attached.
         let require_ivf = match obj.get("require_index") {

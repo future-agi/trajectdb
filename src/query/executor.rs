@@ -33422,6 +33422,10 @@ fn execute_select_leaf_inner(
         memtable: Vec<Arc<Span>>,
         merkle: crate::storage::merkle_dag::MerkleReadHandle,
         lww_active: bool,
+        lww_tombstones: Option<(
+            crate::engine::LwwTombstoneSnapshot,
+            Option<crate::crypto::aead::KeyRing>,
+        )>,
     }
     let mut lww_span_fallback: Option<LwwSpanSnapshot> = None;
 
@@ -33516,8 +33520,16 @@ fn execute_select_leaf_inner(
             g.span_memtable.snapshot_all_with_lww_flag()
         };
         let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
+        let use_durable_lww_tombs = g.use_durable_lww_tombstones();
+        let fast_has_lww_tombs =
+            use_durable_lww_tombs && eff_lww_read_dedup && !g.lww_tombstones.is_empty();
+        let fast_lww_tombs = if fast_has_lww_tombs {
+            Some((g.lww_tombstones.snapshot(), g.config.resolved_key_ring()))
+        } else {
+            None
+        };
         let eff_lww_bloom_hit =
-            eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww);
+            eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww || fast_has_lww_tombs);
         // This list replaces `matching_segs` when LWW is active, so it keeps every segment for
         // BM25 statements too, as the standard path's copy does (`TRA-28`).
         let lww_candidate_segs: Vec<Arc<ColumnarSegment>> = if eff_lww_bloom_hit {
@@ -33553,14 +33565,15 @@ fn execute_select_leaf_inner(
         drop(g);
 
         let is_lww_now = eff_lww_bloom_hit
-            && confirm_lww_active(
-                &lww_candidate_segs,
-                if eff_memtable_has_lww {
-                    &memtable_snap
-                } else {
-                    &[]
-                },
-            );
+            && (fast_has_lww_tombs
+                || confirm_lww_active(
+                    &lww_candidate_segs,
+                    if eff_memtable_has_lww {
+                        &memtable_snap
+                    } else {
+                        &[]
+                    },
+                ));
 
         if is_lww_now {
             if let Some(ref flag) = qctx.lww_scan_used {
@@ -33815,6 +33828,7 @@ fn execute_select_leaf_inner(
                 &span_extensions,
                 &no_prefilter_ext_cols,
                 raw_id_bloom_hit,
+                fast_lww_tombs.as_ref(),
                 &ctx,
                 &plan,
                 start,
@@ -33836,6 +33850,7 @@ fn execute_select_leaf_inner(
                 memtable: memtable_snap,
                 merkle: merkle_handle_fast,
                 lww_active: is_lww_now,
+                lww_tombstones: fast_lww_tombs,
             });
         } else {
         // ZERO-ALLOCATION HARDWARE SIMD BITMASK VECTORIZED AGGREGATION FAST-PATH!
@@ -33879,6 +33894,7 @@ fn execute_select_leaf_inner(
                 memtable: memtable_snap,
                 merkle: merkle_handle_fast,
                 lww_active: false,
+                lww_tombstones: None,
             });
         } else {
 
@@ -34377,11 +34393,24 @@ fn execute_select_leaf_inner(
             streamed_span_rows = Some(rows);
         }
     } else if need_spans {
-        let (mut matching_segs, mut memtable_snap, entity_fast_eligible, lww_active, entity_raw_id_active) =
-            if let Some(snap) = lww_span_fallback {
-                merkle_handle_opt = Some(snap.merkle);
-                (snap.segs, snap.memtable, false, snap.lww_active, false)
-            } else {
+        let (
+            mut matching_segs,
+            mut memtable_snap,
+            entity_fast_eligible,
+            lww_active,
+            entity_raw_id_active,
+            lww_tombstones_snap,
+        ) = if let Some(snap) = lww_span_fallback {
+            merkle_handle_opt = Some(snap.merkle);
+            (
+                snap.segs,
+                snap.memtable,
+                false,
+                snap.lww_active,
+                false,
+                snap.lww_tombstones,
+            )
+        } else {
                 let g = guard_opt.take().unwrap();
                 merkle_handle_opt = Some(g.merkle.read_handle());
                 let eff_lww_read_dedup = g
@@ -34394,8 +34423,16 @@ fn execute_select_leaf_inner(
                         g.span_memtable.snapshot_all_with_lww_flag()
                     };
                 let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
-                let eff_lww_bloom_hit =
-                    eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww);
+                let use_durable_lww_tombs = g.use_durable_lww_tombstones();
+                let has_lww_tombs =
+                    use_durable_lww_tombs && eff_lww_read_dedup && !g.lww_tombstones.is_empty();
+                let lww_tombs_snap = if has_lww_tombs {
+                    Some((g.lww_tombstones.snapshot(), g.config.resolved_key_ring()))
+                } else {
+                    None
+                };
+                let eff_lww_bloom_hit = eff_lww_read_dedup
+                    && (eff_memtable_has_lww || segs_may_have_lww || has_lww_tombs);
 
                 // PETABYTE LOCK-FREE COLUMNAR ENTITY ROLLUP for `traces`, `users`, `sessions`/`conversations`!
                 // Rolls up directly from ProjectedColumns + targeted ShreddedAttrBlock (ZERO Span::decode_bin!),
@@ -34520,8 +34557,8 @@ fn execute_select_leaf_inner(
                 // Release global `DbInner` read lock BEFORE disk/S3 row-group & Merkle-DAG hydration I/O!
                 drop(g);
 
-                let lww_active =
-                    eff_lww_bloom_hit && confirm_lww_active(&lww_candidate_segs, &memtable_snap);
+                let lww_active = eff_lww_bloom_hit
+                    && (has_lww_tombs || confirm_lww_active(&lww_candidate_segs, &memtable_snap));
                 if lww_active {
                     if let Some(ref flag) = qctx.lww_scan_used {
                         flag.store(true, AtomicOrdering::Release);
@@ -34560,6 +34597,7 @@ fn execute_select_leaf_inner(
                     entity_fast_eligible && !lww_active,
                     lww_active,
                     raw_id_active,
+                    lww_tombs_snap,
                 )
             };
         let merkle_handle = merkle_handle_opt.as_ref().unwrap();
@@ -36367,6 +36405,24 @@ fn execute_select_leaf_inner(
                     .filter(|sp| !span_is_lww_deleted(sp))
                     .collect()
             };
+            if let Some((ref tombs, ref kr)) = lww_tombstones_snap
+                && !loaded_spans.is_empty()
+            {
+                let keys: Vec<SpanLwwKey> = loaded_spans
+                    .iter()
+                    .filter(|sp| !sp.span_id.is_zero())
+                    .map(Span::lww_key)
+                    .collect();
+                let resolved = tombs.lookup_many(keys.iter(), kr.as_ref())?;
+                if !resolved.is_empty() {
+                    loaded_spans.retain(|sp| {
+                        sp.span_id.is_zero()
+                            || resolved
+                                .get(&sp.lww_key())
+                                .is_none_or(|&tv| sp.lww_version() > tv)
+                    });
+                }
+            }
             loaded_spans.sort_by_key(|a| a.start_ns);
         }
     }

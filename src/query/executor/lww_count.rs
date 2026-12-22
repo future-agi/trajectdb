@@ -1894,6 +1894,10 @@ pub(super) fn try_lww_fast_agg(
     span_extensions: &[BuiltinColumnExtension],
     unsafe_ext_cols: &HashSet<String>,
     raw_id_bloom_hit: bool,
+    lww_tombstones: Option<&(
+        crate::engine::LwwTombstoneSnapshot,
+        Option<crate::crypto::aead::KeyRing>,
+    )>,
     ctx: &EvalContext,
     plan: &QueryPlan,
     start: Instant,
@@ -2283,6 +2287,54 @@ pub(super) fn try_lww_fast_agg(
                 &scratch_nums,
                 &mut scratch_gids,
             )?;
+        }
+
+        // Apply durable LWW tombstones to this partition's live winners in bounded chunks so
+        // fast aggregation honors compacted tombstones without losing its bounded memory profile.
+        if let Some((tombs, kr)) = lww_tombstones {
+            const CHUNK: usize = 256;
+            let mut batch: Vec<(CompactLwwKey, crate::model::span::SpanLwwKey, u64)> =
+                Vec::with_capacity(CHUNK);
+            let mut to_mark_deleted: Vec<CompactLwwKey> = Vec::new();
+            for (k, v) in &state.dedup {
+                if !v.is_live_match() || k.span_id.is_zero() {
+                    continue;
+                }
+                let lww_key = crate::model::span::SpanLwwKey {
+                    tenant_scope: state.scope_interner.get_str(k.scope_id).to_string(),
+                    trace_id: k.trace_id,
+                    span_id: k.span_id,
+                    raw_span_id: if k.raw_sid_id == 0 {
+                        None
+                    } else {
+                        Some(state.raw_interner.get_str(k.raw_sid_id).to_string())
+                    },
+                };
+                batch.push((*k, lww_key, v.version));
+                if batch.len() >= CHUNK {
+                    let resolved =
+                        tombs.lookup_many(batch.iter().map(|(_, lk, _)| lk), kr.as_ref())?;
+                    for (ck, lk, ver) in batch.drain(..) {
+                        if resolved.get(&lk).is_some_and(|&tv| tv >= ver) {
+                            to_mark_deleted.push(ck);
+                        }
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let resolved =
+                    tombs.lookup_many(batch.iter().map(|(_, lk, _)| lk), kr.as_ref())?;
+                for (ck, lk, ver) in batch.drain(..) {
+                    if resolved.get(&lk).is_some_and(|&tv| tv >= ver) {
+                        to_mark_deleted.push(ck);
+                    }
+                }
+            }
+            for ck in to_mark_deleted {
+                if let Some(v) = state.dedup.get_mut(&ck) {
+                    v.rank_and_flags |= FLAG_DELETED;
+                }
+            }
         }
 
         // Fold this partition's exact LWW winners into the global accumulators.

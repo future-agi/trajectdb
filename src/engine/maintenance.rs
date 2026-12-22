@@ -226,10 +226,12 @@ impl TrajectDb {
                     .ivf_vector
                     .clone();
                 let tombstones = if ivf.is_some() {
-                    db.lww_tombstones
-                        .keys()
-                        .map(|key| pack_ivf_id(key.trace_id, key.span_id))
-                        .collect()
+                    let mut set = HashSet::new();
+                    let kr = db.config.resolved_key_ring();
+                    db.for_each_active_lww_tombstone_key(kr.as_ref(), |key, _| {
+                        set.insert(pack_ivf_id(key.trace_id, key.span_id));
+                    })?;
+                    set
                 } else {
                     HashSet::new()
                 };
@@ -273,6 +275,13 @@ impl TrajectDb {
                 stage.0.join(SKETCH_INPUT_STAMP_FILE),
                 sketch_input_stamp(&stage.0.join("vectors.thnsw"))?,
             )?;
+            fs::write(
+                stage.0.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+                multimodal_synth_id_stamp(
+                    &stage.0.join("fulltext.tidx"),
+                    &stage.0.join("vectors.thnsw"),
+                )?,
+            )?;
             fs::write(stage.0.join("watermark.lsn"), format!("{watermark}\n"))?;
 
             // Spans whose winning row is a delete, before the tombstones and the journal (which
@@ -314,11 +323,14 @@ impl TrajectDb {
                     };
                 }
             }
-            let (_gate, db) = self.quiesce_bg_flush_and_lock_write()?;
+            let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
             if generation != db.data_generation.load(Ordering::Acquire)
                 || before != IvfVectorIndex::file_fingerprint(&current_path).ok()
             {
                 continue;
+            }
+            if db.use_durable_lww_tombstones() {
+                db.lww_tombstones.checkpoint(keys.as_ref(), true)?;
             }
             db.indexer.sync_barrier();
             let mut indexes = db
@@ -379,6 +391,7 @@ impl TrajectDb {
                     fs::remove_file(&current_path)?;
                     let _ = clear_ivf_exclusions(&root);
                     let _ = clear_ivf_coverage(&root);
+                    let _ = clear_ivf_centroids_stale(&root);
                     None
                 }
                 IvfUpdate::Replace(mut index) => {
@@ -387,11 +400,17 @@ impl TrajectDb {
                 }
             };
             let mut coverage = std::mem::take(&mut indexes.ivf_covered_segments);
+            let mut stale_res = Ok(());
             if next_ivf.as_ref().is_none_or(|v| v.summary().is_remote) {
                 coverage.clear();
             } else if let Ok(fp) = IvfVectorIndex::file_fingerprint(&current_path) {
                 let _ = mark_ivf_exclusions_applied(&root, fp, keys.as_ref());
                 let _ = save_ivf_coverage(&root, fp, &coverage);
+                if next_ivf.as_ref().is_some_and(|v| v.has_stale_centroids()) {
+                    stale_res = save_ivf_centroids_stale(&root, fp);
+                } else {
+                    let _ = clear_ivf_centroids_stale(&root);
+                }
             }
             db.indexer.fulltext_full.store(
                 rebuilt.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
@@ -427,10 +446,12 @@ impl TrajectDb {
                     ivf_vector: next_ivf,
                     ivf_covered_segments: coverage,
                     sketches_current: true,
+                    multimodal_synth_ids_current: true,
                     ivf_delta,
                     ivf_delta_vectors,
                     ivf_delta_tenants,
                     dirty: true,
+                    has_unpersisted_erasure: false,
                 },
             );
             db.data_generation.fetch_add(1, Ordering::Release);
@@ -439,16 +460,19 @@ impl TrajectDb {
                 "fulltext.tidx",
                 "vectors.thnsw",
                 SKETCH_INPUT_STAMP_FILE,
+                MULTIMODAL_SYNTH_ID_STAMP_FILE,
                 "watermark.lsn",
             ] {
                 fs::rename(stage.0.join(file), dir.join(file))?;
             }
+            let _ = fs::remove_file(osp_secondary_exclusions_path(&root));
             crate::storage::kernel_io::sync_dir(dir)?;
             indexes.dirty = false;
             drop(indexes);
             drop(db);
             drop(_gate);
             drop(old);
+            stale_res?;
             return Ok(true);
         }
         // Continuous writes have priority. Keep the live indexes (including

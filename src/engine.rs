@@ -814,6 +814,11 @@ pub(crate) struct SecondaryIndexes {
     /// another rule or by an earlier release, until a complete rebuild replaces the index (a
     /// writable open runs one). Saving a non-current index leaves it unstamped.
     pub sketches_current: bool,
+    /// Every span-less multimodal entry in `fulltext` and `vector` uses deterministic
+    /// [`synthetic_multimodal_span_id`] keys. `false` when non-empty persisted secondary indexes
+    /// were loaded without a matching [`MULTIMODAL_SYNTH_ID_STAMP_FILE`], so `delete_user_data`
+    /// falls back once to a full secondary rebuild and writes the stamp upon completion.
+    pub multimodal_synth_ids_current: bool,
     /// IDs of live spans whose current vector `ivf_vector` cannot return because an update
     /// replaced the indexed one; the IVF search APIs score them from `vector` (see `ivf_delta`).
     pub ivf_delta: HashSet<[u8; 24]>,
@@ -825,12 +830,17 @@ pub(crate) struct SecondaryIndexes {
     /// 50,000-entry cap), used to pre-filter delta candidates before cutting top-`k`.
     pub ivf_delta_tenants: HashMap<[u8; 24], ivf_delta::DeltaTenantHashes>,
     pub dirty: bool,
+    /// `true` after an in-memory O(k) erasure (`PURGE TRACE`, `DELETE USER`, `DELETE FROM spans`)
+    /// until secondary indexes are persisted or stale on-disk index files are invalidated.
+    pub has_unpersisted_erasure: bool,
 }
 
 struct IndexWorkItem {
     tenant_scope: String,
     trace_id: TraceId,
     span_id: SpanId,
+    lww_key: Option<SpanLwwKey>,
+    lww_version: u64,
     chunks: Vec<String>,
     json_paths: Vec<(String, String)>,
     embedding: Option<Vec<f32>>,
@@ -1550,10 +1560,20 @@ pub(crate) struct DbInner {
     /// Lightweight view into the immutable flushing snapshot paired with `span_memtable`
     /// (kept 100% readable by all queries until atomically committed to `MANIFEST`!).
     pub flushing_span_memtable: FlushingSpanMemTable,
-    /// Bounded in-memory LWW tombstone watermarks `SpanLwwKey -> deleted_version`
-    /// (keyed by tenant_scope + trace_id + span_id + raw_span_id) so out-of-order stale
-    /// live spans arriving after an `is_deleted` tombstone are rejected without cross-tenant interference.
-    pub lww_tombstones: HashMap<SpanLwwKey, u64>,
+    /// Durable, unbounded LWW tombstone watermarks `SpanLwwKey -> deleted_version`
+    /// (keyed by tenant_scope + trace_id + span_id + raw_span_id) backed by sorted, Bloom-filtered
+    /// `.rrun` files on local and `object_store_primary` stores when `durable_lww_tombstones` is
+    /// active (standalone stores and Multi-Raft shards at apply level
+    /// `>= LEVEL_DURABLE_LWW_TOMBSTONES`). In `stateless_s3` mode this store runs in memory only
+    /// (stateless pods rely on S3 micro-segments for persistence). On Multi-Raft shards operating
+    /// below `LEVEL_DURABLE_LWW_TOMBSTONES`, apply and reads use `legacy_lww_tombstones` instead.
+    pub lww_tombstones: LwwTombstoneStore,
+    /// Bounded in-memory LWW tombstone map preserved for Multi-Raft replicas operating below
+    /// `LEVEL_DURABLE_LWW_TOMBSTONES` so level-1 apply and reads keep exact prior-release parity.
+    pub(crate) legacy_lww_tombstones: HashMap<SpanLwwKey, u64>,
+    /// True for standalone stores and Multi-Raft shards at or above
+    /// `LEVEL_DURABLE_LWW_TOMBSTONES`; false on Multi-Raft replicas below that level.
+    pub(crate) durable_lww_tombstones: Arc<AtomicBool>,
     /// True only when direct `ingest_spans` (bypassing `ingest_spans_lww`) or crash-interrupted WAL
     /// replay may have left unreconciled `_version` duplicates or `is_deleted=1` rows in storage.
     /// Also set by replicated WAL apply / PITR and derived at open for marker-less stores. Cleared
@@ -1606,6 +1626,70 @@ pub(crate) struct DbInner {
 }
 
 impl DbInner {
+    /// Whether durable `.rrun`-backed LWW tombstones are active for this store and execution
+    /// scope. Returns `false` on Multi-Raft replicas below `LEVEL_DURABLE_LWW_TOMBSTONES` (both
+    /// during apply and on client reads / background flushes) and inside any Multi-Raft apply
+    /// scope stamped below that level.
+    #[inline]
+    pub(crate) fn use_durable_lww_tombstones(&self) -> bool {
+        self.durable_lww_tombstones.load(Ordering::Acquire)
+            && crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES,
+            )
+    }
+
+    #[inline]
+    pub(crate) fn has_active_lww_tombstones(&self) -> bool {
+        if self.use_durable_lww_tombstones() {
+            !self.lww_tombstones.is_empty()
+        } else {
+            !self.legacy_lww_tombstones.is_empty()
+        }
+    }
+
+    pub(crate) fn active_lww_tombstone_snapshot(&self) -> LwwTombstoneSnapshot {
+        if self.use_durable_lww_tombstones() {
+            self.lww_tombstones.snapshot()
+        } else {
+            LwwTombstoneSnapshot::from_legacy_map(&self.legacy_lww_tombstones)
+        }
+    }
+
+    pub(crate) fn for_each_active_lww_tombstone_key(
+        &self,
+        kr: Option<&KeyRing>,
+        mut f: impl FnMut(SpanLwwKey, u64),
+    ) -> Result<()> {
+        if self.use_durable_lww_tombstones() {
+            self.lww_tombstones.for_each_active_key(kr, f)
+        } else {
+            for (k, &v) in &self.legacy_lww_tombstones {
+                f(k.clone(), v);
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) fn record_legacy_lww_tombstone_capped(&mut self, key: SpanLwwKey, ver: u64) {
+        if self.legacy_lww_tombstones.len() >= 100_000
+            && !self.legacy_lww_tombstones.contains_key(&key)
+        {
+            let drop_keys: Vec<SpanLwwKey> = self
+                .legacy_lww_tombstones
+                .keys()
+                .take(10_000)
+                .cloned()
+                .collect();
+            for dk in drop_keys {
+                self.legacy_lww_tombstones.remove(&dk);
+            }
+        }
+        self.legacy_lww_tombstones
+            .entry(key)
+            .and_modify(|cur| *cur = (*cur).max(ver))
+            .or_insert(ver);
+    }
+
     /// Look up an RBAC role checking `ephemeral_revoked_roles`, in-memory `ephemeral_roles`
     /// (which take precedence over stale persisted entries on read-only replicas), and durable
     /// `eval_lsm` (case-insensitive).
@@ -4006,7 +4090,7 @@ fn refresh_primary_manifest_if_newer(
         }
         if mounted_new
             && (db.memtable_has_lww_attrs()
-                || !db.lww_tombstones.is_empty()
+                || db.has_active_lww_tombstones()
                 || store_may_hold_lww_rows(&db.columnar))
         {
             set_lww_dedup_needed_durable(&db);
@@ -4821,6 +4905,37 @@ impl TrajectDb {
             tier_manager.save()?;
         }
         let active_master_kr = key_ring.as_ref().filter(|kr| kr.has_master_key());
+        let use_durable_lww_at_open = !detect_legacy_multi_raft_level_at_open(&storage_root);
+        let tomb_dir = (use_durable_lww_at_open && config.stateless_s3.is_none())
+            .then(|| storage_root.join(LWW_TOMBSTONE_DIR));
+        let had_tomb_manifest = tomb_dir
+            .as_ref()
+            .is_some_and(|d| d.join(LWW_TOMBSTONE_MANIFEST).exists());
+        let mut lww_tombstones = LwwTombstoneStore::open(tomb_dir, active_master_kr, !read_only)?;
+        let mut legacy_lww_tombstones: HashMap<SpanLwwKey, u64> = HashMap::new();
+        // If upgrading an existing Multi-Raft store already recorded at apply level >= 2 from a
+        // pre-durable-tombstone build (no `lww_tombstones/manifest.tlwt` yet), do not seed durable
+        // tombstones from node-local pre-upgrade WAL retention: start at `wal.last_lsn()` and
+        // persist the initial upgrade floor manifest immediately.
+        let upgrading_existing_mr_l2 = use_durable_lww_at_open
+            && !had_tomb_manifest
+            && storage_root.join("multi_raft").is_dir()
+            && wal.last_lsn() > 0;
+        let tomb_persisted_lsn = if upgrading_existing_mr_l2 {
+            let floor = wal.last_lsn();
+            if !read_only {
+                lww_tombstones.advance_floor_lsn(floor, active_master_kr)?;
+            }
+            floor
+        } else {
+            lww_tombstones.last_mutation_lsn()
+        };
+        // Fast-forward WAL LSN past any persisted durable tombstone floor so a pre-WAL level-1
+        // floor advance followed by a crash before WAL append never lets a later level-2 write
+        // reuse an LSN at or below `tomb_persisted_lsn`.
+        if use_durable_lww_at_open && tomb_persisted_lsn > 0 {
+            wal.fast_forward_lsn(tomb_persisted_lsn);
+        }
         let tidx_path = idx_dir.join("fulltext.tidx");
         let wm_path = idx_dir.join("watermark.lsn");
         let mut idx_watermark_lsn: u64 = fs::read_to_string(&wm_path)
@@ -4874,6 +4989,10 @@ impl TrajectDb {
         let thnsw_path = idx_dir.join("vectors.thnsw");
         let mut vector = if thnsw_path.exists() {
             match load_secondary_vector_index(&thnsw_path, active_master_kr) {
+                Ok(v) if v.dim() != config.vector_dim && !read_only && !config.object_store_primary => {
+                    need_full_rebuild = true;
+                    HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                }
                 Ok(v) => v,
                 Err(err) => {
                     let is_env = fs::read(&thnsw_path)
@@ -4908,6 +5027,14 @@ impl TrajectDb {
             || (need_full_rebuild && !config.object_store_primary && !read_only);
         let rebuild_stale_sketches_after_open =
             !sketches_current && !config.object_store_primary && !read_only;
+        let loaded_legacy_multimodal_ids = (fulltext.doc_count() > 0 || !vector.is_empty())
+            && !multimodal_synth_id_stamp_matches(
+                &tidx_path,
+                &thnsw_path,
+                &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+            );
+        let mut multimodal_synth_ids_current = !loaded_legacy_multimodal_ids
+            || (need_full_rebuild && !config.object_store_primary && !read_only);
 
         // Incremental watermark-based secondary index catch-up:
         // - If persisted indexes loaded cleanly and watermark.lsn exists, ONLY index segments with
@@ -4929,6 +5056,7 @@ impl TrajectDb {
                 || (idx_watermark_lsn == 0 && fulltext.doc_count() < seg_total_rows.min(MAX_INMEM_FULLTEXT_DOCS))
             {
                 need_index_rebuild = true;
+                let mut seen_catchup_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
                 for seg in columnar.segments.iter().rev() {
                     if idx_watermark_lsn > 0 && seg.zonemap.max_lsn <= idx_watermark_lsn {
                         continue;
@@ -4940,6 +5068,23 @@ impl TrajectDb {
                         }
                     }
                     for sp in seg.read_all_spans()? {
+                        if !sp.span_id.is_zero() && !seen_catchup_ids.insert((sp.trace_id, sp.span_id)) {
+                            continue;
+                        }
+                        let tomb_shadowed = use_durable_lww_at_open
+                            && !sp.span_id.is_zero()
+                            && lww_tombstones
+                                .get(&sp.lww_key(), active_master_kr)?
+                                .is_some_and(|tv| span_lww_version(&sp) <= tv);
+                        if span_is_deleted(&sp) || tomb_shadowed {
+                            vector.remove(sp.trace_id, sp.span_id);
+                            fulltext.remove_document(sp.trace_id, sp.span_id);
+                            continue;
+                        }
+                        if idx_watermark_lsn > 0 && vector.contains(sp.trace_id, sp.span_id) {
+                            vector.remove(sp.trace_id, sp.span_id);
+                            fulltext.remove_document(sp.trace_id, sp.span_id);
+                        }
                         let span_complete = index_span_into_secondary(
                             &sp,
                             &merkle,
@@ -4953,7 +5098,36 @@ impl TrajectDb {
                     }
                 }
                 if need_full_rebuild {
-                    for track in eval_lsm.all_media_tracks()? {
+                    index_multimodal_docs_into_secondary(
+                        &eval_lsm,
+                        &mut fulltext,
+                        &mut vector,
+                        config.auto_sketch_embeddings,
+                        config.vector_dim,
+                    )?;
+                }
+            }
+            // TRA-315: no span segments, so a missing index file did not start the full rebuild.
+            // Re-index the stored chunks (chunk rows no longer in the WAL would stay unsearchable
+            // otherwise). Indexing is idempotent, so the file that did load is unchanged and its
+            // media asset, action and voice-turn documents are kept. Marking the indexes dirty
+            // saves both files at the next flush, so later opens skip this scan.
+            if need_chunk_reindex && !need_full_rebuild {
+                if !tidx_path.exists() && !thnsw_path.exists() {
+                    need_index_rebuild = true;
+                    index_multimodal_docs_into_secondary(
+                        &eval_lsm,
+                        &mut fulltext,
+                        &mut vector,
+                        config.auto_sketch_embeddings,
+                        config.vector_dim,
+                    )?;
+                } else {
+                    let tracks = eval_lsm.all_media_tracks()?;
+                    if !tracks.is_empty() {
+                        need_index_rebuild = true;
+                    }
+                    for track in &tracks {
                         for chunk in &track.chunks {
                             index_media_chunk_into_secondary(
                                 track.trace_id,
@@ -4964,29 +5138,6 @@ impl TrajectDb {
                                 config.auto_sketch_embeddings,
                             );
                         }
-                    }
-                }
-            }
-            // TRA-315: no span segments, so a missing index file did not start the full rebuild.
-            // Re-index the stored chunks (chunk rows no longer in the WAL would stay unsearchable
-            // otherwise). Indexing is idempotent, so the file that did load is unchanged and its
-            // media asset, action and voice-turn documents are kept. Marking the indexes dirty
-            // saves both files at the next flush, so later opens skip this scan.
-            if need_chunk_reindex && !need_full_rebuild {
-                let tracks = eval_lsm.all_media_tracks()?;
-                if !tracks.is_empty() {
-                    need_index_rebuild = true;
-                }
-                for track in &tracks {
-                    for chunk in &track.chunks {
-                        index_media_chunk_into_secondary(
-                            track.trace_id,
-                            &track.track_id,
-                            chunk,
-                            &mut fulltext,
-                            &mut vector,
-                            config.auto_sketch_embeddings,
-                        );
                     }
                 }
             }
@@ -5448,12 +5599,17 @@ impl TrajectDb {
         let mut pending_user_tx_deltas: HashMap<u64, Vec<(u64, UserTableWalRecord)>> =
             HashMap::new();
         let mut max_seen_user_tx_id: u64 = 0;
+        let mut replayed_span_wal = false;
+        let mut replayed_lww_tombstone_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+        let mut flushed_tomb_events: HashMap<SpanLwwKey, (u64, u64, bool)> = HashMap::new();
+        let mut replayed_tombstone_max_lsn: u64 = 0;
         let mut wal_entries = wal_entries.into_iter();
         while let Some(entry) = wal_entries.next() {
             match entry.record_type {
                 WalRecordType::Span => {
                     if entry.lsn > flushed_lsn
                         && let Ok(sp) = Span::decode_bin(&entry.payload) {
+                            replayed_span_wal = true;
                             if alert_dedup_replay
                                 && !span_is_deleted(&sp)
                                 && let Some(tenant) =
@@ -5468,6 +5624,7 @@ impl TrajectDb {
                             if !lww_read_dedup_init
                                 && (span_is_deleted(&sp)
                                     || segments_may_hold_lww_at_open
+                                    || (use_durable_lww_at_open && !lww_tombstones.is_empty())
                                     || (sp_has_lww
                                         && (!columnar.segments.is_empty()
                                             || columnar.has_pending_cold())))
@@ -5493,15 +5650,9 @@ impl TrajectDb {
                             if has_rollups_at_open && entry.lsn > rollup_replay_floor {
                                 rollup_replay_spans.push(sp.clone());
                             }
-                            let span_complete = index_span_into_secondary(
-                                &sp,
-                                &merkle,
-                                &mut fulltext,
-                                &mut vector,
-                                config.auto_sketch_embeddings,
-                            );
-                            if !span_complete {
-                                fulltext_complete = false;
+                            if span_is_deleted(&sp) && !sp.span_id.is_zero() {
+                                replayed_tombstone_max_lsn =
+                                    replayed_tombstone_max_lsn.max(entry.lsn);
                             }
                             memtable_min_lsn = memtable_min_lsn.min(entry.lsn);
                             memtable_max_lsn = memtable_max_lsn.max(entry.lsn);
@@ -5531,9 +5682,34 @@ impl TrajectDb {
                             }
                             indexes_dirty = true;
                         } else if ((has_rollups_at_open && entry.lsn > rollup_replay_floor)
-                            || alert_dedup_replay)
+                            || alert_dedup_replay
+                            || (use_durable_lww_at_open
+                                && (entry.lsn > idx_watermark_lsn || entry.lsn > tomb_persisted_lsn)))
                             && let Ok(sp) = Span::decode_bin(&entry.payload)
                         {
+                            if use_durable_lww_at_open
+                                && entry.lsn > tomb_persisted_lsn
+                                && !sp.span_id.is_zero()
+                            {
+                                let ver = span_lww_version(&sp);
+                                let is_del = span_is_deleted(&sp);
+                                flushed_tomb_events
+                                    .entry(sp.lww_key())
+                                    .and_modify(|e| {
+                                        if ver > e.0 || (ver == e.0 && is_del && !e.2) {
+                                            *e = (ver, entry.lsn, is_del);
+                                        }
+                                    })
+                                    .or_insert((ver, entry.lsn, is_del));
+                            }
+                            if use_durable_lww_at_open
+                                && entry.lsn > idx_watermark_lsn
+                                && span_is_deleted(&sp)
+                                && !sp.span_id.is_zero()
+                            {
+                                replayed_lww_tombstone_ids.insert((sp.trace_id, sp.span_id));
+                                indexes_dirty = true;
+                            }
                             if alert_dedup_replay
                                 && !span_is_deleted(&sp)
                                 && let Some(tenant) =
@@ -5696,6 +5872,19 @@ impl TrajectDb {
                             }
                         }
                         gdpr_replayed = true;
+                    } else if entry.lsn > idx_watermark_lsn {
+                        gdpr_replayed = true;
+                    }
+                    if config.object_store_primary
+                        && (entry.lsn > flushed_lsn || entry.lsn > idx_watermark_lsn)
+                        && let Some(ref plan) = purge.plan
+                    {
+                        for (tid, sid) in eval_lsm.secondary_ids_for_purge_keys(
+                            &plan.tombstones,
+                            synthetic_multimodal_span_id,
+                        )? {
+                            replayed_ivf_excluded_ids.insert(pack_ivf_id(tid, sid));
+                        }
                     }
                     let positions = EvalReplayPositions {
                         latest_write_lsn: &eval_latest_writes,
@@ -5782,6 +5971,8 @@ impl TrajectDb {
                             }
                             columnar.purge_trace_during_replay_at_lsn(tid, entry.lsn)?;
                             gdpr_replayed = true;
+                        } else if entry.lsn > idx_watermark_lsn {
+                            gdpr_replayed = true;
                         }
                         let positions = EvalReplayPositions {
                             latest_write_lsn: &eval_latest_writes,
@@ -5860,6 +6051,8 @@ impl TrajectDb {
                         one.insert(tid);
                         columnar.purge_traces_during_replay_at_lsn(&one, entry.lsn)?;
                         gdpr_replayed = true;
+                    } else if entry.lsn > idx_watermark_lsn && entry.payload.len() == 16 {
+                        gdpr_replayed = true;
                     }
                 }
                 WalRecordType::SpanDelete => {
@@ -5910,9 +6103,20 @@ impl TrajectDb {
                             &storage_root,
                             key_ring.as_ref(),
                         )?;
+                        match &delete {
+                            SpanDelete::Trace(tid) => {
+                                replayed_ivf_excluded_traces.insert(*tid);
+                            }
+                            SpanDelete::Rows { ids, .. } => {
+                                replayed_ivf_excluded_ids.extend(ids.iter().copied());
+                            }
+                            SpanDelete::All | SpanDelete::User(_) => {}
+                        }
                         if !is_retention {
                             gdpr_replayed = true;
                         }
+                    } else if !is_retention && entry.lsn > idx_watermark_lsn {
+                        gdpr_replayed = true;
                     }
                 }
                 WalRecordType::UserTablePut => {
@@ -6093,7 +6297,6 @@ impl TrajectDb {
         // node that never reopened skips it (`[T0-3]`). A crash between the log and the deletes
         // leaves live rows, so the copy is kept and hides them. A key with no segment row keeps
         // only its watermark, as before when no segment exists.
-        let mut lww_tombstones: HashMap<SpanLwwKey, u64> = HashMap::new();
         let keep_all_tombstones = columnar.has_pending_cold();
         let probe_tombstones = !keep_all_tombstones && !columnar.segments.is_empty();
         let shadowed_ids = if probe_tombstones {
@@ -6106,24 +6309,72 @@ impl TrajectDb {
         } else {
             HashSet::new()
         };
+        // First replay tombstone/live events from flushed WAL frames above `tomb_persisted_lsn`
+        // in strictly ascending LSN order, grouped per LSN so a spill checkpoint can never persist
+        // a floor covering keys still pending in the same LSN batch.
+        let mut cleared_tombstone_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+        if use_durable_lww_at_open && !flushed_tomb_events.is_empty() {
+            let mut sorted_flushed: Vec<(SpanLwwKey, u64, u64, bool)> = flushed_tomb_events
+                .into_iter()
+                .map(|(k, (ver, lsn, is_del))| (k, ver, lsn, is_del))
+                .collect();
+            sorted_flushed.sort_by_key(|(_, _, lsn, _)| *lsn);
+            let mut idx = 0usize;
+            while idx < sorted_flushed.len() {
+                let batch_lsn = sorted_flushed[idx].2;
+                let start = idx;
+                while idx < sorted_flushed.len() && sorted_flushed[idx].2 == batch_lsn {
+                    idx += 1;
+                }
+                let slice = &sorted_flushed[start..idx];
+                let cleared = lww_tombstones.apply_batch(
+                    slice
+                        .iter()
+                        .filter(|(_, _, _, is_del)| !*is_del)
+                        .map(|(k, ver, _, _)| (k, *ver)),
+                    slice
+                        .iter()
+                        .filter(|(_, _, _, is_del)| *is_del)
+                        .map(|(k, ver, _, _)| (k, *ver)),
+                    batch_lsn,
+                    active_master_kr,
+                )?;
+                for pair in cleared {
+                    replayed_lww_tombstone_ids.remove(&pair);
+                    cleared_tombstone_ids.insert(pair);
+                }
+                for (k, _, lsn, is_del) in slice {
+                    if *is_del && *lsn > idx_watermark_lsn {
+                        replayed_lww_tombstone_ids.insert((k.trace_id, k.span_id));
+                        indexes_dirty = true;
+                    }
+                }
+            }
+        }
+        let mut memtable_durable_events: Vec<(SpanLwwKey, u64, u64, bool)> = Vec::new();
         let mut retained_memtable: Vec<Arc<Span>> = Vec::with_capacity(span_memtable.len());
         for sp in span_memtable {
             if span_is_deleted(&sp) {
                 if !sp.span_id.is_zero() {
                     let ver = span_lww_version(&sp);
-                    lww_tombstones
-                        .entry(sp.lww_key())
-                        .and_modify(|cur| *cur = (*cur).max(ver))
-                        .or_insert(ver);
+                    if use_durable_lww_at_open {
+                        let lsn = replay_span_lsn
+                            .get(&(sp.trace_id, sp.span_id))
+                            .copied()
+                            .unwrap_or(replayed_tombstone_max_lsn);
+                        if lsn > tomb_persisted_lsn {
+                            memtable_durable_events.push((sp.lww_key(), ver, lsn, true));
+                        }
+                    } else {
+                        legacy_lww_tombstones
+                            .entry(sp.lww_key())
+                            .and_modify(|cur| *cur = (*cur).max(ver))
+                            .or_insert(ver);
+                    }
                 }
                 // With no cold segment pending, a tombstone from plain `ingest_spans` or
                 // from applied WAL entries keeps its copy only while a segment holds a live
-                // row of its key. After a reopen, a later stale (lower-version) plain write
-                // of the key can therefore be visible to reads that dedup only against stored
-                // rows (not the `lww_tombstones` watermark). The copy was never a durable fence
-                // against such writes: a hot compaction that reconciles every segment drops
-                // winning tombstones.
-                // A zero `span_id` has no LWW key to probe: keep its copy, as before.
+                // row of its key. A zero `span_id` has no LWW key to probe: keep its copy.
                 let keep = keep_all_tombstones
                     || (probe_tombstones
                         && (sp.span_id.is_zero()
@@ -6132,7 +6383,54 @@ impl TrajectDb {
                     retained_memtable.push(Arc::new(sp.compact_tombstone_copy()));
                 }
             } else {
+                if use_durable_lww_at_open && !sp.span_id.is_zero() {
+                    let ver = span_lww_version(&sp);
+                    let lsn = replay_span_lsn
+                        .get(&(sp.trace_id, sp.span_id))
+                        .copied()
+                        .unwrap_or(0);
+                    if lsn > tomb_persisted_lsn {
+                        memtable_durable_events.push((sp.lww_key(), ver, lsn, false));
+                    }
+                }
                 retained_memtable.push(sp);
+            }
+        }
+        if use_durable_lww_at_open && !memtable_durable_events.is_empty() {
+            memtable_durable_events.sort_by_key(|(_, _, lsn, _)| *lsn);
+            let mut idx = 0usize;
+            while idx < memtable_durable_events.len() {
+                let batch_lsn = memtable_durable_events[idx].2;
+                let start = idx;
+                while idx < memtable_durable_events.len()
+                    && memtable_durable_events[idx].2 == batch_lsn
+                {
+                    idx += 1;
+                }
+                let slice = &memtable_durable_events[start..idx];
+                let cleared = lww_tombstones.apply_batch(
+                    slice
+                        .iter()
+                        .filter(|(_, _, _, is_del)| !*is_del)
+                        .map(|(k, ver, _, _)| (k, *ver)),
+                    slice
+                        .iter()
+                        .filter(|(_, _, _, is_del)| *is_del)
+                        .map(|(k, ver, _, _)| (k, *ver)),
+                    batch_lsn,
+                    active_master_kr,
+                )?;
+                for pair in cleared {
+                    replayed_lww_tombstone_ids.remove(&pair);
+                    cleared_tombstone_ids.insert(pair);
+                }
+                for (k, _, _, is_del) in slice {
+                    if *is_del {
+                        let pair = (k.trace_id, k.span_id);
+                        replayed_lww_tombstone_ids.insert(pair);
+                        cleared_tombstone_ids.remove(&pair);
+                    }
+                }
             }
         }
         let span_memtable = retained_memtable;
@@ -6151,7 +6449,13 @@ impl TrajectDb {
                     }
                 }
                 for sp in seg.read_all_spans()? {
-                    if !span_is_deleted(&sp) {
+                    if !span_is_deleted(&sp)
+                        && (!use_durable_lww_at_open
+                            || sp.span_id.is_zero()
+                            || !lww_tombstones
+                                .get(&sp.lww_key(), active_master_kr)?
+                                .is_some_and(|tv| span_lww_version(&sp) <= tv))
+                    {
                         let span_complete = index_span_into_secondary(
                             &sp,
                             &merkle,
@@ -6166,7 +6470,13 @@ impl TrajectDb {
                 }
             }
             for sp in &span_memtable {
-                if !span_is_deleted(sp) {
+                if !span_is_deleted(sp)
+                    && (!use_durable_lww_at_open
+                        || sp.span_id.is_zero()
+                        || !lww_tombstones
+                            .get(&sp.lww_key(), active_master_kr)?
+                            .is_some_and(|tv| span_lww_version(sp) <= tv))
+                {
                     let span_complete = index_span_into_secondary(
                         sp,
                         &merkle,
@@ -6179,19 +6489,186 @@ impl TrajectDb {
                     }
                 }
             }
-            for track in eval_lsm.all_media_tracks()? {
-                for chunk in &track.chunks {
-                    index_media_chunk_into_secondary(
-                        track.trace_id,
-                        &track.track_id,
-                        chunk,
+            index_multimodal_docs_into_secondary(
+                &eval_lsm,
+                &mut fulltext,
+                &mut vector,
+                config.auto_sketch_embeddings,
+                config.vector_dim,
+            )?;
+            multimodal_synth_ids_current = true;
+            indexes_dirty = true;
+        } else {
+            // Reconcile loaded HNSW & BM25 indexes against WAL-replayed LWW tombstones, durable
+            // tombstones written after `watermark.lsn`, and winning replayed live spans (removing
+            // stale versions before inserting re-embedded updates). In `object_store_primary` mode
+            // this touches only local in-memory indexes and WAL-replayed `span_memtable` spans,
+            // never remote segments.
+            if gdpr_replayed && config.object_store_primary {
+                // Local segments may already have been soft-deleted or dropped before the crash
+                // while `fulltext.tidx` / `vectors.thnsw` still hold the pre-erasure entries;
+                // merge the dedicated unflushed secondary-exclusion journal (exact span IDs only,
+                // cleared unconditionally on every secondary-index flush) so selector-based user
+                // erasures prune every erased span without ever consulting `ivf_exclusions.bin`.
+                let pending_osp_ids =
+                    load_osp_secondary_exclusions(&storage_root, active_master_kr)?;
+                replayed_ivf_excluded_ids.extend(pending_osp_ids);
+                let mut removed_pairs: HashSet<(TraceId, SpanId)> =
+                    HashSet::with_capacity(replayed_ivf_excluded_ids.len());
+                for packed in &replayed_ivf_excluded_ids {
+                    let mut tid = [0u8; 16];
+                    tid.copy_from_slice(&packed[0..16]);
+                    let mut sid = [0u8; 8];
+                    sid.copy_from_slice(&packed[16..24]);
+                    let (tid, sid) = (TraceId(tid), SpanId(sid));
+                    vector.remove(tid, sid);
+                    fulltext.remove_document(tid, sid);
+                    removed_pairs.insert((tid, sid));
+                }
+                if !replayed_ivf_excluded_traces.is_empty() {
+                    vector.remove_traces(&replayed_ivf_excluded_traces);
+                    fulltext.remove_traces(&replayed_ivf_excluded_traces);
+                }
+                // Re-index any surviving live local (non-cold) segment span whose `(trace_id,
+                // span_id)` or `trace_id` appeared in the exclusion sets (e.g. a cross-tenant
+                // collision or a post-erasure re-insertion flushed to a local segment).
+                if !removed_pairs.is_empty() || !replayed_ivf_excluded_traces.is_empty() {
+                    let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+                    id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+                    id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+                    for seg in &columnar.segments {
+                        if seg.is_cold_remote() || seg.live_row_count() == 0 {
+                            continue;
+                        }
+                        let may_hit = replayed_ivf_excluded_traces
+                            .iter()
+                            .any(|tid| seg.zonemap.may_match_trace(tid))
+                            || removed_pairs.iter().any(|(tid, sid)| {
+                                seg.zonemap.may_match_trace(tid)
+                                    && seg.zonemap.may_match_span(sid)
+                            });
+                        if !may_hit {
+                            continue;
+                        }
+                        let proj = seg.read_projected_columns(id_mask)?;
+                        if let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) {
+                            let mut rows = Vec::new();
+                            for (i, (&tid, &sid)) in tids.iter().zip(sids.iter()).enumerate() {
+                                if !seg.is_row_deleted(i)
+                                    && (replayed_ivf_excluded_traces.contains(&tid)
+                                        || removed_pairs.contains(&(tid, sid)))
+                                {
+                                    rows.push(i);
+                                }
+                            }
+                            if !rows.is_empty() {
+                                let mut surviving_local = Vec::new();
+                                seg.visit_live_span_rows(&rows, |_, sp| {
+                                    if !span_is_deleted(&sp) {
+                                        surviving_local.push(sp);
+                                    }
+                                })?;
+                                for sp in &surviving_local {
+                                    let shadowed = use_durable_lww_at_open
+                                        && !sp.span_id.is_zero()
+                                        && lww_tombstones
+                                            .get(&sp.lww_key(), active_master_kr)?
+                                            .is_some_and(|tv| span_lww_version(sp) <= tv);
+                                    if !shadowed
+                                        && !index_span_into_secondary(
+                                            sp,
+                                            &merkle,
+                                            &mut fulltext,
+                                            &mut vector,
+                                            config.auto_sketch_embeddings,
+                                        )
+                                    {
+                                        fulltext_complete = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                reindex_surviving_multimodal_for_pruned_secondary(
+                    &eval_lsm,
+                    &replayed_ivf_excluded_traces,
+                    &removed_pairs,
+                    &mut fulltext,
+                    &mut vector,
+                    config.auto_sketch_embeddings,
+                )?;
+                indexes_dirty = true;
+            }
+            let mut live_replayed_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+            for sp in &span_memtable {
+                if !span_is_deleted(sp) {
+                    let shadowed = !sp.span_id.is_zero()
+                        && lww_tombstones
+                            .get(&sp.lww_key(), active_master_kr)?
+                            .is_some_and(|tv| span_lww_version(sp) <= tv);
+                    if !shadowed {
+                        live_replayed_ids.insert((sp.trace_id, sp.span_id));
+                    }
+                }
+            }
+            for &(tid, sid) in &replayed_lww_tombstone_ids {
+                if !live_replayed_ids.contains(&(tid, sid)) {
+                    let r_vec = vector.remove(tid, sid);
+                    let r_ft = fulltext.remove_document(tid, sid);
+                    if r_vec || r_ft {
+                        indexes_dirty = true;
+                    }
+                }
+            }
+            if lww_tombstones.last_mutation_lsn() > idx_watermark_lsn
+                && (!vector.is_empty() || fulltext.doc_count() > 0)
+            {
+                lww_tombstones.for_each_active_key(active_master_kr, |k, _| {
+                    let pair = (k.trace_id, k.span_id);
+                    if !live_replayed_ids.contains(&pair) && !cleared_tombstone_ids.contains(&pair) {
+                        let r_vec = vector.remove(k.trace_id, k.span_id);
+                        let r_ft = fulltext.remove_document(k.trace_id, k.span_id);
+                        if r_vec || r_ft {
+                            indexes_dirty = true;
+                        }
+                    }
+                })?;
+            }
+            if replayed_span_wal {
+                for sp in &span_memtable {
+                    if span_is_deleted(sp) {
+                        continue;
+                    }
+                    let shadowed = !sp.span_id.is_zero()
+                        && lww_tombstones
+                            .get(&sp.lww_key(), active_master_kr)?
+                            .is_some_and(|tv| span_lww_version(sp) <= tv);
+                    if shadowed {
+                        let r_vec = vector.remove(sp.trace_id, sp.span_id);
+                        let r_ft = fulltext.remove_document(sp.trace_id, sp.span_id);
+                        if r_vec || r_ft {
+                            indexes_dirty = true;
+                        }
+                        continue;
+                    }
+                    if vector.contains(sp.trace_id, sp.span_id) {
+                        vector.remove(sp.trace_id, sp.span_id);
+                        fulltext.remove_document(sp.trace_id, sp.span_id);
+                    }
+                    let span_complete = index_span_into_secondary(
+                        sp,
+                        &merkle,
                         &mut fulltext,
                         &mut vector,
                         config.auto_sketch_embeddings,
                     );
+                    if !span_complete {
+                        fulltext_complete = false;
+                    }
+                    indexes_dirty = true;
                 }
             }
-            indexes_dirty = true;
         }
 
         let pending_rebuild = if let Some(s3) = &stateless_s3 {
@@ -6270,6 +6747,9 @@ impl TrajectDb {
             // Fail loudly on any `.tivf` open/decrypt/corruption error (no silent unlink!).
             let idx = IvfVectorIndex::open_with_keyring(&tivf_path, active_kr.cloned())?;
             let cur_fp = IvfVectorIndex::file_fingerprint(&tivf_path)?;
+            if load_ivf_centroids_stale(&storage_root, cur_fp) {
+                idx.set_centroids_stale(true);
+            }
             let (_, ivf_built_lsn) = load_ivf_coverage_with_lsn(&storage_root, cur_fp);
 
             // Version- and LSN-aware re-mark for WAL-replayed LWW updates (`TRA-78`):
@@ -6291,12 +6771,22 @@ impl TrajectDb {
             let has_replayed = gdpr_replayed
                 || !replayed_ivf_excluded_ids.is_empty()
                 || !replayed_ivf_excluded_traces.is_empty();
-            let has_lww = !lww_tombstones.is_empty();
+            let has_lww = if use_durable_lww_at_open {
+                !lww_tombstones.is_empty()
+            } else {
+                !legacy_lww_tombstones.is_empty()
+            };
             if journal_pending || has_replayed || has_lww {
                 let mut merged_ids = ivf_journal.excluded_ids;
                 merged_ids.extend(replayed_ivf_excluded_ids.iter().copied());
-                for k in lww_tombstones.keys() {
-                    merged_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                if use_durable_lww_at_open {
+                    lww_tombstones.for_each_active_key(active_kr, |k, _| {
+                        merged_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                    })?;
+                } else {
+                    for k in legacy_lww_tombstones.keys() {
+                        merged_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                    }
                 }
                 let mut merged_traces = ivf_journal.excluded_traces;
                 merged_traces.extend(replayed_ivf_excluded_traces.iter().copied());
@@ -6342,8 +6832,14 @@ impl TrajectDb {
                     &columnar,
                     0,
                 ));
-                for k in lww_tombstones.keys() {
-                    ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                if use_durable_lww_at_open {
+                    lww_tombstones.for_each_active_key(active_kr, |k, _| {
+                        ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                    })?;
+                } else {
+                    for k in legacy_lww_tombstones.keys() {
+                        ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                    }
                 }
                 record_ivf_exclusions_durable(
                     &storage_root,
@@ -6369,10 +6865,12 @@ impl TrajectDb {
             ivf_vector,
             ivf_covered_segments,
             sketches_current,
+            multimodal_synth_ids_current,
             ivf_delta: HashSet::new(),
             ivf_delta_vectors: HashMap::new(),
             ivf_delta_tenants: HashMap::new(),
             dirty: indexes_dirty,
+            has_unpersisted_erasure: false,
         }));
         let indexer = Arc::new(AsyncIndexer::spawn(
             indexes.clone(),
@@ -6559,6 +7057,8 @@ impl TrajectDb {
                 span_memtable: striped_memtable.clone(),
                 flushing_span_memtable,
                 lww_tombstones,
+                legacy_lww_tombstones,
+                durable_lww_tombstones: Arc::new(AtomicBool::new(use_durable_lww_at_open)),
                 lww_read_dedup_needed: AtomicBool::new(lww_read_dedup_init),
                 lww_unreconciled_path,
                 pii_redactions_total: 0,
@@ -9479,7 +9979,7 @@ impl TrajectDb {
         }
         if mounted_new
             && (db.memtable_has_lww_attrs()
-                || !db.lww_tombstones.is_empty()
+                || db.has_active_lww_tombstones()
                 || store_may_hold_lww_rows(&db.columnar))
         {
             set_lww_dedup_needed_durable(&db);
@@ -9776,6 +10276,10 @@ impl TrajectDb {
             // IDs, encrypted: a checkpoint rewrites every plaintext run once a master key is
             // set, and also moves the in-memory records to encrypted runs.
             self.streaming_alerts.checkpoint_lww_dedup()?;
+            // Rewrite any plaintext LWW span tombstone runs & manifest under the active master key.
+            if db.use_durable_lww_tombstones() {
+                db.lww_tombstones.checkpoint(Some(&ring), true)?;
+            }
             // Seal (on plaintext->TDE upgrade) or re-wrap (on master rotation) `ivf_exclusions.bin`.
             if ivf_exclusions_path(&storage_root).exists() {
                 let load_kr = if had_master_tde { Some(&ring) } else { None };
@@ -10354,6 +10858,202 @@ impl TrajectDb {
         self.multi_raft_replica_guard.load(Ordering::Acquire)
     }
 
+    /// Configure whether durable LWW span tombstones are active for this store based on the
+    /// attached Multi-Raft shard's active apply level. Below `LEVEL_DURABLE_LWW_TOMBSTONES`,
+    /// the store preserves the bounded in-memory legacy tombstone map and persists a marker so
+    /// subsequent restarts open with the same level-1 behavior before `ShardRaftGroup::open`.
+    ///
+    /// At or above `LEVEL_DURABLE_LWW_TOMBSTONES`, the durable tombstone store is populated
+    /// strictly from replicated level-2+ entries and snapshots — never seeded from the volatile
+    /// in-memory `legacy_lww_tombstones` map, so restarted and non-restarted replicas converge.
+    pub(crate) fn set_multi_raft_apply_level(&self, level: u32) -> Result<()> {
+        let enable_durable =
+            level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES;
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let marker = self.storage_root.join(LWW_TOMBSTONES_LEGACY_LEVEL_MARKER);
+        if enable_durable {
+            let tomb_kr = db.config.resolved_key_ring();
+            if db.config.stateless_s3.is_none() && !db.lww_tombstones.has_dir() {
+                let tomb_dir = self.storage_root.join(LWW_TOMBSTONE_DIR);
+                db.lww_tombstones = LwwTombstoneStore::open(
+                    Some(tomb_dir),
+                    tomb_kr.as_ref().filter(|kr| kr.has_master_key()),
+                    !self.read_only,
+                )?;
+            }
+            // Crash-safety ordering: checkpoint the floor LSN past all pre-adoption WAL frames
+            // BEFORE removing the legacy marker so a crash in between never reopens durable with
+            // `last_mutation_lsn = 0` and replays level-1 WAL history into the durable store.
+            let adopt_lsn = db.wal.last_lsn();
+            db.lww_tombstones
+                .advance_floor_lsn(adopt_lsn, tomb_kr.as_ref())?;
+            db.lww_tombstones.ensure_manifest(tomb_kr.as_ref())?;
+            if !self.read_only && db.config.stateless_s3.is_none() && marker.exists() {
+                fs::remove_file(&marker)?;
+                if let Some(parent) = marker.parent() {
+                    let _ = crate::storage::kernel_io::sync_dir(parent);
+                }
+            }
+            db.legacy_lww_tombstones.clear();
+            db.durable_lww_tombstones.store(true, Ordering::Release);
+        } else {
+            db.durable_lww_tombstones.store(false, Ordering::Release);
+            if !self.read_only && db.config.stateless_s3.is_none() && !marker.exists() {
+                write_lww_marker_durable(&marker)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Capture a lock-free snapshot of the durable LWW tombstone store (paired with its active
+    /// key ring) so Multi-Raft snapshot compaction pins tombstones right at `target_idx`.
+    pub(crate) fn snapshot_durable_lww_tombstones(
+        &self,
+    ) -> Result<Option<(LwwTombstoneSnapshot, Option<KeyRing>)>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if !db.durable_lww_tombstones.load(Ordering::Acquire) || db.lww_tombstones.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((
+            db.lww_tombstones.snapshot(),
+            db.config.resolved_key_ring(),
+        )))
+    }
+
+    /// Stream durable LWW tombstones from a previously captured lock-free snapshot belonging to
+    /// `shard_traces` in bounded batches for Multi-Raft snapshot compaction.
+    pub(crate) fn stream_lww_tombstones_snapshot_chunks<F>(
+        snap: &LwwTombstoneSnapshot,
+        kr: Option<&KeyRing>,
+        shard_traces: &HashSet<TraceId>,
+        target_chunk_bytes: usize,
+        mut emit: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(Vec<(SpanLwwKey, u64)>) -> Result<()>,
+    {
+        if shard_traces.is_empty() || snap.is_empty() {
+            return Ok(0);
+        }
+        let mut batch: Vec<(SpanLwwKey, u64)> = Vec::new();
+        let mut est_bytes: usize = 0;
+        let mut chunks_emitted: usize = 0;
+        let mut emit_err: Option<DbError> = None;
+        snap.for_each_active_key(kr, |k, v| {
+            if emit_err.is_some() || !shard_traces.contains(&k.trace_id) {
+                return;
+            }
+            let entry_est = 96usize
+                .saturating_add(k.tenant_scope.len())
+                .saturating_add(k.raw_span_id.as_ref().map_or(0, |s| s.len()));
+            if est_bytes.saturating_add(entry_est) > target_chunk_bytes && !batch.is_empty() {
+                let to_send = std::mem::take(&mut batch);
+                est_bytes = 0;
+                match emit(to_send) {
+                    Ok(()) => chunks_emitted += 1,
+                    Err(e) => {
+                        emit_err = Some(e);
+                        return;
+                    }
+                }
+            }
+            est_bytes = est_bytes.saturating_add(entry_est);
+            batch.push((k, v));
+        })?;
+        if let Some(e) = emit_err {
+            return Err(e);
+        }
+        if !batch.is_empty() {
+            emit(batch)?;
+            chunks_emitted += 1;
+        }
+        Ok(chunks_emitted)
+    }
+
+    /// Clear volatile level-1 in-memory LWW tombstones for `traces` before replaying snapshot
+    /// span chunks so stale local level-1 fences never reject live rows carried by the snapshot.
+    pub(crate) fn clear_legacy_lww_tombstones_for_traces(
+        &self,
+        traces: &HashSet<TraceId>,
+    ) -> Result<()> {
+        if traces.is_empty() {
+            return Ok(());
+        }
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.legacy_lww_tombstones
+            .retain(|k, _| !traces.contains(&k.trace_id));
+        Ok(())
+    }
+
+    /// Reconcile and durably checkpoint this shard's durable LWW tombstone store from a
+    /// Multi-Raft snapshot at `snap_apply_level`. Called AFTER snapshot span import completes and
+    /// BEFORE Raft persists snapshot metadata so the checkpointed floor LSN covers all imported
+    /// snapshot span WAL frames and `manifest.tlwt` is durable before the legacy marker is
+    /// removed. Entries for traces outside `shard_traces` are left untouched.
+    pub(crate) fn replace_shard_lww_tombstones_from_snapshot(
+        &self,
+        shard_traces: &HashSet<TraceId>,
+        snapshot_tombs: &HashMap<SpanLwwKey, u64>,
+        snap_apply_level: u32,
+    ) -> Result<()> {
+        if snap_apply_level < crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+            return Ok(());
+        }
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let tomb_kr = db.config.resolved_key_ring();
+        if db.config.stateless_s3.is_none() && !db.lww_tombstones.has_dir() {
+            let tomb_dir = self.storage_root.join(LWW_TOMBSTONE_DIR);
+            db.lww_tombstones = LwwTombstoneStore::open(
+                Some(tomb_dir),
+                tomb_kr.as_ref().filter(|kr| kr.has_master_key()),
+                !self.read_only,
+            )?;
+        }
+        let lsn = db.wal.last_lsn();
+        db.lww_tombstones.reconcile_shard_snapshot(
+            shard_traces,
+            snapshot_tombs,
+            lsn,
+            tomb_kr.as_ref(),
+        )?;
+        db.lww_tombstones.ensure_manifest(tomb_kr.as_ref())?;
+        db.legacy_lww_tombstones.clear();
+        // Remove the legacy marker strictly AFTER `reconcile_shard_snapshot` and `ensure_manifest`
+        // have durably checkpointed the post-import floor LSN and transferred tombstones to disk.
+        let marker = self.storage_root.join(LWW_TOMBSTONES_LEGACY_LEVEL_MARKER);
+        if !self.read_only && db.config.stateless_s3.is_none() && marker.exists() {
+            fs::remove_file(&marker)?;
+            if let Some(parent) = marker.parent() {
+                let _ = crate::storage::kernel_io::sync_dir(parent);
+            }
+        }
+        if !snapshot_tombs.is_empty() && !db.lww_read_dedup_needed.load(Ordering::Acquire) {
+            set_lww_dedup_needed_durable(&db);
+        }
+        Ok(())
+    }
+
+    /// Test helper exposing whether durable LWW tombstones are currently active in this thread's
+    /// apply-level scope.
+    #[doc(hidden)]
+    pub fn use_durable_lww_tombstones_for_test(&self) -> bool {
+        self.inner
+            .read()
+            .is_ok_and(|db| db.use_durable_lww_tombstones())
+    }
+
     /// Minimum routing epoch for coordinator-stamped writes during live rebalancing.
     pub(crate) fn route_fence(&self) -> &Arc<crate::server::route_fence::RouteFence> {
         &self.route_fence
@@ -10841,7 +11541,7 @@ impl TrajectDb {
                 };
                 if mounted_new
                     && (db.memtable_has_lww_attrs()
-                        || !db.lww_tombstones.is_empty()
+                        || db.has_active_lww_tombstones()
                         || store_may_hold_lww_rows(&db.columnar))
                 {
                     if self.read_only {
@@ -11742,6 +12442,8 @@ impl TrajectDb {
                     } else {
                         None
                     };
+                    let lww_key = (!sp.span_id.is_zero()).then(|| sp.lww_key());
+                    let lww_version = span_lww_version(&sp);
                     let ivf_tenant_tags = if sp.embedding.is_some() {
                         let mut tags = ivf_delta::DeltaTenantHashes::default();
                         for key in ivf_delta::TENANT_ATTR_KEYS {
@@ -11757,6 +12459,8 @@ impl TrajectDb {
                         tenant_scope: sp.lww_key().tenant_scope,
                         trace_id: sp.trace_id,
                         span_id: sp.span_id,
+                        lww_key,
+                        lww_version,
                         chunks,
                         json_paths,
                         embedding: sp.embedding.clone(),
@@ -12796,6 +13500,22 @@ impl TrajectDb {
             return Err(e);
         }
 
+        // Crash-safety ordering for level-1 writes while durable tombstones are active (including
+        // both plain ingest and Phase 5a live writes): advance and checkpoint the durable floor
+        // LSN past the WAL LSNs about to be written BEFORE appending to WAL so no crash window
+        // exists where a level-1 WAL frame could be replayed into the durable tombstone store.
+        // `TrajectDb::open` fast-forwards `wal` past `tomb_persisted_lsn` so a crash before WAL
+        // append never lets a later level-2 write reuse a skipped LSN.
+        if !db.use_durable_lww_tombstones()
+            && db.durable_lww_tombstones.load(Ordering::Acquire)
+            && !encoded_bins.is_empty()
+        {
+            let predicted_max_lsn = db.wal.last_lsn().saturating_add(encoded_bins.len() as u64);
+            let kr = db.config.resolved_key_ring();
+            db.lww_tombstones
+                .advance_floor_lsn(predicted_max_lsn, kr.as_ref())?;
+        }
+
         // Single group-commit WAL write syscall + single fsync for ALL coalesced concurrent writers!
         let append_res = db.wal.append_batch(WalRecordType::Span, &encoded_bins);
         if append_res.is_err() {
@@ -12808,7 +13528,7 @@ impl TrajectDb {
                 );
             }
         }
-        let (batch_min_lsn, _batch_max_lsn) = append_res?;
+        let (batch_min_lsn, batch_max_lsn) = append_res?;
 
         // Publish CDC events ONLY AFTER Merkle + WAL commit succeeded (P1-5)!
         for (ch, payload) in pending_cdc {
@@ -12823,7 +13543,7 @@ impl TrajectDb {
             && any_unreconciled_req
             && !db.lww_read_dedup_needed.load(Ordering::Acquire)
             && (db.memtable_has_lww_attrs()
-                || !db.lww_tombstones.is_empty()
+                || db.has_active_lww_tombstones()
                 || store_may_hold_lww_rows(&db.columnar))
         {
             mark_lww_unreconciled = true;
@@ -12833,6 +13553,111 @@ impl TrajectDb {
         }
         let n_ingested = encoded_bins.len() as u64;
         db.ingests_total.fetch_add(n_ingested, Ordering::Relaxed);
+
+        let durable_tombs_active = db.use_durable_lww_tombstones();
+        if durable_tombs_active
+            && any_unreconciled_req
+            && (!db.lww_tombstones.is_empty() || mark_lww_unreconciled)
+        {
+            let kr = db.config.resolved_key_ring();
+            let mut bin_off = 0usize;
+            let mut winners: HashMap<SpanLwwKey, (u64, bool)> = HashMap::new();
+            for (req, &(req_count, _, _)) in reqs.iter().zip(per_req_meta.iter()) {
+                let slice = &encoded_bins[bin_off..bin_off + req_count];
+                bin_off += req_count;
+                if req.already_lww_reconciled {
+                    continue;
+                }
+                for bin in slice {
+                    if let Ok(sp) = Span::decode_bin(bin)
+                        && !sp.span_id.is_zero()
+                    {
+                        let v = span_lww_version(&sp);
+                        let del = span_is_deleted(&sp);
+                        winners
+                            .entry(sp.lww_key())
+                            .and_modify(|e| {
+                                if v > e.0 || (v == e.0 && del && !e.1) {
+                                    *e = (v, del);
+                                }
+                            })
+                            .or_insert((v, del));
+                    }
+                }
+            }
+            if !winners.is_empty() {
+                match db.lww_tombstones.lookup_many(winners.keys(), kr.as_ref()) {
+                    Ok(found) => {
+                        let clears: Vec<(&SpanLwwKey, u64)> = winners
+                            .iter()
+                            .filter_map(|(k, &(v, del))| {
+                                (!del && found.get(k).is_some_and(|&tv| v > tv)).then_some((k, v))
+                            })
+                            .collect();
+                        let tombs: Vec<(&SpanLwwKey, u64)> = winners
+                            .iter()
+                            .filter_map(|(k, &(v, del))| {
+                                (del && found.get(k).is_none_or(|&tv| v >= tv)).then_some((k, v))
+                            })
+                            .collect();
+                        if (!clears.is_empty() || !tombs.is_empty())
+                            && let Err(e) = db.lww_tombstones.apply_batch(
+                                clears,
+                                tombs,
+                                batch_max_lsn,
+                                kr.as_ref(),
+                            )
+                        {
+                            db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("[trajectdb] LWW tombstone batch error on plain ingest: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("[trajectdb] LWW tombstone lookup error on plain ingest: {e}");
+                    }
+                }
+            }
+        } else if !durable_tombs_active
+            && db.durable_lww_tombstones.load(Ordering::Acquire)
+            && !encoded_bins.is_empty()
+        {
+            // Ensure the durable floor covers `batch_max_lsn` even if LSNs shifted.
+            let kr = db.config.resolved_key_ring();
+            if let Err(e) = db
+                .lww_tombstones
+                .advance_floor_lsn(batch_max_lsn, kr.as_ref())
+            {
+                db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+                eprintln!("[trajectdb] LWW tombstone floor advance error on level-1 ingest: {e}");
+            }
+        }
+        if durable_tombs_active
+            && any_unreconciled_req
+            && !db.lww_tombstones.is_empty()
+            && !all_work_items.is_empty()
+        {
+            let kr = db.config.resolved_key_ring();
+            let keys: Vec<SpanLwwKey> = all_work_items
+                .iter()
+                .filter_map(|wi| wi.lww_key.clone())
+                .collect();
+            match db.lww_tombstones.lookup_many(keys.iter(), kr.as_ref()) {
+                Ok(tombs) if !tombs.is_empty() => {
+                    all_work_items.retain(|wi| {
+                        wi.lww_key
+                            .as_ref()
+                            .and_then(|k| tombs.get(k))
+                            .is_none_or(|&tv| wi.lww_version > tv)
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("[trajectdb] LWW tombstone lookup error filtering index work: {e}");
+                }
+            }
+        }
 
         if async_idx {
             db.indexer.enqueue(all_work_items);
@@ -13262,6 +14087,26 @@ impl TrajectDb {
                         }
 
                         if let Ok(mut db) = inner_arc.write() {
+                            // Checkpoint LWW tombstones strictly BEFORE committing the segment so
+                            // `flushed_lsn` never outruns durable tombstones. If the checkpoint
+                            // fails, keep the WAL unpruned so reopen replays the frames.
+                            let tomb_kr = db.config.resolved_key_ring();
+                            let tomb_sync_ok = if db.use_durable_lww_tombstones()
+                                && (db.lww_tombstones.hot_len() > 0 || db.lww_tombstones.is_dirty())
+                            {
+                                match db.lww_tombstones.checkpoint(tomb_kr.as_ref(), false) {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+                                        if let Ok(mut st) = bg_state.0.lock() {
+                                            st.last_error = Some(err.to_string());
+                                        }
+                                        false
+                                    }
+                                }
+                            } else {
+                                true
+                            };
                             match db.columnar.commit_prebuilt_segment(seg, job.max_lsn) {
                                 Ok(arc_seg) => {
                                     if let Some(fname) =
@@ -13278,7 +14123,15 @@ impl TrajectDb {
                                         let _ = db.tier_manager.save();
                                     }
                                     db.span_memtable.clear_flushing();
-                                    if job.target_lsn > 0 && mv_sync_ok && rollup_sync_ok {
+                                    if job.target_lsn > 0 && mv_sync_ok && rollup_sync_ok && tomb_sync_ok {
+                                        if let Ok(mut idx) = db.indexes.write()
+                                            && idx.has_unpersisted_erasure
+                                        {
+                                            let idx_dir = db.config.data_dir.join("indexes");
+                                            let _ = fs::remove_file(idx_dir.join("vectors.thnsw"));
+                                            let _ = fs::remove_file(idx_dir.join("fulltext.tidx"));
+                                            idx.has_unpersisted_erasure = false;
+                                        }
                                         // Never prune archived history without a fresh PITR
                                         // base (`TRA-60`). A failed base skips this checkpoint,
                                         // like a failed MV or rollup sync; the WAL keeps the
@@ -16773,7 +17626,7 @@ impl TrajectDb {
                 .any(|s| s.zonemap.segment_id == sid);
             if restored_missing
                 || db.memtable_has_lww_attrs()
-                || !db.lww_tombstones.is_empty()
+                || db.has_active_lww_tombstones()
                 || store_may_hold_lww_rows(&db.columnar)
             {
                 set_lww_dedup_needed_durable(&db);
@@ -18231,13 +19084,16 @@ impl TrajectDb {
             let (merkle_links, purge_target) = if include_trace_linked {
                 // Level >= 2 / direct execution ALWAYS resolves the exact same logical link set
                 // independent of `score_bound` or physical SST compaction layout.
+                let tomb_kr = db.config.resolved_key_ring();
                 let mut links = resolve_user_trace_links_from_stores(
                     &db.columnar,
                     target,
                     &ivf_excluded_ids,
                     &mem_spans,
                     db.lww_read_dedup_needed.load(Ordering::Acquire),
-                    Some(&db.lww_tombstones),
+                    db.use_durable_lww_tombstones()
+                        .then_some((&db.lww_tombstones, tomb_kr.as_ref())),
+                    (!db.use_durable_lww_tombstones()).then_some(&db.legacy_lww_tombstones),
                 )?;
                 // In stateless S3 mode spans live in remote object storage rather than local
                 // columnar segments; scan them READ-ONLY before planning and WAL commit so any
@@ -18382,13 +19238,14 @@ impl TrajectDb {
             (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext)
         };
         // Persist `.tivf` purge exclusions durably BEFORE mutating segments/memtable so a crash
-        // before `.tivf` compaction finishes can never resurrect deleted vectors (`TRA-22`).
+        // before `.tivf` compaction finishes can never resurrect deleted vectors.
         record_ivf_exclusions_durable(
             &db.config.data_dir,
             &ivf_excluded_ids,
             &HashSet::new(),
             db.config.resolved_key_ring().as_ref(),
         )?;
+        append_osp_secondary_exclusions(&db.config, &ivf_excluded_ids)?;
         let extra_links = merkle_links
             .as_ref()
             .map(|l| merkle_purge::MerkleExtraLinks {
@@ -18409,6 +19266,9 @@ impl TrajectDb {
             })?;
         let seg_removed = seg_removed + remote_removed;
 
+        let extra_lsm_ids = db
+            .eval_lsm
+            .secondary_ids_for_purge_keys(&eval_plan.tombstones, synthetic_multimodal_span_id)?;
         let has_dataset_rewrites = !eval_plan.dataset_rewrites.is_empty();
         lsm_deleted += db.eval_lsm.apply_purge_plan(eval_plan)?;
         if include_trace_linked && (lsm_deleted > 0 || has_checkpoint_ext || has_dataset_rewrites) {
@@ -18418,11 +19278,74 @@ impl TrajectDb {
             db.pending_stateless_purges.clear();
         }
 
-        let rebuild_res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
-            &mut db,
-            &ivf_excluded_ids,
-            &HashSet::new(),
-        );
+        let multimodal_ids_current = db
+            .indexes
+            .read()
+            .is_ok_and(|g| g.multimodal_synth_ids_current);
+        let (need_local_ivf_compact, rebuild_res) = if !multimodal_ids_current {
+            // Persisted secondary indexes loaded without a matching deterministic multimodal-ID
+            // stamp may contain pre-existing random-SpanId multimodal documents that targeted
+            // pruning cannot match. Rebuild once from surviving data and persist the stamp so
+            // subsequent erasures use the fast O(k) targeted prune path.
+            let res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                &mut db,
+                &ivf_excluded_ids,
+                &HashSet::new(),
+            );
+            if res.is_ok()
+                && let Ok(mut idx) = db.indexes.write()
+            {
+                idx.has_unpersisted_erasure = true;
+                if db.config.stateless_s3.is_none() && !db.config.read_only {
+                    let idx_dir = db.config.data_dir.join("indexes");
+                    let tidx_path = idx_dir.join("fulltext.tidx");
+                    let thnsw_path = idx_dir.join("vectors.thnsw");
+                    let kr = db.config.resolved_key_ring();
+                    if fs::create_dir_all(&idx_dir).is_ok()
+                        && save_secondary_fulltext_index(&idx.fulltext, &tidx_path, kr.as_ref())
+                            .is_ok()
+                        && save_secondary_vector_index(&idx.vector, &thnsw_path, kr.as_ref())
+                            .is_ok()
+                    {
+                        if idx.sketches_current {
+                            let _ = write_sketch_input_stamp(
+                                &thnsw_path,
+                                &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
+                            );
+                        }
+                        let stamped = write_multimodal_synth_id_stamp(
+                            &tidx_path,
+                            &thnsw_path,
+                            &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+                        )
+                        .is_ok();
+                        let wm_ok = write_watermark_atomic(
+                            &idx_dir.join("watermark.lsn"),
+                            &format!("{}\n", db.columnar.flushed_lsn),
+                        )
+                        .is_ok();
+                        if stamped && wm_ok {
+                            let _ = fs::remove_file(osp_secondary_exclusions_path(
+                                &db.config.data_dir,
+                            ));
+                            idx.dirty = false;
+                            idx.has_unpersisted_erasure = false;
+                        }
+                    }
+                }
+            }
+            (false, res)
+        } else {
+            match prune_secondary_indexes_for_erasure(
+                &mut db,
+                &ivf_excluded_ids,
+                &HashSet::new(),
+                &extra_lsm_ids,
+            ) {
+                Ok(need) => (need, Ok(())),
+                Err(e) => (false, Err(e)),
+            }
+        };
         // Rebuild views and record the audit event even on secondary index errors.
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         let rebuild_res = self.complete_span_erasure(&db, mem_removed + seg_removed, retry)
@@ -18468,6 +19391,12 @@ impl TrajectDb {
         if wan_feed_on {
             self.flush_wan_feed();
         }
+        let ivf_res = if need_local_ivf_compact {
+            self.compact_local_ivf_off_lock(&ivf_excluded_ids, &HashSet::new())
+        } else {
+            Ok(())
+        };
+        let rebuild_res = rebuild_res.and(ivf_res);
         self.clear_rebalance_export_snapshots();
         let audit_outcome = if rebuild_res.is_ok() { "success" } else { "partial_index_error" };
         let _ = self.audit_logger.log_event(
@@ -18677,6 +19606,7 @@ impl TrajectDb {
                 &HashSet::new(),
                 db.config.resolved_key_ring().as_ref(),
             )?;
+            append_osp_secondary_exclusions(&db.config, &ivf_excluded_ids)?;
             self.begin_span_view_rebuild(&db)?;
             let cutoff = db.wal.last_lsn();
             db.wal.sync_pending()?;
@@ -18897,13 +19827,18 @@ impl TrajectDb {
             total_deleted
         };
 
+        let mut need_local_ivf_compact = false;
         let mut rebuild_res = Ok(());
         if removed > 0 {
-            rebuild_res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
+            match prune_secondary_indexes_for_erasure(
                 &mut db,
                 &ivf_excluded_ids,
                 &ivf_excluded_traces,
-            );
+                &[],
+            ) {
+                Ok(need) => need_local_ivf_compact = need,
+                Err(e) => rebuild_res = Err(e),
+            }
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
         if wan_feed_on && (!wan_targets.is_empty() || wan_scrub_trace.is_some()) {
@@ -18925,6 +19860,10 @@ impl TrajectDb {
             self.flush_wan_feed();
         }
         erase_res?;
+        if need_local_ivf_compact {
+            let ivf_res = self.compact_local_ivf_off_lock(&ivf_excluded_ids, &ivf_excluded_traces);
+            rebuild_res = rebuild_res.and(ivf_res);
+        }
         rebuild_res?;
         Ok(removed)
     }
@@ -18977,18 +19916,32 @@ impl TrajectDb {
             soft_delete_traces_segments_inner(&mut db, &target_set, |sid| {
                 self.branches.is_segment_pinned(sid)
             })?;
+        let mut need_local_ivf_compact = false;
         let mut rebuild_res = Ok(());
         if mem_removed + seg_removed > 0 {
-            rebuild_res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
+            match prune_secondary_indexes_for_erasure(
                 &mut db,
                 &HashSet::new(),
                 &target_set,
-            );
+                &[],
+            ) {
+                Ok(need) => need_local_ivf_compact = need,
+                Err(e) => rebuild_res = Err(e),
+            }
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         self.clear_rebalance_export_snapshots();
         let removed = mem_removed + seg_removed + remote_removed;
-        self.complete_span_erasure(&db, removed, retry)?;
+        let erase_res = self.complete_span_erasure(&db, removed, retry);
+        drop(db);
+        drop(_flush_write_guard);
+        drop(_mv_erasure);
+        drop(_s3_pub);
+        erase_res?;
+        if need_local_ivf_compact {
+            let ivf_res = self.compact_local_ivf_off_lock(&HashSet::new(), &target_set);
+            rebuild_res = rebuild_res.and(ivf_res);
+        }
         rebuild_res?;
         Ok(removed)
     }
@@ -19349,11 +20302,21 @@ impl TrajectDb {
             db.pending_stateless_purges.clear();
         }
 
-        let rebuild_res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
-            &mut db,
-            &HashSet::new(),
-            &tset,
-        );
+        let (need_local_ivf_compact, rebuild_res) = if snapshot_keys.is_none() {
+            match prune_secondary_indexes_for_erasure(&mut db, &HashSet::new(), &tset, &[]) {
+                Ok(need) => (need, Ok(())),
+                Err(e) => (false, Err(e)),
+            }
+        } else {
+            (
+                false,
+                rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                    &mut db,
+                    &HashSet::new(),
+                    &tset,
+                ),
+            )
+        };
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         self.clear_rebalance_export_snapshots();
         if wan_feed_on {
@@ -19389,9 +20352,14 @@ impl TrajectDb {
         if wan_feed_on {
             self.flush_wan_feed();
         }
+        let ivf_res = if need_local_ivf_compact {
+            self.compact_local_ivf_off_lock(&HashSet::new(), &tset)
+        } else {
+            Ok(())
+        };
         erase_res?;
         stateless_score_res?;
-        rebuild_res?;
+        rebuild_res.and(ivf_res)?;
         mv_res?;
 
         let mut m = BTreeMap::new();
@@ -23301,6 +24269,13 @@ impl TrajectDb {
                         None
                     };
                     if let Some((sp, wal_bin)) = parsed_span {
+                        let durable_tomb_apply = db.use_durable_lww_tombstones();
+                        let tomb_kr = db.config.resolved_key_ring();
+                        if !durable_tomb_apply && db.durable_lww_tombstones.load(Ordering::Acquire) {
+                            let predicted_lsn = db.wal.last_lsn().saturating_add(1);
+                            db.lww_tombstones
+                                .advance_floor_lsn(predicted_lsn, tomb_kr.as_ref())?;
+                        }
                         let lsn = db.wal.append(WalRecordType::Span, &wal_bin)?;
                         // Applied rows are never reconciled against this store's other versions
                         // (followers and PITR restores both land here), so a span with any LWW
@@ -23309,17 +24284,46 @@ impl TrajectDb {
                         if span_has_lww_attr_keys(&sp)
                             || (!db.lww_read_dedup_needed.load(Ordering::Acquire)
                                 && (db.memtable_has_lww_attrs()
-                                    || !db.lww_tombstones.is_empty()
+                                    || db.has_active_lww_tombstones()
                                     || store_may_hold_lww_rows(&db.columnar)))
                         {
                             set_lww_dedup_needed_durable(&db);
                         }
-                        if span_is_deleted(&sp) && !sp.span_id.is_zero() {
-                            let ver = span_lww_version(&sp);
-                            db.lww_tombstones
-                                .entry(sp.lww_key())
-                                .and_modify(|cur| *cur = (*cur).max(ver))
-                                .or_insert(ver);
+                        let mut shadowed_by_tombstone = false;
+                        if durable_tomb_apply {
+                            if span_is_deleted(&sp) && !sp.span_id.is_zero() {
+                                let ver = span_lww_version(&sp);
+                                db.lww_tombstones.record_tombstone(
+                                    &sp.lww_key(),
+                                    ver,
+                                    lsn,
+                                    tomb_kr.as_ref(),
+                                )?;
+                            } else if !sp.span_id.is_zero() {
+                                let ver = span_lww_version(&sp);
+                                let _ = db.lww_tombstones.clear_superseded(
+                                    &sp.lww_key(),
+                                    ver,
+                                    lsn,
+                                    tomb_kr.as_ref(),
+                                )?;
+                                shadowed_by_tombstone = db
+                                    .lww_tombstones
+                                    .get(&sp.lww_key(), tomb_kr.as_ref())?
+                                    .is_some_and(|tv| ver <= tv);
+                            }
+                        } else {
+                            if span_is_deleted(&sp) && !sp.span_id.is_zero() {
+                                let ver = span_lww_version(&sp);
+                                db.legacy_lww_tombstones
+                                    .entry(sp.lww_key())
+                                    .and_modify(|cur| *cur = (*cur).max(ver))
+                                    .or_insert(ver);
+                            }
+                            if db.durable_lww_tombstones.load(Ordering::Acquire) {
+                                db.lww_tombstones
+                                    .advance_floor_lsn(lsn, tomb_kr.as_ref())?;
+                            }
                         }
                         let auto_sketch = db.config.auto_sketch_embeddings;
                         if let Ok(mut idx) = db.indexes.write() {
@@ -23330,15 +24334,37 @@ impl TrajectDb {
                                 ref mut dirty,
                                 ..
                             } = *idx;
-                            let span_complete = index_span_into_secondary(
-                                &sp,
-                                &db.merkle,
-                                fulltext,
-                                vector,
-                                auto_sketch,
-                            );
-                            if !span_complete {
-                                *fulltext_complete = false;
+                            if durable_tomb_apply {
+                                if span_is_deleted(&sp) || shadowed_by_tombstone {
+                                    vector.remove(sp.trace_id, sp.span_id);
+                                    fulltext.remove_document(sp.trace_id, sp.span_id);
+                                } else {
+                                    if vector.contains(sp.trace_id, sp.span_id) {
+                                        vector.remove(sp.trace_id, sp.span_id);
+                                        fulltext.remove_document(sp.trace_id, sp.span_id);
+                                    }
+                                    let span_complete = index_span_into_secondary(
+                                        &sp,
+                                        &db.merkle,
+                                        fulltext,
+                                        vector,
+                                        auto_sketch,
+                                    );
+                                    if !span_complete {
+                                        *fulltext_complete = false;
+                                    }
+                                }
+                            } else {
+                                let span_complete = index_span_into_secondary(
+                                    &sp,
+                                    &db.merkle,
+                                    fulltext,
+                                    vector,
+                                    auto_sketch,
+                                );
+                                if !span_complete {
+                                    *fulltext_complete = false;
+                                }
                             }
                             *dirty = true;
                         }
@@ -24162,7 +25188,7 @@ impl TrajectDb {
             MerkleDagStore::stage_lww_reclaim_journals(&src, &stage)?;
             if pitr_base_lsn.is_some() {
                 let base_root = src.join("pitr_base");
-                for subdir in ["segments", "eval_lsm"] {
+                for subdir in ["segments", "eval_lsm", LWW_TOMBSTONE_DIR] {
                     let src_sub = base_root.join(subdir);
                     if src_sub.try_exists()? {
                         let dst_sub = stage.join(subdir);
@@ -24177,6 +25203,15 @@ impl TrajectDb {
                 }
             }
             let mut cfg = DbConfig::new(&stage);
+            let src_thnsw = src.join("indexes").join("vectors.thnsw");
+            if src_thnsw.exists()
+                && let Ok(src_vec) = load_secondary_vector_index(
+                    &src_thnsw,
+                    key_ring.as_ref().filter(|kr| kr.has_master_key()),
+                )
+            {
+                cfg.vector_dim = src_vec.dim();
+            }
             cfg.key_ring = key_ring;
             let restored_db = Self::open(cfg)?;
             let expected = entries.len();
@@ -25179,6 +26214,250 @@ impl TrajectDb {
         install_res
     }
 
+    /// Compact a local `.tivf` index outside `inner.write()` and `memtable_flush_gate` so
+    /// concurrent ingests never wait on k-means or file rewrites, while still completing physical
+    /// compaction, journal pruning, empty-index removal, and I/O error reporting before the
+    /// erasure call returns.
+    fn compact_local_ivf_off_lock(
+        &self,
+        erased_ids: &HashSet<[u8; 24]>,
+        erased_traces: &HashSet<TraceId>,
+    ) -> Result<()> {
+        const MAX_ATTEMPTS: usize = 16;
+        let _tde = self
+            .tde_transition_lock
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        for _attempt in 0..MAX_ATTEMPTS {
+            let (data_dir, prev_ivf, excluded_ids, excluded_traces, before_fp, capture) = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if db.config.read_only {
+                    return Ok(());
+                }
+                let Some(ivf) = db
+                    .indexes
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                    .ivf_vector
+                    .clone()
+                else {
+                    return Ok(());
+                };
+                if ivf.summary().is_remote {
+                    return Ok(());
+                }
+                let data_dir = db.config.data_dir.clone();
+                let active_kr = db.config.resolved_key_ring();
+                let tivf_path = data_dir.join("indexes").join("vectors.tivf");
+                let before_fp = IvfVectorIndex::file_fingerprint(&tivf_path).ok();
+                let journal = load_ivf_exclusions(&data_dir, active_kr.as_ref())?;
+                let mut excluded_ids = erased_ids.clone();
+                let mut excluded_traces = erased_traces.clone();
+                if journal.applied_fp.is_none() || journal.applied_fp != before_fp {
+                    excluded_ids.extend(journal.excluded_ids);
+                    excluded_traces.extend(journal.excluded_traces);
+                }
+                db.for_each_active_lww_tombstone_key(active_kr.as_ref(), |k, _| {
+                    excluded_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                })?;
+                let capture = IvfBuildCapture::begin(&data_dir);
+                (
+                    data_dir,
+                    ivf,
+                    excluded_ids,
+                    excluded_traces,
+                    before_fp,
+                    capture,
+                )
+            };
+
+            let idx_dir = data_dir.join("indexes");
+            let tivf_path = idx_dir.join("vectors.tivf");
+            let tmp_tivf_path = idx_dir.join(format!(
+                "vectors.tivf.compact.{}.{}.tmp",
+                std::process::id(),
+                SpanId::new_random().to_hex()
+            ));
+
+            let compact_res = prev_ivf.compact_excluding_ids_and_traces(
+                &excluded_ids,
+                &excluded_traces,
+                &tmp_tivf_path,
+            );
+
+            // Brief `inner.write()` only for the atomic rename / unlink / pointer swap.
+            let db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let current_ivf = db
+                .indexes
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .ivf_vector
+                .clone();
+            let current_fp = IvfVectorIndex::file_fingerprint(&tivf_path).ok();
+            let same_index = current_ivf
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &prev_ivf))
+                && current_fp == before_fp;
+
+            if !same_index {
+                let _ = fs::remove_file(&tmp_tivf_path);
+                drop(db);
+                continue;
+            }
+
+            let raced = capture.take();
+            let journal_kr = db.config.resolved_key_ring();
+            let (prev_cov, prev_built_lsn) = before_fp
+                .map(|fp| load_ivf_coverage_with_lsn(&data_dir, fp))
+                .unwrap_or_else(|| (HashSet::new(), 0));
+
+            match compact_res {
+                Ok(Some(None)) => {
+                    if raced.is_empty()
+                        && let Some(fp) = current_fp
+                    {
+                        let _ = mark_ivf_exclusions_applied(&data_dir, fp, journal_kr.as_ref());
+                    }
+                    return Ok(());
+                }
+                Ok(Some(Some(mut rebuilt))) => {
+                    if !raced.is_empty() {
+                        rebuilt.mark_deleted_packed(&raced.ids);
+                        rebuilt.mark_deleted_traces(&raced.traces);
+                        let mut pending = load_ivf_exclusions(&data_dir, journal_kr.as_ref())?;
+                        pending.excluded_ids.extend(raced.ids.iter().copied());
+                        pending.excluded_traces.extend(raced.traces.iter().copied());
+                        pending.applied_fp = None;
+                        save_ivf_exclusions_atomic(&data_dir, &pending, journal_kr.as_ref())?;
+                    }
+                    if let Err(e) = rebuilt.publish_staged(&tivf_path) {
+                        let _ = fs::remove_file(&tmp_tivf_path);
+                        return Err(e);
+                    }
+                    let _ = crate::storage::kernel_io::sync_dir(&idx_dir);
+                    let mut stale_res = Ok(());
+                    if let Ok(fp) = IvfVectorIndex::file_fingerprint(&tivf_path) {
+                        if raced.is_empty() {
+                            let _ = mark_ivf_exclusions_applied(&data_dir, fp, journal_kr.as_ref());
+                        } else {
+                            let raced_journal = IvfExclusionJournal {
+                                applied_fp: None,
+                                excluded_ids: raced.ids,
+                                excluded_traces: raced.traces,
+                            };
+                            let _ = save_ivf_exclusions_atomic(
+                                &data_dir,
+                                &raced_journal,
+                                journal_kr.as_ref(),
+                            );
+                        }
+                        if rebuilt.has_stale_centroids() {
+                            stale_res = save_ivf_centroids_stale(&data_dir, fp);
+                        } else {
+                            let _ = clear_ivf_centroids_stale(&data_dir);
+                        }
+                        if !prev_cov.is_empty() || prev_built_lsn > 0 {
+                            let _ = save_ivf_coverage_with_lsn(
+                                &data_dir,
+                                fp,
+                                &prev_cov,
+                                prev_built_lsn,
+                            );
+                        }
+                    }
+                    let rebuilt_arc = Arc::new(rebuilt);
+                    if let Ok(mut idx) = db.indexes.write() {
+                        idx.ivf_vector = Some(rebuilt_arc);
+                        let carried_delta = std::mem::take(&mut idx.ivf_delta);
+                        let carried_vectors = std::mem::take(&mut idx.ivf_delta_vectors);
+                        let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
+                        let (kept_delta, kept_vectors) = ivf_delta::retain_after_rebuild(
+                            carried_delta,
+                            carried_vectors,
+                            erased_ids,
+                            erased_traces,
+                            idx.ivf_vector.as_deref(),
+                            &idx.vector,
+                            false,
+                        );
+                        ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
+                        idx.ivf_delta = kept_delta;
+                        idx.ivf_delta_vectors = kept_vectors;
+                        idx.ivf_delta_tenants = carried_tenants;
+                    }
+                    db.data_generation.fetch_add(1, Ordering::Relaxed);
+                    return stale_res;
+                }
+                Ok(None) => {
+                    if let Err(e) = fs::remove_file(&tivf_path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(DbError::Io(e));
+                    }
+                    let _ = crate::storage::kernel_io::sync_dir(&idx_dir);
+                    if raced.is_empty() {
+                        let _ = clear_ivf_exclusions(&data_dir);
+                    } else {
+                        let raced_journal = IvfExclusionJournal {
+                            applied_fp: None,
+                            excluded_ids: raced.ids,
+                            excluded_traces: raced.traces,
+                        };
+                        let _ = save_ivf_exclusions_atomic(
+                            &data_dir,
+                            &raced_journal,
+                            journal_kr.as_ref(),
+                        );
+                    }
+                    let _ = clear_ivf_coverage(&data_dir);
+                    let _ = clear_ivf_centroids_stale(&data_dir);
+                    if let Ok(mut idx) = db.indexes.write() {
+                        idx.ivf_vector = None;
+                        idx.ivf_covered_segments.clear();
+                        let carried_delta = std::mem::take(&mut idx.ivf_delta);
+                        let carried_vectors = std::mem::take(&mut idx.ivf_delta_vectors);
+                        let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
+                        let (kept_delta, kept_vectors) = ivf_delta::retain_after_rebuild(
+                            carried_delta,
+                            carried_vectors,
+                            erased_ids,
+                            erased_traces,
+                            None,
+                            &idx.vector,
+                            false,
+                        );
+                        ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
+                        idx.ivf_delta = kept_delta;
+                        idx.ivf_delta_vectors = kept_vectors;
+                        idx.ivf_delta_tenants = carried_tenants;
+                    }
+                    db.data_generation.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_tivf_path);
+                    if matches!(e, DbError::Corruption(_)) {
+                        let _ = fs::remove_file(&tivf_path);
+                        note_ivf_dropped(&data_dir, IVF_REASON_CORRUPT);
+                        if let Ok(mut idx) = db.indexes.write() {
+                            idx.ivf_vector = None;
+                            idx.ivf_covered_segments.clear();
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Attach a stateless Cold S3/GCS `.tivf` IVF-RaBitQ vector index using only 2 tiny Range GETs.
     ///
     /// A writer first persists a descriptor of the index (`indexes/remote_tivf.json`: object key,
@@ -25243,11 +26522,9 @@ impl TrajectDb {
         let mut masked_ids = journal.excluded_ids;
         masked_ids.extend(remote_journal.excluded_ids);
         masked_ids.extend(raced.ids);
-        masked_ids.extend(
-            db.lww_tombstones
-                .keys()
-                .map(|k| pack_ivf_id(k.trace_id, k.span_id)),
-        );
+        db.for_each_active_lww_tombstone_key(db_key_ring.as_ref(), |k, _| {
+            masked_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+        })?;
         let mut masked_traces = journal.excluded_traces;
         masked_traces.extend(remote_journal.excluded_traces);
         masked_traces.extend(raced.traces);
@@ -25485,6 +26762,11 @@ impl TrajectDb {
         k: usize,
         tenant_id: Option<&str>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+        if query_vec.iter().any(|x| !x.is_finite()) {
+            return Err(DbError::InvalidArgument(
+                "query vector contains non-finite (NaN/Inf) element".into(),
+            ));
+        }
         self.vector_index_fallback_total
             .fetch_add(1, Ordering::Relaxed);
         // Fail-closed on tenant-filtered HNSW fallback: never return unfiltered HNSW
@@ -28795,7 +30077,7 @@ impl TrajectDb {
                 }
                 if mounted_new
                     && (db.memtable_has_lww_attrs()
-                        || !db.lww_tombstones.is_empty()
+                        || db.has_active_lww_tombstones()
                         || store_may_hold_lww_rows(&db.columnar))
                 {
                     set_lww_dedup_needed_durable(&db);
@@ -29274,7 +30556,8 @@ impl TrajectDb {
                 let is_mutable_active = active_pak.as_deref() == Some(fname.as_str())
                     || fname.ends_with(".tidx")
                     || fname.ends_with(".thnsw")
-                    || fname == SKETCH_INPUT_STAMP_FILE;
+                    || fname == SKETCH_INPUT_STAMP_FILE
+                    || fname == MULTIMODAL_SYNTH_ID_STAMP_FILE;
                 data_files.push((key, p, is_mutable_active));
             }
         }
@@ -30317,7 +31600,12 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
-    /// Import materialized shard rows without re-estimating historical costs.
+    /// Import materialized shard rows without re-estimating historical costs, running at the
+    /// caller's current apply level. Standalone, rebalancer, and level-2
+    /// `/api/v1/internal/shard/import` callers therefore consult and update the durable LWW
+    /// tombstone store normally, while the two Multi-Raft snapshot install call sites enter a
+    /// level-1 `ApplyLevelScope` so pre-adoption level-1 tombstone rows in a snapshot never seed
+    /// the durable store (durable tombstones are reconciled explicitly from snapshot metadata).
     pub(crate) fn import_stored_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
         let (live_ids, _) = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow)?;
         Ok(live_ids)
@@ -30826,18 +32114,24 @@ impl TrajectDb {
             let mut spans_to_commit: Vec<Span> = always_insert;
             let mut live_ids: Vec<(TraceId, SpanId)> = Vec::new();
             let mut tombstones_to_record: Vec<(SpanLwwKey, u64)> = Vec::new();
-            let mut resurrected_live_keys: Vec<SpanLwwKey> = Vec::new();
+            let mut resurrected_live_keys: Vec<(SpanLwwKey, u64)> = Vec::new();
             let mut applied_versions: Vec<(SpanLwwKey, u64)> = Vec::new();
-            let existing_tombstones: HashMap<SpanLwwKey, u64> = self
-                .inner
-                .read()
-                .map(|db| {
+            let existing_tombstones: HashMap<SpanLwwKey, u64> = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if db.use_durable_lww_tombstones() {
+                    let kr = db.config.resolved_key_ring();
+                    db.lww_tombstones
+                        .lookup_many(batch_winners.keys(), kr.as_ref())?
+                } else {
                     batch_winners
                         .keys()
-                        .filter_map(|k| db.lww_tombstones.get(k).map(|&v| (k.clone(), v)))
+                        .filter_map(|k| db.legacy_lww_tombstones.get(k).map(|&v| (k.clone(), v)))
                         .collect()
-                })
-                .unwrap_or_default();
+                }
+            };
             for sp in spans_to_commit.iter_mut() {
                 if sp.trace_id.is_zero() {
                     sp.trace_id = TraceId::new_random();
@@ -30896,7 +32190,7 @@ impl TrajectDb {
                         .is_none_or(|&t_ver| in_ver > t_ver)
                 {
                     if existing_tombstones.contains_key(&key) {
-                        resurrected_live_keys.push(key.clone());
+                        resurrected_live_keys.push((key.clone(), in_ver));
                     }
                     applied_versions.push((key, in_ver));
                     live_ids.push((sp.trace_id, sp.span_id));
@@ -31062,14 +32356,24 @@ impl TrajectDb {
             if (!tombstones_to_record.is_empty() || !resurrected_live_keys.is_empty())
                 && let Ok(mut db) = self.inner.write()
             {
-                for k in resurrected_live_keys {
-                    db.lww_tombstones.remove(&k);
-                }
-                for (k, v) in tombstones_to_record {
-                    db.lww_tombstones
-                        .entry(k)
-                        .and_modify(|cur| *cur = (*cur).max(v))
-                        .or_insert(v);
+                if db.use_durable_lww_tombstones() {
+                    let kr = db.config.resolved_key_ring();
+                    for (k, v) in resurrected_live_keys {
+                        let _ = db.lww_tombstones.clear_superseded(&k, v, 0, kr.as_ref());
+                    }
+                    for (k, v) in tombstones_to_record {
+                        let _ = db.lww_tombstones.record_tombstone(&k, v, 0, kr.as_ref());
+                    }
+                } else {
+                    for (k, _) in resurrected_live_keys {
+                        db.legacy_lww_tombstones.remove(&k);
+                    }
+                    for (k, v) in tombstones_to_record {
+                        db.legacy_lww_tombstones
+                            .entry(k)
+                            .and_modify(|cur| *cur = (*cur).max(v))
+                            .or_insert(v);
+                    }
                 }
             }
             return Ok(LwwIngestOutcome {
@@ -31129,10 +32433,14 @@ impl TrajectDb {
                 self.wait_bg_flush_done()?;
                 continue;
             }
-            for key in batch_winners.keys() {
-                if let Some(&t_ver) = db.lww_tombstones.get(key) {
+            if db.use_durable_lww_tombstones() {
+                let tomb_kr = db.config.resolved_key_ring();
+                let found_tombstones = db
+                    .lww_tombstones
+                    .lookup_many(batch_winners.keys(), tomb_kr.as_ref())?;
+                for (key, t_ver) in found_tombstones {
                     existing_state.insert(
-                        key.clone(),
+                        key,
                         ExistingSpanState {
                             max_ver: t_ver,
                             is_tombstoned_only: true,
@@ -31143,6 +32451,23 @@ impl TrajectDb {
                             stored_stamp: None,
                         },
                     );
+                }
+            } else {
+                for key in batch_winners.keys() {
+                    if let Some(&t_ver) = db.legacy_lww_tombstones.get(key) {
+                        existing_state.insert(
+                            key.clone(),
+                            ExistingSpanState {
+                                max_ver: t_ver,
+                                is_tombstoned_only: true,
+                                in_memtable: false,
+                                local_seg_rows: Vec::new(),
+                                cold_seg_ids: HashSet::new(),
+                                existing_refs: Vec::new(),
+                                stored_stamp: None,
+                            },
+                        );
+                    }
                 }
             }
             let matched_mem_spans = db.span_memtable.active_matching_id_pairs(&batch_id_pairs);
@@ -31744,6 +33069,21 @@ impl TrajectDb {
                     }
                 }
                 let encoded_tombs: Vec<Vec<u8>> = tomb_spans.iter().map(Span::encode_bin).collect();
+                // Crash-safety ordering for level-1 deletes while durable tombstones are active:
+                // advance and checkpoint the durable floor LSN past the WAL LSNs about to be
+                // appended BEFORE writing the WAL frames so even a crash immediately after WAL
+                // sync (e.g. `lww_after_wal_before_delete`) never replays level-1 tombstones into
+                // the durable level-2 store on reopen.
+                if !db.use_durable_lww_tombstones()
+                    && db.durable_lww_tombstones.load(Ordering::Acquire)
+                    && !encoded_tombs.is_empty()
+                {
+                    let predicted_max_lsn =
+                        db.wal.last_lsn().saturating_add(encoded_tombs.len() as u64);
+                    let tomb_kr = db.config.resolved_key_ring();
+                    db.lww_tombstones
+                        .advance_floor_lsn(predicted_max_lsn, tomb_kr.as_ref())?;
+                }
                 // Crash-safety ordering (P1-1), as in `ingest_spans_internal`: the forced fsync
                 // below also makes this call's Phase 5a frames durable, so fsync dirty local
                 // Merkle files first, whatever `WriteAheadLog::will_sync_on_batch` reports.
@@ -31870,6 +33210,15 @@ impl TrajectDb {
                         for (tomb_sp, lsn, len) in logged_tombstones.drain(..) {
                             db.span_memtable.insert_one(tomb_sp, lsn, len);
                         }
+                        if !db.use_durable_lww_tombstones()
+                            && db.durable_lww_tombstones.load(Ordering::Acquire)
+                        {
+                            let tomb_lsn = db.wal.last_lsn();
+                            let tomb_kr = db.config.resolved_key_ring();
+                            let _ = db
+                                .lww_tombstones
+                                .advance_floor_lsn(tomb_lsn, tomb_kr.as_ref());
+                        }
                         db.data_generation.fetch_add(1, Ordering::Relaxed);
                         drop(db);
                         self.feed_lww_tombstones_to_views(&winning_tombstones);
@@ -31917,6 +33266,15 @@ impl TrajectDb {
                         for (tomb_sp, lsn, len) in logged_tombstones.drain(..) {
                             db.span_memtable.insert_one(tomb_sp, lsn, len);
                         }
+                        if !db.use_durable_lww_tombstones()
+                            && db.durable_lww_tombstones.load(Ordering::Acquire)
+                        {
+                            let tomb_lsn = db.wal.last_lsn();
+                            let tomb_kr = db.config.resolved_key_ring();
+                            let _ = db
+                                .lww_tombstones
+                                .advance_floor_lsn(tomb_lsn, tomb_kr.as_ref());
+                        }
                         set_lww_dedup_needed_durable(&db);
                         db.data_generation.fetch_add(1, Ordering::Relaxed);
                         drop(db);
@@ -31939,30 +33297,45 @@ impl TrajectDb {
                 set_lww_dedup_needed_durable(&db);
             }
 
-            // Update bounded in-memory LWW tombstone watermark table strictly AFTER memtable
+            // Update durable, unbounded LWW tombstone watermark store strictly AFTER memtable
             // flush, `.tdv` deletes, cold segment purges, and WAL tombstone persistence ALL
             // succeeded so transient Phase 5b errors NEVER poison `db.lww_tombstones` (`[T0-3]`)!
             // A delete or purge that failed after the tombstones were logged returned above.
-            for key in live_updates_to_prune.keys() {
-                db.lww_tombstones.remove(key);
+            if db.use_durable_lww_tombstones() {
+                let tomb_lsn = db.wal.last_lsn();
+                let tomb_kr = db.config.resolved_key_ring();
+                if !live_updates_to_prune.is_empty() || !tombstones_to_apply.is_empty() {
+                    let _ = db.lww_tombstones.apply_batch(
+                        live_updates_to_prune.iter().map(|(k, &v)| (k, v)),
+                        tombstones_to_apply.iter().map(|(k, &v)| (k, v)),
+                        tomb_lsn,
+                        tomb_kr.as_ref(),
+                    )?;
+                }
+            } else {
+                for key in live_updates_to_prune.keys() {
+                    db.legacy_lww_tombstones.remove(key);
+                }
+                for (key, &ver) in &tombstones_to_apply {
+                    db.record_legacy_lww_tombstone_capped(key.clone(), ver);
+                }
+                // If durable mode is already active on this store (e.g., applying a level-1
+                // entry after reopen at level 2 or before an inherited adopt entry), advance and
+                // checkpoint the durable floor LSN past this batch's WAL frames so a restart
+                // never replays level-1 deletes into the durable store.
+                if db.durable_lww_tombstones.load(Ordering::Acquire)
+                    && (!tombstones_to_apply.is_empty() || !live_updates_to_prune.is_empty())
+                {
+                    let tomb_lsn = db.wal.last_lsn();
+                    let tomb_kr = db.config.resolved_key_ring();
+                    db.lww_tombstones
+                        .advance_floor_lsn(tomb_lsn, tomb_kr.as_ref())?;
+                }
             }
             if !superseded_merkle_refs.is_empty()
                 && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_merkle_refs)
             {
                 eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
-            }
-            for (key, &ver) in &tombstones_to_apply {
-                if db.lww_tombstones.len() >= 100_000 && !db.lww_tombstones.contains_key(key) {
-                    let drop_keys: Vec<SpanLwwKey> =
-                        db.lww_tombstones.keys().take(10_000).cloned().collect();
-                    for dk in drop_keys {
-                        db.lww_tombstones.remove(&dk);
-                    }
-                }
-                db.lww_tombstones
-                    .entry(key.clone())
-                    .and_modify(|cur| *cur = (*cur).max(ver))
-                    .or_insert(ver);
             }
 
             let mut need_indexer_sync = false;
@@ -33183,6 +34556,12 @@ fn flush_local_data(
     }
     db.merkle.sync_local_only()?;
     let target_lsn = db.wal.last_lsn();
+    // Checkpoint LWW tombstones strictly BEFORE committing any segment so `flushed_lsn`
+    // never advances ahead of durable tombstones.
+    if db.use_durable_lww_tombstones() {
+        let tomb_kr = db.config.resolved_key_ring();
+        db.lww_tombstones.checkpoint(tomb_kr.as_ref(), false)?;
+    }
 
     if !db.span_memtable.active_is_empty() {
         // Do not publish a segment watermark ahead of unsynced WAL bytes.
@@ -33279,12 +34658,32 @@ fn flush_local_data(
                 &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
             );
         }
+        if idx.multimodal_synth_ids_current {
+            let _ = write_multimodal_synth_id_stamp(
+                &idx_dir.join("fulltext.tidx"),
+                &idx_dir.join("vectors.thnsw"),
+                &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+            );
+        }
         let wm_final = idx_dir.join("watermark.lsn");
         write_watermark_atomic(
             &wm_final,
             &format!("{}\n", db.columnar.flushed_lsn.max(target_lsn)),
         )?;
+        let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
         idx.dirty = false;
+        idx.has_unpersisted_erasure = false;
+    } else if !include_secondary_indexes
+        && db.config.stateless_s3.is_none()
+        && let Ok(mut idx) = db.indexes.write()
+        && idx.has_unpersisted_erasure
+    {
+        let idx_dir = db.config.data_dir.join("indexes");
+        let _ = fs::remove_file(idx_dir.join("vectors.thnsw"));
+        let _ = fs::remove_file(idx_dir.join("fulltext.tidx"));
+        let _ = fs::remove_file(idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE));
+        let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
+        idx.has_unpersisted_erasure = false;
     }
 
     Ok((target_lsn, lsm_flushed))
@@ -33302,7 +34701,7 @@ fn snapshot_pitr_base_locked(data_dir: &Path, base_lsn: u64) -> Result<()> {
     let stage = data_dir.join(format!(".pitr_base.tmp.{}", SpanId::new_random().to_hex()));
     fs::create_dir_all(&stage)?;
     let res: Result<()> = (|| {
-        for subdir in ["segments", "eval_lsm"] {
+        for subdir in ["segments", "eval_lsm", LWW_TOMBSTONE_DIR] {
             let src_sub = data_dir.join(subdir);
             if !src_sub.try_exists()? {
                 continue;
@@ -33937,6 +35336,49 @@ fn store_may_hold_lww_rows(columnar: &ColumnarStore) -> bool {
         .segments
         .iter()
         .any(|seg| segment_may_hold_lww_rows(seg))
+}
+
+const LWW_TOMBSTONES_LEGACY_LEVEL_MARKER: &str = "lww_tombstones_legacy_level";
+
+/// Returns `true` when `storage_root` belongs to a Multi-Raft replica operating below
+/// `LEVEL_DURABLE_LWW_TOMBSTONES` (either recorded via `LWW_TOMBSTONES_LEGACY_LEVEL_MARKER` or
+/// detected from a co-located `<storage_root>/multi_raft/shard_*/apply_level.state`).
+fn detect_legacy_multi_raft_level_at_open(storage_root: &Path) -> bool {
+    if storage_root
+        .join(LWW_TOMBSTONES_LEGACY_LEVEL_MARKER)
+        .exists()
+    {
+        return true;
+    }
+    let mr_dir = storage_root.join("multi_raft");
+    let Ok(entries) = fs::read_dir(&mr_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_shard_dir = path.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("shard_"));
+        if !is_shard_dir {
+            continue;
+        }
+        let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+        match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+            Ok(Some(level))
+                if level < crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES =>
+            {
+                return true;
+            }
+            Ok(None) => {
+                // Pre-apply-level shard directory (unstamped = level 1).
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Durably write an LWW marker file: write and fsync the file through one handle, then fsync the
@@ -35096,7 +36538,8 @@ fn load_trace_spans_from_stores(
     columnar: &ColumnarStore,
     mem_spans: &[Arc<Span>],
     trace_id: &TraceId,
-    lww_tombstones: Option<&HashMap<SpanLwwKey, u64>>,
+    durable_tombs: Option<(&LwwTombstoneStore, Option<&KeyRing>)>,
+    legacy_tombs: Option<&HashMap<SpanLwwKey, u64>>,
 ) -> Result<Vec<Span>> {
     let mut map: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
     let mut rank = 0usize;
@@ -35128,11 +36571,25 @@ fn load_trace_spans_from_stores(
             consider((**sp).clone());
         }
     }
+    let durable_resolved: HashMap<SpanLwwKey, u64> =
+        if let Some((store, kr)) = durable_tombs
+            && !store.is_empty()
+        {
+            let live_keys: Vec<SpanLwwKey> = map
+                .iter()
+                .filter(|(k, (_, del, _, _))| !*del && !k.span_id.is_zero())
+                .map(|(k, _)| k.clone())
+                .collect();
+            store.lookup_many(live_keys.iter(), kr)?
+        } else {
+            HashMap::new()
+        };
     Ok(map
         .into_iter()
         .filter(|(k, (ver, del, _, _))| {
             !*del
-                && lww_tombstones
+                && durable_resolved.get(k).is_none_or(|&tv| *ver > tv)
+                && legacy_tombs
                     .and_then(|t| t.get(k))
                     .is_none_or(|&tv| *ver > tv)
         })
@@ -35150,13 +36607,15 @@ struct UserTraceLinks {
 /// one live/erased span on it and no other user holds a live span on that trace (span-less
 /// traces never become exclusive, and another user's Eval row that merely mentions a trace ID
 /// does not block erasing the sole span owner's trace-linked rows).
+#[allow(clippy::too_many_arguments)]
 fn resolve_user_trace_links_from_stores(
     columnar: &ColumnarStore,
     target: SpanUserMatch<'_>,
     erased_ids: &HashSet<[u8; 24]>,
     mem_spans: &[Arc<Span>],
     lww_dedup: bool,
-    lww_tombstones: Option<&HashMap<SpanLwwKey, u64>>,
+    durable_tombs: Option<(&LwwTombstoneStore, Option<&KeyRing>)>,
+    legacy_tombs: Option<&HashMap<SpanLwwKey, u64>>,
 ) -> Result<UserTraceLinks> {
     let mut candidate_traces: HashSet<TraceId> = HashSet::new();
     let mut erased_spans = HashSet::with_capacity(erased_ids.len());
@@ -35183,7 +36642,13 @@ fn resolve_user_trace_links_from_stores(
             .copied()
             .collect();
         for tid in non_exclusive {
-            let live = load_trace_spans_from_stores(columnar, mem_spans, &tid, lww_tombstones)?;
+            let live = load_trace_spans_from_stores(
+                columnar,
+                mem_spans,
+                &tid,
+                durable_tombs,
+                legacy_tombs,
+            )?;
             if lww_dedup && !live.is_empty() && live.iter().all(|sp| target.matches(sp)) {
                 exclusive_traces.insert(tid);
                 continue;
@@ -35754,6 +37219,47 @@ fn restore_ivf_exclusions_snapshot(
     local_res.and(remote_res)
 }
 
+const OSP_SECONDARY_EXCLUSIONS_FILE: &str = "osp_secondary_exclusions.bin";
+const OSP_SECONDARY_EXCLUSIONS_AAD: &[u8] = b"trajectdb:osp_secondary_exclusions:v1";
+
+fn osp_secondary_exclusions_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("indexes").join(OSP_SECONDARY_EXCLUSIONS_FILE)
+}
+
+fn load_osp_secondary_exclusions(
+    data_dir: &Path,
+    key_ring: Option<&KeyRing>,
+) -> Result<HashSet<[u8; 24]>> {
+    let journal = load_ivf_exclusions_file(
+        &osp_secondary_exclusions_path(data_dir),
+        OSP_SECONDARY_EXCLUSIONS_AAD,
+        key_ring,
+    )?;
+    Ok(journal.excluded_ids)
+}
+
+fn append_osp_secondary_exclusions(
+    config: &DbConfig,
+    add_ids: &HashSet<[u8; 24]>,
+) -> Result<()> {
+    if !config.object_store_primary || add_ids.is_empty() {
+        return Ok(());
+    }
+    let kr = config.resolved_key_ring();
+    let path = osp_secondary_exclusions_path(&config.data_dir);
+    let mut journal = load_ivf_exclusions_file(&path, OSP_SECONDARY_EXCLUSIONS_AAD, kr.as_ref())?;
+    journal.excluded_ids.extend(add_ids.iter().copied());
+    journal.excluded_traces.clear();
+    journal.applied_fp = None;
+    save_ivf_exclusions_file(
+        &config.data_dir,
+        &path,
+        OSP_SECONDARY_EXCLUSIONS_AAD,
+        &journal,
+        kr.as_ref(),
+    )
+}
+
 fn record_ivf_exclusions_durable(
     data_dir: &Path,
     add_ids: &HashSet<[u8; 24]>,
@@ -36180,6 +37686,59 @@ fn clear_ivf_exclusions(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ivf_centroids_stale_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("indexes").join("ivf_centroids_stale.fp")
+}
+
+pub(super) fn load_ivf_centroids_stale(data_dir: &Path, expected_fp: [u8; 32]) -> bool {
+    fs::read(ivf_centroids_stale_path(data_dir))
+        .ok()
+        .is_some_and(|b| b.len() == 32 && b.as_slice() == expected_fp)
+}
+
+pub(super) fn save_ivf_centroids_stale(data_dir: &Path, fp: [u8; 32]) -> Result<()> {
+    static STALE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let path = ivf_centroids_stale_path(data_dir);
+    let parent = path.parent().ok_or_else(|| {
+        DbError::Storage(format!(
+            "ivf_centroids_stale path has no parent: {}",
+            path.display()
+        ))
+    })?;
+    fs::create_dir_all(parent)?;
+    let seq = STALE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        "ivf_centroids_stale.fp.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&fp)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(DbError::Io(e));
+    }
+    let _ = crate::storage::kernel_io::sync_dir(parent);
+    Ok(())
+}
+
+pub(super) fn clear_ivf_centroids_stale(data_dir: &Path) -> Result<()> {
+    let path = ivf_centroids_stale_path(data_dir);
+    if path.exists() {
+        fs::remove_file(&path)?;
+        if let Some(parent) = path.parent() {
+            let _ = crate::storage::kernel_io::sync_dir(parent);
+        }
+    }
+    Ok(())
+}
+
 /// Shared `.tivf` reconciliation helper used by BOTH `rebuild_secondary_indexes_inner` and the
 /// `TrajectDb::open` crash/reopen path (`TRA-22`).
 ///
@@ -36270,6 +37829,11 @@ fn reconcile_ivf_index_excluding(
                 && let Ok(fp) = IvfVectorIndex::file_fingerprint(&tivf_path)
             {
                 let _ = mark_ivf_exclusions_applied(data_dir, fp, key_ring);
+                if rebuilt.has_stale_centroids() {
+                    save_ivf_centroids_stale(data_dir, fp)?;
+                } else {
+                    let _ = clear_ivf_centroids_stale(data_dir);
+                }
                 if !prev_cov.is_empty() || prev_built_lsn > 0 {
                     let _ = save_ivf_coverage_with_lsn(data_dir, fp, &prev_cov, prev_built_lsn);
                 }
@@ -36279,6 +37843,7 @@ fn reconcile_ivf_index_excluding(
         Ok(None) => {
             let _ = clear_ivf_exclusions(data_dir);
             let _ = clear_ivf_coverage(data_dir);
+            let _ = clear_ivf_centroids_stale(data_dir);
             Ok(None)
         }
         Err(e) => {
@@ -36290,9 +37855,535 @@ fn reconcile_ivf_index_excluding(
     }
 }
 
+mod lww_tombstones;
 mod secondary_rebuild;
 mod maintenance;
 mod ivf_delta;
+
+pub(crate) use lww_tombstones::{
+    LWW_TOMBSTONE_DIR, LWW_TOMBSTONE_MANIFEST, LwwTombstoneSnapshot, LwwTombstoneStore,
+};
+
+/// Version of the deterministic synthetic `SpanId` rule ([`synthetic_multimodal_span_id`]) used
+/// to key span-less multimodal records in BM25 and HNSW secondary indexes.
+const MULTIMODAL_SYNTH_ID_VERSION: u32 = 1;
+
+/// File beside `fulltext.tidx` and `vectors.thnsw` that records that both persisted secondary
+/// indexes were built with deterministic synthetic multimodal `SpanId`s, bound to both files'
+/// fingerprints. Older releases (which used random `SpanId`s) do not write this stamp, and
+/// rolling back to an older release invalidates the fingerprints automatically.
+const MULTIMODAL_SYNTH_ID_STAMP_FILE: &str = "multimodal_synth_ids.version";
+
+fn multimodal_synth_id_stamp(tidx: &Path, thnsw: &Path) -> Result<String> {
+    let ft_fp = IvfVectorIndex::file_fingerprint(tidx)?;
+    let vec_fp = IvfVectorIndex::file_fingerprint(thnsw)?;
+    Ok(format!(
+        "{MULTIMODAL_SYNTH_ID_VERSION} {} {}\n",
+        Hash256(ft_fp).to_hex(),
+        Hash256(vec_fp).to_hex(),
+    ))
+}
+
+fn multimodal_synth_id_stamp_matches(tidx: &Path, thnsw: &Path, stamp: &Path) -> bool {
+    let Ok(found) = fs::read_to_string(stamp) else {
+        return false;
+    };
+    multimodal_synth_id_stamp(tidx, thnsw).is_ok_and(|want| found == want)
+}
+
+fn write_multimodal_synth_id_stamp(tidx: &Path, thnsw: &Path, stamp: &Path) -> Result<()> {
+    write_watermark_atomic(stamp, &multimodal_synth_id_stamp(tidx, thnsw)?)
+}
+
+/// Re-index any surviving `eval_lsm` multimodal records (`MediaAsset`, `ComputerAction`,
+/// `VoiceTurn`, `MediaTrack` chunks) whose trace was removed via `excluded_traces` or whose
+/// effective `(trace_id, span_id)` was removed via `removed_pairs`, matching the deterministic
+/// keying and text/vector rules of [`index_multimodal_docs_into_secondary`].
+fn reindex_surviving_multimodal_for_pruned_secondary(
+    eval_lsm: &EvalLsmStore,
+    excluded_traces: &HashSet<TraceId>,
+    removed_pairs: &HashSet<(TraceId, SpanId)>,
+    fulltext: &mut FullTextIndex,
+    vector: &mut HnswIndex,
+    auto_sketch: bool,
+) -> Result<()> {
+    let mut affected_traces: HashSet<TraceId> = excluded_traces.clone();
+    for &(tid, _) in removed_pairs {
+        affected_traces.insert(tid);
+    }
+    if affected_traces.is_empty() {
+        return Ok(());
+    }
+    let (surviving_media, surviving_actions, surviving_voices, surviving_chunks) =
+        eval_lsm.multimodal_records_for_traces(&affected_traces)?;
+    insert_matching_multimodal_records(
+        &surviving_media,
+        &surviving_actions,
+        &surviving_voices,
+        &surviving_chunks,
+        excluded_traces,
+        removed_pairs,
+        fulltext,
+        vector,
+        auto_sketch,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_matching_multimodal_records(
+    surviving_media: &[MediaAsset],
+    surviving_actions: &[ComputerAction],
+    surviving_voices: &[VoiceTurn],
+    surviving_chunks: &[(TraceId, String, MediaChunkRef)],
+    excluded_traces: &HashSet<TraceId>,
+    removed_pairs: &HashSet<(TraceId, SpanId)>,
+    fulltext: &mut FullTextIndex,
+    vector: &mut HnswIndex,
+    auto_sketch: bool,
+) {
+    let dim = vector.dim();
+    for asset in surviving_media {
+        let sid = asset
+            .span_id
+            .unwrap_or_else(|| synthetic_multimodal_span_id("media", &asset.asset_id));
+        if excluded_traces.contains(&asset.trace_id)
+            || removed_pairs.contains(&(asset.trace_id, sid))
+        {
+            let txt = asset.searchable_text();
+            if !txt.trim().is_empty() {
+                let mut jpaths = Vec::new();
+                for (k, v) in asset.attributes.iter().take(32) {
+                    v.flatten_paths(k, &mut jpaths);
+                }
+                fulltext.append_to_document(asset.trace_id, sid, &[txt.as_str()], &jpaths);
+                if auto_sketch {
+                    let emb = embed_text_sketch(&txt, dim);
+                    vector.insert(asset.trace_id, sid, &emb);
+                }
+            }
+        }
+    }
+    for act in surviving_actions {
+        let sid = act
+            .span_id
+            .unwrap_or_else(|| synthetic_multimodal_span_id("action", &act.action_id));
+        if excluded_traces.contains(&act.trace_id)
+            || removed_pairs.contains(&(act.trace_id, sid))
+        {
+            let txt = act.searchable_text();
+            if !txt.trim().is_empty() {
+                let mut jpaths = Vec::new();
+                for (k, v) in act.attributes.iter().take(32) {
+                    v.flatten_paths(k, &mut jpaths);
+                }
+                fulltext.append_to_document(act.trace_id, sid, &[txt.as_str()], &jpaths);
+                if auto_sketch {
+                    let emb = embed_text_sketch(&txt, dim);
+                    vector.insert(act.trace_id, sid, &emb);
+                }
+            }
+        }
+    }
+    for vt in surviving_voices {
+        let sid = vt
+            .span_id
+            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+        if excluded_traces.contains(&vt.trace_id)
+            || removed_pairs.contains(&(vt.trace_id, sid))
+        {
+            let txt = vt.searchable_text();
+            if !txt.trim().is_empty() {
+                let mut jpaths = Vec::new();
+                for (k, v) in vt.attributes.iter().take(32) {
+                    v.flatten_paths(k, &mut jpaths);
+                }
+                fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
+            }
+            if let Some(ref emb) = vt.embedding {
+                if emb.len() == dim {
+                    vector.insert(vt.trace_id, sid, emb);
+                }
+            } else if auto_sketch && !txt.trim().is_empty() {
+                let emb = embed_text_sketch(&txt, dim);
+                vector.insert(vt.trace_id, sid, &emb);
+            }
+        }
+    }
+    for (trace_id, track_id, chunk) in surviving_chunks {
+        let sid = synthetic_multimodal_span_id(
+            "chunk",
+            &format!("{track_id}:{}", chunk.chunk_index),
+        );
+        if excluded_traces.contains(trace_id) || removed_pairs.contains(&(*trace_id, sid)) {
+            index_media_chunk_into_secondary(
+                *trace_id,
+                track_id,
+                chunk,
+                fulltext,
+                vector,
+                auto_sketch,
+            );
+        }
+    }
+}
+
+/// O(k) targeted erasure of deleted spans/traces from in-memory HNSW & BM25 secondary indexes
+/// without rebuilding the entire HNSW graph under the engine write lock. Re-indexes any rare
+/// surviving cross-tenant span that shares an erased `(trace_id, span_id)` and masks any attached
+/// `.tivf` index (detaching remote `.tivf` fail-closed immediately, and returning `Ok(true)` when
+/// a local `.tivf` should be compacted off-lock after releasing `inner.write()`).
+fn prune_secondary_indexes_for_erasure(
+    db: &mut DbInner,
+    excluded_ids: &HashSet<[u8; 24]>,
+    excluded_traces: &HashSet<TraceId>,
+    extra_lsm_ids: &[(TraceId, SpanId)],
+) -> Result<bool> {
+    db.indexer.sync_barrier();
+    let mut id_pairs: Vec<(TraceId, SpanId)> =
+        Vec::with_capacity(excluded_ids.len() + extra_lsm_ids.len());
+    for packed in excluded_ids {
+        let mut tid = [0u8; 16];
+        tid.copy_from_slice(&packed[0..16]);
+        let mut sid = [0u8; 8];
+        sid.copy_from_slice(&packed[16..24]);
+        id_pairs.push((TraceId(tid), SpanId(sid)));
+    }
+    id_pairs.extend_from_slice(extra_lsm_ids);
+
+    // Check for any surviving cross-tenant span sharing an erased `(trace_id, span_id)`.
+    let mut surviving_collisions: Vec<Span> = Vec::new();
+    if !id_pairs.is_empty() {
+        let pair_set: HashSet<(TraceId, SpanId)> = id_pairs
+            .iter()
+            .copied()
+            .filter(|(tid, _)| !excluded_traces.contains(tid))
+            .collect();
+        if !pair_set.is_empty() {
+            for sp in db.span_memtable.active_matching_id_pairs(&pair_set) {
+                if !span_is_deleted(&sp) && pair_set.contains(&(sp.trace_id, sp.span_id)) {
+                    surviving_collisions.push((*sp).clone());
+                }
+            }
+            let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+            id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+            id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+            for seg in &db.columnar.segments {
+                if seg.is_cold_remote() || seg.live_row_count() == 0 {
+                    continue;
+                }
+                let hit = pair_set.iter().any(|(tid, sid)| {
+                    seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
+                });
+                if !hit {
+                    continue;
+                }
+                let proj = seg.read_projected_columns(id_mask)?;
+                if let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) {
+                    let mut rows = Vec::new();
+                    for (i, (&tid, &sid)) in tids.iter().zip(sids.iter()).enumerate() {
+                        if !seg.is_row_deleted(i) && pair_set.contains(&(tid, sid)) {
+                            rows.push(i);
+                        }
+                    }
+                    if !rows.is_empty() {
+                        seg.visit_live_span_rows(&rows, |_, sp| {
+                            if !span_is_deleted(&sp) {
+                                surviving_collisions.push(sp);
+                            }
+                        })?;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut affected_traces: HashSet<TraceId> = excluded_traces.clone();
+    for &(tid, _) in &id_pairs {
+        affected_traces.insert(tid);
+    }
+    let removed_pairs: HashSet<(TraceId, SpanId)> = id_pairs.iter().copied().collect();
+
+    let existing_ivf = db
+        .indexes
+        .read()
+        .ok()
+        .and_then(|g| g.ivf_vector.clone());
+
+    let auto_sketch = db.config.auto_sketch_embeddings;
+    if let Ok(mut idx) = db.indexes.write() {
+        if !id_pairs.is_empty() {
+            apply_remove_index_ids(&mut idx, &id_pairs);
+        }
+        if !excluded_traces.is_empty() {
+            idx.fulltext.remove_traces(excluded_traces);
+            idx.vector.remove_traces(excluded_traces);
+            idx.ivf_delta.retain(|packed| {
+                let mut tid = [0u8; 16];
+                tid.copy_from_slice(&packed[0..16]);
+                !excluded_traces.contains(&TraceId(tid))
+            });
+            idx.ivf_delta_vectors.retain(|packed, _| {
+                let mut tid = [0u8; 16];
+                tid.copy_from_slice(&packed[0..16]);
+                !excluded_traces.contains(&TraceId(tid))
+            });
+            let SecondaryIndexes {
+                ref ivf_delta,
+                ref mut ivf_delta_tenants,
+                ..
+            } = *idx;
+            ivf_delta::prune_tenants(ivf_delta_tenants, ivf_delta);
+            if let Some(ref ivf) = idx.ivf_vector {
+                ivf.mark_deleted_traces(excluded_traces);
+            }
+        }
+        for sp in &surviving_collisions {
+            let SecondaryIndexes {
+                ref mut fulltext,
+                ref mut fulltext_complete,
+                ref mut vector,
+                ..
+            } = *idx;
+            if !index_span_into_secondary(sp, &db.merkle, fulltext, vector, auto_sketch) {
+                *fulltext_complete = false;
+            }
+        }
+        if !extra_lsm_ids.is_empty() && !surviving_collisions.is_empty() {
+            idx.fulltext_complete = false;
+        }
+        idx.dirty = true;
+        idx.has_unpersisted_erasure = true;
+        db.indexer.fulltext_full.store(
+            idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+            Ordering::Relaxed,
+        );
+        db.indexer.vector_full.store(
+            idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+            Ordering::Relaxed,
+        );
+    }
+
+    // Re-index surviving `eval_lsm` multimodal records AFTER removals are applied so a failed
+    // `eval_lsm` read never leaves erased span entries in BM25/HNSW or skips the IVF mask below.
+    let mm_res: Result<()> = match db.eval_lsm.multimodal_records_for_traces(&affected_traces) {
+        Ok((surviving_media, surviving_actions, surviving_voices, surviving_chunks)) => {
+            if (!surviving_media.is_empty()
+                || !surviving_actions.is_empty()
+                || !surviving_voices.is_empty()
+                || !surviving_chunks.is_empty())
+                && let Ok(mut idx) = db.indexes.write()
+            {
+                let SecondaryIndexes {
+                    ref mut fulltext,
+                    ref mut vector,
+                    ..
+                } = *idx;
+                insert_matching_multimodal_records(
+                    &surviving_media,
+                    &surviving_actions,
+                    &surviving_voices,
+                    &surviving_chunks,
+                    excluded_traces,
+                    &removed_pairs,
+                    fulltext,
+                    vector,
+                    auto_sketch,
+                );
+                db.indexer.fulltext_full.store(
+                    idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                    Ordering::Relaxed,
+                );
+                db.indexer.vector_full.store(
+                    idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                    Ordering::Relaxed,
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if let Ok(mut idx) = db.indexes.write() {
+                idx.fulltext_complete = false;
+            }
+            Err(e)
+        }
+    };
+
+    let Some(ivf_arc) = existing_ivf else {
+        mm_res?;
+        return Ok(false);
+    };
+
+    let active_kr = db.config.resolved_key_ring();
+    let mut ivf_excluded_ids = excluded_ids.clone();
+    db.for_each_active_lww_tombstone_key(active_kr.as_ref(), |k, _| {
+        ivf_excluded_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+    })?;
+    let mut merged_excluded_traces = excluded_traces.clone();
+    if let Ok(journal) = load_ivf_exclusions(&db.config.data_dir, active_kr.as_ref()) {
+        let tivf_path = db.config.data_dir.join("indexes").join("vectors.tivf");
+        let cur_fp = tivf_path
+            .exists()
+            .then(|| IvfVectorIndex::file_fingerprint(&tivf_path).ok())
+            .flatten();
+        if journal.applied_fp != cur_fp {
+            ivf_excluded_ids.extend(journal.excluded_ids);
+            merged_excluded_traces.extend(journal.excluded_traces);
+        }
+    }
+    // Always mask erased IDs/traces immediately in O(k) memory so no concurrent search can ever
+    // observe erased vectors. Exclusions are already durably recorded in `ivf_exclusions.bin`.
+    ivf_arc.mark_deleted_packed(&ivf_excluded_ids);
+    ivf_arc.mark_deleted_traces(&merged_excluded_traces);
+
+    // For a remote `.tivf`, detach immediately fail-closed (O(1), no k-means). For a local
+    // `.tivf`, return `Ok(true)` so the caller runs physical compaction off the write lock right
+    // after dropping `db` and `_flush_write_guard`.
+    if ivf_arc.summary().is_remote {
+        let existing_ivf_masked = Some(ivf_arc.clone());
+        let ivf_res = reconcile_ivf_index_excluding(
+            Some(ivf_arc),
+            &db.config.data_dir,
+            &ivf_excluded_ids,
+            &merged_excluded_traces,
+            active_kr.as_ref(),
+            !db.config.read_only,
+        );
+        if let Ok(mut idx) = db.indexes.write() {
+            idx.ivf_vector = match &ivf_res {
+                Ok(v) => v.clone(),
+                Err(DbError::Corruption(_)) => {
+                    note_ivf_dropped(&db.config.data_dir, IVF_REASON_CORRUPT);
+                    None
+                }
+                Err(_) => existing_ivf_masked,
+            };
+            let carried_delta = std::mem::take(&mut idx.ivf_delta);
+            let carried_vectors = std::mem::take(&mut idx.ivf_delta_vectors);
+            let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
+            let (kept_delta, kept_vectors) = ivf_delta::retain_after_rebuild(
+                carried_delta,
+                carried_vectors,
+                excluded_ids,
+                excluded_traces,
+                idx.ivf_vector.as_deref(),
+                &idx.vector,
+                false,
+            );
+            ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
+            idx.ivf_delta = kept_delta;
+            idx.ivf_delta_vectors = kept_vectors;
+            idx.ivf_delta_tenants = carried_tenants;
+            if idx.ivf_vector.as_ref().is_none_or(|v| v.summary().is_remote) {
+                idx.ivf_covered_segments.clear();
+            }
+        }
+        ivf_res?;
+        mm_res?;
+        return Ok(false);
+    }
+    if let Ok(mut idx) = db.indexes.write() {
+        let carried_delta = std::mem::take(&mut idx.ivf_delta);
+        let carried_vectors = std::mem::take(&mut idx.ivf_delta_vectors);
+        let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
+        let (kept_delta, kept_vectors) = ivf_delta::retain_after_rebuild(
+            carried_delta,
+            carried_vectors,
+            excluded_ids,
+            excluded_traces,
+            idx.ivf_vector.as_deref(),
+            &idx.vector,
+            false,
+        );
+        ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
+        idx.ivf_delta = kept_delta;
+        idx.ivf_delta_vectors = kept_vectors;
+        idx.ivf_delta_tenants = carried_tenants;
+    }
+    mm_res?;
+    Ok(!ivf_excluded_ids.is_empty()
+        || !merged_excluded_traces.is_empty()
+        || ivf_arc.deleted_count() > 0)
+}
+
+/// Index linked media assets, computer actions, voice turns, and media-track chunks from
+/// `eval_lsm` into secondary full-text and HNSW indexes.
+fn index_multimodal_docs_into_secondary(
+    eval_lsm: &EvalLsmStore,
+    fulltext: &mut FullTextIndex,
+    vector: &mut HnswIndex,
+    auto_sketch: bool,
+    dim: usize,
+) -> Result<()> {
+    for asset in eval_lsm.all_media_assets()? {
+        let txt = asset.searchable_text();
+        if !txt.trim().is_empty() {
+            let sid = asset
+                .span_id
+                .unwrap_or_else(|| synthetic_multimodal_span_id("media", &asset.asset_id));
+            let mut jpaths = Vec::new();
+            for (k, v) in asset.attributes.iter().take(32) {
+                v.flatten_paths(k, &mut jpaths);
+            }
+            fulltext.append_to_document(asset.trace_id, sid, &[txt.as_str()], &jpaths);
+            if auto_sketch {
+                let emb = embed_text_sketch(&txt, dim);
+                vector.insert(asset.trace_id, sid, &emb);
+            }
+        }
+    }
+    for act in eval_lsm.all_computer_actions()? {
+        let txt = act.searchable_text();
+        if !txt.trim().is_empty() {
+            let sid = act
+                .span_id
+                .unwrap_or_else(|| synthetic_multimodal_span_id("action", &act.action_id));
+            let mut jpaths = Vec::new();
+            for (k, v) in act.attributes.iter().take(32) {
+                v.flatten_paths(k, &mut jpaths);
+            }
+            fulltext.append_to_document(act.trace_id, sid, &[txt.as_str()], &jpaths);
+            if auto_sketch {
+                let emb = embed_text_sketch(&txt, dim);
+                vector.insert(act.trace_id, sid, &emb);
+            }
+        }
+    }
+    for vt in eval_lsm.all_voice_turns()? {
+        let txt = vt.searchable_text();
+        let sid = vt
+            .span_id
+            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+        if !txt.trim().is_empty() {
+            let mut jpaths = Vec::new();
+            for (k, v) in vt.attributes.iter().take(32) {
+                v.flatten_paths(k, &mut jpaths);
+            }
+            fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
+        }
+        if let Some(ref emb) = vt.embedding {
+            if emb.len() == dim {
+                vector.insert(vt.trace_id, sid, emb);
+            }
+        } else if auto_sketch && !txt.trim().is_empty() {
+            let emb = embed_text_sketch(&txt, dim);
+            vector.insert(vt.trace_id, sid, &emb);
+        }
+    }
+    for track in eval_lsm.all_media_tracks()? {
+        for chunk in &track.chunks {
+            index_media_chunk_into_secondary(
+                track.trace_id,
+                &track.track_id,
+                chunk,
+                fulltext,
+                vector,
+                auto_sketch,
+            );
+        }
+    }
+    Ok(())
+}
 
 fn rebuild_secondary_indexes_inner(db: &mut DbInner) -> Result<()> {
     rebuild_secondary_indexes_inner_with_ivf_exclusions(db, &HashSet::new(), &HashSet::new())
@@ -36317,76 +38408,17 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         .ok()
         .and_then(|g| g.ivf_vector.clone());
     ivf_excluded_ids.extend(explicit_excluded_ids);
-    for k in db.lww_tombstones.keys() {
+    let tomb_kr = db.config.resolved_key_ring();
+    db.for_each_active_lww_tombstone_key(tomb_kr.as_ref(), |k, _| {
         ivf_excluded_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
-    }
-    for asset in db.eval_lsm.all_media_assets()? {
-        let txt = asset.searchable_text();
-        if !txt.trim().is_empty() {
-            let sid = asset
-                .span_id
-                .unwrap_or_else(|| synthetic_multimodal_span_id("media", &asset.asset_id));
-            let mut jpaths = Vec::new();
-            for (k, v) in asset.attributes.iter().take(32) {
-                v.flatten_paths(k, &mut jpaths);
-            }
-            new_ft.append_to_document(asset.trace_id, sid, &[txt.as_str()], &jpaths);
-            if auto_sketch {
-                let emb = embed_text_sketch(&txt, dim);
-                new_vec.insert(asset.trace_id, sid, &emb);
-            }
-        }
-    }
-    for act in db.eval_lsm.all_computer_actions()? {
-        let txt = act.searchable_text();
-        if !txt.trim().is_empty() {
-            let sid = act
-                .span_id
-                .unwrap_or_else(|| synthetic_multimodal_span_id("action", &act.action_id));
-            let mut jpaths = Vec::new();
-            for (k, v) in act.attributes.iter().take(32) {
-                v.flatten_paths(k, &mut jpaths);
-            }
-            new_ft.append_to_document(act.trace_id, sid, &[txt.as_str()], &jpaths);
-            if auto_sketch {
-                let emb = embed_text_sketch(&txt, dim);
-                new_vec.insert(act.trace_id, sid, &emb);
-            }
-        }
-    }
-    for vt in db.eval_lsm.all_voice_turns()? {
-        let txt = vt.searchable_text();
-        let sid = vt
-            .span_id
-            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
-        if !txt.trim().is_empty() {
-            let mut jpaths = Vec::new();
-            for (k, v) in vt.attributes.iter().take(32) {
-                v.flatten_paths(k, &mut jpaths);
-            }
-            new_ft.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
-        }
-        if let Some(ref emb) = vt.embedding {
-            if emb.len() == dim {
-                new_vec.insert(vt.trace_id, sid, emb);
-            }
-        } else if auto_sketch && !txt.trim().is_empty() {
-            let emb = embed_text_sketch(&txt, dim);
-            new_vec.insert(vt.trace_id, sid, &emb);
-        }
-    }
-    for track in db.eval_lsm.all_media_tracks()? {
-        for chunk in &track.chunks {
-            index_media_chunk_into_secondary(
-                track.trace_id,
-                &track.track_id,
-                chunk,
-                &mut new_ft,
-                &mut new_vec,
-                auto_sketch,
-            );
-        }
-    }
+    })?;
+    index_multimodal_docs_into_secondary(
+        &db.eval_lsm,
+        &mut new_ft,
+        &mut new_vec,
+        auto_sketch,
+        dim,
+    )?;
 
     // Reconcile `.tivf` IVF-RaBitQ vector index in place by excluding ONLY deleted/purged span
     // IDs and traces (preserving admin-built vectors without the old 50k cutoff, `TRA-22`).
@@ -36431,6 +38463,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         idx.fulltext_complete = new_ft_complete;
         idx.vector = new_vec;
         idx.sketches_current = true;
+        idx.multimodal_synth_ids_current = true;
         idx.ivf_vector = match &ivf_res {
             Ok(v) => v.clone(),
             Err(DbError::Corruption(_)) => {
@@ -38228,10 +40261,13 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
     for sp in db.span_memtable.spans_for_trace(trace_id) {
         consider((*sp).clone());
     }
+    let tomb_kr = db.config.resolved_key_ring();
+    let tomb_snap = db.active_lww_tombstone_snapshot();
+    let tombs = tomb_snap.lookup_many(map.keys(), tomb_kr.as_ref())?;
     let mut out: Vec<Span> = map
         .into_iter()
         .filter(|(k, (ver, del, _, _))| {
-            !*del && db.lww_tombstones.get(k).is_none_or(|&tv| *ver > tv)
+            !*del && tombs.get(k).is_none_or(|&tv| *ver > tv)
         })
         .map(|(_, (_, _, _, sp))| sp)
         .collect();
@@ -41093,7 +43129,7 @@ impl TrajectDb {
             }
         };
 
-        let lww_tombstones: HashMap<SpanLwwKey, u64> = if let Some(ref s3_eng) = self.stateless_s3 {
+        let (lww_tombstones, tomb_kr): (LwwTombstoneSnapshot, Option<KeyRing>) = if let Some(ref s3_eng) = self.stateless_s3 {
             let owned_ctx;
             let qctx = match caller_qctx {
                 Some(ctx) => ctx,
@@ -41114,9 +43150,9 @@ impl TrajectDb {
                 }
                 Ok(true)
             })?;
-            HashMap::new()
+            (LwwTombstoneSnapshot::default(), None)
         } else {
-            let (segments, memtable, tombstones) = {
+            let (segments, memtable, tombstones, kr) = {
                 let db = self
                     .inner
                     .read()
@@ -41124,7 +43160,8 @@ impl TrajectDb {
                 (
                     db.columnar.snapshot_segments(),
                     db.snapshot_all_memtable(),
-                    db.lww_tombstones.clone(),
+                    db.active_lww_tombstone_snapshot(),
+                    db.config.resolved_key_ring(),
                 )
             };
             for seg in &segments {
@@ -41141,13 +43178,14 @@ impl TrajectDb {
             for sp in memtable {
                 accept((*sp).clone());
             }
-            tombstones
+            (tombstones, kr)
         };
 
+        let resolved_tombs = lww_tombstones.lookup_many(map.keys(), tomb_kr.as_ref())?;
         let mut out: Vec<Span> = map
             .into_iter()
             .filter_map(|(k, (ver, del, sp))| {
-                if del || !lww_tombstones.get(&k).is_none_or(|&tv| ver > tv) {
+                if del || !resolved_tombs.get(&k).is_none_or(|&tv| ver > tv) {
                     return None;
                 }
                 if let Some(target_t) = tenant_filter
@@ -42524,12 +44562,13 @@ impl TrajectDb {
                         existing_spans_by_tid.insert(tid, existing);
                     }
                 }
-                for (k, &v) in &db.lww_tombstones {
+                let kr = db.config.resolved_key_ring();
+                db.for_each_active_lww_tombstone_key(kr.as_ref(), |k, v| {
                     existing_versions
-                        .entry(k.clone())
+                        .entry(k)
                         .and_modify(|cur| *cur = (*cur).max(v))
                         .or_insert(v);
-                }
+                })?;
             }
 
             let mut lww_spans: Vec<Span> = Vec::with_capacity(
@@ -44888,16 +46927,22 @@ fn index_span_with_handle(
 ) -> bool {
     let need_ft = fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS;
     let has_explicit_emb = sp.embedding.is_some();
+    let has_matching_emb = sp
+        .embedding
+        .as_ref()
+        .is_some_and(|emb| emb.len() == vector.dim());
     let need_sketch = !has_explicit_emb
         && auto_sketch
         && vector.len() < MAX_AUTO_SKETCH_HNSW_NODES
         && sketchable_kind(sp.kind, sp.status);
-    if !need_ft && !has_explicit_emb && !need_sketch {
+    if !need_ft && !has_matching_emb && !need_sketch {
         return false;
     }
 
     if let Some(emb) = &sp.embedding {
-        vector.insert(sp.trace_id, sp.span_id, emb);
+        if emb.len() == vector.dim() {
+            vector.insert(sp.trace_id, sp.span_id, emb);
+        }
         if !need_ft {
             return false;
         }
@@ -46411,23 +48456,35 @@ impl TrajectDb {
                 let kr = self.require_unlocked_tde_keyring()?;
                 let mut attrs: HashMap<String, bool> = HashMap::new();
                 self.visit_pinned_span_winners(&segments, &mem, kr.as_ref(), |batch| {
-                    // A tombstone kept only in memory still hides older versions.
+                    // A durable or in-memory LWW tombstone still hides older versions.
                     let mut kept: Vec<Span> = {
-                        let db = self
-                            .inner
-                            .read()
-                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                        batch
-                            .iter()
-                            .filter(|sp| {
-                                sp.span_id.is_zero()
-                                    || db
-                                        .lww_tombstones
-                                        .get(&sp.lww_key())
-                                        .is_none_or(|&t| t < span_lww_version(sp))
-                            })
-                            .cloned()
-                            .collect()
+                        let (tomb_snap, tomb_kr) = {
+                            let db = self
+                                .inner
+                                .read()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            (db.active_lww_tombstone_snapshot(), db.config.resolved_key_ring())
+                        };
+                        if tomb_snap.is_empty() {
+                            batch.to_vec()
+                        } else {
+                            let keys: Vec<SpanLwwKey> = batch
+                                .iter()
+                                .filter(|sp| !sp.span_id.is_zero())
+                                .map(Span::lww_key)
+                                .collect();
+                            let tombs = tomb_snap.lookup_many(keys.iter(), tomb_kr.as_ref())?;
+                            batch
+                                .iter()
+                                .filter(|sp| {
+                                    sp.span_id.is_zero()
+                                        || tombs
+                                            .get(&sp.lww_key())
+                                            .is_none_or(|&t| t < span_lww_version(sp))
+                                })
+                                .cloned()
+                                .collect()
+                        }
                     };
                     hydrate_view_attributes(&mut kept, &merkle, &mut attrs, |key| {
                         fills.iter().any(|f| f.reads_attribute(key))
@@ -54426,6 +56483,177 @@ mod tests {
         let qr = db.query("SELECT COUNT(*) FROM spans").unwrap();
         assert_eq!(qr.rows[0][0].as_i64().unwrap(), 100);
 
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn erasure_ivf_compaction_runs_with_engine_write_lock_free() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ClearHookGuard;
+        impl Drop for ClearHookGuard {
+            fn drop(&mut self) {
+                crate::storage::ivf_vector::set_ivf_compact_test_hook(None);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ivf_erasure_lock_free_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.vector_dim = 32;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = 100_000;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+        let victim_trace = TraceId::new_random();
+        let rebalance_trace = TraceId::new_random();
+        let mut spans = Vec::with_capacity(120);
+        let mut items = Vec::with_capacity(120);
+        let mut sample_erased_pairs: Vec<(TraceId, SpanId)> = Vec::new();
+        for i in 0..120usize {
+            let mut v = vec![0.0f32; 32];
+            v[i % 32] = 1.0;
+            v[(i * 7 + 3) % 32] += 0.3;
+            let (tid, uid) = if i < 20 {
+                (victim_trace, "trace_other")
+            } else if i < 40 {
+                (TraceId::new_random(), "victim_user")
+            } else if i < 60 {
+                (TraceId::new_random(), "sql_victim_user")
+            } else if i < 80 {
+                (rebalance_trace, "rebalance_other")
+            } else {
+                (TraceId::new_random(), "live_user")
+            };
+            let sid = SpanId::new_random();
+            if matches!(i, 0 | 20 | 40 | 60) {
+                sample_erased_pairs.push((tid, sid));
+            }
+            spans.push(Span {
+                trace_id: tid,
+                span_id: sid,
+                user_id: uid.to_string(),
+                name: format!("ivf_span_{i}"),
+                start_ns: 1_000 + i as u64,
+                end_ns: 1_010 + i as u64,
+                embedding: Some(v.clone()),
+                ..Span::default()
+            });
+            items.push(crate::storage::ivf_vector::IvfVectorItem {
+                trace_id: tid,
+                span_id: sid,
+                tenant_id: String::new(),
+                vector: v,
+            });
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &items,
+            &crate::storage::ivf_vector::IvfBuildConfig {
+                dim: 32,
+                metric: crate::storage::vector::DistanceMetric::Cosine,
+                nlist: 8,
+                store_exact_f32: true,
+                ..crate::storage::ivf_vector::IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_cb = hook_calls.clone();
+        let db_cb = db.clone();
+        let _hook_guard = ClearHookGuard;
+        crate::storage::ivf_vector::set_ivf_compact_test_hook(Some(Box::new(move || {
+            let call_idx = hook_calls_cb.fetch_add(1, Ordering::AcqRel) + 1;
+            {
+                let guard = db_cb.inner.try_write().expect(
+                    "inner.write() must NOT be held while local IVF compaction runs",
+                );
+                drop(guard);
+            }
+            {
+                let flush_guard = db_cb.memtable_flush_gate.try_read().expect(
+                    "memtable_flush_gate must NOT be exclusively held during local IVF compaction",
+                );
+                drop(flush_guard);
+            }
+            {
+                let (expected_tid, expected_sid) = sample_erased_pairs[call_idx - 1];
+                let inner = db_cb.inner.read().unwrap();
+                let idx = inner.indexes.read().unwrap();
+                let ivf = idx
+                    .ivf_vector
+                    .as_ref()
+                    .expect("local IVF index must stay attached during off-lock compaction");
+                assert!(
+                    ivf.is_deleted(expected_tid, expected_sid),
+                    "erased vector must already be masked on attached IVF while off-lock compaction runs (call {call_idx})"
+                );
+            }
+            // Prove a separate thread can concurrently acquire the engine write lock and ingest
+            // while `compact_excluding_ids_and_traces` is mid-flight.
+            let db_worker = db_cb.clone();
+            std::thread::spawn(move || {
+                db_worker
+                    .ingest_spans(vec![Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        user_id: "mid_compact_writer".to_string(),
+                        name: format!("mid_compact_{call_idx}"),
+                        start_ns: 90_000 + call_idx as u64,
+                        end_ns: 90_010 + call_idx as u64,
+                        ..Span::default()
+                    }])
+                    .expect("concurrent ingest during off-lock IVF compaction must succeed");
+            })
+            .join()
+            .expect("concurrent writer thread must not panic");
+        })));
+
+        let assert_ivf_state = |expected_total: u64, expected_calls: usize, label: &str| {
+            assert_eq!(
+                hook_calls.load(Ordering::Acquire),
+                expected_calls,
+                "{label}: compact_excluding_ids_and_traces hook must have fired"
+            );
+            let inner = db.inner.read().unwrap();
+            let idx = inner.indexes.read().unwrap();
+            let summary = idx.ivf_vector.as_ref().unwrap().summary();
+            assert_eq!(
+                summary.total_vectors, expected_total,
+                "{label}: total_vectors mismatch"
+            );
+            assert_eq!(
+                summary.masked_vectors, 0,
+                "{label}: masked_vectors must be 0 after off-lock compaction"
+            );
+        };
+
+        db.purge_trace(&victim_trace).unwrap();
+        assert_ivf_state(100, 1, "purge_trace");
+
+        db.delete_user_data("victim_user").unwrap();
+        assert_ivf_state(80, 2, "delete_user_data");
+
+        db.query("DELETE FROM spans WHERE user_id = 'sql_victim_user'")
+            .unwrap();
+        assert_ivf_state(60, 3, "DELETE FROM spans");
+
+        db.purge_trace_spans_only(&rebalance_trace).unwrap();
+        assert_ivf_state(40, 4, "purge_trace_spans_only");
+
+        drop(_hook_guard);
+        let qr = db
+            .query("SELECT COUNT(*) FROM spans WHERE user_id = 'mid_compact_writer'")
+            .unwrap();
+        assert_eq!(qr.rows[0][0].as_i64().unwrap(), 4);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
