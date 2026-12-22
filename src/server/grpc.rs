@@ -6248,26 +6248,52 @@ fn flight_arrow_cell_to_json(
         }
         DataType::Timestamp(unit, _) => {
             charge(cell_bytes_acc, 8)?;
-            let v = match unit {
-                TimeUnit::Second => array
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .ok_or_else(|| DbError::Codec("TimestampSecondArray downcast failed".into()))?
-                    .value(row_idx),
-                TimeUnit::Millisecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .ok_or_else(|| {
-                        DbError::Codec("TimestampMillisecondArray downcast failed".into())
+            let ns = match unit {
+                TimeUnit::Second => {
+                    let raw = array
+                        .as_any()
+                        .downcast_ref::<TimestampSecondArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec("TimestampSecondArray downcast failed".into())
+                        })?
+                        .value(row_idx);
+                    raw.checked_mul(1_000_000_000).ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "Arrow Timestamp(Second) value overflows 64-bit nanosecond range"
+                                .into(),
+                        )
                     })?
-                    .value(row_idx),
-                TimeUnit::Microsecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .ok_or_else(|| {
-                        DbError::Codec("TimestampMicrosecondArray downcast failed".into())
+                }
+                TimeUnit::Millisecond => {
+                    let raw = array
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec("TimestampMillisecondArray downcast failed".into())
+                        })?
+                        .value(row_idx);
+                    raw.checked_mul(1_000_000).ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "Arrow Timestamp(Millisecond) value overflows 64-bit nanosecond range"
+                                .into(),
+                        )
                     })?
-                    .value(row_idx),
+                }
+                TimeUnit::Microsecond => {
+                    let raw = array
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec("TimestampMicrosecondArray downcast failed".into())
+                        })?
+                        .value(row_idx);
+                    raw.checked_mul(1_000).ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "Arrow Timestamp(Microsecond) value overflows 64-bit nanosecond range"
+                                .into(),
+                        )
+                    })?
+                }
                 TimeUnit::Nanosecond => array
                     .as_any()
                     .downcast_ref::<TimestampNanosecondArray>()
@@ -6276,7 +6302,7 @@ fn flight_arrow_cell_to_json(
                     })?
                     .value(row_idx),
             };
-            Ok(JsonValue::Int(v))
+            Ok(JsonValue::Int(ns))
         }
         DataType::Date32 => {
             let a = array
@@ -13399,5 +13425,69 @@ mod tests {
         let parsed_legacy = parse_flight_data(&legacy_msg.into_bytes()).unwrap();
         assert_eq!(parsed_legacy.data_header, b"hdr4");
         assert_eq!(parsed_legacy.data_body, b"body4");
+    }
+
+    #[test]
+    fn test_flight_doput_timestamp_rescaling_to_nanoseconds_roundtrip() {
+        let mut acc = 0usize;
+        let sec_arr = TimestampSecondArray::from(vec![1_704_067_200i64]).with_timezone("UTC");
+        assert_eq!(
+            flight_arrow_cell_to_json(&sec_arr, 0, &mut acc, 1024).unwrap(),
+            JsonValue::Int(1_704_067_200_000_000_000)
+        );
+
+        let ms_arr = TimestampMillisecondArray::from(vec![1_704_067_200_123i64]).with_timezone("UTC");
+        let ms_val = flight_arrow_cell_to_json(&ms_arr, 0, &mut acc, 1024).unwrap();
+        assert_eq!(ms_val, JsonValue::Int(1_704_067_200_123_000_000));
+
+        let us_arr = TimestampMicrosecondArray::from(vec![1_704_067_200_123_456i64]).with_timezone("UTC");
+        assert_eq!(
+            flight_arrow_cell_to_json(&us_arr, 0, &mut acc, 1024).unwrap(),
+            JsonValue::Int(1_704_067_200_123_456_000)
+        );
+
+        // Overflowing Timestamp(Millisecond) must fail cleanly instead of wrapping!
+        let ovf_arr = TimestampMillisecondArray::from(vec![i64::MAX]);
+        assert!(
+            flight_arrow_cell_to_json(&ovf_arr, 0, &mut acc, 1024).is_err(),
+            "overflowing Timestamp(Millisecond) must return InvalidArgument"
+        );
+
+        // End-to-end round-trip: store rescaled ms_val into DateTime64(3) and export back to Arrow IPC
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_grpc_ts_rt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE dt_doput_rt (id Int64, ts DateTime64(3)) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(1));
+        row.insert("ts".into(), ms_val);
+        db.insert_custom_rows("dt_doput_rt", vec![row]).unwrap();
+
+        let res = db.query("SELECT id, ts FROM dt_doput_rt").unwrap();
+        let hints = vec![Some("Int64".to_string()), Some("DateTime64(3)".to_string())];
+        let ipc = crate::codec::arrow_parquet::encode_arrow_ipc_stream_with_types(
+            &res.columns,
+            &hints,
+            &res.rows,
+        )
+        .unwrap();
+        let mut reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None).unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let ts_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .expect("DateTime64(3) Arrow export must be TimestampMillisecondArray");
+        assert_eq!(ts_col.value(0), 1_704_067_200_123);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

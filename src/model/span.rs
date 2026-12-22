@@ -607,12 +607,10 @@ impl SpanEvent {
 
     pub fn from_json(v: &JsonValue) -> Option<Self> {
         let name = v.get("name").and_then(|x| x.as_str())?.to_string();
-        let timestamp_ns = match v.get("timestamp_ns") {
-            Some(JsonValue::Int(i)) => *i as u64,
-            Some(JsonValue::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
-            Some(other) => other.as_u64().unwrap_or(0),
-            None => 0,
-        };
+        let timestamp_ns = v
+            .get("timestamp_ns")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
         let attributes = v
             .get("attributes")
             .and_then(|x| x.as_object())

@@ -395,7 +395,7 @@ PGwire and ClickHouse native TCP connections also count against a process-wide d
 
 ## Not supported
 
-`serve` does not accept an OIDC JWT as a SCRAM password. The OTLP receiver accepts traces only. PGwire transactions exclude custom-table and span writes. PGwire supports `COPY ... FROM STDIN` (the CopyIn sub-protocol, text/TSV and CSV), but does not implement `COPY ... TO STDOUT`; clients that read tables through COPY, such as DuckDB's `postgres` extension with its default settings, cannot scan tables. From DuckDB, use [ADBC](#adbc-arrow-database-connectivity-duckdb-integration) instead.
+`serve` does not accept an OIDC JWT as a SCRAM password. The OTLP receiver accepts traces only. PGwire transactions exclude custom-table and span writes. The standalone `serve` PGwire listener supports `COPY ... FROM STDIN` (the CopyIn sub-protocol, text/TSV and CSV), whereas the coordinator PGwire listener does not implement CopyIn; neither implements `COPY ... TO STDOUT`; clients that read tables through COPY, such as DuckDB's `postgres` extension with its default settings, cannot scan tables. From DuckDB, use [ADBC](#adbc-arrow-database-connectivity-duckdb-integration) instead.
 
 ## See Also
 

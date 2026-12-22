@@ -6765,7 +6765,11 @@ impl Parser<'_> {
         }
 
         // PostgreSQL `OPERATOR(pg_catalog.~)` / `OPERATOR(pg_catalog.=)` syntax used by `psql \d`.
-        if self.peek_kw("OPERATOR") && matches!(self.peek_at(1), Token::LParen) {
+        if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+            && self.peek_kw("OPERATOR")
+            && matches!(self.peek_at(1), Token::LParen)
+        {
+            self.bump_expr_node()?;
             self.advance(); // OPERATOR
             self.advance(); // (
             if self.peek_kw("pg_catalog") && matches!(self.peek_at(1), Token::Dot) {
@@ -7107,47 +7111,7 @@ impl Parser<'_> {
     fn finish_additive(&mut self, mut left: Expr) -> Result<Expr> {
         let mut chain_len = 0usize;
         loop {
-            // PostgreSQL `OPERATOR(pg_catalog.~)` / `OPERATOR(pg_catalog.=)` syntax used by `psql \d`.
-        if self.peek_kw("OPERATOR") && matches!(self.peek_at(1), Token::LParen) {
-            self.advance(); // OPERATOR
-            self.advance(); // (
-            if self.peek_kw("pg_catalog") && matches!(self.peek_at(1), Token::Dot) {
-                self.advance();
-                self.advance();
-            }
             let op = match self.peek() {
-                Token::Eq => Some(BinOp::Eq),
-                Token::Neq => Some(BinOp::Neq),
-                Token::Lt => Some(BinOp::Lt),
-                Token::Le => Some(BinOp::Le),
-                Token::Gt => Some(BinOp::Gt),
-                Token::Ge => Some(BinOp::Ge),
-                Token::Regex => Some(BinOp::Regex),
-                Token::IRegex => Some(BinOp::IRegex),
-                Token::NotRegex => Some(BinOp::NotRegex),
-                Token::NotIRegex => Some(BinOp::NotIRegex),
-                _ => None,
-            };
-            if let Some(op) = op {
-                self.advance();
-                if !matches!(self.advance(), Token::RParen) {
-                    return Err(DbError::QueryParse(
-                        "expected ')' closing OPERATOR(...)".into(),
-                    ));
-                }
-                let right = self.parse_additive()?;
-                return Ok(Expr::Binary {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                });
-            }
-            return Err(DbError::QueryParse(
-                "unsupported operator inside OPERATOR(...)".into(),
-            ));
-        }
-
-        let op = match self.peek() {
                 Token::Plus => Some(BinOp::Add),
                 Token::Minus => Some(BinOp::Sub),
                 Token::Concat => Some(BinOp::Concat),
@@ -7180,47 +7144,7 @@ impl Parser<'_> {
     fn finish_multiplicative(&mut self, mut left: Expr) -> Result<Expr> {
         let mut chain_len = 0usize;
         loop {
-            // PostgreSQL `OPERATOR(pg_catalog.~)` / `OPERATOR(pg_catalog.=)` syntax used by `psql \d`.
-        if self.peek_kw("OPERATOR") && matches!(self.peek_at(1), Token::LParen) {
-            self.advance(); // OPERATOR
-            self.advance(); // (
-            if self.peek_kw("pg_catalog") && matches!(self.peek_at(1), Token::Dot) {
-                self.advance();
-                self.advance();
-            }
             let op = match self.peek() {
-                Token::Eq => Some(BinOp::Eq),
-                Token::Neq => Some(BinOp::Neq),
-                Token::Lt => Some(BinOp::Lt),
-                Token::Le => Some(BinOp::Le),
-                Token::Gt => Some(BinOp::Gt),
-                Token::Ge => Some(BinOp::Ge),
-                Token::Regex => Some(BinOp::Regex),
-                Token::IRegex => Some(BinOp::IRegex),
-                Token::NotRegex => Some(BinOp::NotRegex),
-                Token::NotIRegex => Some(BinOp::NotIRegex),
-                _ => None,
-            };
-            if let Some(op) = op {
-                self.advance();
-                if !matches!(self.advance(), Token::RParen) {
-                    return Err(DbError::QueryParse(
-                        "expected ')' closing OPERATOR(...)".into(),
-                    ));
-                }
-                let right = self.parse_additive()?;
-                return Ok(Expr::Binary {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                });
-            }
-            return Err(DbError::QueryParse(
-                "unsupported operator inside OPERATOR(...)".into(),
-            ));
-        }
-
-        let op = match self.peek() {
                 Token::Star => Some(BinOp::Mul),
                 Token::Slash => Some(BinOp::Div),
                 Token::Percent => Some(BinOp::Mod),

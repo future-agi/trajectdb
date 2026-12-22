@@ -1576,17 +1576,11 @@ fn handle_pg_session(
                             msg_deadline,
                             &shutdown,
                         ) {
-                            Ok(PgCopyOutcome::Completed { inserted, saw_sync }) => {
+                            Ok(PgCopyOutcome::Completed { inserted }) => {
                                 portal.executed = true;
                                 portal.returns_rows = false;
                                 portal.command_tag = format!("COPY {inserted}");
                                 portal.param_updates.clear();
-                                if saw_sync {
-                                    send_command_complete(&mut stream, &portal.command_tag)?;
-                                    write_msg(&mut stream, b'Z', tx_state.wire_byte())?;
-                                    stream.flush()?;
-                                    continue 'messages;
-                                }
                             }
                             Ok(PgCopyOutcome::Terminate) => break 'messages,
                             Err((code, msg)) => {
@@ -4335,7 +4329,7 @@ struct PgCopyFromStdinSpec {
 }
 
 enum PgCopyOutcome {
-    Completed { inserted: usize, saw_sync: bool },
+    Completed { inserted: usize },
     Terminate,
 }
 
@@ -4516,12 +4510,18 @@ fn parse_pg_copy_from_stdin(sql: &str) -> std::result::Result<PgCopyFromStdinSpe
             let mut items = Vec::new();
             let mut cur = String::new();
             let mut in_sq = false;
-            let chars = inner.chars().peekable();
-            for c in chars {
+            let mut paren_depth = 0usize;
+            for c in inner.chars() {
                 if c == '\'' {
                     in_sq = !in_sq;
                     cur.push(c);
-                } else if c == ',' && !in_sq {
+                } else if !in_sq && c == '(' {
+                    paren_depth += 1;
+                    cur.push(c);
+                } else if !in_sq && c == ')' {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    cur.push(c);
+                } else if c == ',' && !in_sq && paren_depth == 0 {
                     if !cur.trim().is_empty() {
                         items.push(cur.trim().to_string());
                     }
@@ -4579,6 +4579,7 @@ fn parse_pg_copy_from_stdin(sql: &str) -> std::result::Result<PgCopyFromStdinSpe
             let key = parts.next().unwrap_or("").trim().to_ascii_uppercase();
             let val = parts.next().map(str::trim).unwrap_or("");
             match key.as_str() {
+                "" => {}
                 "FORMAT" => {
                     let f = unquote_pg_copy_literal(val)?.to_ascii_lowercase();
                     match f.as_str() {
@@ -4608,7 +4609,22 @@ fn parse_pg_copy_from_stdin(sql: &str) -> std::result::Result<PgCopyFromStdinSpe
                 }
                 "HEADER" => {
                     let v = unquote_pg_copy_literal(val)?.to_ascii_lowercase();
-                    header = v.is_empty() || v == "true" || v == "1" || v == "on" || v == "match";
+                    match v.as_str() {
+                        "" | "true" | "1" | "on" => header = true,
+                        "false" | "0" | "off" => header = false,
+                        "match" => {
+                            return Err((
+                                "0A000".into(),
+                                "COPY option \"HEADER match\" is not supported".into(),
+                            ));
+                        }
+                        other => {
+                            return Err((
+                                "22023".into(),
+                                format!("invalid boolean value for COPY HEADER: \"{other}\""),
+                            ));
+                        }
+                    }
                 }
                 "DELIMITER" => {
                     let d = unquote_pg_copy_literal(val)?;
@@ -4632,11 +4648,37 @@ fn parse_pg_copy_from_stdin(sql: &str) -> std::result::Result<PgCopyFromStdinSpe
                 }
                 "QUOTE" => {
                     let q = unquote_pg_copy_literal(val)?;
-                    quote = q.chars().next();
+                    let mut chs = q.chars();
+                    let Some(ch) = chs.next() else {
+                        return Err((
+                            "0A000".into(),
+                            "COPY quote must be a single character".into(),
+                        ));
+                    };
+                    if chs.next().is_some() {
+                        return Err((
+                            "0A000".into(),
+                            "COPY quote must be a single character".into(),
+                        ));
+                    }
+                    quote = Some(ch);
                 }
                 "ESCAPE" => {
                     let e = unquote_pg_copy_literal(val)?;
-                    escape = e.chars().next();
+                    let mut chs = e.chars();
+                    let Some(ch) = chs.next() else {
+                        return Err((
+                            "0A000".into(),
+                            "COPY escape must be a single character".into(),
+                        ));
+                    };
+                    if chs.next().is_some() {
+                        return Err((
+                            "0A000".into(),
+                            "COPY escape must be a single character".into(),
+                        ));
+                    }
+                    escape = Some(ch);
                 }
                 "ENCODING" => {
                     let enc = unquote_pg_copy_literal(val)?.to_ascii_uppercase();
@@ -4647,7 +4689,12 @@ fn parse_pg_copy_from_stdin(sql: &str) -> std::result::Result<PgCopyFromStdinSpe
                         ));
                     }
                 }
-                _ => {}
+                other => {
+                    return Err((
+                        "0A000".into(),
+                        format!("COPY option \"{other}\" is not supported"),
+                    ));
+                }
             }
         }
     }
@@ -4668,30 +4715,190 @@ fn parse_pg_copy_from_stdin(sql: &str) -> std::result::Result<PgCopyFromStdinSpe
     })
 }
 
-fn unescape_pg_copy_text_field(raw: &str) -> String {
+fn unescape_pg_copy_text_field(raw: &str) -> std::result::Result<String, (String, String)> {
     if !raw.contains('\\') {
-        return raw.to_string();
+        return Ok(raw.to_string());
     }
-    let mut out = String::with_capacity(raw.len());
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
+    let mut utf8_buf = [0u8; 4];
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.push(c);
+            out.extend_from_slice(c.encode_utf8(&mut utf8_buf).as_bytes());
             continue;
         }
         match chars.next() {
-            Some('b') => out.push('\u{0008}'),
-            Some('f') => out.push('\u{000C}'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('v') => out.push('\u{000B}'),
-            Some('\\') => out.push('\\'),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
+            Some('b') => out.push(0x08),
+            Some('f') => out.push(0x0C),
+            Some('n') => out.push(b'\n'),
+            Some('r') => out.push(b'\r'),
+            Some('t') => out.push(b'\t'),
+            Some('v') => out.push(0x0B),
+            Some('\\') => out.push(b'\\'),
+            Some(d @ '0'..='7') => {
+                // PostgreSQL text-format octal escape: `\NNN` (1 to 3 octal digits)
+                let mut val = (d as u32) - ('0' as u32);
+                for _ in 0..2 {
+                    if let Some(&nd @ '0'..='7') = chars.peek() {
+                        chars.next();
+                        val = (val << 3) | ((nd as u32) - ('0' as u32));
+                    } else {
+                        break;
+                    }
+                }
+                out.push((val & 0xFF) as u8);
+            }
+            Some('x') => {
+                // PostgreSQL text-format hex escape: `\xHH` (1 to 2 hex digits; literal 'x' if none)
+                let mut val = 0u32;
+                let mut count = 0usize;
+                for _ in 0..2 {
+                    if let Some(&hd) = chars.peek()
+                        && let Some(digit) = hd.to_digit(16)
+                    {
+                        chars.next();
+                        val = (val << 4) | digit;
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count > 0 {
+                    out.push((val & 0xFF) as u8);
+                } else {
+                    out.push(b'x');
+                }
+            }
+            Some(other) => out.extend_from_slice(other.encode_utf8(&mut utf8_buf).as_bytes()),
+            None => out.push(b'\\'),
         }
     }
-    out
+    String::from_utf8(out).map_err(|_| {
+        (
+            "22021".into(),
+            "invalid UTF-8 byte sequence produced by COPY text escape".into(),
+        )
+    })
+}
+
+/// Parse PostgreSQL text-format `COPY ... FROM STDIN` data, splitting rows and fields ONLY on
+/// unescaped newlines and delimiters (preserving `\<delim>`, `\\`, and backslash-newline as data),
+/// recognizing `\.` as end-of-data, and checking `null_str` against each raw field before unescaping.
+fn parse_pg_copy_text_rows(
+    data: &str,
+    delimiter: char,
+    null_str: &str,
+    skip_header: bool,
+    num_cols: usize,
+) -> std::result::Result<Vec<Vec<Option<String>>>, (String, String)> {
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut cur_fields: Vec<String> = Vec::new();
+    let mut cur_field = String::new();
+    let mut row_has_chars = false;
+    let mut skipped_header = false;
+    let mut line_no = 0usize;
+    let mut chars = data.chars().peekable();
+
+    let flush_row = |cur_fields: &mut Vec<String>,
+                     cur_field: &mut String,
+                     rows: &mut Vec<Vec<Option<String>>>,
+                     skipped_header: &mut bool,
+                     line_no: &mut usize|
+     -> std::result::Result<bool, (String, String)> {
+        cur_fields.push(std::mem::take(cur_field));
+        if cur_fields.len() == 1 && cur_fields[0] == "\\." {
+            cur_fields.clear();
+            return Ok(true);
+        }
+        *line_no += 1;
+        if skip_header && !*skipped_header {
+            *skipped_header = true;
+            cur_fields.clear();
+            return Ok(false);
+        }
+        if cur_fields.len() != num_cols {
+            return Err((
+                "22P04".into(),
+                format!(
+                    "COPY line {}: expected {num_cols} columns, got {}",
+                    *line_no,
+                    cur_fields.len()
+                ),
+            ));
+        }
+        let mut parsed = Vec::with_capacity(num_cols);
+        for raw_f in cur_fields.drain(..) {
+            if raw_f == null_str {
+                parsed.push(None);
+            } else {
+                parsed.push(Some(unescape_pg_copy_text_field(&raw_f)?));
+            }
+        }
+        rows.push(parsed);
+        Ok(false)
+    };
+
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            row_has_chars = true;
+            cur_field.push('\\');
+            if let Some(next_c) = chars.next() {
+                if next_c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                    cur_field.push('\n');
+                } else {
+                    cur_field.push(next_c);
+                }
+            }
+        } else if c == delimiter {
+            row_has_chars = true;
+            cur_fields.push(std::mem::take(&mut cur_field));
+        } else if c == '\n' {
+            if !row_has_chars && chars.peek().is_none() {
+                break;
+            }
+            let eod = flush_row(
+                &mut cur_fields,
+                &mut cur_field,
+                &mut rows,
+                &mut skipped_header,
+                &mut line_no,
+            )?;
+            row_has_chars = false;
+            if eod {
+                return Ok(rows);
+            }
+        } else if c == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+            if !row_has_chars && chars.peek().is_none() {
+                break;
+            }
+            let eod = flush_row(
+                &mut cur_fields,
+                &mut cur_field,
+                &mut rows,
+                &mut skipped_header,
+                &mut line_no,
+            )?;
+            row_has_chars = false;
+            if eod {
+                return Ok(rows);
+            }
+        } else {
+            row_has_chars = true;
+            cur_field.push(c);
+        }
+    }
+    if row_has_chars || !cur_fields.is_empty() || !cur_field.is_empty() {
+        let _ = flush_row(
+            &mut cur_fields,
+            &mut cur_field,
+            &mut rows,
+            &mut skipped_header,
+            &mut line_no,
+        )?;
+    }
+    Ok(rows)
 }
 
 type PgCopyParsedRows = Vec<Vec<(String, bool)>>;
@@ -5006,19 +5213,13 @@ fn handle_pg_copy_from_stdin(
         ));
     };
 
-    // Match SQL executor's transactional safety guarantee: custom MergeTree tables and spans
-    // do not participate in session transaction staging, so refuse COPY FROM STDIN into them
-    // inside an explicit transaction block so ROLLBACK can never silently retain copied rows.
-    if (*tx_state == PgTxState::InTx || engine_in_tx)
-        && matches!(
-            target,
-            PgCopyTarget::CustomTable { .. } | PgCopyTarget::Spans { .. }
-        )
-    {
+    // Match PGwire transaction rules (`docs/interfaces/pgwire-and-flight-sql.md`): `COPY` is
+    // refused inside an active transaction block with SQLSTATE `0A000`.
+    if *tx_state == PgTxState::InTx || engine_in_tx {
         fail_tx(tx_state);
         return Err((
             "0A000".into(),
-            "COPY FROM STDIN into custom tables or spans is not supported inside an explicit transaction block; commit or roll back first".into(),
+            "COPY FROM STDIN is not supported inside an explicit transaction block; commit or roll back first".into(),
         ));
     }
 
@@ -5046,7 +5247,6 @@ fn handle_pg_copy_from_stdin(
     // Consume CopyData ('d') until CopyDone ('c') or CopyFail ('f').
     let mut payload = Vec::<u8>::new();
     let mut size_exceeded = false;
-    let mut saw_sync = false;
     loop {
         let mut tag = [0u8; 1];
         if read_exact_deadline(stream, &mut tag, msg_deadline, shutdown).is_err() {
@@ -5096,10 +5296,9 @@ fn handle_pg_copy_from_stdin(
                 let _ = stream.flush();
             }
             b'S' => {
-                // Extended-query clients that pipeline Parse+Bind+Execute+Sync before streaming
-                // CopyData/CopyDone send Sync ahead of CopyData; ignore during CopyIn (matching
-                // PostgreSQL CopyGetData) and emit ReadyForQuery once COPY completes.
-                saw_sync = true;
+                // Match PostgreSQL CopyGetData: ignore Sync messages received during CopyIn
+                // without emitting ReadyForQuery; the client's trailing Sync after CopyDone
+                // triggers the single ReadyForQuery in the main loop.
             }
             b'X' => return Ok(PgCopyOutcome::Terminate),
             other => {
@@ -5164,52 +5363,23 @@ fn handle_pg_copy_from_stdin(
             parsed_rows.push(row);
         }
     } else {
-        let mut lines = text.split('\n');
-        let mut skipped_header = false;
-        let mut line_no = 0usize;
-        while let Some(raw_line) = lines.next() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if line == "\\." {
-                break;
-            }
-            if line.is_empty() && lines.clone().next().is_none() {
-                break;
-            }
-            line_no += 1;
-            if spec.header && !skipped_header {
-                skipped_header = true;
-                continue;
-            }
-            let fields: Vec<&str> = line.split(spec.delimiter).collect();
-            if fields.len() != num_cols {
+        parsed_rows = match parse_pg_copy_text_rows(
+            text,
+            spec.delimiter,
+            &spec.null_str,
+            spec.header,
+            num_cols,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
                 fail_tx(tx_state);
-                return Err((
-                    "22P04".into(),
-                    format!(
-                        "COPY line {line_no}: expected {num_cols} columns, got {}",
-                        fields.len()
-                    ),
-                ));
+                return Err(e);
             }
-            let row = fields
-                .into_iter()
-                .map(|f| {
-                    if f == spec.null_str {
-                        None
-                    } else {
-                        Some(unescape_pg_copy_text_field(f))
-                    }
-                })
-                .collect();
-            parsed_rows.push(row);
-        }
+        };
     }
 
     if parsed_rows.is_empty() {
-        return Ok(PgCopyOutcome::Completed {
-            inserted: 0,
-            saw_sync,
-        });
+        return Ok(PgCopyOutcome::Completed { inserted: 0 });
     }
 
     let inserted = match target {
@@ -5293,7 +5463,7 @@ fn handle_pg_copy_from_stdin(
         }
     };
 
-    Ok(PgCopyOutcome::Completed { inserted, saw_sync })
+    Ok(PgCopyOutcome::Completed { inserted })
 }
 
 /// Detect mutating SQL statements (comment-stripped uppercase input), including `COPY`,
@@ -9651,6 +9821,16 @@ fn eval_pg_scalar_probe_expr(
         && expr_clean.starts_with('\'')
         && expr_clean.ends_with('\'')
     {
+        // Let the SQL executor resolve `::regclass` and `::regtype` casts using `ctx.db` and
+        // `ctx.active_role` (RBAC-filtered catalog visibility) rather than echoing the string literal.
+        let is_catalog_reg_cast = coid == OID_REGCLASS
+            || cast_opt.is_some_and(|ct| {
+                let base = ct.trim().rsplit('.').next().unwrap_or(ct).trim();
+                base.eq_ignore_ascii_case("regclass") || base.eq_ignore_ascii_case("regtype")
+            });
+        if is_catalog_reg_cast {
+            return None;
+        }
         let s = expr_clean[1..expr_clean.len() - 1].replace("''", "'");
         let val = match coid {
             OID_INT2 | OID_INT4 | OID_INT8 | OID_OID => s
@@ -11498,7 +11678,12 @@ pub(crate) fn resolve_pg_type_oid_by_name(raw: &str) -> Option<i64> {
 
 /// Resolve a PostgreSQL relation name (e.g. `pg_catalog.pg_class`, `pg_class`, `public.spans`)
 /// to its `pg_class.oid` for `::regclass` casts used by JDBC / SQLAlchemy / `psql`.
-pub(crate) fn resolve_pg_class_oid_by_name(db: Option<&TrajectDb>, raw: &str) -> Option<i64> {
+/// User tables are strictly filtered through the caller's `PgCatalogAccess` RBAC/owner visibility.
+pub(crate) fn resolve_pg_class_oid_by_name(
+    db: Option<&TrajectDb>,
+    role: Option<&str>,
+    raw: &str,
+) -> Option<i64> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
         return None;
@@ -11527,7 +11712,7 @@ pub(crate) fn resolve_pg_class_oid_by_name(db: Option<&TrajectDb>, raw: &str) ->
         return Some(oid);
     }
     if let Some(db) = db {
-        let access = PgCatalogAccess::resolve(db, None);
+        let access = PgCatalogAccess::resolve(db, role);
         for rel in collect_pg_catalog_relations(db, &access) {
             if rel.name.eq_ignore_ascii_case(&bare) {
                 return Some(rel.oid);

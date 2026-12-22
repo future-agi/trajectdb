@@ -10301,28 +10301,39 @@ fn handle_clickhouse_http(
                             }
                         }
 
-                        let preserve_u64_json = !crate::cluster::apply_level::replicated_apply_below(
-                            crate::cluster::apply_level::LEVEL_STRICT_JSON_EACH_ROW_UINT64,
-                        ) && db
-                            .custom_tables()
-                            .describe_table(&target)
-                            .ok()
-                            .is_some_and(|schema| {
-                                schema.columns.iter().any(|c| {
-                                    let mut ty = &c.col_type;
-                                    while let crate::storage::custom_tables::CustomColType::Nullable(inner)
-                                        | crate::storage::custom_tables::CustomColType::LowCardinality(inner) = ty
-                                    {
-                                        ty = inner;
-                                    }
-                                    matches!(
-                                        ty,
-                                        crate::storage::custom_tables::CustomColType::UInt64
-                                            | crate::storage::custom_tables::CustomColType::UInt128
-                                            | crate::storage::custom_tables::CustomColType::Int128
-                                    )
-                                })
-                            });
+                        let preserve_u64_cols: std::collections::HashSet<String> =
+                            if !crate::cluster::apply_level::replicated_apply_below(
+                                crate::cluster::apply_level::LEVEL_STRICT_JSON_EACH_ROW_UINT64,
+                            ) {
+                                db.custom_tables()
+                                    .describe_table(&target)
+                                    .ok()
+                                    .map(|schema| {
+                                        schema
+                                            .columns
+                                            .iter()
+                                            .filter(|c| {
+                                                let mut ty = &c.col_type;
+                                                while let crate::storage::custom_tables::CustomColType::Nullable(inner)
+                                                    | crate::storage::custom_tables::CustomColType::LowCardinality(inner)
+                                                    | crate::storage::custom_tables::CustomColType::Array(inner) = ty
+                                                {
+                                                    ty = inner;
+                                                }
+                                                matches!(
+                                                    ty,
+                                                    crate::storage::custom_tables::CustomColType::UInt64
+                                                        | crate::storage::custom_tables::CustomColType::UInt128
+                                                        | crate::storage::custom_tables::CustomColType::Int128
+                                                )
+                                            })
+                                            .map(|c| c.name.to_ascii_lowercase())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                std::collections::HashSet::new()
+                            };
                         drop(cut);
                         let parse_custom_slice = |slice: &[(usize, &str)]| -> std::result::Result<
                             Vec<BTreeMap<String, JsonValue>>,
@@ -10330,8 +10341,11 @@ fn handle_clickhouse_http(
                         > {
                             let mut out = Vec::with_capacity(slice.len());
                             for &(lineno, l) in slice {
-                                let mut v = if preserve_u64_json {
-                                    json::parse_preserving_large_u64(l)
+                                let mut v = if !preserve_u64_cols.is_empty() {
+                                    json::parse_preserving_large_u64_for_columns(
+                                        l,
+                                        &preserve_u64_cols,
+                                    )
                                 } else {
                                     json::parse(l)
                                 }

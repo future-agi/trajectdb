@@ -16772,15 +16772,76 @@ fn route_clickhouse_jsoneachrow_insert(
         "eval_results" | "tracer_eval_logger" | "tracer_eval_logger_v2" | "model_hub_score"
     );
 
-    let preserve_large_u64 = !is_span_target && !is_core_score_target && !is_legacy_score_alias;
+    // Only fetch the target custom table's declared UInt64/UInt128/Int128 columns when the
+    // NDJSON payload actually contains a bare 19+ digit integer (possible value > i64::MAX), so
+    // normal inserts pay zero extra RPC overhead and sibling Json/Dynamic/Variant columns are
+    // never rewritten into strings.
+    let ndjson_has_large_int_candidate = |s: &str| -> bool {
+        let mut run = 0usize;
+        for b in s.bytes() {
+            if b.is_ascii_digit() {
+                run += 1;
+                if run >= 19 {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
+    };
+    let preserve_u64_cols: HashSet<String> = if !is_span_target
+        && !is_core_score_target
+        && !is_legacy_score_alias
+        && ndjson_has_large_int_candidate(ndjson_part)
+        && let Ok(desc_sql) = describe_insert_sql(&raw_target)
+    {
+        execute_scatter_gather_sql(state, &desc_sql, None, fwd_hdrs)
+            .ok()
+            .map(|desc_res| {
+                let desc_rows =
+                    MergedQueryResult::take_positional_rows(&desc_res.columns, desc_res.rows);
+                desc_rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let cname = r.first()?.as_str()?.to_ascii_lowercase();
+                        let ctype = r.get(1)?.as_str()?;
+                        let parsed_ty =
+                            crate::storage::custom_tables::CustomColType::parse_ch_type(ctype)
+                                .ok()?;
+                        let mut ty = &parsed_ty;
+                        while let crate::storage::custom_tables::CustomColType::Nullable(inner)
+                            | crate::storage::custom_tables::CustomColType::LowCardinality(inner)
+                            | crate::storage::custom_tables::CustomColType::Array(inner) = ty
+                        {
+                            ty = inner;
+                        }
+                        if matches!(
+                            ty,
+                            crate::storage::custom_tables::CustomColType::UInt64
+                                | crate::storage::custom_tables::CustomColType::UInt128
+                                | crate::storage::custom_tables::CustomColType::Int128
+                        ) {
+                            Some(cname)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+
     let mut rows_json = Vec::new();
     for (lineno, line) in ndjson_part.lines().enumerate() {
         let l = line.trim();
         if l.is_empty() {
             continue;
         }
-        let parsed = if preserve_large_u64 {
-            json::parse_preserving_large_u64(l)
+        let parsed = if !preserve_u64_cols.is_empty() {
+            json::parse_preserving_large_u64_for_columns(l, &preserve_u64_cols)
         } else {
             json::parse(l)
         };

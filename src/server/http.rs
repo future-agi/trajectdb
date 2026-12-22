@@ -7964,4 +7964,53 @@ mod internal_dremel_auth_tests {
             "matching cluster peer token must authorize internal dremel request"
         );
     }
+
+    #[test]
+    fn test_decompress_http_lz4_frames_bounded_single_concat_dependent_overflow_and_corrupt() {
+        let make_frame = |blocks: &[(bool, &[u8])]| -> Vec<u8> {
+            let mut out = vec![0x04, 0x22, 0x4D, 0x18, 0x40, 0x40, 0x00];
+            for &(uncompressed, data) in blocks {
+                let len = (data.len() as u32) | if uncompressed { 0x8000_0000 } else { 0 };
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out
+        };
+
+        // 1. Single frame with compressed block: literal "abcd" + match offset=4 len=8 ("abcdabcd")
+        let blk1 = [0x44u8, b'a', b'b', b'c', b'd', 0x04, 0x00];
+        let single = make_frame(&[(false, &blk1)]);
+        let mut budget = 1024;
+        let dec = decompress_http_lz4_frames_bounded(&single, &mut budget, 1024).unwrap();
+        assert_eq!(dec, b"abcdabcdabcd");
+
+        // 2. Concatenated frames (frame1 + uncompressed frame2 "XYZ")
+        let mut concat = single.clone();
+        concat.extend_from_slice(&make_frame(&[(true, b"XYZ")]));
+        let mut budget2 = 1024;
+        let dec2 = decompress_http_lz4_frames_bounded(&concat, &mut budget2, 1024).unwrap();
+        assert_eq!(dec2, b"abcdabcdabcdXYZ");
+
+        // 3. Dependent blocks: block 1 emits "hello", block 2 back-references offset=5 len=5 ("hello")
+        let blk_dep = [0x01u8, 0x05, 0x00]; // 0 literals, match_len = 1+4 = 5, offset = 5
+        let dep_frame = make_frame(&[(true, b"hello"), (false, &blk_dep)]);
+        let mut budget3 = 1024;
+        let dec3 = decompress_http_lz4_frames_bounded(&dep_frame, &mut budget3, 1024).unwrap();
+        assert_eq!(dec3, b"hellohello");
+
+        // 4. Budget overflow returns 413
+        let mut small_budget = 8;
+        let err_413 = decompress_http_lz4_frames_bounded(&single, &mut small_budget, 1024)
+            .expect_err("exceeding decompression budget must return 413");
+        assert_eq!(err_413.0, 413);
+
+        // 5. Corrupt back-reference offset (> out.len()) returns 400
+        let bad_blk = [0x10u8, b'a', 0x09, 0x00]; // literal 'a', offset=9 > 1
+        let corrupt = make_frame(&[(false, &bad_blk)]);
+        let mut budget5 = 1024;
+        let err_400 = decompress_http_lz4_frames_bounded(&corrupt, &mut budget5, 1024)
+            .expect_err("corrupt match offset must return 400");
+        assert_eq!(err_400.0, 400);
+    }
 }

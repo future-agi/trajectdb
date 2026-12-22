@@ -390,23 +390,42 @@ fn json_err(msg: &'static str) -> DbError {
 
 /// Parse a JSON string into `JsonValue`.
 pub fn parse(input: &str) -> Result<JsonValue> {
-    parse_inner(input, false)
+    parse_inner(input, false, None)
 }
 
 /// Parse a JSON string into `JsonValue`, preserving bare unsigned 64-bit integers above
 /// `i64::MAX` (up to `u64::MAX`) as exact decimal `JsonValue::String` values instead of rounding
 /// them through lossy IEEE-754 `f64`.
 pub fn parse_preserving_large_u64(input: &str) -> Result<JsonValue> {
-    parse_inner(input, true)
+    parse_inner(input, true, None)
 }
 
-fn parse_inner(input: &str, preserve_large_u64: bool) -> Result<JsonValue> {
+/// Parse a top-level JSON object string into `JsonValue`, preserving bare unsigned 64-bit
+/// integers in `(i64::MAX, u64::MAX]` as exact decimal `JsonValue::String` values ONLY for
+/// top-level fields whose lowercased key is present in `u64_columns` (leaving sibling `Json`,
+/// `Dynamic`, `Variant`, and other columns parsed with standard JSON number semantics).
+pub fn parse_preserving_large_u64_for_columns(
+    input: &str,
+    u64_columns: &std::collections::HashSet<String>,
+) -> Result<JsonValue> {
+    if u64_columns.is_empty() {
+        return parse_inner(input, false, None);
+    }
+    parse_inner(input, false, Some(u64_columns))
+}
+
+fn parse_inner(
+    input: &str,
+    preserve_large_u64: bool,
+    preserve_u64_columns: Option<&std::collections::HashSet<String>>,
+) -> Result<JsonValue> {
     let mut parser = Parser {
         src: input,
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
         preserve_large_u64,
+        preserve_u64_columns,
     };
     parser.skip_ws();
     let val = parser.parse_value()?;
@@ -429,6 +448,7 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     preserve_large_u64: bool,
+    preserve_u64_columns: Option<&'a std::collections::HashSet<String>>,
 }
 
 impl<'a> Parser<'a> {
@@ -731,7 +751,15 @@ impl<'a> Parser<'a> {
                 return Err(DbError::Json(format!("expected ':' at {}", self.pos)));
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let prev_preserve = self.preserve_large_u64;
+            if self.depth == 1
+                && let Some(cols) = self.preserve_u64_columns
+            {
+                self.preserve_large_u64 = cols.contains(&key.to_ascii_lowercase());
+            }
+            let val_res = self.parse_value();
+            self.preserve_large_u64 = prev_preserve;
+            let val = val_res?;
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {

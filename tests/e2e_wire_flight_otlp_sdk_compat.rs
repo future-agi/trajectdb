@@ -2882,6 +2882,11 @@ fn multiraft_coordinator_rejects_oversized_span_ts_and_preserves_u64_max_json_ea
         .shard_status(0)
         .is_ok_and(|s| s.role == RaftRole::Leader));
 
+    let sh_http = spawn_server_with_config(
+        (*db).clone(),
+        HttpServerConfig::new("127.0.0.1:0"),
+    )
+    .unwrap();
     let mut topo = HashMap::new();
     topo.insert(
         0u32,
@@ -2889,11 +2894,11 @@ fn multiraft_coordinator_rejects_oversized_span_ts_and_preserves_u64_max_json_ea
             node_id: 1,
             shard_id: 0,
             raft_addr: node.addr().to_string(),
-            http_addr: node.addr().to_string(),
+            http_addr: sh_http.addr.clone(),
         }],
     );
     let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
-    let ring = parse_shard_spec(&format!("0=http://{}", node.addr())).unwrap();
+    let ring = parse_shard_spec(&format!("0=http://{}", sh_http.addr)).unwrap();
 
     // Test both open-auth and admin-key-only Multi-Raft coordinators
     for admin_key in [None, Some("coord-admin-secret")] {
@@ -3455,6 +3460,11 @@ fn arrow_datetime64_int_ns_scaling_dict_get_non_truncation_and_coord_scores_num(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    let sh_http_c = spawn_server_with_config(
+        (*db_c).clone(),
+        HttpServerConfig::new("127.0.0.1:0"),
+    )
+    .unwrap();
     let mut topo = HashMap::new();
     topo.insert(
         0u32,
@@ -3462,11 +3472,11 @@ fn arrow_datetime64_int_ns_scaling_dict_get_non_truncation_and_coord_scores_num(
             node_id: 1,
             shard_id: 0,
             raft_addr: node.addr().to_string(),
-            http_addr: node.addr().to_string(),
+            http_addr: sh_http_c.addr.clone(),
         }],
     );
     let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
-    let ring = parse_shard_spec(&format!("0=http://{}", node.addr())).unwrap();
+    let ring = parse_shard_spec(&format!("0=http://{}", sh_http_c.addr)).unwrap();
     let coord = spawn_coordinator_with_config(
         ring,
         CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
@@ -3492,5 +3502,338 @@ fn arrow_datetime64_int_ns_scaling_dict_get_non_truncation_and_coord_scores_num(
         sc_res.rows[0][1],
         JsonValue::Null,
         "numeric score value must not be coerced to categorical value_cat"
+    );
+
+    // 4. Coordinator custom-table JSONEachRow with UInt64 + Dynamic sibling columns must preserve
+    //    u64::MAX in `u` WITHOUT rewriting large integers in `dyn_col` into JSON strings!
+    db_c.query(
+        "CREATE TABLE coord_mixed_u64 (id Int64, u UInt64, dyn_col Dynamic) \
+         ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    let (st_cm, body_cm) = http_raw_post(
+        &coord.addr,
+        "/?query=INSERT%20INTO%20coord_mixed_u64%20FORMAT%20JSONEachRow",
+        &[],
+        br#"{"id":1,"u":18446744073709551615,"dyn_col":10000000000000000000}"#,
+    );
+    assert_eq!(st_cm, 200, "coord mixed u64 JSONEachRow failed: {body_cm}");
+    let cm_res = db_c
+        .query("SELECT toString(u), dyn_col FROM coord_mixed_u64 WHERE id = 1")
+        .unwrap();
+    assert_eq!(cm_res.rows.len(), 1);
+    assert_eq!(
+        cm_res.rows[0][0],
+        JsonValue::String("18446744073709551615".into()),
+        "coordinator UInt64 column must preserve exact u64::MAX"
+    );
+    assert!(
+        !matches!(cm_res.rows[0][1], JsonValue::String(_)),
+        "coordinator Dynamic sibling column must stay numeric, not String: {:?}",
+        cm_res.rows[0][1]
+    );
+}
+
+// ============================================================================
+// 13. Round 5 regression tests: COPY pipelined Sync + text escapes + options +
+//     tx refusal, OPERATOR level-1 gate & deep chain safety, SpanEvent level-1
+//     parity, column-scoped u64 JSONEachRow, and ::regclass RBAC visibility.
+// ============================================================================
+
+#[test]
+fn pgwire_copy_pipelined_sync_single_rfq_text_escapes_unsupported_opts_and_tx_refusal() {
+    let dir = TempDir::new("pg_copy_r5");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.query("CREATE TABLE copy_r5_ct (id Int64, label String) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE copy_r5_leg (id INT PRIMARY KEY, label TEXT)")
+        .unwrap();
+
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut s = pg_connect(&pg.addr);
+
+    // 1. Extended-protocol pipelined Parse+Bind+Describe('P')+Execute+Sync followed by
+    //    CopyData+CopyDone+Sync (libpq PQsendQueryParams + PQputCopyEnd / tokio-postgres) MUST
+    //    produce CommandComplete and EXACTLY ONE ReadyForQuery ('Z')!
+    let mut parse = Vec::new();
+    parse.extend_from_slice(b"c_pipe\0");
+    parse.extend_from_slice(b"COPY copy_r5_ct (id, label) FROM STDIN\0");
+    parse.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(&mut s, b'P', &parse);
+
+    let mut bind = Vec::new();
+    bind.extend_from_slice(b"p_pipe\0");
+    bind.extend_from_slice(b"c_pipe\0");
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(&mut s, b'B', &bind);
+
+    pg_write_msg(&mut s, b'D', b"Pp_pipe\0");
+    let mut exec = Vec::new();
+    exec.extend_from_slice(b"p_pipe\0");
+    exec.extend_from_slice(&0i32.to_be_bytes());
+    pg_write_msg(&mut s, b'E', &exec);
+    pg_write_msg(&mut s, b'S', &[]); // Pipelined Sync (must be ignored during CopyIn!)
+    s.flush().unwrap();
+
+    // Wait for CopyInResponse ('G')
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        if t == b'G' {
+            break;
+        } else if t == b'E' {
+            panic!("extended pipelined COPY failed: {}", pg_extract_err_field(&b, b'M'));
+        }
+    }
+
+    pg_write_msg(&mut s, b'd', b"1\tpipelined_ok\n");
+    pg_write_msg(&mut s, b'c', &[]);
+    pg_write_msg(&mut s, b'S', &[]); // Trailing Sync after CopyDone
+    s.flush().unwrap();
+
+    let mut saw_complete = false;
+    let mut rfq_count = 0usize;
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        if t == b'C' {
+            saw_complete = String::from_utf8_lossy(&b).contains("COPY 1");
+        } else if t == b'E' {
+            panic!("COPY completion error: {}", pg_extract_err_field(&b, b'M'));
+        } else if t == b'Z' {
+            rfq_count += 1;
+            break;
+        }
+    }
+    assert!(saw_complete, "expected COPY 1 CommandComplete");
+    assert_eq!(rfq_count, 1);
+
+    // Immediately issue SELECT 1 — if a spurious second 'Z' had been emitted, pg_simple would
+    // stop early on the extra 'Z' and return 0 rows!
+    let probe = pg_simple(&mut s, "SELECT 1 AS ok");
+    assert!(probe.error_code.is_none(), "post-COPY SELECT 1 failed: {:?}", probe);
+    assert_eq!(
+        probe.rows.len(),
+        1,
+        "extra ReadyForQuery would desync subsequent query on same connection"
+    );
+
+    // 2. Text-format COPY with octal (\101 -> 'A', \303\251 -> 'é'), hex (\x42 -> 'B'),
+    //    escaped delimiter (\,) with DELIMITER ',', and backslash-newline (\ + \n)!
+    let mut q_esc =
+        b"COPY copy_r5_ct (id, label) FROM STDIN WITH (FORMAT text, DELIMITER ',')".to_vec();
+    q_esc.push(0);
+    pg_write_msg(&mut s, b'Q', &q_esc);
+    s.flush().unwrap();
+    let (t, _) = pg_read_msg(&mut s);
+    assert_eq!(t, b'G', "expected CopyInResponse for escaped text COPY");
+    pg_write_msg(
+        &mut s,
+        b'd',
+        b"2,\\101\\x42\\303\\251\\,line1\\\nline2\n\\.\n",
+    );
+    pg_write_msg(&mut s, b'c', &[]);
+    s.flush().unwrap();
+    let mut esc_tag = String::new();
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        if t == b'C' {
+            esc_tag = String::from_utf8_lossy(&b).trim_end_matches('\0').to_string();
+        } else if t == b'E' {
+            panic!("escaped text COPY failed: {}", pg_extract_err_field(&b, b'M'));
+        } else if t == b'Z' {
+            break;
+        }
+    }
+    assert_eq!(esc_tag, "COPY 1");
+    let esc_res = db
+        .query("SELECT label FROM copy_r5_ct WHERE id = 2")
+        .unwrap();
+    assert_eq!(
+        esc_res.rows,
+        vec![vec![JsonValue::String("ABé,line1\nline2".into())]]
+    );
+
+    // 3. Unsupported COPY options (`FORCE_NULL`, `DEFAULT`) must be refused with SQLSTATE 0A000
+    let r_fn = pg_simple(
+        &mut s,
+        "COPY copy_r5_ct (id, label) FROM STDIN WITH (FORMAT csv, FORCE_NULL (label))",
+    );
+    assert_eq!(
+        r_fn.error_code.as_deref(),
+        Some("0A000"),
+        "FORCE_NULL must be rejected with 0A000: {:?}",
+        r_fn
+    );
+    let r_def = pg_simple(
+        &mut s,
+        "COPY copy_r5_ct (id, label) FROM STDIN WITH (DEFAULT 'x')",
+    );
+    assert_eq!(
+        r_def.error_code.as_deref(),
+        Some("0A000"),
+        "DEFAULT option must be rejected with 0A000: {:?}",
+        r_def
+    );
+
+    // 4. COPY into a legacy table inside an explicit BEGIN block must also be refused with 0A000
+    assert!(pg_simple(&mut s, "BEGIN").error_code.is_none());
+    let r_leg_tx = pg_simple(&mut s, "COPY copy_r5_leg (id, label) FROM STDIN");
+    assert_eq!(
+        r_leg_tx.error_code.as_deref(),
+        Some("0A000"),
+        "COPY into legacy table inside BEGIN must return 0A000: {:?}",
+        r_leg_tx
+    );
+    let _ = pg_simple(&mut s, "ROLLBACK");
+}
+
+#[test]
+fn operator_syntax_level1_refusal_deep_chain_safety_and_span_event_level1_parity() {
+    // 1. Level-1 replicated apply MUST refuse `OPERATOR(pg_catalog.=)` just like dev!
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        assert!(
+            trajectdb::query::parser::parse_query(
+                "DELETE FROM t WHERE a OPERATOR(pg_catalog.=) 1"
+            )
+            .is_err(),
+            "level-1 apply must reject OPERATOR(pg_catalog.=) for rolling-upgrade parity"
+        );
+    }
+
+    // 2. Level-2 accepts valid `a + 1 OPERATOR(pg_catalog.=) 2`
+    assert!(
+        trajectdb::query::parser::parse_query(
+            "SELECT * FROM t WHERE a + 1 OPERATOR(pg_catalog.=) 2"
+        )
+        .is_ok()
+    );
+
+    // 3. Deep chained `SELECT 1 OPERATOR(=) 1 OPERATOR(=) 1 ...` (500 repeats) must reject
+    //    cleanly without stack overflow!
+    let mut deep = String::from("SELECT 1");
+    for _ in 0..500 {
+        deep.push_str(" OPERATOR(=) 1");
+    }
+    let t0 = std::time::Instant::now();
+    let res = trajectdb::query::parser::parse_query(&deep);
+    assert!(
+        res.is_err(),
+        "chained OPERATOR(=) must be rejected cleanly without recursing"
+    );
+    assert!(t0.elapsed() < Duration::from_millis(500));
+
+    // 4. SpanEvent::from_json level-1 parity: negative Int -> 0 and untrimmed string -> 0
+    let neg_ev = json::parse(r#"{"name":"ev_neg","timestamp_ns":-5}"#).unwrap();
+    let parsed_neg = trajectdb::model::span::SpanEvent::from_json(&neg_ev).unwrap();
+    assert_eq!(
+        parsed_neg.timestamp_ns, 0,
+        "SpanEvent::from_json must match dev by mapping negative Int to 0"
+    );
+    let untrimmed_ev = json::parse(r#"{"name":"ev_ws","timestamp_ns":" 42 "}"#).unwrap();
+    let parsed_ws = trajectdb::model::span::SpanEvent::from_json(&untrimmed_ev).unwrap();
+    assert_eq!(
+        parsed_ws.timestamp_ns, 0,
+        "SpanEvent::from_json must match dev by not trimming numeric strings"
+    );
+}
+
+#[test]
+fn u64_preservation_scoped_to_u64_columns_and_regclass_role_visibility() {
+    let dir = TempDir::new("u64_scope_and_regclass_rbac");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    // 1. Table with UInt64 + Dynamic + Json sibling columns: single-node HTTP JSONEachRow MUST
+    //    preserve u64::MAX in `u` WITHOUT rewriting large integers in `dyn_col` or `json_col`
+    //    into JSON strings!
+    db.query(
+        "CREATE TABLE mixed_u64_cols (id Int64, u UInt64, dyn_col Dynamic, json_col Json) \
+         ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let (st, _, body) = send_http(
+        &srv.addr,
+        "POST",
+        "/?query=INSERT%20INTO%20mixed_u64_cols%20FORMAT%20JSONEachRow",
+        br#"{"id":1,"u":18446744073709551615,"dyn_col":10000000000000000000,"json_col":{"big":10000000000000000000}}"#,
+    );
+    assert_eq!(st, 200, "insert failed: {}", String::from_utf8_lossy(&body));
+    let q = db
+        .query("SELECT toString(u), dyn_col, json_col FROM mixed_u64_cols WHERE id = 1")
+        .unwrap();
+    assert_eq!(q.rows.len(), 1);
+    assert_eq!(
+        q.rows[0][0],
+        JsonValue::String("18446744073709551615".into()),
+        "UInt64 column must retain exact u64::MAX"
+    );
+    assert!(
+        !matches!(q.rows[0][1], JsonValue::String(_)),
+        "Dynamic sibling column must stay numeric, not String: {:?}",
+        q.rows[0][1]
+    );
+    let json_cell = &q.rows[0][2];
+    let nested_big = match json_cell {
+        JsonValue::Object(m) => m.get("big").cloned(),
+        JsonValue::String(s) => json::parse(s)
+            .ok()
+            .and_then(|v| v.get("big").cloned()),
+        _ => None,
+    };
+    assert!(
+        !matches!(nested_big, Some(JsonValue::String(_))),
+        "Json sibling column's nested large integer must stay numeric, not String: {:?}",
+        json_cell
+    );
+
+    // 2. ::regclass visibility: non-admin role MUST get NULL for a table hidden from it, while
+    //    admin receives the positive OID!
+    db.query("CREATE TABLE public_vis_tbl (id Int64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE secret_hidden_tbl (id Int64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.set_api_key(vec!["adm_regclass_key_99".into()]).unwrap();
+    let limited_key = "tdb_limited_regclass_key_99";
+    let limited = RoleDef {
+        role_name: "limited_regclass_role".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["public_vis_tbl".into()]),
+        api_key: Some(limited_key.into()),
+        created_ns: now_unix_nanos(),
+    };
+    db.create_role(limited).unwrap();
+
+    let mut pg_cfg = PgWireConfig::new("127.0.0.1:0");
+    pg_cfg.auth_mode = PgAuthMode::Cleartext;
+    let pg = spawn_pgwire_server_with_config(db.clone(), pg_cfg).unwrap();
+
+    let mut s_lim = pg_connect_as(&pg.addr, "limited_regclass_role", Some(limited_key));
+    let r_hidden = pg_simple(&mut s_lim, "SELECT 'secret_hidden_tbl'::regclass AS oid");
+    assert!(r_hidden.error_code.is_none(), "regclass query failed: {:?}", r_hidden);
+    assert_eq!(
+        r_hidden.rows[0][0], None,
+        "non-admin role must NOT resolve hidden table OID via ::regclass"
+    );
+    let r_vis = pg_simple(&mut s_lim, "SELECT 'public_vis_tbl'::regclass AS oid");
+    assert!(r_vis.error_code.is_none());
+    assert!(
+        pg_cell_text(&r_vis.rows[0][0])
+            .and_then(|t| t.parse::<i64>().ok())
+            .is_some_and(|oid| oid > 0),
+        "allowed table should resolve to positive OID for non-admin: {:?}",
+        r_vis.rows
+    );
+
+    let r_admin = db
+        .query("SELECT 'secret_hidden_tbl'::regclass AS oid")
+        .unwrap();
+    assert!(
+        matches!(r_admin.rows[0][0], JsonValue::Int(oid) if oid > 0),
+        "admin must resolve secret_hidden_tbl OID: {:?}",
+        r_admin.rows
     );
 }

@@ -43350,7 +43350,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
                 && is_pg_catalog_cast_type(target_type)
             {
-                eval_pg_catalog_cast_value(v, target_type, ctx.db.as_ref())
+                eval_pg_catalog_cast_value(
+                    v,
+                    target_type,
+                    ctx.db.as_ref(),
+                    ctx.active_role.as_deref(),
+                )
             } else {
                 match eval_cast_value(v, target_type) {
                     Ok(out) => out,
@@ -49769,6 +49774,7 @@ fn eval_pg_catalog_cast_value(
     v: JsonValue,
     target_type: &str,
     db: Option<&TrajectDb>,
+    role: Option<&str>,
 ) -> JsonValue {
     if matches!(v, JsonValue::Null) {
         return JsonValue::Null;
@@ -49786,7 +49792,7 @@ fn eval_pg_catalog_cast_value(
         if let JsonValue::Int(i) = v {
             return JsonValue::Int(i);
         }
-        return crate::server::pgwire::resolve_pg_class_oid_by_name(db, &format_cell(&v))
+        return crate::server::pgwire::resolve_pg_class_oid_by_name(db, role, &format_cell(&v))
             .map(JsonValue::Int)
             .unwrap_or(JsonValue::Null);
     }
@@ -49810,7 +49816,7 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
     if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
         && is_pg_catalog_cast_type(target_type)
     {
-        return Ok(eval_pg_catalog_cast_value(v, target_type, None));
+        return Ok(eval_pg_catalog_cast_value(v, target_type, None, None));
     }
     let parsed = CustomColType::parse_ch_type(target_type).map_err(|_| {
         DbError::QueryExec(format!("unsupported CAST target type '{target_type}'"))
@@ -79121,7 +79127,11 @@ fn is_attr_map_col(col: &str) -> bool {
 fn expr_is_pure_vec_const(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) => true,
-        Expr::UnaryNeg(inner) | Expr::Cast { expr: inner, .. } => expr_is_pure_vec_const(inner),
+        Expr::UnaryNeg(inner) => expr_is_pure_vec_const(inner),
+        Expr::Cast {
+            expr: inner,
+            target_type,
+        } => !is_pg_catalog_cast_type(target_type) && expr_is_pure_vec_const(inner),
         Expr::Binary {
             left,
             op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,

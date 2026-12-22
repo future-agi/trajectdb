@@ -1573,8 +1573,77 @@ pub fn stream_zstd_parquet_chunks(
     stream_zstd_parquet_chunks_with_types(columns, Vec::new(), rows)
 }
 
-fn is_list_of(dt: &DataType, inner: &DataType) -> bool {
-    matches!(dt, DataType::List(f) if f.data_type() == inner)
+fn unify_two_arrow_data_types(a: &DataType, b: &DataType) -> Option<DataType> {
+    if a == b {
+        return Some(a.clone());
+    }
+    if a == &DataType::Null {
+        return Some(b.clone());
+    }
+    if b == &DataType::Null {
+        return Some(a.clone());
+    }
+    if (a == &DataType::Int64 && b == &DataType::Float64)
+        || (a == &DataType::Float64 && b == &DataType::Int64)
+    {
+        return Some(DataType::Float64);
+    }
+    // Rolling-upgrade & mixed-shard DateTime64 reconciliation: an older/unhinted shard emits
+    // `Int64` (UTC epoch nanoseconds) while an upgraded/hinted shard emits `Timestamp(unit, tz)`.
+    match (a, b) {
+        (DataType::Int64, DataType::Timestamp(u, tz))
+        | (DataType::Timestamp(u, tz), DataType::Int64) => {
+            return Some(DataType::Timestamp(*u, tz.clone()));
+        }
+        (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => {
+            return Some(DataType::Timestamp(
+                TimeUnit::Nanosecond,
+                Some(Arc::from("UTC")),
+            ));
+        }
+        _ => {}
+    }
+    // Recursive list unification (e.g. `List<Int64>` + `List<Float64>` -> `List<Float64>`,
+    // `List<Int64>` + `List<Timestamp>` -> `List<Timestamp>`, `List<Struct>` + `List<Utf8>` ->
+    // `List<Utf8>`).
+    if let (DataType::List(fa), DataType::List(fb)) = (a, b) {
+        if let Some(unified_inner) = unify_two_arrow_data_types(fa.data_type(), fb.data_type()) {
+            return Some(DataType::List(Arc::new(Field::new(
+                "item",
+                unified_inner,
+                true,
+            ))));
+        }
+        return Some(DataType::Utf8);
+    }
+    // When one shard fell back to Utf8 for legacy text / heterogeneous container cells while
+    // another produced a typed container, list, or timestamp, reconcile cleanly to Utf8.
+    let is_utf8_fallback_target = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Map(_, _)
+                | DataType::Struct(_)
+                | DataType::Timestamp(_, _)
+                | DataType::List(_)
+        )
+    };
+    if (a == &DataType::Utf8 && is_utf8_fallback_target(b))
+        || (b == &DataType::Utf8 && is_utf8_fallback_target(a))
+    {
+        return Some(DataType::Utf8);
+    }
+    // Mixed scalar vs container across shards (e.g., Int64 vs Struct/Map) degrades cleanly to Utf8.
+    let is_scalar = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Int64 | DataType::Float64 | DataType::Boolean | DataType::Utf8
+        )
+    };
+    let is_container = |dt: &DataType| matches!(dt, DataType::Struct(_) | DataType::Map(_, _));
+    if (is_scalar(a) && is_container(b)) || (is_scalar(b) && is_container(a)) {
+        return Some(DataType::Utf8);
+    }
+    None
 }
 
 fn unify_arrow_data_types(
@@ -1591,45 +1660,16 @@ fn unify_arrow_data_types(
             distinct.push(dt);
         }
     }
-    if distinct.len() == 1 {
-        return Ok(distinct[0].clone());
+    let mut acc = distinct[0].clone();
+    for next in &distinct[1..] {
+        let Some(unified) = unify_two_arrow_data_types(&acc, next) else {
+            return Err(DbError::Codec(format!(
+                "cannot unify incompatible Arrow column '{field_name}' types across shards: {distinct:?}"
+            )));
+        };
+        acc = unified;
     }
-    if distinct.len() == 2 {
-        let a = distinct[0];
-        let b = distinct[1];
-        if (a == &DataType::Int64 && b == &DataType::Float64)
-            || (a == &DataType::Float64 && b == &DataType::Int64)
-        {
-            return Ok(DataType::Float64);
-        }
-        if (is_list_of(a, &DataType::Int64) && is_list_of(b, &DataType::Float64))
-            || (is_list_of(a, &DataType::Float64) && is_list_of(b, &DataType::Int64))
-        {
-            return Ok(DataType::List(Arc::new(Field::new(
-                "item",
-                DataType::Float64,
-                true,
-            ))));
-        }
-        // When one shard fell back to Utf8 for legacy text while another produced a typed
-        // container/timestamp, reconcile both shards cleanly to Utf8.
-        if (a == &DataType::Utf8
-            && matches!(
-                b,
-                DataType::Map(_, _) | DataType::Struct(_) | DataType::Timestamp(_, _)
-            ))
-            || (b == &DataType::Utf8
-                && matches!(
-                    a,
-                    DataType::Map(_, _) | DataType::Struct(_) | DataType::Timestamp(_, _)
-                ))
-        {
-            return Ok(DataType::Utf8);
-        }
-    }
-    Err(DbError::Codec(format!(
-        "cannot unify incompatible Arrow column '{field_name}' types across shards: {distinct:?}"
-    )))
+    Ok(acc)
 }
 
 fn arrow_cell_to_utf8_json(arr: &dyn Array, idx: usize) -> JsonValue {
@@ -1713,6 +1753,55 @@ fn arrow_cell_to_utf8_json(arr: &dyn Array, idx: usize) -> JsonValue {
     }
 }
 
+fn build_timestamp_array_from_ns_iter(
+    unit: TimeUnit,
+    tz: &Option<Arc<str>>,
+    ns_vals: impl ExactSizeIterator<Item = Option<i64>>,
+) -> ArrayRef {
+    let scale = |ns: i64| -> i64 {
+        match unit {
+            TimeUnit::Second => ns.div_euclid(1_000_000_000),
+            TimeUnit::Millisecond => ns.div_euclid(1_000_000),
+            TimeUnit::Microsecond => ns.div_euclid(1_000),
+            TimeUnit::Nanosecond => ns,
+        }
+    };
+    match unit {
+        TimeUnit::Second => {
+            let a = TimestampSecondArray::from_iter(ns_vals.map(|v| v.map(scale)));
+            Arc::new(if let Some(t) = tz.clone() {
+                a.with_timezone(t)
+            } else {
+                a
+            })
+        }
+        TimeUnit::Millisecond => {
+            let a = TimestampMillisecondArray::from_iter(ns_vals.map(|v| v.map(scale)));
+            Arc::new(if let Some(t) = tz.clone() {
+                a.with_timezone(t)
+            } else {
+                a
+            })
+        }
+        TimeUnit::Microsecond => {
+            let a = TimestampMicrosecondArray::from_iter(ns_vals.map(|v| v.map(scale)));
+            Arc::new(if let Some(t) = tz.clone() {
+                a.with_timezone(t)
+            } else {
+                a
+            })
+        }
+        TimeUnit::Nanosecond => {
+            let a = TimestampNanosecondArray::from_iter(ns_vals);
+            Arc::new(if let Some(t) = tz.clone() {
+                a.with_timezone(t)
+            } else {
+                a
+            })
+        }
+    }
+}
+
 fn cast_arrow_array(arr: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
     if arr.data_type() == target_dt {
         return Ok(Arc::clone(arr));
@@ -1735,39 +1824,82 @@ fn cast_arrow_array(arr: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
         }
         return Ok(Arc::new(b.finish()));
     }
-    if is_list_of(arr.data_type(), &DataType::Int64) && is_list_of(target_dt, &DataType::Float64) {
+    if arr.data_type() == &DataType::Int64
+        && let DataType::Timestamp(target_unit, target_tz) = target_dt
+    {
+        let ia = arr
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| DbError::Codec("expected Int64Array for Int64->Timestamp cast".into()))?;
+        return Ok(build_timestamp_array_from_ns_iter(
+            *target_unit,
+            target_tz,
+            (0..ia.len()).map(|i| (!ia.is_null(i)).then(|| ia.value(i))),
+        ));
+    }
+    if let (DataType::Timestamp(src_unit, _), DataType::Timestamp(target_unit, target_tz)) =
+        (arr.data_type(), target_dt)
+    {
+        let ns_vec: Vec<Option<i64>> = match src_unit {
+            TimeUnit::Second => {
+                let a = arr
+                    .as_any()
+                    .downcast_ref::<TimestampSecondArray>()
+                    .ok_or_else(|| DbError::Codec("expected TimestampSecondArray".into()))?;
+                (0..a.len())
+                    .map(|i| (!a.is_null(i)).then(|| a.value(i).saturating_mul(1_000_000_000)))
+                    .collect()
+            }
+            TimeUnit::Millisecond => {
+                let a = arr
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .ok_or_else(|| DbError::Codec("expected TimestampMillisecondArray".into()))?;
+                (0..a.len())
+                    .map(|i| (!a.is_null(i)).then(|| a.value(i).saturating_mul(1_000_000)))
+                    .collect()
+            }
+            TimeUnit::Microsecond => {
+                let a = arr
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .ok_or_else(|| DbError::Codec("expected TimestampMicrosecondArray".into()))?;
+                (0..a.len())
+                    .map(|i| (!a.is_null(i)).then(|| a.value(i).saturating_mul(1_000)))
+                    .collect()
+            }
+            TimeUnit::Nanosecond => {
+                let a = arr
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .ok_or_else(|| DbError::Codec("expected TimestampNanosecondArray".into()))?;
+                (0..a.len())
+                    .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+                    .collect()
+            }
+        };
+        return Ok(build_timestamp_array_from_ns_iter(
+            *target_unit,
+            target_tz,
+            ns_vec.into_iter(),
+        ));
+    }
+    if let (DataType::List(_), DataType::List(target_field)) = (arr.data_type(), target_dt) {
         let la = arr
             .as_any()
             .downcast_ref::<ListArray>()
-            .ok_or_else(|| DbError::Codec("expected ListArray for List<Int64>->List<Float64> cast".into()))?;
-        let mut lb = ListBuilder::new(Float64Builder::new());
-        for i in 0..la.len() {
-            if la.is_null(i) {
-                lb.append(false);
-            } else {
-                let vals = la.value(i);
-                let ia = vals
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .ok_or_else(|| DbError::Codec("expected Int64Array inside ListArray".into()))?;
-                for j in 0..ia.len() {
-                    if ia.is_null(j) {
-                        lb.values().append_null();
-                    } else {
-                        lb.values().append_value(ia.value(j) as f64);
-                    }
-                }
-                lb.append(true);
-            }
-        }
-        return Ok(Arc::new(lb.finish()));
-    }
-    if target_dt == &DataType::Utf8
-        && matches!(
-            arr.data_type(),
-            DataType::Map(_, _) | DataType::Struct(_) | DataType::Timestamp(_, _)
+            .ok_or_else(|| DbError::Codec("expected ListArray for List cast".into()))?;
+        let cast_values = cast_arrow_array(la.values(), target_field.data_type())?;
+        let new_list = ListArray::try_new(
+            Arc::clone(target_field),
+            la.offsets().clone(),
+            cast_values,
+            la.nulls().cloned(),
         )
-    {
+        .map_err(|e| DbError::Codec(format!("Arrow List cast failed: {e}")))?;
+        return Ok(Arc::new(new_list));
+    }
+    if target_dt == &DataType::Utf8 {
         let mut sb = StringBuilder::with_capacity(arr.len(), arr.len().min(4096) * 24);
         for i in 0..arr.len() {
             if arr.is_null(i) {
@@ -2015,5 +2147,55 @@ mod tests {
             ipc_rows += b.unwrap().num_rows();
         }
         assert_eq!(ipc_rows, 2);
+    }
+
+    #[test]
+    fn test_unify_and_cast_arrow_mixed_shard_types() {
+        let struct_dt = DataType::Struct(
+            vec![
+                Field::new("_1", DataType::Int64, true),
+                Field::new("_2", DataType::Utf8, true),
+            ]
+            .into(),
+        );
+        let list_struct_dt = DataType::List(Arc::new(Field::new("item", struct_dt.clone(), true)));
+        let ts_ms_dt = DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC")));
+
+        // 1. List(Struct) vs Utf8 -> Utf8 (no 500 on mixed-shard fallback)
+        assert_eq!(
+            unify_arrow_data_types("tup_arr", &[list_struct_dt.clone(), DataType::Utf8], &DataType::Utf8)
+                .unwrap(),
+            DataType::Utf8
+        );
+
+        // 2. Int64 (older shard epoch ns) vs Timestamp(ms, UTC) -> Timestamp(ms, UTC) with scaling
+        assert_eq!(
+            unify_arrow_data_types("ts", &[DataType::Int64, ts_ms_dt.clone()], &DataType::Utf8)
+                .unwrap(),
+            ts_ms_dt
+        );
+        let ns_arr: ArrayRef = Arc::new(Int64Array::from(vec![Some(1_704_067_200_123_000_000), None]));
+        let cast_ts = cast_arrow_array(&ns_arr, &ts_ms_dt).unwrap();
+        let ts_out = cast_ts
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .unwrap();
+        assert_eq!(ts_out.value(0), 1_704_067_200_123);
+        assert!(ts_out.is_null(1));
+
+        // 3. Int64 vs Struct -> Utf8 fallback
+        assert_eq!(
+            unify_arrow_data_types("mixed", &[DataType::Int64, struct_dt], &DataType::Utf8)
+                .unwrap(),
+            DataType::Utf8
+        );
+
+        // 4. Recursive List(Int64) vs List(Float64) -> List(Float64)
+        let list_i64 = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+        let list_f64 = DataType::List(Arc::new(Field::new("item", DataType::Float64, true)));
+        assert_eq!(
+            unify_arrow_data_types("nums", &[list_i64, list_f64.clone()], &DataType::Utf8).unwrap(),
+            list_f64
+        );
     }
 }
