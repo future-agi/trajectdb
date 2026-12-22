@@ -248,6 +248,27 @@ fn compliance_verification_rejects_unexpected_unsigned_fields_at_every_level() {
         String::from_utf8_lossy(&pretty_out.stderr)
     );
 
+    // Verify that `HybridPqSignature::from_json_value` remains lenient on extra keys
+    // (preserving v1.12.0 robotics flight-policy compatibility) while `from_json_value_strict`
+    // rejects unexpected unsigned keys for compliance bundles.
+    {
+        let mut sig_with_extra = bundle_json.get("signature").unwrap().clone();
+        if let JsonValue::Object(ref mut m) = sig_with_extra {
+            m.insert("extra_policy_hint".into(), JsonValue::String("ok".into()));
+        }
+        assert!(
+            trajectdb::crypto::proofs::HybridPqSignature::from_json_value(&sig_with_extra).is_ok(),
+            "shared HybridPqSignature::from_json_value must stay lenient for non-compliance callers"
+        );
+        let strict_err =
+            trajectdb::crypto::proofs::HybridPqSignature::from_json_value_strict(&sig_with_extra)
+                .unwrap_err();
+        assert!(
+            strict_err.to_string().contains("unexpected unsigned field"),
+            "HybridPqSignature::from_json_value_strict must reject extra keys, got: {strict_err}"
+        );
+    }
+
     for (label, bad_val) in &cases {
         let bad_str = bad_val.to_canonical_string();
         let parse_err = ComplianceEvidenceBundle::from_json(&bad_str).unwrap_err();
@@ -467,8 +488,12 @@ fn compliance_and_integrity_succeed_after_shred_with_all_null_string_tiles() {
     )
     .unwrap();
 
-    // Insert 33,000 rows: first 32,768 rows have NULL `s` (producing an entire empty sealed tile
-    // in CTSEG_CODEC_STRING_TILED_AEAD), followed by 232 non-NULL strings in tile 1.
+    // Insert 33,000 rows in a single segment: first 32,768 rows have NULL `s` (producing an
+    // entire empty sealed tile in `CTSEG_CODEC_STRING_TILED_AEAD`), followed by 232 distinct
+    // ~20 KiB strings in tile 1 (~4.6 MiB > MAX_DICT_RAW_BYTES = 4 MiB) so the encoder bypasses
+    // dictionary encoding and writes `COL_ENC_STRING_TILED_ZSTD` -> `CTSEG_CODEC_STRING_TILED_AEAD`
+    // (codec 6).
+    let pad = "x".repeat(20_000);
     let mut rows = Vec::with_capacity(33_000);
     for id in 0..33_000i64 {
         let mut r = std::collections::BTreeMap::new();
@@ -476,13 +501,24 @@ fn compliance_and_integrity_succeed_after_shred_with_all_null_string_tiles() {
         if id < 32_768 {
             r.insert("s".into(), JsonValue::Null);
         } else {
-            r.insert("s".into(), JsonValue::String(format!("secret_val_{id}")));
+            r.insert("s".into(), JsonValue::String(format!("secret_unique_val_{id:08}_{pad}")));
         }
         rows.push(r);
     }
     db.insert_custom_rows("enc_null", rows).unwrap();
     db.flush().unwrap();
     db.custom_tables().flush_table("enc_null").unwrap();
+
+    // Prove non-vacuously that the flushed `.ctseg` actually wrote `CTSEG_CODEC_STRING_TILED_AEAD`
+    // (codec 6) with at least one empty sealed tile (tile 0, all-NULL).
+    let codecs = db
+        .custom_tables()
+        .column_block_codecs("enc_null", "s")
+        .unwrap();
+    assert!(
+        codecs.iter().any(|&(codec, empty_tiles)| codec == 6 && empty_tiles >= 1),
+        "expected CTSEG_CODEC_STRING_TILED_AEAD (codec 6) with >= 1 empty sealed tile, got: {codecs:?}"
+    );
 
     db.query("SHRED ENCRYPTION KEY 'k1'").unwrap();
     let scrub = db.verify_integrity().unwrap();

@@ -3331,6 +3331,12 @@ struct LoadedMv {
     /// Persistent per-instance UUID of the custom source table that `applied_custom_seq` tracks
     /// (`None` for non-custom views, pre-tracking checkpoints, or before a table instance is bound).
     applied_custom_table_uuid: Option<String>,
+    /// Last `applied_custom_seq` value durably written to this MV's `.wal` or `.bin` snapshot.
+    /// Used so `flush()` and amortized zero-match cursor persistence keep selective views from
+    /// lagging indefinitely behind non-matching custom-table batches.
+    persisted_custom_seq: Option<u64>,
+    /// Number of consecutive non-matching custom-table batches since the last durable cursor write.
+    unmatched_batches_since_cursor_persist: usize,
     // Older checkpoints could persist invalidated groups without erasing them.
     legacy_span_checkpoint: bool,
     /// Cached index of this MV's unconditional `COUNT(*)`/`COUNT(1)` aggregate (if any).
@@ -3403,6 +3409,8 @@ impl LoadedMv {
             applied_custom_seq: None,
             applied_custom_ranges: Vec::new(),
             applied_custom_table_uuid: None,
+            persisted_custom_seq: None,
+            unmatched_batches_since_cursor_persist: 0,
             legacy_span_checkpoint: false,
             uncond_count_idx,
             total_count_rows: 0,
@@ -4187,6 +4195,8 @@ impl LoadedMv {
         }
         if let Some(seq) = parsed.get("applied_custom_seq").and_then(JsonValue::as_u64) {
             self.applied_custom_seq = Some(seq);
+            self.persisted_custom_seq = Some(seq);
+            self.unmatched_batches_since_cursor_persist = 0;
             self.applied_custom_ranges.clear();
             if let Some(arr) = parsed
                 .get("applied_custom_ranges")
@@ -4206,6 +4216,15 @@ impl LoadedMv {
                 }
                 self.applied_custom_ranges.sort_unstable();
             }
+        } else if matches!(self.def.source_table, MvSourceTable::Custom(_)) {
+            // A custom-table MV delta without `applied_custom_seq` was written by an older build
+            // (e.g. after a rollback/downgrade). Clear any stale checkpoint cursor so open-time
+            // `adopt_legacy_custom_seq` adopts the table's current sequence instead of re-feeding
+            // those older-build batches a second time.
+            self.applied_custom_seq = None;
+            self.persisted_custom_seq = None;
+            self.unmatched_batches_since_cursor_persist = 0;
+            self.applied_custom_ranges.clear();
         }
         if let Some(uid) = parsed
             .get("applied_custom_table_uuid")
@@ -4441,6 +4460,8 @@ impl LoadedMv {
         self.applied_custom_seq = parsed
             .get("applied_custom_seq")
             .and_then(JsonValue::as_u64);
+        self.persisted_custom_seq = self.applied_custom_seq;
+        self.unmatched_batches_since_cursor_persist = 0;
         self.applied_custom_table_uuid = parsed
             .get("applied_custom_table_uuid")
             .and_then(JsonValue::as_str)
@@ -5932,6 +5953,8 @@ impl MaterializedViewCatalog {
             mv.seen_store = store;
             mv.checkpoint_wal_seq = seq;
             mv.batches_since_checkpoint = 0;
+            mv.persisted_custom_seq = mv.applied_custom_seq;
+            mv.unmatched_batches_since_cursor_persist = 0;
             mv.upgrade_snapshot = false;
         }
         self.reset_wal(name)?;
@@ -6145,12 +6168,16 @@ impl MaterializedViewCatalog {
             prev_custom_seq: Option<u64>,
             prev_custom_ranges: Vec<(u64, u64)>,
             prev_custom_table_uuid: Option<String>,
+            prev_persisted_custom_seq: Option<u64>,
+            prev_unmatched_batches: usize,
         }
         struct CursorRollback {
             name: String,
             prev_seq: Option<u64>,
             prev_ranges: Vec<(u64, u64)>,
             prev_table_uuid: Option<String>,
+            prev_persisted_seq: Option<u64>,
+            prev_unmatched_batches: usize,
         }
         let mut dirty_deltas: Vec<PendingMvDelta> = Vec::new();
         let mut unmatched_cursor_rollbacks: Vec<CursorRollback> = Vec::new();
@@ -6176,6 +6203,8 @@ impl MaterializedViewCatalog {
             let prev_custom_seq = mv.applied_custom_seq;
             let prev_custom_ranges = mv.applied_custom_ranges.clone();
             let prev_custom_table_uuid = mv.applied_custom_table_uuid.clone();
+            let prev_persisted_custom_seq = mv.persisted_custom_seq;
+            let prev_unmatched_batches = mv.unmatched_batches_since_cursor_persist;
             let mut prev_groups = HashMap::new();
             let mut matched = 0usize;
             let mut touched_groups = HashSet::new();
@@ -6192,14 +6221,27 @@ impl MaterializedViewCatalog {
             if let Some((start_seq, end_seq)) = seq_range {
                 mv.advance_custom_cursor_for_batch(start_seq, end_seq, table_uuid);
             }
-            if matched > 0 {
-                if let Some((sid, ridx, step)) = raft_step {
+            let persist_unmatched_cursor = if matched == 0
+                && mv.applied_custom_seq != mv.persisted_custom_seq
+            {
+                mv.unmatched_batches_since_cursor_persist =
+                    mv.unmatched_batches_since_cursor_persist.saturating_add(1);
+                mv.unmatched_batches_since_cursor_persist >= checkpoint_every
+            } else {
+                false
+            };
+            if matched > 0 || persist_unmatched_cursor {
+                if matched > 0
+                    && let Some((sid, ridx, step)) = raft_step
+                {
                     mv.record_raft_step(sid, ridx, step);
                 }
                 total_updates += matched;
                 let frame_seq = mv.wal_seq;
                 mv.wal_seq = mv.wal_seq.saturating_add(1);
                 mv.batches_since_checkpoint += 1;
+                mv.persisted_custom_seq = mv.applied_custom_seq;
+                mv.unmatched_batches_since_cursor_persist = 0;
                 let needs_checkpoint = mv.batches_since_checkpoint >= checkpoint_every;
                 let payload = if needs_checkpoint {
                     mv.checkpoint_wal_seq = mv.wal_seq;
@@ -6222,16 +6264,21 @@ impl MaterializedViewCatalog {
                     prev_custom_seq,
                     prev_custom_ranges,
                     prev_custom_table_uuid,
+                    prev_persisted_custom_seq,
+                    prev_unmatched_batches,
                 });
             } else if mv.applied_custom_seq != prev_custom_seq
                 || mv.applied_custom_ranges != prev_custom_ranges
                 || mv.applied_custom_table_uuid != prev_custom_table_uuid
+                || mv.unmatched_batches_since_cursor_persist != prev_unmatched_batches
             {
                 unmatched_cursor_rollbacks.push(CursorRollback {
                     name: mv.def.name.clone(),
                     prev_seq: prev_custom_seq,
                     prev_ranges: prev_custom_ranges,
                     prev_table_uuid: prev_custom_table_uuid,
+                    prev_persisted_seq: prev_persisted_custom_seq,
+                    prev_unmatched_batches,
                 });
             }
         }
@@ -6268,6 +6315,9 @@ impl MaterializedViewCatalog {
                             mv.applied_custom_seq = pending.prev_custom_seq;
                             mv.applied_custom_ranges = pending.prev_custom_ranges;
                             mv.applied_custom_table_uuid = pending.prev_custom_table_uuid;
+                            mv.persisted_custom_seq = pending.prev_persisted_custom_seq;
+                            mv.unmatched_batches_since_cursor_persist =
+                                pending.prev_unmatched_batches;
                         }
                     }
                     for rb in unmatched_cursor_rollbacks.drain(..) {
@@ -6275,6 +6325,8 @@ impl MaterializedViewCatalog {
                             mv.applied_custom_seq = rb.prev_seq;
                             mv.applied_custom_ranges = rb.prev_ranges;
                             mv.applied_custom_table_uuid = rb.prev_table_uuid;
+                            mv.persisted_custom_seq = rb.prev_persisted_seq;
+                            mv.unmatched_batches_since_cursor_persist = rb.prev_unmatched_batches;
                         }
                     }
                 }
@@ -6333,6 +6385,8 @@ impl MaterializedViewCatalog {
                         let frame_seq = mv.wal_seq;
                         mv.wal_seq = mv.wal_seq.saturating_add(1);
                         mv.batches_since_checkpoint += 1;
+                        mv.persisted_custom_seq = mv.applied_custom_seq;
+                        mv.unmatched_batches_since_cursor_persist = 0;
                         let payload = mv.encode_wal_delta_payload(&empty_groups, &[]);
                         dirty.push((mv.def.name.clone(), frame_seq, payload));
                     }
@@ -6372,11 +6426,16 @@ impl MaterializedViewCatalog {
                 }
             }
         }
+        fn is_simple_ident(s: &str) -> bool {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
         fn collect_filter_cols(
             f: &MvFilter,
             out: &mut HashSet<String>,
             schema_cols: Option<&[super::custom_tables::CustomColDef]>,
-        ) {
+        ) -> bool {
             match f {
                 MvFilter::IsNotNull(c)
                 | MvFilter::IsNotEmpty(c)
@@ -6386,20 +6445,23 @@ impl MaterializedViewCatalog {
                 | MvFilter::GreaterOrEqual { field: c, .. }
                 | MvFilter::LessThan { field: c, .. }
                 | MvFilter::LessOrEqual { field: c, .. } => {
-                    add_col_ci(out, c, schema_cols);
+                    let trimmed = c.trim();
+                    if !is_simple_ident(trimmed) {
+                        return false;
+                    }
+                    add_col_ci(out, trimmed, schema_cols);
+                    true
                 }
                 MvFilter::And(items) | MvFilter::Or(items) => {
                     for item in items {
-                        collect_filter_cols(item, out, schema_cols);
+                        if !collect_filter_cols(item, out, schema_cols) {
+                            return false;
+                        }
                     }
+                    true
                 }
                 MvFilter::Not(inner) => collect_filter_cols(inner, out, schema_cols),
             }
-        }
-        fn is_simple_ident(s: &str) -> bool {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         }
         let guard = self.mvs.read().ok()?;
         let names = guard
@@ -6443,15 +6505,33 @@ impl MaterializedViewCatalog {
                     MvGroupKey::Attribute { .. } | MvGroupKey::Expr { .. } => return None,
                 }
             }
-            if let Some(ref wf) = mv.def.where_filter {
-                collect_filter_cols(wf, &mut cols, schema_cols);
+            if let Some(ref wf) = mv.def.where_filter
+                && !collect_filter_cols(wf, &mut cols, schema_cols)
+            {
+                return None;
             }
             for (rls_col, _) in &mv.def.rls_filters {
+                if !is_simple_ident(rls_col.trim()) {
+                    return None;
+                }
                 add_col_ci(&mut cols, rls_col, schema_cols);
             }
             for agg in &mv.def.aggregates {
-                if let Some(ref cond) = agg.condition {
-                    collect_filter_cols(cond, &mut cols, schema_cols);
+                if let Some(ref cond) = agg.condition
+                    && !collect_filter_cols(cond, &mut cols, schema_cols)
+                {
+                    return None;
+                }
+                match &agg.func {
+                    MvAggregateFunc::ArgMax { arg_expr }
+                    | MvAggregateFunc::ArgMin { arg_expr } => {
+                        let arg = arg_expr.trim();
+                        if !is_simple_ident(arg) {
+                            return None;
+                        }
+                        add_col_ci(&mut cols, arg, schema_cols);
+                    }
+                    _ => {}
                 }
                 let expr = agg.expr.trim();
                 if expr.is_empty() || expr == "*" || expr == "1" {
@@ -6517,6 +6597,8 @@ impl MaterializedViewCatalog {
                         mv.wal_seq = mv.wal_seq.saturating_add(1);
                         mv.checkpoint_wal_seq = mv.wal_seq;
                         mv.batches_since_checkpoint = 0;
+                        mv.persisted_custom_seq = mv.applied_custom_seq;
+                        mv.unmatched_batches_since_cursor_persist = 0;
                         snapshots.push((mv.def.name.clone(), mv.encode_state_bin()));
                     }
                 } else if mv.applied_custom_table_uuid.is_none()
@@ -6527,6 +6609,8 @@ impl MaterializedViewCatalog {
                         mv.wal_seq = mv.wal_seq.saturating_add(1);
                         mv.checkpoint_wal_seq = mv.wal_seq;
                         mv.batches_since_checkpoint = 0;
+                        mv.persisted_custom_seq = mv.applied_custom_seq;
+                        mv.unmatched_batches_since_cursor_persist = 0;
                         snapshots.push((mv.def.name.clone(), mv.encode_state_bin()));
                     }
                 }
@@ -6541,7 +6625,7 @@ impl MaterializedViewCatalog {
 
     /// Return `(table_name, min_applied_custom_seq)` for each custom source table that has
     /// at least one incremental MV tracking `applied_custom_seq`.
-    pub(crate) fn custom_table_watermarks(&self) -> Vec<(String, u64)> {
+    pub fn custom_table_watermarks(&self) -> Vec<(String, u64)> {
         let Ok(guard) = self.mvs.read() else {
             return Vec::new();
         };
@@ -6797,6 +6881,8 @@ impl MaterializedViewCatalog {
                     let frame_seq = mv.wal_seq;
                     mv.wal_seq = mv.wal_seq.saturating_add(1);
                     mv.batches_since_checkpoint += 1;
+                    mv.persisted_custom_seq = mv.applied_custom_seq;
+                    mv.unmatched_batches_since_cursor_persist = 0;
                     let needs_checkpoint = mv.batches_since_checkpoint >= checkpoint_every;
                     let payload = if needs_checkpoint {
                         mv.checkpoint_wal_seq = mv.wal_seq;
@@ -6970,6 +7056,7 @@ impl MaterializedViewCatalog {
             guard.views.values().filter(|mv| {
                 mv.upgrade_snapshot || mv.batches_since_checkpoint > 0
                     || mv.wal_seq > mv.checkpoint_wal_seq
+                    || mv.applied_custom_seq != mv.persisted_custom_seq
                     || mv.seen_store.mem_len() > 0
                     || mv.seen_store.needs_reencrypt(active_kr.as_ref())
             }).map(|mv| mv.def.name.clone()).collect()

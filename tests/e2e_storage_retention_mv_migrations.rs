@@ -1494,3 +1494,355 @@ fn branch_pinned_retention_rule_eval_read_error_fails_without_soft_deleting() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn custom_table_mv_reconcile_projects_arg_max_and_expression_filters() {
+    let dir = temp_dir("mv_reconcile_argmax_expr");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE ct_am (k String, val String, ts Int64, a Int64, b Int64) \
+             ENGINE = MergeTree ORDER BY ts",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_am ENGINE = AggregatingMergeTree ORDER BY k AS \
+             SELECT k, argMaxState(val, ts) AS latest_val, countState() AS c \
+             FROM ct_am WHERE a + b > 10 GROUP BY k",
+        )
+        .unwrap();
+        // Seed initial matching row so MV persists a checkpoint/WAL at seq 1.
+        let mut r1 = BTreeMap::new();
+        r1.insert("k".into(), JsonValue::String("g1".into()));
+        r1.insert("val".into(), JsonValue::String("v1".into()));
+        r1.insert("ts".into(), JsonValue::Int(100));
+        r1.insert("a".into(), JsonValue::Int(6));
+        r1.insert("b".into(), JsonValue::Int(6));
+        db.insert_custom_rows("ct_am", vec![r1]).unwrap();
+        db.flush().unwrap();
+    }
+
+    // Snapshot MV state at seq 1, then insert 2 more rows (one matching `a+b > 10` with higher
+    // `ts`, one non-matching) and roll MV files back to seq 1 to simulate crash before MV WAL.
+    let mv_dir = dir.join("mv_states");
+    let snap = dir.join("mv_snap_seq1");
+    fs::create_dir_all(&snap).unwrap();
+    for entry in fs::read_dir(&mv_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            fs::copy(&p, snap.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mut r2 = BTreeMap::new();
+        r2.insert("k".into(), JsonValue::String("g1".into()));
+        r2.insert("val".into(), JsonValue::String("v2_latest".into()));
+        r2.insert("ts".into(), JsonValue::Int(200));
+        r2.insert("a".into(), JsonValue::Int(7));
+        r2.insert("b".into(), JsonValue::Int(8));
+        let mut r3 = BTreeMap::new();
+        r3.insert("k".into(), JsonValue::String("g1".into()));
+        r3.insert("val".into(), JsonValue::String("v3_filtered".into()));
+        r3.insert("ts".into(), JsonValue::Int(300));
+        r3.insert("a".into(), JsonValue::Int(1));
+        r3.insert("b".into(), JsonValue::Int(2));
+        db.insert_custom_rows("ct_am", vec![r2, r3]).unwrap();
+        db.custom_tables().flush_table("ct_am").unwrap();
+    }
+    for entry in fs::read_dir(&mv_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    for entry in fs::read_dir(&snap).unwrap() {
+        let p = entry.unwrap().path();
+        fs::copy(&p, mv_dir.join(p.file_name().unwrap())).unwrap();
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let res = db
+        .query("SELECT k, argMaxMerge(latest_val), countMerge(c) FROM mv_am GROUP BY k")
+        .unwrap();
+    assert_eq!(res.rows.len(), 1, "expected 1 group, got {:?}", res.rows);
+    assert_eq!(res.rows[0][0], JsonValue::String("g1".into()));
+    assert_eq!(res.rows[0][1], JsonValue::String("v2_latest".into()));
+    assert_eq!(res.rows[0][2], JsonValue::Int(2));
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_table_mv_upgrade_rollback_reupgrade_no_double_count() {
+    let dir = temp_dir("mv_rollback_reupgrade");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE ct_rb (k String, v Int64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_rb ENGINE = AggregatingMergeTree ORDER BY k AS \
+             SELECT k, sumState(v) AS s, countState() AS c FROM ct_rb GROUP BY k",
+        )
+        .unwrap();
+        let make_kv = |k: &str, start: i64, count: i64| -> Vec<BTreeMap<String, JsonValue>> {
+            (start..start + count)
+                .map(|v| {
+                    let mut m = BTreeMap::new();
+                    m.insert("k".into(), JsonValue::String(k.into()));
+                    m.insert("v".into(), JsonValue::Int(v));
+                    m
+                })
+                .collect()
+        };
+        // Batch 1 + flush -> writes `.bin` checkpoint carrying `applied_custom_seq = 2`.
+        db.insert_custom_rows("ct_rb", make_kv("a", 1, 2)).unwrap();
+        db.flush().unwrap();
+        // Batch 2 -> writes a WAL delta on top of the `.bin` checkpoint.
+        db.insert_custom_rows("ct_rb", make_kv("a", 3, 2)).unwrap();
+    }
+
+    // Rewrite `mv_rb.wal` stripping `applied_custom_seq` / `applied_custom_ranges` /
+    // `applied_custom_table_uuid` from every frame to match an older build (v1.12.0/dev)
+    // that wrote deltas after a rollback from this build's `.bin` checkpoint.
+    let wal_path = dir.join("mv_states").join("mv_rb.wal");
+    let raw = fs::read(&wal_path).unwrap();
+    assert!(raw.len() > 8, "expected MV WAL frames after batch 2");
+    let mut rewritten = raw[..8].to_vec();
+    let mut off = 8usize;
+    let mut frames_stripped = 0usize;
+    while off < raw.len() {
+        let seq = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        let len = u32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap()) as usize;
+        let payload = &raw[off + 16..off + 16 + len];
+        let mut parsed =
+            trajectdb::codec::json::parse(std::str::from_utf8(payload).unwrap()).unwrap();
+        if let JsonValue::Object(ref mut obj) = parsed {
+            obj.remove("applied_custom_seq");
+            obj.remove("applied_custom_ranges");
+            obj.remove("applied_custom_table_uuid");
+        }
+        let new_payload = parsed.to_canonical_string().into_bytes();
+        let new_crc = trajectdb::crypto::crc32c::crc32c(&new_payload);
+        rewritten.extend_from_slice(&seq.to_le_bytes());
+        rewritten.extend_from_slice(&(new_payload.len() as u32).to_le_bytes());
+        rewritten.extend_from_slice(&new_crc.to_le_bytes());
+        rewritten.extend_from_slice(&new_payload);
+        off += 16 + len;
+        frames_stripped += 1;
+    }
+    assert!(frames_stripped >= 1);
+    fs::write(&wal_path, &rewritten).unwrap();
+
+    // Re-open on current build: must NOT double-count Batch 2 (expected sum=10, count=4).
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let res = db
+        .query("SELECT k, sumMerge(s), countMerge(c) FROM mv_rb GROUP BY k")
+        .unwrap();
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0][1].as_f64(), Some(10.0));
+    assert_eq!(res.rows[0][2].as_i64(), Some(4));
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_table_mv_unmatched_batches_persist_cursor_on_flush_and_threshold() {
+    let dir = temp_dir("mv_unmatched_cursor_persist");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE ct_sel (k String, tag String, v Int64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_sel ENGINE = AggregatingMergeTree ORDER BY k AS \
+             SELECT k, countState() AS c FROM ct_sel WHERE tag = 'hot' GROUP BY k",
+        )
+        .unwrap();
+        // Insert 70 non-matching batches (> default checkpoint_every = 64) without calling flush().
+        for i in 0..70i64 {
+            let mut r = BTreeMap::new();
+            r.insert("k".into(), JsonValue::String("g".into()));
+            r.insert("tag".into(), JsonValue::String("cold".into()));
+            r.insert("v".into(), JsonValue::Int(i));
+            db.insert_custom_rows("ct_sel", vec![r]).unwrap();
+        }
+    }
+    // Reopen read-only and verify durable watermark already advanced past 64 on disk.
+    {
+        let mut ro_cfg = DbConfig::new(&dir);
+        ro_cfg.read_only = true;
+        let db = TrajectDb::open(ro_cfg).unwrap();
+        let wm = db
+            .mv_catalog()
+            .custom_table_watermarks()
+            .into_iter()
+            .find(|(t, _)| t == "ct_sel")
+            .map(|(_, s)| s)
+            .unwrap_or(0);
+        assert!(
+            wm >= 64,
+            "selective MV durable cursor must advance after threshold of non-matching batches, got {wm}"
+        );
+    }
+    // Insert 5 more non-matching batches and call flush(): durable cursor must reach exact max_seq.
+    let expected_max;
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for i in 70..75i64 {
+            let mut r = BTreeMap::new();
+            r.insert("k".into(), JsonValue::String("g".into()));
+            r.insert("tag".into(), JsonValue::String("cold".into()));
+            r.insert("v".into(), JsonValue::Int(i));
+            db.insert_custom_rows("ct_sel", vec![r]).unwrap();
+        }
+        expected_max = db.custom_tables().current_max_write_seq("ct_sel").unwrap();
+        db.flush().unwrap();
+    }
+    {
+        let mut ro_cfg = DbConfig::new(&dir);
+        ro_cfg.read_only = true;
+        let db = TrajectDb::open(ro_cfg).unwrap();
+        let wm = db
+            .mv_catalog()
+            .custom_table_watermarks()
+            .into_iter()
+            .find(|(t, _)| t == "ct_sel")
+            .map(|(_, s)| s)
+            .unwrap_or(0);
+        assert_eq!(
+            wm, expected_max,
+            "flush() must persist zero-match MV cursor to exact max_write_seq"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_table_mv_real_sigkill_subprocess_durability() {
+    use std::process::Command;
+    use std::time::Duration;
+
+    // Child worker mode: opens DB, continuously inserts batches, prints acked count per batch,
+    // until parent sends real SIGKILL.
+    if let Ok(worker_dir) = std::env::var("TDB_MV_SIGKILL_WORKER_DIR") {
+        let use_tde = std::env::var("TDB_MV_SIGKILL_TDE").as_deref() == Ok("1");
+        let mut cfg = DbConfig::new(&worker_dir);
+        if use_tde {
+            cfg.key_ring = Some(KeyRing::new(1, [0x5Au8; 32]));
+        }
+        let db = TrajectDb::open(cfg).unwrap();
+        for b in 0..200i64 {
+            let mut rows = Vec::with_capacity(5);
+            for j in 0..5i64 {
+                let mut r = BTreeMap::new();
+                r.insert("k".into(), JsonValue::String("k0".into()));
+                r.insert("v".into(), JsonValue::Int(1));
+                r.insert("seq_tag".into(), JsonValue::Int(b * 5 + j));
+                rows.push(r);
+            }
+            db.insert_custom_rows("ct_kill", rows).unwrap();
+            println!("ACK:{b}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+        return;
+    }
+
+    let trials_per_mode: usize = std::env::var("TDB_MV_SIGKILL_TRIALS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    let exe = std::env::current_exe().unwrap();
+
+    for use_tde in [false, true] {
+        let dir = temp_dir(if use_tde {
+            "mv_real_sigkill_tde"
+        } else {
+            "mv_real_sigkill_plain"
+        });
+        let mk_cfg = || {
+            let mut cfg = DbConfig::new(&dir);
+            if use_tde {
+                cfg.key_ring = Some(KeyRing::new(1, [0x5Au8; 32]));
+            }
+            cfg
+        };
+        {
+            let db = TrajectDb::open(mk_cfg()).unwrap();
+            db.query(
+                "CREATE TABLE ct_kill (k String, v Int64, seq_tag Int64) ENGINE = MergeTree ORDER BY seq_tag",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_kill ENGINE = AggregatingMergeTree ORDER BY k AS \
+                 SELECT k, sumState(v) AS s, countState() AS c FROM ct_kill GROUP BY k",
+            )
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        let mut total_acked_batches = 0i64;
+        let mut last_base_cnt = 0i64;
+        for trial in 0..trials_per_mode {
+            let mut child = Command::new(&exe)
+                .args([
+                    "e2e_storage_retention_mv_migrations::custom_table_mv_real_sigkill_subprocess_durability",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env("TDB_MV_SIGKILL_WORKER_DIR", dir.to_str().unwrap())
+                .env("TDB_MV_SIGKILL_TDE", if use_tde { "1" } else { "0" })
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let delay_ms = 15 + ((trial as u64 * 17) % 65);
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            let acked_batches = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.starts_with("ACK:"))
+                .count() as i64;
+            total_acked_batches += acked_batches;
+
+            let db = TrajectDb::open(mk_cfg()).unwrap();
+            let base_res = db
+                .query("SELECT COUNT(*), COALESCE(SUM(v), 0) FROM ct_kill")
+                .unwrap();
+            let base_cnt = base_res.rows[0][0].as_i64().unwrap();
+            let base_sum = base_res.rows[0][1].as_i64().unwrap();
+            let mv_res = db
+                .query("SELECT countMerge(c), sumMerge(s) FROM mv_kill")
+                .unwrap();
+            let (mv_cnt, mv_sum) = if mv_res.rows.is_empty() {
+                (0, 0)
+            } else {
+                (
+                    mv_res.rows[0][0].as_i64().unwrap(),
+                    mv_res.rows[0][1].as_i64().unwrap(),
+                )
+            };
+            assert_eq!(
+                base_cnt, mv_cnt,
+                "tde={use_tde} trial={trial}: base_cnt={base_cnt} != mv_cnt={mv_cnt}"
+            );
+            assert_eq!(
+                base_sum, mv_sum,
+                "tde={use_tde} trial={trial}: base_sum={base_sum} != mv_sum={mv_sum}"
+            );
+            assert!(
+                base_cnt >= total_acked_batches * 5,
+                "tde={use_tde} trial={trial}: lost acknowledged rows base_cnt={base_cnt} < acked={}",
+                total_acked_batches * 5
+            );
+            last_base_cnt = base_cnt;
+        }
+        eprintln!(
+            "SIGKILL durability summary: tde={use_tde} trials={trials_per_mode} divergences=0 \
+             acked_batches={total_acked_batches} final_rows={last_base_cnt}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

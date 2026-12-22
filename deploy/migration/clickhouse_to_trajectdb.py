@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 LOG = logging.getLogger("clickhouse_to_trajectdb")
 
@@ -104,6 +104,8 @@ SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 INT_STR_RE = re.compile(r"^[0-9]+$")
 DEC_STR_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+_CH_DATETIME64_NS_MIN = -(1 << 63)
+_CH_DATETIME64_NS_MAX = (1 << 63) - 1
 
 
 def table_kind(table_name: str) -> str:
@@ -118,26 +120,126 @@ def table_kind(table_name: str) -> str:
     return "custom"
 
 
+def _has_explicit_tz_offset(raw: str) -> bool:
+    """Return True when a datetime string carries an explicit timezone offset (`Z` or `±HH[:MM]`)."""
+    s = raw.strip()
+    if len(s) <= 10 or s[10] not in ("T", "t", " "):
+        return False
+    time_part = s[11:]
+    if time_part.endswith(("Z", "z")):
+        return True
+    return bool(re.search(r"[+-]\d{2}(?::?\d{2})?$", time_part))
+
+
+def _normalize_iso_datetime_str(s: str) -> Tuple[str, str, int]:
+    """Split an ISO-8601 / ClickHouse datetime string into `(base_part, tz_suffix, frac_ns)`.
+
+    Accepts `Z`/`z`, `±HH:MM`, `±HHMM`, and `±HH` offsets, space or `T`/`t` separators, and
+    fractional seconds up to nanosecond precision with pure integer arithmetic.
+    """
+    iso = s
+    if len(iso) > 10 and iso[10] in (" ", "t"):
+        iso = iso[:10] + "T" + iso[11:]
+    if iso.endswith("Z") or iso.endswith("z"):
+        iso = iso[:-1]
+        tz_suffix = "+00:00"
+    elif "T" in iso:
+        m_tz = re.search(r"([+-]\d{2}(?::?\d{2})?)$", iso)
+        if m_tz:
+            raw_tz = m_tz.group(1)
+            iso = iso[: m_tz.start()]
+            if len(raw_tz) == 3:
+                tz_suffix = f"{raw_tz}:00"
+            elif len(raw_tz) == 5:
+                tz_suffix = f"{raw_tz[:3]}:{raw_tz[3:]}"
+            else:
+                tz_suffix = raw_tz
+        else:
+            tz_suffix = "+00:00"
+    else:
+        tz_suffix = "+00:00"
+
+    frac_ns = 0
+    if "." in iso:
+        base_part, frac_part = iso.split(".", 1)
+        if not frac_part or not re.fullmatch(r"[0-9]+", frac_part):
+            raise ValueError(f"invalid fractional seconds in timestamp: {s!r}")
+        frac_ns = int((frac_part + "000000000")[:9])
+    else:
+        base_part = iso
+    return base_part, tz_suffix, frac_ns
+
+
+def format_ns_to_utc_ch_timestamp(ns: int, scale: int = 9) -> str:
+    """Format signed Unix nanoseconds as ClickHouse UTC `DateTime64(scale)` text.
+
+    Preserves negative (pre-1970) timestamps via floor division so fractional digits stay in
+    `[0, 10^scale - 1]` without clamping to 1970-01-01.
+    """
+    if scale < 0 or scale > 9:
+        raise ValueError(f"unsupported ClickHouse DateTime64 scale: {scale}")
+    whole_secs, sub_ns = divmod(int(ns), 1_000_000_000)
+    dt_utc = EPOCH_UTC + dt.timedelta(seconds=whole_secs)
+    base = (
+        f"{dt_utc.year:04d}-{dt_utc.month:02d}-{dt_utc.day:02d} "
+        f"{dt_utc.hour:02d}:{dt_utc.minute:02d}:{dt_utc.second:02d}"
+    )
+    if scale == 0:
+        return base
+    frac = f"{sub_ns:09d}"[:scale]
+    return f"{base}.{frac}"
+
+
+def _format_ch_utc_datetime64_expr(raw: str) -> Optional[str]:
+    """Render a timestamp string as an explicit ClickHouse UTC `toDateTime64(..., scale, 'UTC')`.
+
+    Uses signed nanosecond offsets so pre-1970 `DateTime64` values (e.g. `1900-01-01` through
+    `1969-12-31`) are preserved accurately instead of clamping to the Unix epoch. Uses scale 9
+    across the full ClickHouse `DateTime64(9)` Int64 range (`1900-01-01`..`2262-04-11`), falling
+    back to scale 8 for post-2262 `DateTime64(0..8)` values (through `2299-12-31`).
+    """
+    signed_ns = parse_timestamp_to_signed_ns(raw)
+    if signed_ns is None:
+        return None
+    scale = 9 if (_CH_DATETIME64_NS_MIN <= signed_ns <= _CH_DATETIME64_NS_MAX) else 8
+    try:
+        utc_ts_lit = escape_sql_literal(format_ns_to_utc_ch_timestamp(signed_ns, scale=scale))
+    except OverflowError:
+        return None
+    return f"toDateTime64('{utc_ts_lit}', {scale}, 'UTC')"
+
+
 def parse_iso_utc(raw: str) -> dt.datetime:
     """Parse an ISO-8601 / ClickHouse UTC timestamp into an aware UTC datetime."""
     s = raw.strip()
     if not s:
         raise ValueError("empty timestamp")
-    iso = s.replace(" ", "T")
-    if iso.endswith("Z") or iso.endswith("z"):
-        iso = iso[:-1] + "+00:00"
-    parsed = dt.datetime.fromisoformat(iso)
+    base_part, tz_suffix, frac_ns = _normalize_iso_datetime_str(s)
+    if "T" in base_part:
+        parsed = dt.datetime.fromisoformat(base_part + tz_suffix)
+    else:
+        parsed = dt.datetime.fromisoformat(base_part).replace(tzinfo=dt.timezone.utc)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc).replace(microsecond=frac_ns // 1_000)
 
 
 def compute_effective_cutoff_ts(cutoff_ts: str, overlap_secs: int = 0) -> str:
-    """Return effective upper watermark `cutoff_ts + overlap_secs` as ClickHouse DateTime64(6, 'UTC')."""
+    """Return effective upper watermark `cutoff_ts + overlap_secs` as ClickHouse UTC DateTime64 text."""
     if not cutoff_ts or not cutoff_ts.strip():
         return ""
-    parsed = parse_iso_utc(cutoff_ts)
-    eff = parsed + dt.timedelta(seconds=max(0, int(overlap_secs)))
+    s = cutoff_ts.strip()
+    base_part, tz_suffix, frac_ns = _normalize_iso_datetime_str(s)
+    if "T" in base_part:
+        parsed = dt.datetime.fromisoformat(base_part + tz_suffix)
+    else:
+        parsed = dt.datetime.fromisoformat(base_part).replace(tzinfo=dt.timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    eff = parsed.astimezone(dt.timezone.utc) + dt.timedelta(seconds=max(0, int(overlap_secs)))
+    if frac_ns % 1_000:
+        return f"{eff.strftime('%Y-%m-%d %H:%M:%S')}.{frac_ns:09d}"
+    eff = eff.replace(microsecond=frac_ns // 1_000)
     return eff.strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
@@ -154,7 +256,12 @@ def cutoff_predicate_for_table(
         return ""
     validate_sql_ident(ts_col, "cutoff timestamp column")
     ts_lit = escape_sql_literal(effective_cutoff_ts)
-    return f"`{ts_col}` <= toDateTime64('{ts_lit}', 6, 'UTC')"
+    prec = (
+        9
+        if ("." in effective_cutoff_ts and len(effective_cutoff_ts.split(".", 1)[1]) > 6)
+        else 6
+    )
+    return f"`{ts_col}` <= toDateTime64('{ts_lit}', {prec}, 'UTC')"
 
 
 def tdb_cutoff_predicate_for_table(
@@ -347,10 +454,11 @@ def _scale_decimal_epoch_to_ns(int_part: str, frac_part: str) -> Optional[int]:
     return whole * 1_000_000_000 + sub
 
 
-def parse_timestamp_to_ns(val: Any) -> Optional[int]:
-    """Parse ClickHouse DateTime/DateTime64(9) string or integer/decimal epoch into EXACT Unix ns.
+def parse_timestamp_to_signed_ns(val: Any) -> Optional[int]:
+    """Parse ClickHouse DateTime/DateTime64 string or integer/decimal epoch into EXACT signed Unix ns.
 
-    Uses pure arbitrary-precision integer arithmetic (ZERO IEEE-754 float precision loss!).
+    Uses pure arbitrary-precision integer arithmetic (ZERO IEEE-754 float precision loss!) and
+    preserves negative offsets for pre-1970 `DateTime64` timestamps (`1900-01-01`..`1969-12-31`).
     """
     if val is None or val == "" or isinstance(val, bool):
         return None
@@ -374,39 +482,32 @@ def parse_timestamp_to_ns(val: Any) -> Optional[int]:
         ip, fp = s.split(".", 1)
         return _scale_decimal_epoch_to_ns(ip, fp)
 
-    # ISO-8601 / ClickHouse DateTime64: "YYYY-MM-DD HH:MM:SS[.fffffffff][Z|+00:00]"
-    iso = s.replace(" ", "T")
-    if iso.endswith("Z") or iso.endswith("z"):
-        iso = iso[:-1]
-        tz_suffix = "+00:00"
-    else:
-        m_tz = re.search(r"([+-]\d{2}:?\d{2})$", iso)
-        if m_tz:
-            tz_suffix = m_tz.group(1)
-            iso = iso[: m_tz.start()]
-        else:
-            tz_suffix = "+00:00"
-
-    frac_ns = 0
-    if "." in iso:
-        base_part, frac_part = iso.split(".", 1)
-        digits = re.sub(r"[^0-9]", "", frac_part)
-        if digits:
-            frac_ns = int((digits + "000000000")[:9])
-    else:
-        base_part = iso
-
+    # ISO-8601 / ClickHouse DateTime64: "YYYY-MM-DD[ T]HH:MM:SS[.fffffffff][Z|+05:30|+0530|+05]"
     try:
-        parsed = dt.datetime.fromisoformat(base_part + tz_suffix)
+        base_part, tz_suffix, frac_ns = _normalize_iso_datetime_str(s)
+        if "T" in base_part:
+            parsed = dt.datetime.fromisoformat(base_part + tz_suffix)
+        else:
+            parsed = dt.datetime.fromisoformat(base_part).replace(tzinfo=dt.timezone.utc)
     except ValueError:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
     delta = parsed.astimezone(dt.timezone.utc) - EPOCH_UTC
     whole_secs = delta.days * 86_400 + delta.seconds
-    if whole_secs < 0:
-        return 0
     return whole_secs * 1_000_000_000 + frac_ns
+
+
+def parse_timestamp_to_ns(val: Any) -> Optional[int]:
+    """Parse ClickHouse DateTime/DateTime64(9) string or integer/decimal epoch into EXACT Unix ns.
+
+    Uses pure arbitrary-precision integer arithmetic (ZERO IEEE-754 float precision loss!).
+    Pre-1970 values clamp to 0 for unsigned TrajectDB span/score timestamp fields.
+    """
+    signed_ns = parse_timestamp_to_signed_ns(val)
+    if signed_ns is None:
+        return None
+    return 0 if signed_ns < 0 else signed_ns
 
 
 def latency_ms_to_ns(val: Any) -> int:
@@ -1017,6 +1118,17 @@ class CheckpointJournal:
                         f"cannot resume with (ch_database={ch_database!r}, effective_cutoff_ts={effective_cutoff_ts!r})"
                     )
             else:
+                has_progress = bool(
+                    self._conn.execute("SELECT 1 FROM partition_state LIMIT 1").fetchone()
+                    or self._conn.execute("SELECT 1 FROM checkpoints LIMIT 1").fetchone()
+                )
+                if not resume:
+                    # A non-resume run starts fresh: clear any prior partition/batch state in the
+                    # same transaction before stamping `timestamp_tz_mode='utc_iso_v1'`, so an
+                    # interrupted non-resume restart on a legacy checkpoint DB cannot leave
+                    # pre-UTC completed day keys behind under the UTC marker.
+                    self._conn.execute("DELETE FROM partition_state")
+                    self._conn.execute("DELETE FROM checkpoints")
                 self._conn.execute(
                     "INSERT INTO checkpoint_meta (meta_key, meta_value) VALUES ('ch_database', ?) "
                     "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
@@ -1027,8 +1139,35 @@ class CheckpointJournal:
                     "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
                     (effective_cutoff_ts,),
                 )
+                if not resume or not has_progress:
+                    self._conn.execute(
+                        "INSERT INTO checkpoint_meta (meta_key, meta_value) "
+                        "VALUES ('timestamp_tz_mode', 'utc_iso_v1') "
+                        "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value"
+                    )
                 self._conn.commit()
         self._harden_permissions()
+
+    def is_utc_journal(self) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT meta_value FROM checkpoint_meta WHERE meta_key = 'timestamp_tz_mode'"
+            ).fetchone()
+            return bool(row and row[0] == "utc_iso_v1")
+
+    def has_table_progress(self, table_name: str) -> bool:
+        with self._lock:
+            if self._conn.execute(
+                "SELECT 1 FROM partition_state WHERE table_name = ? LIMIT 1",
+                (table_name,),
+            ).fetchone():
+                return True
+            return bool(
+                self._conn.execute(
+                    "SELECT 1 FROM checkpoints WHERE table_name = ? LIMIT 1",
+                    (table_name,),
+                ).fetchone()
+            )
 
     def is_partition_completed(self, table_name: str, partition_key: str) -> bool:
         with self._lock:
@@ -1179,7 +1318,8 @@ class ClickHouseClient:
         bounded_sql = (
             f"{clean_sql} "
             f"SETTINGS max_execution_time={self.max_execution_time}, "
-            f"max_bytes_to_read={self.max_bytes_per_query} "
+            f"max_bytes_to_read={self.max_bytes_per_query}, "
+            f"date_time_output_format='iso' "
             f"FORMAT JSONEachRow"
         )
         qs = urllib.parse.urlencode(
@@ -1188,6 +1328,8 @@ class ClickHouseClient:
                 "readonly": "1",
                 "max_execution_time": str(self.max_execution_time),
                 "max_bytes_to_read": str(self.max_bytes_per_query),
+                "session_timezone": "UTC",
+                "date_time_output_format": "iso",
             }
         )
         url = f"{self.base_url}/?{qs}"
@@ -1369,6 +1511,8 @@ class ClickHouseClient:
         custom_keyset_col: str = "",
         custom_order_cols: Sequence[str] = (),
         custom_tiebreak_cols: Sequence[Tuple[str, str]] = (),
+        custom_order_col_types: Optional[Mapping[str, str]] = None,
+        span_start_time_type: str = "",
     ) -> List[Dict[str, Any]]:
         """Fetch the next batch using ClickHouse `FINAL` and drift-free keyset/deterministic pagination.
 
@@ -1394,9 +1538,45 @@ class ClickHouseClient:
         offset_clause = ""
         if kind == "spans":
             if last_ts or last_id:
-                ts_lit = escape_sql_literal(last_ts)
                 id_lit = escape_sql_literal(last_id)
-                predicates.append(f"(start_time, id) > ('{ts_lit}', '{id_lit}')")
+                span_ts_type = span_start_time_type.strip()
+                is_datetime_col = (
+                    bool(_CH_DATETIME_TYPE_RE.match(span_ts_type))
+                    if span_ts_type
+                    else bool(
+                        last_ts
+                        and not INT_STR_RE.match(last_ts.strip())
+                        and not DEC_STR_RE.match(last_ts.strip())
+                    )
+                )
+                if is_datetime_col and last_ts:
+                    if (
+                        not _has_explicit_tz_offset(last_ts)
+                        and parse_timestamp_to_signed_ns(last_ts) is not None
+                    ):
+                        raise ValueError(
+                            f"Refusing offset-less DateTime/DateTime64 cursor {last_ts!r} for "
+                            f"{table!r}.start_time: cursors must carry an explicit UTC/timezone "
+                            "offset (e.g. 'Z'). Restart without --resume or with a fresh "
+                            "checkpoint DB."
+                        )
+                    ts_expr = _format_ch_utc_datetime64_expr(last_ts)
+                    if ts_expr is not None:
+                        predicates.append(
+                            f"(start_time > {ts_expr} OR (start_time = {ts_expr} AND id > '{id_lit}'))"
+                        )
+                    else:
+                        ts_lit = escape_sql_literal(last_ts)
+                        predicates.append(f"(start_time, id) > ('{ts_lit}', '{id_lit}')")
+                elif (
+                    span_ts_type
+                    and _CH_INT_TYPE_RE.match(span_ts_type)
+                    and INT_STR_RE.match(last_ts.strip())
+                ):
+                    predicates.append(f"(start_time, id) > ({int(last_ts.strip())}, '{id_lit}')")
+                else:
+                    ts_lit = escape_sql_literal(last_ts)
+                    predicates.append(f"(start_time, id) > ('{ts_lit}', '{id_lit}')")
             order_clause = "ORDER BY start_time ASC, id ASC"
         elif kind in ("scores", "annotations"):
             if last_id:
@@ -1425,7 +1605,11 @@ class ClickHouseClient:
                 order_clause = "ORDER BY " + ", ".join(order_terms)
                 cursor_vals, tie_skip = _parse_custom_order_cursor(last_id, len(order_cols))
                 if cursor_vals is not None:
-                    predicates.append(_build_keyset_ge_predicate(order_cols, cursor_vals))
+                    predicates.append(
+                        _build_keyset_ge_predicate(
+                            order_cols, cursor_vals, col_types=custom_order_col_types
+                        )
+                    )
                     if tie_skip > 0:
                         offset_clause = f"OFFSET {int(tie_skip)}"
                 elif batch_offset > 0:
@@ -1455,6 +1639,14 @@ _CH_TEXT_ORDER_TYPE_RE = re.compile(
 )
 # Plain identifiers, plus dotted `Nested` sub-columns (`n.key`), which are safe inside backticks.
 _CH_TIEBREAK_COL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+# Scalar DateTime / DateTime64 columns (including Nullable / LowCardinality wrappers).
+_CH_DATETIME_TYPE_RE = re.compile(
+    r"^(?:(?:Nullable|LowCardinality)\s*\(\s*)*DateTime(?:64)?\b"
+)
+# Scalar integer columns (including Nullable / LowCardinality wrappers).
+_CH_INT_TYPE_RE = re.compile(
+    r"^(?:(?:Nullable|LowCardinality)\s*\(\s*)*U?Int(?:8|16|32|64|128|256)\b"
+)
 
 
 def _render_tiebreak_order_term(name: str, ch_type: str) -> str:
@@ -1490,7 +1682,7 @@ def custom_tiebreak_columns(
     return out
 
 
-def _sql_literal_for_keyset(val: Any) -> str:
+def _sql_literal_for_keyset(val: Any, col_type: str = "") -> str:
     """Format a non-NULL Python cursor value as a safe ClickHouse SQL literal."""
     if isinstance(val, bool):
         return "1" if val else "0"
@@ -1500,36 +1692,61 @@ def _sql_literal_for_keyset(val: Any) -> str:
         if math.isnan(val) or math.isinf(val):
             return f"'{escape_sql_literal(str(val))}'"
         return repr(val)
+    if (
+        isinstance(val, str)
+        and col_type
+        and _CH_DATETIME_TYPE_RE.match(col_type.strip())
+    ):
+        if (
+            val.strip()
+            and not _has_explicit_tz_offset(val)
+            and parse_timestamp_to_signed_ns(val) is not None
+        ):
+            raise ValueError(
+                f"Refusing offset-less DateTime/DateTime64 cursor value {val!r} for type "
+                f"{col_type!r}: cursors must carry an explicit UTC/timezone offset (e.g. 'Z'). "
+                "Restart without --resume or with a fresh checkpoint DB."
+            )
+        ts_expr = _format_ch_utc_datetime64_expr(val)
+        if ts_expr is not None:
+            return ts_expr
     return f"'{escape_sql_literal(str(val))}'"
 
 
-def _build_keyset_ge_predicate(order_cols: Sequence[str], cursor_vals: Sequence[Any]) -> str:
+def _build_keyset_ge_predicate(
+    order_cols: Sequence[str],
+    cursor_vals: Sequence[Any],
+    col_types: Optional[Mapping[str, str]] = None,
+) -> str:
     """Build a NULL-safe lexicographic `>=` predicate matching `ORDER BY c1 ASC NULLS LAST, ...`."""
     if not order_cols or len(order_cols) != len(cursor_vals):
         raise ValueError("order_cols and cursor_vals must be non-empty and have equal length")
 
+    types_map = col_types or {}
+
     def eq_expr(col: str, val: Any) -> str:
         if val is None:
             return f"`{col}` IS NULL"
-        return f"`{col}` = {_sql_literal_for_keyset(val)}"
+        return f"`{col}` = {_sql_literal_for_keyset(val, types_map.get(col, ''))}"
 
     branches: List[str] = []
     n = len(order_cols)
     for i in range(n):
         col = order_cols[i]
         val = cursor_vals[i]
+        col_ty = types_map.get(col, "")
         prefix = [eq_expr(order_cols[j], cursor_vals[j]) for j in range(i)]
         if i == n - 1:
             if val is None:
                 leaf = f"`{col}` IS NULL"
             else:
-                leaf = f"(`{col}` >= {_sql_literal_for_keyset(val)} OR `{col}` IS NULL)"
+                leaf = f"(`{col}` >= {_sql_literal_for_keyset(val, col_ty)} OR `{col}` IS NULL)"
             terms = prefix + [leaf]
             branches.append("(" + " AND ".join(terms) + ")" if len(terms) > 1 else leaf)
         else:
             if val is None:
                 continue
-            leaf = f"(`{col}` > {_sql_literal_for_keyset(val)} OR `{col}` IS NULL)"
+            leaf = f"(`{col}` > {_sql_literal_for_keyset(val, col_ty)} OR `{col}` IS NULL)"
             terms = prefix + [leaf]
             branches.append("(" + " AND ".join(terms) + ")" if len(terms) > 1 else leaf)
 
@@ -1745,6 +1962,88 @@ def _extract_row_cursor(
     return ("", row_id)
 
 
+def _validate_resumed_datetime_cursor(
+    *,
+    table: str,
+    partition_key: str,
+    kind: str,
+    cursor_ts: str,
+    cursor_id: str,
+    span_start_time_type: str = "",
+    custom_order_cols: Sequence[str] = (),
+    custom_order_col_types: Optional[Mapping[str, str]] = None,
+) -> None:
+    """Fail closed if `--resume` loads an offset-less DateTime/DateTime64 cursor from a legacy journal."""
+    if kind == "spans" and cursor_ts and cursor_ts.strip():
+        ts_type = span_start_time_type.strip()
+        is_dt = (
+            bool(_CH_DATETIME_TYPE_RE.match(ts_type))
+            if ts_type
+            else bool(
+                not INT_STR_RE.match(cursor_ts.strip())
+                and not DEC_STR_RE.match(cursor_ts.strip())
+                and parse_timestamp_to_signed_ns(cursor_ts) is not None
+            )
+        )
+        if is_dt and not _has_explicit_tz_offset(cursor_ts):
+            raise ValueError(
+                f"Cannot safely --resume table {table!r} partition {partition_key!r}: stored "
+                f"start_time cursor {cursor_ts!r} has no explicit UTC/timezone offset (written by "
+                "a pre-UTC migrator). Restart without --resume or use a fresh checkpoint DB to "
+                "avoid skipping or duplicating rows."
+            )
+        return
+
+    if kind == "custom" and custom_order_cols and cursor_id:
+        cursor_vals, _ = _parse_custom_order_cursor(cursor_id, len(custom_order_cols))
+        if cursor_vals is None:
+            return
+        types_map = custom_order_col_types or {}
+        for col, val in zip(custom_order_cols, cursor_vals):
+            col_type = types_map.get(col, "")
+            if (
+                isinstance(val, str)
+                and val.strip()
+                and col_type
+                and _CH_DATETIME_TYPE_RE.match(col_type.strip())
+                and not _has_explicit_tz_offset(val)
+            ):
+                raise ValueError(
+                    f"Cannot safely --resume table {table!r} partition {partition_key!r}: stored "
+                    f"DateTime/DateTime64 cursor for column {col!r} ({val!r}) has no explicit "
+                    "UTC/timezone offset (written by a pre-UTC migrator). Restart without "
+                    "--resume or use a fresh checkpoint DB to avoid skipping or duplicating rows."
+                )
+
+
+def _validate_resumed_date_partition_journal(
+    *,
+    journal: CheckpointJournal,
+    table: str,
+    kind: str,
+    partition_mode: str,
+) -> None:
+    """Fail closed if `--resume` runs in spans date-partition mode against a pre-UTC journal.
+
+    Date-partition mode computes day keys via `toDate(start_time)`, which depends on
+    `session_timezone` for zone-less `DateTime`/`DateTime64` and integer epoch columns. Resuming
+    a legacy (pre-`session_timezone=UTC`) journal could skip UTC day keys that were previously
+    marked completed under a server-local timezone.
+    """
+    if (
+        kind == "spans"
+        and partition_mode == "date"
+        and not journal.is_utc_journal()
+        and journal.has_table_progress(table)
+    ):
+        raise ValueError(
+            f"Cannot safely --resume table {table!r} in date-partition mode: checkpoint DB was "
+            "created without UTC session-timezone partition metadata (pre-UTC migrator), so "
+            "`toDate(start_time)` day keys may not match UTC day boundaries. Restart without "
+            "--resume or use a fresh checkpoint DB to avoid skipping or duplicating rows."
+        )
+
+
 def migrate_partition(
     ch: ClickHouseClient,
     tdb: TrajectDbClient,
@@ -1760,6 +2059,8 @@ def migrate_partition(
     custom_keyset_col: str = "",
     custom_order_cols: Sequence[str] = (),
     custom_tiebreak_cols: Sequence[Tuple[str, str]] = (),
+    custom_order_col_types: Optional[Mapping[str, str]] = None,
+    span_start_time_type: str = "",
 ) -> Dict[str, int]:
     kind = table_kind(table)
     stats = {
@@ -1768,6 +2069,13 @@ def migrate_partition(
         "batches_completed": 0,
         "batches_skipped": 0,
     }
+    if resume:
+        _validate_resumed_date_partition_journal(
+            journal=journal,
+            table=table,
+            kind=kind,
+            partition_mode=partition_mode,
+        )
     if resume and journal.is_partition_completed(table, partition_key):
         LOG.info("Skipping completed partition %s/%s (%d rows)", table, partition_key, total_rows)
         stats["rows_skipped"] = total_rows
@@ -1778,6 +2086,7 @@ def migrate_partition(
     batch_offset = 0
     cursor_ts = ""
     cursor_id = ""
+    resumed_from_journal = False
     while True:
         if resume:
             existing = journal.get_batch(table, partition_key, batch_offset)
@@ -1798,12 +2107,26 @@ def migrate_partition(
                 )
                 cursor_ts = prev_ts
                 cursor_id = prev_id
+                resumed_from_journal = True
                 batch_offset += prev_rows
                 # Never break early on `prev_rows < batch_size`: `--batch-size` may have increased
                 # across resumes! Always probe the next offset/cursor and let an empty fetch end cleanly.
                 if prev_rows <= 0:
                     break
                 continue
+
+        if resumed_from_journal:
+            _validate_resumed_datetime_cursor(
+                table=table,
+                partition_key=partition_key,
+                kind=kind,
+                cursor_ts=cursor_ts,
+                cursor_id=cursor_id,
+                span_start_time_type=span_start_time_type,
+                custom_order_cols=custom_order_cols,
+                custom_order_col_types=custom_order_col_types,
+            )
+            resumed_from_journal = False
 
         raw_rows = ch.fetch_batch_keyset(
             table=table,
@@ -1818,6 +2141,8 @@ def migrate_partition(
             custom_keyset_col=custom_keyset_col,
             custom_order_cols=custom_order_cols,
             custom_tiebreak_cols=custom_tiebreak_cols,
+            custom_order_col_types=custom_order_col_types,
+            span_start_time_type=span_start_time_type,
         )
         if not raw_rows:
             break
@@ -2075,7 +2400,15 @@ def run_migration(
         custom_keyset_col = ""
         custom_order_cols: List[str] = []
         custom_tiebreak_cols: List[Tuple[str, str]] = []
-        if kind == "custom":
+        custom_order_col_types: Dict[str, str] = {}
+        span_start_time_type = ""
+        if kind == "spans":
+            span_col_info = ch.get_table_column_types(table)
+            for name, ch_type, _ in span_col_info:
+                if name == "start_time":
+                    span_start_time_type = ch_type
+                    break
+        elif kind == "custom":
             col_info = ch.get_table_column_types(table)
             cols = [name for name, _, _ in col_info]
             if "id" in cols:
@@ -2104,11 +2437,22 @@ def run_migration(
                         "no 'id' column and no usable sorting-key or identifier columns"
                     )
                 custom_tiebreak_cols = custom_tiebreak_columns(col_info, custom_order_cols)
+                order_col_set = set(custom_order_cols)
+                custom_order_col_types = {
+                    name: ch_type for name, ch_type, _ in col_info if name in order_col_set
+                }
         partition_mode, partitions = ch.discover_partitions(
             table,
             effective_cutoff_ts=effective_cutoff_ts,
             cutoff_ts_col=cutoff_ts_col,
         )
+        if resume:
+            _validate_resumed_date_partition_journal(
+                journal=journal,
+                table=table,
+                kind=kind,
+                partition_mode=partition_mode,
+            )
         LOG.info(
             "Table '%s' (kind=%s): discovered %d partition(s) via mode=%s%s",
             table,
@@ -2140,6 +2484,8 @@ def run_migration(
                     custom_keyset_col=custom_keyset_col,
                     custom_order_cols=custom_order_cols,
                     custom_tiebreak_cols=custom_tiebreak_cols,
+                    custom_order_col_types=custom_order_col_types,
+                    span_start_time_type=span_start_time_type,
                 )
                 t_rows_mig += st["rows_migrated"]
                 t_rows_skip += st["rows_skipped"]
@@ -2164,6 +2510,8 @@ def run_migration(
                         custom_keyset_col,
                         custom_order_cols,
                         custom_tiebreak_cols,
+                        custom_order_col_types,
+                        span_start_time_type,
                     ): pk
                     for pk, nrows in partitions
                 }
@@ -2429,9 +2777,48 @@ def run_shadow_diff(
             "trajectdb": tdb_by_model,
         }
 
-        # 5. Sample point lookups by span_id
+        # 5. Sample point lookups by span_id (including exact epoch ns verification)
+        ch_span_cols = set(ch.get_table_columns(span_tbl))
+        if ch_span_cols:
+            if "start_ns" in ch_span_cols:
+                start_ns_expr = "start_ns AS start_ns"
+            elif "start_time" in ch_span_cols:
+                start_ns_expr = "toUnixTimestamp64Nano(toDateTime64(start_time, 9)) AS start_ns"
+            elif "start_time_unix_nano" in ch_span_cols:
+                start_ns_expr = "start_time_unix_nano AS start_ns"
+            elif "timestamp" in ch_span_cols:
+                start_ns_expr = "toUnixTimestamp64Nano(toDateTime64(timestamp, 9)) AS start_ns"
+            else:
+                start_ns_expr = ""
+
+            if "end_ns" in ch_span_cols:
+                end_ns_expr = "end_ns AS end_ns"
+            elif "end_time" in ch_span_cols:
+                end_ns_expr = "toUnixTimestamp64Nano(toDateTime64(end_time, 9)) AS end_ns"
+            elif "end_time_unix_nano" in ch_span_cols:
+                end_ns_expr = "end_time_unix_nano AS end_ns"
+            else:
+                end_ns_expr = ""
+        else:
+            start_ns_expr = "toUnixTimestamp64Nano(toDateTime64(start_time, 9)) AS start_ns"
+            end_ns_expr = ""
+
+        ch_sample_select = [
+            "id",
+            "trace_id",
+            "model",
+            "status",
+            "cost",
+            "prompt_tokens",
+            "completion_tokens",
+        ]
+        if start_ns_expr:
+            ch_sample_select.append(start_ns_expr)
+        if end_ns_expr:
+            ch_sample_select.append(end_ns_expr)
+
         ch_samples = ch.query_json_each_row(
-            f"SELECT id, trace_id, model, status, cost, prompt_tokens, completion_tokens "
+            f"SELECT {', '.join(ch_sample_select)} "
             f"FROM `{span_tbl}` FINAL{span_where} ORDER BY start_time ASC, id ASC LIMIT {max(1, int(sample_size))}"
         )
         matched = 0
@@ -2443,7 +2830,8 @@ def run_shadow_diff(
             tid = canonical_hex_id(srow.get("trace_id"), 32)
             sid_lit = escape_tdb_sql_literal(sid)
             found = tdb.query_sql(
-                f"SELECT span_id, trace_id, model, status, cost_usd, input_tokens, output_tokens "
+                f"SELECT span_id, trace_id, model, status, cost_usd, input_tokens, output_tokens, "
+                f"start_ns, end_ns "
                 f"FROM spans WHERE span_id = '{sid_lit}'"
             )
             if len(found) == 0:
@@ -2480,6 +2868,16 @@ def run_shadow_diff(
                 srow.get("cost_usd") if srow.get("cost_usd") is not None else srow.get("cost"),
                 0.0,
             )
+            ch_start_ns = parse_timestamp_to_ns(srow.get("start_ns"))
+            tdb_start_ns = parse_timestamp_to_ns(tr.get("start_ns"))
+            start_ns_mismatch = ch_start_ns is not None and tdb_start_ns != ch_start_ns
+
+            ch_end_ns = parse_timestamp_to_ns(srow.get("end_ns"))
+            if ch_end_ns is not None and ch_start_ns is not None and ch_end_ns < ch_start_ns:
+                ch_end_ns = ch_start_ns
+            tdb_end_ns = parse_timestamp_to_ns(tr.get("end_ns"))
+            end_ns_mismatch = ch_end_ns is not None and tdb_end_ns != ch_end_ns
+
             tdb_tid = canonical_hex_id(tr.get("trace_id"), 32)
             if (
                 tdb_tid != tid
@@ -2488,21 +2886,28 @@ def run_shadow_diff(
                 or to_int(tr.get("input_tokens"), 0) != ch_in
                 or to_int(tr.get("output_tokens"), 0) != ch_out
                 or not floats_close(to_number(tr.get("cost_usd"), 0.0), ch_cost, float_tolerance)
+                or start_ns_mismatch
+                or end_ns_mismatch
             ):
                 mismatches += 1
+                ch_expected: Dict[str, Any] = {
+                    "trace_id": tid,
+                    "model": str(srow.get("model") or ""),
+                    "status": ch_status,
+                    "input_tokens": ch_in,
+                    "output_tokens": ch_out,
+                    "cost_usd": ch_cost,
+                }
+                if ch_start_ns is not None:
+                    ch_expected["start_ns"] = ch_start_ns
+                if ch_end_ns is not None:
+                    ch_expected["end_ns"] = ch_end_ns
                 diffs.append(
                     {
                         "check": "sample_point_lookup",
                         "span_id": sid,
                         "issue": "field_mismatch",
-                        "clickhouse": {
-                            "trace_id": tid,
-                            "model": str(srow.get("model") or ""),
-                            "status": ch_status,
-                            "input_tokens": ch_in,
-                            "output_tokens": ch_out,
-                            "cost_usd": ch_cost,
-                        },
+                        "clickhouse": ch_expected,
                         "trajectdb": tr,
                     }
                 )
@@ -2870,6 +3275,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             overlap_secs=args.overlap_secs,
             cutoff_ts_col=args.cutoff_ts_col,
         )
+    except ValueError as exc:
+        LOG.error("%s", exc)
+        return 1
     finally:
         journal.close()
 

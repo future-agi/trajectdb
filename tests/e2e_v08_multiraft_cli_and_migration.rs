@@ -523,6 +523,7 @@ struct MockChSpan {
     model: String,
     status: String,
     start_time: String,
+    start_ns: u64,
     latency_ms: f64,
     prompt_tokens: u64,
     completion_tokens: u64,
@@ -571,7 +572,8 @@ impl MockChSpan {
         m.insert("provider".into(), JsonValue::String("futureagi-gateway".into()));
         m.insert("model".into(), JsonValue::String(self.model.clone()));
         m.insert("status".into(), JsonValue::String(self.status.clone()));
-        m.insert("start_time".into(), JsonValue::String(self.start_time.clone()));
+        let iso_start_time = format!("{}Z", self.start_time.replacen(' ', "T", 1));
+        m.insert("start_time".into(), JsonValue::String(iso_start_time));
         m.insert("latency_ms".into(), JsonValue::Float(self.latency_ms));
         m.insert("prompt_tokens".into(), JsonValue::Int(self.prompt_tokens as i64));
         m.insert(
@@ -634,6 +636,7 @@ struct MockClickHouseState {
     fail_p2_keyset_page2: AtomicBool,
     p1_fetch_count: AtomicUsize,
     keyset_queries_seen: AtomicUsize,
+    system_columns_queries_seen: AtomicUsize,
     safety_settings_violations: AtomicUsize,
 }
 
@@ -645,6 +648,23 @@ fn extract_quoted_after(haystack: &str, prefix: &str) -> Option<String> {
 }
 
 fn extract_keyset_tuple(haystack: &str) -> Option<(String, String)> {
+    let utc_marker = "(start_time > toDateTime64('";
+    if let Some(idx) = haystack.find(utc_marker) {
+        let rest = &haystack[idx + utc_marker.len()..];
+        let mid_sep = "', 9, 'UTC') OR (start_time = toDateTime64('";
+        let ts_end = rest.find(mid_sep)?;
+        let ts = rest[..ts_end].to_string();
+        let after_mid = &rest[ts_end + mid_sep.len()..];
+        let id_sep = "', 9, 'UTC') AND id > '";
+        let ts2_end = after_mid.find(id_sep)?;
+        if &after_mid[..ts2_end] != ts.as_str() {
+            return None;
+        }
+        let after_id = &after_mid[ts2_end + id_sep.len()..];
+        let id_end = after_id.find("'))")?;
+        let id = after_id[..id_end].to_string();
+        return Some((ts, id));
+    }
     let marker = "(start_time, id) > ('";
     let idx = haystack.find(marker)?;
     let rest = &haystack[idx + marker.len()..];
@@ -681,10 +701,12 @@ fn handle_mock_clickhouse_query(
     query_string: &str,
     sql: &str,
 ) -> (u16, String) {
-    // Enforce mandatory ClickHouse read-only & resource safety caps!
+    // Enforce mandatory ClickHouse read-only, UTC ISO timestamp, & resource safety caps!
     if !query_string.contains("readonly=1")
+        || !query_string.contains("date_time_output_format=iso")
         || !sql.contains("max_execution_time=")
         || !sql.contains("max_bytes_to_read=")
+        || !sql.contains("date_time_output_format='iso'")
         || !sql.contains("FORMAT JSONEachRow")
     {
         state
@@ -715,6 +737,79 @@ fn handle_mock_clickhouse_query(
             let total = state.scores.len();
             let body = format!("{{\"partition_key\":\"20260301\",\"total_rows\":{total}}}\n");
             return (200, body);
+        }
+        return (200, String::new());
+    }
+
+    // 1b. system.columns schema discovery (used by --shadow-diff & custom-table pagination)
+    if sql.contains("FROM system.columns") {
+        state
+            .system_columns_queries_seen
+            .fetch_add(1, Ordering::SeqCst);
+        if sql.contains("table = 'spans'")
+            || sql.contains("table = 'observations'")
+            || sql.contains("table = 'tracer_observation_span'")
+        {
+            let cols = [
+                ("id", "String"),
+                ("trace_id", "String"),
+                ("parent_span_id", "String"),
+                ("project_id", "String"),
+                ("end_user_id", "String"),
+                ("trace_session_id", "String"),
+                ("name", "String"),
+                ("kind", "String"),
+                ("provider", "String"),
+                ("model", "String"),
+                ("status", "String"),
+                ("start_time", "DateTime64(9, 'UTC')"),
+                ("latency_ms", "Float64"),
+                ("prompt_tokens", "UInt64"),
+                ("completion_tokens", "UInt64"),
+                ("cost", "Float64"),
+                ("input", "String"),
+                ("output", "String"),
+                ("attrs_string", "Map(String, String)"),
+                ("attrs_number", "Map(String, Int64)"),
+                ("attrs_bool", "Map(String, Bool)"),
+                ("attributes_extra", "String"),
+                ("_version", "UInt64"),
+                ("is_deleted", "UInt8"),
+                ("_peerdb_version", "Nullable(UInt64)"),
+                ("_peerdb_is_deleted", "Nullable(UInt8)"),
+            ];
+            let lines: Vec<String> = cols
+                .iter()
+                .map(|(name, ty)| {
+                    format!("{{\"name\":\"{name}\",\"type\":\"{ty}\",\"default_kind\":\"\"}}")
+                })
+                .collect();
+            return (200, lines.join("\n") + "\n");
+        }
+        if sql.contains("table = 'scores'")
+            || sql.contains("table = 'tracer_eval_logger'")
+            || sql.contains("table = 'tracer_eval_logger_v2'")
+            || sql.contains("table = 'model_hub_score'")
+        {
+            let cols = [
+                ("id", "String"),
+                ("trace_id", "String"),
+                ("span_id", "String"),
+                ("tracer_project_id", "String"),
+                ("name", "String"),
+                ("value_num", "Float64"),
+                ("label", "String"),
+                ("source", "String"),
+                ("comment", "String"),
+                ("is_deleted", "UInt8"),
+            ];
+            let lines: Vec<String> = cols
+                .iter()
+                .map(|(name, ty)| {
+                    format!("{{\"name\":\"{name}\",\"type\":\"{ty}\",\"default_kind\":\"\"}}")
+                })
+                .collect();
+            return (200, lines.join("\n") + "\n");
         }
         return (200, String::new());
     }
@@ -767,15 +862,23 @@ fn handle_mock_clickhouse_query(
     if sql.starts_with("SELECT id, trace_id, model, status, cost, prompt_tokens, completion_tokens")
         && is_span_ch_table_sql(sql)
     {
+        let include_start_ns = sql.contains("AS start_ns");
         let limit = extract_usize_after(sql, "LIMIT").unwrap_or(20);
         let mut sorted: Vec<&MockChSpan> = state.spans.iter().collect();
         sorted.sort_by(|a, b| (&a.start_time, &a.id).cmp(&(&b.start_time, &b.id)));
         let mut lines = Vec::new();
         for sp in sorted.into_iter().take(limit) {
-            lines.push(format!(
-                "{{\"id\":\"{}\",\"trace_id\":\"{}\",\"model\":\"{}\",\"status\":\"{}\",\"cost\":{:.8},\"prompt_tokens\":{},\"completion_tokens\":{}}}",
-                sp.id, sp.trace_id, sp.model, sp.status, sp.cost, sp.prompt_tokens, sp.completion_tokens
-            ));
+            if include_start_ns {
+                lines.push(format!(
+                    "{{\"id\":\"{}\",\"trace_id\":\"{}\",\"model\":\"{}\",\"status\":\"{}\",\"cost\":{:.8},\"prompt_tokens\":{},\"completion_tokens\":{},\"start_ns\":\"{}\"}}",
+                    sp.id, sp.trace_id, sp.model, sp.status, sp.cost, sp.prompt_tokens, sp.completion_tokens, sp.start_ns
+                ));
+            } else {
+                lines.push(format!(
+                    "{{\"id\":\"{}\",\"trace_id\":\"{}\",\"model\":\"{}\",\"status\":\"{}\",\"cost\":{:.8},\"prompt_tokens\":{},\"completion_tokens\":{}}}",
+                    sp.id, sp.trace_id, sp.model, sp.status, sp.cost, sp.prompt_tokens, sp.completion_tokens
+                ));
+            }
         }
         return (200, lines.join("\n") + "\n");
     }
@@ -953,11 +1056,24 @@ fn test_03_live_resumable_clickhouse_migration_crash_resume_and_shadow_diff() {
             String::new()
         };
         let status = if idx % 6 == 0 { "ERROR" } else { "OK" }; // 9 errors (0,6,12,18,24,30,36,42,48)
-        let start_time = if idx == 0 {
-            // Exact DateTime64(9) timestamp whose bottom digits would be corrupted by IEEE-754 f64!
-            "2026-03-01 10:00:00.123456789".to_string()
+        let base_sec: u64 = if idx < 25 {
+            1_772_359_200
         } else {
-            format!("2026-03-{day} 10:00:{:02}.{:09}", idx % 60, (idx * 17_123_457) % 1_000_000_000)
+            1_772_445_600
+        };
+        let (start_time, start_ns) = if idx == 0 {
+            // Exact DateTime64(9) timestamp whose bottom digits would be corrupted by IEEE-754 f64!
+            (
+                "2026-03-01 10:00:00.123456789".to_string(),
+                1_772_359_200_123_456_789u64,
+            )
+        } else {
+            let sec_offset = (idx % 60) as u64;
+            let sub_ns = ((idx * 17_123_457) % 1_000_000_000) as u64;
+            (
+                format!("2026-03-{day} 10:00:{sec_offset:02}.{sub_ns:09}"),
+                (base_sec + sec_offset) * 1_000_000_000 + sub_ns,
+            )
         };
         mock_spans.push(MockChSpan {
             partition: partition.into(),
@@ -971,6 +1087,7 @@ fn test_03_live_resumable_clickhouse_migration_crash_resume_and_shadow_diff() {
             model: models[idx % models.len()].into(),
             status: status.into(),
             start_time,
+            start_ns,
             latency_ms: 125.5 + (idx as f64) * 3.25,
             prompt_tokens: 200 + (idx as u64) * 10,
             completion_tokens: 50 + (idx as u64) * 5,
@@ -1013,6 +1130,7 @@ fn test_03_live_resumable_clickhouse_migration_crash_resume_and_shadow_diff() {
         fail_p2_keyset_page2: AtomicBool::new(true),
         p1_fetch_count: AtomicUsize::new(0),
         keyset_queries_seen: AtomicUsize::new(0),
+        system_columns_queries_seen: AtomicUsize::new(0),
         safety_settings_violations: AtomicUsize::new(0),
     });
     let (ch_addr, ch_shutdown, ch_join) = spawn_mock_clickhouse_server(ch_state.clone());
@@ -1128,7 +1246,7 @@ fn test_03_live_resumable_clickhouse_migration_crash_resume_and_shadow_diff() {
     );
     assert!(
         ch_state.keyset_queries_seen.load(Ordering::SeqCst) >= 4,
-        "Migration must paginate via (start_time, id) > (last_ts, last_id) keyset queries"
+        "Migration must paginate via UTC toDateTime64 keyset queries on (start_time, id)"
     );
 
     // Verify exact 50 spans (0 lost, 0 duplicates!) and exact 6 scores in TrajectDB!
@@ -1259,10 +1377,14 @@ fn test_03_live_resumable_clickhouse_migration_crash_resume_and_shadow_diff() {
             .and_then(|v| v.as_i64()),
         Some(6)
     );
+    assert!(
+        ch_state.system_columns_queries_seen.load(Ordering::SeqCst) >= 1,
+        "--shadow-diff must query system.columns to discover source timestamp columns cleanly"
+    );
     assert_eq!(
         ch_state.safety_settings_violations.load(Ordering::SeqCst),
         0,
-        "Every ClickHouse query must enforce FINAL, keyset pagination (no OFFSET), readonly=1, max_execution_time, max_bytes_to_read, JSONEachRow"
+        "Every ClickHouse query must enforce FINAL (on data tables), keyset pagination (no OFFSET), readonly=1, date_time_output_format=iso, max_execution_time, max_bytes_to_read, JSONEachRow"
     );
 
     // ── RUN 4: Negative `--shadow-diff` Verification (inject 1 extra span -> MUST detect drift!) ─

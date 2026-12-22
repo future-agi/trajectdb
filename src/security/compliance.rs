@@ -2181,7 +2181,7 @@ impl ComplianceEvidenceBundle {
             require_bounded_str(obj, "bundle_digest", "compliance_bundle")?.to_string();
         let signer_key_id =
             require_bounded_str(obj, "signer_key_id", "compliance_bundle")?.to_string();
-        let signature = HybridPqSignature::from_json_value(obj.get("signature").ok_or_else(
+        let signature = HybridPqSignature::from_json_value_strict(obj.get("signature").ok_or_else(
             || DbError::InvalidArgument("compliance_bundle missing 'signature'".into()),
         )?)?;
 
