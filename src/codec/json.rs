@@ -250,7 +250,7 @@ impl JsonValue {
         match self {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            JsonValue::Int(i) => out.push_str(&i.to_string()),
+            JsonValue::Int(i) => push_i64(out, *i),
             JsonValue::UInt(u) => out.push_str(&u.to_string()),
             JsonValue::Float(f) => {
                 if f.is_finite() {
@@ -380,7 +380,28 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    let mut v = n.unsigned_abs();
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 20usize;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    for &b in &buf[i..] {
+        out.push(b as char);
+    }
+}
+
 #[inline(never)]
 fn json_err(msg: &'static str) -> DbError {
     DbError::Json(msg.into())
@@ -432,12 +453,12 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self) -> Result<JsonValue> {
         if self.depth > 128 {
-            return Err(DbError::Json("maximum nesting depth exceeded".into()));
+            return Err(json_err("maximum nesting depth exceeded"));
         }
         self.skip_ws();
         let b = self
             .peek()
-            .ok_or_else(|| DbError::Json("unexpected EOF".into()))?;
+            .ok_or_else(|| json_err("unexpected EOF"))?;
         match b {
             b'n' => self.parse_null(),
             b't' | b'f' => self.parse_bool(),
@@ -498,7 +519,7 @@ impl<'a> Parser<'a> {
 
     fn parse_string(&mut self) -> Result<String> {
         if self.peek() != Some(b'"') {
-            return Err(DbError::Json("expected '\"'".into()));
+            return Err(json_err("expected '\"'"));
         }
         self.pos += 1;
         let first_start = self.pos;
@@ -513,7 +534,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         if self.pos >= len {
-            return Err(DbError::Json("unterminated string".into()));
+            return Err(json_err("unterminated string"));
         }
         if bytes[self.pos] == b'"' {
             let s = self.src[first_start..self.pos].to_string();
@@ -528,7 +549,7 @@ impl<'a> Parser<'a> {
         }
         loop {
             if self.pos >= len {
-                return Err(DbError::Json("unterminated string".into()));
+                return Err(json_err("unterminated string"));
             }
             let b = bytes[self.pos];
             if b == b'"' {
@@ -544,7 +565,7 @@ impl<'a> Parser<'a> {
             // Escape sequence (`b == b'\\'`)
             self.pos += 1;
             if self.pos >= len {
-                return Err(DbError::Json("unterminated escape".into()));
+                return Err(json_err("unterminated escape"));
             }
             let esc = bytes[self.pos];
             self.pos += 1;
@@ -559,8 +580,7 @@ impl<'a> Parser<'a> {
                 b't' => out.push('\t'),
                 b'u' => {
                     let cp = self.parse_hex4()?;
-                    if (0xD800..=0xDBFF).contains(&cp) {
-                        // High surrogate
+                    let ch = if (0xD800..=0xDBFF).contains(&cp) {
                         if self.pos + 6 <= len
                             && bytes[self.pos] == b'\\'
                             && bytes[self.pos + 1] == b'u'
@@ -568,30 +588,20 @@ impl<'a> Parser<'a> {
                             self.pos += 2;
                             let low = self.parse_hex4()?;
                             if (0xDC00..=0xDFFF).contains(&low) {
-                                let combined =
-                                    0x10000 + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                let ch = char::from_u32(combined)
-                                    .ok_or_else(|| DbError::Json("invalid surrogate pair".into()))?;
-                                out.push(ch);
-                                // Resume scanning unescaped run
-                                let seg_start = self.pos;
-                                while self.pos < len {
-                                    let b2 = bytes[self.pos];
-                                    if b2 == b'"' || b2 == b'\\' || b2 < 0x20 {
-                                        break;
-                                    }
-                                    self.pos += 1;
-                                }
-                                if self.pos > seg_start {
-                                    out.push_str(&self.src[seg_start..self.pos]);
-                                }
-                                continue;
+                                let combined = 0x10000
+                                    + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                char::from_u32(combined)
+                                    .ok_or_else(|| json_err("invalid surrogate pair"))?
+                            } else {
+                                return Err(json_err("unpaired UTF-16 high surrogate"));
                             }
+                        } else {
+                            return Err(json_err("unpaired UTF-16 high surrogate"));
                         }
-                        return Err(DbError::Json("unpaired UTF-16 high surrogate".into()));
-                    }
-                    let ch = char::from_u32(cp as u32)
-                        .ok_or_else(|| DbError::Json("invalid unicode scalar".into()))?;
+                    } else {
+                        char::from_u32(cp as u32)
+                            .ok_or_else(|| json_err("invalid unicode scalar"))?
+                    };
                     out.push(ch);
                 }
                 _ => {
@@ -617,12 +627,12 @@ impl<'a> Parser<'a> {
 
     fn parse_hex4(&mut self) -> Result<u16> {
         if self.pos + 4 > self.bytes.len() {
-            return Err(DbError::Json("truncated \\uXXXX escape".into()));
+            return Err(json_err("truncated \\uXXXX escape"));
         }
         let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| DbError::Json("invalid hex in \\uXXXX".into()))?;
+            .map_err(|_| json_err("invalid hex in \\uXXXX"))?;
         self.pos += 4;
-        u16::from_str_radix(s, 16).map_err(|_| DbError::Json("invalid hex in \\uXXXX".into()))
+        u16::from_str_radix(s, 16).map_err(|_| json_err("invalid hex in \\uXXXX"))
     }
 
     fn parse_number(&mut self) -> Result<JsonValue> {
@@ -645,7 +655,7 @@ impl<'a> Parser<'a> {
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| DbError::Json("invalid number".into()))?;
+            .map_err(|_| json_err("invalid number"))?;
         if !is_float {
             if let Ok(i) = s.parse::<i64>() {
                 return Ok(JsonValue::Int(i));
