@@ -6754,6 +6754,7 @@ impl ShardRaftGroup {
         raft_node.commit_index = raft_node.commit_index.max(persisted_applied);
         // Activated replicated-entry features survive restarts, whatever the peers' liveness.
         let active_features = load_active_features(&persist_dir.join("features.state"))?;
+        Self::sync_mv_canonical_non_finite_mode(&cfg.db, &active_features, active_apply_level);
 
         // Seed applied_terms for any persisted entries <= persisted_applied
         let mut applied_terms = BTreeMap::new();
@@ -8480,6 +8481,11 @@ impl ShardRaftGroup {
                 let ok = resp.success;
                 let persisted_owned = if ok {
                     rt.active_apply_level = rt.active_apply_level.max(snap_apply_level);
+                    Self::sync_mv_canonical_non_finite_mode(
+                        &self.db,
+                        &rt.active_features,
+                        rt.active_apply_level,
+                    );
                     rt.persisted_applied_index =
                         rt.persisted_applied_index.max(req.last_included_index);
                     rt.applied_terms
@@ -8915,6 +8921,11 @@ impl ShardRaftGroup {
                         added = true;
                     }
                 }
+                Self::sync_mv_canonical_non_finite_mode(
+                    &self.db,
+                    &rt.active_features,
+                    rt.active_apply_level,
+                );
                 if added {
                     features_to_persist = Some(rt.active_features.clone());
                 }
@@ -10212,6 +10223,16 @@ impl ShardRaftGroup {
             .is_some_and(|&act_idx| index > act_idx))
     }
 
+    fn sync_mv_canonical_non_finite_mode(
+        db: &TrajectDb,
+        active_features: &BTreeMap<String, u64>,
+        apply_level: u32,
+    ) {
+        let use_internal = snapshot_uses_internal_floats(active_features, apply_level);
+        db.mv_catalog()
+            .set_canonical_non_finite_encoding(!use_internal);
+    }
+
     /// Durably advance the shard's recorded apply level to `level`: write `apply_level.state`,
     /// then update the runtime. Never lowers a shard already at or above `level`. Called under
     /// `apply_lock`, so no other apply or snapshot install changes the level meanwhile.
@@ -10233,6 +10254,11 @@ impl ShardRaftGroup {
         if level > rt.active_apply_level {
             rt.active_apply_level = level;
         }
+        Self::sync_mv_canonical_non_finite_mode(
+            &self.db,
+            &rt.active_features,
+            rt.active_apply_level,
+        );
         Ok(())
     }
 
@@ -10257,6 +10283,11 @@ impl ShardRaftGroup {
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         rt.active_features.entry(feature.to_string()).or_insert(index);
+        Self::sync_mv_canonical_non_finite_mode(
+            &self.db,
+            &rt.active_features,
+            rt.active_apply_level,
+        );
         Ok(())
     }
 
@@ -43255,6 +43286,370 @@ mod tests {
         }
 
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_level1_non_finite_mv_state_flush_and_reopen_stay_canonical_without_nul_prefix() {
+        use crate::cluster::apply_level::APPLY_LEVEL_MIN;
+
+        let dir = temp_dir("mr_lvl1_mv_state_canonical");
+        let leader_dir = dir.join("leader");
+        let leader_db = span_parts_db(&leader_dir);
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19992".to_string());
+        peers.insert(3u64, "127.0.0.1:19993".to_string());
+
+        let leader = {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers,
+                leader_dir.join("raft"),
+                leader_db.clone(),
+            );
+            cfg.preserve_downgrade = true;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let rv = leader.trigger_election().unwrap().unwrap();
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        let noop_idx = leader.runtime.lock().unwrap().leader_noop_index;
+        commit_through(&leader, noop_idx);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+
+        // 1. Overflow `SumState` from finite inputs at level 1 under preserve_downgrade, then
+        // flush OUTSIDE `CanonicalizeNonFiniteFloatsScope` (as backup / local FLUSH / sync does).
+        for sql in [
+            "CREATE TABLE ct_l1_ovf (id UInt64, grp String, v Float64) ENGINE = MergeTree ORDER BY id",
+            "CREATE MATERIALIZED VIEW mv_l1_ovf ENGINE = AggregatingMergeTree() ORDER BY grp \
+             AS SELECT grp, sumState(v) AS s FROM ct_l1_ovf GROUP BY grp",
+            "INSERT INTO ct_l1_ovf VALUES (1, 'g', 1e308), (2, 'g', 1e308)",
+            "CREATE MATERIALIZED VIEW mv_l1_span_ovf ENGINE = AggregatingMergeTree() ORDER BY model \
+             AS SELECT model, sumState(cost_usd) AS s FROM spans GROUP BY model",
+        ] {
+            let (idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None)
+                .unwrap()
+                .unwrap();
+            commit_through(&leader, idx);
+        }
+
+        // Flush outside apply scope!
+        leader_db.mv_catalog().flush().unwrap();
+
+        let assert_mv_state_bin_canonical = |path: &Path| {
+            let raw = fs::read(path)
+                .unwrap_or_else(|e| panic!("read {} failed: {e}", path.display()));
+            assert!(raw.len() > 28 && &raw[..4] == b"TMVS", "valid TMVS v2 header");
+            let payload = std::str::from_utf8(&raw[28..]).expect("UTF-8 MV state JSON");
+            assert!(
+                !payload.starts_with(json::INTERNAL_STORAGE_PREFIX),
+                "{} must not carry NUL-tagged prefix at level 1",
+                path.display()
+            );
+            assert!(
+                !payload.contains("__tdb_f64_bits"),
+                "{} must not contain internal float sentinel at level 1",
+                path.display()
+            );
+            assert!(
+                !payload.contains("\"non_finite_state\""),
+                "{} must not opt into non_finite_state at level 1",
+                path.display()
+            );
+            json::parse(payload).unwrap_or_else(|e| {
+                panic!("{} must parse cleanly with plain json::parse: {e}", path.display())
+            });
+        };
+
+        let states_dir = leader_dir.join("db").join("mv_states");
+        assert_mv_state_bin_canonical(&states_dir.join("mv_l1_ovf.bin"));
+        assert_mv_state_bin_canonical(&states_dir.join("mv_l1_span_ovf.bin"));
+
+        // 2. Simulate reopen BEFORE `ShardRaftGroup::open` attaches (e.g. engine-open WAL replay
+        // feeding `mv_l1_span_ovf` with overflowing finite `cost_usd` spans): MV WAL and flush
+        // must stay 100% canonical without `\0__tdb_v1:`.
+        drop(leader);
+        drop(leader_db);
+        let reopened_db = span_parts_db(&leader_dir);
+        let qr = reopened_db
+            .query("SELECT grp, sumMerge(s) FROM mv_l1_ovf GROUP BY grp")
+            .unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(
+            qr.rows[0][1].as_f64(),
+            Some(0.0),
+            "level-1 restart parity: overflowed sum must reload as 0.0"
+        );
+        let mk_span = |sid: u8| Span {
+            trace_id: TraceId([1; 16]),
+            span_id: SpanId([sid; 8]),
+            name: "s".into(),
+            model: "m".into(),
+            cost_usd: 1e308,
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            ..Span::default()
+        };
+        reopened_db
+            .mv_catalog()
+            .on_spans_ingested(&[mk_span(1), mk_span(2)])
+            .unwrap();
+        let wal_bytes = fs::read(states_dir.join("mv_l1_span_ovf.wal")).unwrap();
+        assert!(
+            !wal_bytes
+                .windows(json::INTERNAL_STORAGE_PREFIX.len())
+                .any(|w| w == json::INTERNAL_STORAGE_PREFIX.as_bytes()),
+            "open-time level-1 MV WAL replay must not write NUL-tagged prefix"
+        );
+        reopened_db.mv_catalog().flush().unwrap();
+        assert_mv_state_bin_canonical(&states_dir.join("mv_l1_span_ovf.bin"));
+
+        drop(reopened_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_level1_to_level2_non_finite_mv_upgrade_without_restart_matches_restarted_replica()
+    {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+        };
+        use crate::storage::materialized_views::MvFilter;
+
+        let dir = temp_dir("mr_lvl1_to_lvl2_mv_snap_parity");
+        let leader_dir = dir.join("leader");
+        let leader_db = span_parts_db(&leader_dir);
+        let follower_a_dir = dir.join("follower_a");
+        let follower_a_db = span_parts_db(&follower_a_dir);
+
+        let mut leader_peers = HashMap::new();
+        leader_peers.insert(2u64, "127.0.0.1:19992".to_string());
+        leader_peers.insert(3u64, "127.0.0.1:19993".to_string());
+        let mut fa_peers = HashMap::new();
+        fa_peers.insert(1u64, "127.0.0.1:19991".to_string());
+        fa_peers.insert(3u64, "127.0.0.1:19993".to_string());
+
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            leader_peers,
+            leader_dir.join("raft"),
+            leader_db.clone(),
+        ))
+        .unwrap();
+        let follower_a = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            fa_peers.clone(),
+            follower_a_dir.join("raft"),
+            follower_a_db.clone(),
+        ))
+        .unwrap();
+
+        let rv = leader.trigger_election().unwrap().unwrap();
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        let noop_idx = leader.runtime.lock().unwrap().leader_noop_index;
+        commit_through(&leader, noop_idx);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+
+        // 1. At apply level 1 (before level-2 adoption): create an MV with `WHERE latency_ms > 1e400`
+        // AND overflow a `SumState` (`1e308 + 1e308 = +inf`) on group `'g'`.
+        let mut l1_last = noop_idx;
+        for sql in [
+            "CREATE MATERIALIZED VIEW mv_l1_def ENGINE = AggregatingMergeTree() ORDER BY model \
+             AS SELECT model, countState() AS c FROM spans WHERE latency_ms > 1e400 GROUP BY model",
+            "CREATE TABLE ct_l1_up (id UInt64, grp String, v Float64) ENGINE = MergeTree ORDER BY id",
+            "CREATE MATERIALIZED VIEW mv_l1_sum ENGINE = AggregatingMergeTree() ORDER BY grp \
+             AS SELECT grp, sumState(v) AS s FROM ct_l1_up GROUP BY grp",
+            "INSERT INTO ct_l1_up VALUES (1, 'g', 1e308), (2, 'g', 1e308)",
+        ] {
+            let (idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None)
+                .unwrap()
+                .unwrap();
+            l1_last = idx;
+            commit_through(&leader, idx);
+        }
+
+        // Replicate the exact level-1 log to Follower A and restart Follower A.
+        let (term1, l1_entries) = {
+            let rt = leader.runtime.lock().unwrap();
+            (rt.node.current_term, rt.node.log.clone())
+        };
+        let ae_resp = follower_a
+            .handle_append_entries(&AppendEntriesReq {
+                term: term1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: l1_entries,
+                leader_commit: l1_last,
+            })
+            .unwrap();
+        assert!(ae_resp.success);
+        follower_a.apply_committed().unwrap();
+        drop(follower_a);
+        drop(follower_a_db);
+
+        // Restarted Follower A durably reloads `mv_l1_def` as `> 0.0` and `mv_l1_sum['g']` as `0.0`.
+        let follower_a_reopened = span_parts_db(&follower_a_dir);
+        let fa_def = follower_a_reopened
+            .mv_catalog()
+            .get_mv("mv_l1_def")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            fa_def.where_filter.as_ref(),
+            Some(MvFilter::GreaterThan { field, value }) if field == "latency_ms" && *value == 0.0
+        ));
+        let fa_sum = follower_a_reopened
+            .query("SELECT grp, sumMerge(s) FROM mv_l1_sum WHERE grp = 'g' GROUP BY grp")
+            .unwrap();
+        assert_eq!(fa_sum.rows[0][1].as_f64(), Some(0.0));
+        drop(follower_a_reopened);
+
+        // 2. WITHOUT restarting the leader, adopt apply level 2.
+        let full_caps = PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: APPLY_LEVEL_MIN,
+            apply_level_max: APPLY_LEVEL_MAX,
+        };
+        leader.record_peer_supported_ops(2, full_caps.clone());
+        leader.record_peer_supported_ops(3, full_caps);
+        assert!(leader.maybe_propose_apply_level_adoption().unwrap());
+        let adopt_idx = leader.runtime.lock().unwrap().node.last_log_index();
+        commit_through(&leader, adopt_idx);
+        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+
+        // Also create a brand-new level-2 MV (`mv_l2_def`) and a brand-new level-2 overflow group
+        // (`'h'`) to prove post-adoption level-2 non-finite values DO preserve `+inf`.
+        let mut l2_last = adopt_idx;
+        for sql in [
+            "CREATE MATERIALIZED VIEW mv_l2_def ENGINE = AggregatingMergeTree() ORDER BY model \
+             AS SELECT model, countState() AS c FROM spans WHERE latency_ms > 1e400 GROUP BY model",
+            "INSERT INTO ct_l1_up VALUES (3, 'h', 1e308), (4, 'h', 1e308)",
+        ] {
+            let (idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None)
+                .unwrap()
+                .unwrap();
+            l2_last = idx;
+            commit_through(&leader, idx);
+        }
+
+        // 3. Take a level-2 streamed snapshot on the UN-RESTARTED leader and install on Follower B.
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        assert!(snap_idx >= l2_last);
+        let (term, manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                rt.node.current_term,
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("stream snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let follower_b_dir = dir.join("follower_b");
+        let follower_b_db = span_parts_db(&follower_b_dir);
+        let follower_b = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            fa_peers,
+            follower_b_dir.join("raft"),
+            follower_b_db.clone(),
+        ))
+        .unwrap();
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest.chunk_count;
+            assert!(
+                follower_b
+                    .handle_install_snapshot_chunk(&req, seq, manifest.chunk_count, is_done)
+                    .unwrap()
+                    .success
+            );
+        }
+
+        let assert_follower_b = |label: &str, db: &TrajectDb| {
+            // Level-1-created MV def and level-1-overflowed group `'g'` MUST match restarted
+            // Follower A (`0.0`, NOT `+inf`).
+            let l1_def = db.mv_catalog().get_mv("mv_l1_def").unwrap().unwrap();
+            match l1_def.where_filter.as_ref() {
+                Some(MvFilter::GreaterThan { field, value }) => {
+                    assert_eq!(field, "latency_ms", "{label}: mv_l1_def field");
+                    assert_eq!(
+                        *value, 0.0,
+                        "{label}: level-1 MV def must export canonically as 0.0 to match restarted replicas, got {value}"
+                    );
+                }
+                other => panic!("{label}: unexpected mv_l1_def filter {other:?}"),
+            }
+            let g_sum = db
+                .query("SELECT grp, sumMerge(s) FROM mv_l1_sum WHERE grp = 'g' GROUP BY grp")
+                .unwrap();
+            assert_eq!(
+                g_sum.rows[0][1].as_f64(),
+                Some(0.0),
+                "{label}: level-1 overflowed group 'g' must match restarted replicas (0.0)"
+            );
+            // Post-adoption level-2 MV def and group `'h'` MUST preserve `+inf` losslessly.
+            let l2_def = db.mv_catalog().get_mv("mv_l2_def").unwrap().unwrap();
+            match l2_def.where_filter.as_ref() {
+                Some(MvFilter::GreaterThan { field, value }) => {
+                    assert_eq!(field, "latency_ms", "{label}: mv_l2_def field");
+                    assert!(
+                        value.is_infinite() && value.is_sign_positive(),
+                        "{label}: level-2 MV def must preserve +inf, got {value}"
+                    );
+                }
+                other => panic!("{label}: unexpected mv_l2_def filter {other:?}"),
+            }
+            let h_sum = db
+                .query("SELECT grp, sumMerge(s) FROM mv_l1_sum WHERE grp = 'h' GROUP BY grp")
+                .unwrap();
+            let h_val = h_sum.rows[0][1].as_f64().unwrap();
+            assert!(
+                h_val.is_infinite() && h_val.is_sign_positive(),
+                "{label}: level-2 overflowed group 'h' must preserve +inf, got {h_val}"
+            );
+        };
+        assert_follower_b("follower_b_live", &follower_b_db);
+        drop(follower_b);
+        drop(follower_b_db);
+        let follower_b_reopened = span_parts_db(&follower_b_dir);
+        assert_follower_b("follower_b_reopened", &follower_b_reopened);
+
+        drop(follower_b_reopened);
+        drop(leader);
+        drop(leader_db);
         let _ = fs::remove_dir_all(&dir);
     }
 

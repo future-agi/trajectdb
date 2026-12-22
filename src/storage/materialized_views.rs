@@ -3070,6 +3070,7 @@ fn decode_exported_view(item: &JsonValue) -> Result<LoadedMv> {
 /// [`MaterializedViewCatalog::finish_state_import`].
 pub struct MvStateImport {
     views: HashMap<String, LoadedMv>,
+    internal_floats: bool,
 }
 
 impl MvStateImport {
@@ -3094,7 +3095,10 @@ impl MvStateImport {
                 views.insert(loaded.def.name.clone(), loaded);
             }
         }
-        Ok(Self { views })
+        Ok(Self {
+            views,
+            internal_floats,
+        })
     }
 
     /// Add one [`MvStateExportPart::Part`]: group states or identity history of a view that
@@ -3423,9 +3427,30 @@ struct LoadedMv {
     empty_project_live_groups: u64,
     upgrade_snapshot: bool,
     /// Set when created during level-1 pre-activation Multi-Raft apply. While set, catalog
-    /// persistence canonicalizes non-finite floats in `def.to_json()` to `Null` so neither
-    /// `.ddl` records nor later `flush()` checkpoints emit `\0__tdb_v1:` markers.
+    /// persistence and snapshot export canonicalize non-finite floats in `def.to_json()` to
+    /// `Null` so neither `.ddl` records, later `flush()` checkpoints, nor post-upgrade level-2
+    /// snapshots emit `\0__tdb_v1:` or diverge from restarted replicas.
     legacy_canonical_def: bool,
+    /// Group keys whose aggregate state became non-finite while canonical level-1 mode was active.
+    /// Kept canonical in checkpoints, WAL deltas, and post-upgrade snapshots so an un-restarted
+    /// leader never exports a level-1 overflow as `+inf` while restarted replicas hold `0.0`.
+    legacy_canonical_groups: HashSet<String>,
+    /// True once this Raft-replicated MV has persisted state with non-finite float preservation
+    /// enabled (level 2+ or after `non_finite_float_v1` activates). Never written at level 1.
+    non_finite_state_opt_in: bool,
+}
+
+fn state_has_non_finite(st: &AggregateState) -> bool {
+    match st {
+        AggregateState::Sum(s) => !s.sum.is_finite(),
+        AggregateState::Avg(s) => !s.sum.is_finite(),
+        AggregateState::Quantile(q) => {
+            q.min.is_some_and(|v| !v.is_finite())
+                || q.max.is_some_and(|v| !v.is_finite())
+                || q.centroids.iter().any(|&(m, _)| !m.is_finite())
+        }
+        _ => false,
+    }
 }
 
 fn canonicalize_json_non_finite_in_place(val: &mut JsonValue) {
@@ -3506,12 +3531,27 @@ impl LoadedMv {
             empty_project_live_groups: 0,
             upgrade_snapshot: false,
             legacy_canonical_def: false,
+            legacy_canonical_groups: HashSet::new(),
+            non_finite_state_opt_in: false,
         }
     }
 
     fn def_to_catalog_json(&self) -> JsonValue {
         let mut val = self.def.to_json();
         if self.legacy_canonical_def {
+            canonicalize_json_non_finite_in_place(&mut val);
+        }
+        val
+    }
+
+    fn group_to_persisted_json(
+        &self,
+        key: &str,
+        entry: &MvGroupEntry,
+        canonical_mode: bool,
+    ) -> JsonValue {
+        let mut val = entry.to_json(key);
+        if canonical_mode || self.legacy_canonical_groups.contains(key) {
             canonicalize_json_non_finite_in_place(&mut val);
         }
         val
@@ -3630,6 +3670,7 @@ impl LoadedMv {
         }
         if should_remove {
             self.groups.remove(&prev.group_key);
+            self.legacy_canonical_groups.remove(&prev.group_key);
         }
     }
 
@@ -3642,6 +3683,7 @@ impl LoadedMv {
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+        canonical_mode: bool,
     ) -> bool {
         if !self.def.const_array_joins.is_empty() {
             let combos = self.def.const_array_join_combinations();
@@ -3663,6 +3705,7 @@ impl LoadedMv {
                     prefetched_seen,
                     touched_groups,
                     touched_seen,
+                    canonical_mode,
                 ) {
                     any_changed = true;
                 }
@@ -3670,9 +3713,18 @@ impl LoadedMv {
             return any_changed;
         }
         let accessor = SpanAccessor(span);
-        self.ingest_span_tracked_one(span, &accessor, None, prefetched_seen, touched_groups, touched_seen)
+        self.ingest_span_tracked_one(
+            span,
+            &accessor,
+            None,
+            prefetched_seen,
+            touched_groups,
+            touched_seen,
+            canonical_mode,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_span_tracked_one(
         &mut self,
         span: &Span,
@@ -3681,6 +3733,7 @@ impl LoadedMv {
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+        canonical_mode: bool,
     ) -> bool {
         let incoming_ver = span.lww_version();
         let incoming_del = span.is_lww_deleted();
@@ -3741,7 +3794,7 @@ impl LoadedMv {
             return false;
         }
 
-        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor) {
+        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor, canonical_mode) {
             touched_groups.insert(canon_key.clone());
             if let Some(key_bytes) = lww_key_bytes {
                 let rec = SeenSpanRecord {
@@ -3779,6 +3832,7 @@ impl LoadedMv {
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+        canonical_mode: bool,
     ) -> bool {
         if !self.def.score_matches_live_scope(score) {
             return false;
@@ -3806,7 +3860,7 @@ impl LoadedMv {
             retracted_prior = true;
         }
         let accessor = ScoreAccessor(score);
-        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(&accessor) {
+        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(&accessor, canonical_mode) {
             touched_groups.insert(canon_key.clone());
             let rec = SeenSpanRecord {
                 version: incoming_ver,
@@ -3868,14 +3922,16 @@ impl LoadedMv {
     fn ingest_row_returning_key(
         &mut self,
         row: &dyn RowAccessor,
+        canonical_mode: bool,
     ) -> Option<(String, Vec<Option<f64>>)> {
-        self.ingest_row_with_undo(row, None)
+        self.ingest_row_with_undo(row, None, canonical_mode)
     }
 
     fn ingest_row_with_undo(
         &mut self,
         row: &dyn RowAccessor,
         undo: Option<&mut HashMap<String, Option<MvGroupEntry>>>,
+        canonical_mode: bool,
     ) -> Option<(String, Vec<Option<f64>>)> {
         if !row.matches_mv_scope(&self.def) {
             return None;
@@ -3932,11 +3988,15 @@ impl LoadedMv {
             contribs.push(c);
         }
         let now_empty_live = is_live_empty_key_group(entry, self.uncond_count_idx, project_key);
+        let group_has_non_finite = entry.states.iter().any(state_has_non_finite);
         adjust_live_group_count(
             &mut self.empty_project_live_groups,
             was_empty_live,
             now_empty_live,
         );
+        if canonical_mode && group_has_non_finite {
+            self.legacy_canonical_groups.insert(canon_key.clone());
+        }
         Some((canon_key, contribs))
     }
 
@@ -3963,6 +4023,7 @@ impl LoadedMv {
         &self,
         touched_groups: &HashSet<String>,
         touched_seen: &[(Vec<u8>, SeenSpanRecord)],
+        canonical_mode: bool,
     ) -> Vec<u8> {
         let mut sorted_keys: Vec<&String> = touched_groups.iter().collect();
         sorted_keys.sort();
@@ -3970,7 +4031,7 @@ impl LoadedMv {
         let mut removed_groups: Vec<JsonValue> = Vec::new();
         for k in sorted_keys {
             if let Some(e) = self.groups.get(k) {
-                groups_arr.push(e.to_json(k));
+                groups_arr.push(self.group_to_persisted_json(k, e, canonical_mode));
             } else {
                 removed_groups.push(JsonValue::String(k.clone()));
             }
@@ -4007,12 +4068,17 @@ impl LoadedMv {
             }
             root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
         }
+        if !canonical_mode
+            && (!self.applied_raft_indices.is_empty() || !self.applied_raft_steps.is_empty())
+        {
+            root.insert("non_finite_state".into(), JsonValue::Bool(true));
+        }
         if !touched_seen.is_empty() {
             // TMVW v1 promises a JSON object. Older readers consume the exact
             // same group and removal records and skip this optional LWW index.
             root.insert("seen_records".into(), encode_seen_chunk(touched_seen));
         }
-        if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+        if canonical_mode {
             JsonValue::Object(root).to_canonical_string().into_bytes()
         } else {
             JsonValue::Object(root)
@@ -4185,18 +4251,29 @@ impl LoadedMv {
                 }
             }
         }
+        if parsed
+            .get("non_finite_state")
+            .and_then(JsonValue::as_bool)
+            == Some(true)
+        {
+            self.non_finite_state_opt_in = true;
+        }
         Ok(())
     }
 
-    fn encode_state_bin(&self) -> Vec<u8> {
-        self.encode_state_with_runs(&self.seen_store.runs)
+    fn encode_state_bin(&self, canonical_mode: bool) -> Vec<u8> {
+        self.encode_state_with_runs(&self.seen_store.runs, canonical_mode)
     }
 
-    fn encode_state_with_runs(&self, runs: &[Arc<SeenSstHandle>]) -> Vec<u8> {
+    fn encode_state_with_runs(
+        &self,
+        runs: &[Arc<SeenSstHandle>],
+        canonical_mode: bool,
+    ) -> Vec<u8> {
         let groups_arr: Vec<JsonValue> = self
             .groups
             .iter()
-            .map(|(k, e)| e.to_json(k))
+            .map(|(k, e)| self.group_to_persisted_json(k, e, canonical_mode))
             .collect();
         let mut root = BTreeMap::new();
         root.insert("mv".into(), JsonValue::String(self.def.name.clone()));
@@ -4236,10 +4313,15 @@ impl LoadedMv {
             }
             root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
         }
+        if !canonical_mode
+            && (!self.applied_raft_indices.is_empty() || !self.applied_raft_steps.is_empty())
+        {
+            root.insert("non_finite_state".into(), JsonValue::Bool(true));
+        }
         if self.def.source_table == MvSourceTable::Spans {
             root.insert("erasure_aware".into(), JsonValue::Bool(true));
         }
-        let payload = if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+        let payload = if canonical_mode {
             JsonValue::Object(root).to_canonical_string().into_bytes()
         } else {
             JsonValue::Object(root)
@@ -4430,6 +4512,10 @@ impl LoadedMv {
                 }
             }
         }
+        self.non_finite_state_opt_in = parsed
+            .get("non_finite_state")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         self.checkpoint_wal_seq = hdr_wal_seq;
         self.wal_seq = hdr_wal_seq;
         self.batches_since_checkpoint = 0;
@@ -4550,6 +4636,11 @@ pub struct MaterializedViewCatalog {
     custom_rows_shared: AtomicUsize,
     flush_wal_syncs: AtomicUsize,
     span_rewrite_rows_copied: AtomicUsize,
+    /// When `true`, MV group-state `.bin` checkpoints and `.wal` deltas stay plain canonical
+    /// RFC-8259 JSON (no `\0__tdb_v1:` prefix) even when called outside a Multi-Raft
+    /// `CanonicalizeNonFiniteFloatsScope` (backup, stateless sync, local `FLUSH`, or open-time
+    /// WAL replay on a level-1 Multi-Raft shard).
+    canonical_non_finite_state: AtomicBool,
     key_ring: RwLock<Option<KeyRing>>,
 }
 
@@ -4695,7 +4786,7 @@ impl MaterializedViewCatalog {
                 }
             }
             if quarantined_on_open && !read_only {
-                let bytes = loaded.encode_state_with_runs(&[]);
+                let bytes = loaded.encode_state_with_runs(&[], true);
                 let disk_bytes = if let Some(kr) = active_kr {
                     kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
                 } else {
@@ -4746,6 +4837,11 @@ impl MaterializedViewCatalog {
             || mvs
                 .values()
                 .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+        let any_raft_history = mvs.values().any(|mv| {
+            !mv.applied_raft_indices.is_empty() || !mv.applied_raft_steps.is_empty()
+        });
+        let any_non_finite_opt_in = mvs.values().any(|mv| mv.non_finite_state_opt_in);
+        let init_canonical_non_finite = any_raft_history && !any_non_finite_opt_in;
         let init_rewrite_defs = Self::build_span_rewrite_defs_cache(&mvs);
         let mvs = MvRegistry::from_views(mvs);
         let catalog = Self {
@@ -4759,6 +4855,7 @@ impl MaterializedViewCatalog {
             custom_rows_shared: AtomicUsize::new(0),
             flush_wal_syncs: AtomicUsize::new(0),
             span_rewrite_rows_copied: AtomicUsize::new(0),
+            canonical_non_finite_state: AtomicBool::new(init_canonical_non_finite),
             span_count: AtomicUsize::new(mvs.count(&MvSourceTable::Spans)),
             score_count: AtomicUsize::new(mvs.count(&MvSourceTable::Scores)),
             checkpoint_every: AtomicUsize::new(DEFAULT_MV_CHECKPOINT_EVERY),
@@ -4953,6 +5050,7 @@ impl MaterializedViewCatalog {
             if mv.def.source_table == MvSourceTable::Spans {
                 let mut fresh = LoadedMv::new(mv.def.clone());
                 fresh.legacy_canonical_def = mv.legacy_canonical_def;
+                fresh.legacy_canonical_groups = mv.legacy_canonical_groups.clone();
                 fresh.wal_seq = mv.wal_seq.max(mv.seen_store.sst_seq()).saturating_add(1);
                 fresh.coverage_valid = false;
                 replacements.push(fresh);
@@ -4982,12 +5080,19 @@ impl MaterializedViewCatalog {
         let empty = HashMap::new();
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
+        let canonical_mode = self.canonical_non_finite_mode();
         scan(&mut |batch| {
             for fresh in &mut replacements {
                 // The scan emits each LWW winner once, including tombstone
                 // watermarks. No lookups against earlier spills are necessary.
                 for span in batch {
-                    fresh.ingest_span_tracked(span, &empty, &mut groups, &mut seen);
+                    fresh.ingest_span_tracked(
+                        span,
+                        &empty,
+                        &mut groups,
+                        &mut seen,
+                        canonical_mode,
+                    );
                     groups.clear();
                     seen.clear();
                     if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
@@ -5001,7 +5106,7 @@ impl MaterializedViewCatalog {
             spill(&mut fresh)?;
             fresh.seen_store.mem = HashMap::new();
             fresh.checkpoint_wal_seq = fresh.wal_seq;
-            let bytes = fresh.encode_state_with_runs(&fresh.seen_store.runs);
+            let bytes = fresh.encode_state_with_runs(&fresh.seen_store.runs, canonical_mode);
             let name = fresh.def.name.clone();
             self.write_mv_state_file_with_kr(&name, &bytes, kr)?;
             self.reset_wal(&name)?;
@@ -5029,6 +5134,7 @@ impl MaterializedViewCatalog {
         if !self.has_mvs() {
             return;
         }
+        let canonical_mode = self.canonical_non_finite_mode();
         let mut dirty_wal: Vec<(String, u64, Vec<u8>)> = Vec::new();
         if let Ok(mut guard) = self.mvs.write() {
             let empty_groups = HashSet::new();
@@ -5037,7 +5143,7 @@ impl MaterializedViewCatalog {
                     mv.coverage_valid = false;
                     let frame_seq = mv.wal_seq;
                     mv.wal_seq = mv.wal_seq.saturating_add(1);
-                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[]);
+                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[], canonical_mode);
                     dirty_wal.push((mv.def.name.clone(), frame_seq, payload));
                 }
             }
@@ -5059,6 +5165,7 @@ impl MaterializedViewCatalog {
         let Ok(_io_guard) = self.io_lock.lock() else {
             return;
         };
+        let canonical_mode = self.canonical_non_finite_mode();
         let mut dirty_wal: Vec<(String, u64, Vec<u8>)> = Vec::new();
         if let Ok(mut guard) = self.mvs.write() {
             let empty_groups = HashSet::new();
@@ -5070,7 +5177,7 @@ impl MaterializedViewCatalog {
                     mv.state_corrupt = true;
                     let frame_seq = mv.wal_seq;
                     mv.wal_seq = mv.wal_seq.saturating_add(1);
-                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[]);
+                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[], canonical_mode);
                     dirty_wal.push((mv.def.name.clone(), frame_seq, payload));
                 }
             }
@@ -5078,6 +5185,21 @@ impl MaterializedViewCatalog {
         for (name, frame_seq, payload) in dirty_wal {
             let _ = self.append_mv_wal_delta(&name, frame_seq, &payload, true);
         }
+    }
+
+    /// Configure whether MV state persistence (`.bin` / `.wal`) must stay plain canonical
+    /// RFC-8259 JSON (used by Multi-Raft shards at apply level 1 before `non_finite_float_v1`
+    /// activates, so backups, flushes, and stateless syncs outside the apply scope never emit
+    /// `\0__tdb_v1:` markers).
+    pub fn set_canonical_non_finite_encoding(&self, canonical: bool) {
+        self.canonical_non_finite_state
+            .store(canonical, AtomicOrdering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn canonical_non_finite_mode(&self) -> bool {
+        crate::cluster::apply_level::canonicalize_non_finite_floats_active()
+            || self.canonical_non_finite_state.load(AtomicOrdering::Acquire)
     }
 
     /// Returns `true` when at least one span MV may be eligible for transparent query rewriting.
@@ -5380,13 +5502,13 @@ impl MaterializedViewCatalog {
         }
         drop(guard);
         let is_spans_mv = def.source_table == MvSourceTable::Spans;
+        let canonical_mode = self.canonical_non_finite_mode();
         let mut loaded = LoadedMv::new(def);
-        loaded.legacy_canonical_def =
-            crate::cluster::apply_level::canonicalize_non_finite_floats_active();
+        loaded.legacy_canonical_def = canonical_mode;
         if let Some((sid, ridx, step)) = raft_step {
             loaded.record_raft_step(sid, ridx, step);
         }
-        let state_bytes = loaded.encode_state_bin();
+        let state_bytes = loaded.encode_state_bin(canonical_mode);
         self.write_mv_state_file(&loaded.def.name, &state_bytes)?;
         self.reset_wal(&loaded.def.name)?;
         self.persist_definition(&loaded)?;
@@ -5797,11 +5919,18 @@ impl MaterializedViewCatalog {
         }
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
+        let canonical_mode = self.canonical_non_finite_mode();
         let matched = spans
             .iter()
             .filter(|sp| {
                 (sp.is_lww_deleted() || mv.def.span_matches_live_scope(sp))
-                    && mv.ingest_span_tracked(sp, &prefetched, &mut groups, &mut seen)
+                    && mv.ingest_span_tracked(
+                        sp,
+                        &prefetched,
+                        &mut groups,
+                        &mut seen,
+                        canonical_mode,
+                    )
             })
             .count();
         if matched == 0 && !restore_coverage {
@@ -5817,7 +5946,7 @@ impl MaterializedViewCatalog {
             drop(guard);
             self.checkpoint_one(name, kr)?;
         } else {
-            let payload = mv.encode_wal_delta_payload(&groups, &seen);
+            let payload = mv.encode_wal_delta_payload(&groups, &seen, canonical_mode);
             drop(guard);
             self.append_mv_wal_delta_with_kr(name, seq, &payload, sync, kr)?;
         }
@@ -5838,9 +5967,10 @@ impl MaterializedViewCatalog {
             )
         };
         let obsolete = store.spill(&self.states_dir, name, seq, kr)?;
+        let canonical_mode = self.canonical_non_finite_mode();
         let bytes = {
             let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            guard.views[name].encode_state_with_runs(&store.runs)
+            guard.views[name].encode_state_with_runs(&store.runs, canonical_mode)
         };
         self.write_mv_state_file_with_kr(name, &bytes, kr)?;
         // The atomic checkpoint now references all replacement runs.
@@ -5885,8 +6015,15 @@ impl MaterializedViewCatalog {
         let mut matched = 0usize;
         let mut touched_groups = HashSet::new();
         let mut touched_seen = Vec::new();
+        let canonical_mode = self.canonical_non_finite_mode();
         for score in scores {
-            if mv.ingest_score_tracked(score, &prefetched_seen, &mut touched_groups, &mut touched_seen) {
+            if mv.ingest_score_tracked(
+                score,
+                &prefetched_seen,
+                &mut touched_groups,
+                &mut touched_seen,
+                canonical_mode,
+            ) {
                 matched += 1;
             }
         }
@@ -5903,7 +6040,8 @@ impl MaterializedViewCatalog {
             drop(guard);
             self.checkpoint_one(name, kr)?;
         } else {
-            let payload = mv.encode_wal_delta_payload(&touched_groups, &touched_seen);
+            let payload =
+                mv.encode_wal_delta_payload(&touched_groups, &touched_seen, canonical_mode);
             drop(guard);
             self.append_mv_wal_delta_with_kr(name, frame_seq, &payload, true, kr)?;
         }
@@ -6009,7 +6147,11 @@ impl MaterializedViewCatalog {
                     drop(guard);
                     self.checkpoint_one(&name, active_kr.as_ref())?;
                 } else {
-                    let payload = mv.encode_wal_delta_payload(&touched_groups, &touched_seen);
+                    let payload = mv.encode_wal_delta_payload(
+                        &touched_groups,
+                        &touched_seen,
+                        self.canonical_non_finite_mode(),
+                    );
                     drop(guard);
                     self.append_mv_wal_delta_with_kr(&name, frame_seq, &payload, true, active_kr.as_ref())?;
                 }
@@ -6055,6 +6197,7 @@ impl MaterializedViewCatalog {
         };
         self.custom_rows_shared.fetch_add(rows.len(), AtomicOrdering::Relaxed);
         self.views_visited.fetch_add(names.len(), AtomicOrdering::Relaxed);
+        let canonical_mode = self.canonical_non_finite_mode();
         for name in names {
             let mv = views.get_mut(name).expect("indexed MV exists");
             if let Some((sid, ridx, step)) = raft_step
@@ -6075,7 +6218,9 @@ impl MaterializedViewCatalog {
                     continue;
                 }
                 let accessor = CustomRowAccessor(row);
-                if let Some((gk, _)) = mv.ingest_row_with_undo(&accessor, Some(&mut prev_groups)) {
+                if let Some((gk, _)) =
+                    mv.ingest_row_with_undo(&accessor, Some(&mut prev_groups), canonical_mode)
+                {
                     touched_groups.insert(gk);
                     matched += 1;
                 }
@@ -6092,9 +6237,9 @@ impl MaterializedViewCatalog {
                 let payload = if needs_checkpoint {
                     mv.checkpoint_wal_seq = mv.wal_seq;
                     mv.batches_since_checkpoint = 0;
-                    mv.encode_state_bin()
+                    mv.encode_state_bin(canonical_mode)
                 } else {
-                    mv.encode_wal_delta_payload(&touched_groups, &[])
+                    mv.encode_wal_delta_payload(&touched_groups, &[], canonical_mode)
                 };
                 dirty_deltas.push(PendingMvDelta {
                     name: mv.def.name.clone(),
@@ -6209,6 +6354,7 @@ impl MaterializedViewCatalog {
             return Ok(0);
         }
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let canonical_mode = self.canonical_non_finite_mode();
         let (matched, snap_bytes, resolved_name) = {
             let mut guard = self
                 .mvs
@@ -6221,7 +6367,10 @@ impl MaterializedViewCatalog {
             mv.coverage_valid = true;
             let mut matched = 0usize;
             for row in rows {
-                if mv.ingest_row_returning_key(&CustomRowAccessor(row)).is_some() {
+                if mv
+                    .ingest_row_returning_key(&CustomRowAccessor(row), canonical_mode)
+                    .is_some()
+                {
                     matched += 1;
                 }
             }
@@ -6229,7 +6378,7 @@ impl MaterializedViewCatalog {
                 mv.wal_seq = mv.wal_seq.saturating_add(1);
                 mv.checkpoint_wal_seq = mv.wal_seq;
                 mv.batches_since_checkpoint = 0;
-                Some(mv.encode_state_bin())
+                Some(mv.encode_state_bin(canonical_mode))
             } else {
                 None
             };
@@ -6483,14 +6632,17 @@ impl MaterializedViewCatalog {
             for name in names {
                 let mv = &guard.views[name];
                 let mut header: BTreeMap<String, JsonValue> = BTreeMap::new();
-                header.insert("def".into(), mv.def.to_json());
+                header.insert("def".into(), mv.def_to_catalog_json());
                 header.insert("has_retraction".into(), JsonValue::Bool(mv.has_retraction));
                 header.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
                 if mv.state_corrupt {
                     header.insert("state_corrupt".into(), JsonValue::Bool(true));
                 }
-                let groups: Vec<JsonValue> =
-                    mv.groups.iter().map(|(k, e)| e.to_json(k)).collect();
+                let groups: Vec<JsonValue> = mv
+                    .groups
+                    .iter()
+                    .map(|(k, e)| mv.group_to_persisted_json(k, e, false))
+                    .collect();
                 let has_history = matches!(
                     mv.def.source_table,
                     MvSourceTable::Spans | MvSourceTable::Scores
@@ -6550,25 +6702,31 @@ impl MaterializedViewCatalog {
                 fresh.insert(loaded.def.name.clone(), loaded);
             }
         }
-        self.install_imported_views(fresh)
+        self.install_imported_views(fresh, internal_floats)
     }
 
     /// Install the views that `import` rebuilt from [`Self::export_state_parts`], replacing
     /// every registered view exactly as [`Self::import_state_bytes`] does. An import with no
     /// views leaves the catalog empty.
     pub fn finish_state_import(&self, import: MvStateImport) -> Result<()> {
+        let internal_floats = import.internal_floats;
         let mut fresh = import.views;
         for mv in fresh.values_mut() {
             mv.recompute_total_count_rows();
         }
-        self.install_imported_views(fresh)
+        self.install_imported_views(fresh, internal_floats)
     }
 
     /// Write every imported checkpoint, then replace the registry with `fresh`.
-    fn install_imported_views(&self, mut fresh: HashMap<String, LoadedMv>) -> Result<()> {
+    fn install_imported_views(
+        &self,
+        mut fresh: HashMap<String, LoadedMv>,
+        internal_floats: bool,
+    ) -> Result<()> {
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let kr = self.active_master_key_ring();
+        let canonical_mode = !internal_floats;
         let old: HashMap<String, u64> = {
             let guard = self
                 .mvs
@@ -6588,7 +6746,11 @@ impl MaterializedViewCatalog {
             mv.checkpoint_wal_seq = mv.wal_seq;
             mv.seen_store
                 .spill(&self.states_dir, name, mv.wal_seq, kr.as_ref())?;
-            self.write_mv_state_file_with_kr(name, &mv.encode_state_bin(), kr.as_ref())?;
+            self.write_mv_state_file_with_kr(
+                name,
+                &mv.encode_state_bin(canonical_mode),
+                kr.as_ref(),
+            )?;
             self.reset_wal(name)?;
         }
         self.persist_catalog_locked(&fresh)?;
