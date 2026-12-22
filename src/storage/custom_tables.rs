@@ -15434,8 +15434,9 @@ impl CustomTableStore {
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
         let mut coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
-        if crate::cluster::apply_level::legacy_relational_type_coercion_active()
-            && !crate::cluster::apply_level::non_finite_float_feature_active()
+        if !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        ) && !crate::cluster::apply_level::non_finite_float_feature_active()
         {
             for row in &mut coerced_rows {
                 for v in row.values_mut() {
@@ -15548,8 +15549,9 @@ impl CustomTableStore {
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
         let mut coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
-        if crate::cluster::apply_level::legacy_relational_type_coercion_active()
-            && !crate::cluster::apply_level::non_finite_float_feature_active()
+        if !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        ) && !crate::cluster::apply_level::non_finite_float_feature_active()
         {
             for row in &mut coerced_rows {
                 for v in row.values_mut() {
@@ -80044,8 +80046,18 @@ pub(crate) fn validate_and_normalize_temporal_value_for_type_name_at(
             JsonValue::Int(_) => Ok(None),
             JsonValue::Float(f) if f.is_finite() => Ok(None),
             JsonValue::String(s) => {
-                // ClickHouse accepts signed integer Unix-epoch strings into DateTime / DateTime64.
-                if s.trim().parse::<i64>().is_ok() {
+                // ClickHouse accepts signed integer Unix-epoch strings into DateTime / DateTime64,
+                // and signed decimal Unix-epoch strings (e.g. "1704067200.5") into DateTime64.
+                let tr = s.trim();
+                if tr.parse::<i64>().is_ok() {
+                    return Ok(None);
+                }
+                if low.starts_with("datetime64")
+                    && let Some((int_part, frac_part)) = tr.split_once('.')
+                    && !frac_part.is_empty()
+                    && frac_part.bytes().all(|b| b.is_ascii_digit())
+                    && int_part.parse::<i64>().is_ok()
+                {
                     return Ok(None);
                 }
                 match parse_strict_temporal_detailed(s) {

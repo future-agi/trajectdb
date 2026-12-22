@@ -1655,6 +1655,19 @@ impl LiveUserTable {
                 }
             } else {
                 for col in &self.table.columns {
+                    if strict_temporal
+                        && let Some(cur) = row.get(&col.name)
+                        && let Some(norm) =
+                            crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
+                                &col.name,
+                                &col.col_type,
+                                cur,
+                                allow_wall_clock,
+                                &mut stmt_now_ns,
+                            )?
+                    {
+                        row.insert(col.name.clone(), norm);
+                    }
                     let val = row.get(&col.name).unwrap_or(&JsonValue::Null);
                     if (col.not_null || col.primary_key) && matches!(val, JsonValue::Null) {
                         return Err(DbError::InvalidArgument(format!(
@@ -2443,6 +2456,19 @@ impl StagedTableOverlay {
                 }
             } else {
                 for col in &cols {
+                    if strict_temporal
+                        && let Some(cur) = row.get(&col.name)
+                        && let Some(norm) =
+                            crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
+                                &col.name,
+                                &col.col_type,
+                                cur,
+                                allow_wall_clock,
+                                &mut stmt_now_ns,
+                            )?
+                    {
+                        row.insert(col.name.clone(), norm);
+                    }
                     let val = row.get(&col.name).unwrap_or(&JsonValue::Null);
                     if (col.not_null || col.primary_key) && matches!(val, JsonValue::Null) {
                         return Err(DbError::InvalidArgument(format!(
