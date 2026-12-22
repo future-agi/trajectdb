@@ -428,6 +428,7 @@ impl RateLimiter {
 #[derive(Clone, Default)]
 pub struct HttpSecurityPolicy {
     pub cors_allow_origins: Vec<String>,
+    pub allowed_hosts: Vec<String>,
     pub serving_port: Option<u16>,
     pub use_tls: bool,
     /// True when the HTTP listener enforces mutual TLS (`--tls-client-ca`) client certificate verification.
@@ -445,6 +446,7 @@ impl std::fmt::Debug for HttpSecurityPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpSecurityPolicy")
             .field("cors_allow_origins", &self.cors_allow_origins)
+            .field("allowed_hosts", &self.allowed_hosts)
             .field("serving_port", &self.serving_port)
             .field("use_tls", &self.use_tls)
             .field("require_client_auth", &self.require_client_auth)
@@ -2255,6 +2257,7 @@ fn spawn_with_groups(
             .iter()
             .filter_map(|o| validate_explicit_cors_origin(o).ok())
             .collect(),
+        allowed_hosts: cfg.allowed_hosts.clone(),
         serving_port: Some(local_sock.port()),
         use_tls: cfg.tls.is_some(),
         require_client_auth: cfg.tls.as_ref().is_some_and(|t| t.require_client_auth),
@@ -5364,23 +5367,44 @@ pub(crate) fn is_explicitly_allowed_cors_origin_with_policy(
     false
 }
 
-fn is_explicitly_allowed_host(host_hdr: &str) -> bool {
+fn host_matches_allowlist_entry(req_host: &str, req_port: Option<u16>, entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed.contains(['\r', '\n']) {
+        return false;
+    }
+    let Some((allowed_host, allowed_port)) = parse_host_header(trimmed) else {
+        return false;
+    };
+    allowed_host == req_host && (allowed_port.is_none() || allowed_port == req_port)
+}
+
+fn is_explicitly_allowed_host_with_policy(host_hdr: &str, policy: &HttpSecurityPolicy) -> bool {
     let host = host_hdr.trim();
     if host.is_empty() || host.contains(['\r', '\n']) {
         return false;
     }
+    let Some((req_host, req_port)) = parse_host_header(host) else {
+        return false;
+    };
+    if policy
+        .allowed_hosts
+        .iter()
+        .any(|entry| host_matches_allowlist_entry(&req_host, req_port, entry))
+    {
+        return true;
+    }
     if let Ok(allowlist) = std::env::var("TRAJECTDB_ALLOWED_HOSTS") {
-        for entry in allowlist
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "*")
-        {
-            if !entry.contains(['\r', '\n']) && entry.eq_ignore_ascii_case(host) {
+        for entry in allowlist.split(',') {
+            if host_matches_allowlist_entry(&req_host, req_port, entry) {
                 return true;
             }
         }
     }
     false
+}
+
+fn is_explicitly_allowed_host(host_hdr: &str) -> bool {
+    is_explicitly_allowed_host_with_policy(host_hdr, &HttpSecurityPolicy::default())
 }
 
 fn is_same_origin_with_host(origin: &str, host_hdr: &str) -> bool {
@@ -5484,14 +5508,18 @@ pub(crate) fn check_cross_site_request_with_policy(
 ) -> std::result::Result<(), String> {
     let host_opt = req.headers.get("host").map(String::as_str);
 
-    // 1. DNS-rebinding protection in unauthenticated loopback mode: reject foreign `Host` headers
-    //    on all routes except K8s health/metrics probes unless allowlisted via `TRAJECTDB_ALLOWED_HOSTS`.
-    if !requires_auth
+    // 1. Host header validation in unauthenticated mode: reject non-loopback `Host` headers
+    //    on all routes except K8s health/metrics probes unless peer-authenticated (API key/OIDC,
+    //    mutual TLS client certificate, or verified internal cluster peer token) or explicitly
+    //    allowlisted via `--allowed-hosts` / `TRAJECTDB_ALLOWED_HOSTS`.
+    let is_peer_authenticated =
+        requires_auth || policy.require_client_auth || internal_dremel_peer_authenticated(req, policy);
+    if !is_peer_authenticated
         && !is_health_or_metrics_probe
         && let Some(host) = host_opt
         && !host.trim().is_empty()
         && !is_loopback_host(host)
-        && !is_explicitly_allowed_host(host)
+        && !is_explicitly_allowed_host_with_policy(host, policy)
     {
         return Err(
             "forbidden: non-loopback Host header rejected in unauthenticated loopback mode"
@@ -7782,6 +7810,151 @@ mod internal_dremel_auth_tests {
             crate::server::routes::enforce_internal_dremel_auth(&req_tok, &reader, &mtls_with_token)
                 .is_none(),
             "matching cluster peer token must authorize internal dremel request"
+        );
+    }
+
+    #[test]
+    fn allowed_hosts_policy_matches_cli_flag_and_optional_port_while_blocking_foreign_hosts() {
+        let policy = HttpSecurityPolicy {
+            allowed_hosts: vec![
+                "trajectdb-readers.ns.svc.cluster.local".to_string(),
+                "10.244.0.15:4318".to_string(),
+                "*".to_string(),
+            ],
+            serving_port: Some(4318),
+            use_tls: false,
+            ..Default::default()
+        };
+
+        let make_req = |host: &str, extra: &[(&str, &str)]| {
+            let mut headers = HashMap::new();
+            headers.insert("host".to_string(), host.to_string());
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            for (k, v) in extra {
+                headers.insert((*k).to_string(), (*v).to_string());
+            }
+            HttpRequest {
+                method: "POST".to_string(),
+                path: "/api/v1/query".to_string(),
+                query: String::new(),
+                headers,
+                body: br#"{"query":"SELECT 1"}"#.to_vec(),
+            }
+        };
+
+        // Host-only allowlist entry accepts both bare FQDN and explicit port.
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("trajectdb-readers.ns.svc.cluster.local:4318", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("trajectdb-readers.ns.svc.cluster.local", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_ok()
+        );
+
+        // Explicit host:port allowlist entry matches only that exact port.
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("10.244.0.15:4318", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("10.244.0.15:9999", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_err()
+        );
+
+        // Wildcard entry in allowlist is ignored and foreign Host headers remain rejected.
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("untrusted.example:4318", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_err()
+        );
+
+        // Browser Origin and Sec-Fetch-Site checks remain strictly enforced even for allowed hosts.
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req(
+                    "trajectdb-readers.ns.svc.cluster.local:4318",
+                    &[("origin", "https://untrusted.example")],
+                ),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_err()
+        );
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req(
+                    "trajectdb-readers.ns.svc.cluster.local:4318",
+                    &[("sec-fetch-site", "cross-site")],
+                ),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_err()
+        );
+
+        // Mutual TLS listener accepts non-loopback cluster Host headers while still blocking foreign Origin.
+        let mtls_policy = HttpSecurityPolicy {
+            use_tls: true,
+            require_client_auth: true,
+            serving_port: Some(4318),
+            ..Default::default()
+        };
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("trajectdb-readers.ns.svc.cluster.local:4318", &[]),
+                false,
+                false,
+                false,
+                &mtls_policy,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req(
+                    "trajectdb-readers.ns.svc.cluster.local:4318",
+                    &[("origin", "https://untrusted.example")],
+                ),
+                false,
+                false,
+                false,
+                &mtls_policy,
+            )
+            .is_err()
         );
     }
 }

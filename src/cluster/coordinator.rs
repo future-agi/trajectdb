@@ -15178,10 +15178,9 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                         release_fanin(&fanin_bytes, rb);
                     }
                     Ok((c, _resp_hdrs, rb)) => {
-                        // Auth/application error (e.g. 401/403): propagate immediately!
+                        // Auth/application error (e.g. 401/403): propagate immediately without
+                        // counting a rejected request as a served reader query.
                         state.health.record_success(rep);
-                        state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
-                        used_cold_reader.store(true, Ordering::Relaxed);
                         reader_hit = Some((c, false, rb));
                         break;
                     }
@@ -21380,6 +21379,30 @@ fn send_with_safe_failover_budgeted_with_headers(
     Err(last_err)
 }
 
+fn effective_http_host_header(host_port: &str, sni_override: Option<&str>) -> String {
+    let Some(sni) = sni_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['\r', '\n', ' ', '\t', '/', '@']))
+    else {
+        return host_port.to_string();
+    };
+    let port_suffix = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket
+            .split_once(']')
+            .map(|(_, tail)| tail)
+            .unwrap_or("")
+    } else if let Some(idx) = host_port.rfind(':') {
+        &host_port[idx..]
+    } else {
+        ""
+    };
+    if sni.contains(':') && !sni.starts_with('[') {
+        format!("[{sni}]{port_suffix}")
+    } else {
+        format!("{sni}{port_suffix}")
+    }
+}
+
 fn probe_shard_health(state: &CoordinatorState, endpoint: &str) -> Result<bool> {
     let sni_override = state.tls_server_name_for_endpoint(endpoint);
     let (mut stream, host_port) = state
@@ -21393,8 +21416,9 @@ fn probe_shard_health(state: &CoordinatorState, endpoint: &str) -> Result<bool> 
         .map_err(|_| DbError::Http("probe connect failed".into()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let req_host = effective_http_host_header(&host_port, sni_override.as_deref());
     let req = format!(
-        "GET /readyz HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        "GET /readyz HTTP/1.1\r\nHost: {req_host}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
@@ -21537,6 +21561,8 @@ fn http_call_pooled_with_headers(
             "invalid endpoint URL: '{endpoint}'"
         )))
     })?;
+    let sni_override = state.tls_server_name_for_endpoint(endpoint);
+    let req_host = effective_http_host_header(&host_port, sni_override.as_deref());
     let mut extra = String::new();
     let mut has_ct = false;
     for (k, v) in fwd_hdrs {
@@ -21556,7 +21582,7 @@ fn http_call_pooled_with_headers(
     // `X-TrajectDB-Overloaded` as busy, not failed, so shards may expire its queued keep-alive
     // requests instead of holding them.
     let req_head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n{ct_hdr}{extra}X-TrajectDB-Overload-Aware: 1\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {req_host}\r\n{ct_hdr}{extra}X-TrajectDB-Overload-Aware: 1\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         body.len()
     );
 
@@ -21592,7 +21618,6 @@ fn http_call_pooled_with_headers(
     }
 
     // Attempt 2: fresh TCP (+ TLS with preserved headless DNS SNI!) connection with strict connect_timeout!
-    let sni_override = state.tls_server_name_for_endpoint(endpoint);
     let (mut stream, _) = state
         .pool
         .connect_fresh(endpoint, tls_override, None, sni_override.as_deref())?;
@@ -48466,5 +48491,35 @@ mod route_fence_cutover_tests {
             panic!("expected select");
         };
         assert!(detect_late_payload_plan(&sel_lp).is_none());
+    }
+
+    #[test]
+    fn effective_http_host_header_uses_dns_sni_with_endpoint_port() {
+        assert_eq!(
+            effective_http_host_header(
+                "10.244.0.15:4318",
+                Some("trajectdb-readers.ns.svc.cluster.local"),
+            ),
+            "trajectdb-readers.ns.svc.cluster.local:4318"
+        );
+        assert_eq!(
+            effective_http_host_header(
+                "[fd00::15]:4318",
+                Some("trajectdb-readers.ns.svc.cluster.local"),
+            ),
+            "trajectdb-readers.ns.svc.cluster.local:4318"
+        );
+        assert_eq!(
+            effective_http_host_header("10.244.0.15:4318", None),
+            "10.244.0.15:4318"
+        );
+        assert_eq!(
+            effective_http_host_header("[fd00::15]:4318", None),
+            "[fd00::15]:4318"
+        );
+        assert_eq!(
+            effective_http_host_header("10.244.0.15:4318", Some("bad\r\nhost")),
+            "10.244.0.15:4318"
+        );
     }
 }

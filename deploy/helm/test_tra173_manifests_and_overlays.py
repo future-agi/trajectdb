@@ -233,9 +233,19 @@ class TestLocalDevOverlayInsecureBind(unittest.TestCase):
         match = re.search(r'(?m)^\s+- name: TRAJECTDB_ALLOWED_HOSTS\n\s+value: "([^"]*)"$', readers)
         self.assertIsNotNone(match, "local-dev reader pods lack their own TRAJECTDB_ALLOWED_HOSTS")
         hosts = match.group(1).split(",")
-        for expected in ("$(POD_IP):4318", "[$(POD_IP)]:4318", "127.0.0.1", "trajectdb.trajectdb-dev.svc.cluster.local:4318"):
+        for expected in (
+            "trajectdb-readers.trajectdb-dev.svc.cluster.local",
+            "trajectdb-readers.trajectdb-dev.svc.cluster.local:4318",
+            "$(POD_NAME).trajectdb-readers.trajectdb-dev.svc.cluster.local",
+            "$(POD_NAME).trajectdb-readers.trajectdb-dev.svc.cluster.local:4318",
+            "$(POD_IP):4318",
+            "[$(POD_IP)]:4318",
+            "127.0.0.1",
+            "trajectdb.trajectdb-dev.svc.cluster.local:4318",
+        ):
             self.assertIn(expected, hosts)
-        # POD_IP must be defined before the variable that expands it.
+        # POD_NAME and POD_IP must be defined before the variable that expands them.
+        self.assertLess(readers.index("name: POD_NAME"), readers.index("name: TRAJECTDB_ALLOWED_HOSTS"))
         self.assertLess(readers.index("name: POD_IP"), readers.index("name: TRAJECTDB_ALLOWED_HOSTS"))
 
     def test_authenticated_readers_get_no_pod_ip_allowlist(self):

@@ -2907,3 +2907,220 @@ fn rt2_p1_15_dns_ssrf_filter_and_empty_dns_clear() {
     );
     coord.stop();
 }
+
+#[test]
+fn coordinator_routes_reads_to_readers_via_non_loopback_fqdn_host_and_rejects_foreign_hosts() {
+    use trajectdb::server::http::{spawn_reader_with_config, ReaderGroup, ReaderGroups};
+    use trajectdb::storage::object_store::LocalFsObjectStore;
+
+    let dir = unique_temp_dir("reader_fqdn_host");
+    let objects = dir.join("objects");
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&objects).unwrap());
+
+    let mut expected = Vec::new();
+    let mut writer_servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(16);
+    let mut groups: ReaderGroups = HashMap::new();
+
+    for shard in 0..2u32 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        expected.push((tid.to_hex(), sid.to_hex()));
+
+        let mut wcfg = DbConfig::new(dir.join(format!("writer-{shard}")));
+        wcfg.cold_store = Some(Arc::clone(&store));
+        wcfg.object_store_primary = true;
+        wcfg.object_store_prefix = format!("cluster-v3/shard-{shard}");
+        let wdb = TrajectDb::open(wcfg).unwrap();
+        wdb.ingest_span(make_span(tid, sid, "gpt-4o", u64::from(shard)))
+            .unwrap();
+        wdb.flush().unwrap();
+
+        let mut scfg = HttpServerConfig::new("127.0.0.1:0");
+        scfg.workers = 2;
+        let wsrv = spawn_server_with_config(wdb, scfg).unwrap();
+        ring.add_shard(shard, vec![format!("http://{}", wsrv.addr)]);
+        writer_servers.push(wsrv);
+
+        let mut rcfg = DbConfig::new(dir.join(format!("reader-shard-{shard}")));
+        rcfg.read_only = true;
+        rcfg.cold_store = Some(Arc::clone(&store));
+        rcfg.object_store_prefix = format!("cluster-v3/shard-{shard}");
+        let rdb = Arc::new(TrajectDb::open(rcfg).unwrap());
+        groups.insert(
+            shard as usize,
+            ReaderGroup {
+                replicas: vec![rdb],
+                require_checkpoint: false,
+            },
+        );
+    }
+    expected.sort();
+
+    let reader_fqdn = "trajectdb-readers.demo.svc.cluster.local";
+    let default_db = groups[&0].replicas[0].as_ref().clone();
+    let mut r_http = HttpServerConfig::new("127.0.0.1:0")
+        .with_allowed_hosts(vec![reader_fqdn.to_string()]);
+    r_http.workers = 2;
+    let reader = spawn_reader_with_config(default_db, r_http, Arc::new(groups)).unwrap();
+    let reader_port = reader
+        .addr
+        .rsplit_once(':')
+        .expect("reader port")
+        .1
+        .to_string();
+
+    let raw_req_with_host = |addr: &str, method: &str, path: &str, host: &str, extra: &[(&str, &str)], body: &str| {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+        for (k, v) in extra {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body.is_empty() {
+            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        req.push_str(body);
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf);
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let resp_body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, resp_body)
+    };
+
+    const QUERY: &str = r#"{"query":"SELECT trace_id, span_id FROM spans"}"#;
+
+    // 1. Coordinator routes reads to the reader via the non-loopback headless Service FQDN Host
+    //    under both PreferReaders and ReadersOnly, after background /readyz probing has run.
+    for policy in [ReadRoutingPolicy::PreferReaders, ReadRoutingPolicy::ReadersOnly] {
+        let mut ccfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(policy);
+        ccfg.health_probe_interval_ms = 200;
+        let coord = spawn_coordinator_with_config(ring.clone(), ccfg).unwrap();
+        coord.set_reader_pool_with_sni(vec![ReaderEndpoint {
+            url: format!("http://{}", reader.addr),
+            tls_server_name: Some(reader_fqdn.to_string()),
+        }]);
+        // Allow at least one background /readyz probe cycle to verify the reader is not ejected.
+        thread::sleep(Duration::from_millis(350));
+
+        let (code, body) = http_req(
+            &coord.addr,
+            "POST",
+            "/api/v1/query",
+            &[("Content-Type", "application/json")],
+            QUERY,
+        );
+        assert_eq!(code, 200, "{policy:?}: expected 200 via reader FQDN Host, got {code}: {body}");
+        let parsed = json::parse(&body).unwrap();
+        let mut pairs: Vec<_> = parsed
+            .get("rows")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r.get("trace_id").unwrap().as_str().unwrap().to_string(),
+                    r.get("span_id").unwrap().as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(pairs, expected, "{policy:?}: reader rows mismatch");
+        assert_eq!(
+            coord.state().reader_routed_queries.load(Ordering::Relaxed),
+            2,
+            "{policy:?}: expected both shards served by reader"
+        );
+        assert_eq!(
+            coord.state().reader_fallback_queries.load(Ordering::Relaxed),
+            0,
+            "{policy:?}: expected zero writer fallbacks"
+        );
+        coord.stop();
+    }
+
+    // 2. Foreign Host headers and cross-origin browser requests remain rejected with HTTP 403.
+    let (bad_host_st, bad_host_body) = raw_req_with_host(
+        &reader.addr,
+        "POST",
+        "/api/v1/query",
+        &format!("untrusted.example:{reader_port}"),
+        &[
+            ("Content-Type", "application/json"),
+            ("X-TrajectDB-Target-Shard", "0"),
+        ],
+        QUERY,
+    );
+    assert_eq!(
+        bad_host_st, 403,
+        "unlisted non-loopback Host must be rejected with 403, got {bad_host_st}: {bad_host_body}"
+    );
+
+    let (bad_origin_st, bad_origin_body) = raw_req_with_host(
+        &reader.addr,
+        "POST",
+        "/api/v1/query",
+        &format!("{reader_fqdn}:{reader_port}"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "https://untrusted.example"),
+            ("X-TrajectDB-Target-Shard", "0"),
+        ],
+        QUERY,
+    );
+    assert_eq!(
+        bad_origin_st, 403,
+        "foreign Origin with allowlisted Host must still be rejected with 403, got {bad_origin_st}: {bad_origin_body}"
+    );
+
+    // 3. If a reader returns HTTP 403 (e.g. Host mismatch), coordinator propagates 403 and does
+    //    NOT count the rejected request as a served query in reader_routed_queries.
+    let mut ccfg_reject = CoordinatorConfig::new("127.0.0.1:0")
+        .with_read_routing_policy(ReadRoutingPolicy::PreferReaders);
+    ccfg_reject.health_probe_interval_ms = 60_000;
+    let coord_reject = spawn_coordinator_with_config(ring, ccfg_reject).unwrap();
+    coord_reject.set_reader_pool_with_sni(vec![ReaderEndpoint {
+        url: format!("http://{}", reader.addr),
+        tls_server_name: Some("unlisted-readers.demo.svc.cluster.local".to_string()),
+    }]);
+    let (reject_st, reject_body) = http_req(
+        &coord_reject.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        QUERY,
+    );
+    assert_eq!(
+        reject_st, 403,
+        "expected propagated 403 for unlisted reader Host, got {reject_st}: {reject_body}"
+    );
+    assert_eq!(
+        coord_reject
+            .state()
+            .reader_routed_queries
+            .load(Ordering::Relaxed),
+        0,
+        "HTTP 403 from reader must not increment trajectdb_reader_routed_queries_total"
+    );
+    coord_reject.stop();
+
+    reader.stop();
+    for srv in writer_servers {
+        srv.stop();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
