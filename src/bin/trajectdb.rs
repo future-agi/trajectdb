@@ -3142,6 +3142,11 @@ fn handle_coordinator_pg_session(
         let _ = stream.flush();
         return;
     }
+    if let Err(msg) = trajectdb::server::pgwire::validate_pg_startup_no_role_change(&startup_gucs) {
+        let _ = pg_write_error(&mut stream, "0A000", msg);
+        let _ = stream.flush();
+        return;
+    }
 
     if pg_write_msg(&mut stream, b'R', &0u32.to_be_bytes()).is_err()
         || pg_write_param_status(&mut stream, "server_version", "16.0 (TrajectDB Coordinator)").is_err()
@@ -3154,6 +3159,11 @@ fn handle_coordinator_pg_session(
     {
         return;
     }
+
+    // Once a role or session-authorization change is refused on this coordinator PGwire
+    // connection, lock the session fail-closed so subsequent statements on the same connection
+    // never execute under the original login credentials.
+    let mut session_role_locked = false;
 
     // Once `draining` is set, allow any in-flight query to complete cleanly and stop accepting
     // any subsequent queries (`[RT2-P1-14]`).
@@ -3244,59 +3254,89 @@ fn handle_coordinator_pg_session(
                     .to_string();
                 if sql.is_empty() {
                     let _ = pg_write_msg(&mut stream, b'I', &[]);
-                } else if let Some(setting) =
-                    trajectdb::server::pgwire::coordinator_driver_setting(&sql)
-                {
-                    match setting {
-                        Ok(()) => {
-                            let _ = pg_write_msg(&mut stream, b'C', b"SET\0");
-                        }
-                        Err((code, message)) => {
-                            let _ = pg_write_error(&mut stream, code, message);
-                        }
-                    }
                 } else {
-                    match handler.execute_query(&sql, &principal) {
-                        Ok(res) => {
-                            let mut rd = Vec::new();
-                            rd.extend_from_slice(&(res.columns.len() as u16).to_be_bytes());
-                            for col in &res.columns {
-                                rd.extend_from_slice(col.as_bytes());
-                                rd.push(0);
-                                rd.extend_from_slice(&0u32.to_be_bytes()); // table oid
-                                rd.extend_from_slice(&0u16.to_be_bytes()); // attr num
-                                rd.extend_from_slice(&25u32.to_be_bytes()); // TEXT OID
-                                rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
-                                rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
-                                rd.extend_from_slice(&0u16.to_be_bytes()); // text format
+                    let setting =
+                        trajectdb::server::pgwire::classify_coordinator_driver_setting(&sql);
+                    if session_role_locked {
+                        match setting {
+                            Some(
+                                trajectdb::server::pgwire::CoordinatorDriverSettingOutcome::Refuse {
+                                    code,
+                                    message,
+                                    ..
+                                },
+                            ) => {
+                                let _ = pg_write_error(&mut stream, code, message);
                             }
-                            if pg_write_msg(&mut stream, b'T', &rd).is_err() {
-                                break;
+                            _ => {
+                                let _ = pg_write_error(
+                                    &mut stream,
+                                    "42501",
+                                    "session cannot execute statements after an unsupported role or authorization change; reconnect with a credential bound to the target role",
+                                );
                             }
-                            for row in &res.rows {
-                                let mut dr = Vec::new();
-                                dr.extend_from_slice(&(row.len() as u16).to_be_bytes());
-                                for cell in row {
-                                    match pg_format_cell(cell) {
-                                        None => dr.extend_from_slice(&(-1i32).to_be_bytes()),
-                                        Some(s) => {
-                                            dr.extend_from_slice(&(s.len() as i32).to_be_bytes());
-                                            dr.extend_from_slice(s.as_bytes());
+                        }
+                    } else if let Some(outcome) = setting {
+                        match outcome {
+                            trajectdb::server::pgwire::CoordinatorDriverSettingOutcome::Acknowledge => {
+                                let _ = pg_write_msg(&mut stream, b'C', b"SET\0");
+                            }
+                            trajectdb::server::pgwire::CoordinatorDriverSettingOutcome::Refuse {
+                                code,
+                                message,
+                                lock_session,
+                            } => {
+                                if lock_session {
+                                    session_role_locked = true;
+                                }
+                                let _ = pg_write_error(&mut stream, code, message);
+                            }
+                        }
+                    } else {
+                        match handler.execute_query(&sql, &principal) {
+                            Ok(res) => {
+                                let mut rd = Vec::new();
+                                rd.extend_from_slice(&(res.columns.len() as u16).to_be_bytes());
+                                for col in &res.columns {
+                                    rd.extend_from_slice(col.as_bytes());
+                                    rd.push(0);
+                                    rd.extend_from_slice(&0u32.to_be_bytes()); // table oid
+                                    rd.extend_from_slice(&0u16.to_be_bytes()); // attr num
+                                    rd.extend_from_slice(&25u32.to_be_bytes()); // TEXT OID
+                                    rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
+                                    rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+                                    rd.extend_from_slice(&0u16.to_be_bytes()); // text format
+                                }
+                                if pg_write_msg(&mut stream, b'T', &rd).is_err() {
+                                    break;
+                                }
+                                for row in &res.rows {
+                                    let mut dr = Vec::new();
+                                    dr.extend_from_slice(&(row.len() as u16).to_be_bytes());
+                                    for cell in row {
+                                        match pg_format_cell(cell) {
+                                            None => dr.extend_from_slice(&(-1i32).to_be_bytes()),
+                                            Some(s) => {
+                                                dr.extend_from_slice(
+                                                    &(s.len() as i32).to_be_bytes(),
+                                                );
+                                                dr.extend_from_slice(s.as_bytes());
+                                            }
                                         }
                                     }
+                                    if pg_write_msg(&mut stream, b'D', &dr).is_err() {
+                                        return;
+                                    }
                                 }
-                                if pg_write_msg(&mut stream, b'D', &dr).is_err() {
-                                    return;
+                                let cmd_tag = format!("SELECT {}\0", res.rows.len());
+                                if pg_write_msg(&mut stream, b'C', cmd_tag.as_bytes()).is_err() {
+                                    break;
                                 }
                             }
-                            let cmd_tag = format!("SELECT {}\0", res.rows.len());
-                            if pg_write_msg(&mut stream, b'C', cmd_tag.as_bytes()).is_err() {
-                                break;
+                            Err(e) => {
+                                let code = trajectdb::server::pgwire::pg_sqlstate(&e, false);
+                                let _ = pg_write_error(&mut stream, code, &e.to_string());
                             }
-                        }
-                        Err(e) => {
-                            let code = trajectdb::server::pgwire::pg_sqlstate(&e, false);
-                            let _ = pg_write_error(&mut stream, code, &e.to_string());
                         }
                     }
                 }
@@ -14087,14 +14127,52 @@ mod tests {
             );
         }
 
-        // Positive controls: valid commented SELECTs with '$' or 'SET ROLE' literals
-        // must NOT be rejected by the coordinator SET guard.
+        // After a refused role change on `c`, subsequent statements on the same session
+        // are locked (SQLSTATE 42501) and never forwarded.
+        let before = queries_run.load(Ordering::Acquire);
+        for sql in [
+            "DELETE FROM spans WHERE project_id = 'globex'",
+            "SELECT 1",
+            "SET application_name = 'bi'",
+        ] {
+            let frames = pg_simple_query(&mut c, sql);
+            let error = frames
+                .iter()
+                .find(|(t, _)| *t == b'E')
+                .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+                .unwrap_or_else(|| panic!("expected locked-session ErrorResponse for {sql:?}"));
+            assert!(error.contains("C42501"), "{sql:?}: {error}");
+            assert!(
+                !frames
+                    .iter()
+                    .any(|(t, p)| *t == b'C' && p.starts_with(b"SET")),
+                "{sql:?}: acknowledged on locked session"
+            );
+            assert_eq!(
+                queries_run.load(Ordering::Acquire),
+                before,
+                "{sql:?}: forwarded on locked session"
+            );
+        }
+        drop(c);
+
+        // Positive controls on a clean session: valid commented SELECTs with '$' or 'SET ROLE'
+        // literals, allowlisted driver settings, and ordinary queries continue to work.
+        let mut fresh = TcpStream::connect(&handle.addr).unwrap();
+        fresh.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        pg_send_startup(&mut fresh, "admin");
+        loop {
+            let (t, _) = pg_read_frame(&mut fresh).unwrap();
+            if t == b'Z' {
+                break;
+            }
+        }
         for sql in [
             "/* report */ SELECT '$100'",
             "-- note\nSELECT 'SET ROLE'",
         ] {
             let before = queries_run.load(Ordering::Acquire);
-            let frames = pg_simple_query(&mut c, sql);
+            let frames = pg_simple_query(&mut fresh, sql);
             assert!(
                 !frames.iter().any(|(t, _)| *t == b'E'),
                 "{sql:?}: valid commented SELECT rejected: {frames:?}"
@@ -14106,13 +14184,25 @@ mod tests {
             );
         }
 
-        // Positive controls: an allowlisted driver setting is acknowledged
-        // locally, and an ordinary query is forwarded.
-        let frames = pg_simple_query(&mut c, "SET application_name = 'bi'");
+        // Non-role unsupported SET statements are refused without locking the session.
+        let before = queries_run.load(Ordering::Acquire);
+        let frames = pg_simple_query(
+            &mut fresh,
+            "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'",
+        );
+        let err = frames
+            .iter()
+            .find(|(t, _)| *t == b'E')
+            .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+            .expect("expected 0A000 for SET GEO RESIDENCY POLICY");
+        assert!(err.contains("C0A000"), "{err}");
+        assert_eq!(queries_run.load(Ordering::Acquire), before);
+
+        let frames = pg_simple_query(&mut fresh, "SET application_name = 'bi'");
         assert!(frames.iter().any(|(t, p)| *t == b'C' && p.starts_with(b"SET")));
         assert!(!frames.iter().any(|(t, _)| *t == b'E'));
         let before = queries_run.load(Ordering::Acquire);
-        let frames = pg_simple_query(&mut c, "SELECT 1");
+        let frames = pg_simple_query(&mut fresh, "SELECT 1");
         assert!(!frames.iter().any(|(t, _)| *t == b'E'));
         assert_eq!(queries_run.load(Ordering::Acquire), before + 1);
 
@@ -14275,11 +14365,11 @@ mod tests {
         }
     }
 
-    /// PostgreSQL answers a failed SET ROLE with ErrorResponse then ReadyForQuery and keeps the
-    /// session. The coordinator refuses role changes with 0A000 the same way: the connection
-    /// stays open, nothing is forwarded, and the next query runs as the login principal.
+    /// The coordinator refuses role and session-authorization changes with 0A000, forwards
+    /// nothing, and locks the session against further queries (42501) until reconnect. A fresh
+    /// connection still authenticates and runs as its login principal.
     #[test]
-    fn test_coordinator_pgwire_refused_role_change_keeps_session_as_login_principal() {
+    fn test_coordinator_pgwire_refused_role_change_locks_session_until_reconnect() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let handler: Arc<dyn ClickHouseTcpHandler> = Arc::new(PrincipalRecordingPgHandler {
             seen: Arc::clone(&seen),
@@ -14293,24 +14383,28 @@ mod tests {
             1 << 20,
         )
         .expect("spawn coordinator pgwire");
-        let mut c = TcpStream::connect(&handle.addr).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        pg_send_startup(&mut c, "reader");
-        let (tag, payload) = pg_read_frame(&mut c).unwrap();
-        assert_eq!(tag, b'R');
-        assert_eq!(payload, 3u32.to_be_bytes(), "expected a password challenge");
-        let pw = b"reader-login-key\0";
-        let mut pmsg = vec![b'p'];
-        pmsg.extend_from_slice(&((pw.len() + 4) as u32).to_be_bytes());
-        pmsg.extend_from_slice(pw);
-        c.write_all(&pmsg).unwrap();
-        loop {
-            let (t, p) = pg_read_frame(&mut c).unwrap();
-            assert_ne!(t, b'E', "login failed: {}", String::from_utf8_lossy(&p));
-            if t == b'Z' {
-                break;
+
+        let connect_reader = || -> TcpStream {
+            let mut c = TcpStream::connect(&handle.addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            pg_send_startup(&mut c, "reader");
+            let (tag, payload) = pg_read_frame(&mut c).unwrap();
+            assert_eq!(tag, b'R');
+            assert_eq!(payload, 3u32.to_be_bytes(), "expected a password challenge");
+            let pw = b"reader-login-key\0";
+            let mut pmsg = vec![b'p'];
+            pmsg.extend_from_slice(&((pw.len() + 4) as u32).to_be_bytes());
+            pmsg.extend_from_slice(pw);
+            c.write_all(&pmsg).unwrap();
+            loop {
+                let (t, p) = pg_read_frame(&mut c).unwrap();
+                assert_ne!(t, b'E', "login failed: {}", String::from_utf8_lossy(&p));
+                if t == b'Z' {
+                    break;
+                }
             }
-        }
+            c
+        };
 
         let login: SeenPrincipal = ("api_key:reader".into(), Some("reader".into()), false, false);
         for sql in [
@@ -14320,8 +14414,14 @@ mod tests {
             "SET SESSION ROLE admin",
             "SET LOCAL ROLE admin",
             "SET SESSION AUTHORIZATION admin",
+            "SET role = 'admin'",
+            "SET role TO 'admin'",
+            "EXPLAIN ANALYZE SET ROLE admin",
+            "\u{FEFF}SET ROLE admin",
             "RESET ROLE",
+            "RESET SESSION AUTHORIZATION",
         ] {
+            let mut c = connect_reader();
             let frames = pg_simple_query(&mut c, sql);
             assert_eq!(frames.len(), 2, "{sql:?}: {frames:?}");
             assert_eq!(frames[0].0, b'E', "{sql:?}: {frames:?}");
@@ -14330,14 +14430,335 @@ mod tests {
             assert_eq!(frames[1], (b'Z', b"I".to_vec()), "{sql:?}");
             assert!(seen.lock().unwrap().is_empty(), "{sql:?}: forwarded");
 
-            let frames = pg_simple_query(&mut c, "SELECT 1");
-            assert!(!frames.iter().any(|(t, _)| *t == b'E'), "{sql:?}: {frames:?}");
-            assert_eq!(frames.last(), Some(&(b'Z', b"I".to_vec())), "{sql:?}");
-            let recorded = seen.lock().unwrap().pop();
-            assert_eq!(recorded.as_ref(), Some(&login), "{sql:?}");
+            for followup in ["DELETE FROM spans WHERE project_id = 'globex'", "SELECT 1"] {
+                let frames = pg_simple_query(&mut c, followup);
+                assert_eq!(frames.len(), 2, "{sql:?} -> {followup:?}: {frames:?}");
+                assert_eq!(frames[0].0, b'E', "{sql:?} -> {followup:?}: {frames:?}");
+                let err = String::from_utf8_lossy(&frames[0].1).into_owned();
+                assert!(err.contains("C42501"), "{sql:?} -> {followup:?}: {err}");
+                assert_eq!(frames[1], (b'Z', b"I".to_vec()), "{sql:?} -> {followup:?}");
+                assert!(seen.lock().unwrap().is_empty(), "{sql:?} -> {followup:?}: forwarded");
+            }
         }
 
+        // Startup `options=-c role=...` is rejected during startup with SQLSTATE 0A000.
+        {
+            let mut c = TcpStream::connect(&handle.addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut body = Vec::new();
+            body.extend_from_slice(&196608u32.to_be_bytes());
+            for (k, v) in [
+                ("user", "reader"),
+                ("database", "trajectdb"),
+                ("options", "-c role=admin"),
+            ] {
+                body.extend_from_slice(k.as_bytes());
+                body.push(0);
+                body.extend_from_slice(v.as_bytes());
+                body.push(0);
+            }
+            body.push(0);
+            let mut pkt = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+            pkt.extend_from_slice(&body);
+            c.write_all(&pkt).unwrap();
+            let (tag, payload) = pg_read_frame(&mut c).unwrap();
+            assert_eq!(tag, b'R');
+            assert_eq!(payload, 3u32.to_be_bytes());
+            let pw = b"reader-login-key\0";
+            let mut pmsg = vec![b'p'];
+            pmsg.extend_from_slice(&((pw.len() + 4) as u32).to_be_bytes());
+            pmsg.extend_from_slice(pw);
+            c.write_all(&pmsg).unwrap();
+            let (tag, payload) = pg_read_frame(&mut c).unwrap();
+            assert_eq!(tag, b'E');
+            let err = String::from_utf8_lossy(&payload);
+            assert!(err.contains("C0A000"), "startup role option: {err}");
+        }
+
+        // A fresh session that did not attempt a role change still runs as its login principal.
+        let mut clean = connect_reader();
+        let frames = pg_simple_query(&mut clean, "SELECT 1");
+        assert!(!frames.iter().any(|(t, _)| *t == b'E'), "{frames:?}");
+        assert_eq!(frames.last(), Some(&(b'Z', b"I".to_vec())));
+        let recorded = seen.lock().unwrap().pop();
+        assert_eq!(recorded.as_ref(), Some(&login));
+
         handle.stop();
+    }
+
+    /// End-to-end 2-shard + coordinator PGwire regression test:
+    /// After a refused `SET ROLE` (and each variant), a subsequent `DELETE` on the same
+    /// coordinator PGwire session fails without reaching the shards and leaves other projects'
+    /// spans intact, while a clean admin session retains normal query and delete behavior.
+    #[test]
+    fn test_coordinator_pgwire_set_role_refusal_blocks_same_session_delete_across_shards()
+    -> Result<()> {
+        const ADMIN_KEY: &str = "coord-pgwire-role-e2e-admin-key";
+        let dir = env::temp_dir().join(format!(
+            "trajectdb_coord_pgwire_set_role_e2e_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir)?;
+        let keys_path = dir.join("api_keys.txt");
+        fs::write(&keys_path, format!("admin:{ADMIN_KEY}\n"))?;
+        let cli_keys = vec![(Some("admin".to_string()), ADMIN_KEY.to_string())];
+
+        let mut shard_handles = Vec::new();
+        let mut ring = ConsistentHashRing::new(16);
+        for sid in 0..2u32 {
+            let mut shard_cfg = DbConfig::new(dir.join(format!("shard_{sid}")));
+            shard_cfg.api_keys = vec![ADMIN_KEY.to_string()];
+            let shard_db = TrajectDb::open(shard_cfg)?;
+            register_cli_api_key_roles(&shard_db, &cli_keys)?;
+            let shard_srv = trajectdb::server::http::spawn_server(shard_db, "127.0.0.1:0", 4)?;
+            ring.add_shard(sid, vec![format!("http://{}", shard_srv.addr)]);
+            shard_handles.push(shard_srv);
+        }
+
+        let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_api_keys_file(&keys_path)?;
+        let coord = spawn_coordinator_with_config(ring, coord_cfg)?;
+        let pg_handler = coord.pgwire_sql_handler();
+        let pg_srv = spawn_coordinator_pgwire_server(
+            "127.0.0.1:0",
+            pg_handler,
+            None,
+            32,
+            true,
+        )?;
+
+        // Seed spans across three projects (acme=4, globex=3, initech=2) via the coordinator HTTP
+        // batch endpoint using the admin API key.
+        let now = now_unix_nanos();
+        let mut span_objs = Vec::new();
+        for (project, count) in [("acme", 4usize), ("globex", 3usize), ("initech", 2usize)] {
+            for idx in 0..count {
+                let s = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("{project}_span_{idx}"),
+                    start_ns: now + (idx as u64) * 1_000,
+                    end_ns: now + (idx as u64) * 1_000 + 500,
+                    attributes: BTreeMap::from([(
+                        "project_id".to_string(),
+                        JsonValue::String(project.to_string()),
+                    )]),
+                    ..Span::default()
+                };
+                span_objs.push(s.to_json());
+            }
+        }
+        let batch_body = JsonValue::Array(span_objs).to_canonical_string();
+        {
+            let mut http = TcpStream::connect(&coord.addr)?;
+            http.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let req = format!(
+                "POST /api/v1/spans/batch HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Api-Key: {ADMIN_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{batch_body}",
+                coord.addr,
+                batch_body.len()
+            );
+            http.write_all(req.as_bytes())?;
+            let mut resp = String::new();
+            http.read_to_string(&mut resp)?;
+            assert!(
+                resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.1 201"),
+                "coordinator batch ingest failed: {resp}"
+            );
+        }
+
+        let connect_admin = || -> TcpStream {
+            let mut c = TcpStream::connect(&pg_srv.addr).expect("connect coordinator pgwire");
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            pg_send_startup(&mut c, "admin");
+            let (tag, payload) = pg_read_frame(&mut c).expect("password challenge");
+            assert_eq!(tag, b'R');
+            assert_eq!(payload, 3u32.to_be_bytes());
+            let mut pw = ADMIN_KEY.as_bytes().to_vec();
+            pw.push(0);
+            let mut pmsg = vec![b'p'];
+            pmsg.extend_from_slice(&((pw.len() + 4) as u32).to_be_bytes());
+            pmsg.extend_from_slice(&pw);
+            c.write_all(&pmsg).unwrap();
+            loop {
+                let (t, p) = pg_read_frame(&mut c).expect("startup response");
+                assert_ne!(t, b'E', "admin login failed: {}", String::from_utf8_lossy(&p));
+                if t == b'Z' {
+                    break;
+                }
+            }
+            c
+        };
+
+        let parse_project_counts = |frames: &[(u8, Vec<u8>)]| -> BTreeMap<String, usize> {
+            assert!(
+                !frames.iter().any(|(t, _)| *t == b'E'),
+                "query failed: {frames:?}"
+            );
+            let mut counts = BTreeMap::new();
+            for (tag, payload) in frames {
+                if *tag != b'D' {
+                    continue;
+                }
+                let ncols = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+                assert_eq!(ncols, 2);
+                let mut pos = 2usize;
+                let mut cols = Vec::with_capacity(2);
+                for _ in 0..2 {
+                    let len = i32::from_be_bytes([
+                        payload[pos],
+                        payload[pos + 1],
+                        payload[pos + 2],
+                        payload[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    cols.push(String::from_utf8_lossy(&payload[pos..pos + len]).into_owned());
+                    pos += len;
+                }
+                let cnt: usize = cols[1].parse().expect("count integer");
+                counts.insert(cols[0].clone(), cnt);
+            }
+            counts
+        };
+
+        // Configure acme_reader role, SELECT grant, and project_id = 'acme' policy across shards.
+        {
+            let mut setup = connect_admin();
+            for ddl in [
+                "CREATE ROLE acme_reader API_KEY 'k-acme-reader-e2e'",
+                "GRANT SELECT ON spans TO acme_reader",
+                "CREATE POLICY p_acme ON spans FOR acme_reader USING (project_id = 'acme')",
+            ] {
+                let frames = pg_simple_query(&mut setup, ddl);
+                assert!(
+                    !frames.iter().any(|(t, _)| *t == b'E'),
+                    "{ddl}: {frames:?}"
+                );
+            }
+        }
+
+        // Verify SET ROLE and each variant is refused with 0A000 and blocks subsequent DELETE
+        // and SELECT on the same session, leaving all globex rows untouched across both shards.
+        for stmt in [
+            "SET ROLE acme_reader",
+            "SET LOCAL ROLE acme_reader",
+            "SET SESSION AUTHORIZATION acme_reader",
+            "set  role acme_reader",
+            "SET\tROLE acme_reader",
+            "EXPLAIN ANALYZE SET ROLE acme_reader",
+            "\u{FEFF}SET ROLE acme_reader",
+            "RESET ROLE",
+        ] {
+            let mut sess = connect_admin();
+            let frames = pg_simple_query(&mut sess, stmt);
+            let err = frames
+                .iter()
+                .find(|(t, _)| *t == b'E')
+                .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+                .unwrap_or_else(|| panic!("expected 0A000 ErrorResponse for {stmt:?}"));
+            assert!(err.contains("C0A000"), "{stmt:?}: {err}");
+            assert!(
+                !frames
+                    .iter()
+                    .any(|(t, p)| *t == b'C' && p.starts_with(b"SET")),
+                "{stmt:?}: unexpected SET CommandComplete"
+            );
+
+            // Same-session DELETE must fail and never execute on shards.
+            let del_frames = pg_simple_query(
+                &mut sess,
+                "DELETE FROM spans WHERE project_id = 'globex'",
+            );
+            let del_err = del_frames
+                .iter()
+                .find(|(t, _)| *t == b'E')
+                .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+                .unwrap_or_else(|| panic!("same-session DELETE must fail after {stmt:?}"));
+            assert!(del_err.contains("C42501"), "{stmt:?}: {del_err}");
+            assert!(
+                !del_frames.iter().any(|(t, _)| *t == b'C'),
+                "{stmt:?}: DELETE produced CommandComplete"
+            );
+
+            // Same-session SELECT must also fail on the locked session.
+            let sel_frames = pg_simple_query(
+                &mut sess,
+                "SELECT project_id, count() FROM spans GROUP BY project_id",
+            );
+            assert!(
+                sel_frames.iter().any(|(t, _)| *t == b'E'),
+                "{stmt:?}: same-session SELECT must fail on locked session"
+            );
+        }
+
+        // Fresh admin session still sees all original counts (globex=3 preserved).
+        {
+            let mut verify = connect_admin();
+            let frames = pg_simple_query(
+                &mut verify,
+                "SELECT project_id, count() FROM spans GROUP BY project_id",
+            );
+            let counts = parse_project_counts(&frames);
+            assert_eq!(counts.get("acme").copied(), Some(4));
+            assert_eq!(counts.get("globex").copied(), Some(3));
+            assert_eq!(counts.get("initech").copied(), Some(2));
+        }
+
+        // Positive controls: allowlisted driver settings succeed, non-role unsupported SET
+        // returns 0A000 without locking the session, and a clean admin session can DELETE initech.
+        {
+            let mut admin = connect_admin();
+            for drv in ["SET extra_float_digits = 3", "SET application_name = 'psql'"] {
+                let frames = pg_simple_query(&mut admin, drv);
+                assert!(
+                    !frames.iter().any(|(t, _)| *t == b'E'),
+                    "{drv}: {frames:?}"
+                );
+                assert!(
+                    frames
+                        .iter()
+                        .any(|(t, p)| *t == b'C' && p.starts_with(b"SET")),
+                    "{drv}: missing SET tag"
+                );
+            }
+            let geo_frames = pg_simple_query(
+                &mut admin,
+                "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'",
+            );
+            let geo_err = geo_frames
+                .iter()
+                .find(|(t, _)| *t == b'E')
+                .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+                .expect("expected 0A000 for SET GEO RESIDENCY POLICY");
+            assert!(geo_err.contains("C0A000"), "{geo_err}");
+
+            let del_frames = pg_simple_query(
+                &mut admin,
+                "DELETE FROM spans WHERE project_id = 'initech'",
+            );
+            assert!(
+                !del_frames.iter().any(|(t, _)| *t == b'E'),
+                "clean admin DELETE failed: {del_frames:?}"
+            );
+        }
+
+        {
+            let mut verify = connect_admin();
+            let frames = pg_simple_query(
+                &mut verify,
+                "SELECT project_id, count() FROM spans GROUP BY project_id",
+            );
+            let counts = parse_project_counts(&frames);
+            assert_eq!(counts.get("acme").copied(), Some(4));
+            assert_eq!(counts.get("globex").copied(), Some(3));
+            assert_eq!(counts.get("initech").copied(), None);
+        }
+
+        pg_srv.stop();
+        coord.stop();
+        for s in shard_handles {
+            s.stop();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
