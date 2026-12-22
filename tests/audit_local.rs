@@ -636,3 +636,123 @@ fn clickhouse_insert_previews_include_the_table_and_exclude_row_data_in_pii_mode
         );
     }
 }
+
+/// Concurrent audited custom-table SQL inserts coalesce onto shared ledger fsyncs while
+/// preserving strict HMAC-SHA256 hash-chain continuity and full durability across reopen.
+#[test]
+fn concurrent_audited_custom_table_mutations_coalesce_ledger_fsyncs() {
+    use std::sync::Barrier;
+
+    let root = Temp::new();
+    let db_dir = root.0.join("gc_custom_tables");
+    let audit_path = root.0.join("logs").join("gc_events.jsonl");
+    let make_cfg = || {
+        let mut cfg = DbConfig::new(&db_dir);
+        cfg.audit_log_path = Some(audit_path.clone());
+        cfg.audit_fsync = true;
+        cfg
+    };
+
+    let db = Arc::new(TrajectDb::open(make_cfg()).unwrap());
+    let num_tables = 8usize;
+    let threads_per_table = 2usize;
+    let num_threads = num_tables * threads_per_table;
+    let inserts_per_thread = 25usize;
+    let total_mutations = num_threads * inserts_per_thread;
+
+    for t in 0..num_tables {
+        db.query(&format!(
+            "CREATE TABLE ct_gc_{t} (id Int64, worker Int64, payload String) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+    }
+
+    let before_report = db.audit_logger().verify_chain().unwrap();
+    assert!(before_report.valid);
+    let syncs_before = db.audit_logger().sync_count();
+    let (batches_before, events_before) = db.audit_logger().group_commit_stats();
+
+    let barrier = Arc::new(Barrier::new(num_threads));
+    let mut handles = Vec::with_capacity(num_threads);
+    for worker in 0..num_threads {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        let table_idx = worker % num_tables;
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for step in 0..inserts_per_thread {
+                let id = (worker * inserts_per_thread + step) as i64;
+                db.query(&format!(
+                    "INSERT INTO ct_gc_{table_idx} (id, worker, payload) VALUES ({id}, {worker}, 'row-{id}')"
+                ))
+                .unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let syncs_delta = db.audit_logger().sync_count() - syncs_before;
+    let (batches_after, events_after) = db.audit_logger().group_commit_stats();
+    let batches_delta = batches_after - batches_before;
+    let events_delta = events_after - events_before;
+
+    // Each audited SQL INSERT emits 2 synced audit events: `mutation.intent` + `sql.query`.
+    let expected_events = (total_mutations * 2) as u64;
+    assert_eq!(events_delta, expected_events);
+    assert!(
+        batches_delta < events_delta,
+        "expected concurrent writers to coalesce into fewer batches than events: batches={batches_delta}, events={events_delta}"
+    );
+    assert!(
+        syncs_delta < events_delta / 2,
+        "expected group commit to reduce ledger fsyncs well below 1 per event: syncs={syncs_delta}, events={events_delta}, batches={batches_delta}"
+    );
+
+    let after_mutations = db.audit_logger().verify_chain().unwrap();
+    assert!(after_mutations.valid);
+    assert_eq!(
+        after_mutations.total_entries,
+        before_report.total_entries + expected_events
+    );
+
+    // Every inserted row must be durably visible in its custom table.
+    let expected_rows_per_table = (threads_per_table * inserts_per_thread) as i64;
+    for t in 0..num_tables {
+        let res = db.query(&format!("SELECT count() FROM ct_gc_{t}")).unwrap();
+        assert_eq!(res.rows[0][0].as_i64(), Some(expected_rows_per_table));
+    }
+
+    let after_report = db.audit_logger().verify_chain().unwrap();
+    assert!(after_report.valid);
+    assert_eq!(
+        after_report.total_entries,
+        after_mutations.total_entries + num_tables as u64
+    );
+
+    // Reopen the database and verify the audit hash chain and table rows survive restart intact.
+    drop(db);
+    let reopened = TrajectDb::open(make_cfg()).unwrap();
+    let reopen_report = reopened.audit_logger().verify_chain().unwrap();
+    assert!(reopen_report.valid);
+    assert_eq!(reopen_report.total_entries, after_report.total_entries);
+    assert_eq!(reopen_report.head_hash, after_report.head_hash);
+
+    let persisted_events = reopened
+        .audit_logger()
+        .query_logs(10_000, None)
+        .unwrap();
+    assert_eq!(persisted_events.len() as u64, reopen_report.total_entries);
+    for pair in persisted_events.windows(2) {
+        assert_eq!(pair[1].seq, pair[0].seq + 1);
+        assert_eq!(pair[1].prev_hash, pair[0].entry_hash);
+    }
+
+    for t in 0..num_tables {
+        let res = reopened
+            .query(&format!("SELECT count() FROM ct_gc_{t}"))
+            .unwrap();
+        assert_eq!(res.rows[0][0].as_i64(), Some(expected_rows_per_table));
+    }
+}

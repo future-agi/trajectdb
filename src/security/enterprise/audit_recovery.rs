@@ -246,6 +246,8 @@ impl AuditLoggerInner {
             return Err(DbError::Corruption("audit stream length changed".into()));
         }
         file.sync_data()?;
+        self.checkpoints_synced
+            .fetch_add(1, AtomicOrdering::Release);
         write_audit_checkpoint(
             &self.anchor_path,
             &self.mac_key,
