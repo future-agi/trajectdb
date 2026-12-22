@@ -31182,34 +31182,17 @@ fn eval_dremel_cast(v: JsonValue, target_type: &str) -> JsonValue {
     crate::query::executor::eval_cast_value(v, target_type).unwrap_or(JsonValue::Null)
 }
 
-fn eval_dremel_cast_expr_exact(
-    inner: &crate::query::ast::Expr,
-    v: JsonValue,
-    target_type: &str,
-    extra_already_ns: bool,
-    inner_exact: Option<i128>,
-) -> (JsonValue, Option<i128>) {
-    let level2 = crate::cluster::apply_level::epoch_datetime_compare_active();
-    let is_dt = crate::query::executor::is_datetime_cast_target(target_type);
-    let preserve_raw_ns =
-        level2 && is_dt && (extra_already_ns || crate::query::executor::expr_produces_unix_ns(inner));
-    let exact = if level2 && is_dt {
-        crate::query::executor::exact_overflow_ns_from_cast(&v, preserve_raw_ns, inner_exact)
-    } else {
-        None
-    };
-    let val = crate::query::executor::eval_cast_value_with_preserve(v, target_type, preserve_raw_ns)
-        .unwrap_or(JsonValue::Null);
-    (val, exact)
-}
-
 fn eval_dremel_cast_expr(
     inner: &crate::query::ast::Expr,
     v: JsonValue,
     target_type: &str,
     extra_already_ns: bool,
 ) -> JsonValue {
-    eval_dremel_cast_expr_exact(inner, v, target_type, extra_already_ns, None).0
+    let preserve_raw_ns = crate::cluster::apply_level::epoch_datetime_compare_active()
+        && crate::query::executor::is_datetime_cast_target(target_type)
+        && (extra_already_ns || crate::query::executor::expr_produces_unix_ns(inner));
+    crate::query::executor::eval_cast_value_with_preserve(v, target_type, preserve_raw_ns)
+        .unwrap_or(JsonValue::Null)
 }
 
 /// `exprs` are the call's AST arguments and `args` their values. Most functions only read the
@@ -31550,19 +31533,9 @@ fn predicate_cmp(
     equality: Option<(&crate::query::ast::Expr, &crate::query::ast::Expr)>,
     already_ns: (bool, bool),
 ) -> Option<std::cmp::Ordering> {
-    predicate_cmp_exact(a, b, numeric, equality, already_ns, (None, None))
-}
-
-fn predicate_cmp_exact(
-    a: &JsonValue,
-    b: &JsonValue,
-    numeric: &NumericComparisons,
-    equality: Option<(&crate::query::ast::Expr, &crate::query::ast::Expr)>,
-    already_ns: (bool, bool),
-    exact_ns: (Option<i128>, Option<i128>),
-) -> Option<std::cmp::Ordering> {
-    if exact_ns.0.is_none()
-        && exact_ns.1.is_none()
+    let needs_temporal_str_cmp = (already_ns.0 || already_ns.1)
+        && matches!((a, b), (JsonValue::String(_), JsonValue::String(_)));
+    if !needs_temporal_str_cmp
         && !matches!(
             (a, b),
             (JsonValue::Int(_) | JsonValue::Float(_), JsonValue::String(_))
@@ -31572,98 +31545,18 @@ fn predicate_cmp_exact(
         return Some(cell_sort_cmp(a, b));
     }
     let equality = equality.map(|(left, right)| (left, right, &numeric.sources));
-    let ord = crate::query::executor::compare_predicate_values_with_ns_and_exact(
+    let ord = crate::query::executor::compare_predicate_values_with_ns_flags(
         a,
         b,
         false,
         already_ns.0,
         already_ns.1,
-        exact_ns.0,
-        exact_ns.1,
         equality,
     );
     if ord.is_none() {
         numeric.invalid.store(true, Ordering::Relaxed);
     }
     ord
-}
-
-fn eval_having_val_guarded_exact(
-    e: &crate::query::ast::Expr,
-    acc: &[DremelAcc],
-    plan: &DremelPlan,
-    active_specs: &mut std::collections::HashSet<usize>,
-    depth: usize,
-) -> (JsonValue, Option<i128>) {
-    if depth <= 64
-        && crate::cluster::apply_level::epoch_datetime_compare_active()
-        && let crate::query::ast::Expr::Cast { expr, target_type } = e
-        && crate::query::executor::is_datetime_cast_target(target_type)
-    {
-        let (v, inner_exact) =
-            eval_having_val_guarded_exact(expr, acc, plan, active_specs, depth + 1);
-        let alias_already_ns = matches!(
-            expr.as_ref(),
-            crate::query::ast::Expr::Column(c) if plan.final_specs.iter().any(|sp| {
-                sp.name().eq_ignore_ascii_case(c)
-                    && matches!(
-                        sp,
-                        FinalColSpec::PostExpr { expr: de, .. }
-                            if crate::query::executor::expr_produces_unix_ns(de)
-                    )
-            })
-        );
-        return eval_dremel_cast_expr_exact(expr, v, target_type, alias_already_ns, inner_exact);
-    }
-    (eval_having_val_guarded(e, acc, plan, active_specs, depth), None)
-}
-
-fn eval_derived_group_expr_exact(
-    e: &crate::query::ast::Expr,
-    group: &[&[JsonValue]],
-    ctx: &DerivedEvalCtx<'_>,
-    active_projs: &mut HashSet<usize>,
-    depth: usize,
-) -> std::result::Result<(JsonValue, Option<i128>), (u16, String)> {
-    if depth <= 64
-        && crate::cluster::apply_level::epoch_datetime_compare_active()
-        && let crate::query::ast::Expr::Cast { expr, target_type } = e
-        && crate::query::executor::is_datetime_cast_target(target_type)
-    {
-        let (v, inner_exact) =
-            eval_derived_group_expr_exact(expr, group, ctx, active_projs, depth + 1)?;
-        let alias_already_ns = matches!(
-            expr.as_ref(),
-            crate::query::ast::Expr::Column(c) if ctx.outer_projs.iter().any(|(n, pe)| {
-                n.eq_ignore_ascii_case(c) && crate::query::executor::expr_produces_unix_ns(pe)
-            })
-        );
-        return Ok(eval_dremel_cast_expr_exact(
-            expr,
-            v,
-            target_type,
-            alias_already_ns,
-            inner_exact,
-        ));
-    }
-    Ok((eval_derived_group_expr(e, group, ctx, active_projs, depth)?, None))
-}
-
-fn eval_derived_row_expr_exact(
-    e: &crate::query::ast::Expr,
-    row: &[JsonValue],
-    ctx: &DerivedEvalCtx<'_>,
-    depth: usize,
-) -> (JsonValue, Option<i128>) {
-    if depth <= 64
-        && crate::cluster::apply_level::epoch_datetime_compare_active()
-        && let crate::query::ast::Expr::Cast { expr, target_type } = e
-        && crate::query::executor::is_datetime_cast_target(target_type)
-    {
-        let (v, inner_exact) = eval_derived_row_expr_exact(expr, row, ctx, depth + 1);
-        return eval_dremel_cast_expr_exact(expr, v, target_type, false, inner_exact);
-    }
-    (eval_derived_row_expr(e, row, ctx, depth), None)
 }
 
 fn eval_having_val_guarded(
@@ -31908,10 +31801,8 @@ fn eval_having_val_guarded(
                     .eval(|arg| eval_having_val_guarded(arg, acc, plan, active_specs, depth + 1))
                     .unwrap_or(JsonValue::Null);
             }
-            let (lv, l_exact) =
-                eval_having_val_guarded_exact(left, acc, plan, active_specs, depth + 1);
-            let (rv, r_exact) =
-                eval_having_val_guarded_exact(right, acc, plan, active_specs, depth + 1);
+            let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1);
+            let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1);
             match op {
                 BinOp::And => crate::query::executor::eval_3vl_and(&lv, &rv),
                 BinOp::Or => crate::query::executor::sql_or(lv, || rv),
@@ -31927,13 +31818,12 @@ fn eval_having_val_guarded(
                     {
                         return JsonValue::Null;
                     }
-                    let Some(ord) = predicate_cmp_exact(
+                    let Some(ord) = predicate_cmp(
                         &lv,
                         &rv,
                         numeric,
                         equality,
                         (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right)),
-                        (l_exact, r_exact),
                     ) else {
                         return JsonValue::Null;
                     };
@@ -32743,7 +32633,6 @@ fn eval_derived_binop(
     rv: JsonValue,
     numeric: &NumericComparisons,
     operands: (&crate::query::ast::Expr, &crate::query::ast::Expr),
-    exact_ns: (Option<i128>, Option<i128>),
     like_escape: Option<char>,
 ) -> JsonValue {
     use crate::query::ast::BinOp;
@@ -32755,7 +32644,7 @@ fn eval_derived_binop(
                 return JsonValue::Null;
             }
             let equality = matches!(op, BinOp::Eq | BinOp::Neq).then_some(operands);
-            let Some(ord) = predicate_cmp_exact(
+            let Some(ord) = predicate_cmp(
                 &lv,
                 &rv,
                 numeric,
@@ -32764,7 +32653,6 @@ fn eval_derived_binop(
                     expr_is_unix_ns_active(operands.0),
                     expr_is_unix_ns_active(operands.1),
                 ),
-                exact_ns,
             ) else {
                 return JsonValue::Null;
             };
@@ -33012,17 +32900,9 @@ fn eval_derived_row_expr(
                     .eval(|arg| eval_derived_row_expr(arg, row, ctx, depth + 1))
                     .unwrap_or(JsonValue::Null);
             }
-            let (lv, l_exact) = eval_derived_row_expr_exact(left, row, ctx, depth + 1);
-            let (rv, r_exact) = eval_derived_row_expr_exact(right, row, ctx, depth + 1);
-            eval_derived_binop(
-                *op,
-                lv,
-                rv,
-                numeric,
-                (left, right),
-                (l_exact, r_exact),
-                ctx.like_escape,
-            )
+            let lv = eval_derived_row_expr(left, row, ctx, depth + 1);
+            let rv = eval_derived_row_expr(right, row, ctx, depth + 1);
+            eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape)
         }
         _ => JsonValue::Null,
     }
@@ -34418,19 +34298,9 @@ fn eval_derived_group_expr(
                 }
                 return Ok(out);
             }
-            let (lv, l_exact) =
-                eval_derived_group_expr_exact(left, group, ctx, active_projs, depth + 1)?;
-            let (rv, r_exact) =
-                eval_derived_group_expr_exact(right, group, ctx, active_projs, depth + 1)?;
-            Ok(eval_derived_binop(
-                *op,
-                lv,
-                rv,
-                numeric,
-                (left, right),
-                (l_exact, r_exact),
-                ctx.like_escape,
-            ))
+            let lv = eval_derived_group_expr(left, group, ctx, active_projs, depth + 1)?;
+            let rv = eval_derived_group_expr(right, group, ctx, active_projs, depth + 1)?;
+            Ok(eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape))
         }
         _ => Ok(JsonValue::Null),
     }
