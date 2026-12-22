@@ -12436,4 +12436,111 @@ mod tests {
             Some(("acme-eu".to_string(), Some("_tenant"), false))
         );
     }
+
+    #[test]
+    fn wan_tenant_provenance_reservation_is_gated_by_apply_level_2() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::model::ids::is_internal_raw_id_attr;
+        use crate::server::http::HttpRequest;
+        use crate::server::routes::handle_request;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_lvl_gate_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+
+        let make_batch_req = |tid: &str, sid: &str, name: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans/batch".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: format!(
+                r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"{name}","start_ns":1760000000000000000,"end_ns":1760000000000500000,"attributes":{{"_tenant":"acme-eu","__trajectdb_wan_tenant":"col:_tenant=acme-eu"}}}}]"#
+            )
+            .into_bytes(),
+        };
+
+        // 1. Direct execution (outside replicated apply): reserved and stripped.
+        assert!(is_internal_raw_id_attr(ATTR_WAN_TENANT_PROVENANCE));
+        let tid_direct = "5c0e0000000000000000000000000101";
+        let resp_direct = handle_request(
+            &db,
+            &make_batch_req(tid_direct, "5c0e000000000101", "direct_strip"),
+        );
+        assert!((200..300).contains(&resp_direct.status));
+        let sp_direct = &db
+            .get_trace_spans(&TraceId::parse_flexible(tid_direct).unwrap())
+            .unwrap()[0];
+        assert!(
+            !sp_direct.attributes.contains_key(ATTR_WAN_TENANT_PROVENANCE),
+            "direct /api/v1/spans/batch must strip __trajectdb_wan_tenant"
+        );
+
+        // 2. Replicated apply at level 1 (`APPLY_LEVEL_UNSTAMPED`): unreserved for v1.12 parity.
+        let tid_l1 = "5c0e0000000000000000000000000102";
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            assert!(
+                !is_internal_raw_id_attr(ATTR_WAN_TENANT_PROVENANCE),
+                "level-1 replicated apply must not reserve __trajectdb_wan_tenant"
+            );
+            let raw_json = json::parse(
+                r#"{"trace_id":"5c0e0000000000000000000000000102","span_id":"5c0e000000000102","name":"l1_keep","attributes":{"__trajectdb_wan_tenant":5}}"#,
+            )
+            .unwrap();
+            let parsed_l1 = Span::from_json(&raw_json).unwrap();
+            assert_eq!(
+                parsed_l1.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+                Some(&JsonValue::Int(5)),
+                "level-1 Span::from_json must preserve __trajectdb_wan_tenant verbatim"
+            );
+            let resp_l1 = handle_request(
+                &db,
+                &make_batch_req(tid_l1, "5c0e000000000102", "l1_http_keep"),
+            );
+            assert!((200..300).contains(&resp_l1.status));
+        }
+        let sp_l1 = &db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l1).unwrap())
+            .unwrap()[0];
+        assert_eq!(
+            sp_l1
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str()),
+            Some("col:_tenant=acme-eu"),
+            "level-1 ApplyLocalHttpWrite replay of /api/v1/spans/batch must keep __trajectdb_wan_tenant"
+        );
+
+        // 3. Replicated apply at level 2 (`LEVEL_WAN_TENANT_PROVENANCE`): reserved and stripped.
+        let tid_l2 = "5c0e0000000000000000000000000103";
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+            assert!(
+                is_internal_raw_id_attr(ATTR_WAN_TENANT_PROVENANCE),
+                "level-2 replicated apply must reserve __trajectdb_wan_tenant"
+            );
+            let resp_l2 = handle_request(
+                &db,
+                &make_batch_req(tid_l2, "5c0e000000000103", "l2_http_strip"),
+            );
+            assert!((200..300).contains(&resp_l2.status));
+        }
+        let sp_l2 = &db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l2).unwrap())
+            .unwrap()[0];
+        assert!(
+            !sp_l2.attributes.contains_key(ATTR_WAN_TENANT_PROVENANCE),
+            "level-2 ApplyLocalHttpWrite replay of /api/v1/spans/batch must strip __trajectdb_wan_tenant"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
