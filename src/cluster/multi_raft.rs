@@ -6701,6 +6701,27 @@ impl Drop for ShardRaftGroup {
     }
 }
 
+/// Return whether the Multi-Raft shard persisted under `<data_dir>/multi_raft/shard_<shard_id>/`
+/// must keep MV state persistence canonical RFC-8259 JSON during `TrajectDb::open` (before
+/// `ShardRaftGroup::open` attaches), based strictly on its persisted `apply_level.state` and
+/// `features.state`.
+///
+/// Standalone opens do not call this and leave `DbConfig::canonical_mv_non_finite_on_open = false`.
+pub fn shard_requires_canonical_mv_non_finite_on_open(
+    data_dir: &Path,
+    shard_id: u32,
+) -> Result<bool> {
+    let persist_dir = data_dir
+        .join("multi_raft")
+        .join(format!("shard_{shard_id}"));
+    let apply_level = crate::cluster::apply_level::load_apply_level_state(
+        &persist_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+    )?
+    .unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_MIN);
+    let active_features = load_active_features(&persist_dir.join("features.state"))?;
+    Ok(!snapshot_uses_internal_floats(&active_features, apply_level))
+}
+
 impl ShardRaftGroup {
     /// Open (or recover from disk) a shard Raft group under `<data_dir>/multi_raft/shard_<id>/`.
     pub fn open(cfg: ShardRaftConfig) -> Result<Arc<Self>> {
@@ -43373,20 +43394,55 @@ mod tests {
         assert_mv_state_bin_canonical(&states_dir.join("mv_l1_ovf.bin"));
         assert_mv_state_bin_canonical(&states_dir.join("mv_l1_span_ovf.bin"));
 
-        // 2. Simulate reopen BEFORE `ShardRaftGroup::open` attaches (e.g. engine-open WAL replay
-        // feeding `mv_l1_span_ovf` with overflowing finite `cost_usd` spans): MV WAL and flush
-        // must stay 100% canonical without `\0__tdb_v1:`.
-        drop(leader);
-        drop(leader_db);
-        let reopened_db = span_parts_db(&leader_dir);
-        let qr = reopened_db
-            .query("SELECT grp, sumMerge(s) FROM mv_l1_ovf GROUP BY grp")
+        // 2. Verify a snapshot-installed span view (which has ZERO `applied_raft_*` history)
+        // reopened on a level-1 Multi-Raft node via `shard_requires_canonical_mv_non_finite_on_open`
+        // stays 100% canonical during the engine-open span-WAL replay window (BEFORE
+        // `ShardRaftGroup::open` attaches!).
+        let snap_bytes = leader_db
+            .mv_catalog()
+            .export_state_bytes_with_internal_floats(false)
             .unwrap();
-        assert_eq!(qr.rows.len(), 1);
-        assert_eq!(
-            qr.rows[0][1].as_f64(),
-            Some(0.0),
-            "level-1 restart parity: overflowed sum must reload as 0.0"
+        let snap_node_dir = dir.join("snap_node");
+        let snap_db_dir = snap_node_dir.join("db");
+        {
+            let snap_db = Arc::new(TrajectDb::open(DbConfig::new(&snap_db_dir)).unwrap());
+            snap_db
+                .mv_catalog()
+                .import_state_bytes_with_internal_floats(&snap_bytes, false)
+                .unwrap();
+            // Open a level-1 shard group on `snap_node` so `apply_level.state` = 1 exists on disk.
+            let mut s_peers = HashMap::new();
+            s_peers.insert(1u64, "127.0.0.1:19991".to_string());
+            s_peers.insert(3u64, "127.0.0.1:19993".to_string());
+            let mut s_cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                s_peers,
+                snap_node_dir.join("raft"),
+                snap_db.clone(),
+            );
+            s_cfg.preserve_downgrade = true;
+            let s_group = ShardRaftGroup::open(s_cfg).unwrap();
+            assert_eq!(s_group.apply_level(), APPLY_LEVEL_MIN);
+            drop(s_group);
+            drop(snap_db);
+        }
+        // Check persisted shard state reports canonical-on-open = true.
+        assert!(
+            shard_requires_canonical_mv_non_finite_on_open(&snap_node_dir.join("raft"), 0)
+                .unwrap()
+        );
+        // Reopen with `canonical_mv_non_finite_on_open = true` BEFORE `ShardRaftGroup::open`!
+        let canonical_on_open =
+            shard_requires_canonical_mv_non_finite_on_open(&snap_node_dir.join("raft"), 0)
+                .unwrap();
+        let snap_reopened_db = Arc::new(
+            TrajectDb::open_with_canonical_mv_non_finite(
+                DbConfig::new(&snap_db_dir),
+                canonical_on_open,
+            )
+            .unwrap(),
         );
         let mk_span = |sid: u8| Span {
             trace_id: TraceId([1; 16]),
@@ -43398,21 +43454,53 @@ mod tests {
             end_ns: 1_760_000_000_001_000_000,
             ..Span::default()
         };
-        reopened_db
+        snap_reopened_db
             .mv_catalog()
             .on_spans_ingested(&[mk_span(1), mk_span(2)])
             .unwrap();
-        let wal_bytes = fs::read(states_dir.join("mv_l1_span_ovf.wal")).unwrap();
+        let snap_states_dir = snap_db_dir.join("mv_states");
+        let wal_bytes = fs::read(snap_states_dir.join("mv_l1_span_ovf.wal")).unwrap();
         assert!(
             !wal_bytes
                 .windows(json::INTERNAL_STORAGE_PREFIX.len())
                 .any(|w| w == json::INTERNAL_STORAGE_PREFIX.as_bytes()),
-            "open-time level-1 MV WAL replay must not write NUL-tagged prefix"
+            "engine-open level-1 MV WAL replay on snapshot-installed span view must not write NUL-tagged prefix"
         );
-        reopened_db.mv_catalog().flush().unwrap();
-        assert_mv_state_bin_canonical(&states_dir.join("mv_l1_span_ovf.bin"));
+        snap_reopened_db.mv_catalog().flush().unwrap();
+        assert_mv_state_bin_canonical(&snap_states_dir.join("mv_l1_span_ovf.bin"));
+        drop(snap_reopened_db);
 
-        drop(reopened_db);
+        // 3. Opening the former Multi-Raft data directory STANDALONE (`canonical_mv_non_finite_on_open = false`)
+        // must NOT remain stuck canonical: overflowing `SumState` preserves `+inf` across restart.
+        drop(leader);
+        drop(leader_db);
+        {
+            let standalone_db = span_parts_db(&leader_dir);
+            let qr = standalone_db
+                .query("SELECT grp, sumMerge(s) FROM mv_l1_ovf GROUP BY grp")
+                .unwrap();
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(
+                qr.rows[0][1].as_f64(),
+                Some(0.0),
+                "level-1 restart parity: overflowed sum must reload as 0.0"
+            );
+            standalone_db
+                .query("INSERT INTO ct_l1_ovf VALUES (10, 'standalone_inf', 1e308), (11, 'standalone_inf', 1e308)")
+                .unwrap();
+            standalone_db.mv_catalog().flush().unwrap();
+        }
+        let standalone_reopened = span_parts_db(&leader_dir);
+        let qr_sa = standalone_reopened
+            .query("SELECT grp, sumMerge(s) FROM mv_l1_ovf WHERE grp = 'standalone_inf' GROUP BY grp")
+            .unwrap();
+        let sa_val = qr_sa.rows[0][1].as_f64().unwrap();
+        assert!(
+            sa_val.is_infinite() && sa_val.is_sign_positive(),
+            "standalone open of former Multi-Raft data dir must not stay stuck canonical; expected +inf, got {sa_val}"
+        );
+
+        drop(standalone_reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -43553,6 +43641,27 @@ mod tests {
             commit_through(&leader, idx);
         }
 
+        // Capture post-level-1 entries BEFORE `force_compact_snapshot` truncates the leader log
+        // so restarted Follower A can replay them directly from the log.
+        let (term_l2, post_l1_entries, prev_term_l1) = {
+            let rt = leader.runtime.lock().unwrap();
+            let prev_t = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == l1_last)
+                .map(|e| e.term)
+                .unwrap_or(term1);
+            let entries: Vec<_> = rt
+                .node
+                .log
+                .iter()
+                .filter(|e| e.index > l1_last)
+                .cloned()
+                .collect();
+            (rt.node.current_term, entries, prev_t)
+        };
+
         // 3. Take a level-2 streamed snapshot on the UN-RESTARTED leader and install on Follower B.
         let snap_idx = leader.force_compact_snapshot().unwrap();
         assert!(snap_idx >= l2_last);
@@ -43572,7 +43681,7 @@ mod tests {
             0,
             3,
             "127.0.0.1:0",
-            fa_peers,
+            fa_peers.clone(),
             follower_b_dir.join("raft"),
             follower_b_db.clone(),
         ))
@@ -43642,14 +43751,203 @@ mod tests {
             );
         };
         assert_follower_b("follower_b_live", &follower_b_db);
+
+        // 4. Write BOTH a finite update and an overflowing level-2 update into the SAME
+        // level-1-overflowed group `'g'` on the UN-RESTARTED leader, RESTARTED Follower A, and
+        // SNAPSHOT-INSTALLED Follower B: because adoption reconciled `legacy_canonical_def` and
+        // `legacy_canonical_groups` deterministically to `0.0` and cleared both markers, all
+        // three replicas MUST produce identical results both live and after restart!
+        let follower_a_reopened_db = span_parts_db(&follower_a_dir);
+        let follower_a_reopened = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            fa_peers.clone(),
+            follower_a_dir.join("raft"),
+            follower_a_reopened_db.clone(),
+        ))
+        .unwrap();
+        // Catch restarted Follower A up through `l2_last` (including `adopt_apply_level`).
+        let term_now = term_l2;
+        let ae_l2 = follower_a_reopened
+            .handle_append_entries(&AppendEntriesReq {
+                term: term_now,
+                leader_id: 1,
+                prev_log_index: l1_last,
+                prev_log_term: prev_term_l1,
+                entries: post_l1_entries,
+                leader_commit: l2_last,
+            })
+            .unwrap();
+        assert!(ae_l2.success);
+        follower_a_reopened.apply_committed().unwrap();
+        assert_eq!(follower_a_reopened.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+
+        // 4a. Finite level-2 write into level-1-overflowed group `'g'`: 0.0 + 42.5 = 42.5 on ALL 3!
+        let (g_fin_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "INSERT INTO ct_l1_up VALUES (5, 'g', 42.5)".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        commit_through(&leader, g_fin_idx);
+        let (fin_entry, prev_term_snap) = {
+            let rt = leader.runtime.lock().unwrap();
+            let prev_t = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == snap_idx)
+                .map(|e| e.term)
+                .unwrap_or(snap_term);
+            let entries: Vec<_> = rt
+                .node
+                .log
+                .iter()
+                .filter(|e| e.index > snap_idx)
+                .cloned()
+                .collect();
+            (entries, prev_t)
+        };
+        for (lbl, grp) in [
+            ("follower_a_restarted", &follower_a_reopened),
+            ("follower_b_snapshot", &follower_b),
+        ] {
+            let resp = grp
+                .handle_append_entries(&AppendEntriesReq {
+                    term: term_now,
+                    leader_id: 1,
+                    prev_log_index: snap_idx,
+                    prev_log_term: prev_term_snap,
+                    entries: fin_entry.clone(),
+                    leader_commit: g_fin_idx,
+                })
+                .unwrap();
+            assert!(resp.success, "{lbl}: finite g append failed");
+            grp.apply_committed().unwrap();
+        }
+        for (lbl, db) in [
+            ("unrestarted_leader", &leader_db),
+            ("restarted_follower_a", &follower_a_reopened_db),
+            ("snapshot_follower_b", &follower_b_db),
+        ] {
+            let qr = db
+                .query("SELECT grp, sumMerge(s) FROM mv_l1_sum WHERE grp = 'g' GROUP BY grp")
+                .unwrap();
+            assert_eq!(
+                qr.rows[0][1].as_f64(),
+                Some(42.5),
+                "{lbl}: post-adoption finite write to group 'g' must equal 42.5"
+            );
+        }
+
+        // 4b. Overflowing level-2 write into the SAME group `'g'`: 42.5 + 1e308 + 1e308 = +inf
+        // and MUST persist `+inf` across flush & restart on ALL 3 replicas!
+        let (g_ovf_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "INSERT INTO ct_l1_up VALUES (6, 'g', 1e308), (7, 'g', 1e308)".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        commit_through(&leader, g_ovf_idx);
+        let (ovf_entries, prev_term_fin) = {
+            let rt = leader.runtime.lock().unwrap();
+            let prev_t = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == g_fin_idx)
+                .map(|e| e.term)
+                .unwrap_or(term_now);
+            let entries: Vec<_> = rt
+                .node
+                .log
+                .iter()
+                .filter(|e| e.index > g_fin_idx)
+                .cloned()
+                .collect();
+            (entries, prev_t)
+        };
+        for (lbl, grp) in [
+            ("follower_a_restarted", &follower_a_reopened),
+            ("follower_b_snapshot", &follower_b),
+        ] {
+            let resp = grp
+                .handle_append_entries(&AppendEntriesReq {
+                    term: term_now,
+                    leader_id: 1,
+                    prev_log_index: g_fin_idx,
+                    prev_log_term: prev_term_fin,
+                    entries: ovf_entries.clone(),
+                    leader_commit: g_ovf_idx,
+                })
+                .unwrap();
+            assert!(resp.success, "{lbl}: overflow g append failed");
+            grp.apply_committed().unwrap();
+        }
+        leader_db.mv_catalog().flush().unwrap();
+        follower_a_reopened_db.mv_catalog().flush().unwrap();
+        follower_b_db.mv_catalog().flush().unwrap();
+
+        drop(follower_a_reopened);
+        drop(follower_a_reopened_db);
         drop(follower_b);
         drop(follower_b_db);
-        let follower_b_reopened = span_parts_db(&follower_b_dir);
-        assert_follower_b("follower_b_reopened", &follower_b_reopened);
-
-        drop(follower_b_reopened);
         drop(leader);
         drop(leader_db);
+
+        for (lbl, node_dir) in [
+            ("leader_after_restart", &leader_dir),
+            ("follower_a_after_restart", &follower_a_dir),
+            ("follower_b_after_restart", &follower_b_dir),
+        ] {
+            let db = span_parts_db(node_dir);
+            let qr_g = db
+                .query("SELECT grp, sumMerge(s) FROM mv_l1_sum WHERE grp = 'g' GROUP BY grp")
+                .unwrap();
+            let g_val = qr_g.rows[0][1].as_f64().unwrap();
+            assert!(
+                g_val.is_infinite() && g_val.is_sign_positive(),
+                "{lbl}: post-adoption level-2 overflow in group 'g' must persist +inf across restart, got {g_val}"
+            );
+            let qr_h = db
+                .query("SELECT grp, sumMerge(s) FROM mv_l1_sum WHERE grp = 'h' GROUP BY grp")
+                .unwrap();
+            let h_val = qr_h.rows[0][1].as_f64().unwrap();
+            assert!(
+                h_val.is_infinite() && h_val.is_sign_positive(),
+                "{lbl}: group 'h' must persist +inf across restart, got {h_val}"
+            );
+            let l1_def = db.mv_catalog().get_mv("mv_l1_def").unwrap().unwrap();
+            assert!(
+                matches!(
+                    l1_def.where_filter.as_ref(),
+                    Some(MvFilter::GreaterThan { field, value }) if field == "latency_ms" && *value == 0.0
+                ),
+                "{lbl}: mv_l1_def must remain 0.0"
+            );
+            let l2_def = db.mv_catalog().get_mv("mv_l2_def").unwrap().unwrap();
+            assert!(
+                matches!(
+                    l2_def.where_filter.as_ref(),
+                    Some(MvFilter::GreaterThan { field, value })
+                        if field == "latency_ms" && value.is_infinite() && value.is_sign_positive()
+                ),
+                "{lbl}: mv_l2_def must preserve +inf"
+            );
+            drop(db);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 

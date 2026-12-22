@@ -4027,9 +4027,28 @@ impl TrajectDb {
         Self::open_inner(config, false)
     }
 
+    /// Open a database, optionally initializing the materialized-view catalog in canonical
+    /// RFC-8259 non-finite float mode before engine-open WAL replay runs (used by Multi-Raft
+    /// shard startup when the shard's persisted Raft state is still at apply level 1 without
+    /// `non_finite_float_v1` active).
+    pub fn open_with_canonical_mv_non_finite(
+        config: DbConfig,
+        canonical_mv_non_finite_on_open: bool,
+    ) -> Result<Self> {
+        Self::open_inner_with_mv_mode(config, false, canonical_mv_non_finite_on_open)
+    }
+
     // `erasure_reapply` is true only for the open that
     // `restore_from_backup_with_erasure_ledger` makes of the copy it has just restored.
-    fn open_inner(mut config: DbConfig, erasure_reapply: bool) -> Result<Self> {
+    fn open_inner(config: DbConfig, erasure_reapply: bool) -> Result<Self> {
+        Self::open_inner_with_mv_mode(config, erasure_reapply, false)
+    }
+
+    fn open_inner_with_mv_mode(
+        mut config: DbConfig,
+        erasure_reapply: bool,
+        canonical_mv_non_finite_on_open: bool,
+    ) -> Result<Self> {
         if config.run_crypto_post_on_open {
             // Fail closed BEFORE touching WAL, segments, or catalogs if ANY cryptographic KAT fails!
             let _ = run_power_on_crypto_self_tests()?;
@@ -4252,6 +4271,9 @@ impl TrajectDb {
             key_ring.clone(),
             read_only,
         )?);
+        if canonical_mv_non_finite_on_open {
+            mv_catalog.set_canonical_non_finite_encoding(true);
+        }
         let dictionaries = Arc::new(DictionaryStore::open_with_keyring(
             &storage_root,
             key_ring.clone(),

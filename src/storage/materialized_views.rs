@@ -3432,12 +3432,57 @@ struct LoadedMv {
     /// snapshots emit `\0__tdb_v1:` or diverge from restarted replicas.
     legacy_canonical_def: bool,
     /// Group keys whose aggregate state became non-finite while canonical level-1 mode was active.
-    /// Kept canonical in checkpoints, WAL deltas, and post-upgrade snapshots so an un-restarted
-    /// leader never exports a level-1 overflow as `+inf` while restarted replicas hold `0.0`.
+    /// Kept canonical in checkpoints, WAL deltas, and snapshots, and deterministically reconciled
+    /// to `0.0` (matching restarted replicas) when the shard transitions out of canonical mode.
     legacy_canonical_groups: HashSet<String>,
-    /// True once this Raft-replicated MV has persisted state with non-finite float preservation
-    /// enabled (level 2+ or after `non_finite_float_v1` activates). Never written at level 1.
-    non_finite_state_opt_in: bool,
+}
+
+fn canonicalize_mv_filter_non_finite_in_place(filter: &mut MvFilter) {
+    match filter {
+        MvFilter::GreaterThan { value, .. }
+        | MvFilter::GreaterOrEqual { value, .. }
+        | MvFilter::LessThan { value, .. }
+        | MvFilter::LessOrEqual { value, .. } => {
+            if !value.is_finite() {
+                *value = 0.0;
+            }
+        }
+        MvFilter::And(items) | MvFilter::Or(items) => {
+            for item in items {
+                canonicalize_mv_filter_non_finite_in_place(item);
+            }
+        }
+        MvFilter::Not(inner) => canonicalize_mv_filter_non_finite_in_place(inner),
+        MvFilter::IsNotNull(_)
+        | MvFilter::IsNotEmpty(_)
+        | MvFilter::Equals { .. }
+        | MvFilter::NotEquals { .. } => {}
+    }
+}
+
+fn canonicalize_aggregate_state_non_finite_in_place(st: &mut AggregateState) {
+    match st {
+        AggregateState::Sum(s) => {
+            if !s.sum.is_finite() {
+                s.sum = 0.0;
+            }
+        }
+        AggregateState::Avg(s) => {
+            if !s.sum.is_finite() {
+                s.sum = 0.0;
+            }
+        }
+        AggregateState::Quantile(q) => {
+            if q.min.is_some_and(|v| !v.is_finite()) {
+                q.min = None;
+            }
+            if q.max.is_some_and(|v| !v.is_finite()) {
+                q.max = None;
+            }
+            q.centroids.retain(|&(m, _)| m.is_finite());
+        }
+        _ => {}
+    }
 }
 
 fn state_has_non_finite(st: &AggregateState) -> bool {
@@ -3532,7 +3577,6 @@ impl LoadedMv {
             upgrade_snapshot: false,
             legacy_canonical_def: false,
             legacy_canonical_groups: HashSet::new(),
-            non_finite_state_opt_in: false,
         }
     }
 
@@ -4068,11 +4112,6 @@ impl LoadedMv {
             }
             root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
         }
-        if !canonical_mode
-            && (!self.applied_raft_indices.is_empty() || !self.applied_raft_steps.is_empty())
-        {
-            root.insert("non_finite_state".into(), JsonValue::Bool(true));
-        }
         if !touched_seen.is_empty() {
             // TMVW v1 promises a JSON object. Older readers consume the exact
             // same group and removal records and skip this optional LWW index.
@@ -4251,13 +4290,6 @@ impl LoadedMv {
                 }
             }
         }
-        if parsed
-            .get("non_finite_state")
-            .and_then(JsonValue::as_bool)
-            == Some(true)
-        {
-            self.non_finite_state_opt_in = true;
-        }
         Ok(())
     }
 
@@ -4312,11 +4344,6 @@ impl LoadedMv {
                 );
             }
             root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
-        }
-        if !canonical_mode
-            && (!self.applied_raft_indices.is_empty() || !self.applied_raft_steps.is_empty())
-        {
-            root.insert("non_finite_state".into(), JsonValue::Bool(true));
         }
         if self.def.source_table == MvSourceTable::Spans {
             root.insert("erasure_aware".into(), JsonValue::Bool(true));
@@ -4512,10 +4539,6 @@ impl LoadedMv {
                 }
             }
         }
-        self.non_finite_state_opt_in = parsed
-            .get("non_finite_state")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
         self.checkpoint_wal_seq = hdr_wal_seq;
         self.wal_seq = hdr_wal_seq;
         self.batches_since_checkpoint = 0;
@@ -4837,11 +4860,6 @@ impl MaterializedViewCatalog {
             || mvs
                 .values()
                 .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
-        let any_raft_history = mvs.values().any(|mv| {
-            !mv.applied_raft_indices.is_empty() || !mv.applied_raft_steps.is_empty()
-        });
-        let any_non_finite_opt_in = mvs.values().any(|mv| mv.non_finite_state_opt_in);
-        let init_canonical_non_finite = any_raft_history && !any_non_finite_opt_in;
         let init_rewrite_defs = Self::build_span_rewrite_defs_cache(&mvs);
         let mvs = MvRegistry::from_views(mvs);
         let catalog = Self {
@@ -4855,7 +4873,7 @@ impl MaterializedViewCatalog {
             custom_rows_shared: AtomicUsize::new(0),
             flush_wal_syncs: AtomicUsize::new(0),
             span_rewrite_rows_copied: AtomicUsize::new(0),
-            canonical_non_finite_state: AtomicBool::new(init_canonical_non_finite),
+            canonical_non_finite_state: AtomicBool::new(false),
             span_count: AtomicUsize::new(mvs.count(&MvSourceTable::Spans)),
             score_count: AtomicUsize::new(mvs.count(&MvSourceTable::Scores)),
             checkpoint_every: AtomicUsize::new(DEFAULT_MV_CHECKPOINT_EVERY),
@@ -5189,11 +5207,50 @@ impl MaterializedViewCatalog {
 
     /// Configure whether MV state persistence (`.bin` / `.wal`) must stay plain canonical
     /// RFC-8259 JSON (used by Multi-Raft shards at apply level 1 before `non_finite_float_v1`
-    /// activates, so backups, flushes, and stateless syncs outside the apply scope never emit
+    /// activates, so backups, flushes, stateless syncs, and engine-open WAL replay never emit
     /// `\0__tdb_v1:` markers).
+    ///
+    /// When transitioning from `true` to `false` (deterministically at apply-level-2 adoption or
+    /// `non_finite_float_v1` activation on every replica), reconciles any in-memory
+    /// `legacy_canonical_def` definitions and `legacy_canonical_groups` states to their canonical
+    /// on-disk (`0.0`) values and clears both markers so un-restarted replicas, restarted replicas,
+    /// and snapshot installers converge identically on all subsequent level-2 writes.
     pub fn set_canonical_non_finite_encoding(&self, canonical: bool) {
-        self.canonical_non_finite_state
-            .store(canonical, AtomicOrdering::Release);
+        let prev = self
+            .canonical_non_finite_state
+            .swap(canonical, AtomicOrdering::AcqRel);
+        if prev && !canonical {
+            self.reconcile_legacy_canonical_views_for_upgrade();
+        }
+    }
+
+    fn reconcile_legacy_canonical_views_for_upgrade(&self) {
+        let Ok(mut guard) = self.mvs.write() else {
+            return;
+        };
+        let mut changed_def = false;
+        for mv in guard.views.values_mut() {
+            if mv.legacy_canonical_def {
+                if let Some(ref mut filter) = mv.def.where_filter {
+                    canonicalize_mv_filter_non_finite_in_place(filter);
+                }
+                mv.legacy_canonical_def = false;
+                changed_def = true;
+            }
+            for key in std::mem::take(&mut mv.legacy_canonical_groups) {
+                if let Some(entry) = mv.groups.get_mut(&key) {
+                    for st in &mut entry.states {
+                        canonicalize_aggregate_state_non_finite_in_place(st);
+                    }
+                }
+            }
+        }
+        if changed_def {
+            let rebuilt = Self::build_span_rewrite_defs_cache(&guard.views);
+            if let Ok(mut cache) = self.span_rewrite_defs_cache.write() {
+                *cache = Arc::new(rebuilt);
+            }
+        }
     }
 
     #[inline]
