@@ -1897,6 +1897,169 @@ impl SpanWriteSource {
     }
 }
 
+const OTLP_DEDUP_LOCK_SHARDS: usize = 64;
+
+#[inline]
+fn otlp_trace_lock_shard(trace_id: &TraceId) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &trace_id.0 {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as usize) % OTLP_DEDUP_LOCK_SHARDS
+}
+
+#[inline]
+fn otlp_dedup_eligible(sp: &Span) -> bool {
+    !sp.trace_id.is_zero() && !sp.span_id.is_zero() && sp.start_ns > 0 && !span_is_deleted(sp)
+}
+
+fn merkle_raw_blob_hash(data: &[u8]) -> Hash256 {
+    let mut h = Blake3Hasher::new();
+    h.update(&[0x00]);
+    h.update(data);
+    Hash256(h.finalize())
+}
+
+fn merkle_cdc_blob_hash(data: &[u8]) -> Hash256 {
+    let mut h = Blake3Hasher::new();
+    h.update(&[0x02]);
+    h.update(data);
+    Hash256(h.finalize())
+}
+
+/// Canonical content hash matching the exact deterministic transforms applied by local
+/// `ingest_spans_internal` (cost estimation, Merkle blob/DAG refs, and large-attribute CDC refs),
+/// so an identical OTLP retry matches both in-memory and flushed/restarted rows while any change
+/// to output, tokens, timestamps, or attributes produces a different hash.
+fn canonical_otlp_span_hash(sp: &Span, flags: IngestPrepFlags) -> Hash256 {
+    let mut norm = sp.clone();
+    if norm.end_ns < norm.start_ns {
+        norm.end_ns = norm.start_ns;
+    }
+    SpanWriteSource::Append.estimate_missing_cost(flags, &mut norm);
+    if !norm.input_messages.is_empty() {
+        norm.context_dag_head =
+            crate::storage::merkle_dag::DagNode::inline_head(&norm.input_messages);
+        norm.context_depth = norm.input_messages.len() as u32;
+        norm.input_messages.clear();
+    }
+    if !norm.output_text.is_empty() {
+        norm.output_blob_ref = Some(merkle_raw_blob_hash(norm.output_text.as_bytes()));
+        norm.output_text.clear();
+    }
+    if !norm.tool_args.is_empty() {
+        norm.tool_args_ref = Some(merkle_raw_blob_hash(norm.tool_args.as_bytes()));
+        norm.tool_args.clear();
+    }
+    if !norm.tool_result.is_empty() {
+        norm.tool_result_ref = Some(merkle_raw_blob_hash(norm.tool_result.as_bytes()));
+        norm.tool_result.clear();
+    }
+    for (ak, av) in norm.attributes.iter_mut() {
+        if crate::model::span::inline_identity_attr(ak) {
+            continue;
+        }
+        match av {
+            JsonValue::String(s)
+                if s.len() >= ATTR_INTERN_MIN_BYTES
+                    && !s.starts_with(ATTR_CDC_STR_PREFIX)
+                    && !s.starts_with(ATTR_CDC_JSON_PREFIX) =>
+            {
+                let h = merkle_cdc_blob_hash(s.as_bytes());
+                *av = JsonValue::String(format!("{ATTR_CDC_STR_PREFIX}{}", h.to_hex()));
+            }
+            JsonValue::Object(_) | JsonValue::Array(_) => {
+                let raw = av.to_canonical_string();
+                if raw.len() >= ATTR_INTERN_MIN_BYTES {
+                    let h = merkle_cdc_blob_hash(raw.as_bytes());
+                    *av = JsonValue::String(format!("{ATTR_CDC_JSON_PREFIX}{}", h.to_hex()));
+                }
+            }
+            _ => {}
+        }
+    }
+    Hash256(crate::crypto::blake3::hash(&norm.encode_bin()))
+}
+
+/// Bloom-gated probe of a single local columnar segment for the latest existing span matching
+/// any key in `unresolved_keys`.
+fn probe_segment_for_otlp_dedup(
+    seg: &ColumnarSegment,
+    unresolved_keys: &mut HashSet<SpanLwwKey>,
+    latest_existing: &mut HashMap<SpanLwwKey, Span>,
+    write_rls_policies: &[RlsPolicy],
+    writer_rls_scope: &str,
+) -> Result<()> {
+    use crate::storage::columnar_seg::ColMask;
+
+    let n = seg.zonemap.row_count as usize;
+    if n == 0 || seg.live_row_count() == 0 {
+        return Ok(());
+    }
+    let unresolved_pairs: HashSet<(TraceId, SpanId)> = unresolved_keys
+        .iter()
+        .map(|k| (k.trace_id, k.span_id))
+        .collect();
+    let any_bloom_hit = unresolved_pairs.iter().any(|(tid, sid)| {
+        seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
+    });
+    if !any_bloom_hit {
+        return Ok(());
+    }
+    let mut id_mask = ColMask::default();
+    id_mask.add(ColMask::TRACE_ID);
+    id_mask.add(ColMask::SPAN_ID);
+    let proj = seg.read_projected_columns(id_mask)?;
+    let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) else {
+        return Ok(());
+    };
+    let limit = n.min(tids.len()).min(sids.len());
+    let mut matched_rows: Vec<u32> = Vec::new();
+    for i in 0..limit {
+        if seg.is_row_deleted(i) {
+            continue;
+        }
+        if unresolved_pairs.contains(&(tids[i], sids[i])) {
+            matched_rows.push(i as u32);
+        }
+    }
+    if matched_rows.is_empty() {
+        return Ok(());
+    }
+    let paired: Vec<(u32, Span)> = {
+        let spans_at = seg.read_spans_at_rows(&matched_rows)?;
+        if spans_at.len() == matched_rows.len() {
+            matched_rows.into_iter().zip(spans_at).collect()
+        } else {
+            let mut fallback = Vec::with_capacity(spans_at.len());
+            for r in matched_rows {
+                if let Some(sp) = seg.read_span_at(r as usize)? {
+                    fallback.push((r, sp));
+                }
+            }
+            fallback
+        }
+    };
+    let mut matched_in_seg: HashMap<SpanLwwKey, Span> = HashMap::new();
+    for (_, sp) in paired {
+        let Some(key) =
+            existing_span_lww_key_for_writer(&sp, write_rls_policies, writer_rls_scope)
+        else {
+            continue;
+        };
+        if unresolved_keys.contains(&key) {
+            // `paired` is ordered by ascending `row_idx`, so the last write wins.
+            matched_in_seg.insert(key, sp);
+        }
+    }
+    for (key, sp) in matched_in_seg {
+        unresolved_keys.remove(&key);
+        latest_existing.insert(key, sp);
+    }
+    Ok(())
+}
+
 static NEXT_DB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
@@ -3133,6 +3296,7 @@ pub struct TrajectDb {
     /// Shared/exclusive flush barrier coordinating parallel off-`DbInner` memtable appends with
     /// exclusive flush/drain/purge operations.
     /// When nesting these locks, acquire them in this order:
+    /// `otlp_dedup_locks[ascending]` (never nested with `dedup_import_lock`) ->
     /// `dedup_import_lock` -> `tde_transition_lock` -> `s3_publish_lock` -> `mv_erasure_gate` ->
     /// the materialized-view source gate of the table written (`mv_catalog.source_write`, which
     /// a POPULATE cut takes exclusively) -> `merkle_generation` -> `memtable_flush_gate` ->
@@ -3181,6 +3345,7 @@ pub struct TrajectDb {
     idempotency: Arc<Mutex<IdempotencyStore>>,
     group_commit: Arc<GroupCommitQueue>,
     dedup_import_lock: Arc<Mutex<()>>,
+    otlp_dedup_locks: Arc<[Mutex<()>; OTLP_DEDUP_LOCK_SHARDS]>,
     rebalance_export_snaps: Arc<Mutex<ExportSnapshotMap>>,
     ingest_flags: IngestPrepFlags,
     oidc: Arc<OidcVerifier>,
@@ -4154,11 +4319,12 @@ impl TrajectDb {
                     reg.set_default_deny_unregistered(true)?;
                 }
                 let any = !reg.list_policies()?.is_empty();
+                let effective_default_deny = reg.default_deny_unregistered();
                 (
                     Arc::new(RwLock::new(reg)),
                     Arc::new(AtomicBool::new(true)),
                     Arc::new(AtomicBool::new(any)),
-                    Arc::new(AtomicBool::new(config.geo_default_deny_unregistered)),
+                    Arc::new(AtomicBool::new(effective_default_deny)),
                 )
             } else {
                 let reg = GeoResidencyRegistry::new();
@@ -6583,6 +6749,7 @@ impl TrajectDb {
             idempotency: Arc::new(Mutex::new(IdempotencyStore::new())),
             group_commit: Arc::new(GroupCommitQueue::new()),
             dedup_import_lock: Arc::new(Mutex::new(())),
+            otlp_dedup_locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             rebalance_export_snaps: Arc::new(Mutex::new(ExportSnapshotMap::new())),
             ingest_flags,
             oidc,
@@ -11209,7 +11376,22 @@ impl TrajectDb {
         spans: Vec<Span>,
         source: SpanWriteSource,
     ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.ingest_spans_internal_with_pii(spans, source, None)
+    }
+
+    fn ingest_spans_internal_with_pii(
+        &self,
+        spans: Vec<Span>,
+        source: SpanWriteSource,
+        pre_redacted_pii: Option<u64>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
         let already_lww_reconciled = source != SpanWriteSource::Append;
+        // Callers that already ran geo-residency checks and PII redaction on the raw batch (the
+        // LWW path and OTLP identical-retry dedup) pass `Some(pii_count)` or a non-Append source
+        // so we neither re-redact nor double-count `pii_redactions_total`, while keeping
+        // `already_lww_reconciled = false` for OTLP appends so WAN replication and read-time LWW
+        // dedup activation still run.
+        let already_pii_redacted = already_lww_reconciled || pre_redacted_pii.is_some();
         self.ensure_writable()?;
         if spans.is_empty() {
             return Ok(Vec::new());
@@ -11219,9 +11401,9 @@ impl TrajectDb {
         self.refuse_span_write_without_master_key()?;
 
         // v1.11.0 Fail-Closed Cross-Region Geo-Residency Enforcement BEFORE any WAL/memtable write!
-        // When `already_lww_reconciled` is true, `ingest_spans_lww_inner` already enforced
-        // geo-residency on the raw spans before PII redaction.
-        if !already_lww_reconciled {
+        // When `already_pii_redacted` is true, the caller already enforced geo-residency on the
+        // raw spans before PII redaction.
+        if !already_pii_redacted {
             self.enforce_geo_residency_for_spans(&spans)?;
         }
 
@@ -11277,7 +11459,7 @@ impl TrajectDb {
                 sp.end_ns = sp.start_ns;
             }
 
-            if flags.enable_pii_redaction && !already_lww_reconciled {
+            if flags.enable_pii_redaction && !already_pii_redacted {
                 pii_cnt += redact_span_pii(&mut sp);
             }
 
@@ -11463,7 +11645,7 @@ impl TrajectDb {
         let mut out = Vec::with_capacity(n_spans);
         let mut prepared_spans = Vec::with_capacity(n_spans);
         let mut work_items = Vec::with_capacity(if is_stateless { 0 } else { n_spans });
-        let mut local_pii_redactions = 0u64;
+        let mut local_pii_redactions = pre_redacted_pii.unwrap_or(0);
 
         // Avoid nested OS thread-spawn oversubscription when multiple concurrent streaming writers
         // are already saturating CPU cores; fan out only for large uncontended single-writer batches.
@@ -12414,11 +12596,30 @@ impl TrajectDb {
             }
             Ok(())
         })();
+        // A disk-full or I/O failure while interning Merkle blobs, packs, or the DAG log happens
+        // before the WAL append, yet is the documented disk-full alert condition
+        // (`trajectdb_wal_errors_total`): count it before the batch fails.
+        let count_pre_wal_storage_err = |db: &DbInner, e: &DbError| {
+            if matches!(
+                e,
+                DbError::Io(_) | DbError::Storage(_) | DbError::StorageFull(_)
+            ) {
+                db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+            }
+        };
         if has_fallback_req {
             let end_res = db.merkle.end_solid_batch();
+            if let Err(e) = &prep_res {
+                count_pre_wal_storage_err(&db, e);
+            } else if let Err(e) = &end_res {
+                count_pre_wal_storage_err(&db, e);
+            }
             prep_res?;
             end_res?;
         } else {
+            if let Err(e) = &prep_res {
+                count_pre_wal_storage_err(&db, e);
+            }
             prep_res?;
         }
 
@@ -12429,8 +12630,11 @@ impl TrajectDb {
         let merkle_must_sync = db
             .wal
             .will_sync_on_batch(encoded_bins.len(), approx_wal_bytes);
-        if merkle_touched || merkle_must_sync {
-            db.merkle.flush_local_batch(merkle_must_sync)?;
+        if (merkle_touched || merkle_must_sync)
+            && let Err(e) = db.merkle.flush_local_batch(merkle_must_sync)
+        {
+            count_pre_wal_storage_err(&db, &e);
+            return Err(e);
         }
 
         // Single group-commit WAL write syscall + single fsync for ALL coalesced concurrent writers!
@@ -13923,9 +14127,12 @@ impl TrajectDb {
     pub fn put_rl_signal(&self, sig: RlSignal) -> Result<()> {
         self.ensure_writable()?;
         if self.geo_residency_enforcement_active() {
-            let tenant = self
-                .lookup_cached_trace_tenant(&sig.trace_id)
-                .unwrap_or_default();
+            let tenant = if self.geo_route_gate_enabled() && Self::is_in_replicated_apply() {
+                String::new()
+            } else {
+                self.lookup_cached_trace_tenant(&sig.trace_id)
+                    .unwrap_or_default()
+            };
             self.enforce_geo_residency_for_tenants(&[tenant])?;
         }
         {
@@ -14512,7 +14719,7 @@ impl TrajectDb {
 
     pub fn put_memory(&self, mem: MemoryRecord) -> Result<()> {
         self.ensure_writable()?;
-        self.enforce_geo_residency_for_memory(&mem)?;
+        self.enforce_geo_residency_for_memory_with_cache(&mem, true)?;
         let mut db = self
             .inner
             .write()
@@ -14564,6 +14771,9 @@ impl TrajectDb {
 
     pub fn put_sensor_frame(&self, frame: SensorFrame) -> Result<()> {
         self.ensure_writable()?;
+        if self.geo_route_gate_enabled() {
+            self.enforce_geo_residency_for_record(&frame.attributes, "", Some(&frame.trace_id))?;
+        }
         let mut db = self
             .inner
             .write()
@@ -14597,6 +14807,18 @@ impl TrajectDb {
 
     pub fn put_plan(&self, plan: PlanGraph) -> Result<()> {
         self.ensure_writable()?;
+        // `PlanGraph` has no attributes or tenant column of its own, so only enforce geo
+        // residency when the trace already resolves to a known tenant in `trace_tenant_cache`
+        // outside replicated apply (HTTP callers with RLS predicates or explicit body tenants
+        // enforce deterministically before this call, and replicated apply must not depend on the
+        // node-local in-memory cache).
+        if self.geo_route_gate_enabled()
+            && self.geo_residency_enforcement_active()
+            && !Self::is_in_replicated_apply()
+            && let Some(tenant) = self.lookup_cached_trace_tenant(&plan.trace_id)
+        {
+            self.enforce_geo_residency_for_tenants(&[tenant])?;
+        }
         let mut db = self
             .inner
             .write()
@@ -14615,14 +14837,35 @@ impl TrajectDb {
         self.put_media_blob_scoped(raw_bytes, asset, &[])
     }
 
-    /// Geo-residency gate for a media asset row, run before anything is stored. The tenant comes
-    /// from the asset's attributes, else its `user_id` when OIDC scopes tenants by `user_id`, else
-    /// the tenant cached for `trace_id`; with none, the untenanted rule applies.
-    fn enforce_media_asset_geo_residency(
+    fn is_in_replicated_apply() -> bool {
+        in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    }
+
+    /// Geo-residency gate for a structured record row, run before anything is stored. The tenant
+    /// comes from the record's attributes, else its `user_id` when OIDC scopes tenants by
+    /// `user_id`, else (outside level-2 replicated apply) the tenant cached for `trace_id`; with
+    /// none, the untenanted rule applies.
+    pub(crate) fn enforce_geo_residency_for_record(
         &self,
         attributes: &BTreeMap<String, JsonValue>,
         user_id: &str,
         trace_id: Option<&TraceId>,
+    ) -> Result<()> {
+        let allow_trace_cache = !(self.geo_route_gate_enabled() && Self::is_in_replicated_apply());
+        self.enforce_geo_residency_for_record_with_cache(
+            attributes,
+            user_id,
+            trace_id,
+            allow_trace_cache,
+        )
+    }
+
+    pub(crate) fn enforce_geo_residency_for_record_with_cache(
+        &self,
+        attributes: &BTreeMap<String, JsonValue>,
+        user_id: &str,
+        trace_id: Option<&TraceId>,
+        allow_trace_cache: bool,
     ) -> Result<()> {
         if !self.geo_residency_enforcement_active() {
             return Ok(());
@@ -14635,6 +14878,7 @@ impl TrajectDb {
             tenants.push(user_id.trim().to_string());
         }
         if tenants.is_empty()
+            && allow_trace_cache
             && let Some(tid) = trace_id.and_then(|t| self.lookup_cached_trace_tenant(t))
         {
             tenants.push(tid);
@@ -14643,6 +14887,15 @@ impl TrajectDb {
             tenants.push(String::new());
         }
         self.enforce_geo_residency_for_tenants(&tenants)
+    }
+
+    fn enforce_media_asset_geo_residency(
+        &self,
+        attributes: &BTreeMap<String, JsonValue>,
+        user_id: &str,
+        trace_id: Option<&TraceId>,
+    ) -> Result<()> {
+        self.enforce_geo_residency_for_record_with_cache(attributes, user_id, trace_id, true)
     }
 
     pub(crate) fn put_media_blob_scoped(
@@ -14834,6 +15087,13 @@ impl TrajectDb {
     /// Record a computer-use GUI/browser/mobile/voice interaction linked to screenshots/audio/spans.
     pub fn put_computer_action(&self, action: ComputerAction) -> Result<()> {
         self.ensure_writable()?;
+        if self.geo_route_gate_enabled() {
+            self.enforce_geo_residency_for_record(
+                &action.attributes,
+                &action.user_id,
+                Some(&action.trace_id),
+            )?;
+        }
         let mut db = self
             .inner
             .write()
@@ -14897,6 +15157,13 @@ impl TrajectDb {
     /// Ingest or update a Voice AI session / call record (WebRTC/SIP/LiveKit/Pipecat/Realtime QoS).
     pub fn put_voice_session(&self, session: VoiceSession) -> Result<VoiceSession> {
         self.ensure_writable()?;
+        if self.geo_route_gate_enabled() {
+            self.enforce_geo_residency_for_record(
+                &session.attributes,
+                &session.user_id,
+                Some(&session.trace_id),
+            )?;
+        }
         let mut db = self
             .inner
             .write()
@@ -14920,6 +15187,13 @@ impl TrajectDb {
     /// BM25 + SQ8 HNSW indexing (using supplied audio/text embeddings when provided), and CDC triggers.
     pub fn put_voice_turn(&self, mut turn: VoiceTurn) -> Result<VoiceTurn> {
         self.ensure_writable()?;
+        if self.geo_route_gate_enabled() {
+            self.enforce_geo_residency_for_record(
+                &turn.attributes,
+                &turn.user_id,
+                Some(&turn.trace_id),
+            )?;
+        }
         turn.normalize_latencies();
         let mut db = self
             .inner
@@ -15090,20 +15364,16 @@ impl TrajectDb {
                     "media track changed during update, refresh and retry".into(),
                 ));
             }
-            if let Some(mut current) = current {
-                macro_rules! update_fields {
-                    ($($field:ident),+ $(,)?) => {
-                        $(if fields.get(stringify!($field)).is_some() {
-                            current.$field = track.$field;
-                        })+
-                    };
-                }
-                update_fields!(
-                    trace_id, session_id, user_id, track_name, modality, codec,
-                    sample_rate_hz, channels, width, height, fps, start_ns, attributes,
-                );
-                track = current;
+            if let Some(current) = current {
+                track = merge_media_track_update(current, track, fields);
             }
+        }
+        if self.geo_route_gate_enabled() {
+            self.enforce_geo_residency_for_record(
+                &track.attributes,
+                &track.user_id,
+                Some(&track.trace_id),
+            )?;
         }
         db.wal
             .append(WalRecordType::MediaTrack, &track.encode_bin())?;
@@ -15152,12 +15422,22 @@ impl TrajectDb {
         transcript: Option<&str>,
         embedding: Option<&[f32]>,
     ) -> Result<(MediaChunkRef, MediaChunkAppendScope)> {
+        if self.geo_route_gate_enabled() {
+            self.ensure_writable()?;
+        }
         self.maybe_inject_test_fault()?;
         let mut db = self.merkle_write_lock()?;
         let mut track = db
             .eval_lsm
             .get_media_track_meta(track_id)?
             .ok_or_else(|| DbError::NotFound(format!("media track '{track_id}'")))?;
+        if self.geo_route_gate_enabled() {
+            self.enforce_geo_residency_for_record(
+                &track.attributes,
+                &track.user_id,
+                Some(&track.trace_id),
+            )?;
+        }
 
         let chunk_index = db.eval_lsm.next_media_chunk_index(track_id)?;
         let ts_ns = track.start_ns.saturating_add(start_ms.saturating_mul(1_000_000));
@@ -28669,6 +28949,277 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
+    /// Role-scoped OTLP ingest that skips only identical retries (same tenant scope,
+    /// `(trace_id, span_id)`, and canonical span content hash) while still appending any changed
+    /// payload for the same `(trace_id, span_id)` (plain append; `_version`/`is_deleted`
+    /// attributes still enable read-time LWW dedup). Uses sharded per-trace locks so distinct
+    /// traces ingest concurrently through group commit. Direct calls probe local memtable and
+    /// local non-cold-remote segments only (zero remote object-store I/O). Replicated Multi-Raft
+    /// apply and stateless-S3 calls stay append-only so replicas never depend on node-local
+    /// compaction, cold/tape tiering, storage mode, or per-node redaction/auto-cost flags.
+    pub fn ingest_spans_otlp_idempotent_as_role(
+        &self,
+        mut spans: Vec<Span>,
+        role: Option<&str>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.validate_span_write_scope(&mut spans, role)?;
+        let write_policies = self.resolve_span_write_rls_policies(role)?;
+        self.ingest_spans_otlp_idempotent_inner(spans, &write_policies)
+    }
+
+    /// Superuser OTLP ingest with an explicit `lww_scope` that skips only identical retries
+    /// (same scope, `(trace_id, span_id)`, and canonical span content hash) while still
+    /// appending any changed payload for the same `(trace_id, span_id)`. Replicated Multi-Raft
+    /// apply and stateless-S3 calls stay append-only.
+    pub fn ingest_spans_otlp_idempotent_in_lww_scope(
+        &self,
+        mut spans: Vec<Span>,
+        lww_scope: &str,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        let policies = parse_lww_scope(lww_scope)?;
+        stamp_span_lww_scope(&mut spans, &policies)?;
+        self.ingest_spans_otlp_idempotent_inner(spans, &policies)
+    }
+
+    fn ingest_spans_otlp_idempotent_inner(
+        &self,
+        mut spans: Vec<Span>,
+        write_rls_policies: &[RlsPolicy],
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.ensure_writable()?;
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.refuse_span_write_without_master_key()?;
+        self.enforce_geo_residency_for_spans(&spans)?;
+        for sp in &spans {
+            for av in sp.attributes.values() {
+                if attr_contains_forged_cdc_prefix(av) {
+                    return Err(DbError::InvalidArgument(
+                        "span attribute uses reserved internal FastCDC blob pointer prefix".into(),
+                    ));
+                }
+            }
+        }
+        // Replicated Multi-Raft apply always stays append-only (matching `POST /api/v1/spans/batch`
+        // and `MultiRaftCmd::IngestSpanBatch`) because local segment layout, cold/tape tiering,
+        // compaction merges, and per-node PII redaction / auto-cost settings are node-local.
+        // Direct stateless-S3 calls also stay append-only to avoid per-export object-store probes.
+        if crate::cluster::apply_level::is_in_replicated_apply_scope() || self.stateless_s3.is_some()
+        {
+            return self.ingest_spans_internal(spans, SpanWriteSource::Append);
+        }
+
+        let mut pii_counts: Vec<u64> = Vec::with_capacity(spans.len());
+        if self.ingest_flags.enable_pii_redaction {
+            for sp in &mut spans {
+                pii_counts.push(redact_span_pii(sp));
+            }
+        } else {
+            pii_counts.resize(spans.len(), 0);
+        }
+
+        let mut shard_idxs: Vec<usize> = spans
+            .iter()
+            .filter(|sp| otlp_dedup_eligible(sp))
+            .map(|sp| otlp_trace_lock_shard(&sp.trace_id))
+            .collect();
+        if shard_idxs.is_empty() {
+            let total_pii: u64 = pii_counts.into_iter().sum();
+            return self.ingest_spans_internal_with_pii(
+                spans,
+                SpanWriteSource::Append,
+                Some(total_pii),
+            );
+        }
+        shard_idxs.sort_unstable();
+        shard_idxs.dedup();
+        let mut _shard_guards = Vec::with_capacity(shard_idxs.len());
+        for sidx in shard_idxs {
+            _shard_guards.push(
+                self.otlp_dedup_locks[sidx]
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+            );
+        }
+
+        let writer_rls_scope = if write_rls_policies.is_empty() {
+            String::new()
+        } else {
+            let refs: Vec<&RlsPolicy> = write_rls_policies.iter().collect();
+            canonical_rls_scope_key(&refs)
+        };
+
+        struct OtlpCandidate {
+            sp: Span,
+            pii_cnt: u64,
+            dedup_key: Option<SpanLwwKey>,
+            check_existing: bool,
+            content_hash: Option<Hash256>,
+        }
+
+        // Collapse only consecutive identical `(SpanLwwKey, content_hash)` retries within the
+        // incoming batch; any changed payload for the same key is preserved in arrival order.
+        let mut candidates: Vec<OtlpCandidate> = Vec::with_capacity(spans.len());
+        let mut last_slot_by_key: HashMap<SpanLwwKey, usize> = HashMap::new();
+        let mut batch_id_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
+
+        for (sp, pii_cnt) in spans.into_iter().zip(pii_counts) {
+            if !otlp_dedup_eligible(&sp) {
+                candidates.push(OtlpCandidate {
+                    sp,
+                    pii_cnt,
+                    dedup_key: None,
+                    check_existing: false,
+                    content_hash: None,
+                });
+                continue;
+            }
+            let key = sp.lww_key();
+            if let Some(&prev_idx) = last_slot_by_key.get(&key) {
+                let prev_hash = match candidates[prev_idx].content_hash {
+                    Some(h) => h,
+                    None => {
+                        let h = canonical_otlp_span_hash(
+                            &candidates[prev_idx].sp,
+                            self.ingest_flags,
+                        );
+                        candidates[prev_idx].content_hash = Some(h);
+                        h
+                    }
+                };
+                let cur_hash = canonical_otlp_span_hash(&sp, self.ingest_flags);
+                if cur_hash == prev_hash {
+                    continue;
+                }
+                let slot = candidates.len();
+                candidates.push(OtlpCandidate {
+                    sp,
+                    pii_cnt,
+                    dedup_key: Some(key.clone()),
+                    check_existing: false,
+                    content_hash: Some(cur_hash),
+                });
+                last_slot_by_key.insert(key, slot);
+            } else {
+                batch_id_pairs.insert((sp.trace_id, sp.span_id));
+                let slot = candidates.len();
+                candidates.push(OtlpCandidate {
+                    sp,
+                    pii_cnt,
+                    dedup_key: Some(key.clone()),
+                    check_existing: true,
+                    content_hash: None,
+                });
+                last_slot_by_key.insert(key, slot);
+            }
+        }
+
+        let mut latest_existing: HashMap<SpanLwwKey, Span> = HashMap::new();
+        let mut unresolved_keys: HashSet<SpanLwwKey> = last_slot_by_key.keys().cloned().collect();
+
+        // Brief read-lock snapshot of striped memtable + local segment Arcs.
+        let segments_snap: Vec<Arc<ColumnarSegment>> = loop {
+            let needs_wait_flushing = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.span_memtable
+                    .flushing_contains_any_id_pair(&batch_id_pairs)
+            };
+            if needs_wait_flushing {
+                self.wait_bg_flush_done()?;
+                continue;
+            }
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db
+                .span_memtable
+                .flushing_contains_any_id_pair(&batch_id_pairs)
+            {
+                drop(db);
+                self.wait_bg_flush_done()?;
+                continue;
+            }
+            let matched_mem_spans =
+                db.span_memtable.active_matching_id_pairs(&batch_id_pairs);
+            for sp in &matched_mem_spans {
+                let Some(key) = existing_span_lww_key_for_writer(
+                    sp,
+                    write_rls_policies,
+                    &writer_rls_scope,
+                ) else {
+                    continue;
+                };
+                if last_slot_by_key.contains_key(&key) {
+                    latest_existing.insert(key.clone(), (**sp).clone());
+                    unresolved_keys.remove(&key);
+                }
+            }
+            let segs = if unresolved_keys.is_empty() {
+                Vec::new()
+            } else {
+                let mut candidate_segs: Vec<Arc<ColumnarSegment>> = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| !s.is_cold_remote())
+                    .cloned()
+                    .collect();
+                candidate_segs.sort_unstable_by_key(|s| {
+                    std::cmp::Reverse((s.zonemap.max_lsn, s.zonemap.segment_id))
+                });
+                candidate_segs
+            };
+            break segs;
+        };
+
+        // Off-lock newest-first probe of local segments only (zero object-store I/O).
+        if !unresolved_keys.is_empty() && !segments_snap.is_empty() {
+            for seg in &segments_snap {
+                if unresolved_keys.is_empty() {
+                    break;
+                }
+                probe_segment_for_otlp_dedup(
+                    seg,
+                    &mut unresolved_keys,
+                    &mut latest_existing,
+                    write_rls_policies,
+                    &writer_rls_scope,
+                )?;
+            }
+        }
+
+        let mut to_insert: Vec<Span> = Vec::with_capacity(candidates.len());
+        let mut kept_pii = 0u64;
+        for c in candidates {
+            if c.check_existing
+                && let Some(ref key) = c.dedup_key
+                && let Some(existing_sp) = latest_existing.get(key)
+                && !span_is_deleted(existing_sp)
+            {
+                let incoming_hash = match c.content_hash {
+                    Some(h) => h,
+                    None => canonical_otlp_span_hash(&c.sp, self.ingest_flags),
+                };
+                let existing_hash = canonical_otlp_span_hash(existing_sp, self.ingest_flags);
+                if incoming_hash == existing_hash {
+                    continue;
+                }
+            }
+            kept_pii += c.pii_cnt;
+            to_insert.push(c.sp);
+        }
+
+        if to_insert.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ingest_spans_internal_with_pii(to_insert, SpanWriteSource::Append, Some(kept_pii))
+    }
+
     pub(crate) fn resolve_span_write_rls_policies(&self, role: Option<&str>) -> Result<Vec<RlsPolicy>> {
         let Some(role_name) = role else {
             return Ok(Vec::new());
@@ -28694,6 +29245,40 @@ impl TrajectDb {
             .collect())
     }
 
+    /// Acquire the LWW span import serialization lock so active-active WAN replication can
+    /// drain staged local writes and apply winning peer updates in strict commit order.
+    pub(crate) fn lock_dedup_import(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.dedup_import_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))
+    }
+
+    /// Apply winning spans resolved by the active-active WAN conflict table while the caller
+    /// already holds `dedup_import_lock`. Keys listed in `proven_winners` won an explicit
+    /// `LwwStamp` comparison against an existing conflict-table entry and therefore supersede any
+    /// local row or tombstone even when the local row carried a higher client `_version`. Keys not
+    /// in `proven_winners` (for example after a restart when the conflict table was empty) compare
+    /// against any stored `_geo_*` stamp first and otherwise fall back to normal storage LWW so a
+    /// stale peer record never overwrites a newer local row or resurrects a deleted span.
+    ///
+    /// Returns the ingest outcome (applied `(SpanLwwKey, effective_storage_version)` pairs plus
+    /// any deferred stateless rollup publish work so callers drop locks before publishing).
+    pub(crate) fn apply_wan_winning_spans_locked(
+        &self,
+        dedup_guard: &std::sync::MutexGuard<'_, ()>,
+        spans: Vec<Span>,
+        proven_winners: &HashSet<SpanLwwKey>,
+    ) -> Result<LwwIngestOutcome> {
+        self.ingest_spans_lww_with_guard(
+            dedup_guard,
+            spans,
+            &[],
+            SpanWriteSource::Versioned,
+            Some(proven_winners),
+            None,
+        )
+    }
+
     fn ingest_spans_lww_inner(
         &self,
         spans: Vec<Span>,
@@ -28705,16 +29290,39 @@ impl TrajectDb {
 
     fn ingest_spans_lww_inner_with_repairs(
         &self,
-        mut spans: Vec<Span>,
+        spans: Vec<Span>,
         write_rls_policies: &[RlsPolicy],
         source: SpanWriteSource,
         allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
+        let guard = self.lock_dedup_import()?;
+        let out = self.ingest_spans_lww_with_guard(
+            &guard,
+            spans,
+            write_rls_policies,
+            source,
+            None,
+            allow_equal_version_replace,
+        )?;
+        drop(guard);
+        out.finish_stateless_rollup_publish(self);
+        Ok((out.live_ids, out.applied_tombstones))
+    }
+
+    fn ingest_spans_lww_with_guard(
+        &self,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+        mut spans: Vec<Span>,
+        write_rls_policies: &[RlsPolicy],
+        source: SpanWriteSource,
+        wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
+        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+    ) -> Result<LwwIngestOutcome> {
         use crate::storage::columnar_seg::ColMask;
 
         self.ensure_writable()?;
         if spans.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok(LwwIngestOutcome::empty());
         }
         // Before Phase 5a removes superseded versions from the secondary indexes.
         self.refuse_span_write_without_master_key()?;
@@ -28741,10 +29349,6 @@ impl TrajectDb {
             let refs: Vec<&RlsPolicy> = write_rls_policies.iter().collect();
             canonical_rls_scope_key(&refs)
         };
-        let _guard = self
-            .dedup_import_lock
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
         // Phase 1: Collapse duplicate `SpanLwwKey` (tenant_scope + trace_id + span_id + raw_span_id)
         // within the incoming batch in O(|batch|).
@@ -28783,12 +29387,18 @@ impl TrajectDb {
 
         if batch_winners.is_empty() {
             if always_insert.is_empty() {
-                return Ok((Vec::new(), 0));
+                return Ok(LwwIngestOutcome::empty());
             }
             let inserted = self.ingest_spans_internal(always_insert, source)?;
             #[cfg(test)]
             wan_erasure_race_tests::pause_after_lww_live_commit(self);
-            return Ok((inserted, 0));
+            return Ok(LwwIngestOutcome {
+                live_ids: inserted,
+                applied_tombstones: 0,
+                applied_versions: Vec::new(),
+                rollup_checkpoint: None,
+                late_publish: false,
+            });
         }
 
         // True Stateless S3 Server Mode: bypass local WAL and local disk memtable completely!
@@ -28798,6 +29408,8 @@ impl TrajectDb {
             let mut spans_to_commit: Vec<Span> = always_insert;
             let mut live_ids: Vec<(TraceId, SpanId)> = Vec::new();
             let mut tombstones_to_record: Vec<(SpanLwwKey, u64)> = Vec::new();
+            let mut resurrected_live_keys: Vec<SpanLwwKey> = Vec::new();
+            let mut applied_versions: Vec<(SpanLwwKey, u64)> = Vec::new();
             let existing_tombstones: HashMap<SpanLwwKey, u64> = self
                 .inner
                 .read()
@@ -28828,26 +29440,47 @@ impl TrajectDb {
                     continue;
                 };
                 let key = sp.lww_key();
-                let &(in_ver, in_del, _) = batch_winners.get(&key).unwrap();
+                let &(mut in_ver, in_del, _) = batch_winners.get(&key).unwrap();
                 if sp.start_ns == 0 {
                     sp.start_ns = now_unix_nanos();
                 }
                 if sp.end_ns < sp.start_ns {
                     sp.end_ns = sp.start_ns;
                 }
+                let is_proven_winner =
+                    wan_proven_winners.is_some_and(|set| set.contains(&key));
+                if is_proven_winner
+                    && let Some(&t_ver) = existing_tombstones.get(&key)
+                    && in_ver <= t_ver
+                {
+                    let bumped = t_ver.saturating_add(1).min(i64::MAX as u64);
+                    in_ver = bumped.max(in_ver);
+                    sp.attributes.insert(
+                        "_version".into(),
+                        JsonValue::Int(in_ver.min(i64::MAX as u64) as i64),
+                    );
+                    sp.attributes.remove("_peerdb_version");
+                }
                 if in_del {
-                    if existing_tombstones
-                        .get(&key)
-                        .is_none_or(|&t_ver| in_ver >= t_ver)
+                    if is_proven_winner
+                        || existing_tombstones
+                            .get(&key)
+                            .is_none_or(|&t_ver| in_ver >= t_ver)
                     {
+                        applied_versions.push((key.clone(), in_ver));
                         tombstones_to_record.push((key, in_ver));
                         // Commit the tombstone row durably into S3 `.tseg`!
                         spans_to_commit.push(sp);
                     }
-                } else if existing_tombstones
-                    .get(&key)
-                    .is_none_or(|&t_ver| in_ver > t_ver)
+                } else if is_proven_winner
+                    || existing_tombstones
+                        .get(&key)
+                        .is_none_or(|&t_ver| in_ver > t_ver)
                 {
+                    if existing_tombstones.contains_key(&key) {
+                        resurrected_live_keys.push(key.clone());
+                    }
+                    applied_versions.push((key, in_ver));
                     live_ids.push((sp.trace_id, sp.span_id));
                     spans_to_commit.push(sp);
                 }
@@ -29002,9 +29635,12 @@ impl TrajectDb {
                 }
             }
             let applied_tombstones = tombstones_to_record.len();
-            if !tombstones_to_record.is_empty()
+            if (!tombstones_to_record.is_empty() || !resurrected_live_keys.is_empty())
                 && let Ok(mut db) = self.inner.write()
             {
+                for k in resurrected_live_keys {
+                    db.lww_tombstones.remove(&k);
+                }
                 for (k, v) in tombstones_to_record {
                     db.lww_tombstones
                         .entry(k)
@@ -29012,18 +29648,13 @@ impl TrajectDb {
                         .or_insert(v);
                 }
             }
-            // A checkpoint excludes span writers, so it runs after this batch's guards drop.
-            // The batch is fully applied, so other LWW writers need not wait for the upload.
-            if let Some(covered) = rollup_checkpoint {
-                drop(_guard);
-                if !self.publish_stateless_rollup_checkpoint() && !covered {
-                    self.publish_stateless_rollup_snapshot();
-                }
-            } else if late_publish {
-                drop(_guard);
-                self.publish_stateless_rollup_snapshot();
-            }
-            return Ok((live_ids, applied_tombstones));
+            return Ok(LwwIngestOutcome {
+                live_ids,
+                applied_tombstones,
+                applied_versions,
+                rollup_checkpoint,
+                late_publish,
+            });
         }
 
         struct ExistingSpanState {
@@ -29032,6 +29663,7 @@ impl TrajectDb {
             in_memtable: bool,
             local_seg_rows: Vec<(u64, u32)>,
             cold_seg_ids: HashSet<u64>,
+            stored_stamp: Option<crate::cluster::geo_replication::LwwStamp>,
         }
 
         // Fast `(TraceId, SpanId)` index for Bloom & columnar projected-ID pre-filtering.
@@ -29113,6 +29745,7 @@ impl TrajectDb {
                             in_memtable: false,
                             local_seg_rows: Vec::new(),
                             cold_seg_ids: HashSet::new(),
+                            stored_stamp: None,
                         },
                     );
                 }
@@ -29129,19 +29762,33 @@ impl TrajectDb {
                 if batch_winners.contains_key(&key) {
                     let e_ver = span_lww_version(sp);
                     let e_del = span_is_deleted(sp);
+                    let e_stamp = if wan_proven_winners.is_some() {
+                        crate::cluster::geo_replication::stored_span_stamp(sp)
+                    } else {
+                        None
+                    };
                     let entry = existing_state.entry(key).or_insert_with(|| ExistingSpanState {
                         max_ver: 0,
                         is_tombstoned_only: e_del,
                         in_memtable: false,
                         local_seg_rows: Vec::new(),
                         cold_seg_ids: HashSet::new(),
+                        stored_stamp: None,
                     });
                     entry.in_memtable = true;
                     if e_ver > entry.max_ver {
                         entry.max_ver = e_ver;
                         entry.is_tombstoned_only = e_del;
-                    } else if e_ver == entry.max_ver && !e_del {
-                        entry.is_tombstoned_only = false;
+                        entry.stored_stamp = e_stamp;
+                    } else if e_ver == entry.max_ver {
+                        if !e_del {
+                            entry.is_tombstoned_only = false;
+                        }
+                        if let Some(st) = e_stamp
+                            && entry.stored_stamp.as_ref().is_none_or(|cur| &st > cur)
+                        {
+                            entry.stored_stamp = Some(st);
+                        }
                     }
                 }
             }
@@ -29215,18 +29862,32 @@ impl TrajectDb {
                 }
                 let e_ver = span_lww_version(&sp);
                 let e_del = span_is_deleted(&sp);
+                let e_stamp = if wan_proven_winners.is_some() {
+                    crate::cluster::geo_replication::stored_span_stamp(&sp)
+                } else {
+                    None
+                };
                 let entry = existing_state.entry(key).or_insert_with(|| ExistingSpanState {
                     max_ver: 0,
                     is_tombstoned_only: e_del,
                     in_memtable: false,
                     local_seg_rows: Vec::new(),
                     cold_seg_ids: HashSet::new(),
+                    stored_stamp: None,
                 });
                 if e_ver > entry.max_ver {
                     entry.max_ver = e_ver;
                     entry.is_tombstoned_only = e_del;
-                } else if e_ver == entry.max_ver && !e_del {
-                    entry.is_tombstoned_only = false;
+                    entry.stored_stamp = e_stamp;
+                } else if e_ver == entry.max_ver {
+                    if !e_del {
+                        entry.is_tombstoned_only = false;
+                    }
+                    if let Some(st) = e_stamp
+                        && entry.stored_stamp.as_ref().is_none_or(|cur| &st > cur)
+                    {
+                        entry.stored_stamp = Some(st);
+                    }
                 }
                 if is_cold {
                     entry.cold_seg_ids.insert(seg_id);
@@ -29246,15 +29907,17 @@ impl TrajectDb {
         let mut memtable_live_update_keys: HashMap<SpanLwwKey, u64> = HashMap::new();
         let mut memtable_tombstone_keys: HashMap<SpanLwwKey, u64> = HashMap::new();
         let mut applied_tombstone_count = 0usize;
+        let mut applied_versions: Vec<(SpanLwwKey, u64)> = Vec::new();
 
         for sp_opt in batch_order {
-            let Some(sp) = sp_opt else {
+            let Some(mut sp) = sp_opt else {
                 continue;
             };
             let key = sp.lww_key();
-            let &(in_ver, in_del, _) = batch_winners.get(&key).unwrap();
+            let &(mut in_ver, in_del, _) = batch_winners.get(&key).unwrap();
             match existing_state.get(&key) {
                 None => {
+                    applied_versions.push((key.clone(), in_ver));
                     if in_del {
                         // Out-of-order or pending-cold-only tombstone: record watermark AND keep a
                         // compact tombstone copy. Phase 5b writes it to the WAL (TRA-426) and, when
@@ -29268,8 +29931,38 @@ impl TrajectDb {
                     }
                 }
                 Some(ex) => {
+                    // Check any `_geo_*` stamp on the highest-version stored row FIRST (even when
+                    // `proven` contains the key) so a stale peer record can never supersede a
+                    // newer peer winner already persisted on disk. Only when the highest-version
+                    // stored row has no `_geo_*` stamp (for example a local write or tombstone)
+                    // fall back to `proven` (an explicit conflict-table win in this process), and
+                    // otherwise use normal storage LWW.
+                    let force_override = if let Some(proven) = wan_proven_winners {
+                        if let (Some(ex_stamp), Some(in_stamp)) = (
+                            ex.stored_stamp.as_ref(),
+                            crate::cluster::geo_replication::stored_span_stamp(&sp),
+                        ) {
+                            if in_stamp <= *ex_stamp {
+                                continue;
+                            }
+                            true
+                        } else {
+                            proven.contains(&key)
+                        }
+                    } else {
+                        false
+                    };
+                    if force_override && in_ver <= ex.max_ver {
+                        let bumped = ex.max_ver.saturating_add(1).min(i64::MAX as u64);
+                        in_ver = bumped.max(in_ver);
+                        sp.attributes.insert(
+                            "_version".into(),
+                            JsonValue::Int(in_ver.min(i64::MAX as u64) as i64),
+                        );
+                        sp.attributes.remove("_peerdb_version");
+                    }
                     if in_del {
-                        if in_ver < ex.max_ver {
+                        if !force_override && in_ver < ex.max_ver {
                             // Stale tombstone behind a newer live or deleted version -> ignore.
                             continue;
                         }
@@ -29284,6 +29977,7 @@ impl TrajectDb {
                             // and no detached pending cold segments -> safe to skip (`[T0-3]`).
                             continue;
                         }
+                        applied_versions.push((key.clone(), in_ver));
                         applied_tombstone_count += 1;
                         tombstone_spans_by_key.insert(key.clone(), sp.compact_tombstone_copy());
                         tombstones_to_apply.insert(key.clone(), in_ver);
@@ -29297,13 +29991,16 @@ impl TrajectDb {
                             cold_delete_keys.entry(seg_id).or_default().insert(key.clone());
                         }
                     } else if in_ver > ex.max_ver
+                        || force_override
                         || (in_ver == ex.max_ver
                             && !ex.is_tombstoned_only
                             && allow_equal_version_replace
                                 .is_some_and(|keys| keys.contains(&key)))
                     {
                         // Strictly newer live update (or resurrection over an older tombstone),
-                        // or an equal-version repair of an earlier empty-payload edge span.
+                        // WAN proven winner, or equal-version repair of an earlier empty-payload
+                        // edge span.
+                        applied_versions.push((key.clone(), in_ver));
                         live_to_insert.push(sp);
                         live_updates_to_prune.insert(key.clone(), in_ver);
                         if ex.in_memtable {
@@ -29635,7 +30332,15 @@ impl TrajectDb {
                 // below also makes this call's Phase 5a frames durable, so fsync dirty local
                 // Merkle files first, whatever `WriteAheadLog::will_sync_on_batch` reports.
                 let logged = match db.merkle.flush_local_batch(true) {
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        if matches!(
+                            e,
+                            DbError::Io(_) | DbError::Storage(_) | DbError::StorageFull(_)
+                        ) {
+                            db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e)
+                    }
                     Ok(()) => db
                         .wal
                         .append_batch(WalRecordType::Span, &encoded_tombs)
@@ -29875,7 +30580,13 @@ impl TrajectDb {
             }
         }
 
-        Ok((inserted_ids, applied_tombstone_count))
+        Ok(LwwIngestOutcome {
+            live_ids: inserted_ids,
+            applied_tombstones: applied_tombstone_count,
+            applied_versions,
+            rollup_checkpoint: None,
+            late_publish: false,
+        })
     }
 
     /// Feed winning LWW tombstones that storage now honours to incremental span MVs and
@@ -45900,11 +46611,67 @@ impl TrajectDb {
     // ── Cross-Region Geo-Residency Registry & Fail-Closed Write Enforcement ───────────────────
 
     #[inline]
-    fn geo_residency_enforcement_active(&self) -> bool {
+    pub(crate) fn geo_route_gate_enabled(&self) -> bool {
+        crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn geo_residency_enforcement_active(&self) -> bool {
+        let legacy_disk_backed = !self.geo_route_gate_enabled()
+            && self.geo_residency_disk_backed.load(Ordering::Acquire);
         self.local_region.is_some()
             && (self.has_geo_policies.load(Ordering::Acquire)
                 || self.geo_default_deny.load(Ordering::Acquire)
-                || self.geo_residency_disk_backed.load(Ordering::Acquire))
+                || legacy_disk_backed)
+    }
+
+    /// Mirror inbound WAN replication residency rejections into the database's residency
+    /// registry (so status endpoints and audit chains report them) and emit one durable deny
+    /// audit record per distinct blocked tenant in the batch.
+    pub(crate) fn record_wan_residency_violations(
+        &self,
+        source_region: &RegionId,
+        target_region: &RegionId,
+        batch_seq: u64,
+        violations: &[(crate::cluster::geo_replication::GeoOperation, String, String, String)],
+    ) {
+        if violations.is_empty() {
+            return;
+        }
+        if let Ok(reg) = self.geo_residency.read() {
+            for (op, tenant, policy_mode, reason) in violations {
+                reg.record_violation_inner(
+                    *op,
+                    tenant,
+                    Some(source_region.clone()),
+                    target_region,
+                    policy_mode,
+                    reason,
+                    false,
+                );
+            }
+            if self.geo_residency_disk_backed.load(Ordering::Acquire) {
+                let _ = reg.save();
+            }
+        }
+        let mut per_tenant_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, tenant, _, _) in violations {
+            *per_tenant_counts.entry(tenant.as_str()).or_insert(0) += 1;
+        }
+        for (tenant, count) in per_tenant_counts {
+            let _ = self.audit_logger.log_event(
+                "wan_replication",
+                "peer",
+                tenant,
+                "geo.residency.replicate",
+                format!(
+                    "src={source_region} dst={target_region} batch_seq={batch_seq} blocked_records={count}"
+                ),
+                "deny",
+            );
+        }
     }
 
     fn configured_oidc_tenant_col(&self) -> Option<String> {
@@ -46005,7 +46772,16 @@ impl TrajectDb {
         self.enforce_geo_residency_for_tenants(&tenants)
     }
 
-    fn enforce_geo_residency_for_memory(&self, mem: &MemoryRecord) -> Result<()> {
+    pub(crate) fn enforce_geo_residency_for_memory(&self, mem: &MemoryRecord) -> Result<()> {
+        let allow_trace_cache = !(self.geo_route_gate_enabled() && Self::is_in_replicated_apply());
+        self.enforce_geo_residency_for_memory_with_cache(mem, allow_trace_cache)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_memory_with_cache(
+        &self,
+        mem: &MemoryRecord,
+        allow_trace_cache: bool,
+    ) -> Result<()> {
         if !self.geo_residency_enforcement_active() {
             return Ok(());
         }
@@ -46019,6 +46795,7 @@ impl TrajectDb {
             tenants.push(mem.user_id.trim().to_ascii_lowercase());
         }
         if tenants.is_empty()
+            && allow_trace_cache
             && let Some(ref tid) = mem.source_trace_id
             && let Some(t) = self.lookup_cached_trace_tenant(tid)
         {
@@ -46028,6 +46805,52 @@ impl TrajectDb {
             tenants.push(String::new());
         }
         self.enforce_geo_residency_for_tenants(&tenants)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_edge_sync_memories(
+        &self,
+        memories: &[MemoryRecord],
+        batch_spans: &[Span],
+    ) -> Result<()> {
+        if memories.is_empty() || !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let oidc_col = self.configured_oidc_tenant_col();
+        let batch_hints = collect_span_training_hints(batch_spans);
+        for mem in memories {
+            let mut tenants = Vec::new();
+            extract_geo_tenants_from_map(&mem.attributes, oidc_col.as_deref(), &mut tenants);
+            if tenants.is_empty()
+                && oidc_col.as_deref() == Some("user_id")
+                && !mem.user_id.trim().is_empty()
+            {
+                tenants.push(mem.user_id.trim().to_ascii_lowercase());
+            }
+            if tenants.is_empty()
+                && let Some(ref tid) = mem.source_trace_id
+            {
+                let mut resolved: Option<Option<String>> = self
+                    .trace_tenant_cache
+                    .read()
+                    .ok()
+                    .and_then(|c| c.get(tid).cloned());
+                if let Some(batch_entry) = batch_hints.trace_tenants.get(tid) {
+                    match (&resolved, batch_entry) {
+                        (None, Some(t)) => resolved = Some(Some(t.clone())),
+                        (Some(Some(prev)), Some(t)) if prev.eq_ignore_ascii_case(t) => {}
+                        _ => resolved = Some(None),
+                    }
+                }
+                if let Some(Some(t)) = resolved {
+                    tenants.push(t);
+                }
+            }
+            if tenants.is_empty() {
+                tenants.push(String::new());
+            }
+            self.enforce_geo_residency_for_tenants(&tenants)?;
+        }
+        Ok(())
     }
 
     /// Fail-closed write enforcement called BEFORE mutating WAL/memtable/LWW state:
@@ -46107,8 +46930,15 @@ impl TrajectDb {
             reg.set_default_deny_unregistered(self.geo_default_deny.load(Ordering::Acquire))?;
             self.geo_residency_disk_backed.store(true, Ordering::Release);
         }
-        reg.upsert_policy(policy.clone())?;
-        self.has_geo_policies.store(true, Ordering::Release);
+        let prev_has_policies = self.has_geo_policies.swap(true, Ordering::AcqRel);
+        if let Err(e) = reg.upsert_policy(policy.clone()) {
+            let any_left = reg
+                .list_policies()
+                .map(|v| !v.is_empty())
+                .unwrap_or(prev_has_policies);
+            self.has_geo_policies.store(any_left, Ordering::Release);
+            return Err(e);
+        }
         if let Some(mesh) = self.attached_wan_mesh() {
             let _ = mesh.stream().registry().upsert_policy(policy);
         }
@@ -46151,7 +46981,7 @@ impl TrajectDb {
         let _ = self.require_unlocked_tde_keyring()?;
         let reg = self
             .geo_residency
-            .read()
+            .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let canon = tenant_id.trim().to_ascii_lowercase();
         let mut removed = reg.remove_policy(&canon)?;
@@ -46205,17 +47035,15 @@ impl TrajectDb {
         Ok(())
     }
 
+    /// Detach any currently attached [`WanReplicationMesh`], returning it so the caller can shut
+    /// it down cleanly without retaining a reference cycle to this database handle.
+    pub fn detach_wan_mesh(&self) -> Option<Arc<WanReplicationMesh>> {
+        self.wan_mesh.write().ok().and_then(|mut g| g.take())
+    }
+
     /// Return the currently attached [`WanReplicationMesh`], if WAN replication is active.
     pub fn attached_wan_mesh(&self) -> Option<Arc<WanReplicationMesh>> {
         self.wan_mesh.read().ok().and_then(|g| g.clone())
-    }
-
-    /// Detach any attached [`WanReplicationMesh`], breaking the `TrajectDb <-> WanReplicationMesh`
-    /// reference cycle so both the database lock and WAN listener shut down cleanly.
-    pub fn detach_wan_mesh(&self) {
-        if let Ok(mut g) = self.wan_mesh.write() {
-            *g = None;
-        }
     }
 
     pub fn geo_replication_status(&self) -> Result<JsonValue> {
@@ -46679,6 +47507,72 @@ impl TrajectDb {
         }
         let lake_cat = self.external_lake_catalog.read().ok().map(|g| Arc::clone(&*g));
         stmt_uses_v111_external_or_rollup(stmt, lake_cat.as_deref())
+    }
+}
+
+/// Merge body-named metadata fields from `incoming` into an existing stored `MediaTrack` header,
+/// preserving stored metadata (such as `attributes` and `user_id`) for any omitted fields.
+/// Shared by both `save_media_track` and the Multi-Raft leader geo-residency pre-check so both
+/// paths evaluate the exact same merged header.
+pub(crate) fn merge_media_track_update(
+    mut current: MediaTrack,
+    incoming: MediaTrack,
+    fields: &JsonValue,
+) -> MediaTrack {
+    macro_rules! update_fields {
+        ($($field:ident),+ $(,)?) => {
+            $(if fields.get(stringify!($field)).is_some() {
+                current.$field = incoming.$field;
+            })+
+        };
+    }
+    update_fields!(
+        trace_id,
+        session_id,
+        user_id,
+        track_name,
+        modality,
+        codec,
+        sample_rate_hz,
+        channels,
+        width,
+        height,
+        fps,
+        start_ns,
+        attributes,
+    );
+    current
+}
+
+/// Return value of [`TrajectDb::ingest_spans_lww_with_guard`] carrying committed IDs, applied
+/// tombstone counts, per-key effective storage versions, and deferred stateless rollup publish work.
+pub(crate) struct LwwIngestOutcome {
+    live_ids: Vec<(TraceId, SpanId)>,
+    applied_tombstones: usize,
+    pub(crate) applied_versions: Vec<(SpanLwwKey, u64)>,
+    rollup_checkpoint: Option<bool>,
+    late_publish: bool,
+}
+
+impl LwwIngestOutcome {
+    fn empty() -> Self {
+        Self {
+            live_ids: Vec::new(),
+            applied_tombstones: 0,
+            applied_versions: Vec::new(),
+            rollup_checkpoint: None,
+            late_publish: false,
+        }
+    }
+
+    pub(crate) fn finish_stateless_rollup_publish(&self, db: &TrajectDb) {
+        if let Some(covered) = self.rollup_checkpoint {
+            if !db.publish_stateless_rollup_checkpoint() && !covered {
+                db.publish_stateless_rollup_snapshot();
+            }
+        } else if self.late_publish {
+            db.publish_stateless_rollup_snapshot();
+        }
     }
 }
 

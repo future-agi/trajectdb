@@ -5894,6 +5894,25 @@ fn classify_local_http_write_response(
                     body_str.as_deref().unwrap_or("")
                 )));
             }
+            "geo_residency_violation"
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                ) =>
+            {
+                // Geo-residency refusals depend on node-local residency policy (not ordered by the
+                // Raft log). On any non-proposing replica (follower), return a fixed Storage-class
+                // error containing no caller-controlled body text so `from_apply_error` ALWAYS
+                // halts apply (even if caller-supplied JSON-RPC `id` or `tenant_id` echoes strings
+                // like `"cross-tenant "` or `"belongs to another tenant"`). On the proposing
+                // leader, record and return the original client refusal reply unchanged.
+                if !is_locally_proposed {
+                    return Err(DbError::Storage(format!(
+                        "Multi-Raft LocalHttpWrite {method} {path} refused by node-local geo residency policy (geo_residency_violation, HTTP {})",
+                        resp.status
+                    )));
+                }
+                return Ok(());
+            }
             "not_found" if !is_locally_proposed => {
                 return Err(DbError::NotFound(format!(
                     "Multi-Raft follower LocalHttpWrite {method} {path} failed with error class 'not_found' (HTTP {}): {}",
@@ -11707,6 +11726,10 @@ impl ShardRaftGroup {
         // leadership check, so a follower still answers `NotLeader`. Committing it would make
         // every replica fail it at apply, and that failure halts apply instead of being recorded.
         let mut writes_spans = false;
+        // Apply level under which leader geo-residency pre-checks ran; verified against
+        // `stamp_level` under the runtime lock before appending so a concurrent apply-level
+        // adoption cannot stamp level 2 onto an entry pre-checked at level 1.
+        let mut geo_pre_checked_level: Option<u32> = None;
         let mut http_idemp_key: Option<String> = None;
         // Apply level assumed by a level-sensitive pre-check (score RLS strictness or KMS SHRED).
         // Checked under the runtime lock against `rt.effective_apply_level()` before appending so
@@ -11813,7 +11836,17 @@ impl ShardRaftGroup {
                 let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
                 writes_spans = !spans.is_empty();
                 if self.db.is_pii_redaction_enabled() {
-                    self.db.enforce_geo_residency_for_spans(&spans)?;
+                    let propose_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    geo_pre_checked_level = Some(propose_level);
+                    {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                        self.db.enforce_geo_residency_for_spans(&spans)?;
+                    }
                     let mut redacted_any = false;
                     for sp in &mut spans {
                         if crate::model::pii::redact_span_pii(sp) > 0 {
@@ -12073,6 +12106,27 @@ impl ShardRaftGroup {
                         _ => DbError::InvalidArgument(msg),
                     })?;
                     pre_check_apply_level = Some(edge_level);
+                }
+                // At apply level 2+, enforce deterministic (cache-free) geo-residency checks for
+                // structured write routes on the leader BEFORE appending `ApplyLocalHttpWrite` to
+                // the Raft log, so disallowed writes are refused without entering the log while
+                // any node-local policy drift on a committed entry still halts followers loudly.
+                {
+                    let propose_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    geo_pre_checked_level = Some(propose_level);
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                    crate::server::routes::pre_check_local_http_write_geo_residency(
+                        &self.db,
+                        auth_req.method.as_str(),
+                        auth_req.path.as_str(),
+                        &auth_req.body,
+                        &verified,
+                    )?;
                 }
                 // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
                 // apply path keeps the legacy coercion for every replica.
@@ -12478,6 +12532,14 @@ impl ShardRaftGroup {
             // stamped compaction op. Also mark the owner the leader resolved, after its capability
             // check passed above. An owned entry keeps the strict value stamp like any other entry.
             let stamp_level = rt.effective_apply_level();
+            if let Some(checked_level) = geo_pre_checked_level
+                && checked_level < stamp_level
+            {
+                return Err(DbError::Conflict(format!(
+                    "shard {} apply level advanced from {checked_level} to {stamp_level} during proposal; retry write",
+                    self.shard_id
+                )));
+            }
             if let Some(checked_level) = pre_check_apply_level
                 && checked_level != stamp_level
             {
