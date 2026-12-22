@@ -5127,6 +5127,25 @@ fn check_dml_table_and_rls(
     check_table_and_rls(db, active_role, table_name, true)
 }
 
+fn is_builtin_span_table_alias(name: &str) -> bool {
+    matches!(
+        name,
+        "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2"
+    )
+}
+
+fn is_builtin_score_table_alias(name: &str) -> bool {
+    matches!(
+        name,
+        "scores"
+            | "eval_results"
+            | "annotations"
+            | "tracer_eval_logger"
+            | "tracer_eval_logger_v2"
+            | "model_hub_score"
+    )
+}
+
 fn check_table_and_rls(
     db: &TrajectDb,
     active_role: Option<&str>,
@@ -5150,7 +5169,25 @@ fn check_table_and_rls(
         return Ok(Vec::new());
     }
     let allowed = if write {
-        role.allows_write(&table_lower)
+        if is_builtin_span_table_alias(&table_lower) {
+            role.allows_write_aliases(&[
+                "spans",
+                "observations",
+                "tracer_observation_span",
+                "tracer_observation_span_v2",
+            ])
+        } else if is_builtin_score_table_alias(&table_lower) {
+            role.allows_write_aliases(&[
+                "scores",
+                "eval_results",
+                "annotations",
+                "tracer_eval_logger",
+                "tracer_eval_logger_v2",
+                "model_hub_score",
+            ])
+        } else {
+            role.allows_write(&table_lower)
+        }
     } else {
         role.allows_table(&table_lower)
     };
@@ -5170,7 +5207,13 @@ fn check_table_and_rls(
         } else {
             p.role_name == role_name
         };
-        if role_matches && (p.table_name == table_lower || p.table_name == "*") {
+        let table_matches = p.table_name == table_lower
+            || p.table_name == "*"
+            || (is_builtin_span_table_alias(&table_lower)
+                && is_builtin_span_table_alias(&p.table_name))
+            || (is_builtin_score_table_alias(&table_lower)
+                && is_builtin_score_table_alias(&p.table_name));
+        if role_matches && table_matches {
             pols.push(p);
         }
     }
@@ -8533,13 +8576,9 @@ fn execute_statement_inner_body(
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
             }
-            if table.eq_ignore_ascii_case("spans")
-                || table.eq_ignore_ascii_case("observations")
-                || table.eq_ignore_ascii_case("tracer_observation_span")
-            {
+            let table_lower = table.to_ascii_lowercase();
+            if is_builtin_span_table_alias(&table_lower) {
                 let eff_branch = branch.as_deref().or(qctx.branch.as_deref());
-                let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
-                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
                 let target_cols: Vec<String> = if columns.is_empty() {
                     vec![
                         "trace_id".into(),
@@ -8554,6 +8593,7 @@ fn execute_statement_inner_body(
                 } else {
                     columns.clone()
                 };
+                let mut raw_rows = Vec::with_capacity(values.len());
                 let mut spans = Vec::with_capacity(values.len());
                 for tuple in values {
                     if tuple.len() > target_cols.len() {
@@ -8566,17 +8606,27 @@ fn execute_statement_inner_body(
                     let mut obj = BTreeMap::new();
                     for (col, expr) in target_cols.iter().zip(tuple.iter()) {
                         let val = eval_expr(expr, &empty_row, &empty_ctx);
-                        obj.insert(col.clone(), val);
+                        obj.insert(col.to_ascii_lowercase(), val);
                     }
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
                     }
-                    let span = crate::model::span::Span::from_json(&JsonValue::Object(obj))?;
+                    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                        return Err(regex_abort_error(qctx));
+                    }
+                    let row_json = JsonValue::Object(obj);
+                    let span = crate::model::span::Span::from_json(&row_json)?;
+                    raw_rows.push(row_json);
                     spans.push(span);
                 }
+                db.validate_span_json_write_scope(&raw_rows, &mut spans, active_role)?;
                 let written = if let Some(br) = eff_branch
                     && br != crate::storage::branching::MAIN_BRANCH
                 {
+                    let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                        .unwrap_or_else(|| {
+                            crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                        });
                     db.write_spans_to_branch_as_role(br, &eff_tenant, spans, active_role)?
                         .len()
                 } else {
@@ -8589,6 +8639,46 @@ fn execute_statement_inner_body(
                 return Err(DbError::InvalidArgument(format!(
                     "INSERT INTO ... BRANCH is currently supported on 'spans' (got '{table}')"
                 )));
+            }
+            if is_builtin_score_table_alias(&table_lower) {
+                let target_cols: Vec<String> = if columns.is_empty() {
+                    vec![
+                        "trace_id".into(),
+                        "span_id".into(),
+                        "name".into(),
+                        "value".into(),
+                        "string_value".into(),
+                        "rationale".into(),
+                        "scorer".into(),
+                    ]
+                } else {
+                    columns.clone()
+                };
+                let mut raw_rows = Vec::with_capacity(values.len());
+                for tuple in values {
+                    if tuple.len() > target_cols.len() {
+                        return Err(DbError::InvalidArgument(format!(
+                            "INSERT INTO {table}: row has {} values for {} columns",
+                            tuple.len(),
+                            target_cols.len()
+                        )));
+                    }
+                    let mut obj = BTreeMap::new();
+                    for (col, expr) in target_cols.iter().zip(tuple.iter()) {
+                        let val = eval_expr(expr, &empty_row, &empty_ctx);
+                        obj.insert(col.to_ascii_lowercase(), val);
+                    }
+                    if let Some(err) = empty_ctx.take_eval_error() {
+                        return Err(err);
+                    }
+                    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                        return Err(regex_abort_error(qctx));
+                    }
+                    raw_rows.push(JsonValue::Object(obj));
+                }
+                let written = db.ingest_score_json_as_role(&raw_rows, active_role)?;
+                db.bump_data_generation();
+                return Ok(ok_status_res("INSERT", written as i64, start));
             }
             if let Some(dict_def) = db
                 .dictionaries()
@@ -16389,7 +16479,10 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
     for p in &all_policies {
         let table_matches = matches!(
             p.table_name.as_str(),
-            "*" | "spans" | "observations" | "tracer_observation_span"
+            "*" | "spans"
+                | "observations"
+                | "tracer_observation_span"
+                | "tracer_observation_span_v2"
         );
         if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
             let col = p.filter_column.trim();

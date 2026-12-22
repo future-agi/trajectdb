@@ -2337,7 +2337,21 @@ struct CachedRoleInfo {
     rls_policies: Vec<RlsPolicy>,
 }
 
-const SCORE_WRITE_ALIASES: &[&str] = &["scores", "eval_results", "annotations"];
+const SPAN_WRITE_ALIASES: &[&str] = &[
+    "spans",
+    "observations",
+    "tracer_observation_span",
+    "tracer_observation_span_v2",
+];
+
+const SCORE_WRITE_ALIASES: &[&str] = &[
+    "scores",
+    "eval_results",
+    "annotations",
+    "tracer_eval_logger",
+    "tracer_eval_logger_v2",
+    "model_hub_score",
+];
 
 impl CachedRoleInfo {
     fn from_role(role: &GrantedRole, policies: Vec<RlsPolicy>, has_policies: bool) -> Self {
@@ -13488,7 +13502,7 @@ impl TrajectDb {
         if role_info.is_superuser {
             return Ok(());
         }
-        if !role_info.grants.allows_write_aliases(&["spans", "observations"]) {
+        if !role_info.grants.allows_write_aliases(SPAN_WRITE_ALIASES) {
             return Err(DbError::PermissionDenied(format!(
                 "role '{}' is not granted access to table 'spans'",
                 role_info.role_name
@@ -13500,7 +13514,10 @@ impl TrajectDb {
             .filter(|p| {
                 matches!(
                     p.table_name.as_str(),
-                    "*" | "spans" | "observations" | "tracer_observation_span"
+                    "*" | "spans"
+                        | "observations"
+                        | "tracer_observation_span"
+                        | "tracer_observation_span_v2"
                 )
             })
             .collect();
@@ -13676,7 +13693,10 @@ impl TrajectDb {
             );
             let is_span_tbl = matches!(
                 tbl,
-                "*" | "spans" | "observations" | "tracer_observation_span"
+                "*" | "spans"
+                    | "observations"
+                    | "tracer_observation_span"
+                    | "tracer_observation_span_v2"
             );
             if is_score_tbl && is_direct_score_column(&col_low) {
                 direct_score_policies.push(pol);
@@ -13878,6 +13898,69 @@ impl TrajectDb {
         Ok(())
     }
 
+    /// Validate tenant RLS write scope on raw JSON span rows (checking top-level columns as well
+    /// as nested `attributes`, `attrs_*`, `metadata`, `resource_attrs`, and `attributes_extra`
+    /// objects or JSON-encoded strings) AND run [`TrajectDb::validate_span_write_scope`] on the
+    /// final merged spans.
+    pub fn validate_span_json_write_scope(
+        &self,
+        rows: &[JsonValue],
+        spans: &mut [Span],
+        role: Option<&str>,
+    ) -> Result<()> {
+        if let Some(role_name) = role {
+            let role_info = self.lookup_cached_role_by_name(role_name)?.ok_or_else(|| {
+                DbError::PermissionDenied(format!(
+                    "cross-tenant span write rejected: unknown role '{role_name}'"
+                ))
+            })?;
+            if !role_info.is_superuser {
+                if !role_info.grants.allows_write_aliases(SPAN_WRITE_ALIASES) {
+                    return Err(DbError::PermissionDenied(format!(
+                        "role '{}' is not granted access to table 'spans'",
+                        role_info.role_name
+                    )));
+                }
+                let policies: Vec<&RlsPolicy> = role_info
+                    .rls_policies
+                    .iter()
+                    .filter(|p| {
+                        matches!(
+                            p.table_name.as_str(),
+                            "*" | "spans"
+                                | "observations"
+                                | "tracer_observation_span"
+                                | "tracer_observation_span_v2"
+                        )
+                    })
+                    .collect();
+                if !policies.is_empty() {
+                    for row in rows {
+                        check_json_row_scope_against_policies(
+                            row,
+                            &policies,
+                            &role_info.role_name,
+                            "span",
+                        )?;
+                    }
+                }
+            }
+        }
+        self.validate_span_write_scope(spans, role)
+    }
+
+    pub(crate) fn validate_span_raw_json_row_with_policies(
+        row: &JsonValue,
+        policies: &[RlsPolicy],
+        role_name: &str,
+    ) -> Result<()> {
+        if policies.is_empty() {
+            return Ok(());
+        }
+        let policy_refs: Vec<&RlsPolicy> = policies.iter().collect();
+        check_json_row_scope_against_policies(row, &policy_refs, role_name, "span")
+    }
+
     /// Validate tenant RLS write scope on raw JSON score rows (catching explicit `project_id` /
     /// `tracer_project_id` / `org_id` / `workspace_id` / `user_id` / `session_id` tags even before
     /// target spans are ingested!) AND run [`TrajectDb::validate_score_write_scope`] on parsed `scores`.
@@ -13909,25 +13992,18 @@ impl TrajectDb {
                                 | "spans"
                                 | "observations"
                                 | "tracer_observation_span"
+                                | "tracer_observation_span_v2"
                         )
                     })
                     .collect();
-                for row in rows {
-                    for pol in &policies {
-                        let col_low = pol.filter_column.trim().to_ascii_lowercase();
-                        if let Some(actual) =
-                            extract_json_score_scope_value(row, &pol.filter_column, &col_low)
-                            && actual != pol.filter_value
-                        {
-                            return Err(DbError::PermissionDenied(format!(
-                                "cross-tenant score write rejected: {}='{}' violates policy '{}={}' for role '{}'",
-                                pol.filter_column,
-                                actual,
-                                pol.filter_column,
-                                pol.filter_value,
-                                role_info.role_name
-                            )));
-                        }
+                if !policies.is_empty() {
+                    for row in rows {
+                        check_json_row_scope_against_policies(
+                            row,
+                            &policies,
+                            &role_info.role_name,
+                            "score",
+                        )?;
                     }
                 }
             }
@@ -30656,7 +30732,7 @@ impl TrajectDb {
         self.ingest_spans_internal_with_pii(to_insert, SpanWriteSource::Append, Some(kept_pii))
     }
 
-    fn resolve_span_write_rls_policies(&self, role: Option<&str>) -> Result<Vec<RlsPolicy>> {
+    pub(crate) fn resolve_span_write_rls_policies(&self, role: Option<&str>) -> Result<Vec<RlsPolicy>> {
         let Some(role_name) = role else {
             return Ok(Vec::new());
         };
@@ -30674,7 +30750,10 @@ impl TrajectDb {
             .filter(|p| {
                 matches!(
                     p.table_name.as_str(),
-                    "*" | "spans" | "observations" | "tracer_observation_span"
+                    "*" | "spans"
+                        | "observations"
+                        | "tracer_observation_span"
+                        | "tracer_observation_span_v2"
                 )
             })
             .cloned()
@@ -34241,23 +34320,117 @@ fn extract_score_rationale_meta_value(
     json_obj_lookup_scope_value(obj, raw_col, col_low)
 }
 
-fn extract_json_score_scope_value(
-    row: &JsonValue,
-    raw_col: &str,
-    col_low: &str,
-) -> Option<String> {
-    let obj = row.as_object()?;
-    if let Some(v) = json_obj_lookup_scope_value(obj, raw_col, col_low) {
-        return Some(v);
+fn scope_key_aliases(col_low: &str) -> &'static [&'static str] {
+    match col_low {
+        "project_id" => &["project_id", "tracer_project_id"],
+        "org_id" => &["org_id", "organization_id"],
+        "session_id" => &["session_id", "trace_session_id"],
+        "user_id" => &["user_id", "end_user_id"],
+        "experiment_id" => &["experiment_id", "dataset_run_id"],
+        "dataset_item_id" => &["dataset_item_id", "dataset_row_id"],
+        "evaluator_version" | "annotator" => &["evaluator_version", "annotator_id", "annotator"],
+        _ => &[],
     }
-    for nested_key in ["metadata", "attributes"] {
-        if let Some(nested) = obj.get(nested_key).and_then(|v| v.as_object())
-            && let Some(v) = json_obj_lookup_scope_value(nested, raw_col, col_low)
+}
+
+fn json_scope_value_str(v: &JsonValue) -> Option<String> {
+    match v {
+        JsonValue::Null => None,
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        other => Some(other.to_canonical_string()),
+    }
+}
+
+fn check_json_obj_scope_matches(
+    obj: &std::collections::BTreeMap<String, JsonValue>,
+    col_low: &str,
+    expected: &str,
+) -> std::result::Result<(), String> {
+    let aliases = scope_key_aliases(col_low);
+    for (k, val) in obj {
+        if (k.eq_ignore_ascii_case(col_low) || aliases.iter().any(|a| k.eq_ignore_ascii_case(a)))
+            && let Some(actual) = json_scope_value_str(val)
+            && actual != expected
         {
-            return Some(v);
+            return Err(actual);
         }
     }
-    None
+    Ok(())
+}
+
+fn check_json_row_scope_against_policies(
+    row: &JsonValue,
+    policies: &[&RlsPolicy],
+    role_name: &str,
+    entity_label: &str,
+) -> Result<()> {
+    let Some(obj) = row.as_object() else {
+        return Ok(());
+    };
+    const NESTED_ATTR_CONTAINERS: [&str; 7] = [
+        "attributes",
+        "attrs_string",
+        "attrs_number",
+        "attrs_bool",
+        "attributes_extra",
+        "resource_attrs",
+        "metadata",
+    ];
+    let mut parsed_nested: Vec<std::collections::BTreeMap<String, JsonValue>> = Vec::new();
+    let mut nested_refs: Vec<&std::collections::BTreeMap<String, JsonValue>> = Vec::new();
+    for (k, v) in obj {
+        if !NESTED_ATTR_CONTAINERS
+            .iter()
+            .any(|c| k.eq_ignore_ascii_case(c))
+        {
+            continue;
+        }
+        match v {
+            JsonValue::Object(m) => nested_refs.push(m),
+            JsonValue::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.starts_with('{')
+                    && let Ok(JsonValue::Object(m)) = crate::codec::json::parse(trimmed)
+                {
+                    parsed_nested.push(m);
+                }
+            }
+            _ => {}
+        }
+    }
+    for pol in policies {
+        let col_low = pol.filter_column.trim().to_ascii_lowercase();
+        if col_low.is_empty() {
+            continue;
+        }
+        let check_err = |actual: String| {
+            DbError::PermissionDenied(format!(
+                "cross-tenant {entity_label} write rejected: {}='{}' violates policy '{}={}' for role '{}'",
+                pol.filter_column, actual, pol.filter_column, pol.filter_value, role_name
+            ))
+        };
+        if let Err(actual) = check_json_obj_scope_matches(obj, &col_low, &pol.filter_value) {
+            return Err(check_err(actual));
+        }
+        for nested in &nested_refs {
+            if let Err(actual) = check_json_obj_scope_matches(nested, &col_low, &pol.filter_value) {
+                return Err(check_err(actual));
+            }
+        }
+        for nested in &parsed_nested {
+            if let Err(actual) = check_json_obj_scope_matches(nested, &col_low, &pol.filter_value) {
+                return Err(check_err(actual));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn purge_trace_aux_in_eval_lsm(
@@ -42192,7 +42365,10 @@ impl TrajectDb {
                         .filter(|p| {
                             matches!(
                                 p.table_name.as_str(),
-                                "*" | "spans" | "observations" | "tracer_observation_span"
+                                "*" | "spans"
+                                    | "observations"
+                                    | "tracer_observation_span"
+                                    | "tracer_observation_span_v2"
                             )
                         })
                         .cloned(),

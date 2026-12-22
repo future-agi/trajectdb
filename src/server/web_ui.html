@@ -29,6 +29,7 @@
   textarea, input { width: 100%; background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
   button.primary { background: var(--accent); color: #04131c; border: none; border-radius: 8px; padding: 9px 16px; font-weight: 700; cursor: pointer; }
   button.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px; cursor: pointer; font-size: 12px; }
+  button.secondary.active { border-color: var(--accent); color: var(--accent); }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
   table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 13px; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -37,6 +38,26 @@
   .ok { color: var(--ok); } .err { color: var(--err); } .warn { color: var(--warn); }
   pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
   .pill { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 11px; background: var(--panel2); border: 1px solid var(--border); }
+  .wf-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  .wf-layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(260px, 1fr); gap: 14px; align-items: start; }
+  @media (max-width: 960px) { .wf-layout { grid-template-columns: 1fr; } }
+  .wf-list { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .wf-row { display: grid; grid-template-columns: minmax(180px, 1.3fr) minmax(120px, 1fr) 88px; gap: 8px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--border); cursor: pointer; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .wf-row:hover { background: rgba(56, 189, 248, 0.08); }
+  .wf-row.selected { background: rgba(56, 189, 248, 0.16); border-left: 3px solid var(--accent); padding-left: 7px; }
+  .wf-row.crit .wf-name { color: var(--warn); }
+  .wf-cell-name { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+  .wf-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wf-toggle { background: none; border: 1px solid var(--border); color: var(--muted); border-radius: 4px; width: 20px; height: 20px; padding: 0; cursor: pointer; flex: 0 0 auto; font-size: 11px; line-height: 1; }
+  .wf-toggle.leaf { visibility: hidden; }
+  .wf-track { position: relative; height: 10px; background: var(--panel2); border-radius: 4px; overflow: hidden; }
+  .wf-bar { position: absolute; top: 0; bottom: 0; background: var(--accent); border-radius: 4px; min-width: 2px; }
+  .wf-bar.err { background: var(--err); }
+  .wf-bar.crit { background: var(--warn); }
+  .wf-dur { text-align: right; color: var(--muted); font-size: 11px; }
+  .wf-detail { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .wf-detail h4 { margin: 0 0 8px 0; font-size: 13px; color: var(--accent); }
+  .wf-footer { padding: 10px; text-align: center; color: var(--muted); font-size: 12px; display: flex; justify-content: center; align-items: center; gap: 10px; }
 </style>
 </head>
 <body>
@@ -45,27 +66,27 @@
   <div class="row" style="margin:0">
     <span class="badge" id="engineBadge">Zero-Dependency Rust · Sharded · RL · Memory · Robotics</span>
     <span class="badge err hidden" id="authStatus" role="alert"></span>
-    <input id="apiKeyInput" type="password" placeholder="API key (session only)" autocomplete="off" aria-label="API key" oninput="persistApiKey()" style="width:190px" />
-    <button class="secondary" onclick="refreshAll()">Refresh</button>
-    <button class="secondary" onclick="compactDb()">Compact</button>
+    <input id="apiKeyInput" type="password" placeholder="API key (session only)" autocomplete="off" aria-label="API key" style="width:190px" />
+    <button id="refreshBtn" class="secondary" type="button">Refresh</button>
+    <button id="compactBtn" class="secondary" type="button">Compact</button>
   </div>
 </header>
 
 <div class="grid" id="statsGrid"></div>
 
-<div class="tabs">
-  <button class="tab active" onclick="showTab('console', this)">SQL / ATQL Console</button>
-  <button class="tab" onclick="showTab('traces', this)">Trace Waterfall &amp; Cache</button>
-  <button class="tab" onclick="showTab('diff', this)">Experiment Diff</button>
-  <button class="tab" onclick="showTab('clusters', this)">Failure Clusters &amp; Hybrid Search</button>
-  <button class="tab" onclick="showTab('connect', this)">Quick Connect (Zero-SDK / Cloud)</button>
+<div class="tabs" id="tabBar">
+  <button class="tab active" type="button" data-tab="console">SQL / ATQL Console</button>
+  <button class="tab" type="button" data-tab="traces">Trace Waterfall &amp; Cache</button>
+  <button class="tab" type="button" data-tab="diff">Experiment Diff</button>
+  <button class="tab" type="button" data-tab="clusters">Failure Clusters &amp; Hybrid Search</button>
+  <button class="tab" type="button" data-tab="connect">Quick Connect (Zero-SDK / Cloud)</button>
 </div>
 
 <div id="tab-console" class="content">
   <div class="row" style="margin:0 0 10px 0">
-    <input id="acInput" placeholder="Live Autocomplete: type a table, column, shredded attribute, or fuzzy search term (e.g. project, model, claude)..." oninput="runAutocomplete()" style="flex:1" />
-    <button class="secondary" onclick="setQ('SELECT attr_key, value_type, non_null_rows, min_num, max_num FROM attribute_catalog ORDER BY non_null_rows DESC')">Attribute Catalog</button>
-    <button class="secondary" onclick="setQ('DESCRIBE observations')">Describe Columns</button>
+    <input id="acInput" placeholder="Live Autocomplete: type a table, column, shredded attribute, or fuzzy search term (e.g. project, model, claude)..." style="flex:1" />
+    <button class="secondary" type="button" data-preset-query="SELECT attr_key, value_type, non_null_rows, min_num, max_num FROM attribute_catalog ORDER BY non_null_rows DESC">Attribute Catalog</button>
+    <button class="secondary" type="button" data-preset-query="DESCRIBE observations">Describe Columns</button>
   </div>
   <div id="acBar" class="row" style="margin:0 0 10px 0;gap:6px"></div>
   <div id="savedSearchRow" class="row" style="margin:0 0 10px 0;gap:6px;flex-wrap:wrap;align-items:center">
@@ -78,24 +99,24 @@
   </div>
   <textarea id="sqlInput" rows="4">SELECT trace_id, agent_name, experiment_id, span_count, duration_ms, cost_usd, error_count, anomalies FROM traces ORDER BY cost_usd DESC LIMIT 25</textarea>
   <div class="row">
-    <button class="primary" onclick="runQuery()">Run Query</button>
-    <button class="secondary" onclick="setQ(&quot;SELECT model, COUNT(*) AS calls, SUM(cost_usd) AS total_cost, P95(duration_ms) AS p95_ms FROM spans WHERE kind = 'LLM' GROUP BY model ORDER BY total_cost DESC&quot;)">Cost by Model</button>
-    <button class="secondary" onclick="setQ(&quot;SELECT user_id, conversation_count, trace_count, total_cost_usd, pass_rate FROM users ORDER BY total_cost_usd DESC&quot;)">Users (4-Level)</button>
-    <button class="secondary" onclick="setQ(&quot;SELECT conversation_id, user_id, trace_count, span_count, cost_usd, avg_score FROM conversations ORDER BY cost_usd DESC LIMIT 25&quot;)">Conversations</button>
-    <button class="secondary" onclick="setQ(&quot;SHOW LINEAGE&quot;)">RL Lineage</button>
-    <button class="secondary" onclick="setQ(&quot;MINE DPO PAIRS MIN_MARGIN 0.3&quot;)">Mine DPO</button>
-    <button class="secondary" onclick="setQ(&quot;MINE GRPO GROUPS MIN_STD 0.05&quot;)">Mine GRPO</button>
-    <button class="secondary" onclick="setQ(&quot;SELECT memory_id, tier, user_id, active, confidence, content FROM memories LIMIT 25&quot;)">Memories</button>
-    <button class="secondary" onclick="setQ(&quot;SELECT frame_id, embodiment_id, episode_id, step_index, vla_latency_ms, safety_interlock FROM sensor_frames LIMIT 25&quot;)">Robotics Frames</button>
-    <button class="secondary" onclick="setQ(&quot;SELECT asset_id, modality, mime_type, byte_len, transcript, storage_tier FROM media_assets LIMIT 25&quot;)">Media Assets</button>
-    <button class="secondary" onclick="setQ(&quot;SELECT action_id, action_type, x, y, target_selector, app_name, before_media_id, after_media_id FROM computer_actions LIMIT 25&quot;)">Computer Use</button>
-    <button class="secondary" onclick="setQ(&quot;SHOW TIERS&quot;)">Storage Tiers</button>
-    <button class="secondary" onclick="setQ(&quot;SHOW TABLES&quot;)">Show Tables</button>
-    <button class="secondary" onclick="setQ(&quot;SHOW QUERIES LIMIT 20&quot;)">Query Log</button>
-    <button class="secondary" onclick="setQ(&quot;SELECT trace_id, turns, total_tokens, reusable_tokens, reuse_pct, cache_busts FROM prompt_cache_stats ORDER BY cache_busts DESC&quot;)">Prompt Cache</button>
-    <button class="secondary" onclick="setQ(&quot;SELECT trace_id, agent_name, error_count, anomalies FROM traces WHERE TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash){>=2}'&quot;)">Bash Loops</button>
-    <button class="secondary" onclick="setQ(&quot;VERIFY INTEGRITY&quot;)">Verify Integrity</button>
-    <button class="secondary" onclick="setQ(&quot;STATS&quot;)">Engine Stats</button>
+    <button id="runQueryBtn" class="primary" type="button">Run Query</button>
+    <button class="secondary" type="button" data-preset-query="SELECT model, COUNT(*) AS calls, SUM(cost_usd) AS total_cost, P95(duration_ms) AS p95_ms FROM spans WHERE kind = 'LLM' GROUP BY model ORDER BY total_cost DESC">Cost by Model</button>
+    <button class="secondary" type="button" data-preset-query="SELECT user_id, conversation_count, trace_count, total_cost_usd, pass_rate FROM users ORDER BY total_cost_usd DESC">Users (4-Level)</button>
+    <button class="secondary" type="button" data-preset-query="SELECT conversation_id, user_id, trace_count, span_count, cost_usd, avg_score FROM conversations ORDER BY cost_usd DESC LIMIT 25">Conversations</button>
+    <button class="secondary" type="button" data-preset-query="SHOW LINEAGE">RL Lineage</button>
+    <button class="secondary" type="button" data-preset-query="MINE DPO PAIRS MIN_MARGIN 0.3">Mine DPO</button>
+    <button class="secondary" type="button" data-preset-query="MINE GRPO GROUPS MIN_STD 0.05">Mine GRPO</button>
+    <button class="secondary" type="button" data-preset-query="SELECT memory_id, tier, user_id, active, confidence, content FROM memories LIMIT 25">Memories</button>
+    <button class="secondary" type="button" data-preset-query="SELECT frame_id, embodiment_id, episode_id, step_index, vla_latency_ms, safety_interlock FROM sensor_frames LIMIT 25">Robotics Frames</button>
+    <button class="secondary" type="button" data-preset-query="SELECT asset_id, modality, mime_type, byte_len, transcript, storage_tier FROM media_assets LIMIT 25">Media Assets</button>
+    <button class="secondary" type="button" data-preset-query="SELECT action_id, action_type, x, y, target_selector, app_name, before_media_id, after_media_id FROM computer_actions LIMIT 25">Computer Use</button>
+    <button class="secondary" type="button" data-preset-query="SHOW TIERS">Storage Tiers</button>
+    <button class="secondary" type="button" data-preset-query="SHOW TABLES">Show Tables</button>
+    <button class="secondary" type="button" data-preset-query="SHOW QUERIES LIMIT 20">Query Log</button>
+    <button class="secondary" type="button" data-preset-query="SELECT trace_id, turns, total_tokens, reusable_tokens, reuse_pct, cache_busts FROM prompt_cache_stats ORDER BY cache_busts DESC">Prompt Cache</button>
+    <button class="secondary" type="button" data-preset-query="SELECT trace_id, agent_name, error_count, anomalies FROM traces WHERE TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash){>=2}'">Bash Loops</button>
+    <button class="secondary" type="button" data-preset-query="VERIFY INTEGRITY">Verify Integrity</button>
+    <button class="secondary" type="button" data-preset-query="STATS">Engine Stats</button>
   </div>
   <div id="queryMeta" style="margin-top:10px;color:var(--muted);font-size:12px;"></div>
   <div id="queryResult"></div>
@@ -104,9 +125,9 @@
 <div id="tab-traces" class="content hidden">
   <div class="row">
     <input id="traceIdInput" placeholder="Enter trace_id (click any trace_id in Console or paste hex)" style="flex:1" />
-    <button class="primary" onclick="inspectTrace()">Inspect Tree + Cache</button>
+    <button id="inspectTraceBtn" class="primary" type="button">Inspect Tree + Cache</button>
     <input id="replayStepInput" type="number" value="2" style="width:90px" />
-    <button class="secondary" onclick="createReplay()">Create Replay Plan</button>
+    <button id="createReplayBtn" class="secondary" type="button">Create Replay Plan</button>
   </div>
   <div id="traceView" style="margin-top:14px"></div>
 </div>
@@ -116,7 +137,7 @@
     <input id="expA" placeholder="Experiment A (e.g. exp_v1_baseline)" value="exp_v1_baseline" style="flex:1" />
     <input id="expB" placeholder="Experiment B (e.g. exp_v2_candidate)" value="exp_v2_candidate" style="flex:1" />
     <input id="diffMetric" placeholder="Metric" value="correctness" style="width:180px" />
-    <button class="primary" onclick="runDiff()">Compare Experiments</button>
+    <button id="runDiffBtn" class="primary" type="button">Compare Experiments</button>
   </div>
   <div id="diffView" style="margin-top:14px"></div>
 </div>
@@ -124,8 +145,8 @@
 <div id="tab-clusters" class="content hidden">
   <div class="row">
     <input id="hybridQuery" placeholder="Hybrid BM25 + HNSW search (e.g. rate limit 429 timeout)" style="flex:1" />
-    <button class="primary" onclick="runHybrid()">Hybrid Search</button>
-    <button class="secondary" onclick="runClusters()">Run Failure Clustering (k=3)</button>
+    <button id="runHybridBtn" class="primary" type="button">Hybrid Search</button>
+    <button id="runClustersBtn" class="secondary" type="button">Run Failure Clustering (k=3)</button>
   </div>
   <div id="clusterView" style="margin-top:14px"></div>
 </div>
@@ -134,8 +155,9 @@
 function showTab(name, btn) {
   document.querySelectorAll('.content').forEach(el => el.classList.add('hidden'));
   document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
-  document.getElementById('tab-' + name).classList.remove('hidden');
-  btn.classList.add('active');
+  const target = document.getElementById('tab-' + name);
+  if (target) target.classList.remove('hidden');
+  if (btn) btn.classList.add('active');
 }
 function setQ(q) { document.getElementById('sqlInput').value = q; runQuery(); }
 
@@ -207,7 +229,7 @@ async function loadStats() {
     ['WAL Watermark', `LSN ${s.last_lsn}`, `flushed=${s.flushed_lsn} · PII=${s.pii_redactions_total}`],
   ];
   document.getElementById('statsGrid').innerHTML = cards.map(([l,v,sub]) =>
-    `<div class="card"><div class="label">${l}</div><div class="val">${v}</div><div class="sub">${sub}</div></div>`
+    `<div class="card"><div class="label">${escapeHtml(l)}</div><div class="val">${escapeHtml(v)}</div><div class="sub">${escapeHtml(sub)}</div></div>`
   ).join('');
 }
 
@@ -258,8 +280,188 @@ async function runQuery() {
 
 function jumpTrace(tid) {
   document.getElementById('traceIdInput').value = tid;
-  showTab('traces', document.querySelectorAll('.tab')[1]);
+  showTab('traces', document.querySelector('#tabBar .tab[data-tab="traces"]'));
   inspectTrace();
+}
+
+// Trace waterfall state & bounded iterative rendering constants.
+const TRACE_TREE_JSON_MAX_DEPTH = 64;
+const TRACE_TREE_INDENT_CAP = 32;
+const TRACE_WATERFALL_PAGE_SIZE = 500;
+const TRACE_WATERFALL_MAX_ROWS = 5000;
+const TRACE_TEXT_MAX_LINES = 500;
+
+const traceState = {
+  tree: null,
+  cache: null,
+  flat: [],
+  byId: new Map(),
+  minStartNs: 0,
+  maxEndNs: 1,
+  collapsed: new Set(),
+  selectedId: null,
+  mode: 'waterfall',
+  renderLimit: TRACE_WATERFALL_PAGE_SIZE,
+};
+
+function safeJsonPretty(val) {
+  try {
+    return JSON.stringify(val, null, 2);
+  } catch (_) {
+    return '(value too deeply nested to format)';
+  }
+}
+
+// Flatten execution tree iteratively with an explicit stack so deep or 50k+ span trees never
+// overflow the JS call stack or pass unbounded argument lists to Math.max/Math.min.
+function flattenTraceTree(roots) {
+  const flat = [];
+  const byId = new Map();
+  let minStartNs = Infinity;
+  let maxEndNs = 0;
+  const stack = [];
+  const rootList = Array.isArray(roots) ? roots : [];
+  for (let i = rootList.length - 1; i >= 0; i--) {
+    stack.push([rootList[i], 0]);
+  }
+  while (stack.length > 0) {
+    const [node, depth] = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    const sp = (node.span && typeof node.span === 'object') ? node.span : {};
+    const children = Array.isArray(node.children) ? node.children : [];
+    const rawSpanId = sp.span_id !== undefined && sp.span_id !== null ? String(sp.span_id) : '';
+    const nodeId = rawSpanId && !byId.has(rawSpanId) ? rawSpanId : `node-${flat.length}`;
+    const startNs = Number(sp.start_ns || 0);
+    const durNs = Math.max(
+      Number(sp.end_ns || startNs) - startNs,
+      Number(sp.duration_ms || 0) * 1e6,
+      0
+    );
+    const endNs = startNs + durNs;
+    if (startNs > 0 && startNs < minStartNs) minStartNs = startNs;
+    if (endNs > maxEndNs) maxEndNs = endNs;
+    const entry = {
+      nodeId,
+      spanId: rawSpanId || nodeId,
+      depth,
+      hasChildren: children.length > 0,
+      onCriticalPath: Boolean(node.on_critical_path),
+      startNs,
+      durNs,
+      span: sp,
+    };
+    flat.push(entry);
+    byId.set(nodeId, entry);
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push([children[i], depth + 1]);
+    }
+  }
+  if (!Number.isFinite(minStartNs)) minStartNs = 0;
+  if (maxEndNs <= minStartNs) maxEndNs = minStartNs + 1;
+  return { flat, byId, minStartNs, maxEndNs };
+}
+
+// Linear O(N) visibility filter over pre-order flat nodes using collapsed-depth tracking.
+function visibleWaterfallNodes(flat, collapsed) {
+  const visible = [];
+  let hiddenBelowDepth = null;
+  for (let i = 0; i < flat.length; i++) {
+    const n = flat[i];
+    if (hiddenBelowDepth !== null) {
+      if (n.depth > hiddenBelowDepth) continue;
+      hiddenBelowDepth = null;
+    }
+    visible.push(n);
+    if (n.hasChildren && collapsed.has(n.nodeId)) {
+      hiddenBelowDepth = n.depth;
+    }
+  }
+  return visible;
+}
+
+function fmtDurationMs(durNs) {
+  const ms = Number(durNs || 0) / 1e6;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  if (ms >= 10) return `${ms.toFixed(1)} ms`;
+  return `${ms.toFixed(2)} ms`;
+}
+
+function renderTraceView() {
+  const view = document.getElementById('traceView');
+  if (!view || !traceState.tree) return;
+  const tr = traceState.tree;
+  const ca = traceState.cache;
+  const mode = traceState.mode;
+  const totalSpans = traceState.flat.length;
+
+  const toolbar =
+    `<div class="wf-toolbar">` +
+      `<button type="button" class="secondary${mode === 'waterfall' ? ' active' : ''}" data-wf-mode="waterfall">Waterfall (${escapeHtml(totalSpans)})</button>` +
+      `<button type="button" class="secondary${mode === 'raw' ? ' active' : ''}" data-wf-mode="raw">Tree Text / JSON</button>` +
+      `<button type="button" class="secondary${mode === 'cache' ? ' active' : ''}" data-wf-mode="cache">Prompt Cache</button>` +
+    `</div>`;
+
+  if (mode === 'raw') {
+    view.innerHTML = toolbar + `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(traceTreeText(tr))}</pre>`;
+    return;
+  }
+  if (mode === 'cache') {
+    view.innerHTML = toolbar + `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(safeJsonPretty(ca))}</pre>`;
+    return;
+  }
+
+  const visible = visibleWaterfallNodes(traceState.flat, traceState.collapsed);
+  const cap = Math.min(traceState.renderLimit, TRACE_WATERFALL_MAX_ROWS, visible.length);
+  const totalSpanNs = Math.max(traceState.maxEndNs - traceState.minStartNs, 1);
+
+  if (!traceState.selectedId || !traceState.byId.has(traceState.selectedId)) {
+    traceState.selectedId = visible.length > 0 ? visible[0].nodeId : null;
+  }
+
+  const rowParts = [];
+  for (let i = 0; i < cap; i++) {
+    const n = visible[i];
+    const sp = n.span;
+    const isCollapsed = traceState.collapsed.has(n.nodeId);
+    const isSel = n.nodeId === traceState.selectedId;
+    const indentPx = Math.min(n.depth, TRACE_TREE_INDENT_CAP) * 14;
+    const leftPct = Math.max(0, Math.min(98, ((n.startNs - traceState.minStartNs) / totalSpanNs) * 100));
+    const widthPct = Math.max(1.2, Math.min(100 - leftPct, (n.durNs / totalSpanNs) * 100));
+    const isErr = String(sp.status || '').toUpperCase() === 'ERROR';
+    const barCls = isErr ? 'wf-bar err' : (n.onCriticalPath ? 'wf-bar crit' : 'wf-bar');
+    const label = sp.name || sp.tool_name || sp.model || sp.operation_name || n.spanId;
+    const toggleBtn = `<button type="button" class="wf-toggle${n.hasChildren ? '' : ' leaf'}" data-wf-toggle="${escapeHtml(n.nodeId)}" data-span-id="${escapeHtml(n.spanId)}" aria-label="${isCollapsed ? 'Expand' : 'Collapse'}">${isCollapsed ? '+' : '-'}</button>`;
+    rowParts.push(
+      `<div class="wf-row${isSel ? ' selected' : ''}${n.onCriticalPath ? ' crit' : ''}" data-wf-select="${escapeHtml(n.nodeId)}" data-span-id="${escapeHtml(n.spanId)}">` +
+        `<div class="wf-cell-name" style="padding-left:${indentPx}px">${toggleBtn}<span class="wf-name" title="${escapeHtml(label)}">${escapeHtml(label)}</span></div>` +
+        `<div class="wf-track"><div class="${barCls}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%"></div></div>` +
+        `<div class="wf-dur">${escapeHtml(fmtDurationMs(n.durNs))}</div>` +
+      `</div>`
+    );
+  }
+
+  let footer = '';
+  if (visible.length > cap) {
+    const canExpand = cap < TRACE_WATERFALL_MAX_ROWS;
+    footer =
+      `<div class="wf-footer">` +
+        `<span>Showing ${escapeHtml(cap)} of ${escapeHtml(visible.length)} visible spans (max ${escapeHtml(TRACE_WATERFALL_MAX_ROWS)} rendered).</span>` +
+        (canExpand ? `<button type="button" class="secondary" data-wf-more="1">Show more</button>` : '') +
+      `</div>`;
+  }
+
+  const selNode = traceState.selectedId ? traceState.byId.get(traceState.selectedId) : null;
+  const detailHtml = selNode
+    ? `<div class="wf-detail"><h4>Span: ${escapeHtml(selNode.spanId)}</h4><pre>${escapeHtml(safeJsonPretty(selNode.span))}</pre></div>`
+    : `<div class="wf-detail"><span style="color:var(--muted)">No spans in trace.</span></div>`;
+
+  view.innerHTML =
+    toolbar +
+    `<div class="wf-layout">` +
+      `<div class="wf-list">${rowParts.join('')}${footer}</div>` +
+      detailHtml +
+    `</div>` +
+    `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(safeJsonPretty(ca))}</pre>`;
 }
 
 async function inspectTrace() {
@@ -272,49 +474,68 @@ async function inspectTrace() {
       apiFetch(`/api/v1/traces/${enc}/tree`).then(r => r.json()),
       apiFetch(`/api/v1/traces/${enc}/cache`).then(r => r.json()),
     ]);
-    view.innerHTML =
-      `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(traceTreeText(tr))}</pre>` +
-      `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(JSON.stringify(ca, null, 2))}</pre>`;
+    const built = flattenTraceTree(tr && tr.roots);
+    traceState.tree = tr;
+    traceState.cache = ca;
+    traceState.flat = built.flat;
+    traceState.byId = built.byId;
+    traceState.minStartNs = built.minStartNs;
+    traceState.maxEndNs = built.maxEndNs;
+    traceState.collapsed = new Set();
+    traceState.selectedId = built.flat.length > 0 ? built.flat[0].nodeId : null;
+    traceState.mode = 'waterfall';
+    traceState.renderLimit = TRACE_WATERFALL_PAGE_SIZE;
+    renderTraceView();
   } catch (e) {
     view.innerHTML = `<span class="err">Trace view failed: ${escapeHtml(e && e.message ? e.message : e)}</span>`;
   }
 }
 
-// JSON.stringify recurses once per nesting level and pretty-printing indents every level, so a
-// long parent chain throws RangeError or builds a huge string. Shallow trees keep the full JSON.
-// Deeper trees list one span per line, walked with an explicit stack, with indentation capped.
-const TRACE_TREE_JSON_MAX_DEPTH = 64;
-const TRACE_TREE_INDENT_CAP = 32;
-
 function traceTreeText(tr) {
-  if (!tr || typeof tr !== 'object' || !Array.isArray(tr.roots)) return JSON.stringify(tr, null, 2);
-  if (Number(tr.max_depth) <= TRACE_TREE_JSON_MAX_DEPTH) {
+  if (!tr || typeof tr !== 'object' || !Array.isArray(tr.roots)) return safeJsonPretty(tr);
+  if (
+    Number(tr.max_depth) <= TRACE_TREE_JSON_MAX_DEPTH &&
+    tr.roots.length <= TRACE_TEXT_MAX_LINES &&
+    traceState.flat.length <= TRACE_TEXT_MAX_LINES
+  ) {
     try {
       return JSON.stringify(tr, null, 2);
     } catch (_) {
-      // Fall through to the flat listing.
+      // Fall through to the bounded flat listing.
     }
   }
   const summary = {};
   for (const k of Object.keys(tr)) {
     if (k !== 'roots') summary[k] = tr[k];
   }
-  const lines = [JSON.stringify(summary, null, 2), `spans (one per line, depth-first; * = critical path; indentation stops at depth ${TRACE_TREE_INDENT_CAP}):`];
+  const lines = [
+    safeJsonPretty(summary),
+    `spans (bounded to first ${TRACE_TEXT_MAX_LINES} spans, depth-first; * = critical path; indentation capped at depth ${TRACE_TREE_INDENT_CAP}):`,
+  ];
   const stack = [];
   for (let i = tr.roots.length - 1; i >= 0; i--) stack.push(tr.roots[i]);
+  let emitted = 0;
+  let totalVisited = 0;
   while (stack.length) {
     const n = stack.pop();
     if (!n || typeof n !== 'object') continue;
-    const depth = Number(n.depth) || 0;
-    let span;
-    try {
-      span = JSON.stringify(n.span);
-    } catch (_) {
-      span = '(span too deeply nested to show)';
+    totalVisited++;
+    if (emitted < TRACE_TEXT_MAX_LINES) {
+      const depth = Number(n.depth) || 0;
+      let span;
+      try {
+        span = JSON.stringify(n.span);
+      } catch (_) {
+        span = '(span too deeply nested to show)';
+      }
+      lines.push(`${'  '.repeat(Math.min(depth, TRACE_TREE_INDENT_CAP))}${n.on_critical_path ? '*' : ' '}[depth ${depth}] ${span}`);
+      emitted++;
     }
-    lines.push(`${'  '.repeat(Math.min(depth, TRACE_TREE_INDENT_CAP))}${n.on_critical_path ? '*' : ' '}[depth ${depth}] ${span}`);
     const children = Array.isArray(n.children) ? n.children : [];
     for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
+  if (totalVisited > emitted) {
+    lines.push(`... (${totalVisited - emitted} additional spans omitted from text view)`);
   }
   return lines.join('\n');
 }
@@ -324,7 +545,7 @@ async function createReplay() {
   const step = document.getElementById('replayStepInput').value || 1;
   if (!tid) return;
   const r = await apiFetch(`/api/v1/replay/${encodeURIComponent(tid)}/${encodeURIComponent(step)}`, { method: 'POST', headers: {'Content-Type':'application/json'} }).then(r => r.json());
-  document.getElementById('traceView').innerHTML = `<h3>Forkable Replay Plan (Step ${escapeHtml(step)})</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  document.getElementById('traceView').innerHTML = `<h3>Forkable Replay Plan (Step ${escapeHtml(step)})</h3><pre>${escapeHtml(safeJsonPretty(r))}</pre>`;
 }
 
 async function runDiff() {
@@ -335,7 +556,7 @@ async function runDiff() {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({exp_a, exp_b, metric})
   }).then(r => r.json());
-  document.getElementById('diffView').innerHTML = `<pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  document.getElementById('diffView').innerHTML = `<pre>${escapeHtml(safeJsonPretty(r))}</pre>`;
 }
 
 async function runHybrid() {
@@ -344,7 +565,7 @@ async function runHybrid() {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({query, limit: 15})
   }).then(r => r.json());
-  document.getElementById('clusterView').innerHTML = `<h3>Hybrid BM25 + HNSW RRF Results</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  document.getElementById('clusterView').innerHTML = `<h3>Hybrid BM25 + HNSW RRF Results</h3><pre>${escapeHtml(safeJsonPretty(r))}</pre>`;
 }
 
 async function runClusters() {
@@ -352,7 +573,7 @@ async function runClusters() {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({k: 3})
   }).then(r => r.json());
-  document.getElementById('clusterView').innerHTML = `<h3>Semantic Failure Clusters (k-means++ over HNSW/Sketch Embeddings)</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  document.getElementById('clusterView').innerHTML = `<h3>Semantic Failure Clusters (k-means++ over HNSW/Sketch Embeddings)</h3><pre>${escapeHtml(safeJsonPretty(r))}</pre>`;
 }
 
 async function compactDb() {
@@ -380,6 +601,29 @@ function insertToken(tok) {
   el.focus();
 }
 
+document.getElementById('apiKeyInput').addEventListener('input', persistApiKey);
+document.getElementById('refreshBtn').addEventListener('click', refreshAll);
+document.getElementById('compactBtn').addEventListener('click', compactDb);
+document.getElementById('acInput').addEventListener('input', runAutocomplete);
+document.getElementById('runQueryBtn').addEventListener('click', runQuery);
+document.getElementById('inspectTraceBtn').addEventListener('click', inspectTrace);
+document.getElementById('createReplayBtn').addEventListener('click', createReplay);
+document.getElementById('runDiffBtn').addEventListener('click', runDiff);
+document.getElementById('runHybridBtn').addEventListener('click', runHybrid);
+document.getElementById('runClustersBtn').addEventListener('click', runClusters);
+
+document.getElementById('tabBar').addEventListener('click', (e) => {
+  const tab = e.target.closest('button.tab[data-tab]');
+  if (!tab) return;
+  showTab(tab.dataset.tab, tab);
+});
+
+document.getElementById('tab-console').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-preset-query]');
+  if (!btn) return;
+  setQ(btn.dataset.presetQuery);
+});
+
 document.getElementById('queryResult').addEventListener('click', (e) => {
   const link = e.target.closest('a.trace-jump');
   if (!link) return;
@@ -394,6 +638,35 @@ document.getElementById('acBar').addEventListener('click', (e) => {
     setQ(pill.dataset.acQuery);
   } else if (pill.dataset.acToken !== undefined) {
     insertToken(pill.dataset.acToken);
+  }
+});
+
+document.getElementById('traceView').addEventListener('click', (e) => {
+  const modeBtn = e.target.closest('button[data-wf-mode]');
+  if (modeBtn) {
+    traceState.mode = modeBtn.dataset.wfMode;
+    renderTraceView();
+    return;
+  }
+  const moreBtn = e.target.closest('button[data-wf-more]');
+  if (moreBtn) {
+    traceState.renderLimit = Math.min(traceState.renderLimit + TRACE_WATERFALL_PAGE_SIZE, TRACE_WATERFALL_MAX_ROWS);
+    renderTraceView();
+    return;
+  }
+  const toggleBtn = e.target.closest('button[data-wf-toggle]');
+  if (toggleBtn) {
+    e.stopPropagation();
+    const id = toggleBtn.dataset.wfToggle;
+    if (traceState.collapsed.has(id)) traceState.collapsed.delete(id);
+    else traceState.collapsed.add(id);
+    renderTraceView();
+    return;
+  }
+  const row = e.target.closest('.wf-row[data-wf-select]');
+  if (row) {
+    traceState.selectedId = row.dataset.wfSelect;
+    renderTraceView();
   }
 });
 

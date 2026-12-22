@@ -138,6 +138,8 @@ mod legacy_user_erasure;
 mod linked_span_rls;
 #[path = "span_view_erasure.rs"]
 mod span_view_erasure;
+#[path = "sql_insert_rls_and_waterfall_ui.rs"]
+mod sql_insert_rls_and_waterfall_ui;
 #[path = "superuser_lww_scope.rs"]
 mod superuser_lww_scope;
 #[cfg(feature = "full")]
