@@ -3719,6 +3719,13 @@ impl EvalLsmStore {
         Ok(self.get_exact(LsmNamespace::Score, lsm_key)?.is_some())
     }
 
+    pub fn has_any_entries(&self) -> bool {
+        !self.memtable.is_empty()
+            || !self.ssts.is_empty()
+            || !self.pending_remote.is_empty()
+            || !self.user_tables.is_empty()
+    }
+
     pub fn scores_for_trace(&self, trace_id: &TraceId) -> Result<Vec<EvalScore>> {
         self.query_scores_filtered(&EvalScoreFilter {
             trace_id: Some(*trace_id),
