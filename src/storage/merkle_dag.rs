@@ -1122,20 +1122,23 @@ pub fn prepare_spans_merkle_parallel(
         let tiles: std::sync::Mutex<std::collections::VecDeque<(usize, &mut [crate::model::span::Span])>> =
             std::sync::Mutex::new(spans.chunks_mut(tile_sz).enumerate().collect());
         let mut ordered_outs: Vec<Option<WorkerOut>> = (0..tile_count).map(|_| None).collect();
+        let apply_ctx = crate::cluster::apply_level::capture_apply_context();
         let results_vec = std::thread::scope(|scope| -> Result<Vec<Vec<(usize, WorkerOut)>>> {
             let mut handles = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
                 let tiles_ref = &tiles;
-                handles.push(scope.spawn(|| -> Result<Vec<(usize, WorkerOut)>> {
-                    let mut local = Vec::new();
-                    loop {
-                        let next = tiles_ref.lock().ok().and_then(|mut q| q.pop_front());
-                        let Some((idx, chunk)) = next else {
-                            break;
-                        };
-                        local.push((idx, process_slice(chunk)?));
-                    }
-                    Ok(local)
+                handles.push(scope.spawn(move || -> Result<Vec<(usize, WorkerOut)>> {
+                    crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                        let mut local = Vec::new();
+                        loop {
+                            let next = tiles_ref.lock().ok().and_then(|mut q| q.pop_front());
+                            let Some((idx, chunk)) = next else {
+                                break;
+                            };
+                            local.push((idx, process_slice(chunk)?));
+                        }
+                        Ok(local)
+                    })
                 }));
             }
             let mut all = Vec::with_capacity(handles.len());

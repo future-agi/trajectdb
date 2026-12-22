@@ -232,10 +232,11 @@ pub const LEVEL_STRICT_SCORE_TRACE_RLS: u32 = 2;
 pub const LEVEL_RETIRED_KEY_MAINTENANCE: u32 = 2;
 
 /// First level at which Multi-Raft apply treats `__trajectdb_wan_tenant`
-/// (`ATTR_WAN_TENANT_PROVENANCE`) as a reserved internal span attribute (stripped on JSON/OTLP
-/// ingest and refused on ClickHouse INSERT), as direct writes do. Below it, replicated apply keeps
-/// the earlier permissive treatment so mixed-version level-1 entries proposed by a pre-upgrade
-/// leader replay identically on every replica.
+/// (`ATTR_WAN_TENANT_PROVENANCE`) as a reserved internal span attribute (stripped on JSON/OTLP/
+/// ClickHouse HTTP `JSONEachRow` ingest and refused as an explicit column on ClickHouse native TCP
+/// `INSERT`), as direct writes do. Below it, replicated apply keeps the earlier permissive
+/// treatment so mixed-version level-1 entries proposed by a pre-upgrade leader replay identically
+/// on every replica.
 pub const LEVEL_WAN_TENANT_PROVENANCE: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
@@ -270,7 +271,7 @@ std::thread_local! {
     static WORKER_LEGACY_TUPLE_IN: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_QUOTED_TUPLE_FIELDS: Cell<bool> = const { Cell::new(false) };
-    static WORKER_LEGACY_WAN_TENANT_PROVENANCE: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_WAN_TENANT_PROVENANCE: Cell<Option<bool>> = const { Cell::new(None) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -341,12 +342,16 @@ pub(crate) fn legacy_quoted_tuple_fields_active() -> bool {
 }
 
 /// Returns `true` when `__trajectdb_wan_tenant` (`ATTR_WAN_TENANT_PROVENANCE`) must remain
-/// unreserved for level-1 apply parity on this thread or on a scoped worker executing on its
-/// behalf (such as parallel span preparation in `ingest_spans_internal` or morsel query workers).
+/// unreserved for level-1 apply parity on this thread or on a scoped worker / group-commit
+/// fallback executing on its behalf. Uses an explicit `Option<bool>` override inside
+/// [`with_apply_context`] so coalesced group-commit batches apply each request's own captured
+/// level accurately in both directions (direct leader committing a level-1 follower, and level-1
+/// leader committing a direct/level-2 follower).
 #[inline]
 pub(crate) fn legacy_wan_tenant_provenance_active() -> bool {
-    replicated_apply_below(LEVEL_WAN_TENANT_PROVENANCE)
-        || WORKER_LEGACY_WAN_TENANT_PROVENANCE.with(Cell::get)
+    WORKER_LEGACY_WAN_TENANT_PROVENANCE
+        .with(Cell::get)
+        .unwrap_or_else(|| replicated_apply_below(LEVEL_WAN_TENANT_PROVENANCE))
 }
 
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
@@ -370,7 +375,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_tuple_in: bool,
         prev_dp_json: bool,
         prev_quoted_tuple_fields: bool,
-        prev_wan_tenant_provenance: bool,
+        prev_wan_tenant_provenance: Option<bool>,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -389,7 +394,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_quoted_tuple_fields: WORKER_LEGACY_QUOTED_TUPLE_FIELDS
             .with(|c| c.replace(ctx.legacy_quoted_tuple_fields)),
         prev_wan_tenant_provenance: WORKER_LEGACY_WAN_TENANT_PROVENANCE
-            .with(|c| c.replace(ctx.legacy_wan_tenant_provenance)),
+            .with(|c| c.replace(Some(ctx.legacy_wan_tenant_provenance))),
     };
     f()
 }

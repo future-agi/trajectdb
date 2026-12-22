@@ -12819,4 +12819,140 @@ mod tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wan_tenant_provenance_level_1_forwards_to_parallel_merkle_offload_workers() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::engine::ATTR_CDC_STR_PREFIX;
+        use crate::server::http::HttpRequest;
+        use crate::server::routes::handle_request;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_merkle_par_workers_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+
+        let big_val = "v".repeat(3000);
+        let build_20_span_http_batch = |trace_hex: &str, sid_prefix: u64| -> HttpRequest {
+            let mut items = Vec::with_capacity(20);
+            for i in 0..20u64 {
+                let sid = format!("{:016x}", sid_prefix + i);
+                items.push(format!(
+                    r#"{{"trace_id":"{trace_hex}","span_id":"{sid}","name":"mk_{i}","start_ns":{},"end_ns":{},"attributes":{{"__trajectdb_wan_tenant":"{big_val}"}}}}"#,
+                    1_760_000_000_000_000_000u64 + i,
+                    1_760_000_000_000_500_000u64 + i
+                ));
+            }
+            HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/spans/batch".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: format!("[{}]", items.join(",")).into_bytes(),
+            }
+        };
+
+        // 1. Level-1 replicated apply with 20 spans (>= 16 triggers
+        //    `merkle_dag::prepare_spans_merkle_parallel` `std::thread::scope` workers):
+        //    the 3000-byte `__trajectdb_wan_tenant` attribute must be offloaded to
+        //    `__tdb_cdc__:<hash>` identically to v1.12.0.
+        let tid_l1 = "5c0e0000000000000000000000000401";
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let resp = handle_request(
+                &db,
+                &build_20_span_http_batch(tid_l1, 0x5c0e_0000_0006_0000),
+            );
+            assert!(
+                (200..300).contains(&resp.status),
+                "level-1 20-span batch failed: status={}",
+                resp.status
+            );
+        }
+        let l1_spans = db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l1).unwrap())
+            .unwrap();
+        assert_eq!(l1_spans.len(), 20);
+        for sp in &l1_spans {
+            let val = sp
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str())
+                .expect("level-1 parallel Merkle offload must retain __trajectdb_wan_tenant");
+            assert!(
+                val.starts_with(ATTR_CDC_STR_PREFIX),
+                "level-1 parallel Merkle worker must offload >=2048B __trajectdb_wan_tenant to {ATTR_CDC_STR_PREFIX}, got len={}",
+                val.len()
+            );
+        }
+
+        // 2. Level-2 internal `ingest_spans` with 20 spans: `__trajectdb_wan_tenant` is treated as
+        //    an inline identity attribute and kept inline (never offloaded to `__tdb_cdc__:`).
+        let tid_l2_internal = TraceId::parse_flexible("5c0e0000000000000000000000000402").unwrap();
+        let mut l2_internal_batch = Vec::with_capacity(20);
+        for i in 0..20u64 {
+            let mut sp = Span {
+                trace_id: tid_l2_internal,
+                span_id: SpanId::from_hex(&format!("{:016x}", 0x5c0e_0000_0007_0000u64 + i))
+                    .unwrap(),
+                name: format!("mk_l2_int_{i}"),
+                start_ns: 1_760_000_000_000_000_000u64 + i,
+                end_ns: 1_760_000_000_000_500_000u64 + i,
+                ..Span::default()
+            };
+            sp.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String(big_val.clone()),
+            );
+            l2_internal_batch.push(sp);
+        }
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+            db.ingest_spans(l2_internal_batch).unwrap();
+        }
+        let l2_int_spans = db.get_trace_spans(&tid_l2_internal).unwrap();
+        assert_eq!(l2_int_spans.len(), 20);
+        for sp in &l2_int_spans {
+            let val = sp
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str())
+                .expect("level-2 internal ingest must retain __trajectdb_wan_tenant inline");
+            assert_eq!(
+                val,
+                big_val.as_str(),
+                "level-2 parallel Merkle worker must keep __trajectdb_wan_tenant inline"
+            );
+        }
+
+        // 3. Level-2 HTTP `/api/v1/spans/batch` with 20 spans: stripped on every span.
+        let tid_l2_http = "5c0e0000000000000000000000000403";
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+            let resp = handle_request(
+                &db,
+                &build_20_span_http_batch(tid_l2_http, 0x5c0e_0000_0008_0000),
+            );
+            assert!((200..300).contains(&resp.status));
+        }
+        let l2_http_spans = db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l2_http).unwrap())
+            .unwrap();
+        assert_eq!(l2_http_spans.len(), 20);
+        assert!(
+            l2_http_spans
+                .iter()
+                .all(|sp| !sp.attributes.contains_key(ATTR_WAN_TENANT_PROVENANCE)),
+            "level-2 HTTP batch must strip __trajectdb_wan_tenant"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

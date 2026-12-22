@@ -35,8 +35,8 @@ pub const ATTR_WAN_TENANT_PROVENANCE: &str = "__trajectdb_wan_tenant";
 /// server-stamped RLS tenant scope, or WAN tenant provenance at direct/level-2+ execution) that
 /// must be stripped/rejected on client ingest and hidden from public JSON `attributes` output.
 /// During level-1 replicated apply (`legacy_wan_tenant_provenance_active()`, forwarded onto scoped
-/// worker threads), `ATTR_WAN_TENANT_PROVENANCE` is left unreserved for mixed-version apply parity
-/// with `v1.12.0`.
+/// worker threads and group-commit fallback commits), `ATTR_WAN_TENANT_PROVENANCE` is left
+/// unreserved for mixed-version apply parity with `v1.12.0`.
 #[inline]
 pub fn is_internal_raw_id_attr(key: &str) -> bool {
     match key {

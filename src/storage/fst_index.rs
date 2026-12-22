@@ -1456,15 +1456,18 @@ impl SegmentFstIndex {
         } else {
             let chunk_sz = order.len().div_ceil(workers);
             let rh_ref = read_handle;
+            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let mut parts: Vec<TidxBuilder> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for chunk in order.chunks(chunk_sz) {
                     handles.push(scope.spawn(move || {
-                        let mut b = TidxBuilder::new(chunk.len(), total_rows);
-                        for &idx in chunk {
-                            b.index_span(idx as u32, spans[idx], rh_ref);
-                        }
-                        b
+                        crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                            let mut b = TidxBuilder::new(chunk.len(), total_rows);
+                            for &idx in chunk {
+                                b.index_span(idx as u32, spans[idx], rh_ref);
+                            }
+                            b
+                        })
                     }));
                 }
                 handles

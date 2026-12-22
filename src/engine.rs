@@ -1803,6 +1803,7 @@ struct GroupCommitReq {
     pii_redactions: u64,
     has_lww_attrs: bool,
     already_lww_reconciled: bool,
+    apply_ctx: crate::cluster::apply_level::ApplyContextSnapshot,
     done: GroupCommitDone,
 }
 
@@ -11906,6 +11907,7 @@ impl TrajectDb {
             pii_redactions: local_pii_redactions,
             has_lww_attrs: req_has_lww_attrs,
             already_lww_reconciled,
+            apply_ctx,
             done: done.clone(),
         };
 
@@ -12297,125 +12299,144 @@ impl TrajectDb {
                     continue;
                 }
 
+                let req_apply_ctx = req.apply_ctx;
                 let raw_spans = req.fallback_spans.take().unwrap_or_default();
                 let mut transformed: Vec<Span> = Vec::with_capacity(raw_spans.len());
                 let mut req_bytes = 0usize;
-                for mut sp in raw_spans {
-                    if check_unreconciled_lww
-                        && !mark_lww_unreconciled
-                        && (sp.attributes.contains_key("_version")
-                            || sp.attributes.contains_key("_peerdb_version")
-                            || sp.attributes.contains_key("is_deleted")
-                            || sp.attributes.contains_key("_peerdb_is_deleted"))
-                    {
-                        mark_lww_unreconciled = true;
-                    }
-                    // Merkle-DAG Prefix Deduplication & Content-Addressed Blob Interning (zero per-message fsync!)
-                    if !sp.input_messages.is_empty() {
-                        let (head, depth) = db.merkle.intern_messages(&sp.input_messages)?;
-                        sp.context_dag_head = head;
-                        sp.context_depth = depth;
-                        merkle_touched = true;
-                    }
-                    if !sp.output_text.is_empty() {
-                        sp.output_blob_ref = Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
-                        merkle_touched = true;
-                    }
-                    if !sp.tool_args.is_empty() {
-                        sp.tool_args_ref = Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
-                        merkle_touched = true;
-                    }
-                    if !sp.tool_result.is_empty() {
-                        sp.tool_result_ref = Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
-                        merkle_touched = true;
-                    }
-
-                    for (ak, av) in sp.attributes.iter_mut() {
-                        if inline_identity_attr(ak) {
-                            continue;
-                        }
-                        match av {
-                            JsonValue::String(s)
-                                if s.len() >= ATTR_INTERN_MIN_BYTES
-                                    && !s.starts_with(ATTR_CDC_STR_PREFIX)
-                                    && !s.starts_with(ATTR_CDC_JSON_PREFIX) =>
+                crate::cluster::apply_level::with_apply_context(
+                    req_apply_ctx,
+                    || -> Result<()> {
+                        for mut sp in raw_spans {
+                            if check_unreconciled_lww
+                                && !mark_lww_unreconciled
+                                && (sp.attributes.contains_key("_version")
+                                    || sp.attributes.contains_key("_peerdb_version")
+                                    || sp.attributes.contains_key("is_deleted")
+                                    || sp.attributes.contains_key("_peerdb_is_deleted"))
                             {
-                                let info = db.merkle.put_blob_fastcdc_large(s.as_bytes())?;
-                                *av = JsonValue::String(format!(
-                                    "{ATTR_CDC_STR_PREFIX}{}",
-                                    info.blob_hash.to_hex()
-                                ));
+                                mark_lww_unreconciled = true;
+                            }
+                            // Merkle-DAG Prefix Deduplication & Content-Addressed Blob Interning (zero per-message fsync!)
+                            if !sp.input_messages.is_empty() {
+                                let (head, depth) = db.merkle.intern_messages(&sp.input_messages)?;
+                                sp.context_dag_head = head;
+                                sp.context_depth = depth;
                                 merkle_touched = true;
                             }
-                            JsonValue::Object(_) | JsonValue::Array(_) => {
-                                let raw = av.to_canonical_string();
-                                if raw.len() >= ATTR_INTERN_MIN_BYTES {
-                                    let info = db.merkle.put_blob_fastcdc_large(raw.as_bytes())?;
-                                    *av = JsonValue::String(format!(
-                                        "{ATTR_CDC_JSON_PREFIX}{}",
-                                        info.blob_hash.to_hex()
-                                    ));
-                                    merkle_touched = true;
+                            if !sp.output_text.is_empty() {
+                                sp.output_blob_ref =
+                                    Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
+                                merkle_touched = true;
+                            }
+                            if !sp.tool_args.is_empty() {
+                                sp.tool_args_ref =
+                                    Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
+                                merkle_touched = true;
+                            }
+                            if !sp.tool_result.is_empty() {
+                                sp.tool_result_ref =
+                                    Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
+                                merkle_touched = true;
+                            }
+
+                            for (ak, av) in sp.attributes.iter_mut() {
+                                if inline_identity_attr(ak) {
+                                    continue;
+                                }
+                                match av {
+                                    JsonValue::String(s)
+                                        if s.len() >= ATTR_INTERN_MIN_BYTES
+                                            && !s.starts_with(ATTR_CDC_STR_PREFIX)
+                                            && !s.starts_with(ATTR_CDC_JSON_PREFIX) =>
+                                    {
+                                        let info =
+                                            db.merkle.put_blob_fastcdc_large(s.as_bytes())?;
+                                        *av = JsonValue::String(format!(
+                                            "{ATTR_CDC_STR_PREFIX}{}",
+                                            info.blob_hash.to_hex()
+                                        ));
+                                        merkle_touched = true;
+                                    }
+                                    JsonValue::Object(_) | JsonValue::Array(_) => {
+                                        let raw = av.to_canonical_string();
+                                        if raw.len() >= ATTR_INTERN_MIN_BYTES {
+                                            let info =
+                                                db.merkle.put_blob_fastcdc_large(raw.as_bytes())?;
+                                            *av = JsonValue::String(format!(
+                                                "{ATTR_CDC_JSON_PREFIX}{}",
+                                                info.blob_hash.to_hex()
+                                            ));
+                                            merkle_touched = true;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            _ => {}
-                        }
-                    }
 
-                    sp.input_messages.clear();
-                    sp.output_text.clear();
-                    sp.tool_args.clear();
-                    sp.tool_result.clear();
+                            sp.input_messages.clear();
+                            sp.output_text.clear();
+                            sp.tool_args.clear();
+                            sp.tool_result.clear();
 
-                    // Stage cached in-memory CDC triggers (published ONLY AFTER Merkle + WAL commit!)
-                    if !db.cached_triggers.is_empty() {
-                        for trig in &db.cached_triggers {
-                            if trig.table_name == "spans" {
-                                let matched = match trig.field_name.to_ascii_lowercase().as_str() {
-                                    "status" => sp
-                                        .status
-                                        .as_str()
-                                        .eq_ignore_ascii_case(&trig.expected_value),
-                                    "kind" => sp
-                                        .kind
-                                        .as_str()
-                                        .eq_ignore_ascii_case(&trig.expected_value),
-                                    "model" => sp.model == trig.expected_value,
-                                    "tool_name" => sp.tool_name == trig.expected_value,
-                                    "user_id" => sp.user_id == trig.expected_value,
-                                    _ => false,
-                                };
-                                if matched {
-                                    // Names are JSON-escaped; the output is unchanged for
-                                    // names that need no escaping.
-                                    let mut trigger = String::new();
-                                    crate::codec::json::write_escaped_str(
-                                        &trig.trigger_name,
-                                        &mut trigger,
-                                    );
-                                    let mut tool = String::new();
-                                    crate::codec::json::write_escaped_str(&sp.tool_name, &mut tool);
-                                    pending_cdc.push((
-                                        trig.notify_channel.clone(),
-                                        format!(
-                                            r#"{{"trigger":{},"trace_id":"{}","span_id":"{}","status":"{}","tool":{}}}"#,
-                                            trigger,
-                                            sp.trace_id.to_hex(),
-                                            sp.span_id.to_hex(),
-                                            sp.status.as_str(),
-                                            tool
-                                        ),
-                                    ));
+                            // Stage cached in-memory CDC triggers (published ONLY AFTER Merkle + WAL commit!)
+                            if !db.cached_triggers.is_empty() {
+                                for trig in &db.cached_triggers {
+                                    if trig.table_name == "spans" {
+                                        let matched = match trig
+                                            .field_name
+                                            .to_ascii_lowercase()
+                                            .as_str()
+                                        {
+                                            "status" => sp
+                                                .status
+                                                .as_str()
+                                                .eq_ignore_ascii_case(&trig.expected_value),
+                                            "kind" => sp
+                                                .kind
+                                                .as_str()
+                                                .eq_ignore_ascii_case(&trig.expected_value),
+                                            "model" => sp.model == trig.expected_value,
+                                            "tool_name" => sp.tool_name == trig.expected_value,
+                                            "user_id" => sp.user_id == trig.expected_value,
+                                            _ => false,
+                                        };
+                                        if matched {
+                                            // Names are JSON-escaped; the output is unchanged for
+                                            // names that need no escaping.
+                                            let mut trigger = String::new();
+                                            crate::codec::json::write_escaped_str(
+                                                &trig.trigger_name,
+                                                &mut trigger,
+                                            );
+                                            let mut tool = String::new();
+                                            crate::codec::json::write_escaped_str(
+                                                &sp.tool_name,
+                                                &mut tool,
+                                            );
+                                            pending_cdc.push((
+                                                trig.notify_channel.clone(),
+                                                format!(
+                                                    r#"{{"trigger":{},"trace_id":"{}","span_id":"{}","status":"{}","tool":{}}}"#,
+                                                    trigger,
+                                                    sp.trace_id.to_hex(),
+                                                    sp.span_id.to_hex(),
+                                                    sp.status.as_str(),
+                                                    tool
+                                                ),
+                                            ));
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
 
-                    let enc = sp.encode_bin();
-                    req_bytes = req_bytes.saturating_add(enc.len());
-                    encoded_bins.push(enc);
-                    transformed.push(sp);
-                }
+                            let enc = sp.encode_bin();
+                            req_bytes = req_bytes.saturating_add(enc.len());
+                            encoded_bins.push(enc);
+                            transformed.push(sp);
+                        }
+                        Ok(())
+                    },
+                )?;
                 let req_count = transformed.len();
                 per_req_meta.push((req_count, req_bytes, Some(transformed)));
             }
@@ -27456,6 +27477,7 @@ impl TrajectDb {
             out
         } else {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let per_worker: Vec<Result<Vec<SegRebuildRow>>> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(seg_workers);
                 for _ in 0..seg_workers {
@@ -27463,15 +27485,17 @@ impl TrajectDb {
                     let next_ref = &next_idx;
                     let f_ref = &rebuild_one;
                     handles.push(scope.spawn(move || -> Result<Vec<SegRebuildRow>> {
-                        let mut local = Vec::new();
-                        loop {
-                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if i >= segs_ref.len() {
-                                break;
+                        crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if i >= segs_ref.len() {
+                                    break;
+                                }
+                                local.push(f_ref(&segs_ref[i])?);
                             }
-                            local.push(f_ref(&segs_ref[i])?);
-                        }
-                        Ok(local)
+                            Ok(local)
+                        })
                     }));
                 }
                 handles
@@ -52256,6 +52280,197 @@ mod tests {
         );
 
         drop(_held);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_level_1_forwards_to_group_commit_fallback() {
+        use crate::cluster::apply_level::{
+            capture_apply_context, ApplyLevelScope, APPLY_LEVEL_UNSTAMPED,
+            LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::model::ids::ATTR_WAN_TENANT_PROVENANCE;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_gc_fallback_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // `CompressionProfile::Fast` disables solid blocks (`use_solid_blocks() == false`),
+        // forcing every span batch with Merkle-eligible payloads onto `commit_group_batch`'s
+        // fallback path (`pre_merkle = None`).
+        let mut cfg = DbConfig::new(&dir);
+        cfg.compression_profile = CompressionProfile::Fast;
+        let db = TrajectDb::open(cfg).unwrap();
+        assert!(
+            !db.inner.read().unwrap().merkle.use_solid_blocks(),
+            "Fast profile must disable solid blocks to exercise group-commit fallback"
+        );
+
+        let big_val = "g".repeat(3000);
+        let make_span = |tid_hex: &str, sid_hex: &str, name: &str| -> Span {
+            let mut sp = Span {
+                trace_id: TraceId::parse_flexible(tid_hex).unwrap(),
+                span_id: SpanId::from_hex(sid_hex).unwrap(),
+                name: name.to_string(),
+                start_ns: 1_760_000_000_000_000_000,
+                end_ns: 1_760_000_000_000_500_000,
+                ..Span::default()
+            };
+            sp.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String(big_val.clone()),
+            );
+            sp
+        };
+
+        // 1. End-to-end `Fast` profile ingest at level 1 vs level 2.
+        let tid_l1_e2e = "5c0e0000000000000000000000000501";
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            db.ingest_spans(vec![make_span(tid_l1_e2e, "5c0e000000090001", "gc_l1_e2e")])
+                .unwrap();
+        }
+        let sp_l1_e2e = &db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l1_e2e).unwrap())
+            .unwrap()[0];
+        let v_l1 = sp_l1_e2e
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .expect("level-1 Fast fallback must retain __trajectdb_wan_tenant");
+        assert!(
+            v_l1.starts_with(ATTR_CDC_STR_PREFIX),
+            "level-1 Fast fallback must offload >=2048B __trajectdb_wan_tenant to {ATTR_CDC_STR_PREFIX}"
+        );
+
+        let tid_l2_e2e = "5c0e0000000000000000000000000502";
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+            db.ingest_spans(vec![make_span(tid_l2_e2e, "5c0e000000090002", "gc_l2_e2e")])
+                .unwrap();
+        }
+        let sp_l2_e2e = &db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l2_e2e).unwrap())
+            .unwrap()[0];
+        assert_eq!(
+            sp_l2_e2e
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str()),
+            Some(big_val.as_str()),
+            "level-2 Fast fallback must keep __trajectdb_wan_tenant inline"
+        );
+
+        // 2. Cross-thread coalesced `commit_group_batch` in BOTH directions:
+        //    (a) Direct leader committing [level-1 follower, direct follower]
+        //    (b) Level-1 leader committing [level-1 follower, direct follower]
+        let ctx_l1 = {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            capture_apply_context()
+        };
+        let ctx_direct = capture_apply_context();
+
+        let make_req =
+            |sp: Span, ctx: crate::cluster::apply_level::ApplyContextSnapshot| GroupCommitReq {
+                fallback_spans: Some(vec![sp]),
+                span_count: 1,
+                pre_merkle: None,
+                work_items: Vec::new(),
+                pii_redactions: 0,
+                has_lww_attrs: false,
+                already_lww_reconciled: false,
+                apply_ctx: ctx,
+                done: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
+            };
+
+        // (a) Direct leader commits a coalesced level-1 follower alongside a direct follower.
+        let mut batch_a = vec![
+            make_req(
+                make_span(
+                    "5c0e0000000000000000000000000503",
+                    "5c0e000000090003",
+                    "coal_direct_leader_l1_follower",
+                ),
+                ctx_l1,
+            ),
+            make_req(
+                make_span(
+                    "5c0e0000000000000000000000000504",
+                    "5c0e000000090004",
+                    "coal_direct_leader_direct_follower",
+                ),
+                ctx_direct,
+            ),
+        ];
+        let acks_a = db.commit_group_batch(&mut batch_a, false).unwrap();
+        let a_l1_val = acks_a[0].fallback_spans.as_ref().unwrap()[0]
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            a_l1_val.starts_with(ATTR_CDC_STR_PREFIX),
+            "direct group-commit leader must offload coalesced level-1 follower's __trajectdb_wan_tenant"
+        );
+        let a_direct_val = acks_a[1].fallback_spans.as_ref().unwrap()[0]
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(
+            a_direct_val,
+            big_val.as_str(),
+            "direct group-commit leader must keep direct follower's __trajectdb_wan_tenant inline"
+        );
+
+        // (b) Level-1 leader commits a coalesced level-1 follower alongside a direct follower.
+        let mut batch_b = vec![
+            make_req(
+                make_span(
+                    "5c0e0000000000000000000000000505",
+                    "5c0e000000090005",
+                    "coal_l1_leader_l1_follower",
+                ),
+                ctx_l1,
+            ),
+            make_req(
+                make_span(
+                    "5c0e0000000000000000000000000506",
+                    "5c0e000000090006",
+                    "coal_l1_leader_direct_follower",
+                ),
+                ctx_direct,
+            ),
+        ];
+        let acks_b = {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            db.commit_group_batch(&mut batch_b, false).unwrap()
+        };
+        let b_l1_val = acks_b[0].fallback_spans.as_ref().unwrap()[0]
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            b_l1_val.starts_with(ATTR_CDC_STR_PREFIX),
+            "level-1 group-commit leader must offload level-1 follower's __trajectdb_wan_tenant"
+        );
+        let b_direct_val = acks_b[1].fallback_spans.as_ref().unwrap()[0]
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(
+            b_direct_val,
+            big_val.as_str(),
+            "level-1 group-commit leader must not leak level-1 override into coalesced direct follower"
+        );
+
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
