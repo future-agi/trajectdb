@@ -5206,3 +5206,93 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
         );
     }
 }
+
+// ============================================================================
+// Test 19: Level-2 /api/v1/edge/sync manifest mode ignores unused `memories`
+//          while push mode still refuses unregistered memories pre-log
+// ============================================================================
+
+#[test]
+fn multiraft_level2_edge_sync_manifest_with_memories_is_accepted_while_push_enforces_geo() {
+    use std::sync::Arc;
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+
+    let dir = TempDir::new("mr_l2_edge_sync_manifest_geo");
+    let mut cfg = DbConfig::new(dir.0.join("db")).with_geo_default_deny_unregistered(true);
+    cfg.region_id = Some("eu-west-1".into());
+    cfg.api_keys = vec!["admin-edge-manifest-key".into()];
+    let db = Arc::new(TrajectDb::open(cfg).expect("open geo db"));
+    let eu = RegionId::new("eu-west-1").unwrap();
+    db.set_geo_residency_policy(
+        GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+    )
+    .unwrap();
+
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        dir.0.join("raft"),
+        Arc::clone(&db),
+    ))
+    .expect("open ShardRaftGroup");
+    group.trigger_election().expect("elect leader");
+    group.apply_committed().expect("apply election noop");
+    assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
+    group.apply_committed().expect("apply adopt l2");
+    assert_eq!(group.status().unwrap().apply_level, 2);
+
+    let mk_edge_cmd = |body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/api/v1/edge/sync".into(),
+        query: String::new(),
+        body_b64: trajectdb::codec::base64::base64_encode(body),
+        headers: BTreeMap::new(),
+        auth_token: Some("admin-edge-manifest-key".into()),
+        principal: None,
+    };
+
+    // 1. Manifest mode with an unused `memories` array must NOT be rejected by the push-only
+    //    memory geo pre-check and must return HTTP 200 cleanly.
+    let manifest_body =
+        br#"{"mode":"manifest","chunk_hashes":[],"memories":[{"memory_id":"m","content":"x"}]}"#;
+    let (idx, term, spans) = group
+        .propose_cmd_local(mk_edge_cmd(manifest_body), None)
+        .expect("manifest mode with unused memories must not be refused pre-log")
+        .expect("leader accepted");
+    let rec = group
+        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+        .expect("commit manifest mode");
+    assert_eq!(
+        rec.http_status,
+        Some(200),
+        "manifest mode edge/sync must return 200: {rec:?}"
+    );
+    assert!(group.status().unwrap().last_apply_error.is_none());
+    assert_eq!(
+        db.query("SELECT memory_id FROM memories").unwrap().rows.len(),
+        0,
+        "manifest mode must not persist ignored memories"
+    );
+
+    // 2. Push mode with the same untagged memory MUST still be refused BEFORE entering the Raft
+    //    log with `geo_residency_violation`.
+    let log_len_before = group.status().unwrap().log_len;
+    let push_body = br#"{"mode":"push","memories":[{"memory_id":"m","content":"x"}]}"#;
+    let push_res = group.propose_cmd_local(mk_edge_cmd(push_body), None);
+    assert!(
+        matches!(
+            push_res,
+            Err(trajectdb::DbError::PermissionDenied(ref msg))
+                if msg.contains("geo_residency_violation")
+        ),
+        "push mode with unregistered memory must be refused pre-log with geo_residency_violation: {push_res:?}"
+    );
+    assert_eq!(
+        group.status().unwrap().log_len,
+        log_len_before,
+        "refused push mode edge/sync must not append to Raft log"
+    );
+}

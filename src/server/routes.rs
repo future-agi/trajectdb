@@ -3825,10 +3825,12 @@ fn resolve_rl_signal_explicit_tenant_l2(
 }
 
 /// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` write routes at
-/// apply level 2+. Structured routes use the same cache-free deterministic tenant extraction as
-/// level-2 replicated apply, while `/api/v1/edge/sync` push memories consult in-batch span hints
-/// and `trace_tenant_cache` matching `put_memory`, so disallowed writes are refused before
-/// entering the Raft log without weakening fail-closed follower halt semantics on policy drift.
+/// apply level 2+. Structured routes use cache-free deterministic tenant extraction matching
+/// level-2 replicated apply, while `/api/v1/edge/sync` push memories (along with `/api/v1/memories`,
+/// `/mcp` `trajectdb_store_memory`, and `/api/v1/rl/signals`) are pre-checked in
+/// `precheck_replicated_http_geo_residency` using leader-stamped `resolved_trace_tenants`, so
+/// disallowed writes are refused before entering the Raft log without weakening fail-closed
+/// follower halt semantics on policy drift.
 pub(crate) fn pre_check_local_http_write_geo_residency(
     db: &TrajectDb,
     method: &str,
@@ -10911,6 +10913,7 @@ pub(crate) fn extract_replicated_http_geo_trace_ids(
         "/api/v1/edge/sync" => {
             if let Ok(s) = std::str::from_utf8(&req.body)
                 && let Ok(val) = json::parse(s)
+                && val.get("mode").and_then(JsonValue::as_str) == Some("push")
             {
                 if let Some(mems) = val.get("memories").and_then(JsonValue::as_array) {
                     for item in mems {
@@ -11104,9 +11107,39 @@ pub(crate) fn precheck_replicated_http_geo_residency(
             if principal.is_admin
                 && let Ok(s) = std::str::from_utf8(&req.body)
                 && let Ok(val) = json::parse(s)
+                && val.get("mode").and_then(JsonValue::as_str) == Some("push")
                 && let Some(mems) = val.get("memories").and_then(JsonValue::as_array)
             {
+                if let Some(arr) = val.get("spans").and_then(JsonValue::as_array) {
+                    if arr.len() > MAX_EDGE_SYNC_SPANS {
+                        return Ok(());
+                    }
+                    if !arr.is_empty()
+                        && db
+                            .check_span_write_rbac(principal.resolved_role.as_deref())
+                            .is_err()
+                    {
+                        return Ok(());
+                    }
+                    let mut spans = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let norm = normalize_edge_sync_span_json(item);
+                        let Ok(mut sp) = Span::from_json(&norm) else {
+                            return Ok(());
+                        };
+                        apply_span_builtin_extensions(db, &norm, &mut sp);
+                        spans.push(sp);
+                    }
+                    if check_span_write_rls_scope(db, principal, &mut spans).is_err() {
+                        return Ok(());
+                    }
+                }
                 if mems.len() > MAX_EDGE_SYNC_MEMORIES {
+                    return Ok(());
+                }
+                if !mems.is_empty()
+                    && !matches!(principal_can_access_memories_table(db, principal), Ok(true) if principal_can_write_table(db, principal, "memories"))
+                {
                     return Ok(());
                 }
                 let mut memories = Vec::with_capacity(mems.len());
