@@ -1200,11 +1200,14 @@ fn discover_latest_manifest_version(
     known_min_version: u64,
 ) -> Result<Option<(u64, u64)>> {
     let current_key = stateless_current_key(prefix);
-    let hint_version = store
-        .get(&current_key)
-        .ok()
-        .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
-        .unwrap_or(0);
+    let hint_version = match store.get(&current_key) {
+        Ok(b) => std::str::from_utf8(&b)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0),
+        Err(DbError::NotFound(_)) => 0,
+        Err(e) => return Err(e),
+    };
 
     let mut start = hint_version.max(known_min_version);
     if start == 0 && store.exists(&stateless_manifest_key(prefix, 1))? {

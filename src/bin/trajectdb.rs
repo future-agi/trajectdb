@@ -1251,7 +1251,7 @@ fn build_object_store(parsed: &ParsedArgs) -> Result<Option<(Arc<dyn ObjectStore
         access_key,
         secret_key,
         session_token,
-        timeout_secs: 30,
+        timeout_secs: S3HttpConfig::timeout_secs_from_env(),
         use_tls,
         tls_config,
     });
