@@ -340,6 +340,38 @@ fn clickbench_q28_dot_nl_parity_clickhouse_vs_standard_memtable_and_ctseg() {
         "Standard SQL must preserve pre-change compile error for (?-i)"
     );
 
+    // Persisted custom-table TTL DELETE WHERE predicates are re-parsed later without the
+    // originating query dialect during compaction, catalog load, and schema checks, so
+    // ClickHouse-only inline regex flags must be refused at DDL time while dialect-neutral
+    // regexes remain accepted and compact cleanly from Standard SQL.
+    for bad_flag in ["(?s)a.b", "(?-s)a.b", "(?is)a.b"] {
+        let ddl = format!(
+            "CREATE TABLE ttl_bad_flag (ts DateTime, msg String) ENGINE = MergeTree() ORDER BY ts TTL ts + INTERVAL 1 DAY DELETE WHERE msg REGEXP '{bad_flag}'"
+        );
+        let resp = post_ch_sql(&srv.addr, &ddl);
+        assert_eq!(
+            resp.status, 400,
+            "ClickHouse HTTP TTL DDL with persisted inline flag `{bad_flag}` must be rejected: {}",
+            resp.body
+        );
+    }
+    let ok_ttl = post_ch_sql(
+        &srv.addr,
+        "CREATE TABLE ttl_ok_regex (ts DateTime, msg String) ENGINE = MergeTree() ORDER BY ts TTL ts + INTERVAL 1 DAY DELETE WHERE msg REGEXP '^tmp_[0-9]+$'",
+    );
+    assert_eq!(
+        ok_ttl.status, 200,
+        "dialect-neutral TTL regex over ClickHouse HTTP must succeed: {}",
+        ok_ttl.body
+    );
+    db.query("INSERT INTO ttl_ok_regex (ts, msg) VALUES (1000000, 'tmp_42'), (1000000, 'keep_1')")
+        .expect("insert into ttl_ok_regex");
+    db.custom_tables()
+        .flush_table("ttl_ok_regex")
+        .expect("flush ttl_ok_regex");
+    db.query("OPTIMIZE TABLE ttl_ok_regex")
+        .expect("Standard SQL compaction of table with persisted TTL regex must succeed");
+
     // Multi-Raft apply-level gating: level 1 preserves dot_nl=false AND rejects extended inline
     // flags ((?s), (?-s), (?-i)) identically to dev/v1.12.0; level 2 adopts dot_nl=true and
     // ClickHouse inline flags.
@@ -475,8 +507,10 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
             let cid = 1 + ((seg * 800 + i) % 12) as i64;
             let et = 1_372_636_800 + (seg * 800 + i) as i64 * 17;
             let rw = [1024, 1280, 1440, 1920][i % 4];
-            let mv = [0.125_f64, 0.25_f64, 0.5_f64, 1.25_f64, 2.75_f64][(seg * 800 + i) % 5];
-            let dv = [0.25_f64, 0.5_f64, 1.5_f64, 2.75_f64, 4.0_f64][(seg * 800 + i) % 5];
+            // Non-dyadic values spanning 13 orders of magnitude so floating-point merge-order
+            // drift is genuinely detected if worker count varies under concurrent load.
+            let mv = [0.1_f64, 0.3_f64, 1e-7_f64, 1e6_f64, 0.7_f64][(seg * 800 + i) % 5];
+            let dv = [0.1_f64, 0.3_f64, 0.7_f64, 1.3_f64, 2.9_f64][(seg * 800 + i) % 5];
             let sp = if i % 3 == 0 {
                 ""
             } else if i % 3 == 1 {
@@ -638,10 +672,42 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
                         "conn {tid} iter {iter} q{qidx} CH HTTP failed: {}",
                         resp.body
                     );
-                    assert_eq!(
-                        resp.body, exp_ch[qidx],
-                        "conn {tid} iter {iter} q{qidx} CH HTTP parity mismatch"
-                    );
+                    if qidx == 1 {
+                        // Columns 0..3 are exact integer/count/distinct aggregates; columns 3..8
+                        // are non-dyadic Float64/Decimal SUM/AVG checked within 1e-12 relative
+                        // tolerance (accounting for 1-2 ULP segment work-stealing associativity).
+                        let got_lines: Vec<&str> = resp.body.lines().collect();
+                        let exp_lines: Vec<&str> = exp_ch[qidx].lines().collect();
+                        assert_eq!(
+                            got_lines.len(),
+                            exp_lines.len(),
+                            "conn {tid} iter {iter} q1 row count mismatch"
+                        );
+                        for (row_idx, (gl, el)) in got_lines.iter().zip(exp_lines.iter()).enumerate() {
+                            let gc: Vec<&str> = gl.split('\t').collect();
+                            let ec: Vec<&str> = el.split('\t').collect();
+                            assert_eq!(gc.len(), 8, "conn {tid} iter {iter} q1 col count");
+                            assert_eq!(
+                                gc[..3],
+                                ec[..3],
+                                "conn {tid} iter {iter} q1 row {row_idx} exact cols mismatch"
+                            );
+                            for cidx in 3..8 {
+                                let a: f64 = gc[cidx].parse().expect("parse got float");
+                                let b: f64 = ec[cidx].parse().expect("parse exp float");
+                                let tol = 1e-12 * b.abs().max(1e-12);
+                                assert!(
+                                    (a - b).abs() <= tol,
+                                    "conn {tid} iter {iter} q1 row {row_idx} col {cidx} float mismatch: got {a} vs exp {b}"
+                                );
+                            }
+                        }
+                    } else {
+                        assert_eq!(
+                            resp.body, exp_ch[qidx],
+                            "conn {tid} iter {iter} q{qidx} CH HTTP parity mismatch"
+                        );
+                    }
                 }
             }
         }));

@@ -3687,6 +3687,13 @@ pub(crate) fn validate_constant_regexes_in_expr_pub(expr: &Expr) -> Result<()> {
     validate_constant_regexes_in_expr_with_dot_nl(expr, active_query_regex_dot_nl())
 }
 
+/// Dialect-neutral constant regex validation (`dot_nl = false`) for persisted SQL expressions
+/// (such as custom-table TTL `DELETE WHERE` predicates) that are later re-parsed without the
+/// originating query dialect during compaction, catalog load, or schema checks.
+pub(crate) fn validate_constant_regexes_strict_in_expr_pub(expr: &Expr) -> Result<()> {
+    validate_constant_regexes_in_expr_with_dot_nl(expr, false)
+}
+
 pub(crate) fn validate_constant_regexes_in_select_with_dot_nl_pub(
     stmt: &SelectStmt,
     dot_nl: bool,
