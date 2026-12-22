@@ -3373,6 +3373,50 @@ fn edge_sync_rejects_recipe_and_inline_materialization_amplification_bombs() {
         assert_eq!(st, 413, "merkle_nodes amplification bomb must 413 on {target}: {resp}");
     }
 
+    // (6) Multi-chunk Merkle node CPU amplification: 140 distinct Merkle nodes sharing ONE 4 MiB
+    //     FastCDC-sized multi-chunk recipe (512 × 8 KiB chunks -> 560 MiB > 512 MiB cap) ->
+    //     atomic 413 on BOTH single node AND coordinator (zero spans/nodes committed).
+    let mut mc_chunks_json = Vec::new();
+    let mut mc_part_hexes = Vec::new();
+    let mut mc_full = Vec::with_capacity(4 * 1024 * 1024);
+    for pi in 0..512usize {
+        let mut p = vec![b'm'; 8 * 1024];
+        let tag = format!("p{pi:03}:");
+        p[..tag.len()].copy_from_slice(tag.as_bytes());
+        let ph = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&p)).to_hex();
+        let pb64 = trajectdb::codec::base64::base64_encode(&trajectdb::codec::lz4::compress(&p));
+        mc_chunks_json.push(format!(
+            r#"{{"hash":"{ph}","encoding":"lz4","lz4_b64":"{pb64}","raw_len":{}}}"#,
+            p.len()
+        ));
+        mc_part_hexes.push(format!(r#""{ph}""#));
+        mc_full.extend_from_slice(&p);
+    }
+    let mc_recipe_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&mc_full)).to_hex();
+    let mut mc_nodes = Vec::with_capacity(140);
+    for i in 0..140usize {
+        let role = format!("mc{i}");
+        let nh = make_merkle_node_hash(None, &role, &mc_full);
+        let nhex = trajectdb::model::ids::Hash256(nh).to_hex();
+        mc_nodes.push(format!(
+            r#"{{"hash":"{nhex}","role":"{role}","content_blob":"{mc_recipe_hex}"}}"#
+        ));
+    }
+    let mc_merkle_bomb = format!(
+        r#"{{"mode":"push","chunks":[{}],"blobs":[{{"hash":"{mc_recipe_hex}","chunk_hashes":[{}]}}],"merkle_nodes":[{}],"spans":[],"memories":[]}}"#,
+        mc_chunks_json.join(","),
+        mc_part_hexes.join(","),
+        mc_nodes.join(",")
+    );
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &mc_merkle_bomb);
+        assert_eq!(
+            st, 413,
+            "multi-chunk merkle_nodes CPU amplification bomb (560 MiB > 512 MiB) must 413 on {target}: {resp}"
+        );
+    }
+
     // Verify atomic rejection: zero spans committed on single node or coordinator shards.
     assert_eq!(
         single.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
@@ -4010,6 +4054,280 @@ fn edge_sync_coordinator_copy_budget_stateless_guard_and_high_volume_sdk_pages()
         640,
         "tip span on standalone stateless-S3 must hydrate all 640 prompt turns"
     );
+
+    // 3b. Standalone stateless-S3 single-span amplification bomb: 5,000-node chain sharing ONE
+    //     64 KiB SDK-sized chunk (~320 MiB > 256 MiB production per-span cap) must fail
+    //     atomically with 413 without allocating gigabytes or committing any span.
+    let bomb_64k = vec![b'P'; 64 * 1024];
+    let bomb_64k_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&bomb_64k)).to_hex();
+    let bomb_64k_b64 =
+        trajectdb::codec::base64::base64_encode(&trajectdb::codec::lz4::compress(&bomb_64k));
+    // Push 5,000 nodes across 10 small pages (each ~32 MiB Merkle hash << 512 MiB cap), then push
+    // a single span referencing the 5,000-node tip on standalone stateless-S3 -> atomic 413!
+    let mut prev_5k: Option<[u8; 32]> = None;
+    let mut batch_nodes = Vec::with_capacity(500);
+    for i in 0..5_000usize {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        let nh = make_merkle_node_hash(prev_5k, role, &bomb_64k);
+        let nhex = trajectdb::model::ids::Hash256(nh).to_hex();
+        let pjson = prev_5k
+            .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+            .unwrap_or_default();
+        batch_nodes.push(format!(
+            r#"{{"hash":"{nhex}","role":"{role}","content_blob":"{bomb_64k_hex}"{pjson}}}"#
+        ));
+        prev_5k = Some(nh);
+        if batch_nodes.len() == 500 {
+            let chunk_part = if i < 500 {
+                format!(
+                    r#"{{"hash":"{bomb_64k_hex}","encoding":"lz4","lz4_b64":"{bomb_64k_b64}","raw_len":{}}}"#,
+                    bomb_64k.len()
+                )
+            } else {
+                String::new()
+            };
+            let (st_n, resp_n) = http_post_json(
+                &s3_srv.addr,
+                "/api/v1/edge/sync",
+                &format!(
+                    r#"{{"mode":"push","chunks":[{chunk_part}],"merkle_nodes":[{}],"spans":[],"memories":[]}}"#,
+                    batch_nodes.join(",")
+                ),
+            );
+            assert_eq!(st_n, 200, "seeding 5k-node batch failed: {resp_n}");
+            batch_nodes.clear();
+        }
+    }
+    let tip_5k_hex = trajectdb::model::ids::Hash256(prev_5k.unwrap()).to_hex();
+    let tid_5k_bomb = "e8000000000000000000000000005000";
+    let (st_5kb, resp_5kb) = http_post_json(
+        &s3_srv.addr,
+        "/api/v1/edge/sync",
+        &format!(
+            r#"{{"mode":"push","chunks":[],"spans":[{{"trace_id":"{tid_5k_bomb}","span_id":"e800000000005000","name":"bomb5k","kind":"llm","status":"ok","start_ns":1765000000000000000,"prompt_head_hash":"{tip_5k_hex}","output_text":"boom"}}],"memories":[]}}"#
+        ),
+    );
+    assert_eq!(
+        st_5kb, 413,
+        "standalone stateless-S3 single-span 5,000 x 64 KiB chain (320 MiB > 256 MiB) must fail atomically with 413: {resp_5kb}"
+    );
+    assert_eq!(
+        s3_db
+            .get_trace_spans(&TraceId::parse_flexible(tid_5k_bomb).unwrap())
+            .unwrap()
+            .len(),
+        0,
+        "atomic 413 on stateless-S3 single-span amplification bomb must commit zero spans"
+    );
+
+    // 3c. SDK incremental pager alignment (`all_req` full-chain bytes across already-synced
+    //     remote ancestors) + coordinator incremental re-push manifest deduplication:
+    //     Verify `TrajectEdgeDb::build_sync_page` still counts remote ancestors' chain bytes
+    //     when extending already-synced conversations so pages stay under the 64 MiB soft budget,
+    //     and verify a 2-shard coordinator does not re-copy/re-charge already-present chunks on
+    //     subsequent pushes extending the same chain.
+    {
+        use trajectdb::edge::{EdgeSpanMeta, TrajectEdgeDb};
+        let mut edb = TrajectEdgeDb::new();
+        let big_turn = "X".repeat(64 * 1024);
+        // Seed 5 conversations of 256 turns each (~16 MiB chain each -> 5 conversations = ~80 MiB > 64 MiB).
+        for c in 0..5usize {
+            let mut msgs: Vec<(String, String)> = Vec::with_capacity(256);
+            for t in 0..256usize {
+                msgs.push((
+                    if t % 2 == 0 { "user" } else { "assistant" }.into(),
+                    format!("c{c}-t{t}-{big_turn}"),
+                ));
+            }
+            edb.ingest_messages(
+                &format!("inc_tr_{c}"),
+                &msgs,
+                EdgeSpanMeta {
+                    span_id: Some(format!("f10000000000000{c}")),
+                    timestamp_ms: 1_765_000_000_000 + c as u64,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        // Snapshot the remote manifest after initial sync, then append 1 turn to each of the 5
+        // conversations (each extension is only 64 KiB new, but its full chain is ~16 MiB).
+        let remote_manifest = edb.sync_manifest();
+        for c in 0..5usize {
+            let mut msgs: Vec<(String, String)> = Vec::with_capacity(257);
+            for t in 0..257usize {
+                msgs.push((
+                    if t % 2 == 0 { "user" } else { "assistant" }.into(),
+                    format!("c{c}-t{t}-{big_turn}"),
+                ));
+            }
+            edb.ingest_messages(
+                &format!("inc_tr_{c}"),
+                &msgs,
+                EdgeSpanMeta {
+                    span_id: Some(format!("f20000000000000{c}")),
+                    timestamp_ms: 1_765_000_100_000 + c as u64,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let inc_page = edb.build_sync_page(&remote_manifest, 0);
+        assert!(
+            inc_page.has_more,
+            "5 incremental spans extending 5 already-synced ~16 MiB chains (~80 MiB total > 64 MiB) must paginate even though remote already has the ancestors"
+        );
+        assert!(
+            inc_page.spans.len() < 5,
+            "first incremental page must hold < 5 spans when full chains exceed 64 MiB (got {})",
+            inc_page.spans.len()
+        );
+    }
+    {
+        // Coordinator incremental re-push deduplication: 2 shards; Push 1 places 25 × 4 MiB
+        // high-entropy chunks (~133 MiB wire) on shard 0 and references them from shard 1 (copied
+        // to shard 1 once). Push 2 extends that chain on shard 1 AND adds 25 NEW × 4 MiB chunks
+        // (~133 MiB wire). Without manifest dedup, Push 2 would re-copy Push 1's 133 MiB + new
+        // 133 MiB = 266 MiB > 256 MiB -> 413; with manifest dedup Push 2 copies only 133 MiB -> 200!
+        let d0 = TempDb::open("coord_inc_dedup_s0");
+        let d1 = TempDb::open("coord_inc_dedup_s1");
+        let h0 = spawn_server(d0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+        let h1 = spawn_server(d1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+        let mut r2 = ConsistentHashRing::new(128);
+        r2.add_shard(0, vec![format!("http://{}", h0.addr)]);
+        r2.add_shard(1, vec![format!("http://{}", h1.addr)]);
+        let c2 = spawn_coordinator(r2.clone(), "127.0.0.1:0").expect("spawn 2-shard coord");
+
+        // Find a trace ID routing to shard 1.
+        let mut tid_s1 = String::new();
+        for probe in 1u64..10_000 {
+            let cand = format!("f300000000000000{:016x}", probe);
+            if r2.route(&cand).map(|sg| sg.shard_id) == Some(1) {
+                tid_s1 = cand;
+                break;
+            }
+        }
+        assert!(!tid_s1.is_empty());
+
+        // Helper to build 25 high-entropy 4 MiB chunks whose hashes route to shard 0.
+        let gen_chunks_on_s0 = |seed_base: u64| -> Vec<(String, Vec<u8>)> {
+            let mut out = Vec::with_capacity(25);
+            let mut attempt = 0u64;
+            while out.len() < 25 {
+                attempt += 1;
+                let mut raw = vec![0u8; 4 * 1024 * 1024];
+                let mut st = seed_base.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                for b in &mut raw {
+                    st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = st;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    z ^= z >> 31;
+                    *b = 33 + (z % 90) as u8;
+                }
+                let hhex =
+                    trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&raw)).to_hex();
+                if r2.route(&hhex).map(|sg| sg.shard_id) == Some(0) {
+                    out.push((hhex, raw));
+                }
+            }
+            out
+        };
+        let upload_chunks = |chunks: &[(String, Vec<u8>)]| {
+            let mut batch = Vec::new();
+            for (idx, (hhex, raw)) in chunks.iter().enumerate() {
+                let b64 = trajectdb::codec::base64::base64_encode(raw);
+                batch.push(format!(r#"{{"hash":"{hhex}","data_b64":"{b64}"}}"#));
+                if batch.len() == 4 || idx + 1 == chunks.len() {
+                    let (st, resp) = http_post_json(
+                        &c2.addr,
+                        "/api/v1/edge/sync",
+                        &format!(
+                            r#"{{"mode":"push","chunks":[{}],"spans":[],"memories":[]}}"#,
+                            batch.join(",")
+                        ),
+                    );
+                    assert_eq!(st, 200, "chunk upload failed: {resp}");
+                    batch.clear();
+                }
+            }
+        };
+
+        let ch_wave1 = gen_chunks_on_s0(0x1111_0000_0000_0000);
+        let ch_wave2 = gen_chunks_on_s0(0x2222_0000_0000_0000);
+        upload_chunks(&ch_wave1);
+        upload_chunks(&ch_wave2);
+
+        // Push 1: chain of 25 nodes referencing wave1 chunks -> ~133 MiB copied to shard 1 -> 200!
+        let mut prev_c: Option<[u8; 32]> = None;
+        let mut nodes_w1 = Vec::with_capacity(25);
+        for (i, (hhex, raw)) in ch_wave1.iter().enumerate() {
+            let role = format!("w1_{i}");
+            let nh = make_merkle_node_hash(prev_c, &role, raw);
+            let nhex = trajectdb::model::ids::Hash256(nh).to_hex();
+            let pjson = prev_c
+                .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+                .unwrap_or_default();
+            nodes_w1.push(format!(
+                r#"{{"hash":"{nhex}","role":"{role}","content_blob":"{hhex}"{pjson}}}"#
+            ));
+            prev_c = Some(nh);
+        }
+        let tip_w1 = trajectdb::model::ids::Hash256(prev_c.unwrap()).to_hex();
+        let (st_w1, resp_w1) = http_post_json(
+            &c2.addr,
+            "/api/v1/edge/sync",
+            &format!(
+                r#"{{"mode":"push","chunks":[],"merkle_nodes":[{}],"spans":[{{"trace_id":"{tid_s1}","span_id":"f300000000000001","name":"w1","kind":"llm","status":"ok","start_ns":1765000000000000000,"prompt_head_hash":"{tip_w1}","output_text":"ok1"}}],"memories":[]}}"#,
+                nodes_w1.join(",")
+            ),
+        );
+        assert_eq!(st_w1, 200, "coordinator wave 1 push (~133 MiB) must 200: {resp_w1}");
+
+        // Push 2: extend wave 1 chain with 25 wave 2 nodes (~133 MiB new; 266 MiB > 256 MiB if
+        // wave 1 were re-copied!). Manifest dedup skips wave 1 on shard 1 -> 200 + 50 turns!
+        let mut nodes_w2 = Vec::with_capacity(25);
+        for (i, (hhex, raw)) in ch_wave2.iter().enumerate() {
+            let role = format!("w2_{i}");
+            let nh = make_merkle_node_hash(prev_c, &role, raw);
+            let nhex = trajectdb::model::ids::Hash256(nh).to_hex();
+            let pjson = prev_c
+                .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+                .unwrap_or_default();
+            nodes_w2.push(format!(
+                r#"{{"hash":"{nhex}","role":"{role}","content_blob":"{hhex}"{pjson}}}"#
+            ));
+            prev_c = Some(nh);
+        }
+        let tip_w2 = trajectdb::model::ids::Hash256(prev_c.unwrap()).to_hex();
+        let (st_w2, resp_w2) = http_post_json(
+            &c2.addr,
+            "/api/v1/edge/sync",
+            &format!(
+                r#"{{"mode":"push","chunks":[],"merkle_nodes":[{}],"spans":[{{"trace_id":"{tid_s1}","span_id":"f300000000000002","name":"w2","kind":"llm","status":"ok","start_ns":1765000001000000000,"prompt_head_hash":"{tip_w2}","output_text":"ok2"}}],"memories":[]}}"#,
+                nodes_w2.join(",")
+            ),
+        );
+        assert_eq!(
+            st_w2, 200,
+            "coordinator wave 2 extending wave 1 must dedup existing chunks via manifest and 200: {resp_w2}"
+        );
+        let got_inc = d1
+            .db
+            .get_trace_spans_hydrated(&TraceId::parse_flexible(&tid_s1).unwrap())
+            .unwrap();
+        let sp_w2 = got_inc.iter().find(|s| s.name == "w2").expect("w2 span present");
+        assert_eq!(
+            sp_w2.input_messages.len(),
+            50,
+            "wave 2 span on shard 1 must hydrate all 50 turns across wave 1 + wave 2"
+        );
+
+        c2.stop();
+        h0.stop();
+        h1.stop();
+    }
 
     // 4. Combining stateless-S3 with Multi-Raft must fail closed in ShardRaftGroup::open
     //    AND in `trajectdb serve --stateless-s3 --multi-raft-*`.

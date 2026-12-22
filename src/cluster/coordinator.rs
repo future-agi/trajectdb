@@ -8380,8 +8380,100 @@ fn route_edge_sync_push(
         }
         Ok(None)
     };
+    // Query a shard's `/api/v1/edge/sync` manifest endpoint (in <= 100,000-hash batches) to
+    // check which chunks or derived `TEDG-BLOB\0`/`TEDG-META\0` keys are already present and
+    // readable by this caller on `sid`, without downloading chunk payloads.
+    let shard_manifest_present =
+        |sid: u32, hashes: &[Hash256]| -> std::result::Result<HashSet<Hash256>, (u16, String)> {
+            let mut present = HashSet::new();
+            if hashes.is_empty() {
+                return Ok(present);
+            }
+            let Some(eps) = endpoints_by_shard.get(&sid) else {
+                return Ok(present);
+            };
+            let read_eps = leader_first_read_endpoints(state, sid, eps);
+            let hdrs = derive_shard_headers(fwd_hdrs, sid);
+            for chunk_batch in hashes.chunks(100_000) {
+                let mut req_obj = BTreeMap::new();
+                req_obj.insert("mode".into(), JsonValue::String("manifest".into()));
+                req_obj.insert(
+                    "chunk_hashes".into(),
+                    JsonValue::Array(
+                        chunk_batch
+                            .iter()
+                            .map(|h| JsonValue::String(h.to_hex()))
+                            .collect(),
+                    ),
+                );
+                let body_bytes = JsonValue::Object(req_obj).to_canonical_string().into_bytes();
+                match send_with_safe_failover(
+                    state,
+                    &read_eps,
+                    "POST",
+                    "/api/v1/edge/sync",
+                    &body_bytes,
+                    &hdrs,
+                    true,
+                    MAX_EDGE_SYNC_MEDIA_FETCH_BYTES,
+                ) {
+                    Ok((200, resp_bytes)) => {
+                        if let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
+                            && let Ok(parsed) = json::parse(resp_str)
+                            && let Some(arr) = parsed
+                                .get("present_chunk_hashes")
+                                .and_then(|v| v.as_array())
+                        {
+                            for item in arr {
+                                if let Some(s) = item.as_str()
+                                    && let Ok(h) = Hash256::from_hex(s)
+                                {
+                                    present.insert(h);
+                                }
+                            }
+                        }
+                    }
+                    Ok((401 | 403, _)) => return Ok(HashSet::new()),
+                    Ok((status, body)) => {
+                        return Err((status, String::from_utf8_lossy(&body).into_owned()));
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let code = if msg.contains("413") { 413 } else { 503 };
+                        return Err((code, msg));
+                    }
+                }
+            }
+            Ok(present)
+        };
+    let probe_stored_exists =
+        |h: &Hash256| -> std::result::Result<Option<usize>, (u16, String)> {
+            let hex = h.to_hex();
+            let primary_sid = ring.route(&hex).map(|sg| sg.shard_id);
+            let mut probe_order: Vec<u32> = Vec::with_capacity(endpoints_by_shard.len());
+            if let Some(sid) = primary_sid {
+                probe_order.push(sid);
+            }
+            for &sid in endpoints_by_shard.keys() {
+                if Some(sid) != primary_sid {
+                    probe_order.push(sid);
+                }
+            }
+            for sid in probe_order {
+                let present = shard_manifest_present(sid, std::slice::from_ref(h))?;
+                if present.contains(h) {
+                    chunk_shard_map.borrow_mut().entry(*h).or_insert(sid);
+                    return Ok(Some(0));
+                }
+            }
+            Ok(None)
+        };
     let coord_meta = if resolve_blobs_on_coord {
-        match crate::server::routes::resolve_edge_sync_push_for_coordinator(&mut val, &read_stored) {
+        match crate::server::routes::resolve_edge_sync_push_for_coordinator(
+            &mut val,
+            &read_stored,
+            Some(&probe_stored_exists),
+        ) {
             Ok(meta) => Some(meta),
             Err((code, msg)) => return HttpResponse::error_json(code, &msg),
         }
@@ -8519,28 +8611,21 @@ fn route_edge_sync_push(
             )),
         }
     };
-    let mut total_coord_copy_wire_bytes: usize = 0;
-    let mut queue_extra_chunk =
+    let mut pending_extra_chunks_by_shard: BTreeMap<u32, Vec<Hash256>> = BTreeMap::new();
+    let queue_pending_chunk =
         |sid: u32,
          p: Hash256,
-         extra_chunk_hashes_by_shard: &mut BTreeMap<u32, Vec<Hash256>>,
-         extra_chunk_seen: &mut HashSet<(u32, Hash256)>|
-         -> std::result::Result<(), (u16, String)> {
+         pending_extra_chunks_by_shard: &mut BTreeMap<u32, Vec<Hash256>>,
+         extra_chunk_seen: &mut HashSet<(u32, Hash256)>| {
             if chunk_shard_map.borrow().get(&p).copied() == Some(sid)
                 || !extra_chunk_seen.insert((sid, p))
             {
-                return Ok(());
+                return;
             }
-            let (_raw_len, wire_len) = measure_and_cache_chunk(&p)?;
-            total_coord_copy_wire_bytes = total_coord_copy_wire_bytes.saturating_add(wire_len);
-            if total_coord_copy_wire_bytes > MAX_EDGE_SYNC_COORD_COPY_BYTES {
-                return Err((
-                    413,
-                    "edge sync cross-shard chunk copies exceed 256 MiB safety cap".into(),
-                ));
-            }
-            extra_chunk_hashes_by_shard.entry(sid).or_default().push(p);
-            Ok(())
+            pending_extra_chunks_by_shard
+                .entry(sid)
+                .or_default()
+                .push(p);
         };
 
     if let Some(meta) = coord_meta {
@@ -8596,14 +8681,12 @@ fn route_edge_sync_push(
                     return HttpResponse::error_json(503, "coordinator has no shards configured");
                 };
                 for p in &recipe_parts {
-                    if let Err((code, msg)) = queue_extra_chunk(
+                    queue_pending_chunk(
                         sid,
                         *p,
-                        &mut extra_chunk_hashes_by_shard,
+                        &mut pending_extra_chunks_by_shard,
                         &mut extra_chunk_seen,
-                    ) {
-                        return HttpResponse::error_json(code, &msg);
-                    }
+                    );
                 }
                 sid
             };
@@ -8640,8 +8723,9 @@ fn route_edge_sync_push(
         }
 
         // For every shard receiving spans or memories (including rebalance dual-write spans),
-        // ensure all transitively referenced unique chunks, multi-chunk recipes, and Merkle nodes
-        // are available on that shard before the spans/memories job runs.
+        // collect transitively referenced unique chunks, multi-chunk recipes, and Merkle nodes
+        // so we can deduplicate against each shard's manifest before copying or charging the
+        // 256 MiB cross-shard copy budget.
         let mut shard_data_targets: Vec<(u32, Vec<&JsonValue>, Vec<&JsonValue>)> = Vec::new();
         for (sid, part) in &parts {
             let Some(obj) = part.as_object() else {
@@ -8667,19 +8751,23 @@ fn route_edge_sync_push(
             shard_data_targets.push((new_sid, dual_spans.iter().collect(), Vec::new()));
         }
 
-        let mut ensure_blob_on_shard =
+        let ensure_blob_on_shard =
             |sid: u32,
              blob_hash: Hash256,
-             extra_chunk_hashes_by_shard: &mut BTreeMap<u32, Vec<Hash256>>,
+             pending_extra_chunks_by_shard: &mut BTreeMap<u32, Vec<Hash256>>,
              extra_chunk_seen: &mut HashSet<(u32, Hash256)>,
              meta_blobs_by_shard: &mut BTreeMap<u32, Vec<JsonValue>>,
-             meta_blob_seen: &mut HashSet<(u32, Hash256)>|
-             -> std::result::Result<(), (u16, String)> {
+             meta_blob_seen: &mut HashSet<(u32, Hash256)>| {
                 if let Some(recipe_parts) = meta.all_recipes.get(&blob_hash)
                     && recipe_parts.len() > 1
                 {
                     for p in recipe_parts {
-                        queue_extra_chunk(sid, *p, extra_chunk_hashes_by_shard, extra_chunk_seen)?;
+                        queue_pending_chunk(
+                            sid,
+                            *p,
+                            pending_extra_chunks_by_shard,
+                            extra_chunk_seen,
+                        );
                     }
                     if meta_blob_seen.insert((sid, blob_hash)) {
                         meta_blobs_by_shard
@@ -8688,14 +8776,13 @@ fn route_edge_sync_push(
                             .push(make_recipe_json(blob_hash, recipe_parts));
                     }
                 } else {
-                    queue_extra_chunk(
+                    queue_pending_chunk(
                         sid,
                         blob_hash,
-                        extra_chunk_hashes_by_shard,
+                        pending_extra_chunks_by_shard,
                         extra_chunk_seen,
-                    )?;
+                    );
                 }
-                Ok(())
             };
 
         for (sid, sp_list, mem_list) in shard_data_targets {
@@ -8722,16 +8809,15 @@ fn route_edge_sync_push(
                     if let Some(hs) = m.get(ref_key).and_then(|v| v.as_str())
                         && let Ok(bh) = Hash256::from_hex(hs)
                         && visited_blobs.insert(bh)
-                        && let Err((code, msg)) = ensure_blob_on_shard(
+                    {
+                        ensure_blob_on_shard(
                             sid,
                             bh,
-                            &mut extra_chunk_hashes_by_shard,
+                            &mut pending_extra_chunks_by_shard,
                             &mut extra_chunk_seen,
                             &mut meta_blobs_by_shard,
                             &mut meta_blob_seen,
-                        )
-                    {
-                        return HttpResponse::error_json(code, &msg);
+                        );
                     }
                 }
                 let has_inline_messages = m
@@ -8763,17 +8849,15 @@ fn route_edge_sync_push(
                             }
                         }
                         for (nh, content_blob, parent, role) in chain.into_iter().rev() {
-                            if visited_blobs.insert(content_blob)
-                                && let Err((code, msg)) = ensure_blob_on_shard(
+                            if visited_blobs.insert(content_blob) {
+                                ensure_blob_on_shard(
                                     sid,
                                     content_blob,
-                                    &mut extra_chunk_hashes_by_shard,
+                                    &mut pending_extra_chunks_by_shard,
                                     &mut extra_chunk_seen,
                                     &mut meta_blobs_by_shard,
                                     &mut meta_blob_seen,
-                                )
-                            {
-                                return HttpResponse::error_json(code, &msg);
+                                );
                             }
                             if meta_node_seen.insert((sid, nh)) {
                                 meta_nodes_by_shard
@@ -8782,17 +8866,15 @@ fn route_edge_sync_push(
                                     .push(make_node_json(nh, content_blob, parent, role));
                             }
                         }
-                    } else if visited_blobs.insert(head)
-                        && let Err((code, msg)) = ensure_blob_on_shard(
+                    } else if visited_blobs.insert(head) {
+                        ensure_blob_on_shard(
                             sid,
                             head,
-                            &mut extra_chunk_hashes_by_shard,
+                            &mut pending_extra_chunks_by_shard,
                             &mut extra_chunk_seen,
                             &mut meta_blobs_by_shard,
                             &mut meta_blob_seen,
-                        )
-                    {
-                        return HttpResponse::error_json(code, &msg);
+                        );
                     }
                 }
             }
@@ -8806,16 +8888,113 @@ fn route_edge_sync_push(
                 if let Some(hs) = m.get("content_blob").and_then(|v| v.as_str())
                     && let Ok(bh) = Hash256::from_hex(hs)
                     && visited_blobs.insert(bh)
-                    && let Err((code, msg)) = ensure_blob_on_shard(
+                {
+                    ensure_blob_on_shard(
                         sid,
                         bh,
-                        &mut extra_chunk_hashes_by_shard,
+                        &mut pending_extra_chunks_by_shard,
                         &mut extra_chunk_seen,
                         &mut meta_blobs_by_shard,
                         &mut meta_blob_seen,
-                    )
-                {
-                    return HttpResponse::error_json(code, &msg);
+                    );
+                }
+            }
+        }
+
+        // Deduplicate against each target shard's manifest BEFORE measuring, downloading, or
+        // charging `MAX_EDGE_SYNC_COORD_COPY_BYTES`, so repeated pushes extending already-synced
+        // chains never re-copy chunks or metadata that the target shard already holds.
+        let mut all_target_sids: BTreeSet<u32> = BTreeSet::new();
+        all_target_sids.extend(pending_extra_chunks_by_shard.keys().copied());
+        all_target_sids.extend(meta_blobs_by_shard.keys().copied());
+        all_target_sids.extend(meta_nodes_by_shard.keys().copied());
+        let mut total_coord_copy_wire_bytes: usize = 0;
+        for sid in all_target_sids {
+            let mut probe_hashes: Vec<Hash256> = Vec::new();
+            let mut probe_seen: HashSet<Hash256> = HashSet::new();
+            if let Some(chunks_for_sid) = pending_extra_chunks_by_shard.get(&sid) {
+                for &ch in chunks_for_sid {
+                    if probe_seen.insert(ch) {
+                        probe_hashes.push(ch);
+                    }
+                }
+            }
+            if let Some(blobs_for_sid) = meta_blobs_by_shard.get(&sid) {
+                for b in blobs_for_sid {
+                    if let Some(hs) = b.get("hash").and_then(|v| v.as_str())
+                        && let Ok(bh) = Hash256::from_hex(hs)
+                    {
+                        let rk = crate::server::routes::edge_blob_recipe_key(bh);
+                        if probe_seen.insert(rk) {
+                            probe_hashes.push(rk);
+                        }
+                    }
+                }
+            }
+            if let Some(nodes_for_sid) = meta_nodes_by_shard.get(&sid) {
+                for n in nodes_for_sid {
+                    if let Some(hs) = n.get("hash").and_then(|v| v.as_str())
+                        && let Ok(nh) = Hash256::from_hex(hs)
+                    {
+                        let nk = crate::server::routes::edge_merkle_node_key(nh);
+                        if probe_seen.insert(nk) {
+                            probe_hashes.push(nk);
+                        }
+                    }
+                }
+            }
+            let present = match shard_manifest_present(sid, &probe_hashes) {
+                Ok(p) => p,
+                Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+            };
+            if let Some(chunks_for_sid) = pending_extra_chunks_by_shard.remove(&sid) {
+                let mut missing_for_sid = Vec::new();
+                for ch in chunks_for_sid {
+                    if present.contains(&ch) {
+                        continue;
+                    }
+                    let (_raw_len, wire_len) = match measure_and_cache_chunk(&ch) {
+                        Ok(l) => l,
+                        Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+                    };
+                    total_coord_copy_wire_bytes =
+                        total_coord_copy_wire_bytes.saturating_add(wire_len);
+                    if total_coord_copy_wire_bytes > MAX_EDGE_SYNC_COORD_COPY_BYTES {
+                        return HttpResponse::error_json(
+                            413,
+                            "edge sync cross-shard chunk copies exceed 256 MiB safety cap",
+                        );
+                    }
+                    missing_for_sid.push(ch);
+                }
+                if !missing_for_sid.is_empty() {
+                    extra_chunk_hashes_by_shard.insert(sid, missing_for_sid);
+                }
+            }
+            if let Some(blobs_for_sid) = meta_blobs_by_shard.get_mut(&sid) {
+                blobs_for_sid.retain(|b| {
+                    b.get("hash")
+                        .and_then(|v| v.as_str())
+                        .and_then(|hs| Hash256::from_hex(hs).ok())
+                        .is_none_or(|bh| {
+                            !present.contains(&crate::server::routes::edge_blob_recipe_key(bh))
+                        })
+                });
+                if blobs_for_sid.is_empty() {
+                    meta_blobs_by_shard.remove(&sid);
+                }
+            }
+            if let Some(nodes_for_sid) = meta_nodes_by_shard.get_mut(&sid) {
+                nodes_for_sid.retain(|n| {
+                    n.get("hash")
+                        .and_then(|v| v.as_str())
+                        .and_then(|hs| Hash256::from_hex(hs).ok())
+                        .is_none_or(|nh| {
+                            !present.contains(&crate::server::routes::edge_merkle_node_key(nh))
+                        })
+                });
+                if nodes_for_sid.is_empty() {
+                    meta_nodes_by_shard.remove(&sid);
                 }
             }
         }

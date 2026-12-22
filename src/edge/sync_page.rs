@@ -257,23 +257,6 @@ impl TrajectEdgeDb {
             self.collect_ancestors(hash, &mut required_nodes);
         }
         known_set.clear();
-        for s in &remote.merkle_heads {
-            if let Ok(head) = parse_hash32(s) {
-                self.collect_ancestors(head, &mut known_set);
-            }
-        }
-        let mut nodes = Vec::new();
-        for h in required_nodes.keys() {
-            if !known_set.contains(h)
-                && let Some(n) = self.merkle_nodes.get(h)
-            {
-                referenced.insert(n.content_blob);
-                nodes.push((*h, n));
-            }
-        }
-        drop(required_nodes);
-        sort_sync_merkle_nodes(&mut nodes);
-
         refill_positions(&mut pos_map, &remote.memory_ids, remote.memory_hashes.len());
         let mut memories: Vec<&str> = Vec::new();
         for (id, mem) in &self.memories {
@@ -291,6 +274,38 @@ impl TrajectEdgeDb {
         }
         pos_map.clear();
         heapsort_ord(&mut memories);
+
+        for s in &remote.merkle_heads {
+            if let Ok(head) = parse_hash32(s) {
+                self.collect_ancestors(head, &mut known_set);
+            }
+        }
+        // Sort ALL required nodes (including ancestors already present on the remote) in
+        // parent-first order so `pos_map` computes exact full-chain materialized bytes even when
+        // extending an already-synced conversation, while `nodes` emits only unsynced nodes.
+        let mut all_req = Vec::new();
+        for h in required_nodes.keys() {
+            if let Some(n) = self.merkle_nodes.get(h) {
+                all_req.push((*h, n));
+            }
+        }
+        drop(required_nodes);
+        sort_sync_merkle_nodes(&mut all_req);
+        let mut nodes = Vec::new();
+        for (h, n) in all_req {
+            let p_bytes = n.parent.and_then(|p| pos_map.get(&p).copied()).unwrap_or(0);
+            pos_map.insert(
+                h,
+                p_bytes
+                    .saturating_add(self.strings.resolve(n.role_id).len())
+                    .saturating_add(n.raw_len as usize)
+                    .saturating_add(128),
+            );
+            if !known_set.contains(&h) {
+                referenced.insert(n.content_blob);
+                nodes.push((h, n));
+            }
+        }
 
         refill_hash_set(&mut known_set, &remote.chunk_hashes);
         let mut chunk_keys: Vec<&[u8; 32]> = Vec::new();
@@ -332,20 +347,6 @@ impl TrajectEdgeDb {
         drop(referenced);
         heapsort_ord(&mut blobs);
         refill_hash_set(&mut known_set, &remote.edge_hashes);
-
-        // Precompute parent-first cumulative chain bytes in `pos_map` (reusing the existing
-        // `HashMap<[u8; 32], usize>` with zero extra container instantiations in WASM).
-        for &(hash, node) in &nodes {
-            let p_bytes = node
-                .parent
-                .and_then(|p| pos_map.get(&p).copied())
-                .unwrap_or(0);
-            let total = p_bytes
-                .saturating_add(self.strings.resolve(node.role_id).len())
-                .saturating_add(node.raw_len as usize)
-                .saturating_add(128);
-            pos_map.insert(hash, total);
-        }
 
         'emit: {
             for &hash in &chunk_keys {
@@ -389,7 +390,8 @@ impl TrajectEdgeDb {
             }
             for (hash, node) in nodes {
                 let role = self.strings.resolve(node.role_id);
-                if page.accepts(448 + escaped(role), 0, 0, 0, false) {
+                let node_mat = (node.raw_len as usize).saturating_add(role.len());
+                if page.accepts(448 + escaped(role), 0, node_mat, 0, false) {
                     page.delta.merkle_nodes.push(self.node_to_sync(hash, node));
                 } else if page.delta.has_more {
                     break 'emit;

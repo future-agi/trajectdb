@@ -4629,7 +4629,7 @@ impl TrajectEdgeDb {
                         Some(agg_item)
                     } else {
                         return Err(qparse(
-                            "ORDER BY must reference a selected column, GROUP BY column, or aggregate",
+                            "ORDER BY must reference a selected column, alias, GROUP BY column, or aggregate",
                         ));
                     }
                 } else {
