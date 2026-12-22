@@ -2693,6 +2693,61 @@ fn datetime64_storage_topk_malformed_offset_does_not_false_prune() {
         assert_eq!(l2_desc_1, mem_desc_1);
     }
 
+    // Compacted (`clean_deduped == true`) `CanonicalNs` segment with equal-instant strings
+    // straddling the `LIMIT` boundary must still fall back and preserve exact raw tie-break order.
+    let s_lo = "2025-09-23 00:31:00";
+    let s_mid = "2025-09-23T00:31:00Z";
+    let s_hi = "2025-09-23T02:31:00+02:00";
+    assert!(s_lo < s_mid && s_mid < s_hi);
+    db.query(
+        "CREATE TABLE topk_compacted_tie (svc String, ts DateTime64(9)) \
+         ENGINE = MergeTree ORDER BY (svc, ts)",
+    )
+    .unwrap();
+    // Insert `s_hi` BEFORE `s_mid` BEFORE `s_lo` so compaction (which sorts by instant only)
+    // places `s_hi` earlier in physical segment order than `s_lo`!
+    db.query(&format!(
+        "INSERT INTO topk_compacted_tie VALUES \
+         ('cart', '2025-09-23 00:30:00'), \
+         ('cart', '{s_hi}'), \
+         ('cart', '{s_mid}'), \
+         ('cart', '{s_lo}'), \
+         ('cart', '2025-09-23 00:32:00')"
+    ))
+    .unwrap();
+    db.custom_tables()
+        .compact_table("topk_compacted_tie")
+        .unwrap();
+
+    for (base_q, lim) in [
+        (
+            "SELECT ts FROM topk_compacted_tie WHERE svc = 'cart' ORDER BY ts DESC",
+            2,
+        ),
+        (
+            "SELECT ts FROM topk_compacted_tie WHERE svc = 'cart' ORDER BY ts ASC",
+            2,
+        ),
+    ] {
+        let full = db.query(base_q).unwrap().rows;
+        let limited = db.query(&format!("{base_q} LIMIT {lim}")).unwrap().rows;
+        assert_eq!(
+            limited,
+            full[..lim].to_vec(),
+            "compacted CanonicalNs sorted-tail boundary tie must match unlimited prefix: {base_q}"
+        );
+    }
+    let desc2 = db
+        .query("SELECT ts FROM topk_compacted_tie WHERE svc = 'cart' ORDER BY ts DESC LIMIT 2")
+        .unwrap()
+        .rows;
+    assert_eq!(desc2[1][0].as_str(), Some(s_hi));
+    let asc2 = db
+        .query("SELECT ts FROM topk_compacted_tie WHERE svc = 'cart' ORDER BY ts ASC LIMIT 2")
+        .unwrap()
+        .rows;
+    assert_eq!(asc2[1][0].as_str(), Some(s_lo));
+
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -16445,10 +16445,11 @@ impl CustomTableStore {
         // - Case 1: `order_col == schema.order_by[0]` (case-insensitive)
         // - Case 2: `order_col == schema.order_by[1]` AND `preds` pins `schema.order_by[0]`
         //   with an exact `EqStr` / non-NaN `EqNum` (e.g., `ServiceName = 'cart'` in Q73/Q68/Q72).
-        // Skip for level-2 temporal ordering because on-disk layout sort is context-free and does
-        // not apply signed pre-1970 instant order or raw temporal tie-breaking.
+        // At apply level 2 (`order_temporal_v2`), per-segment eligibility is further gated by
+        // `seg_ord_col_is_level2_monotonic` (requiring `CanonicalNs` or single-tier non-negative
+        // `RawTicks`) plus an adjacent-row boundary tie check on `CanonicalNs` so raw tie-break
+        // ordering is never truncated while keeping Q73 sorted-tail tile pruning intact.
         let sorted_tail_pin_col_idx: Option<Option<usize>> = if state.clean_deduped
-            && !order_temporal_v2
             && !state.schema.order_by.is_empty()
         {
             if state.schema.order_by[0].eq_ignore_ascii_case(&ord_def.name) {
@@ -16472,18 +16473,19 @@ impl CustomTableStore {
                         ob0_zmk,
                         Some(ZoneMapKind::Str | ZoneMapKind::Int | ZoneMapKind::UInt)
                     );
-                let ob0_pinned = preds.iter().any(|p| match p {
-                    CtColPred::EqStr(c, _) => {
-                        c.eq_ignore_ascii_case(ob0_name) && ob0_allows_eq_str
-                    }
-                    CtColPred::EqNum(c, v) => {
-                        c.eq_ignore_ascii_case(ob0_name)
-                            && ob0_is_num
-                            && !v.is_nan()
-                            && (!ob0_is_float || *v != 0.0)
-                    }
-                    _ => false,
-                });
+                let ob0_pinned = (!order_temporal_v2 || !ob0_is_temporal)
+                    && preds.iter().any(|p| match p {
+                        CtColPred::EqStr(c, _) => {
+                            c.eq_ignore_ascii_case(ob0_name) && ob0_allows_eq_str
+                        }
+                        CtColPred::EqNum(c, v) => {
+                            c.eq_ignore_ascii_case(ob0_name)
+                                && ob0_is_num
+                                && !v.is_nan()
+                                && (!ob0_is_float || *v != 0.0)
+                        }
+                        _ => false,
+                    });
                 if ob0_pinned {
                     Some(Some(ob0_idx))
                 } else {
@@ -16905,14 +16907,16 @@ impl CustomTableStore {
             // Phase 2: Read ONLY `order_col` for `&ord_surviving` rows and update Top-K heap!
             let cleared_cutoff = schema_ref.col_cleared_before_seq.get(&ord_def.col_id).copied();
             let has_clear_cutoff = cleared_cutoff.is_some_and(|c| c > seg.min_write_seq);
+            let ord_entry = seg.cols_by_id.get(&ord_def.col_id);
             let fast_ord_eligible = !has_clear_cutoff
-                && seg
-                    .cols_by_id
-                    .get(&ord_def.col_id)
-                    .is_some_and(|e| e.col_type == ord_def.col_type);
+                && ord_entry.is_some_and(|e| e.col_type == ord_def.col_type);
+            let ord_temporal_sorted_ok = !order_temporal_v2
+                || ord_entry.is_some_and(|e| seg_ord_col_is_level2_monotonic(e, order_tkind));
 
             let sorted_tail_ok = all_non_null
+                && limit > 0
                 && fast_ord_eligible
+                && ord_temporal_sorted_ok
                 && match sorted_tail_pin_col_idx {
                     Some(None) => true,
                     Some(Some(ob0_idx)) => {
@@ -16929,7 +16933,7 @@ impl CustomTableStore {
                     }
                     None => false,
                 };
-            let ord_surviving: &[usize] = if sorted_tail_ok && surviving.len() > limit {
+            let mut ord_surviving: &[usize] = if sorted_tail_ok && surviving.len() > limit {
                 if desc {
                     &surviving[surviving.len() - limit..]
                 } else {
@@ -16938,9 +16942,30 @@ impl CustomTableStore {
             } else {
                 surviving.as_slice()
             };
+            // On `CanonicalNs` string blocks at level 2, compaction sorts by instant `ns`
+            // without raw-text tie-breaking. Verify the single row adjacent to the `limit`
+            // boundary has a strictly different instant (`ns(lo_row) < ns(hi_row)`); if tied,
+            // fall back to full `surviving` so every tied raw representation enters Top-K.
+            let boundary_pair: Option<(usize, usize)> = if sorted_tail_ok
+                && surviving.len() > limit
+                && order_temporal_v2
+                && ord_entry.is_some_and(|e| e.temporal_zm_mode == TemporalZmMode::CanonicalNs)
+            {
+                if desc {
+                    Some((
+                        surviving[surviving.len() - limit - 1],
+                        surviving[surviving.len() - limit],
+                    ))
+                } else {
+                    Some((surviving[limit - 1], surviving[limit]))
+                }
+            } else {
+                None
+            };
 
             let mut handled_fast = false;
             if fast_ord_eligible {
+                let mut loaded_selective_ord_tail = false;
                 if !raw_cache.contains_key(&ord_def.col_id) {
                     let num_tiles = row_count.div_ceil(CT_TILE_ROWS);
                     let ord_active_tiles: Option<Vec<bool>> =
@@ -16952,6 +16977,14 @@ impl CustomTableStore {
                                     at[t] = true;
                                 }
                             }
+                            if let Some((lo_r, hi_r)) = boundary_pair {
+                                for r in [lo_r, hi_r] {
+                                    let t = r / CT_TILE_ROWS;
+                                    if t < num_tiles {
+                                        at[t] = true;
+                                    }
+                                }
+                            }
                             if at.iter().any(|&a| !a) {
                                 Some(at)
                             } else {
@@ -16960,6 +16993,7 @@ impl CustomTableStore {
                         } else {
                             None
                         };
+                    loaded_selective_ord_tail = ord_active_tiles.is_some();
                     read_ctseg_raw_blocks_selective_lazy(
                         &mut file_opt,
                         seg,
@@ -16971,6 +17005,81 @@ impl CustomTableStore {
                         kr_ref,
                         bc_ref,
                     )?;
+                }
+                if let Some((lo_r, hi_r)) = boundary_pair {
+                    let strictly_separated = if let Some(raw) = raw_cache.get(&ord_def.col_id)
+                        && let Some(mut view) = CtBlockView::parse_cached(
+                            raw,
+                            row_count,
+                            bc_ref,
+                            seg,
+                            schema_ref,
+                            ord_def.col_id,
+                            kr_ref,
+                        )? {
+                        maybe_attach_tile_cache(
+                            &mut view,
+                            bc_ref,
+                            seg,
+                            schema_ref,
+                            ord_def.col_id,
+                            kr_ref,
+                        );
+                        matches!(
+                            (
+                                block_view_temporal_str_ns_at(
+                                    &view,
+                                    lo_r,
+                                    row_count,
+                                    order_tkind
+                                )?,
+                                block_view_temporal_str_ns_at(
+                                    &view,
+                                    hi_r,
+                                    row_count,
+                                    order_tkind
+                                )?,
+                            ),
+                            (Some(lo_ns), Some(hi_ns)) if lo_ns < hi_ns
+                        )
+                    } else {
+                        false
+                    };
+                    if !strictly_separated {
+                        ord_surviving = surviving.as_slice();
+                        if loaded_selective_ord_tail {
+                            raw_cache.remove(&ord_def.col_id);
+                            let num_tiles = row_count.div_ceil(CT_TILE_ROWS);
+                            let full_active_tiles: Option<Vec<bool>> =
+                                if num_tiles >= 2 && ord_surviving.len() < row_count {
+                                    let mut at = vec![false; num_tiles];
+                                    for &r in ord_surviving {
+                                        let t = r / CT_TILE_ROWS;
+                                        if t < num_tiles {
+                                            at[t] = true;
+                                        }
+                                    }
+                                    if at.iter().any(|&a| !a) {
+                                        Some(at)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                            read_ctseg_raw_blocks_selective_lazy(
+                                &mut file_opt,
+                                seg,
+                                &[ord_def.col_id],
+                                full_active_tiles.as_deref(),
+                                row_count,
+                                &mut raw_cache,
+                                schema_ref,
+                                kr_ref,
+                                bc_ref,
+                            )?;
+                        }
+                    }
                 }
                 if let Some(raw) = raw_cache.get(&ord_def.col_id) {
                     if let Some(mut view) = CtBlockView::parse_cached(
@@ -48787,6 +48896,85 @@ fn temporal_uint_ns_bounds(min: u64, max: u64) -> Option<(u64, u64)> {
     let lo = epoch_u64_to_ns(min)?;
     let hi = epoch_u64_to_ns(max)?;
     if lo <= hi { Some((lo, hi)) } else { None }
+}
+
+/// Returns `true` when a compacted (`clean_deduped == true`) segment's context-free layout sort
+/// on `entry` is guaranteed to be monotonically non-decreasing in level-2 signed nanosecond
+/// instant order (`CtTemporalKind::*_to_ns_signed`).
+fn seg_ord_col_is_level2_monotonic(entry: &CtsegColEntry, tkind: CtTemporalKind) -> bool {
+    let Some(ref zm) = entry.zone_map else {
+        return false;
+    };
+    match (entry.temporal_zm_mode, zm) {
+        // Every non-null string in a `CanonicalNs` block parses identically under
+        // `parse_timestamp_str_to_ns`, `timestamp_bytes_to_ns_fast`, and level-2
+        // `parse_iso_str_to_unix_ns_signed_v2`, so layout sort order is exact non-decreasing ns.
+        (TemporalZmMode::CanonicalNs, ZoneMapRange::Int { min, max }) => *max >= *min,
+        // For `RawTicks` (100% raw integer blocks), all three layout sorters (raw i64,
+        // 4-band `epoch_i64_to_ns`, and `TopKKey::from_json_layout`) agree with level-2
+        // `i64_to_ns_signed` whenever all values are non-negative, stay inside a single
+        // 4-band tier, and scale without overflow under `tkind`.
+        (TemporalZmMode::RawTicks, ZoneMapRange::Int { min, max }) => {
+            *min >= 0
+                && *max >= *min
+                && epoch_u64_tier(*min as u64) == epoch_u64_tier(*max as u64)
+                && temporal_int_ns_bounds_signed_for_mode(
+                    *min,
+                    *max,
+                    tkind,
+                    TemporalZmMode::RawTicks,
+                )
+                .is_some()
+        }
+        (TemporalZmMode::RawTicks, ZoneMapRange::UInt { min, max }) => {
+            *max >= *min
+                && epoch_u64_tier(*min) == epoch_u64_tier(*max)
+                && temporal_uint_ns_bounds_for_mode(*min, *max, tkind, TemporalZmMode::RawTicks)
+                    .is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Read a single temporal string cell's level-2 signed nanosecond instant from `view` for
+/// sorted-tail boundary tie verification.
+fn block_view_temporal_str_ns_at(
+    view: &CtBlockView<'_>,
+    row_idx: usize,
+    row_count: usize,
+    tkind: CtTemporalKind,
+) -> Result<Option<i64>> {
+    match view {
+        CtBlockView::ChunkedStr(_)
+        | CtBlockView::TiledZstdStr(_)
+        | CtBlockView::Hex32Tiled(_)
+        | CtBlockView::PlainStr { .. } => {
+            let tile_rows = view.tile_rows();
+            let t = row_idx / tile_rows;
+            let mut cur = CtTileStrCursor::new_empty();
+            cur.reset_for_tile(view, t, t * tile_rows);
+            let Some(b) = cur.bytes_at(row_idx)? else {
+                return Ok(None);
+            };
+            let s = std::str::from_utf8(b).map_err(|e| DbError::Corruption(e.to_string()))?;
+            Ok(tkind.str_to_ns_signed(s))
+        }
+        CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
+            let Some(dict) = view.dict_entries() else {
+                return Ok(None);
+            };
+            let mut code_reader = CachedDictCodeBlockReader::new();
+            let Some(ci) = code_reader.get(view, row_idx, row_count) else {
+                return Ok(None);
+            };
+            let Some(b) = dict.get(ci) else {
+                return Ok(None);
+            };
+            let s = std::str::from_utf8(b).map_err(|e| DbError::Corruption(e.to_string()))?;
+            Ok(tkind.str_to_ns_signed(s))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Returns `true` when `s` is a canonical calendar/ISO temporal string whose level-2 parser
