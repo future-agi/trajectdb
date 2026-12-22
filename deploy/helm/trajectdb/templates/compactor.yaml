@@ -135,6 +135,7 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
+      activeDeadlineSeconds: 3600
       template:
         metadata:
           labels:
@@ -153,6 +154,7 @@ spec:
           containers:
             - name: gc
               image: {{ include "trajectdb.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -171,6 +173,8 @@ spec:
                 - --kms-key-file
                 - /etc/trajectdb/kms/kms-keys
                 {{- end }}
+              resources:
+                {{- toYaml .Values.compactor.resources | nindent 16 }}
               volumeMounts:
                 {{- if .Values.objectStore.caSecret }}
                 {{- include "trajectdb.objectStoreCaMount" . | nindent 16 }}

@@ -7,8 +7,8 @@ metadata:
     app: trajectdb-shard
 spec:
   clusterIP: None
-  # Never expose unready shard pods to client/coordinator discovery
-  publishNotReadyAddresses: false
+  # Keep per-pod FQDN DNS records resolvable during startup and preStop flush
+  publishNotReadyAddresses: true
   selector:
     app: trajectdb-shard
   ports:
