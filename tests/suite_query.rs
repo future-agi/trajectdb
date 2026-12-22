@@ -12,6 +12,8 @@ mod e2e_clickhouse_tuple_function_types;
 mod e2e_hastoken_and_flush;
 #[path = "e2e_ivf_delta_tenant_isolation.rs"]
 mod e2e_ivf_delta_tenant_isolation;
+#[path = "e2e_join_exact_integer_aggregates.rs"]
+mod e2e_join_exact_integer_aggregates;
 #[path = "e2e_query_limits_cancel_and_arrayjoin_count.rs"]
 mod e2e_query_limits_cancel_and_arrayjoin_count;
 #[path = "e2e_quoted_keyword_identifiers.rs"]
@@ -193,3 +195,5 @@ mod tra287_mv_ingest;
 mod e2e_lww_mixed_fast_count;
 #[path = "tra287_mv_work_stats.rs"]
 mod tra287_mv_work_stats;
+#[path = "e2e_regex_deadline_explain_and_guardrails.rs"]
+mod e2e_regex_deadline_explain_and_guardrails;
