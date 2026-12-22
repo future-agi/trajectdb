@@ -2583,6 +2583,16 @@ fn corrupt_or_mismatched_ivf_delta_marks_stale_and_falls_back_cleanly_across_res
         assert_eq!(out.degraded_reason, Some("ivf_needs_rebuild"));
         assert_eq!(out.hits.first().map(|h| h.span_id), Some(s1));
         assert!(out.hits[0].distance < 1e-4);
+        // Public batch IVF search must also honor `ivf_delta_overflowed` and fall back cleanly
+        // rather than merging IVF hits against an empty/capped delta.
+        let batch_out = db
+            .search_vector_ivf_batch_threads(&[(&v2, None), (&v_anchor, None)], 5, 4, 0, 2)
+            .unwrap();
+        assert_eq!(batch_out.len(), 2);
+        assert_eq!(batch_out[0].0.first().map(|h| h.span_id), Some(s1));
+        assert!(batch_out[0].0[0].distance < 1e-4);
+        assert_eq!(batch_out[1].0.first().map(|h| h.span_id), Some(s_anchor));
+        assert!(batch_out[1].0[0].distance < 1e-4);
         db.flush().unwrap();
     }
 
@@ -2644,5 +2654,12 @@ fn corrupt_or_mismatched_ivf_delta_marks_stale_and_falls_back_cleanly_across_res
         assert_eq!(out.index.as_str(), "hnsw");
         assert_eq!(out.degraded_reason, Some("ivf_needs_rebuild"));
         assert_eq!(out.hits.first().map(|h| h.span_id), Some(s1));
+        let batch_out = db
+            .search_vector_ivf_batch_threads(&[(&v2, None), (&v_anchor, None)], 5, 4, 0, 2)
+            .unwrap();
+        assert_eq!(batch_out.len(), 2);
+        assert_eq!(batch_out[0].0.first().map(|h| h.span_id), Some(s1));
+        assert!(batch_out[0].0[0].distance < 1e-4);
+        assert_eq!(batch_out[1].0.first().map(|h| h.span_id), Some(s_anchor));
     }
 }

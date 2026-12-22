@@ -7288,12 +7288,78 @@ fn mv_filter_references_column(flt: &MvFilter, target: &str, ignored: &[&str]) -
     }
 }
 
+fn is_mv_interval_unit(upper: &str) -> bool {
+    matches!(
+        upper,
+        "SECOND"
+            | "SECONDS"
+            | "MINUTE"
+            | "MINUTES"
+            | "HOUR"
+            | "HOURS"
+            | "DAY"
+            | "DAYS"
+            | "WEEK"
+            | "WEEKS"
+            | "MONTH"
+            | "MONTHS"
+            | "QUARTER"
+            | "QUARTERS"
+            | "YEAR"
+            | "YEARS"
+    )
+}
+
+/// Return `true` when `expr[after_pos..]` begins with `<ws> <number> <ws> <interval-unit>`,
+/// distinguishing SQL `INTERVAL 5 MINUTE` from a real column named `interval`.
+fn followed_by_interval_literal(expr: &str, after_pos: usize) -> bool {
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut k = after_pos;
+    if k >= len || !bytes[k].is_ascii_whitespace() {
+        return false;
+    }
+    while k < len && bytes[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    if k < len && (bytes[k] == b'+' || bytes[k] == b'-') {
+        k += 1;
+    }
+    let num_start = k;
+    while k < len && (bytes[k].is_ascii_digit() || bytes[k] == b'.') {
+        k += 1;
+    }
+    if k == num_start || k >= len || !bytes[k].is_ascii_whitespace() {
+        return false;
+    }
+    while k < len && bytes[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    let unit_start = k;
+    while k < len && bytes[k].is_ascii_alphabetic() {
+        k += 1;
+    }
+    if k == unit_start {
+        return false;
+    }
+    if k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+        return false;
+    }
+    let unit = expr[unit_start..k].to_ascii_uppercase();
+    is_mv_interval_unit(&unit)
+}
+
 fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool {
+    let trimmed = expr.trim();
+    if !trimmed.is_empty() && !ignored.contains(&trimmed) && trimmed == target {
+        return true;
+    }
     let bytes = expr.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     // Track `INTERVAL <number>` so only the immediately following interval unit keyword is
-    // skipped, while real columns named `day`, `hour`, `month`, `year`, etc. are still detected.
+    // skipped, while real columns named `interval`, `day`, `hour`, `month`, `year`, etc. are
+    // still detected.
     let mut saw_interval = false;
     let mut after_interval_num = false;
     while i < len {
@@ -7325,10 +7391,94 @@ fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool
             }
             continue;
         }
-        // Numeric literal (for `INTERVAL <n> <unit>`).
+        // Numeric literal (for `INTERVAL <n> <unit>`) OR digit-leading identifier (`1col`, `123`).
         if b.is_ascii_digit() {
-            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            let start = i;
+            while i < len && bytes[i].is_ascii_digit() {
                 i += 1;
+            }
+            if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                let exp_pos = i;
+                let is_sci_literal = (bytes[i] == b'e' || bytes[i] == b'E')
+                    && i + 1 < len
+                    && (bytes[i + 1].is_ascii_digit()
+                        || ((bytes[i + 1] == b'+' || bytes[i + 1] == b'-')
+                            && i + 2 < len
+                            && bytes[i + 2].is_ascii_digit()));
+                if is_sci_literal {
+                    i += 1;
+                    if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                    while i < len && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i >= len || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                        after_interval_num = saw_interval;
+                        saw_interval = false;
+                        continue;
+                    }
+                }
+                i = exp_pos;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                }
+                let raw_ident = &expr[start..i];
+                let mut look = i;
+                while look < len && bytes[look].is_ascii_whitespace() {
+                    look += 1;
+                }
+                saw_interval = false;
+                after_interval_num = false;
+                if look < len
+                    && (bytes[look] == b'(' || (raw_ident.ends_with('.') && bytes[look] == b'`'))
+                {
+                    continue;
+                }
+                let col = raw_ident
+                    .trim_end_matches('.')
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(raw_ident);
+                if !col.is_empty() && !ignored.contains(&col) && col == target {
+                    return true;
+                }
+                continue;
+            }
+            if i < len && bytes[i] == b'.' {
+                if i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                    // Qualified identifier whose table name starts with digits (`1tbl.col`).
+                    i += 1;
+                    while i < len
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || bytes[i] == b'_'
+                            || bytes[i] == b'.')
+                    {
+                        i += 1;
+                    }
+                    let raw_ident = &expr[start..i];
+                    let col = raw_ident
+                        .trim_end_matches('.')
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(raw_ident);
+                    saw_interval = false;
+                    after_interval_num = false;
+                    if !col.is_empty() && !ignored.contains(&col) && col == target {
+                        return true;
+                    }
+                    continue;
+                }
+                i += 1;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let raw_num = &expr[start..i];
+            if !saw_interval && !ignored.contains(&raw_num) && raw_num == target {
+                return true;
             }
             after_interval_num = saw_interval;
             saw_interval = false;
@@ -7384,32 +7534,12 @@ fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool
                 continue;
             }
             let upper = raw_ident.to_ascii_uppercase();
-            if upper == "INTERVAL" {
+            if upper == "INTERVAL" && followed_by_interval_literal(expr, i) {
                 saw_interval = true;
                 after_interval_num = false;
                 continue;
             }
-            if after_interval_num
-                && matches!(
-                    upper.as_str(),
-                    "SECOND"
-                        | "SECONDS"
-                        | "MINUTE"
-                        | "MINUTES"
-                        | "HOUR"
-                        | "HOURS"
-                        | "DAY"
-                        | "DAYS"
-                        | "WEEK"
-                        | "WEEKS"
-                        | "MONTH"
-                        | "MONTHS"
-                        | "QUARTER"
-                        | "QUARTERS"
-                        | "YEAR"
-                        | "YEARS"
-                )
-            {
+            if after_interval_num && is_mv_interval_unit(&upper) {
                 saw_interval = false;
                 after_interval_num = false;
                 continue;

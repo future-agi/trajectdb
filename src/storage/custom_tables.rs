@@ -12972,6 +12972,12 @@ impl CustomTableStore {
             match new_tables.remove(&old_name) {
                 None => {
                     drop(old_st);
+                    // Take the per-table writer lock (matching `drop_table`) before replacing
+                    // the slot so any in-flight `INSERT` or flush finishes cleanly before
+                    // `old_slot.published` becomes `None`.
+                    let Ok(_writer) = old_slot.lock(&old_name) else {
+                        continue;
+                    };
                     to_invalidate.insert(old_name.clone());
                     let _ = ddl.replace(&old_name, &old_slot, None);
                 }
@@ -12995,6 +13001,9 @@ impl CustomTableStore {
                         });
                     drop(old_st);
                     if changed {
+                        let Ok(_writer) = old_slot.lock(&old_name) else {
+                            continue;
+                        };
                         to_invalidate.insert(old_name.clone());
                         let _ = ddl.replace(&old_name, &old_slot, Some(new_st));
                     }
@@ -118361,6 +118370,82 @@ mod maintenance_io_concurrency_tests {
     }
 
     #[test]
+    fn commit_remote_refresh_waits_for_inflight_insert_without_panicking() {
+        let dir = scratch_dir("commit_remote_refresh_inflight_insert");
+        let obj: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let writer = CustomTableStore::open(dir.join("writer")).unwrap();
+        writer.create_table(id_schema("remote_a"), false).unwrap();
+        writer.create_table(id_schema("z_other"), false).unwrap();
+        writer
+            .insert_rows("remote_a", vec![id_row(1), id_row(2)])
+            .unwrap();
+        writer.insert_rows("z_other", vec![id_row(10)]).unwrap();
+        writer.flush_all().unwrap();
+        writer
+            .publish_to_object_store(obj.as_ref(), "tenant", 1)
+            .unwrap();
+
+        let store = Arc::new(CustomTableStore::open(dir.join("local")).unwrap());
+        store.create_table(id_schema("remote_a"), false).unwrap();
+        store.create_table(id_schema("z_other"), false).unwrap();
+        store.insert_rows("z_other", vec![id_row(10)]).unwrap();
+
+        // Prepare epoch 1 refresh that replaces `remote_a` with the remote segments.
+        let staged = store
+            .prepare_remote_refresh(&obj, "tenant", None)
+            .unwrap()
+            .expect("epoch 1 refresh staged");
+        drop(writer);
+
+        // Start an in-flight INSERT on `remote_a` paused right before `lease.append` while holding
+        // `remote_a`'s per-table writer lock.
+        let (ins_entered, ins_wait) = mpsc::channel();
+        let (ins_release, ins_resume) = mpsc::channel();
+        let s_ins = Arc::clone(&store);
+        let inserter = thread::spawn(move || {
+            INSERT_BEFORE_APPEND_PAUSE.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    ins_entered.send(()).unwrap();
+                    ins_resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s_ins.insert_rows("remote_a", vec![id_row(99)]).unwrap()
+        });
+        ins_wait.recv_timeout(HANG).unwrap();
+
+        // Concurrently run `commit_remote_refresh` replacing `remote_a`. It MUST wait on
+        // `remote_a`'s per-table writer lock instead of clearing `published = None` underneath the
+        // in-flight INSERT, while unrelated `other` table INSERT + SELECT stay unblocked!
+        let (commit_done_tx, commit_done_rx) = mpsc::channel();
+        let s_commit = Arc::clone(&store);
+        let committer = thread::spawn(move || {
+            let ok = s_commit.commit_remote_refresh(staged);
+            let _ = commit_done_tx.send(ok);
+        });
+        assert!(
+            commit_done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "commit_remote_refresh must wait for in-flight INSERT on the replaced table"
+        );
+        let other_rows = assert_unrelated_rw_completes(&store, "z_other", 11);
+        assert_eq!(other_rows, 2);
+
+        // Release the paused INSERT: it finishes `lease.append` cleanly (no panic), then
+        // `commit_remote_refresh` completes the slot replacement.
+        ins_release.send(()).unwrap();
+        assert_eq!(inserter.join().unwrap(), 1);
+        assert!(
+            commit_done_rx
+                .recv_timeout(HANG)
+                .expect("commit_remote_refresh must finish after in-flight INSERT releases")
+        );
+        committer.join().unwrap();
+        assert_eq!(store.mounted_epoch(), 1);
+        assert_eq!(store.scan_rows("remote_a", false).unwrap().len(), 2);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn try_purge_memtables_for_key_does_not_block_unrelated_table_rw() {
         let dir = scratch_dir("purge_key_memtables");
         let kr = KeyRing::new(1, [42u8; 32]);
@@ -118669,11 +118754,14 @@ mod maintenance_io_concurrency_tests {
         assert_eq!(snap_thread.join().unwrap(), 42);
 
         // 2. Deterministic Phase 2 straggler segment flush I/O pause test:
-        //    `a` is already flushed (empty memtable), `b` has row 111 in memtable.
-        //    Phase 1 skips `a` and pauses on `b` (`SNAPSHOT_LOCK_PREFLUSH_IO`). While paused on
-        //    `b`, we insert a straggler row into `a`, so Phase 2 is 100% guaranteed to execute
-        //    `flush_state_locked` on `a`! While paused inside Phase 2's straggler flush I/O for
-        //    `a`, BOTH INSERT and SELECT on unrelated table `b` MUST complete without blocking!
+        //    Flush all tables first so BOTH `a` and `b` have empty memtables entering Phase 1;
+        //    `SNAPSHOT_LOCK_PREFLUSH_IO` then fires strictly AFTER Phase 1's `flush_all` finishes
+        //    and BEFORE Phase 2 starts. Inserting straggler row `3` into `a` there guarantees
+        //    deterministically (independent of HashMap order) that Phase 2 runs `slot.rewrite`
+        //    on `a` and pauses inside `SNAPSHOT_LOCK_PHASE2_FLUSH_IO`! While paused inside Phase
+        //    2's straggler flush I/O for `a`, BOTH INSERT and SELECT on unrelated table `b` MUST
+        //    complete without blocking!
+        store.flush_all().unwrap();
         let (p1b_entered, p1b_wait) = mpsc::channel();
         let (p1b_release, p1b_resume) = mpsc::channel();
         let (p2a_entered, p2a_wait) = mpsc::channel();

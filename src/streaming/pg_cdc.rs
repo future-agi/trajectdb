@@ -13573,6 +13573,7 @@ impl PgMirrorRunner {
     ) -> Result<Vec<(String, u32, Option<i32>, Option<i16>)>> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
+        let publishes_stored_generated = self.ensure_publishes_stored_generated_on_conn(sql_conn);
         let cols_q = pg_cdc_attribute_query(
             schema,
             pg_table,
@@ -13585,11 +13586,13 @@ impl PgMirrorRunner {
                 let Some(name) = row.first().and_then(|x| x.as_deref()) else {
                     continue;
                 };
-                let is_generated = row
+                let attgenerated = row
                     .get(5)
                     .and_then(|x| x.as_deref())
-                    .is_some_and(|v| !v.is_empty());
-                if is_generated {
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !attgenerated.is_empty() && !(publishes_stored_generated && attgenerated == "s")
+                {
                     continue;
                 }
                 let oid: u32 = row
@@ -25175,8 +25178,131 @@ mod tests {
         let live_attnums = runner
             .fetch_live_pg_column_attnums_on_conn(&mut conn, "public", "orders")
             .expect("live attnums query must succeed");
+        let live_attrs = runner
+            .fetch_live_pg_table_attributes_on_conn(&mut conn, "public", "orders")
+            .expect("live attributes query must include stored generated column `b` on PG 18 pubgencols='s'");
+        assert!(
+            live_attrs.iter().any(|(name, _, _, an)| name == "b" && *an == Some(3)),
+            "fetch_live_pg_table_attributes_on_conn must include PG 18 stored generated column `b` with attnum 3, got: {live_attrs:?}"
+        );
         conn.terminate();
         srv.join().unwrap();
+
+        // Also verify `relation_has_uncommitted_ddl` defers an uncommitted streamed/prepared
+        // `DROP COLUMN b` on PG 18 when `b` (stored generated, attnum=3) is still live in `pg_attribute`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let mock_srv = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut len_buf = [0u8; 4];
+            s.read_exact(&mut len_buf).unwrap();
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup_body = vec![0u8; startup_len.saturating_sub(4)];
+            s.read_exact(&mut startup_body).unwrap();
+            // AuthOk + server_version_num 180000 + ReadyForQuery
+            write_mock_pg_frame(&mut s, b'R', &0u32.to_be_bytes());
+            write_mock_pg_frame(&mut s, b'S', b"server_version_num\x00180000\x00");
+            write_mock_pg_frame(&mut s, b'Z', b"I");
+            let mut hdr = [0u8; 5];
+            while s.read_exact(&mut hdr).is_ok() {
+                let tag = hdr[0];
+                let total_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let body_len = total_len.saturating_sub(4);
+                let mut body = vec![0u8; body_len];
+                if body_len > 0 && s.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if tag == b'X' {
+                    break;
+                }
+                if tag != b'Q' {
+                    continue;
+                }
+                let sql =
+                    String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned();
+                let rows: Vec<Vec<Option<String>>> = if sql.contains("pubgencols") {
+                    vec![vec![Some("s".to_string())]]
+                } else if sql.contains("a.attgenerated") && sql.contains("a.atttypid") {
+                    vec![
+                        pg_attr_row("id", "20", "f", "-1", "1", ""),
+                        pg_attr_row("a", "20", "f", "-1", "2", ""),
+                        pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                for row in rows {
+                    let mut payload = Vec::new();
+                    payload.extend_from_slice(&(row.len() as u16).to_be_bytes());
+                    for cell in row {
+                        match cell {
+                            Some(val) => {
+                                payload.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                                payload.extend_from_slice(val.as_bytes());
+                            }
+                            None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
+                        }
+                    }
+                    write_mock_pg_frame(&mut s, b'D', &payload);
+                }
+                write_mock_pg_frame(&mut s, b'C', b"SELECT 0\0");
+                write_mock_pg_frame(&mut s, b'Z', b"I");
+            }
+        });
+        let mut defer_cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            mock_port,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18s",
+            "pub_gen18s",
+            dir.join("ck18s_defer.pgcd"),
+        );
+        defer_cfg.network_policy = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        defer_cfg.pg_tls_mode = PgTlsMode::Disable;
+        let defer_runner = PgMirrorRunner::new(defer_cfg, sink.clone()).unwrap();
+        defer_runner.pg_catalog_available.store(true, Ordering::Release);
+        let mut defer_ck = ck.clone();
+        defer_runner.merge_introspected_ddl_into_checkpoint(&mut defer_ck);
+        defer_ck
+            .table_column_ddl
+            .entry("public.orders".to_string())
+            .or_default()
+            .attnums
+            .insert("b".to_string(), 3);
+        let rel_without_b = PgRelation {
+            rel_id: 1001,
+            namespace: "public".into(),
+            name: "orders".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgRelationColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "a".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+            ],
+        };
+        let deferred = defer_runner
+            .relation_has_uncommitted_ddl(&rel_without_b, &defer_ck, "public.orders")
+            .expect("relation_has_uncommitted_ddl must succeed");
+        mock_srv.join().unwrap();
+        assert!(
+            deferred,
+            "uncommitted streamed/prepared DROP of PG 18 stored generated column `b` must be deferred while `b` is still live in pg_attribute"
+        );
 
         let meta = ck.tables.get("public.orders").expect("table in checkpoint");
         assert_eq!(

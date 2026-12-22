@@ -24951,7 +24951,7 @@ impl TrajectDb {
         threads: usize,
     ) -> Result<Vec<(Vec<VectorHit>, IvfSearchStats)>> {
         self.sync_secondary_indexes();
-        let ivf = {
+        let (ivf, overflowed) = {
             let db = self
                 .inner
                 .read()
@@ -24960,11 +24960,11 @@ impl TrajectDb {
                 .indexes
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            idx.ivf_vector.clone()
+            (idx.ivf_vector.clone(), idx.ivf_delta_overflowed)
         };
         let k_clamped = k.min(10_000);
         match ivf {
-            Some(index) => {
+            Some(index) if !overflowed => {
                 let results = index.search_batch_with_stats_threads(
                     queries, k_clamped, nprobe, rerank_k, threads,
                 )?;
@@ -24975,7 +24975,7 @@ impl TrajectDb {
                 }
                 Ok(out)
             }
-            None => {
+            Some(_) | None => {
                 let mut out = Vec::with_capacity(queries.len());
                 for &(q_vec, tenant_id) in queries {
                     out.push(self.search_vector_ivf(q_vec, k_clamped, nprobe, tenant_id)?);

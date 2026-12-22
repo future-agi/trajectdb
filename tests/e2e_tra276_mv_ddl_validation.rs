@@ -797,4 +797,52 @@ fn custom_table_mv_rename_column_guard_handles_case_only_and_temporal_column_nam
         db.migrations().list_applied().unwrap().is_empty(),
         "failed migration must not be recorded"
     );
+
+    // 4. Digit-leading column names (`1col`) and columns literally named `interval` referenced in
+    //    aliased group keys, aggregate expressions, or WHERE filters must be blocked from rename,
+    //    while `toStartOfInterval(ts, INTERVAL 5 MINUTE)` must NOT false-positive on an unrelated
+    //    `interval` column.
+    db.query(
+        "CREATE TABLE ev_edge_cols (`1col` Int64, `interval` Int64, ts DateTime, unused_iv Int64) \
+         ENGINE = MergeTree ORDER BY ts",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_1col_mv TO ev_1col_target POPULATE AS \
+         SELECT `1col` AS k, sumState(toInt64(`1col`)) AS total FROM ev_edge_cols GROUP BY k",
+    )
+    .unwrap();
+    let err_1col = db
+        .query("ALTER TABLE ev_edge_cols RENAME COLUMN `1col` TO col_one")
+        .expect_err("renaming digit-leading column `1col` referenced by an MV must fail");
+    assert!(
+        matches!(err_1col, DbError::InvalidArgument(_)) && err_1col.to_string().contains("ev_1col_mv"),
+        "unexpected error for `1col` rename: {err_1col:?}"
+    );
+
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_iv_mv TO ev_iv_target POPULATE AS \
+         SELECT toStartOfInterval(ts, INTERVAL 5 MINUTE) AS bkt, sumState(toInt64(`interval`)) AS total \
+         FROM ev_edge_cols WHERE `interval` > 0 GROUP BY bkt",
+    )
+    .unwrap();
+    let err_iv = db
+        .query("ALTER TABLE ev_edge_cols RENAME COLUMN `interval` TO interval2")
+        .expect_err("renaming column named `interval` referenced by an MV must fail");
+    assert!(
+        matches!(err_iv, DbError::InvalidArgument(_)) && err_iv.to_string().contains("ev_iv_mv"),
+        "unexpected error for `interval` rename: {err_iv:?}"
+    );
+
+    // Drop `ev_iv_mv` and create an MV that ONLY uses SQL `INTERVAL 5 MINUTE` (not the `interval` column):
+    // renaming `interval` must then succeed (proving `INTERVAL 5 MINUTE` does not false-positive).
+    db.query("DROP VIEW ev_iv_mv").unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_bkt_only_mv TO ev_bkt_only_target POPULATE AS \
+         SELECT toStartOfInterval(ts, INTERVAL 5 MINUTE) AS bkt, countState() AS cnt \
+         FROM ev_edge_cols GROUP BY bkt",
+    )
+    .unwrap();
+    db.query("ALTER TABLE ev_edge_cols RENAME COLUMN `interval` TO interval_renamed")
+        .expect("renaming unreferenced `interval` column when MV only uses INTERVAL 5 MINUTE must succeed");
 }

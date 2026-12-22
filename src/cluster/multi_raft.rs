@@ -11200,13 +11200,14 @@ impl ShardRaftGroup {
                             _ => {}
                         }
                     }
+                } else if has_legacy_user_table(table)? {
+                    // Legacy relational user table: preserve dev pre-check behavior across databases.
                 } else if !eff_db.eq_ignore_ascii_case("default") {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else if crate::query::executor::normalize_builtin_extensible_table(table)
                     .is_some()
-                    || has_legacy_user_table(table)?
                 {
-                    // Built-in extensible tables (`spans`/`scores` aliases) and legacy user tables.
+                    // Built-in extensible tables (`spans`/`scores` aliases) in `default`.
                 } else if is_known_builtin_or_mv(table)? {
                     return Err(DbError::InvalidArgument(format!(
                         "ALTER TABLE is not supported on table '{table}'"
@@ -11460,12 +11461,14 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if self.db.custom_tables().resolve_table_name(table).is_some()
-                    || !eff_db.eq_ignore_ascii_case("default")
-                {
+                if self.db.custom_tables().resolve_table_name(table).is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
-                } else if table.eq_ignore_ascii_case("spans") || has_legacy_user_table(table)? {
-                    // `DELETE FROM spans` and legacy user tables in `default`.
+                } else if has_legacy_user_table(table)? {
+                    // Legacy relational user table: preserve dev pre-check behavior across databases.
+                } else if !eff_db.eq_ignore_ascii_case("default") {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if table.eq_ignore_ascii_case("spans") {
+                    // `DELETE FROM spans` in `default`.
                 } else if is_known_builtin_or_mv(table)? {
                     return Err(DbError::InvalidArgument(format!(
                         "DELETE FROM is not supported on table '{table}'; use the table-specific API or /api/v1/admin/delete-by-filter"
@@ -11483,12 +11486,12 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if self.db.custom_tables().resolve_table_name(table).is_some()
-                    || !eff_db.eq_ignore_ascii_case("default")
-                {
+                if self.db.custom_tables().resolve_table_name(table).is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else if has_legacy_user_table(table)? {
-                    // Legacy relational user table.
+                    // Legacy relational user table: preserve dev pre-check behavior across databases.
+                } else if !eff_db.eq_ignore_ascii_case("default") {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else if is_known_builtin_or_mv(table)? {
                     return Err(DbError::InvalidArgument(format!(
                         "UPDATE is not supported on table '{table}'"
@@ -11506,9 +11509,11 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if self.db.custom_tables().resolve_table_name(table).is_some()
-                    || !eff_db.eq_ignore_ascii_case("default")
-                {
+                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                    self.db.custom_tables().check_table_database(table, eff_db)?;
+                } else if has_legacy_user_table(table)? {
+                    // Legacy relational user table: preserve dev pre-check behavior across databases.
+                } else if !eff_db.eq_ignore_ascii_case("default") {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else {
                     let is_spans_insert = table.eq_ignore_ascii_case("spans")
@@ -11535,8 +11540,8 @@ impl ShardRaftGroup {
                                     )
                                     .is_ok()
                         });
-                    if is_spans_insert || is_dict || has_legacy_user_table(table)? {
-                        // `INSERT INTO spans` aliases, dictionaries, and legacy user tables.
+                    if is_spans_insert || is_dict {
+                        // `INSERT INTO spans` aliases and inline dictionaries in `default`.
                     } else if is_known_builtin_or_mv(table)? {
                         return Err(DbError::InvalidArgument(format!(
                             "INSERT INTO is not supported on table '{table}'"
@@ -41886,6 +41891,84 @@ mod tests {
             Arc::clone(&l2_db),
         );
         let follower_l2 = ShardRaftGroup::open(l2_cfg)?;
+
+        // Verify leader pre-check preserves non-default-database UPDATE/DELETE/ALTER on legacy
+        // `eval_lsm` user tables while still rejecting unsupported built-ins and missing tables.
+        l2_db.create_table(
+            "legacy_user_tbl",
+            vec![
+                crate::storage::relations::ColumnDef {
+                    name: "id".into(),
+                    col_type: "INT".into(),
+                    primary_key: true,
+                    not_null: true,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "val".into(),
+                    col_type: "TEXT".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+            ],
+        )?;
+        for sql in [
+            "UPDATE legacy_user_tbl SET val = 'x' WHERE id = 1",
+            "DELETE FROM legacy_user_tbl WHERE id = 1",
+            "ALTER TABLE legacy_user_tbl ADD COLUMN note TEXT",
+        ] {
+            let stmt = crate::query::parser::parse_query(sql)?;
+            follower_l2
+                .pre_check_leader_sql_objects(
+                    &stmt,
+                    None,
+                    Some(true),
+                    None,
+                    Some("other_db"),
+                    crate::query::lexer::SqlDialect::Standard,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("leader pre-check must accept legacy user table DML `{sql}` with non-default eff_db: {e}")
+                });
+        }
+        let missing_stmt =
+            crate::query::parser::parse_query("UPDATE no_such_tbl SET val = 'x' WHERE id = 1")?;
+        assert!(matches!(
+            follower_l2.pre_check_leader_sql_objects(
+                &missing_stmt,
+                None,
+                Some(true),
+                None,
+                Some("other_db"),
+                crate::query::lexer::SqlDialect::Standard,
+            ),
+            Err(DbError::NotFound(_))
+        ));
+        let alt_spans_stmt =
+            crate::query::parser::parse_query("DELETE FROM spans WHERE name = 'x'")?;
+        assert!(matches!(
+            follower_l2.pre_check_leader_sql_objects(
+                &alt_spans_stmt,
+                None,
+                Some(true),
+                None,
+                Some("other_db"),
+                crate::query::lexer::SqlDialect::Standard,
+            ),
+            Err(DbError::NotFound(_))
+        ));
+        let builtin_stmt =
+            crate::query::parser::parse_query("UPDATE memories SET content = 'x' WHERE memory_id = '1'")?;
+        assert!(matches!(
+            follower_l2.pre_check_leader_sql_objects(
+                &builtin_stmt,
+                None,
+                Some(true),
+                None,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+            ),
+            Err(DbError::InvalidArgument(_))
+        ));
 
         let adopt_bytes = MultiRaftCmd::AdoptApplyLevel {
             level: APPLY_LEVEL_MAX,

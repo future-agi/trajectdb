@@ -825,16 +825,10 @@ fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
 
         let mut ops: Vec<(usize, u64, bool, Span)> = Vec::new();
         for (idx, (tid, sid, kname)) in keys.iter().enumerate() {
-            // Explicitly exercise the `k08` out-of-order tombstone sequence (v10 live, v20 delete,
-            // v18 delete, v19 live) on the named base seed.
+            // Pin `k08`'s exact out-of-order tombstone sequence (v10 live, v20 delete, v18 delete,
+            // v19 live) OUTSIDE the Fisher-Yates shuffle on the named base seed (`offset == 0`) so
+            // its literal arrival order is deterministically exercised across separate batches.
             if offset == 0 && idx == 8 {
-                for (ver, is_del) in [(10u64, false), (20, true), (18, true), (19, false)] {
-                    let label = format!("{kname}_v{ver}");
-                    let mut sp = lww_span(*tid, *sid, &label, ver, is_del);
-                    sp.start_ns = 1_700_000_000_000_000_000 + (idx as u64) * 1_000 + ver;
-                    sp.end_ns = sp.start_ns + 1;
-                    ops.push((idx, ver, is_del, sp));
-                }
                 continue;
             }
             let n_writes = 2 + (splitmix64(&mut rng) % 4) as usize;
@@ -855,6 +849,19 @@ fn lww_101_seeds_follower_and_pitr_match_leader_with_and_without_limit() {
         }
         let sig: Vec<(usize, u64, bool)> = ops.iter().map(|&(i, v, d, _)| (i, v, d)).collect();
         distinct_schedules.insert(sig);
+
+        // On the base seed (`offset == 0`), ingest `k08`'s four writes in exact literal order
+        // (`v10 live`, `v20 delete`, `v18 delete`, `v19 live`) as separate batches outside the shuffle.
+        if offset == 0 {
+            let (tid, sid, kname) = &keys[8];
+            for (ver, is_del) in [(10u64, false), (20, true), (18, true), (19, false)] {
+                let label = format!("{kname}_v{ver}");
+                let mut sp = lww_span(*tid, *sid, &label, ver, is_del);
+                sp.start_ns = 1_700_000_000_000_000_000 + 8 * 1_000 + ver;
+                sp.end_ns = sp.start_ns + 1;
+                leader.ingest_spans_lww(vec![sp]).unwrap();
+            }
+        }
 
         // Ingest in shuffled batches of 1..=4, occasionally flushing mid-run on some seeds.
         let mut pos = 0usize;
