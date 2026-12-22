@@ -11444,6 +11444,28 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
+                let is_inline_dict = eff_db.eq_ignore_ascii_case("default")
+                    && self
+                        .db
+                        .dictionaries()
+                        .get_dictionary(table)?
+                        .or_else(|| {
+                            self.db
+                                .dictionaries()
+                                .get_dictionary(&table.to_ascii_lowercase())
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some_and(|dict_def| {
+                            is_admin
+                                || dict_def
+                                    .check_owner_access(
+                                        active_role,
+                                        false,
+                                        tenant_scope.as_deref(),
+                                    )
+                                    .is_ok()
+                        });
                 if self.db.custom_tables().resolve_table_name(table).is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else {
@@ -11458,7 +11480,7 @@ impl ShardRaftGroup {
                                 "table '{eff_db}.{table}' not found"
                             )));
                         }
-                        if !is_known_builtin_or_non_custom(table)? {
+                        if !is_inline_dict && !is_known_builtin_or_non_custom(table)? {
                             return Err(DbError::NotFound(format!(
                                 "table '{table}' does not exist"
                             )));
@@ -11505,7 +11527,7 @@ impl ShardRaftGroup {
                             } else {
                                 self.db.check_score_write_rbac(active_role)?;
                             }
-                        } else if !is_known_builtin_or_non_custom(table)? {
+                        } else if !is_inline_dict && !is_known_builtin_or_non_custom(table)? {
                             return Err(DbError::NotFound(format!(
                                 "table '{table}' does not exist"
                             )));
@@ -11523,32 +11545,9 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                let is_inline_dict = matches!(stmt, Statement::InsertInto { .. })
-                    && eff_db.eq_ignore_ascii_case("default")
-                    && self
-                        .db
-                        .dictionaries()
-                        .get_dictionary(table)?
-                        .or_else(|| {
-                            self.db
-                                .dictionaries()
-                                .get_dictionary(&table.to_ascii_lowercase())
-                                .ok()
-                                .flatten()
-                        })
-                        .is_some_and(|dict_def| {
-                            is_admin
-                                || dict_def
-                                    .check_owner_access(
-                                        active_role,
-                                        false,
-                                        tenant_scope.as_deref(),
-                                    )
-                                    .is_ok()
-                        });
                 if self.db.custom_tables().resolve_table_name(table).is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
-                } else if !is_inline_dict && !is_known_builtin_or_non_custom(table)? {
+                } else if !is_known_builtin_or_non_custom(table)? {
                     return Err(DbError::NotFound(format!(
                         "table '{table}' does not exist"
                     )));
