@@ -14637,10 +14637,11 @@ fn is_datetime_cast_target(raw: &str) -> bool {
 }
 
 /// Fast, allocation-free check for scalar functions whose `JsonValue::Int` output is always
-/// Unix nanoseconds: `toDateTime`/`toDateTime64`/`parseDateTime*BestEffort*` (normalize any
-/// numeric or string input via `normalize_epoch_to_ns`), `fromUnixTimestamp*` (explicit Unix-epoch
-/// constructors), clock functions (`today`/`yesterday`/`now`/`now64`/`current_timestamp`), and the
-/// level-2+ `__CORR_SCALAR_LOOKUP_NS` correlated scalar lookup.
+/// Unix nanoseconds at apply level 2+: `toDateTime`/`toDateTime64` (normalize Int/Float across
+/// all four s/ms/µs/ns tiers at level 2+ and parse strings), `parseDateTime*BestEffort*`,
+/// `fromUnixTimestamp*` (explicit Unix-epoch constructors), clock functions
+/// (`today`/`yesterday`/`now`/`now64`/`current_timestamp`), and the level-2+
+/// `__CORR_SCALAR_LOOKUP_NS` correlated scalar lookup.
 ///
 /// `DATE_TRUNC`, `TOSTARTOFYEAR`, and `TOSTARTOFQUARTER` are intentionally excluded because
 /// `eval_expr_to_unix_ns` takes `Int` arguments raw without normalizing when the argument is a
@@ -14676,7 +14677,7 @@ fn is_non_numeric_str_literal(expr: &Expr) -> bool {
 /// Truncation functions implemented over `value_to_unix_ns` (which parses ISO strings to Unix ns
 /// but passes `JsonValue::Int`, `Float`, and integer strings through unchanged). They are
 /// classified `AlreadyUnixNs` only on a strict allowlist: an `AlreadyUnixNs` expression, a
-/// non-numeric (ISO) string literal, or a known non-temporal, non-numeric column.
+/// non-numeric (ISO) string literal, or a declared `String` / `FixedString` column.
 #[inline]
 fn is_value_to_unix_ns_trunc_function(name: &str) -> bool {
     name.eq_ignore_ascii_case("TOSTARTOFSECOND")
@@ -14744,9 +14745,12 @@ fn is_interval_expr(expr: &Expr) -> bool {
 }
 
 /// Fast, allocation-free check for expressions whose runtime `JsonValue::Int` value is already
-/// Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, unconditional Unix-ns datetime
-/// functions, `value_to_unix_ns` truncations over non-epoch inputs, pass-through
-/// aggregates/conditionals/arithmetic over already-ns operands, and bound CTE/subquery columns).
+/// Unix nanoseconds at apply level 2+ (`CAST(... AS DateTime/DateTime64/Timestamp)`, which
+/// normalizes non-ns numeric/string inputs across all four s/ms/µs/ns tiers at level 2+ without
+/// double-scaling already-ns operands; unconditional Unix-ns datetime functions;
+/// `value_to_unix_ns` truncations over a strict allowlist; `date_trunc`/`toStartOfYear`/
+/// `toStartOfQuarter` over normalized inputs; pass-through aggregates/conditionals/arithmetic over
+/// already-ns operands; and bound CTE/subquery columns).
 #[inline]
 fn expr_produces_unix_ns_with(
     expr: &Expr,
@@ -14769,6 +14773,11 @@ fn expr_produces_unix_ns_with(
             || (!expr_returns_unix_ns(a)
                 && !matches!(a, Expr::Column(c) if col_is_raw_ns_temporal(c)))
     };
+    let value_to_unix_ns_arg_is_ns = |a: &Expr| -> bool {
+        rec(a)
+            || is_non_numeric_str_literal(a)
+            || matches!(a, Expr::Column(c) if col_is_non_epoch_string_source(c))
+    };
     match expr {
         Expr::Column(c) => col_is_already_ns(c),
         Expr::Cast { target_type, .. } => is_datetime_cast_target(target_type),
@@ -14782,11 +14791,7 @@ fn expr_produces_unix_ns_with(
             {
                 args.first().is_some_and(eval_expr_to_unix_ns_arg_is_ns)
             } else if is_value_to_unix_ns_trunc_function(name) {
-                args.first().is_some_and(|a| {
-                    rec(a)
-                        || is_non_numeric_str_literal(a)
-                        || matches!(a, Expr::Column(c) if col_is_non_epoch_string_source(c))
-                })
+                args.first().is_some_and(value_to_unix_ns_arg_is_ns)
             } else if name.eq_ignore_ascii_case("DATEADD") || name.eq_ignore_ascii_case("DATE_ADD")
             {
                 args.get(2)
@@ -14949,6 +14954,10 @@ pub(crate) struct ComparisonSources {
     /// Declared non-temporal numeric columns per table/CTE qualifier so `NumericInKeys` skips
     /// allocating `from_num_ts` entries that cannot be matched by a numeric LHS.
     plain_numeric: Vec<(String, Arc<HashSet<String>>)>,
+    /// Declared `String` / `FixedString` columns per table/CTE qualifier (strictly excluding
+    /// undeclared `allow_extra_columns` or unbound columns) used by the `value_to_unix_ns`
+    /// allowlist for `toStartOf*` / `toDate` / `toMonday` truncations.
+    declared_string: Vec<(String, Arc<HashSet<String>>)>,
     /// CTE / derived-table / view / HAVING-alias output columns whose defining expression already
     /// evaluates to Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, `toStartOf*`,
     /// `toDateTime*`, etc.). Excluded from `temporal` so downstream comparisons keep them raw.
@@ -15017,6 +15026,7 @@ impl ComparisonSources {
         let mut temporal = HashSet::new();
         let mut raw_ns_temporal = HashSet::new();
         let mut plain_numeric = HashSet::new();
+        let mut declared_string = HashSet::new();
         for c in &schema.columns {
             if is_temporal_col_type(&c.col_type) {
                 let low = c.name.to_ascii_lowercase();
@@ -15029,6 +15039,11 @@ impl ComparisonSources {
                 temporal.insert(low);
             } else if is_plain_numeric_col_type(&c.col_type) {
                 plain_numeric.insert(c.name.to_ascii_lowercase());
+            } else if matches!(
+                unwrap_custom_col_type(&c.col_type),
+                CustomColType::String | CustomColType::FixedString(_)
+            ) {
+                declared_string.insert(c.name.to_ascii_lowercase());
             }
         }
         self.push_col_classes(qualifier, temporal, plain_numeric);
@@ -15040,6 +15055,15 @@ impl ComparisonSources {
         {
             self.raw_ns_temporal
                 .push((qualifier.to_owned(), Arc::new(raw_ns_temporal)));
+        }
+        if !declared_string.is_empty()
+            && !self
+                .declared_string
+                .iter()
+                .any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.declared_string
+                .push((qualifier.to_owned(), Arc::new(declared_string)));
         }
     }
 
@@ -15069,6 +15093,7 @@ impl ComparisonSources {
         let mut temporal = HashSet::new();
         let mut raw_ns_temporal = HashSet::new();
         let mut plain_numeric = HashSet::new();
+        let mut declared_string = HashSet::new();
         for (name, ty) in col_types {
             let low = name.to_ascii_lowercase();
             if already_ns.contains(&low) {
@@ -15084,6 +15109,11 @@ impl ComparisonSources {
                 temporal.insert(low);
             } else if is_plain_numeric_col_type(ty) {
                 plain_numeric.insert(low);
+            } else if matches!(
+                unwrap_custom_col_type(ty),
+                CustomColType::String | CustomColType::FixedString(_)
+            ) {
+                declared_string.insert(low);
             }
         }
         self.push_col_classes(qualifier, temporal, plain_numeric);
@@ -15095,6 +15125,15 @@ impl ComparisonSources {
         {
             self.raw_ns_temporal
                 .push((qualifier.to_owned(), Arc::new(raw_ns_temporal)));
+        }
+        if !declared_string.is_empty()
+            && !self
+                .declared_string
+                .iter()
+                .any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.declared_string
+                .push((qualifier.to_owned(), Arc::new(declared_string)));
         }
         if !already_ns.is_empty() {
             self.bind_already_unix_ns_set(qualifier, already_ns.clone());
@@ -15132,6 +15171,14 @@ impl ComparisonSources {
             && !Self::has_col_in(&self.already_unix_ns, name)
     }
 
+    fn declared_string_col(&self, name: &str) -> bool {
+        !self.declared_string.is_empty()
+            && Self::has_col_in(&self.declared_string, name)
+            && !Self::has_col_in(&self.temporal, name)
+            && !Self::has_col_in(&self.plain_numeric, name)
+            && !Self::has_col_in(&self.already_unix_ns, name)
+    }
+
     fn plain_numeric_expr(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Column(c) => self.plain_numeric_col(c),
@@ -15153,10 +15200,9 @@ impl ComparisonSources {
             {
                 args.iter().any(|a| self.temporal_expr(a))
             }
-            // Explicit `CAST` produces its target representation directly (raw numeric/string
-            // for non-temporal targets, canonical ISO date string for `Date`/`Date32`, and Unix
-            // nanoseconds for `DateTime`/`DateTime64`, tracked per operand via `OperandScale`),
-            // so it is never classified as a declared temporal column.
+            // Explicit `CAST` is never classified as a declared temporal column: non-temporal
+            // targets stay `Plain`, and `DateTime`/`DateTime64` targets are `AlreadyUnixNs`
+            // (normalizing non-ns numeric/string inputs across all four epoch tiers at level 2+).
             _ => false,
         }
     }
@@ -15166,7 +15212,7 @@ impl ComparisonSources {
         expr_produces_unix_ns_with(
             expr,
             &|c| !self.already_unix_ns.is_empty() && Self::has_col_in(&self.already_unix_ns, c),
-            &|c| !self.temporal(c) && !self.plain_numeric_col(c),
+            &|c| self.declared_string_col(c),
             &|c| self.raw_ns_temporal(c),
             &|sub| {
                 (!self.already_ns_scalar_subqueries.is_empty()
@@ -39764,6 +39810,16 @@ fn execute_select_leaf_inner(
                     ctx.comparison_sources.plain_numeric.push((q, cols));
                 }
             }
+            for (q, cols) in right_sources.declared_string {
+                if !ctx
+                    .comparison_sources
+                    .declared_string
+                    .iter()
+                    .any(|(eq, _)| eq.eq_ignore_ascii_case(&q))
+                {
+                    ctx.comparison_sources.declared_string.push((q, cols));
+                }
+            }
             for (q, cols) in right_sources.already_unix_ns {
                 ctx.comparison_sources
                     .bind_already_unix_ns_set(&q, (*cols).clone());
@@ -43190,7 +43246,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         },
         Expr::Cast { expr, target_type } => {
             let v = eval_expr(expr, row, ctx);
-            match eval_cast_value(v, target_type) {
+            let preserve_raw_ns = is_datetime_cast_target(target_type)
+                && ctx.comparison_sources.already_unix_ns_expr(expr);
+            match eval_cast_value_inner(v, target_type, preserve_raw_ns) {
                 Ok(out) => out,
                 Err(err) => {
                     ctx.record_eval_error(err);
@@ -45333,7 +45391,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     JsonValue::Null => None,
                     JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
                     JsonValue::Float(f) if f.is_finite() => {
-                        if f.abs() < 1e11 {
+                        if crate::cluster::apply_level::epoch_datetime_compare_active() {
+                            if f.abs() < 1e10 {
+                                Some((*f * 1e9) as i64)
+                            } else if f.abs() < 1e13 {
+                                Some((*f * 1e6) as i64)
+                            } else if f.abs() < 1e16 {
+                                Some((*f * 1e3) as i64)
+                            } else {
+                                Some(*f as i64)
+                            }
+                        } else if f.abs() < 1e11 {
                             Some((*f * 1e9) as i64)
                         } else {
                             Some(*f as i64)
@@ -49430,6 +49498,14 @@ pub fn sql_function_kind(name: &str, window: bool) -> Option<&'static str> {
 
 /// Shared SQL `CAST(expr AS T)` / `expr::T` evaluator backed by `CustomColType::parse_ch_type`.
 pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonValue> {
+    eval_cast_value_inner(v, target_type, false)
+}
+
+fn eval_cast_value_inner(
+    v: JsonValue,
+    target_type: &str,
+    preserve_raw_ns: bool,
+) -> Result<JsonValue> {
     let parsed = CustomColType::parse_ch_type(target_type).map_err(|_| {
         DbError::QueryExec(format!("unsupported CAST target type '{target_type}'"))
     })?;
@@ -49512,9 +49588,38 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
         }
         CustomColType::DateTime(_)
         | CustomColType::DateTime64(_)
-        | CustomColType::DateTime64Tz(_, _) => value_to_unix_ns(&v)
-            .map(JsonValue::Int)
-            .unwrap_or(JsonValue::Null),
+        | CustomColType::DateTime64Tz(_, _) => {
+            let ns_opt = if !preserve_raw_ns
+                && crate::cluster::apply_level::epoch_datetime_compare_active()
+            {
+                match &v {
+                    JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
+                    JsonValue::Float(f) if f.is_finite() => {
+                        if f.abs() < 1e10 {
+                            Some((*f * 1e9) as i64)
+                        } else if f.abs() < 1e13 {
+                            Some((*f * 1e6) as i64)
+                        } else if f.abs() < 1e16 {
+                            Some((*f * 1e3) as i64)
+                        } else {
+                            Some(*f as i64)
+                        }
+                    }
+                    JsonValue::String(s) => {
+                        let t = s.trim();
+                        if let Ok(i) = t.parse::<i64>() {
+                            Some(normalize_epoch_to_ns(i))
+                        } else {
+                            value_to_unix_ns(&v)
+                        }
+                    }
+                    _ => value_to_unix_ns(&v),
+                }
+            } else {
+                value_to_unix_ns(&v)
+            };
+            ns_opt.map(JsonValue::Int).unwrap_or(JsonValue::Null)
+        }
         CustomColType::Int8
         | CustomColType::Int16
         | CustomColType::Int32
@@ -50988,6 +51093,7 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
     if matches!(v, JsonValue::Null) {
         return None;
     }
+    let level2 = crate::cluster::apply_level::epoch_datetime_compare_active();
     let is_raw_ns_col = match expr {
         Expr::Column(c) => {
             let base = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
@@ -50995,6 +51101,7 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
                 .as_deref()
                 .and_then(|e| e.raw_ns_columns.as_deref())
                 .is_some_and(|set| set.contains(&base))
+                || (level2 && ctx.comparison_sources.raw_ns_temporal(c))
         }
         _ => false,
     };
@@ -51003,6 +51110,19 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
             JsonValue::Int(i) => Some(*i),
             JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
             _ => value_to_unix_ns(&v),
+        }
+    } else if level2 && ctx.comparison_sources.temporal_expr(expr) {
+        match &v {
+            JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
+            JsonValue::Float(f) if f.is_finite() => Some(normalize_epoch_to_ns(*f as i64)),
+            JsonValue::String(s) => {
+                let t = s.trim();
+                if let Ok(i) = t.parse::<i64>() {
+                    return Some(normalize_epoch_to_ns(i));
+                }
+                value_to_unix_ns(&v)
+            }
+            _ => None,
         }
     } else {
         value_to_unix_ns_auto(&v)
@@ -117838,6 +117958,112 @@ mod tests {
             ),
             vec![1]
         );
+
+        // `CAST(ts_col AS DateTime)` normalizes Int/Float/string cells across all 4 epoch tiers
+        // at apply level 2+ (and nested `CAST(CAST(...) AS DateTime64(3))` preserves already-ns
+        // pre-1970-04-26 instants without double-scaling), matching every row of `t_mix`.
+        assert_eq!(
+            keys("SELECT k FROM t_mix WHERE CAST(ts_col AS DateTime) = ts_col ORDER BY k"),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE CAST(CAST(a AS DateTime) AS DateTime64(3)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        // `toDateTime`/`toDateTime64` on Float inputs across s, ms, and µs tiers normalize to ns
+        // at apply level 2+, matching declared temporal columns holding the same epoch instant.
+        db.query(
+            "CREATE TABLE t_float_dt (k Int64, f Float64, ts_col DateTime64(3,'UTC')) \
+             ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_float_dt VALUES \
+             (1, 1700000000.0, 1700000000), \
+             (2, 1700000000000.0, 1700000000000), \
+             (3, 1700000000000000.0, 1700000000000000)",
+        )
+        .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE toDateTime(f) = ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE toDateTime64(f, 3) = ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        // `date_trunc` / `toStartOfYear` / `toStartOfQuarter` on a non-DateTime64(9) declared
+        // temporal column holding µs-range Int `[1e13, 1e16)` agree with `DeclaredTemporal`
+        // 4-tier scaling at apply level 2+.
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE date_trunc('second', ts_col) = ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE toStartOfYear(ts_col) < ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE toStartOfQuarter(ts_col) < ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        // Undeclared extra columns on an `allow_extra_columns` table are NOT declared String
+        // columns, so `toStartOfSecond(extra_col)` and `CAST(extra_col AS DateTime)` stay `Plain`
+        // rather than misclassifying raw epoch ints as `AlreadyUnixNs`.
+        let extra_schema = CustomTableSchema::new(
+            "t_extra_epoch",
+            vec![
+                CustomColDef::new("k", CustomColType::Int64),
+                CustomColDef::new("ts_col", CustomColType::DateTime64Tz(3, "UTC".into())),
+            ],
+            crate::storage::custom_tables::CustomTableEngine::MergeTree,
+            vec!["k".into()],
+        )
+        .with_allow_extra_columns(true);
+        db.custom_tables().create_table(extra_schema, false).unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "t_extra_epoch",
+                vec![
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(1)),
+                        ("ts_col".into(), JsonValue::Int(1_000_000_000)),
+                        ("extra_col".into(), JsonValue::Int(1_000_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(2)),
+                        ("ts_col".into(), JsonValue::Int(1_700_000_000)),
+                        ("extra_col".into(), JsonValue::Int(1_700_000_000)),
+                    ]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t_extra_epoch WHERE CAST(extra_col AS DateTime) = ts_col ORDER BY k"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_extra_epoch WHERE toStartOfSecond(extra_col) = ts_col ORDER BY k"),
+            vec![1]
+        );
+        // Level-1 parity: `toDateTime(1700000000000.0)` and `date_trunc('second', 1700000000000000)`
+        // keep dev's exact level-1 behavior when replicated apply is below LEVEL_EPOCH_DATETIME_COMPARE.
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                keys("SELECT k FROM t_float_dt WHERE toDateTime(f) = ts_col ORDER BY k"),
+                vec![2, 3],
+                "level-1 toDateTime(float) keeps raw |f|>=1e11 matching raw unscaled ts_col"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_float_dt WHERE date_trunc('second', ts_col) = ts_col ORDER BY k"),
+                vec![3],
+                "level-1 date_trunc keeps scale_epoch_int_to_ns (raw >= 1e13) matching raw ts_col"
+            );
+        }
 
         // 7. Correlated scalar subqueries (both Pattern-1 decorrelated and non-decorrelated,
         //    including over a CTE and against declared temporal columns).

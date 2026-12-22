@@ -188,14 +188,18 @@ pub const LEVEL_PER_MODEL_PRICING: u32 = 2;
 /// First level at which Multi-Raft apply uses exact-integer epoch scaling for temporal
 /// comparisons across `push_ct_cmp_pred`, `CompiledPredOp` string arms, `compare_number_text`,
 /// `compare_predicate_values_with_scales` (declared temporal columns including integer/float-stored
-/// cells, without rescaling `AlreadyUnixNs` outputs such as `CAST(... AS DateTime/DateTime64)`),
-/// `ASOF JOIN` on declared temporal columns (`compare_json_with_ts_scales`),
-/// `in_subquery_matches`, and vectorized `AttrNumCmp`/`AttrStrCmp`/`AttrStrIn`. Below it (and on
-/// worker threads running under the forwarded flag), `push_ct_cmp_pred` keeps the earlier numeric
-/// pushdown (scaled in storage via `epoch_f64_to_ns`), `CompiledPredOp` keeps its earlier
-/// string-arm Int/Float matching, the generic evaluator and `ASOF JOIN` keep declared temporal
-/// columns inactive (deriving `is_ts` from the column name heuristic only) with unscaled
-/// comparisons, and vectorized attribute predicates / `IN (subquery)` keep their earlier unscaled
+/// cells, without rescaling `AlreadyUnixNs` outputs such as `CAST(... AS DateTime/DateTime64)` or
+/// `toDateTime`/`toDateTime64`, both of which normalize Int/Float/numeric-string inputs across all
+/// four s/ms/µs/ns tiers at level 2+), `eval_expr_to_unix_ns` for non-`DateTime64(9)` declared
+/// temporal columns (4-tier s/ms/µs/ns scaling), `ASOF JOIN` on declared temporal columns
+/// (`compare_json_with_ts_scales`), `in_subquery_matches`, and vectorized
+/// `AttrNumCmp`/`AttrStrCmp`/`AttrStrIn`. Below it (and on worker threads running under the
+/// forwarded flag), `push_ct_cmp_pred` keeps the earlier numeric pushdown (scaled in storage via
+/// `epoch_f64_to_ns`), `CompiledPredOp` keeps its earlier string-arm Int/Float matching, the
+/// generic evaluator and `ASOF JOIN` keep declared temporal columns inactive (deriving `is_ts`
+/// from the column name heuristic only) with unscaled comparisons, `CAST(... AS DateTime*)`,
+/// `toDateTime`/`toDateTime64` Float inputs, and `eval_expr_to_unix_ns` keep their earlier level-1
+/// scaling, and vectorized attribute predicates / `IN (subquery)` keep their earlier unscaled
 /// comparisons so mixed-version clusters select identical rows. `epoch_f64_to_ns` keeps the
 /// earlier `(f * scale).round()` formula at all levels; temporal `ZoneMapRange::Float` checks stay
 /// conservative at all levels without altering query results.
