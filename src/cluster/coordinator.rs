@@ -3400,7 +3400,7 @@ pub fn spawn_coordinator_with_config(
     let probe_interval = Duration::from_millis(cfg.health_probe_interval_ms.max(200));
 
     let mut initial_ring = ring;
-    let mut aborted_pre_cutover_target: Option<(u32, Vec<String>)> = None;
+    let mut aborted_pre_cutover_target: Option<(u32, Vec<String>, String)> = None;
     let (recovered_migration, recovered_retained, validated_state_dir) = if let Some(ref dir) = cfg.state_dir {
         match validate_or_init_coord_state_dir(dir, cfg.state_dir_is_temp_fallback)? {
             false => {
@@ -3436,8 +3436,11 @@ pub fn spawn_coordinator_with_config(
                                     mig.new_shard_id
                                 );
                             } else {
-                                aborted_pre_cutover_target =
-                                    Some((mig.new_shard_id, mig.new_endpoints.clone()));
+                                aborted_pre_cutover_target = Some((
+                                    mig.new_shard_id,
+                                    mig.new_endpoints.clone(),
+                                    mig.migration_id.clone(),
+                                ));
                             }
                             Some(mig)
                         } else if matches!(
@@ -3619,7 +3622,7 @@ pub fn spawn_coordinator_with_config(
         let ok = sync_ring_from_raft_http(&state).is_ok();
         state.quorum_lease_valid.store(ok, Ordering::Release);
     }
-    if let Some((abort_sid, abort_eps)) = aborted_pre_cutover_target {
+    if let Some((abort_sid, abort_eps, abort_mig_id)) = aborted_pre_cutover_target {
         let st_clean = state.clone();
         let _ = thread::Builder::new()
             .name("trajectdb-coord-abort-cleanup".into())
@@ -3630,11 +3633,11 @@ pub fn spawn_coordinator_with_config(
                 // catalog already lists the target and siblings route writes to it. The startup
                 // catalog sync above then moves this migration to Pruning when `rebalance.pruning`
                 // is still active. Clean up only when the catalog was read and does not list the
-                // target; an unreadable catalog keeps the target (`TRA-18`). Right after a
-                // restart the catalog may not be readable yet (no quorum lease, or the topology
-                // endpoint still starting), so retry for a bounded time before deciding.
+                // target; an unreadable catalog keeps the target. Right after a restart the
+                // catalog may not be readable yet (no quorum lease, or the topology endpoint still
+                // starting), so retry for a bounded time before deciding.
+                let deadline = Instant::now() + RESTART_CATALOG_RETRY;
                 if has_raft_control_plane(&st_clean) {
-                    let deadline = Instant::now() + RESTART_CATALOG_RETRY;
                     let catalog = loop {
                         match fetch_raft_catalog_shards_and_dual_write(&st_clean) {
                             Some(cat) => break Some(cat),
@@ -3662,6 +3665,20 @@ pub fn spawn_coordinator_with_config(
                             );
                             return;
                         }
+                        Some((_, dual_write))
+                            if dual_write_active_other_migration(
+                                dual_write.as_deref(),
+                                abort_sid,
+                                &abort_mig_id,
+                            ) =>
+                        {
+                            // A sibling coordinator has already started a newer rebalance to this
+                            // target shard: do not clear its dual-write or wipe its target data.
+                            eprintln!(
+                                "[trajectdb-coord] warning: restart cleanup skipping stale migration {abort_mig_id} for shard {abort_sid} because a newer migration is active in the Raft catalog"
+                            );
+                            return;
+                        }
                         None => {
                             eprintln!(
                                 "[trajectdb-coord] warning: restart found a pre-cutover rebalance to shard {abort_sid} on disk, but the Raft catalog could not be read; the target shard is kept and not wiped"
@@ -3670,8 +3687,33 @@ pub fn spawn_coordinator_with_config(
                         }
                         Some(_) => {}
                     }
+                    if !clear_raft_dual_write_metadata_for_migration(
+                        &st_clean,
+                        abort_sid,
+                        &abort_mig_id,
+                        deadline,
+                    ) {
+                        eprintln!(
+                            "[trajectdb-coord] warning: restart cleanup could not confirm rebalance.dual_write clear for migration {abort_mig_id} on shard {abort_sid}; keeping target shard without wiping"
+                        );
+                        return;
+                    }
                 }
-                clear_raft_dual_write_metadata(&st_clean, abort_sid);
+                if let Ok(mut guard) = st_clean.active_migration.write()
+                    && let Some(ref mut mig) = *guard
+                    && mig.new_shard_id == abort_sid
+                    && mig.phase == RebalancePhase::Preparing
+                    && (mig.migration_id == abort_mig_id
+                        || (mig.migration_id.is_empty() && mig.source_shards.is_empty()))
+                    && !mig.register_outcome_unknown
+                {
+                    mig.dual_write_active = false;
+                    mig.phase = RebalancePhase::Aborted(
+                        "coordinator restarted before cutover".into(),
+                    );
+                    mig.completed_ns = Some(now_unix_nanos());
+                    let _ = st_clean.persist_migration_snapshot(Some(mig));
+                }
                 let hdrs = st_clean
                     .roll_forward_hdrs
                     .read()
@@ -5357,6 +5399,26 @@ fn propose_http_write_via_multiraft(
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> Result<(u16, Vec<u8>)> {
+    propose_http_write_via_multiraft_with_timeout(
+        router,
+        sid,
+        method,
+        full_path,
+        body,
+        fwd_hdrs,
+        Duration::from_secs(30),
+    )
+}
+
+fn propose_http_write_via_multiraft_with_timeout(
+    router: &ShardLeaderRouter,
+    sid: u32,
+    method: &str,
+    full_path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>)> {
     if router.tracker().candidate_replicas(sid).is_empty() {
         return Ok((
             503,
@@ -5405,7 +5467,7 @@ fn propose_http_write_via_multiraft(
         body,
         clean_headers,
         auth_token,
-        Duration::from_secs(30),
+        timeout,
     ) {
         Ok(receipt) => {
             let Some(status) = receipt.http_status else {
@@ -13053,7 +13115,8 @@ impl CoordinatorClickHouseHandler {
             self.build_req_and_headers_in_database(principal, database)?;
         if is_cluster_broadcast_ddl(sql) {
             match broadcast_cluster_ddl(&self.state, &synthetic_req, sql, &fwd_hdrs) {
-                Ok((applied, total)) => {
+                Ok((committed, total)) => {
+                    let applied = committed.len();
                     return Ok(crate::query::executor::QueryResult {
                         columns: vec!["status".into()],
                         rows: vec![vec![JsonValue::String(format!(
@@ -16202,7 +16265,7 @@ fn broadcast_cluster_ddl(
     req: &HttpRequest,
     sql: &str,
     fwd_hdrs: &[(String, String)],
-) -> std::result::Result<(usize, usize), HttpResponse> {
+) -> std::result::Result<(Vec<u32>, usize), HttpResponse> {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return Err(HttpResponse::error_json(
             403,
@@ -16344,6 +16407,19 @@ fn broadcast_cluster_ddl(
         .then(|| state.multiraft_admin_assertion(req, "coordinator DDL"))
         .flatten();
     let ddl_assertion_ref = ddl_assertion.as_ref();
+    let is_erasure_ddl = crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
+        .is_ok_and(|stmt| {
+            matches!(
+                stmt,
+                crate::query::ast::Statement::DeleteUser { .. }
+                    | crate::query::ast::Statement::PurgeTrace { .. }
+            )
+        });
+    let propose_timeout = if is_erasure_ddl {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(30)
+    };
     let outcomes: Vec<ShardHttpOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shards
             .iter()
@@ -16376,7 +16452,7 @@ fn broadcast_cluster_ddl(
                                 &ddl_cmd,
                                 None,
                                 ddl_assertion_ref,
-                                Duration::from_secs(30),
+                                propose_timeout,
                             ) {
                                 Ok(_) => Ok((200u16, Vec::new())),
                                 Err(e) => Ok(map_direct_ddl_propose_err_to_http(sid, sql, e)),
@@ -16384,13 +16460,14 @@ fn broadcast_cluster_ddl(
                             return (sid, res);
                         }
                         let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
-                        let res = propose_http_write_via_multiraft(
+                        let res = propose_http_write_via_multiraft_with_timeout(
                             router,
                             sid,
                             "POST",
                             "/api/v1/query",
                             q_bytes,
                             &sh_hdrs,
+                            propose_timeout,
                         );
                         return (sid, res);
                     }
@@ -16455,14 +16532,25 @@ fn broadcast_cluster_ddl(
         } else {
             (first_code, hints)
         };
-        return Err(build_multi_shard_insert_error_response_with_hints(
+        let mut resp = build_multi_shard_insert_error_response_with_hints(
             status,
             &committed,
             &failed,
             &effective_hints,
-        ));
+        );
+        if any_outcome_unknown
+            && let Ok(JsonValue::Object(mut obj)) =
+                std::str::from_utf8(&resp.body).ok().and_then(|s| json::parse(s).ok()).ok_or(())
+        {
+            obj.insert("outcome_unknown".into(), JsonValue::Bool(true));
+            obj.insert("retryable".into(), JsonValue::Bool(false));
+            resp.body = JsonValue::Object(obj).to_canonical_string().into_bytes();
+        }
+        return Err(resp);
     }
-    Ok((committed.len(), shards.len()))
+    committed.sort_unstable();
+    committed.dedup();
+    Ok((committed, shards.len()))
 }
 
 fn scatter_gather_query(
@@ -16495,7 +16583,8 @@ fn scatter_gather_query(
     };
     if is_cluster_broadcast_ddl(&sql_text) {
         return match broadcast_cluster_ddl(state, req, &sql_text, fwd_hdrs) {
-            Ok((applied_shards, total_shards)) => {
+            Ok((committed_shards, total_shards)) => {
+                let applied_shards = committed_shards.len();
                 let mut out = BTreeMap::new();
                 out.insert(
                     "columns".into(),
@@ -16508,6 +16597,15 @@ fn scatter_gather_query(
                         "status".into(),
                         JsonValue::String(format!("OK ({applied_shards}/{total_shards} shards)")),
                     )]))]),
+                );
+                out.insert(
+                    "committed_shards".into(),
+                    JsonValue::Array(
+                        committed_shards
+                            .into_iter()
+                            .map(|s| JsonValue::Int(s as i64))
+                            .collect(),
+                    ),
                 );
                 out.insert("shards_queried".into(), JsonValue::Int(total_shards as i64));
                 HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
@@ -18216,10 +18314,10 @@ fn scatter_gather_clickhouse(
             );
         }
         return match broadcast_cluster_ddl(state, req, &sql, fwd_hdrs) {
-            Ok((applied, _)) => HttpResponse::bytes(
+            Ok((committed, _)) => HttpResponse::bytes(
                 200,
                 "text/plain; charset=utf-8",
-                format!("OK {applied}\n").into_bytes(),
+                format!("OK {}\n", committed.len()).into_bytes(),
             ),
             Err(resp) => resp,
         };
@@ -36079,13 +36177,16 @@ fn handle_coordinator_mcp(
                     }
                     if is_cluster_broadcast_ddl(sql) {
                         return match broadcast_cluster_ddl(state, req, sql, fwd_hdrs) {
-                            Ok((applied_shards, total_shards)) => coord_mcp_tool_text(
-                                id,
-                                format!(
-                                    r#"{{"columns":["status"],"row_count":1,"rows":[{{"status":"OK ({applied_shards}/{total_shards} shards)"}}]}}"#
-                                ),
-                                false,
-                            ),
+                            Ok((committed_shards, total_shards)) => {
+                                let applied_shards = committed_shards.len();
+                                coord_mcp_tool_text(
+                                    id,
+                                    format!(
+                                        r#"{{"columns":["status"],"row_count":1,"rows":[{{"status":"OK ({applied_shards}/{total_shards} shards)"}}]}}"#
+                                    ),
+                                    false,
+                                )
+                            }
                             Err(err_resp) => coord_mcp_tool_text(
                                 id,
                                 String::from_utf8_lossy(&err_resp.body).into_owned(),
@@ -39293,9 +39394,27 @@ fn apply_rebalance_catalog_metadata(
                             norm_eps.push(norm);
                         }
                     }
+                    let dw_mig_id = dw_val
+                        .get("migration_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let dw_unknown_register = dw_val
+                        .get("register_outcome_unknown")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let active_same_target = mig_w
                         .as_ref()
                         .is_some_and(|m| m.dual_write_active && m.new_shard_id == new_sid);
+                    // When this coordinator has already aborted the exact migration named in
+                    // `rebalance.dual_write` (for example on pre-cutover restart while the
+                    // background cleanup is still clearing Raft metadata), do not re-install a
+                    // fresh PREPARING migration from that stale dual-write record.
+                    let already_aborted_same = mig_w.as_ref().is_some_and(|m| {
+                        matches!(m.phase, RebalancePhase::Aborted(_))
+                            && m.new_shard_id == new_sid
+                            && dw_mig_id.is_some_and(|id| m.migration_id == id)
+                            && !dw_unknown_register
+                    });
                     if !norm_eps.is_empty() && active_same_target {
                         // `rebalance.dual_write` holds one migration at a time, so this
                         // coordinator can miss the clear between an aborted migration and a retry
@@ -39303,10 +39422,7 @@ fn apply_rebalance_catalog_metadata(
                         // differ, in place, so the retry's own clear also ends this dual-write and
                         // writes go to the retry's target. Phase, sources and the unknown-outcome
                         // flag are kept.
-                        if let Some(id) = dw_val
-                            .get("migration_id")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
+                        if let Some(id) = dw_mig_id
                             && let Some(ref mut m) = *mig_w
                             && m.migration_id != id
                         {
@@ -39318,7 +39434,7 @@ fn apply_rebalance_catalog_metadata(
                                 m.new_endpoints = norm_eps;
                             }
                         }
-                    } else if !norm_eps.is_empty() {
+                    } else if !norm_eps.is_empty() && !already_aborted_same {
                         let mut t_ring = ring_w.clone();
                         t_ring.add_shard(new_sid, norm_eps.clone());
                         // A local migration to the same shard whose `RegisterShard` outcome is
@@ -39328,11 +39444,7 @@ fn apply_rebalance_catalog_metadata(
                             .filter(|m| m.new_shard_id == new_sid && m.register_outcome_unknown)
                             .map(|m| m.migration_id.clone());
                         let mut m = ActiveMigration::new(new_sid, norm_eps, t_ring);
-                        if let Some(id) = dw_val
-                            .get("migration_id")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
+                        if let Some(id) = dw_mig_id {
                             m.migration_id = id.to_string();
                         } else if let Some(ref id) = carried {
                             m.migration_id = id.clone();
@@ -39343,10 +39455,32 @@ fn apply_rebalance_catalog_metadata(
                 }
             }
         } else if let Some(ref mut mig) = *mig_w
-            && mig.dual_write_active
             && inactive_dual_write_applies_to(&dw_val, mig)
         {
-            mig.dual_write_active = false;
+            let was_active = mig.dual_write_active;
+            if mig.dual_write_active {
+                mig.dual_write_active = false;
+            }
+            let dw_names_this_mig = dw_val
+                .get("migration_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .is_some_and(|id| id == mig.migration_id);
+            // Once `rebalance.dual_write` is cleared while the target shard is not in the Raft
+            // catalog, any matching or catalog-synced PREPARING migration must transition to
+            // Aborted instead of staying wedged in PREPARING and rejecting new rebalances with 409.
+            if mig.phase == RebalancePhase::Preparing
+                && !catalog_sids.contains(&mig.new_shard_id)
+                && !mig.register_outcome_unknown
+                && !state.rebalance_cutover_started.load(Ordering::Acquire)
+                && (dw_names_this_mig || (was_active && mig.source_shards.is_empty()))
+            {
+                mig.phase = RebalancePhase::Aborted(
+                    "rebalance dual-write cleared before cutover".into(),
+                );
+                mig.completed_ns = Some(now_unix_nanos());
+                let _ = state.persist_migration_snapshot(Some(mig));
+            }
         }
     } else if let Some(ref mut mig) = *mig_w
         && mig.dual_write_active
@@ -39560,6 +39694,30 @@ fn validate_recovered_target_ring(
     recovered.shard_count() > 0
 }
 
+/// Whether a raw `rebalance.dual_write` catalog value records an active dual-write to `shard_id`
+/// for a migration other than `migration_id`.
+fn dual_write_active_other_migration(
+    dw_raw: Option<&str>,
+    shard_id: u32,
+    migration_id: &str,
+) -> bool {
+    let Some(raw) = dw_raw else {
+        return false;
+    };
+    let Ok(v) = json::parse(raw) else {
+        return false;
+    };
+    if v.get("active").and_then(|x| x.as_bool()) != Some(true)
+        || v.get("shard_id").and_then(|x| x.as_u64()) != Some(u64::from(shard_id))
+    {
+        return false;
+    }
+    v.get("migration_id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .is_some_and(|id| !migration_id.is_empty() && id != migration_id)
+}
+
 fn clear_raft_dual_write_metadata(state: &CoordinatorState, new_shard_id: u32) {
     if has_raft_control_plane(state) {
         let migration_id = state
@@ -39580,6 +39738,48 @@ fn clear_raft_dual_write_metadata(state: &CoordinatorState, new_shard_id: u32) {
             },
             Duration::from_secs(5),
         );
+    }
+}
+
+/// Clear `rebalance.dual_write` for a specific pre-cutover `migration_id`, retrying transient
+/// Raft leader-election failures until `deadline` while re-checking that the target shard was not
+/// registered or superseded by a newer migration in the meantime.
+///
+/// Returns `true` only when the clear proposal succeeded (or when no Raft control plane is
+/// configured). Returns `false` if the deadline expired or the catalog showed the target shard
+/// registered, an unknown `RegisterShard` outcome, or a superseding migration.
+fn clear_raft_dual_write_metadata_for_migration(
+    state: &CoordinatorState,
+    new_shard_id: u32,
+    migration_id: &str,
+    deadline: Instant,
+) -> bool {
+    if !has_raft_control_plane(state) {
+        return true;
+    }
+    let cmd = ClusterCatalogCommand::SetMetadata {
+        key: "rebalance.dual_write".into(),
+        value: build_raft_dual_write_cleared_json(new_shard_id, migration_id),
+    };
+    loop {
+        if propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(5)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(250));
+        if let Some((sids, dual_write)) = fetch_raft_catalog_shards_and_dual_write(state)
+            && (sids.contains(&new_shard_id)
+                || dual_write_records_unknown_register(dual_write.as_deref(), new_shard_id)
+                || dual_write_active_other_migration(
+                    dual_write.as_deref(),
+                    new_shard_id,
+                    migration_id,
+                ))
+        {
+            return false;
+        }
     }
 }
 
@@ -44822,6 +45022,349 @@ mod tests {
             Some("rebal-later")
         );
         drop(coord);
+    }
+
+    /// Pre-cutover restart recovery in Raft mode must keep an already-aborted migration in
+    /// `Aborted` while its stale `rebalance.dual_write` is still clearing, accept a retry with a
+    /// fresh migration id, and move a catalog-synced `Preparing` migration to `Aborted` once its
+    /// dual-write clears before target registration.
+    #[test]
+    fn test_raft_restart_aborted_migration_not_reinstalled_and_clear_aborts_preparing() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let coord =
+            spawn_coordinator_with_config(ring.clone(), CoordinatorConfig::new("127.0.0.1:0"))
+                .unwrap();
+        let st: &CoordinatorState = coord.state();
+        let target_ep = "http://127.0.0.1:12".to_string();
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+
+        let sync = |dual_write: &str, mig: &mut Option<ActiveMigration>| {
+            let mut retained = Vec::new();
+            let mut ring_w = ring.clone();
+            apply_rebalance_catalog_metadata(
+                st,
+                Some(dual_write),
+                None,
+                None,
+                &[0u32, 1].into_iter().collect::<HashSet<u32>>(),
+                &mut retained,
+                mig,
+                &mut ring_w,
+                false,
+            );
+        };
+
+        // 1. Coordinator restarted pre-cutover and marked `rebal-crash-1` as Aborted. A stale
+        // active `rebalance.dual_write` with the same id must NOT reinstall `Preparing`.
+        let mut aborted = ActiveMigration::new(3, vec![target_ep.clone()], target_ring.clone());
+        aborted.migration_id = "rebal-crash-1".into();
+        aborted.dual_write_active = false;
+        aborted.phase = RebalancePhase::Aborted("coordinator restarted before cutover".into());
+        let mut mig = Some(aborted);
+        sync(
+            build_raft_dual_write_metadata_json(
+                3,
+                std::slice::from_ref(&target_ep),
+                "rebal-crash-1",
+                false,
+            )
+            .as_str(),
+            &mut mig,
+        );
+        let kept = mig.as_ref().expect("aborted migration remains recorded");
+        assert!(
+            matches!(kept.phase, RebalancePhase::Aborted(_)),
+            "stale dual_write of the aborted migration must not reset phase to Preparing: {:?}",
+            kept.phase
+        );
+        assert!(!kept.dual_write_active);
+
+        // 2. A subsequent retry with a new migration id IS installed as Preparing.
+        sync(
+            build_raft_dual_write_metadata_json(
+                3,
+                std::slice::from_ref(&target_ep),
+                "rebal-retry-2",
+                false,
+            )
+            .as_str(),
+            &mut mig,
+        );
+        let retry = mig.as_ref().expect("retry migration installed");
+        assert_eq!(retry.migration_id, "rebal-retry-2");
+        assert_eq!(retry.phase, RebalancePhase::Preparing);
+        assert!(retry.dual_write_active);
+
+        // 3. Clearing `rebalance.dual_write` before cutover transitions the sibling/synced
+        // Preparing migration to Aborted instead of leaving it wedged in Preparing.
+        sync(
+            build_raft_dual_write_cleared_json(3, "rebal-retry-2").as_str(),
+            &mut mig,
+        );
+        let ended = mig.as_ref().expect("cleared migration stays recorded as Aborted");
+        assert!(
+            matches!(ended.phase, RebalancePhase::Aborted(_)),
+            "clearing dual_write before target registration must end Preparing as Aborted: {:?}",
+            ended.phase
+        );
+        assert!(!ended.dual_write_active);
+
+        // 4. A brand-new local rebalance (non-empty source_shards) must NOT be aborted by an
+        // older coordinator's unnamed clear while it has not yet published its own dual_write.
+        let mut local_new = ActiveMigration::new(3, vec![target_ep], target_ring);
+        local_new.migration_id = "rebal-local-3".into();
+        local_new.source_shards = vec![(0, vec!["http://127.0.0.1:9".to_string()])];
+        let mut local_mig = Some(local_new);
+        sync(r#"{"active":false,"shard_id":3}"#, &mut local_mig);
+        assert_eq!(
+            local_mig.as_ref().map(|m| &m.phase),
+            Some(&RebalancePhase::Preparing),
+            "unnamed older clear must not abort a newly initiated local Preparing rebalance"
+        );
+        drop(coord);
+    }
+
+    /// Restart cleanup must return `false` and skip both `active_migration` mutation and target
+    /// shard wiping whenever clearing `rebalance.dual_write` cannot be confirmed or a superseding
+    /// sibling migration is already active in the Raft catalog.
+    #[test]
+    fn test_raft_restart_cleanup_preserves_superseding_migration_and_skips_wipe_on_clear_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "trajectdb_raft_restart_guard_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let wiped = |seen: &Arc<Mutex<Vec<String>>>| -> bool {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("DELETE FROM spans"))
+        };
+
+        // Case 1: Raft catalog already holds a superseding active migration (`rebal-sibling-2`)
+        // for shard 3 when this coordinator restarts with stale on-disk `rebal-stale-1`.
+        let (target_sup, seen_sup) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let target_sup_ep = format!("http://{target_sup}");
+        let sup_dw = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_sup_ep),
+            "rebal-sibling-2",
+            false,
+        ))
+        .to_canonical_string();
+        let raft_sup = spawn_raft_cp_stub(
+            (503, r#"{"error":"propose unavailable"}"#.into()),
+            format!(
+                r#"{{"epoch":2,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]}},"metadata":{{"rebalance.dual_write":{sup_dw}}}}}"#
+            ),
+        );
+        let dir_sup = base.join("superseded");
+        let mut t_ring_sup = ring.clone();
+        t_ring_sup.add_shard(3, vec![target_sup_ep.clone()]);
+        let mut stale_mig = ActiveMigration::new(3, vec![target_sup_ep], t_ring_sup);
+        stale_mig.migration_id = "rebal-stale-1".into();
+        stale_mig.phase = RebalancePhase::Backfilling;
+        stale_mig.dual_write_active = true;
+        persist_active_migration_atomic(&dir_sup, Some(&stale_mig)).unwrap();
+
+        let mut cfg_sup = CoordinatorConfig::new("127.0.0.1:0");
+        cfg_sup.state_dir = Some(dir_sup);
+        cfg_sup.raft_http_endpoints = vec![format!("http://{raft_sup}")];
+        cfg_sup.shard_connect_timeout_ms = 200;
+        let coord_sup = spawn_coordinator_with_config(ring.clone(), cfg_sup).unwrap();
+
+        // Direct check: `clear_raft_dual_write_metadata_for_migration` returns false when
+        // superseded by `rebal-sibling-2`.
+        assert!(
+            !clear_raft_dual_write_metadata_for_migration(
+                coord_sup.state(),
+                3,
+                "rebal-stale-1",
+                Instant::now() + Duration::from_secs(2),
+            ),
+            "superseded clear must return false"
+        );
+
+        // Case 2: Raft catalog omits shard 3 with no superseding migration, but propose fails
+        // with 503 past the retry deadline: cleanup must NOT wipe the target shard.
+        let (target_fail, seen_fail) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let target_fail_ep = format!("http://{target_fail}");
+        let same_dw = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_fail_ep),
+            "rebal-stale-fail",
+            false,
+        ))
+        .to_canonical_string();
+        let raft_fail = spawn_raft_cp_stub(
+            (503, r#"{"error":"raft leader unavailable"}"#.into()),
+            format!(
+                r#"{{"epoch":2,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]}},"metadata":{{"rebalance.dual_write":{same_dw}}}}}"#
+            ),
+        );
+        let dir_fail = base.join("clear_fail");
+        let mut t_ring_fail = ring.clone();
+        t_ring_fail.add_shard(3, vec![target_fail_ep.clone()]);
+        let mut fail_mig = ActiveMigration::new(3, vec![target_fail_ep], t_ring_fail);
+        fail_mig.migration_id = "rebal-stale-fail".into();
+        fail_mig.phase = RebalancePhase::Preparing;
+        fail_mig.dual_write_active = true;
+        persist_active_migration_atomic(&dir_fail, Some(&fail_mig)).unwrap();
+
+        let mut cfg_fail = CoordinatorConfig::new("127.0.0.1:0");
+        cfg_fail.state_dir = Some(dir_fail);
+        cfg_fail.raft_http_endpoints = vec![format!("http://{raft_fail}")];
+        cfg_fail.shard_connect_timeout_ms = 200;
+        let fail_spawned = Instant::now();
+        let coord_fail = spawn_coordinator_with_config(ring, cfg_fail).unwrap();
+
+        // Wait past RESTART_CATALOG_RETRY so both background cleanup threads have decided.
+        let wait_until = fail_spawned + RESTART_CATALOG_RETRY + Duration::from_millis(1_000);
+        if let Some(rem) = wait_until.checked_duration_since(Instant::now()) {
+            thread::sleep(rem);
+        }
+
+        // Case 1 assertions: superseding migration `rebal-sibling-2` is preserved and unwiped.
+        let sup_state = coord_sup
+            .state()
+            .active_migration
+            .read()
+            .unwrap()
+            .clone()
+            .expect("superseding sibling migration must remain installed");
+        assert_eq!(sup_state.migration_id, "rebal-sibling-2");
+        assert_eq!(sup_state.phase, RebalancePhase::Preparing);
+        assert!(sup_state.dual_write_active);
+        assert!(
+            !wiped(&seen_sup),
+            "restart cleanup must never wipe a target owned by a superseding sibling migration"
+        );
+
+        // Case 2 assertions: failed clear did not wipe the target shard.
+        assert!(
+            !wiped(&seen_fail),
+            "restart cleanup must not wipe the target shard when clearing rebalance.dual_write fails"
+        );
+
+        drop(coord_sup);
+        drop(coord_fail);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Coordinator `DELETE USER` broadcast returns HTTP 200 with populated `committed_shards` when
+    /// all shards succeed, and HTTP 500 with `outcome_unknown: true`, `retryable: false`, and
+    /// `SQLSTATE 40003` (never 503) when a non-idempotent shard proposal ends with unknown outcome.
+    #[test]
+    fn test_broadcast_cluster_ddl_delete_user_returns_committed_shards_and_outcome_unknown_fields()
+    {
+        // Part A: Successful broadcast across two shards reports populated `committed_shards`.
+        let (s0_addr, _) = spawn_recording_json_http(r#"{"status":"ok"}"#.to_string());
+        let (s1_addr, _) = spawn_recording_json_http(r#"{"status":"ok"}"#.to_string());
+        let ring =
+            parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+        let mut s = TcpStream::connect(&coord.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let body = r#"{"query":"DELETE USER 'u_committed'"}"#;
+        let raw = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            coord.addr,
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp_bytes = Vec::new();
+        s.read_to_end(&mut resp_bytes).unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_text.starts_with("HTTP/1.1 200"), "{resp_text}");
+        let json_part = resp_text.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed = json::parse(json_part).expect("valid JSON response");
+        let committed: Vec<i64> = parsed
+            .get("committed_shards")
+            .and_then(|v| v.as_array())
+            .expect("committed_shards array on 200 OK")
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        assert_eq!(committed, vec![0, 1], "unexpected committed_shards: {json_part}");
+        drop(coord);
+
+        // Part B: Ambiguous drop on Multi-Raft DELETE USER returns HTTP 500 with outcome_unknown
+        // and retryable=false rather than HTTP 503.
+        let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap().to_string();
+        drop_listener.set_nonblocking(true).unwrap();
+        let drop_stop = Arc::new(AtomicBool::new(false));
+        let drop_stop_bg = drop_stop.clone();
+        let drop_thread = thread::spawn(move || {
+            while !drop_stop_bg.load(Ordering::Acquire) {
+                match drop_listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        let _ = conn.read(&mut buf);
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(
+                0u32,
+                vec![ShardReplicaEndpoint::new(1, 0, &drop_addr, &drop_addr)],
+            )]),
+            None,
+            "localhost",
+        ));
+        router
+            .tracker()
+            .update_replica_supported_ops(0, &drop_addr, vec!["execute_ddl".to_string()]);
+        let mr_ring = parse_shard_spec(&format!("0=http://{drop_addr}")).unwrap();
+        let mr_coord = spawn_coordinator_with_config(
+            mr_ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"query":"DELETE USER 'u_ambiguous'"}"#.to_vec(),
+        };
+        let Err(err_resp) =
+            broadcast_cluster_ddl(mr_coord.state(), &req, "DELETE USER 'u_ambiguous'", &[])
+        else {
+            panic!("ambiguous DELETE USER proposal must not return Ok");
+        };
+        assert_eq!(
+            err_resp.status,
+            500,
+            "{}",
+            String::from_utf8_lossy(&err_resp.body)
+        );
+        let err_body = String::from_utf8(err_resp.body).unwrap();
+        let err_json = json::parse(&err_body).unwrap();
+        assert_eq!(
+            err_json.get("outcome_unknown").and_then(|v| v.as_bool()),
+            Some(true),
+            "{err_body}"
+        );
+        assert_eq!(
+            err_json.get("retryable").and_then(|v| v.as_bool()),
+            Some(false),
+            "{err_body}"
+        );
+        assert!(
+            err_body.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{err_body}"
+        );
+        drop(mr_coord);
+        drop_stop.store(true, Ordering::Release);
+        drop_thread.join().unwrap();
     }
 
     /// A map subscript that the coordinator renders into per-shard SQL keeps the column name it

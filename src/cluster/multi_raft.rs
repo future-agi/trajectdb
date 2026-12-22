@@ -14596,7 +14596,11 @@ impl MultiRaftTransport {
                 encode_checked_raft_term(ft, "expected_fencing_term", "propose")?,
             );
         }
-        let timeout_ms = timeout.as_millis().clamp(50, 30_000) as i64;
+        const MAX_PROPOSE_TIMEOUT_MS: u64 = 120_000;
+
+        let timeout_ms = timeout
+            .as_millis()
+            .clamp(50, u128::from(MAX_PROPOSE_TIMEOUT_MS)) as i64;
         m.insert("timeout_ms".into(), JsonValue::Int(timeout_ms));
         let body = JsonValue::Object(m).to_canonical_string();
 
@@ -15199,7 +15203,7 @@ impl MultiRaftTransport {
                     .get("timeout_ms")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(3000)
-                    .clamp(50, 30_000);
+                    .clamp(50, 120_000);
                 let op_name = cmd.op_name();
                 let ClassifiedProposal {
                     result,
@@ -16683,12 +16687,13 @@ impl MultiRaftClusterNode {
             return;
         }
         // Match socket write timeout to the client's proposal wait window (+ 2s slack) so long
-        // quorum proposals (up to 30s) never hit a stale 2s ingress write timeout (Audit #9)!
+        // quorum proposals (including multi-shard erasures up to 120s) never hit a stale 2s
+        // ingress write timeout.
         let timeout_ms = parse_json_bytes(&req.body)
             .ok()
             .and_then(|v| v.get("timeout_ms").and_then(|x| x.as_u64()))
             .unwrap_or(3000)
-            .clamp(50, 30_000);
+            .clamp(50, 120_000);
         let _ = transport.set_write_timeout(Some(Duration::from_millis(timeout_ms + 2_000)));
         let delay_ms = self.test_delay_next_propose_ms.swap(0, Ordering::AcqRel);
         if delay_ms > 0 {
@@ -17932,7 +17937,10 @@ impl ShardLeaderRouter {
                     // reached was sent nothing, so the next replica is tried instead of ending
                     // the call with an unknown outcome.
                     if !retry_after_ambiguous
-                        && let Err(e) = self.transport.dial(&target_addr, per_attempt_budget(rem))
+                        && let Err(e) = self.transport.dial(
+                            &target_addr,
+                            rem.min(self.transport.rpc_timeout.max(Duration::from_secs(2))),
+                        )
                     {
                         self.tracker.record_failure(&target_addr);
                         self.tracker.invalidate_leader(shard_id, &target_addr);

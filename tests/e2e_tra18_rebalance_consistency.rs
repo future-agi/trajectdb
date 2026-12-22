@@ -2237,3 +2237,126 @@ fn test_10_tra18_stats_cold_segments_and_aux_prune_target_ring_filter() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_11_raft_restart_in_preparing_auto_abort_and_subsequent_rebalance() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = make_temp_dir("raft_prepare_restart");
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+
+    let s0_addr = format!("127.0.0.1:{}", free_port());
+    let s1_addr = format!("127.0.0.1:{}", free_port());
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let raft_port = free_port();
+    let coord_state = dir.join("coord_state");
+    let raft_dir = dir.join("raft_state");
+
+    let _s0 = spawn_plain_shard(bin, &dir.join("s0"), "s0", &s0_addr);
+    let _s1 = spawn_plain_shard(bin, &dir.join("s1"), "s1", &s1_addr);
+    wait_until(Duration::from_secs(10), "shards healthy", || {
+        [&s0_addr, &s1_addr]
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+    });
+
+    let proxy = FaultProxy::spawn(s0_addr.clone());
+    let mut coord = spawn_rebalance_coordinator(
+        bin,
+        &coord_addr,
+        &format!("0=http://{}", proxy.listen_addr),
+        &coord_state,
+        Some((raft_port, &raft_dir)),
+    );
+    wait_until(Duration::from_secs(15), "raft coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    ingest_n_spans(&coord_addr, 12, "u_raft_restart", 0xDD18_0000_0000_0001u128);
+    assert_eq!(
+        sql_query_count(&coord_addr, &[], "SELECT count() FROM spans").unwrap(),
+        12
+    );
+
+    // Hold export so the Raft rebalance pauses pre-cutover after publishing `rebalance.dual_write`.
+    proxy.cfg.lock().unwrap().hold_export = true;
+    let ca_bg = coord_addr.clone();
+    let s1_bg = s1_addr.clone();
+    let bg_reb = thread::spawn(move || {
+        let body = format!(r#"{{"shard_id":1,"endpoints":["http://{s1_bg}"]}}"#);
+        http_req(
+            &ca_bg,
+            "POST",
+            "/api/v1/cluster/rebalance",
+            &[],
+            Some(body.as_bytes()),
+        )
+    });
+    wait_until(Duration::from_secs(15), "raft rebalance held pre-cutover", || {
+        proxy.held_export_waiting.load(Ordering::Acquire) > 0
+    });
+
+    // Abruptly terminate the Raft coordinator pre-cutover, then restart with the same state dirs.
+    coord.kill_now();
+    proxy.reset();
+    let _ = bg_reb.join();
+
+    let _coord2 = spawn_rebalance_coordinator(
+        bin,
+        &coord_addr,
+        &format!("0=http://{}", proxy.listen_addr),
+        &coord_state,
+        Some((raft_port, &raft_dir)),
+    );
+    wait_until(Duration::from_secs(15), "restarted raft coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    // Startup recovery + background Raft metadata cleanup must settle in ABORTED (never wedged
+    // in PREPARING) and wipe any partial rows on the unused target shard.
+    wait_until(
+        Duration::from_secs(15),
+        "restarted raft coord settles in ABORTED with dual_write_active=false",
+        || {
+            http_req(&coord_addr, "GET", "/api/v1/cluster/rebalance/status", &[], None)
+                .is_ok_and(|(c, b)| {
+                    c == 200
+                        && b.contains("\"phase\":\"ABORTED\"")
+                        && b.contains("\"dual_write_active\":false")
+                })
+        },
+    );
+    // Confirm the migration stays ABORTED across multiple 50 ms Raft catalog sync ticks.
+    thread::sleep(Duration::from_millis(300));
+    let (stc, stb) =
+        http_req(&coord_addr, "GET", "/api/v1/cluster/rebalance/status", &[], None).unwrap();
+    assert_eq!(stc, 200);
+    assert!(
+        stb.contains("\"phase\":\"ABORTED\"") && stb.contains("\"dual_write_active\":false"),
+        "restarted Raft coordinator must stay ABORTED rather than reverting to PREPARING: {stb}"
+    );
+    wait_until(Duration::from_secs(15), "unused target shard wiped clean", || {
+        sql_query_count(&s1_addr, &[], "SELECT count() FROM spans").ok() == Some(0)
+    });
+
+    // A fresh rebalance request must succeed immediately without an explicit operator abort.
+    let ok_body = format!(r#"{{"shard_id":1,"endpoints":["http://{s1_addr}"]}}"#);
+    let (rc, rb) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/cluster/rebalance",
+        &[],
+        Some(ok_body.as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(
+        rc, 200,
+        "subsequent Raft rebalance after pre-cutover restart must not return 409: {rb}"
+    );
+    assert!(rb.contains("\"phase\":\"COMMITTED\""), "{rb}");
+    assert_eq!(
+        sql_query_count(&coord_addr, &[], "SELECT count() FROM spans").unwrap(),
+        12
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
