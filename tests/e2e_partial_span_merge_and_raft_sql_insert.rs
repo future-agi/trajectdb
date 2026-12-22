@@ -828,6 +828,36 @@ fn stateless_s3_time_windowed_limit_preserves_out_of_window_partial_update() {
     assert_eq!(bounded.rows[0][2].as_str(), Some("merged_out"));
     assert_eq!(bounded.rows[0][3].as_str(), Some("OK"));
     assert_eq!(bounded.rows[0][4].as_i64(), Some(1_700_000_001_000_000_000));
+
+    // Also verify `StatelessS3Reader::read_spans_bounded_remote` directly (newest-first segment scan).
+    let direct_reader = trajectdb::storage::stateless_ingest::StatelessS3Reader::new(
+        Arc::clone(&store),
+        s3_cfg("direct_reader"),
+    )
+    .unwrap();
+    let direct_bounded = direct_reader
+        .read_spans_bounded_remote(
+            Some(1_700_000_000_000_000_000),
+            Some(1_700_000_010_000_000_000),
+            10,
+        )
+        .unwrap();
+    assert_eq!(
+        direct_bounded.len(),
+        1,
+        "read_spans_bounded_remote must retain out-of-window partial v2 when merged start_ns is in window"
+    );
+    assert_eq!(direct_bounded[0].name, "windowed_llm");
+    assert_eq!(direct_bounded[0].model, "gpt-5");
+    assert_eq!(
+        direct_bounded[0]
+            .attributes
+            .get("output_text")
+            .and_then(|v| v.as_str()),
+        Some("merged_out")
+    );
+    assert_eq!(direct_bounded[0].status, SpanStatus::Ok);
+    assert_eq!(direct_bounded[0].start_ns, 1_700_000_001_000_000_000);
 }
 
 #[test]

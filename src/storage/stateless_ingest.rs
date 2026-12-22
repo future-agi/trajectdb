@@ -6014,20 +6014,27 @@ impl StatelessS3Reader {
                     let in_window = min_u64.is_none_or(|lo| span.start_ns >= lo)
                         && max_u64.is_none_or(|hi| span.start_ns <= hi);
                     let del = span.is_lww_deleted();
+                    let is_lww_or_partial =
+                        span.has_incomplete_partial_mask() || span.has_lww_attrs();
                     let key = span.lww_key();
                     let ver = span.lww_version();
                     let needed_for_partial = winners
                         .get(&key)
                         .is_some_and(SpanLwwMerger::needs_older_backfill);
-                    if !in_window && !del && !needed_for_partial {
+                    if !in_window && !del && !needed_for_partial && !is_lww_or_partial {
                         continue;
                     }
+                    let best_in_window = |m: &SpanLwwMerger| {
+                        !m.best_deleted()
+                            && min_u64.is_none_or(|lo| m.best_span().start_ns >= lo)
+                            && max_u64.is_none_or(|hi| m.best_span().start_ns <= hi)
+                    };
                     match winners.get_mut(&key) {
                         Some(merger) => {
-                            let was_live = !merger.best_deleted();
+                            let was_live = best_in_window(merger);
                             let was_partial = merger.needs_older_backfill();
                             merger.push(ver, del, rank, span);
-                            let now_live = !merger.best_deleted();
+                            let now_live = best_in_window(merger);
                             let now_partial = merger.needs_older_backfill();
                             if was_live && !now_live {
                                 live_count = live_count.saturating_sub(1);
@@ -6042,15 +6049,12 @@ impl StatelessS3Reader {
                             }
                         }
                         None => {
-                            if !del && !in_window {
-                                continue;
-                            }
                             let merger = SpanLwwMerger::new(ver, del, rank, span);
-                            if !merger.best_deleted() {
+                            if best_in_window(&merger) {
                                 live_count += 1;
-                                if merger.needs_older_backfill() {
-                                    incomplete_partial_count += 1;
-                                }
+                            }
+                            if merger.needs_older_backfill() {
+                                incomplete_partial_count += 1;
                             }
                             winners.insert(key, merger);
                         }
